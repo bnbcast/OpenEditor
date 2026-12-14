@@ -26,13 +26,16 @@
 //! `create_text_clip_at_playhead`) remain and delegate to the same logic.
 //! This module stays independent of the pane's painting code: the
 //! integrator (in `app.rs` or `PreviewPane::ui`) owns supplying the
-//! rects. Entrance/exit animation is parameterised rather than stored
-//! (T881, style field deferred): [`TextAnimation`], [`opacity_at`], and
-//! [`slide_offset_y`] are pure helpers taking the animation (and edge
-//! duration) explicitly, and [`render_preview_overlay_with_animation`]
-//! applies one animation to every visible clip. The pre-existing
-//! `render_preview_overlay` delegates with `TextAnimation::None`, so its
-//! behaviour is unchanged. The one-call wiring, using the fitted
+//! rects. Entrance/exit animation is stored per clip on the style
+//! (`TextClipStyle::animation` / `animation_edge_sec`, T995; the pure
+//! T881 helpers [`opacity_at`] / [`slide_offset_y`] still take animation
+//! and edge explicitly): [`render_preview_overlay_styled`] paints each
+//! clip with its own style animation, and the pre-existing
+//! `render_preview_overlay` delegates to it — clips with the default
+//! `TextAnimation::None` paint exactly as before. The legacy
+//! [`render_preview_overlay_with_animation`] keeps its signature but is
+//! now a fallback: its uniform animation/edge apply only to clips whose
+//! style animation is `None`. The one-call wiring, using the fitted
 //! (letterboxed) texture rect when a frame was drawn and the pane rect
 //! otherwise, is [`preview_overlay_for`] (see its docs);
 //! [`overlay_rect_for`] resolves
@@ -158,6 +161,23 @@ fn sanitize_outline_width_px(width: f32) -> f32 {
     }
 }
 
+/// Sanitize a per-clip style animation edge (seconds, T995): mirrors the
+/// T881 `sanitize_edge_sec` fallback (finite `> 0.0` kept, anything else
+/// becomes [`DEFAULT_ANIMATION_EDGE_SEC`] = 1.0s) plus a documented cap —
+/// finite values above [`MAX_ANIMATION_EDGE_SEC`] (10s) clamp to 10s, so
+/// crafted project JSON cannot request an arbitrarily long edge. The cap
+/// applies only to the stored style edge, read via
+/// [`TextClipStyle::sanitized_animation_edge_sec`]; the explicit T881
+/// `edge_sec` parameters of [`opacity_at`] / [`slide_offset_y`] keep the
+/// uncapped rule.
+fn sanitize_animation_edge_sec(edge_sec: f64) -> f64 {
+    if edge_sec.is_finite() && edge_sec > 0.0 {
+        edge_sec.min(MAX_ANIMATION_EDGE_SEC)
+    } else {
+        DEFAULT_ANIMATION_EDGE_SEC
+    }
+}
+
 /// One `[f32; 4]` channel (linear 0..=1) clamped to a byte; non-finite
 /// channels become 0.
 fn channel_to_u8(v: f32) -> u8 {
@@ -240,10 +260,14 @@ fn default_outline_color() -> [f32; 4] {
     DEFAULT_OUTLINE_COLOR
 }
 
+fn default_animation_edge_sec() -> f64 {
+    DEFAULT_ANIMATION_EDGE_SEC
+}
+
 /// Visual style of a text clip: the string, its font size/color/alignment,
-/// an optional background-box color, and an optional outline (stroke)
-/// width/color. Colors are RGBA `[f32; 4]` with
-/// linear 0..=1 channels (straight alpha).
+/// an optional background-box color, an optional outline (stroke)
+/// width/color, and a per-clip entrance/exit animation (T995). Colors are
+/// RGBA `[f32; 4]` with linear 0..=1 channels (straight alpha).
 ///
 /// Serde: every field has a default (the [`Default`] impl's values), so
 /// partial/legacy JSON missing individual fields still loads; an
@@ -272,12 +296,28 @@ pub struct TextClipStyle {
     /// via [`color32_from_rgba`] at paint time.
     #[serde(default = "default_outline_color")]
     pub outline_color: [f32; 4],
+    /// Per-clip entrance/exit animation (T995). `#[serde(default)]` is
+    /// [`TextAnimation::None`] (the enum's `Default`), so legacy JSON
+    /// without this field loads unanimated and paints exactly as before.
+    /// Inspector wiring for this field is out of scope for T995 (model,
+    /// serde, and preview rendering only).
+    #[serde(default)]
+    pub animation: TextAnimation,
+    /// Entrance/exit edge duration (seconds) for `animation`;
+    /// default [`DEFAULT_ANIMATION_EDGE_SEC`] (1.0s), so legacy JSON
+    /// without this field loads with the default edge. Stored verbatim
+    /// on load and sanitized at paint time via
+    /// [`Self::sanitized_animation_edge_sec`] (finite `> 0.0` kept,
+    /// capped at [`MAX_ANIMATION_EDGE_SEC`] = 10s, else 1.0s).
+    #[serde(default = "default_animation_edge_sec")]
+    pub animation_edge_sec: f64,
 }
 
 impl Default for TextClipStyle {
     /// `"New Title"`, 48px white, centered, no background, no outline
-    /// (width `0.0`, opaque black) — the web title defaults, narrowed to
-    /// this native style struct.
+    /// (width `0.0`, opaque black), no animation (`TextAnimation::None`,
+    /// 1.0s edge) — the web title defaults, narrowed to this native style
+    /// struct.
     fn default() -> Self {
         Self {
             text: DEFAULT_TEXT.to_string(),
@@ -287,6 +327,8 @@ impl Default for TextClipStyle {
             bg: None,
             outline_width_px: DEFAULT_OUTLINE_WIDTH_PX,
             outline_color: DEFAULT_OUTLINE_COLOR,
+            animation: TextAnimation::None,
+            animation_edge_sec: DEFAULT_ANIMATION_EDGE_SEC,
         }
     }
 }
@@ -318,6 +360,15 @@ impl TextClipStyle {
     /// `0.0..=24.0`, non-finite -> `0.0` (off).
     pub fn sanitized_outline_width_px(&self) -> f32 {
         sanitize_outline_width_px(self.outline_width_px)
+    }
+
+    /// Sanitized per-clip animation edge (seconds): `animation_edge_sec`
+    /// kept when finite and `> 0.0`, capped at [`MAX_ANIMATION_EDGE_SEC`]
+    /// (10s); zero/negative/non-finite falls back to
+    /// [`DEFAULT_ANIMATION_EDGE_SEC`] (1.0s). See
+    /// `sanitize_animation_edge_sec`.
+    pub fn sanitized_animation_edge_sec(&self) -> f64 {
+        sanitize_animation_edge_sec(self.animation_edge_sec)
     }
 
     pub fn outline_color32(&self) -> Color32 {
@@ -757,17 +808,29 @@ pub fn add_text_clip_at_playhead(clips: &mut Vec<TextClip>, playhead_sec: f64) -
 /// [`slide_offset_y`] (see the sanitize rule there).
 pub const DEFAULT_ANIMATION_EDGE_SEC: f64 = 1.0;
 
+/// Maximum sanitized **per-clip style** animation edge (seconds, T995): a
+/// finite stored `TextClipStyle::animation_edge_sec` above this clamps to
+/// 10s at paint time (see `sanitize_animation_edge_sec` /
+/// [`TextClipStyle::sanitized_animation_edge_sec`]). It does not cap the
+/// explicit `edge_sec` parameters of [`opacity_at`] / [`slide_offset_y`]
+/// or the uniform fallback of [`render_preview_overlay_with_animation`],
+/// which keep the uncapped T881 rule.
+pub const MAX_ANIMATION_EDGE_SEC: f64 = 10.0;
+
 /// How far (as a fraction of the text height) a `SlideUpIn` clip starts
 /// below its resting position: at the clip start the offset is
 /// `height * SLIDE_UP_OFFSET_FRACTION`, easing to `0.0` over the edge.
 pub const SLIDE_UP_OFFSET_FRACTION: f32 = 0.5;
 
-/// Entrance/exit animation for a text clip (T881). Callers pass the
-/// animation explicitly to [`opacity_at`] / [`slide_offset_y`] /
-/// [`render_preview_overlay_with_animation`]; there is deliberately no
-/// per-clip style field yet, so one animation applies to every painted
-/// clip. [`TextAnimation::None`] is the default and reproduces the
-/// pre-animation renderer exactly (opacity `1.0`, no offset).
+/// Entrance/exit animation for a text clip (T881; stored per clip on
+/// [`TextClipStyle::animation`] since T995). The pure helpers
+/// [`opacity_at`] / [`slide_offset_y`] still take the animation (and edge)
+/// explicitly; the styled renderer ([`render_preview_overlay_styled`])
+/// reads each clip's style animation, and
+/// [`render_preview_overlay_with_animation`] uses its uniform parameters
+/// only for clips whose style animation is `None`. [`TextAnimation::None`]
+/// is the default (`#[serde(default)]` on the style field) and reproduces
+/// the pre-animation renderer exactly (opacity `1.0`, no offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAnimation {
@@ -779,9 +842,11 @@ pub enum TextAnimation {
     SlideUpIn,
 }
 
-/// Sanitize an animation edge duration (seconds): finite and `> 0.0` is
-/// kept, anything else (zero/negative/non-finite) becomes
-/// [`DEFAULT_ANIMATION_EDGE_SEC`] (`1.0`s).
+/// Sanitize an explicit animation edge duration (seconds, T881): finite
+/// and `> 0.0` is kept (uncapped), anything else (zero/negative/non-finite)
+/// becomes [`DEFAULT_ANIMATION_EDGE_SEC`] (`1.0`s). The stored style edge
+/// goes through `sanitize_animation_edge_sec` instead, which adds the 10s
+/// [`MAX_ANIMATION_EDGE_SEC`] cap.
 fn sanitize_edge_sec(edge_sec: f64) -> f64 {
     if edge_sec.is_finite() && edge_sec > 0.0 {
         edge_sec
@@ -935,38 +1000,59 @@ fn with_opacity(color: Color32, opacity: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// Resolve the animation actually applied to one clip at paint time
+/// (T995): a clip whose style animation is not [`TextAnimation::None`]
+/// wins outright — its animation and sanitized (10s-capped) style edge;
+/// otherwise the uniform fallback `uniform` (from
+/// [`render_preview_overlay_with_animation`], edge sanitized by the
+/// uncapped T881 rule) applies; with no fallback, `None` at the default
+/// edge (inert). This is the single resolution the renderer uses per
+/// clip, so the styled and uniform entry points cannot drift apart.
+fn effective_animation(
+    clip: &TextClip,
+    uniform: Option<(TextAnimation, f64)>,
+) -> (TextAnimation, f64) {
+    if clip.style.animation != TextAnimation::None {
+        (clip.style.animation, clip.style.sanitized_animation_edge_sec())
+    } else if let Some((animation, edge_sec)) = uniform {
+        (animation, sanitize_edge_sec(edge_sec))
+    } else {
+        (TextAnimation::None, DEFAULT_ANIMATION_EDGE_SEC)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Preview overlay painting
 // ---------------------------------------------------------------------------
 
-/// Draw every clip visible at `time_sec` over the preview `rect`, with no
-/// entrance/exit animation. Delegates to
-/// [`render_preview_overlay_with_animation`] with `TextAnimation::None`
-/// (opacity `1.0`, slide offset `0.0` for every clip), so its behaviour
-/// is identical to the pre-animation renderer — existing callers
-/// (including [`render_text_overlay`] / [`preview_overlay_for`]) need no
-/// change. See the delegated-to function for paint order, stacking, and
-/// clipping.
+/// Draw every clip visible at `time_sec` over the preview `rect`, each
+/// with its own style animation. Delegates to
+/// [`render_preview_overlay_styled`] (T995): per-clip
+/// `style.animation` / `style.animation_edge_sec` now apply, so a clip
+/// carrying an animation animates through this old entry point with no
+/// caller change. Clips with the default `TextAnimation::None` still
+/// paint exactly as the pre-animation renderer did (opacity `1.0`, slide
+/// offset `0.0`) — existing callers (including [`render_text_overlay`] /
+/// [`preview_overlay_for`]) need no change. See the delegated-to function
+/// for paint order, stacking, and clipping.
 pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip], time_sec: f64) {
-    render_preview_overlay_with_animation(
-        painter,
-        rect,
-        clips,
-        time_sec,
-        TextAnimation::None,
-        DEFAULT_ANIMATION_EDGE_SEC,
-    );
+    render_preview_overlay_styled(painter, rect, clips, time_sec);
 }
 
-/// Draw every clip visible at `time_sec` over the preview `rect`,
-/// applying `animation` (with an `edge_sec` entrance/exit edge, sanitized
-/// as in [`opacity_at`]) to every clip: optional background box, optional
-/// text outline (stroke), then text with a drop shadow. Paint order per
-/// clip: background fill, outline passes (only when the sanitized outline
-/// width is `> 0.0`), shadow galley, main galley. [`TextLayout`] is
-/// unchanged by the outline or the animation: the offset passes may
-/// extend past the glyph/text rect, and the painter clip rect below
-/// clips any overflow to the picture.
+/// Draw every clip visible at `time_sec` over the preview `rect`, each
+/// with its **own** `style.animation` / `style.animation_edge_sec`
+/// (sanitized via [`TextClipStyle::sanitized_animation_edge_sec`]): no
+/// uniform animation is imposed, so two visible clips can fade/slide
+/// differently in the same call, and a `TextAnimation::None` clip paints
+/// unanimated. This is the canonical styled entry point (T995);
+/// [`render_preview_overlay`] delegates here.
+///
+/// Optional background box, optional text outline (stroke), then text
+/// with a drop shadow. Paint order per clip: background fill, outline
+/// passes (only when the sanitized outline width is `> 0.0`), shadow
+/// galley, main galley. [`TextLayout`] is unchanged by the outline or
+/// the animation: the offset passes may extend past the glyph/text rect,
+/// and the painter clip rect below clips any overflow to the picture.
 ///
 /// Animation is applied per clip as follows (all layers scaled — see
 /// [`opacity_at`]): the clip's opacity multiplies the alpha of *every*
@@ -996,6 +1082,27 @@ pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip],
 ///
 /// Call-site: paint after the frame texture, over the fitted picture
 /// rect; see the module docs.
+pub fn render_preview_overlay_styled(
+    painter: &Painter,
+    rect: Rect,
+    clips: &[TextClip],
+    time_sec: f64,
+) {
+    render_preview_overlay_inner(painter, rect, clips, time_sec, None);
+}
+
+/// Draw every clip visible at `time_sec` over the preview `rect`,
+/// keeping the T881 uniform-animation signature for compatibility, with
+/// the T995 precedence rule (see `effective_animation`): a clip whose
+/// style animation is not [`TextAnimation::None`] paints with its style
+/// animation/edge and ignores the uniform parameters; only clips whose
+/// style animation is `None` fall back to the uniform `animation`
+/// (edge `edge_sec`, sanitized as in [`opacity_at`]). This is a change
+/// from T881, where the uniform animation applied to every clip — for
+/// clips all carrying `TextAnimation::None` (the T881-era default) the
+/// paint is identical. Prefer [`render_preview_overlay_styled`] (which
+/// this delegates past, with no uniform fallback) for new callers; see
+/// it for paint order, stacking, and clipping.
 pub fn render_preview_overlay_with_animation(
     painter: &Painter,
     rect: Rect,
@@ -1003,6 +1110,19 @@ pub fn render_preview_overlay_with_animation(
     time_sec: f64,
     animation: TextAnimation,
     edge_sec: f64,
+) {
+    render_preview_overlay_inner(painter, rect, clips, time_sec, Some((animation, edge_sec)));
+}
+
+/// Shared overlay paint loop behind [`render_preview_overlay_styled`]
+/// (`uniform: None`) and [`render_preview_overlay_with_animation`]
+/// (`uniform: Some(..)`, fallback only for `TextAnimation::None` clips).
+fn render_preview_overlay_inner(
+    painter: &Painter,
+    rect: Rect,
+    clips: &[TextClip],
+    time_sec: f64,
+    uniform: Option<(TextAnimation, f64)>,
 ) {
     if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -1034,14 +1154,18 @@ pub fn render_preview_overlay_with_animation(
             wrap_width,
         );
         let layout = clip.style.layout(rect, galley.rect.size());
-        // Per-clip animation state (T881): opacity scales every painted
-        // layer's alpha below; slide_y shifts this clip's layout rects
-        // down during a SlideUpIn entrance (on top of the stack offset).
-        let opacity = opacity_at(clip, animation, time_sec, edge_sec);
+        // Per-clip animation state (T995 resolution over the T881
+        // helpers): style animation wins, uniform is only a fallback for
+        // `None` clips (see `effective_animation`). Opacity scales every
+        // painted layer's alpha below; slide_y shifts this clip's layout
+        // rects down during a SlideUpIn entrance (on top of the stack
+        // offset).
+        let (effective_animation, effective_edge) = effective_animation(clip, uniform);
+        let opacity = opacity_at(clip, effective_animation, time_sec, effective_edge);
         let slide_y = slide_offset_y(
-            animation,
+            effective_animation,
             local_elapsed_sec(clip, time_sec),
-            edge_sec,
+            effective_edge,
             layout.text_rect.height(),
         );
         items.push((
@@ -1109,7 +1233,8 @@ pub fn render_preview_overlay_with_animation(
 }
 
 /// T529 spec name for [`render_preview_overlay`]: draw every clip visible
-/// at `playhead_sec` over `rect`. See that function for stacking,
+/// at `playhead_sec` over `rect` (per-clip style animation included, via
+/// the styled delegation). See that function for stacking,
 /// shadow/background, and empty-text behaviour.
 pub fn render_text_overlay(
     painter: &Painter,
@@ -1191,6 +1316,10 @@ mod tests {
         assert_eq!(style.outline_width_px, 0.0);
         assert_eq!(style.outline_color, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(style.outline_color32(), Color32::BLACK);
+        // No per-clip animation by default (T995): None + 1.0s edge.
+        assert_eq!(style.animation, TextAnimation::None);
+        assert_eq!(style.animation_edge_sec, DEFAULT_ANIMATION_EDGE_SEC);
+        assert_eq!(style.sanitized_animation_edge_sec(), 1.0);
         assert_eq!(style.sanitized_outline_width_px(), 0.0);
         assert!(
             outline_offsets(style.outline_width_px).is_empty(),
@@ -1687,6 +1816,8 @@ mod tests {
             bg: Some([0.0, 0.0, 0.0, 0.5]),
             outline_width_px: 2.5,
             outline_color: [0.0, 0.0, 0.0, 1.0],
+            animation: TextAnimation::FadeInOut,
+            animation_edge_sec: 0.75,
         }
     }
 
@@ -1795,8 +1926,12 @@ mod tests {
         style.bg = Some([0.0, 0.0, 0.0, 0.5]);
         style.outline_width_px = 3.5;
         style.outline_color = [1.0, 0.0, 0.0, 0.75];
+        style.animation = TextAnimation::FadeInOut;
+        style.animation_edge_sec = 2.5;
         let c = TextClip::new("t1", 1.5, 4.0, style);
         let json = serde_json::to_string(&c).expect("serialize");
+        assert!(json.contains("\"animation\":\"fade_in_out\""), "{json}");
+        assert!(json.contains("\"animation_edge_sec\":2.5"), "{json}");
         let back: TextClip = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, c);
         // `bg: None` is skipped on serialize and defaults back to None.
@@ -1819,6 +1954,8 @@ mod tests {
         assert_eq!(style.bg, None);
         assert_eq!(style.outline_width_px, DEFAULT_OUTLINE_WIDTH_PX);
         assert_eq!(style.outline_color, DEFAULT_OUTLINE_COLOR);
+        assert_eq!(style.animation, TextAnimation::None);
+        assert_eq!(style.animation_edge_sec, DEFAULT_ANIMATION_EDGE_SEC);
 
         // Legacy JSON (written before the outline fields existed): every
         // pre-outline field present, no outline keys -> outline off/black.
@@ -1830,6 +1967,10 @@ mod tests {
         assert_eq!(legacy.bg, Some([0.0, 0.0, 0.0, 0.5]));
         assert_eq!(legacy.outline_width_px, 0.0);
         assert_eq!(legacy.outline_color, [0.0, 0.0, 0.0, 1.0]);
+        // Legacy JSON also predates the animation fields (T995): loads
+        // unanimated with the default 1.0s edge.
+        assert_eq!(legacy.animation, TextAnimation::None);
+        assert_eq!(legacy.animation_edge_sec, 1.0);
         assert!(outline_offsets(legacy.outline_width_px).is_empty());
 
         // New JSON carrying outline fields round-trips them verbatim
@@ -1840,6 +1981,26 @@ mod tests {
         .expect("style with outline fields");
         assert_eq!(outlined.outline_width_px, 3.5);
         assert_eq!(outlined.outline_color, [1.0, 0.0, 0.0, 0.5]);
+
+        // JSON carrying the animation fields round-trips them verbatim
+        // (sanitizing happens at paint time, not on load), snake_case
+        // variant names included.
+        let animated: TextClipStyle = serde_json::from_str(
+            r#"{"text":"Hi","animation":"fade_in_out","animation_edge_sec":2.5}"#,
+        )
+        .expect("style with animation fields");
+        assert_eq!(animated.animation, TextAnimation::FadeInOut);
+        assert_eq!(animated.animation_edge_sec, 2.5);
+        assert_eq!(animated.sanitized_animation_edge_sec(), 2.5);
+        // An over-cap stored edge is kept verbatim on load, then clamped
+        // to the 10s cap by the style sanitize path.
+        let over_cap: TextClipStyle = serde_json::from_str(
+            r#"{"animation":"slide_up_in","animation_edge_sec":999.0}"#,
+        )
+        .expect("style with over-cap edge");
+        assert_eq!(over_cap.animation, TextAnimation::SlideUpIn);
+        assert_eq!(over_cap.animation_edge_sec, 999.0);
+        assert_eq!(over_cap.sanitized_animation_edge_sec(), MAX_ANIMATION_EDGE_SEC);
 
         // Style: empty object is the full default.
         let style: TextClipStyle = serde_json::from_str("{}").expect("empty style");
@@ -1869,6 +2030,8 @@ mod tests {
         assert_eq!(clip.style.font_size_px, DEFAULT_FONT_SIZE_PX);
         assert_eq!(clip.style.outline_width_px, 0.0);
         assert_eq!(clip.style.outline_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(clip.style.animation, TextAnimation::None);
+        assert_eq!(clip.style.animation_edge_sec, DEFAULT_ANIMATION_EDGE_SEC);
     }
 
     // -- entrance/exit animation (T881) -------------------------------------
@@ -2058,11 +2221,13 @@ mod tests {
 
     #[test]
     fn animation_none_is_the_identity_the_old_render_path_relies_on() {
-        // Spot equivalence for `render_preview_overlay` (which delegates
-        // with `None`): within visibility the old path's opacity is
-        // always 1, its slide offset always 0, and scaling any layer
-        // color by that opacity returns the color unchanged. (Helper
-        // assertion, not a pixel test.)
+        // Spot equivalence for `render_preview_overlay` on a default
+        // (`None`) clip: T995 changed that entry point from delegating
+        // with a uniform `None` to delegating styled/per-clip, but this
+        // clip's style animation *is* `None`, so within visibility its
+        // opacity is still always 1, its slide offset always 0, and
+        // scaling any layer color by that opacity returns the color
+        // unchanged. (Helper assertion, not a pixel test.)
         let c = clip("a", 2.0, 5.0); // [2, 7)
         let colors = [
             c.style.color32(),
@@ -2128,5 +2293,202 @@ mod tests {
                 serde_json::from_str(json).expect("deserialize animation");
             assert_eq!(back, animation);
         }
+    }
+
+    // -- per-clip style animation (T995) -------------------------------------
+
+    #[test]
+    fn style_animation_edge_sanitize_caps_at_10s_and_falls_back_to_1s() {
+        assert_eq!(MAX_ANIMATION_EDGE_SEC, 10.0);
+        for (bad, expected) in [
+            (0.0, 1.0),
+            (-2.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (0.25, 0.25),
+            (1.0, 1.0),
+            (2.5, 2.5),
+            (10.0, 10.0),
+            (10.5, MAX_ANIMATION_EDGE_SEC),
+            (100.0, MAX_ANIMATION_EDGE_SEC),
+            (1e30, MAX_ANIMATION_EDGE_SEC),
+        ] {
+            assert_eq!(
+                sanitize_animation_edge_sec(bad),
+                expected,
+                "sanitize_animation_edge_sec({bad})"
+            );
+            let style = TextClipStyle {
+                animation: TextAnimation::FadeIn,
+                animation_edge_sec: bad,
+                ..TextClipStyle::default()
+            };
+            assert_eq!(
+                style.sanitized_animation_edge_sec(),
+                expected,
+                "style sanitized edge for {bad}"
+            );
+        }
+        // Contrast: the explicit T881 helper parameter stays uncapped
+        // (the 10s cap is a style-field rule only). Edge 20s at t=1s into
+        // the clip ([2, 7) at time 3.0) is a twentieth opaque.
+        let c = clip("a", 2.0, 5.0);
+        assert_eq!(
+            opacity_at(&c, TextAnimation::FadeIn, 3.0, 20.0),
+            (1.0_f64 / 20.0) as f32
+        );
+        // Through the style path the same stored 100s edge caps to 10s:
+        // half of the capped edge into a long clip is half opaque.
+        let long = TextClip::new(
+            "long",
+            0.0,
+            30.0,
+            TextClipStyle {
+                animation: TextAnimation::FadeIn,
+                animation_edge_sec: 100.0,
+                ..TextClipStyle::default()
+            },
+        );
+        let (animation, edge) = effective_animation(&long, None);
+        assert_eq!((animation, edge), (TextAnimation::FadeIn, 10.0));
+        assert_eq!(opacity_at(&long, animation, 5.0, edge), 0.5);
+    }
+
+    #[test]
+    fn per_clip_animation_differs_from_none_clip_in_same_render() {
+        // Helper-level core of the styled render: two clips visible at
+        // the same time in one call resolve to different opacities —
+        // the FadeIn clip is mid-fade at t=0.5s, the None clip is opaque.
+        let faded = TextClip::new(
+            "faded",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Fade".to_string(),
+                animation: TextAnimation::FadeIn,
+                animation_edge_sec: 1.0,
+                ..TextClipStyle::default()
+            },
+        );
+        let plain = clip("plain", 0.0, 5.0); // default style: animation None
+        let clips = vec![faded.clone(), plain.clone()];
+        assert_eq!(visible_clips(&clips, 0.5).len(), 2, "both visible at 0.5s");
+
+        // Via the style fields directly (what the styled renderer reads).
+        let styled_opacity = |c: &TextClip| {
+            opacity_at(
+                c,
+                c.style.animation,
+                0.5,
+                c.style.sanitized_animation_edge_sec(),
+            )
+        };
+        assert_eq!(styled_opacity(&faded), 0.5, "mid-fade at half the 1s edge");
+        assert_eq!(styled_opacity(&plain), 1.0, "None clip stays opaque");
+        assert_ne!(styled_opacity(&faded), styled_opacity(&plain));
+
+        // Via the renderer's own resolution (`effective_animation`):
+        // styled mode (no uniform fallback) agrees, clip by clip.
+        let resolved: Vec<f32> = clips
+            .iter()
+            .map(|c| {
+                let (animation, edge) = effective_animation(c, None);
+                opacity_at(c, animation, 0.5, edge)
+            })
+            .collect();
+        assert_eq!(resolved, [0.5, 1.0]);
+
+        // Uniform fallback (`_with_animation`) applies ONLY to the None
+        // clip: plain picks up FadeIn/2s (0.25 at 0.5s)…
+        let (animation, edge) = effective_animation(&plain, Some((TextAnimation::FadeIn, 2.0)));
+        assert_eq!((animation, edge), (TextAnimation::FadeIn, 2.0));
+        assert_eq!(opacity_at(&plain, animation, 0.5, edge), 0.25);
+        // …while the styled FadeIn clip ignores a conflicting uniform
+        // FadeOut/9s entirely (style precedence, animation AND edge).
+        let (animation, edge) = effective_animation(&faded, Some((TextAnimation::FadeOut, 9.0)));
+        assert_eq!((animation, edge), (TextAnimation::FadeIn, 1.0));
+        assert_eq!(opacity_at(&faded, animation, 0.5, edge), 0.5);
+
+        // Per-clip slide behaves the same way: a SlideUpIn clip is
+        // offset mid-entrance where the None clip is not.
+        let sliding = TextClip::new(
+            "slide",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Slide".to_string(),
+                animation: TextAnimation::SlideUpIn,
+                animation_edge_sec: 1.0,
+                ..TextClipStyle::default()
+            },
+        );
+        let (animation, edge) = effective_animation(&sliding, None);
+        assert_eq!(
+            slide_offset_y(animation, local_elapsed_sec(&sliding, 0.5), edge, 40.0),
+            10.0,
+            "half-edge slide: (1 - 0.5) * 40 * 0.5"
+        );
+        let (animation, edge) = effective_animation(&plain, None);
+        assert_eq!(
+            slide_offset_y(animation, local_elapsed_sec(&plain, 0.5), edge, 40.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn styled_render_smoke_mixed_per_clip_animations_do_not_panic() {
+        // Paint-level smoke (no pixel assertions, mirroring the shapes
+        // overlay smoke): all three entry points over a mixed list —
+        // a mid-fade FadeIn clip, a SlideUpIn clip, and an unanimated
+        // clip visible together — plus degenerate inputs.
+        let faded = TextClip::new(
+            "faded",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Fade".to_string(),
+                animation: TextAnimation::FadeIn,
+                animation_edge_sec: 1.0,
+                ..TextClipStyle::default()
+            },
+        );
+        let sliding = TextClip::new(
+            "slide",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Slide".to_string(),
+                animation: TextAnimation::SlideUpIn,
+                animation_edge_sec: 2.0,
+                ..TextClipStyle::default()
+            },
+        );
+        let mut plain = clip("plain", 0.0, 5.0);
+        plain.style.text = "Plain".to_string();
+        let clips = vec![faded, sliding, plain];
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Mid-entrance for every animated clip (t = 0.5s).
+                render_preview_overlay_styled(ui.painter(), preview(), &clips, 0.5);
+                render_preview_overlay(ui.painter(), preview(), &clips, 0.5);
+                render_preview_overlay_with_animation(
+                    ui.painter(),
+                    preview(),
+                    &clips,
+                    0.5,
+                    TextAnimation::FadeOut,
+                    2.0,
+                );
+                // Plateau, degenerate rects/times, empty list: no panic.
+                render_preview_overlay_styled(ui.painter(), preview(), &clips, 4.0);
+                render_preview_overlay_styled(ui.painter(), Rect::NAN, &clips, 0.5);
+                render_preview_overlay_styled(ui.painter(), Rect::ZERO, &clips, 0.5);
+                render_preview_overlay_styled(ui.painter(), preview(), &[], 0.5);
+                render_preview_overlay_styled(ui.painter(), preview(), &clips, f64::NAN);
+            });
+        });
     }
 }

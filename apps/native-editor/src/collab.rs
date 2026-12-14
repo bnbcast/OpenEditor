@@ -44,6 +44,19 @@
 //! The raw target remains available via
 //! [`CollabSession::peer_playhead_sec`].
 //!
+//! Loopback room URLs (T998) name rooms for the in-process
+//! transport: [`sanitize_room_id`] canonicalises a raw room id
+//! (trim, ASCII-lowercase, keep only `[a-z0-9_-]` with every other
+//! char dropped, blank-after-filtering -> `"default-room"`),
+//! [`loopback_room_url`] builds `loopback://rooms/{id}`, and
+//! [`room_id_from_url`] parses that exact prefix back.
+//! [`loopback_session`] / [`CollabSession::loopback_session`] build
+//! an already-connected loopback session for a room, and
+//! [`CollabSession::connect_loopback_room`] connects an existing
+//! loopback-backed session by room id. The sanitiser is
+//! scheme-agnostic, so a future websocket room URL can reuse it;
+//! the parser recognises only the loopback prefix today.
+//!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
 //! ```ignore
@@ -62,6 +75,10 @@
 //! let _ = session_a.connect("loopback://room-1"); // Err(NotConfigured) for the websocket stub
 //! session_a.sync_from_state_with_playhead(self.playhead_sec);
 //! let _events = session_a.pump();
+//! // or by room id, already connected on a guaranteed loopback transport:
+//! let mut room_session = collab::loopback_session("My Room");
+//! room_session.state.add_participant(collab::Participant::with_default_color("Ada Lovelace", true));
+//! room_session.sync_from_state_with_playhead(self.playhead_sec);
 //! ```
 
 use egui::{
@@ -889,6 +906,113 @@ pub fn loopback_pair(url: &str) -> (LoopbackTransport, LoopbackTransport) {
     (make(), make())
 }
 
+// -- Loopback room URLs (T998): sanitized room ids --------------------
+//
+// A room id is the segment after `loopback://rooms/`; it doubles as
+// the in-memory bus key, so canonicalising it here means differently
+// spelled raw ids that filter to the same string (e.g. `"My Room"`
+// and `"myroom"`) deliberately land in the same room. The rules are
+// scheme-agnostic (`sanitize_room_id` knows nothing about
+// `loopback://`) so a future websocket `.../rooms/{id}` URL (T922
+// parity) can reuse the sanitiser; only the parser below is
+// loopback-specific today.
+
+/// URL prefix every loopback room URL starts with.
+pub const LOOPBACK_ROOM_URL_PREFIX: &str = "loopback://rooms/";
+
+/// Room id used when sanitizing leaves nothing (see
+/// [`sanitize_room_id`]).
+pub const DEFAULT_ROOM_ID: &str = "default-room";
+
+/// Raw filter behind [`sanitize_room_id`]: trim, ASCII-lowercase,
+/// keep only `[a-z0-9_-]`. May return an empty string.
+fn filtered_room_id(room: &str) -> String {
+    room.trim()
+        .chars()
+        .filter_map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Canonical room id for `room`. Rules, in order:
+///
+/// 1. Trim surrounding whitespace.
+/// 2. ASCII-lowercase (`A`..=`Z` -> `a`..=`z`; non-ASCII chars are
+///    left as-is and so are dropped by the next step).
+/// 3. Keep only `[a-z0-9_-]`; every other char is dropped -- not
+///    replaced and not collapsed: interior spaces, `/` `\` `.`,
+///    punctuation, control and non-ASCII chars simply vanish
+///    (`"a/b c"` -> `"abc"`), while valid separators survive
+///    verbatim (`"a--b__c"` stays `"a--b__c"`).
+/// 4. If nothing remains, [`DEFAULT_ROOM_ID`] (`"default-room"`).
+///
+/// Total and idempotent: the result is never empty, and sanitizing
+/// an already-sanitized id (including the default) returns it
+/// unchanged. Pure.
+pub fn sanitize_room_id(room: &str) -> String {
+    let filtered = filtered_room_id(room);
+    if filtered.is_empty() {
+        DEFAULT_ROOM_ID.to_string()
+    } else {
+        filtered
+    }
+}
+
+/// Loopback URL for `room`: `loopback://rooms/{sanitized}` (see
+/// [`sanitize_room_id`]; a blank/invalid-only room maps to the
+/// default room, so the result is never a blank URL). Connecting a
+/// [`LoopbackTransport`] to this URL joins that room. Pure.
+pub fn loopback_room_url(room: &str) -> String {
+    format!("{}{}", LOOPBACK_ROOM_URL_PREFIX, sanitize_room_id(room))
+}
+
+/// Room id carried by a loopback room URL, if `url` is one.
+///
+/// The URL is trimmed first, then must start with the exact,
+/// case-sensitive [`LOOPBACK_ROOM_URL_PREFIX`] (trailing slash
+/// included). The remainder is filtered with the same rules as
+/// [`sanitize_room_id`] but *without* the default fallback: if
+/// nothing survives filtering the result is `None`, so a hand-typed
+/// `loopback://rooms/` (or `.../é☃`) parses to `None` rather than
+/// silently joining the default room -- while
+/// `loopback_room_url("!!!")`, which builds the default-room URL,
+/// round-trips to `Some("default-room")`. Extra path/query chars in
+/// the remainder are filtered like any other invalid char
+/// (`.../rooms/a/b c` -> `Some("abc")`).
+///
+/// No other scheme/shape is accepted today (`wss://...`,
+/// `loopback://room/...`, `loopback://rooms` without the slash all
+/// yield `None`); a future websocket URL parser can share
+/// [`sanitize_room_id`] behind its own prefix. Pure.
+pub fn room_id_from_url(url: &str) -> Option<String> {
+    let remainder = url.trim().strip_prefix(LOOPBACK_ROOM_URL_PREFIX)?;
+    let filtered = filtered_room_id(remainder);
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
+/// Already-connected loopback session for `room` (see
+/// [`CollabSession::loopback_session`], which this forwards to):
+/// builds the URL with [`loopback_room_url`], constructs a fresh
+/// [`LoopbackTransport`] -- so the transport type is guaranteed,
+/// unlike connecting a pre-built session of unknown preset -- and
+/// connects it. No self participant is added; add one to
+/// `state` and announce it with
+/// [`CollabSession::sync_from_state`] /
+/// [`CollabSession::sync_from_state_with_playhead`].
+pub fn loopback_session(room: &str) -> CollabSession {
+    CollabSession::loopback_session(room)
+}
+
 // -- WebSocketTransport: the honest stub for real servers -----------
 
 /// Stub [`CollabTransport`] for real (network) servers: there is no
@@ -1096,6 +1220,14 @@ impl SmoothedPlayheads {
 ///   remote participants/playheads from the state (the local
 ///   participant and server URL are kept, per
 ///   [`PresenceState::disconnect`]).
+/// * Rooms can be addressed by raw room id (T998):
+///   [`Self::loopback_session`] builds an already-connected
+///   loopback session for a room, and
+///   [`Self::connect_loopback_room`] connects an existing
+///   loopback-backed session by room id (see [`sanitize_room_id`]
+///   for the id rules). The transport is preset at construction
+///   (`Box<dyn CollabTransport>`, no downcast), so only the
+///   factory guarantees a [`LoopbackTransport`].
 ///
 /// The default session ([`CollabSession::websocket_stub`] /
 /// `CollabSession::default()`) uses [`WebSocketTransport`], so an
@@ -1145,6 +1277,33 @@ impl CollabSession {
             Box::new(LoopbackTransport::new()),
             PresenceState::with_server_url(Some(url)),
         )
+    }
+
+    /// Already-connected session for the loopback room named by
+    /// raw room id `room` (sanitized via [`loopback_room_url`];
+    /// blank/invalid-only -> the default room). This is the
+    /// factory form of [`Self::connect_loopback_room`]: it
+    /// constructs the [`LoopbackTransport`] itself, so the
+    /// transport type is guaranteed -- a pre-built session's
+    /// transport is preset at construction and cannot be
+    /// downcast/replaced here.
+    ///
+    /// The returned session is connected (`state.connected` and
+    /// `state.server_url` already mirror the room URL), but no
+    /// self participant is added (the factory knows no name):
+    /// add one via `state.add_participant(...)`, then announce
+    /// it with [`Self::sync_from_state`] /
+    /// [`Self::sync_from_state_with_playhead`]. Equivalent to
+    /// the free [`loopback_session`].
+    pub fn loopback_session(room: &str) -> Self {
+        let url = loopback_room_url(room);
+        let mut session = Self::from_transport(LoopbackTransport::new());
+        // `loopback_room_url` is never blank and a
+        // `LoopbackTransport` accepts any non-blank URL, so this
+        // connect cannot fail; the result is still consumed
+        // rather than unwrapped so no panic path exists.
+        let _ = session.connect(&url);
+        session
     }
 
     /// Session on the [`WebSocketTransport`] stub: every connect
@@ -1201,6 +1360,29 @@ impl CollabSession {
             self.state.error = Some(CLOUD_NOT_CONFIGURED.to_string());
             return Err(CollabError::NotConfigured);
         };
+        self.connect(&url)
+    }
+
+    /// Connect to the loopback room named by raw room id `room`:
+    /// builds the URL via [`loopback_room_url`] (sanitized;
+    /// blank/invalid-only -> the default room) and delegates to
+    /// [`Self::connect`].
+    ///
+    /// The transport cannot be swapped or downcast (it is a
+    /// preset `Box<dyn CollabTransport>`), so this only succeeds
+    /// on a loopback-backed session -- one built via
+    /// [`Self::loopback_session`], [`Self::loopback`], or
+    /// `Self::from_transport(loopback_pair(..))`. On the
+    /// [`WebSocketTransport`] stub (e.g. [`Self::websocket_stub`]
+    /// / `default()`) it fails honestly with
+    /// [`CollabError::NotConfigured`] and mirrors that into the
+    /// state exactly like [`Self::connect`]; use
+    /// [`Self::loopback_session`] when a loopback transport must
+    /// be guaranteed. Reconnecting to the room this session is
+    /// already in is the idempotent `Ok(())` of
+    /// [`CollabTransport::connect`] on [`LoopbackTransport`].
+    pub fn connect_loopback_room(&mut self, room: &str) -> Result<(), CollabError> {
+        let url = loopback_room_url(room);
         self.connect(&url)
     }
 
@@ -2391,6 +2573,221 @@ mod tests {
             session.state.self_participant().map(|p| p.name.as_str()),
             Some("Ada Lovelace"),
             "disconnect keeps the local participant"
+        );
+    }
+
+    // -- loopback room URLs (T998) ---------------------------------------------
+
+    #[test]
+    fn sanitize_room_id_table_and_loopback_room_url() {
+        assert_eq!(LOOPBACK_ROOM_URL_PREFIX, "loopback://rooms/");
+        assert_eq!(DEFAULT_ROOM_ID, "default-room");
+
+        // (raw, sanitized): trim + ASCII-lowercase, keep only
+        // `[a-z0-9_-]` and drop (not replace/collapse) the rest.
+        let cases: [(&str, &str); 12] = [
+            ("my-room_1", "my-room_1"),
+            ("  My Room  ", "myroom"),
+            ("Project/Room:One!", "projectroomone"),
+            ("ABC-DEF_123", "abc-def_123"),
+            ("café☃Room", "cafroom"),
+            ("a/b\\c.d e", "abcde"),
+            // Valid separators survive verbatim: no collapsing.
+            ("a--b__c", "a--b__c"),
+            ("___---", "___---"),
+            // Blank-after-filtering falls back to the default room.
+            ("", DEFAULT_ROOM_ID),
+            ("   ", DEFAULT_ROOM_ID),
+            ("/// !!!", DEFAULT_ROOM_ID),
+            ("é☃", DEFAULT_ROOM_ID),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(sanitize_room_id(raw), expected, "raw={raw:?}");
+            assert_eq!(
+                loopback_room_url(raw),
+                format!("{}{}", LOOPBACK_ROOM_URL_PREFIX, expected),
+                "raw={raw:?}"
+            );
+            assert_eq!(
+                sanitize_room_id(expected),
+                expected,
+                "sanitizing is idempotent for {expected:?}"
+            );
+        }
+        assert_eq!(loopback_room_url("My Room"), "loopback://rooms/myroom");
+        assert_eq!(loopback_room_url(""), "loopback://rooms/default-room");
+    }
+
+    #[test]
+    fn room_id_from_url_roundtrip_and_rejects() {
+        // Building then parsing round-trips through the sanitiser,
+        // including the default-room fallback for blank input.
+        for raw in ["My Room", "abc-1_2", "", "!!!", "café/1", "  padded  "] {
+            assert_eq!(
+                room_id_from_url(&loopback_room_url(raw)),
+                Some(sanitize_room_id(raw)),
+                "raw={raw:?}"
+            );
+        }
+
+        assert_eq!(
+            room_id_from_url("loopback://rooms/ABC-1_2"),
+            Some("abc-1_2".to_string())
+        );
+        assert_eq!(
+            room_id_from_url("  loopback://rooms/abc  "),
+            Some("abc".to_string())
+        );
+        assert_eq!(
+            room_id_from_url("loopback://rooms/default-room"),
+            Some(DEFAULT_ROOM_ID.to_string())
+        );
+        // Remainder chars are filtered like any invalid room char.
+        assert_eq!(
+            room_id_from_url("loopback://rooms/a/b c"),
+            Some("abc".to_string())
+        );
+
+        // Exact prefix only, and a remainder that filters to empty
+        // is `None` (no default-room fallback in the parser).
+        for url in [
+            "",
+            "loopback://rooms/",
+            "loopback://rooms/   ",
+            "loopback://rooms/é☃",
+            "loopback://rooms",
+            "loopback://roomsabc",
+            "loopback://room/abc",
+            "LOOPBACK://rooms/abc",
+            "wss://collab.example.test/rooms/abc",
+            "https://collab.example.test/rooms/abc",
+        ] {
+            assert_eq!(room_id_from_url(url), None, "url={url:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_session_factory_connects_and_syncs_presence() {
+        // Free factory for one peer, associated factory for the
+        // other; the two differently-spelled raw ids sanitize to
+        // the same room, so they meet on the same bus.
+        let mut a = loopback_session("T998 Factory Sync!");
+        let mut b = CollabSession::loopback_session("t998factorysyncroom");
+        let expected_url = "loopback://rooms/t998factorysyncroom";
+
+        // The factory connects immediately (loopback transport
+        // guaranteed) and mirrors the room URL + connected flag.
+        assert!(a.is_connected() && a.state.connected);
+        assert!(b.is_connected() && b.state.connected);
+        assert_eq!(a.state.server_url.as_deref(), Some(expected_url));
+        assert_eq!(b.state.server_url.as_deref(), Some(expected_url));
+        assert_eq!(
+            room_id_from_url(a.state.server_url.as_deref().expect("factory sets URL")),
+            Some("t998factorysyncroom".to_string())
+        );
+
+        // No self participant yet: announce explicitly (mirror of
+        // the T718 session test's sync/pump pattern).
+        a.state
+            .add_participant(Participant::with_default_color("Ada Lovelace", true));
+        a.set_local_playhead_sec(7.5);
+        b.state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        a.sync_from_state();
+        b.sync_from_state();
+
+        let ada_color = default_color_for_name("Ada Lovelace");
+        let grace_color = default_color_for_name("Grace Hopper");
+        assert_eq!(
+            b.pump(),
+            vec![
+                joined("Ada Lovelace", ada_color),
+                CollabEvent::PresenceUpdated(presence("Ada Lovelace", ada_color, 7.5)),
+            ]
+        );
+        assert_eq!(
+            a.pump(),
+            vec![
+                joined("Grace Hopper", grace_color),
+                CollabEvent::PresenceUpdated(presence("Grace Hopper", grace_color, 0.0)),
+            ]
+        );
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(7.5));
+        assert_eq!(a.peer_playhead_sec("Grace Hopper"), Some(0.0));
+        assert_eq!(a.state.participants.len(), 2);
+        assert_eq!(b.state.participants.len(), 2);
+
+        // Later presence updates in place, like the T718 flow.
+        a.sync_from_state_with_playhead(9.0);
+        assert_eq!(
+            b.pump(),
+            vec![CollabEvent::PresenceUpdated(presence(
+                "Ada Lovelace",
+                ada_color,
+                9.0
+            ))]
+        );
+        assert_eq!(b.peer_playhead_sec("Ada Lovelace"), Some(9.0));
+        assert_eq!(b.state.participants.len(), 2);
+
+        a.disconnect();
+        b.disconnect();
+        assert!(!a.is_connected() && !b.is_connected());
+    }
+
+    #[test]
+    fn connect_loopback_room_by_room_id_and_stub_failure() {
+        // On a loopback-backed session (preset transport, not yet
+        // connected) the raw room id is sanitized into the URL.
+        let mut session = CollabSession::loopback("loopback://t998-preset-before-room");
+        assert!(!session.is_connected());
+        assert_eq!(session.connect_loopback_room("  My Room  "), Ok(()));
+        assert!(session.is_connected() && session.state.connected);
+        assert_eq!(
+            session.state.server_url.as_deref(),
+            Some("loopback://rooms/myroom")
+        );
+        assert_eq!(
+            room_id_from_url(session.state.server_url.as_deref().expect("room URL set")),
+            Some("myroom".to_string())
+        );
+        session.disconnect();
+
+        // A blank/invalid-only room is the default room, not an
+        // error, on a loopback transport.
+        let mut blank = CollabSession::loopback("loopback://t998-blank-room-preset");
+        assert_eq!(blank.connect_loopback_room(" /// "), Ok(()));
+        assert_eq!(
+            blank.state.server_url.as_deref(),
+            Some("loopback://rooms/default-room")
+        );
+        blank.disconnect();
+
+        // Factory-made session: reconnecting to its own room by
+        // raw id is idempotent.
+        let mut made = loopback_session("T998 Connect Idempotent!");
+        assert!(made.is_connected());
+        assert_eq!(made.connect_loopback_room("T998 Connect Idempotent!"), Ok(()));
+        assert!(made.is_connected());
+        assert_eq!(
+            made.state.server_url.as_deref(),
+            Some("loopback://rooms/t998connectidempotent")
+        );
+        made.disconnect();
+
+        // The transport is preset and cannot be downcast/swapped:
+        // on the websocket stub the same call fails honestly and
+        // mirrors the attempted URL + cloud error, like `connect`.
+        let mut stub = CollabSession::websocket_stub();
+        assert_eq!(
+            stub.connect_loopback_room("My Room"),
+            Err(CollabError::NotConfigured)
+        );
+        assert!(!stub.is_connected() && !stub.state.connected);
+        assert_eq!(stub.state.error.as_deref(), Some(CLOUD_NOT_CONFIGURED));
+        assert_eq!(
+            stub.state.server_url.as_deref(),
+            Some("loopback://rooms/myroom")
         );
     }
 

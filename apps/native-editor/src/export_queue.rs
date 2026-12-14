@@ -13,7 +13,14 @@
 //!
 //! Runners claim the first queued job (state -> `Running`), execute it on
 //! one background thread, and write the result back
-//! (`Running` -> `Done` / `Failed`, or `Cancelled`; see below). Two forms:
+//! (`Running` -> `Done` / `Failed`, or `Cancelled`; see below). Claims are
+//! single-flight at queue level (T973): while any job is `Running`, every
+//! `run_next_in_background*` entry point refuses to claim and returns
+//! `None` without changing any state, so N calls can never spawn N
+//! concurrent ffmpeg encodes. The check lives inside the shared claim
+//! helper under the caller's queue lock (see
+//! [`has_running_job`] / [`running_job_id`]), so check-and-flip is atomic
+//! against concurrent claims. Two forms:
 //!
 //! - [`run_next_in_background`]: the original injected-closure runner,
 //!   `FnOnce(ExportSettings) -> Result<PathBuf, String>`, kept for callers
@@ -264,6 +271,24 @@ impl ExportQueue {
             .find(|job| matches!(job.state, JobState::Queued))
     }
 
+    /// The first [`JobState::Running`] job in queue order, if any: the
+    /// job currently holding the single flight slot (see the claim
+    /// guard on `claim_next_queued`). Snapshot only -- concurrent
+    /// callers must not treat a `None` here as a reservation; the
+    /// authoritative check is the one the claim makes under the lock.
+    pub fn running_job_id(&self) -> Option<ExportJobId> {
+        self.jobs
+            .iter()
+            .find(|job| matches!(job.state, JobState::Running { .. }))
+            .map(|job| job.id)
+    }
+
+    /// Whether any job is [`JobState::Running`] (see
+    /// [`ExportQueue::running_job_id`]).
+    pub fn has_running_job(&self) -> bool {
+        self.running_job_id().is_some()
+    }
+
     /// Update a running job's progress fraction, clamped to `0.0..=1.0`
     /// (a non-finite value becomes `0.0`, as in `waveform.rs`).
     ///
@@ -306,7 +331,21 @@ impl ExportQueue {
     /// `Running{progress01: 0.0}` and return its id and a cloned
     /// [`ExportSettings`] (the thread must not hold the lock while the
     /// runner executes, hence the clone).
+    ///
+    /// Single-flight guard (T973): refuses with `None` -- without
+    /// claiming or changing any state -- when another job is already
+    /// `Running`. Every `run_next_in_background*` caller invokes this
+    /// while holding the queue lock (`lock_queue`), so the
+    /// has-running check and the `Queued -> Running` flip below happen
+    /// under that same lock hold: two concurrent claims serialize on
+    /// the lock and the second necessarily observes the first's
+    /// `Running` state. This shared helper is the one guard point for
+    /// the injected-closure runner, the [`ExportRunner`] runner, and
+    /// (via the closure runner) the no-provider default runner alike.
     fn claim_next_queued(&mut self) -> Option<(ExportJobId, ExportSettings)> {
+        if self.has_running_job() {
+            return None;
+        }
         let job = self
             .jobs
             .iter_mut()
@@ -358,6 +397,25 @@ impl ExportQueue {
             job.state = JobState::Queued;
         }
     }
+}
+
+/// Whether any job in `queue` is [`JobState::Running`].
+///
+/// Free-function form of [`ExportQueue::has_running_job`] for callers
+/// holding a plain `&ExportQueue`. This is a snapshot query only: the
+/// authoritative single-flight decision is made inside the claim,
+/// under the queue lock, so a `false` here followed by a separate
+/// `run_next_in_background*` call is not a race-free reservation (the
+/// claim re-checks under the same lock hold and returns `None` if a
+/// job started running in between).
+pub fn has_running_job(queue: &ExportQueue) -> bool {
+    queue.has_running_job()
+}
+
+/// The id of the first [`JobState::Running`] job in `queue`, if any
+/// (see [`has_running_job`] for the snapshot caveat).
+pub fn running_job_id(queue: &ExportQueue) -> Option<ExportJobId> {
+    queue.running_job_id()
 }
 
 /// Clamp a progress fraction to `0.0..=1.0`; non-finite becomes `0.0`.
@@ -694,9 +752,11 @@ pub fn load_queue_from_path(path: impl AsRef<Path>) -> Result<ExportQueue, Strin
 ///
 /// The claim happens synchronously on the calling thread: the first
 /// [`JobState::Queued`] job is marked `Running{progress01: 0.0}` before
-/// this returns, so a second call made immediately afterwards claims the
-/// *next* queued job, and callers can render the `Running` state without
-/// racing the new thread. The spawned thread then calls
+/// this returns, so callers can render the `Running` state without
+/// racing the new thread. Claims are single-flight: while a job is
+/// `Running` (including one claimed by an earlier call whose thread is
+/// still executing), a further call returns `None` without claiming or
+/// changing any state -- see `claim_next_queued`. The spawned thread then calls
 /// `runner(settings)` (with the lock released) and writes the result back
 /// under the lock: `Ok(path)` -> [`JobState::Done`], `Err(error)` ->
 /// [`JobState::Failed`], discarded entirely if the job was cancelled (or
@@ -705,8 +765,10 @@ pub fn load_queue_from_path(path: impl AsRef<Path>) -> Result<ExportQueue, Strin
 /// The returned handle joins the thread and yields the claimed job's id.
 ///
 /// Returns `None` -- dropping `runner` uncalled -- when no job is queued,
-/// or when the OS refuses to spawn the thread (in which case the claimed
-/// job is restored to `Queued` for a later retry).
+/// when a job is already [`JobState::Running`] (single-flight refusal:
+/// nothing is claimed and no state changes), or when the OS refuses to
+/// spawn the thread (in which case the claimed job is restored to
+/// `Queued` for a later retry).
 ///
 /// `runner` must not panic: a panic unwinds the thread past the
 /// write-back, leaving the job stuck in `Running` (the handle's `join`
@@ -1299,6 +1361,11 @@ pub fn cancel_export(
 /// (named message, e.g. [`EXPORT_CANCELLED_ERROR`] is never recorded as
 /// `Failed`) / `Cancelled` when `runner`'s flag stopped the encode.
 /// The returned handle yields the claimed job's id.
+///
+/// Single-flight (T973): returns `None` -- dropping `frame_provider`
+/// uncalled and spawning no ffmpeg -- when a job is already
+/// [`JobState::Running`], without claiming or changing any state. The
+/// check happens inside the shared claim, under the queue lock.
 pub fn run_next_in_background_with_runner<F>(
     queue: Arc<Mutex<ExportQueue>>,
     runner: Arc<ExportRunner>,
@@ -1354,6 +1421,12 @@ where
 /// [`run_next_in_background_with_runner`] (via the export dialog) when
 /// frames can be supplied; kept separate so tests/callers never
 /// silently fall back to the no-provider path.
+///
+/// The single-flight guard applies here too, uniformly at the shared
+/// claim this delegates through: while a job is [`JobState::Running`]
+/// this returns `None` without claiming (so the queued job is neither
+/// failed pre-spawn nor otherwise touched), exactly like the other
+/// `run_next_in_background*` entry points.
 pub fn run_next_in_background_default(
     queue: Arc<Mutex<ExportQueue>>,
 ) -> Option<JoinHandle<ExportJobId>> {
@@ -1616,6 +1689,140 @@ mod tests {
 
         assert!(handle.is_none());
         assert!(!called.load(Ordering::SeqCst), "runner was dropped uncalled");
+    }
+
+    #[test]
+    fn has_running_job_and_running_job_id_find_first_running_job() {
+        let mut queue = ExportQueue::new();
+        assert!(!has_running_job(&queue));
+        assert_eq!(running_job_id(&queue), None);
+        assert!(!queue.has_running_job());
+        assert_eq!(queue.running_job_id(), None);
+
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        queue.jobs[1].state = JobState::Running { progress01: 0.6 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+
+        assert!(has_running_job(&queue));
+        assert_eq!(running_job_id(&queue), Some(running));
+        assert!(queue.has_running_job());
+        assert_eq!(queue.running_job_id(), Some(running));
+        let _ = queued;
+        let _ = done;
+
+        assert!(queue.cancel(running));
+        assert!(!has_running_job(&queue), "cancelled job no longer runs");
+        assert_eq!(running_job_id(&queue), None);
+    }
+
+    #[test]
+    fn run_next_refuses_second_claim_while_first_is_running_then_claims_after() {
+        // Single-flight (T973): a real claim in flight blocks every
+        // further claim; once it finishes, claiming resumes as before.
+        let mut queue = ExportQueue::new();
+        let first = queue.enqueue(settings("render/first.mp4"), "First");
+        let second = queue.enqueue(settings("render/second.mp4"), "Second");
+        let queue = shared(queue);
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = run_next_in_background(Arc::clone(&queue), move |settings| {
+            let _ = release_rx.recv();
+            Ok(settings.output_path.clone())
+        })
+        .expect("first job claimed");
+        assert_eq!(state_of(&queue, first), JobState::Running { progress01: 0.0 });
+        assert_eq!(running_job_id(&lock(&queue)), Some(first));
+        assert!(has_running_job(&lock(&queue)));
+
+        // Second call while the first is Running: refuses, runner
+        // dropped uncalled, and nothing changes state.
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_runner = Arc::clone(&called);
+        let refused = run_next_in_background(Arc::clone(&queue), move |_settings| {
+            called_by_runner.store(true, Ordering::SeqCst);
+            Err("must not run".to_string())
+        });
+        assert!(refused.is_none(), "single-flight: no second claim while running");
+        assert!(!called.load(Ordering::SeqCst), "refused runner dropped uncalled");
+        assert_eq!(state_of(&queue, first), JobState::Running { progress01: 0.0 });
+        assert_eq!(state_of(&queue, second), JobState::Queued);
+
+        release_tx.send(()).expect("runner is waiting");
+        assert_eq!(handle.join().expect("runner thread"), first);
+        assert_eq!(
+            state_of(&queue, first),
+            JobState::Done {
+                path: PathBuf::from("render/first.mp4")
+            }
+        );
+        assert!(!has_running_job(&lock(&queue)));
+
+        // No running job anymore: claims as before.
+        let handle = run_next_in_background(Arc::clone(&queue), |settings| {
+            Ok(settings.output_path.clone())
+        })
+        .expect("second job claimed once nothing is running");
+        assert_eq!(handle.join().expect("runner thread"), second);
+        assert_eq!(
+            state_of(&queue, second),
+            JobState::Done {
+                path: PathBuf::from("render/second.mp4")
+            }
+        );
+    }
+
+    #[test]
+    fn run_next_with_runner_and_default_refuse_while_a_job_is_running() {
+        // A pre-existing Running job (as after a claim whose thread is
+        // still encoding) refuses both the real-runner and default
+        // entry points without touching the queued job.
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/running.mp4"), "Running");
+        let queued = queue.enqueue(settings("render/queued.mp4"), "Queued");
+        queue.jobs[0].state = JobState::Running { progress01: 0.5 };
+        let queue = shared(queue);
+        assert_eq!(running_job_id(&lock(&queue)), Some(running));
+        assert!(has_running_job(&lock(&queue)));
+
+        let provider_called = Arc::new(AtomicBool::new(false));
+        let provider_calls = Arc::clone(&provider_called);
+        let runner = Arc::new(ExportRunner::new(ExportRunnerConfig::new(2, 1.0)));
+        let refused = run_next_in_background_with_runner(
+            Arc::clone(&queue),
+            runner,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        );
+        assert!(refused.is_none(), "with_runner must refuse while running");
+        assert!(!provider_called.load(Ordering::SeqCst), "provider dropped uncalled");
+        assert_eq!(
+            state_of(&queue, running),
+            JobState::Running { progress01: 0.5 }
+        );
+        assert_eq!(state_of(&queue, queued), JobState::Queued);
+
+        // The default (no-provider) path shares the claim guard: it
+        // must refuse rather than claim-and-fail the queued job.
+        let refused_default = run_next_in_background_default(Arc::clone(&queue));
+        assert!(
+            refused_default.is_none(),
+            "default runner must refuse while running"
+        );
+        assert_eq!(
+            state_of(&queue, running),
+            JobState::Running { progress01: 0.5 }
+        );
+        assert_eq!(
+            state_of(&queue, queued),
+            JobState::Queued,
+            "refused default call must not fail the queued job pre-spawn"
+        );
     }
 
     #[test]

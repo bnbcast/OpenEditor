@@ -17,6 +17,17 @@
 //! and `playback.rs` (line 371): same semantics, with the hard-coded
 //! 1600-byte budget generalised to the `max_bytes` parameter.
 //!
+//! [`FfmpegFailure`] / [`classify_ffmpeg_stderr`] (T961) are the pure
+//! stderr classifier and §5.3 message templates of
+//! `FFMPEG-ERROR-TAXONOMY` (§0, §4, §5.3, §6) -- the same kind of pure
+//! text logic as the helpers above.
+//!
+//! [`ellipsize_middle`] / [`ellipsize_path`] (T1012) are the canonical
+//! home of the middle-truncation display helper ported from
+//! `export_dialog::ellipsize_middle` in the native shell, for reuse by
+//! shells. The native copy stays until the integrator migrates its
+//! callers -- avoids breakage in this change, same pattern as above.
+//!
 //! ONLY pure text/env-getter logic here: no process spawn, no I/O beyond
 //! the caller's injected env getter ([`find_program_from_env`] wraps
 //! `std::env::var`).
@@ -131,6 +142,271 @@ pub fn stderr_tail(text: &str, max_bytes: usize) -> String {
     }
     let tail = &text[start..];
     tail.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Middle-truncate `text` for display to at most `max_chars` characters,
+/// keeping both ends (T1012): the canonical home of the helper ported
+/// from `export_dialog::ellipsize_middle` in the native shell, for
+/// reuse by shells. The native copy stays until the integrator
+/// migrates its callers -- avoids breakage in this change.
+///
+/// A string of length `<= max_chars` is returned unchanged; a longer
+/// string becomes `head + '…' + tail` with exactly `max_chars`
+/// characters (the single-char ellipsis `…` counts as one). The
+/// kept-character budget (`max_chars - 1`) is split tail-biased --
+/// head gets `budget / 2`, tail gets the remainder -- so an odd budget
+/// gives the extra character to the tail: for a path the suffix (file
+/// name and extension) is the most identifying part. Degenerate
+/// budgets: `max_chars == 0` yields `""`, `1` yields `"…"`, `2` yields
+/// `"…"` plus the last character, `3` yields first char + `"…"` + last
+/// char (when the text is longer than the budget). Length is measured
+/// in Unicode scalar values (`char`s), not bytes or pixels, and a
+/// multi-byte character is never split. Display only: callers
+/// keep/store the full string and offer it alongside, such as on hover.
+pub fn ellipsize_middle(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    let budget = max_chars - 1;
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let mut out = String::new();
+    out.extend(text.chars().take(head_len));
+    out.push('…');
+    out.extend(text.chars().skip(char_count - tail_len));
+    out
+}
+
+/// Middle-truncate `path` for display; see [`ellipsize_middle`] for the
+/// exact semantics (T1012). This path-named wrapper simply delegates,
+/// so call sites that ellipsise a path read naturally while sharing
+/// the one implementation.
+pub fn ellipsize_path(path: &str, max_chars: usize) -> String {
+    ellipsize_middle(path, max_chars)
+}
+
+/// Coarse, closed classification of an ffmpeg-family failure (T961;
+/// design spec `FFMPEG-ERROR-TAXONOMY` §0/§4/§5.3).
+///
+/// Unit variants only: no extracted path/encoder payloads -- the
+/// caller already knows what it passed to ffmpeg. `Other` is a
+/// first-class outcome for unrecognised stderr, not a classifier
+/// failure: it must degrade to showing the raw tail, never to a
+/// wrong confident message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FfmpegFailure {
+    /// The ffmpeg-family program itself was not found: shell text
+    /// (`command not found`, program-line `No such file`, ...), or
+    /// the empty-stderr + exit 127 tie-break. Direct `Command::spawn`
+    /// `io::ErrorKind::NotFound` failures are mapped by callers
+    /// directly, without calling [`classify_ffmpeg_stderr`].
+    MissingBinary,
+    /// The input was not found, or could not be opened.
+    InputNotFound,
+    /// The input named a protocol ffmpeg must not (or cannot) open
+    /// (`Protocol ... not found` after `-protocol_whitelist`).
+    UnsupportedProtocol,
+    /// The input appears damaged or in an unsupported format.
+    CorruptInput,
+    /// Access was denied (input or output -- the classifier is
+    /// stderr-only and has no path context to tell them apart).
+    PermissionDenied,
+    /// The encoder this run needs is not available on this system.
+    EncoderUnavailable,
+    /// No room left on the output/target filesystem.
+    OutOfSpace,
+    /// Anything else: empty/whitespace stderr, a successful probe's
+    /// stderr, bare `Invalid argument`, unknown-option errors, ...
+    Other,
+}
+
+/// Classify an ffmpeg-family failure from its captured stderr tail:
+/// a pure, ordered, case-insensitive substring scan (T961, spec §4).
+///
+/// Precondition: callers invoke this **only on a failure path**
+/// (non-success exit, or -- probe only -- every candidate failed).
+/// There is no success variant: feeding it a successful probe's
+/// stderr correctly yields [`FfmpegFailure::Other`] (vector V17),
+/// which is why the precondition matters.
+///
+/// Matching: one ASCII-lowercased copy of `stderr` is scanned (the
+/// only allocation; callers pass an already-bounded tail such as
+/// [`stderr_tail`]'s). Rows are tried in spec §4.2 order (1
+/// `MissingBinary` .. 7 `CorruptInput`) and the first hit anywhere
+/// wins -- precedence is by row, not by line position. Rows marked
+/// `+` in the spec table are line-scoped: both tokens must appear
+/// on the **same line**, so e.g. an `ffmpeg` banner line cannot
+/// steal a missing-input line, and a `corrupt-` filename cannot
+/// become [`FfmpegFailure::CorruptInput`] (no row keys on bare
+/// `corrupt`).
+///
+/// `exit_code` is a tie-breaker only, never a shortcut to a named
+/// class (§4.1.4): whitespace-empty stderr with `Some(127)` (the
+/// shell "command not found" convention) yields `MissingBinary`;
+/// every other no-hit case -- `None`, `Some(0)`, `Some(1)`,
+/// `Some(127)` with non-empty unmatched text, ... -- yields
+/// [`FfmpegFailure::Other`]. (ffmpeg exits 1 for almost every
+/// failure, and for a successful `ffprobe`-style probe, so the code
+/// carries no class information in-process.)
+pub fn classify_ffmpeg_stderr(stderr: &str, exit_code: Option<i32>) -> FfmpegFailure {
+    let lower = stderr.to_ascii_lowercase();
+    let has = |pattern: &str| lower.contains(pattern);
+    let same_line = |first: &str, second: &str| {
+        lower
+            .lines()
+            .any(|line| line.contains(first) && line.contains(second))
+    };
+
+    // Row 1 -- MissingBinary (shell-mediated spawns only; see enum doc).
+    let program_line_no_such_file = lower.lines().any(|line| {
+        line.contains("no such file")
+            && (line.contains("ffmpeg")
+                || line.contains("ffprobe")
+                || line.contains("ffplay"))
+    });
+    if has("command not found")
+        || has("is not recognized as an internal")
+        || has("cannot find the file specified")
+        || program_line_no_such_file
+    {
+        return FfmpegFailure::MissingBinary;
+    }
+
+    // Row 2 -- UnsupportedProtocol (post-whitelist, §3.3).
+    if has("protocol not found")
+        || has("unsupported protocol")
+        || has("unknown protocol")
+        || same_line("protocol \"", "not found")
+    {
+        return FfmpegFailure::UnsupportedProtocol;
+    }
+
+    // Row 3 -- EncoderUnavailable (every alternative needs the
+    // `encoder` token, or the `libcuda` load phrase).
+    if has("unknown encoder")
+        || has("failed to open encoder")
+        || has("could not find encoder")
+        || has("cannot load libcuda")
+        || same_line("encoder", "not found")
+    {
+        return FfmpegFailure::EncoderUnavailable;
+    }
+
+    // Row 4 -- OutOfSpace.
+    if has("no space left on device") || has("enospc") || has("disk quota exceeded") {
+        return FfmpegFailure::OutOfSpace;
+    }
+
+    // Row 5 -- PermissionDenied.
+    if has("permission denied")
+        || has("access is denied")
+        || has("operation not permitted")
+        || has("read-only file system")
+        || has("eacces")
+        || has("eperm")
+    {
+        return FfmpegFailure::PermissionDenied;
+    }
+
+    // Row 6 -- InputNotFound (before CorruptInput, so a `corrupt-*.mp4`
+    // filename in a missing-file line cannot flip the class).
+    if has("no such file or directory")
+        || has("failed to open input")
+        || has("error opening input")
+        || has("impossible to open")
+        || has("does not exist")
+    {
+        return FfmpegFailure::InputNotFound;
+    }
+
+    // Row 7 -- CorruptInput: the broadest phrases, last named row.
+    if has("invalid data found")
+        || has("moov atom not found")
+        || has("may be corrupted")
+        || has("invalid data")
+    {
+        return FfmpegFailure::CorruptInput;
+    }
+
+    // Row 8 / §4.1.4 tie-break: empty (or whitespace-only) stderr
+    // plus the shell 127 convention is MissingBinary; every other
+    // no-hit case is Other. Empty stderr with a non-zero exit, None,
+    // or 0 therefore all yield Other.
+    if stderr.trim().is_empty() && exit_code == Some(127) {
+        return FfmpegFailure::MissingBinary;
+    }
+    FfmpegFailure::Other
+}
+
+impl FfmpegFailure {
+    /// One-line friendly message for `self`, using the spec §5.3
+    /// templates verbatim (`{path}` = `path_hint`, when given).
+    ///
+    /// `path_hint` is trimmed and inserted verbatim -- it is **not**
+    /// ellipsised here: callers ellipsise for one-line channels
+    /// (e.g. `status_line`) with their existing helper, while
+    /// wrapping surfaces may show it whole and keep the raw stderr
+    /// tail beside this message (§5.3 channel rule). `Some` holding
+    /// only whitespace counts as `None`. `MissingBinary` and
+    /// `EncoderUnavailable` ignore the path (same text either way).
+    pub fn user_message(&self, path_hint: Option<&str>) -> String {
+        let path = path_hint.map(str::trim).filter(|p| !p.is_empty());
+        match *self {
+            FfmpegFailure::MissingBinary => {
+                "ffmpeg was not found. Install ffmpeg or set OPENREEL_FFMPEG to its location."
+                    .to_string()
+            }
+            FfmpegFailure::InputNotFound => match path {
+                Some(p) => format!("“{p}” was not found — it may have been moved or deleted."),
+                None => "The file was not found — it may have been moved or deleted.".to_string(),
+            },
+            FfmpegFailure::UnsupportedProtocol => match path {
+                Some(p) => format!("Could not open {p} — only local files are supported."),
+                None => "Could not open the file — only local files are supported.".to_string(),
+            },
+            FfmpegFailure::CorruptInput => match path {
+                Some(p) => format!(
+                    "Could not read {p} — the file appears damaged or in an unsupported format."
+                ),
+                None => {
+                    "Could not read the file — it appears damaged or in an unsupported format."
+                        .to_string()
+                }
+            },
+            FfmpegFailure::PermissionDenied => match path {
+                Some(p) => format!(
+                    "Could not access {p} — check it is not locked and that you have permission."
+                ),
+                None => {
+                    "Could not access the file — check it is not locked and that you have permission."
+                        .to_string()
+                }
+            },
+            FfmpegFailure::EncoderUnavailable => {
+                "The encoder this export needs is not available on this system. Try a different format or encoder setting."
+                    .to_string()
+            }
+            FfmpegFailure::OutOfSpace => match path {
+                Some(p) => format!(
+                    "Not enough free disk space to write {p}. Free up space or choose another location."
+                ),
+                None => {
+                    "Not enough free disk space. Free up space or choose another location."
+                        .to_string()
+                }
+            },
+            FfmpegFailure::Other => match path {
+                Some(p) => {
+                    format!("ffmpeg could not process {p}. See details for the technical message.")
+                }
+                None => "ffmpeg failed. See details for the technical message.".to_string(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,5 +606,306 @@ mod tests {
         assert_eq!(stderr_tail("anything", 0), "");
         assert_eq!(stderr_tail("", 0), "");
         assert_eq!(stderr_tail("éé", 0), "");
+    }
+
+    #[test]
+    fn classify_ffmpeg_stderr_spec_vectors_v1_to_v22() {
+        // T961 / spec §6: every vector transcribed (synthetic lines).
+        // V16 is two alternative inputs; V18b is the 127 tie-break.
+        let vectors: &[(&str, &str, Option<i32>, FfmpegFailure)] = &[
+            ("V1", "ffmpeg: command not found", Some(127), FfmpegFailure::MissingBinary),
+            (
+                "V2",
+                "/cache/ffmpeg-7.1: No such file or directory",
+                Some(127),
+                FfmpegFailure::MissingBinary,
+            ),
+            (
+                "V3",
+                "/media/clip one.mp4: No such file or directory",
+                Some(1),
+                FfmpegFailure::InputNotFound,
+            ),
+            (
+                "V4",
+                "[in#0 @ 0x1a2b] Error opening input: No such file or directory",
+                Some(1),
+                FfmpegFailure::InputNotFound,
+            ),
+            (
+                "V5",
+                "https://example.invalid/v.mp4: Protocol not found",
+                Some(1),
+                FfmpegFailure::UnsupportedProtocol,
+            ),
+            (
+                "V6",
+                "[tcp @ 0x55] Protocol \"rtmp\" not found",
+                Some(1),
+                FfmpegFailure::UnsupportedProtocol,
+            ),
+            ("V7", "Unknown encoder 'libx265'", Some(1), FfmpegFailure::EncoderUnavailable),
+            (
+                "V8",
+                "[h264_nvenc @ 0x55] Failed to open encoder\nCannot load libcuda.so.1",
+                Some(1),
+                FfmpegFailure::EncoderUnavailable,
+            ),
+            (
+                "V9",
+                "[out#0/mp4 @ 0x55] Error writing trailer: No space left on device",
+                Some(1),
+                FfmpegFailure::OutOfSpace,
+            ),
+            (
+                "V10",
+                "av_write_frame(): write failed: ENOSPC",
+                Some(1),
+                FfmpegFailure::OutOfSpace,
+            ),
+            (
+                "V11",
+                "C:\\out\\film.mp4: Permission denied",
+                Some(1),
+                FfmpegFailure::PermissionDenied,
+            ),
+            (
+                "V12",
+                "C:\\out\\film.mp4: Access is denied.",
+                Some(1),
+                FfmpegFailure::PermissionDenied,
+            ),
+            (
+                "V13",
+                "/media/clip.mp4: Invalid data found when processing input",
+                Some(1),
+                FfmpegFailure::CorruptInput,
+            ),
+            (
+                "V14",
+                "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x55] moov atom not found",
+                Some(1),
+                FfmpegFailure::CorruptInput,
+            ),
+            (
+                "V15",
+                "/media/corrupt-copy.mp4: No such file or directory",
+                Some(1),
+                FfmpegFailure::InputNotFound,
+            ),
+            ("V16", "Option 'foo' not found", Some(1), FfmpegFailure::Other),
+            ("V16", "Unrecognized option 'foo'.", Some(1), FfmpegFailure::Other),
+            (
+                "V17",
+                "Input #0, mov,mp4,… Duration: 00:00:10.00, start: 0.000000, bitrate: 800 kb/s",
+                Some(1),
+                FfmpegFailure::Other,
+            ),
+            ("V18", "", Some(1), FfmpegFailure::Other),
+            ("V18b", "", Some(127), FfmpegFailure::MissingBinary),
+            (
+                "V19",
+                "Unknown encoder 'libx265'\nNo space left on device",
+                Some(1),
+                FfmpegFailure::EncoderUnavailable,
+            ),
+            ("V20", "PERMISSION DENIED", Some(1), FfmpegFailure::PermissionDenied),
+            (
+                "V21",
+                "/media/clip.mp4: Invalid argument",
+                Some(1),
+                FfmpegFailure::Other,
+            ),
+            (
+                "V22",
+                "frame=  120 fps= 30 … Error opening input file: No such file or directory\r\n",
+                Some(1),
+                FfmpegFailure::InputNotFound,
+            ),
+        ];
+        for (id, stderr, exit_code, expected) in vectors {
+            assert_eq!(
+                classify_ffmpeg_stderr(stderr, *exit_code),
+                *expected,
+                "{id}: {stderr:?} exit={exit_code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_ffmpeg_stderr_line_scoped_and_exit_tie_break_edges() {
+        // Empty/whitespace stderr: only Some(127) names a class (§4.1.4);
+        // None / 0 / other exits keep the failure-path catch-all.
+        assert_eq!(classify_ffmpeg_stderr("", None), FfmpegFailure::Other);
+        assert_eq!(classify_ffmpeg_stderr("", Some(0)), FfmpegFailure::Other);
+        assert_eq!(classify_ffmpeg_stderr("  \n ", Some(1)), FfmpegFailure::Other);
+        assert_eq!(
+            classify_ffmpeg_stderr("  \n ", Some(127)),
+            FfmpegFailure::MissingBinary
+        );
+        // 127 with non-empty unmatched text is not the empty-stderr tie-break.
+        assert_eq!(
+            classify_ffmpeg_stderr("some unmatched text", Some(127)),
+            FfmpegFailure::Other
+        );
+
+        // Row 1 is same-line: an ffmpeg banner line must not steal a
+        // missing-input line.
+        assert_eq!(
+            classify_ffmpeg_stderr(
+                "ffmpeg version banner\n/media/clip.mp4: No such file or directory",
+                Some(1)
+            ),
+            FfmpegFailure::InputNotFound
+        );
+        // Row 3 is same-line: `encoder` and `not found` on different lines.
+        assert_eq!(
+            classify_ffmpeg_stderr("encoder settings\nOption 'foo' not found", Some(1)),
+            FfmpegFailure::Other
+        );
+        // Row 2's quoted-protocol alternative is same-line too.
+        assert_eq!(
+            classify_ffmpeg_stderr("Protocol \"https\"\nnot found", Some(1)),
+            FfmpegFailure::Other
+        );
+        // A `corrupt-` filename alone (no §4 phrase) never guesses
+        // CorruptInput; bare `Invalid argument` stays Other (§3.6).
+        assert_eq!(
+            classify_ffmpeg_stderr("/media/corrupt-copy.mp4: Invalid argument", Some(1)),
+            FfmpegFailure::Other
+        );
+    }
+
+    #[test]
+    fn user_message_templates_match_spec_5_3() {
+        let path = "/media/clip one.mp4";
+        // (failure, Some(path) text, None text) -- spec §5.3 verbatim.
+        let cases: &[(FfmpegFailure, &str, &str)] = &[
+            (
+                FfmpegFailure::MissingBinary,
+                "ffmpeg was not found. Install ffmpeg or set OPENREEL_FFMPEG to its location.",
+                "ffmpeg was not found. Install ffmpeg or set OPENREEL_FFMPEG to its location.",
+            ),
+            (
+                FfmpegFailure::InputNotFound,
+                "“/media/clip one.mp4” was not found — it may have been moved or deleted.",
+                "The file was not found — it may have been moved or deleted.",
+            ),
+            (
+                FfmpegFailure::UnsupportedProtocol,
+                "Could not open /media/clip one.mp4 — only local files are supported.",
+                "Could not open the file — only local files are supported.",
+            ),
+            (
+                FfmpegFailure::CorruptInput,
+                "Could not read /media/clip one.mp4 — the file appears damaged or in an unsupported format.",
+                "Could not read the file — it appears damaged or in an unsupported format.",
+            ),
+            (
+                FfmpegFailure::PermissionDenied,
+                "Could not access /media/clip one.mp4 — check it is not locked and that you have permission.",
+                "Could not access the file — check it is not locked and that you have permission.",
+            ),
+            (
+                FfmpegFailure::EncoderUnavailable,
+                "The encoder this export needs is not available on this system. Try a different format or encoder setting.",
+                "The encoder this export needs is not available on this system. Try a different format or encoder setting.",
+            ),
+            (
+                FfmpegFailure::OutOfSpace,
+                "Not enough free disk space to write /media/clip one.mp4. Free up space or choose another location.",
+                "Not enough free disk space. Free up space or choose another location.",
+            ),
+            (
+                FfmpegFailure::Other,
+                "ffmpeg could not process /media/clip one.mp4. See details for the technical message.",
+                "ffmpeg failed. See details for the technical message.",
+            ),
+        ];
+        for (failure, with_path, without_path) in cases {
+            assert_eq!(failure.user_message(Some(path)), *with_path, "{failure:?} with path");
+            assert_eq!(failure.user_message(None), *without_path, "{failure:?} without path");
+        }
+
+        // Path is trimmed, inserted verbatim (inner spaces kept, no
+        // ellipsising); whitespace-only counts as None.
+        assert_eq!(
+            FfmpegFailure::InputNotFound.user_message(Some("  /media/clip one.mp4\n")),
+            FfmpegFailure::InputNotFound.user_message(Some(path))
+        );
+        assert_eq!(
+            FfmpegFailure::PermissionDenied.user_message(Some("   ")),
+            FfmpegFailure::PermissionDenied.user_message(None)
+        );
+    }
+
+    #[test]
+    fn ellipsize_middle_keeps_both_ends_within_budget() {
+        // Mirrors the native `export_dialog` cases (T1012 port).
+        // Shorter than (and exactly at) the budget: unchanged.
+        assert_eq!(ellipsize_middle("output.mp4", 48), "output.mp4");
+        assert_eq!(ellipsize_middle("abcde", 5), "abcde");
+        assert_eq!(ellipsize_middle("", 5), "");
+        assert_eq!(ellipsize_middle("", 0), "");
+
+        // Longer: head + single-char ellipsis + tail, exactly
+        // `max_chars` chars, both ends kept (budget 9 -> head 4, tail
+        // 5: the tail-biased split preserves the path suffix).
+        let shown = ellipsize_middle("abcdefghijklmnopqrstuvwxyz", 10);
+        assert_eq!(shown, "abcd…vwxyz");
+        assert_eq!(shown.chars().count(), 10);
+        assert!(shown.starts_with("abcd"));
+        assert!(shown.ends_with("vwxyz"));
+        assert_eq!(
+            ellipsize_middle("/very/long/path/to/final.mp4", 16),
+            "/very/l…inal.mp4"
+        );
+
+        // Degenerate budgets.
+        assert_eq!(ellipsize_middle("anything", 0), "");
+        assert_eq!(ellipsize_middle("anything", 1), "…");
+        assert_eq!(ellipsize_middle("abc", 2), "…c");
+        assert_eq!(ellipsize_middle("abc", 3), "abc");
+        assert_eq!(ellipsize_middle("abcd", 3), "a…d");
+
+        // Measured in chars, not bytes: multi-byte characters are
+        // never split and the result stays within the char budget.
+        let shown = ellipsize_middle("héllo wörld", 6);
+        assert_eq!(shown, "hé…rld");
+        assert_eq!(shown.chars().count(), 6);
+        for max_chars in [1usize, 2, 3, 4, 5, 8] {
+            let shown = ellipsize_middle("héllo wörld, café.mp4", max_chars);
+            assert!(
+                shown.chars().count() <= max_chars,
+                "max_chars={max_chars} shown={shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ellipsize_path_delegates_to_ellipsize_middle() {
+        // Exact native expectations, via the path-named wrapper.
+        assert_eq!(ellipsize_path("output.mp4", 48), "output.mp4");
+        assert_eq!(
+            ellipsize_path("/very/long/path/to/final.mp4", 16),
+            "/very/l…inal.mp4"
+        );
+        // Degenerate budgets 0..=3 agree with the generic helper.
+        assert_eq!(ellipsize_path("anything", 0), "");
+        assert_eq!(ellipsize_path("anything", 1), "…");
+        assert_eq!(ellipsize_path("abc", 2), "…c");
+        assert_eq!(ellipsize_path("abc", 3), "abc");
+        assert_eq!(ellipsize_path("abcd", 3), "a…d");
+        assert_eq!(ellipsize_path("héllo wörld", 6), "hé…rld");
+        // And the wrapper is a pure delegation across budgets/inputs.
+        for text in ["", "abc", "abcdefghijklmnopqrstuvwxyz", "héllo wörld, café.mp4"] {
+            for max_chars in [0usize, 1, 2, 3, 4, 5, 6, 8, 10, 16, 48] {
+                assert_eq!(
+                    ellipsize_path(text, max_chars),
+                    ellipsize_middle(text, max_chars),
+                    "text={text:?} max_chars={max_chars}"
+                );
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Autosave scheduling state for the native editor (T567).
 //!
-//! Pure, poll-driven logic: this module owns no timer, spawns no thread,
+//! Pure, poll-driven logic at the core: [`AutosaveState`] owns no timer
 //! and never reads a clock. The app supplies the current time as a
 //! millisecond timestamp (`now_ms`, from whatever clock it already has —
 //! e.g. an epoch-millis `SystemTime` reading or a monotonic instant's
@@ -32,9 +32,20 @@
 //! [`project_io::autosave_path_for`] path (also exposed as
 //! [`autosave_path_for_project`]) via `project_io`'s atomic save, so
 //! writers and recovery can never disagree on where an autosave lives.
+//!
+//! On top of that core, [`spawn_autosave_worker`] is an opt-in seam for
+//! apps that would rather not poll `due` themselves: it spawns a named
+//! background thread owning a private [`AutosaveState`], driven only
+//! through [`AutosaveWorkerHandle`] (`mark_dirty` on edits,
+//! `set_enabled` from settings, `state_snapshot` to observe), and calls
+//! the app's write closure whenever [`should_autosave_now`] fires. The
+//! pure poll-driven core above remains authoritative and unchanged.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model;
 use crate::project_io;
@@ -295,6 +306,273 @@ pub fn next_autosave_due_unix(state: &AutosaveState, enabled: bool) -> Option<u6
         return None;
     }
     Some(state.last_save_unix().saturating_add(state.interval_sec))
+}
+
+// --- Background worker seam (opt-in): poll-driven core on a thread. ---
+//
+// Everything above is pure and clock-free; the worker below is the one
+// place that owns a thread and reads `SystemTime`. It owns a private
+// `AutosaveState` and republishes it into a shared snapshot slot; the
+// app talks to it only through `AutosaveWorkerHandle`.
+
+/// Worker wake-up cadence: the thread sleeps in chunks of this length
+/// and re-checks the stop flag (and the dirty/enabled control flags)
+/// after each chunk, so `shutdown` joins within roughly one chunk and
+/// dirty/enabled detection latency is at most roughly one chunk.
+const WORKER_POLL_MS: u64 = 100;
+
+/// Current unix time in milliseconds (`SystemTime` epoch millis,
+/// saturating at `u64::MAX`; `0` if the clock is before the epoch).
+fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// The worker's due-pacing interval in whole seconds, derived from an
+/// `interval_ms` budget: `ceil(interval_ms / 1000)`, floored at `1`.
+/// This is the worker's documented 1-second granularity floor —
+/// sub-second budgets (e.g. `50`ms in tests) collapse to a 1-second
+/// `interval_sec` in the worker's state, so *repeat* saves are paced at
+/// 1-second granularity even though checks happen every
+/// `WORKER_POLL_MS`. (The very first save is exempt: see
+/// [`spawn_autosave_worker`].) Failure-retry pacing, by contrast, uses
+/// the raw `interval_ms`, so it is not subject to this rounding.
+fn worker_interval_sec(interval_ms: u64) -> u64 {
+    (interval_ms.saturating_add(MS_PER_SEC - 1) / MS_PER_SEC).max(1)
+}
+
+/// Lock the shared snapshot slot, recovering the inner state if a holder
+/// panicked while holding it (a poisoned snapshot must not wedge the
+/// worker or `state_snapshot` callers).
+fn lock_state(shared: &Mutex<AutosaveState>) -> MutexGuard<'_, AutosaveState> {
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Publish the worker's current state into the shared snapshot slot.
+fn publish_state(shared: &Mutex<AutosaveState>, state: AutosaveState) {
+    *lock_state(shared) = state;
+}
+
+/// Handle to a background autosave worker spawned by
+/// [`spawn_autosave_worker`]: the app's only control surface over the
+/// thread. The worker thread is named `"openreel-autosave"`, owns its
+/// [`AutosaveState`] privately, and mirrors control flags pushed through
+/// this handle into that state on every poll:
+///
+/// - [`mark_dirty`](Self::mark_dirty) — call on every edit.
+/// - [`set_enabled`](Self::set_enabled) — mirror the autosave setting.
+/// - [`state_snapshot`](Self::state_snapshot) — observe the worker's
+///   state (a point-in-time clone; used e.g. to show "saved HH:MM:SS").
+/// - [`shutdown`](Self::shutdown) — stop and *join* the thread.
+///
+/// Dropping the handle without `shutdown` only *requests* stop (the
+/// thread is detached and exits at its next poll check, finishing any
+/// write already in flight); use `shutdown` when the app needs the
+/// thread provably gone — e.g. before opening another project whose
+/// writes would race this worker's.
+pub struct AutosaveWorkerHandle {
+    /// Join handle of the worker thread; `None` after [`shutdown`]
+    /// took it, or from the start if the OS refused to spawn the
+    /// thread (an inert worker: flags/snapshots still update through
+    /// this handle, but nothing is ever written).
+    handle: Option<JoinHandle<()>>,
+    /// Stop request shared with the worker; set by `shutdown`/`Drop`.
+    stop: Arc<AtomicBool>,
+    /// Dirty signal shared with the worker: set by
+    /// [`mark_dirty`](Self::mark_dirty), mirrored into the worker's
+    /// state each poll, and cleared by the worker immediately *before*
+    /// a write attempt so an edit landing during the write re-sets it
+    /// and is not lost when the write succeeds.
+    dirty: Arc<AtomicBool>,
+    /// Enabled gate shared with the worker (see
+    /// [`set_enabled`](Self::set_enabled)); also passed as the caller
+    /// gate to [`should_autosave_now`] each poll.
+    enabled: Arc<AtomicBool>,
+    /// Latest published copy of the worker's private state, for
+    /// [`state_snapshot`](Self::state_snapshot). `AutosaveState` is
+    /// `Clone`+`Copy`, so snapshotting is a plain clone of this slot —
+    /// no separate snapshot type is needed.
+    shared_state: Arc<Mutex<AutosaveState>>,
+}
+
+impl AutosaveWorkerHandle {
+    /// Record an edit: the project now has unsaved changes, so the
+    /// worker will autosave once [`should_autosave_now`] fires for its
+    /// state (see [`spawn_autosave_worker`] for pacing). Idempotent and
+    /// safe to call from any thread (e.g. the UI thread on each edit);
+    /// retained while disabled, like
+    /// [`AutosaveState::mark_dirty`].
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+        // Reflect immediately in the snapshot slot; the worker also
+        // re-syncs from the flag on its next poll, so a race with the
+        // worker publishing post-write state can only delay the
+        // snapshot by one poll, never lose the dirty signal.
+        lock_state(&self.shared_state).dirty = true;
+    }
+
+    /// Enable or disable autosave without touching dirty/last-saved —
+    /// the worker-thread form of [`AutosaveState::set_enabled`]. While
+    /// disabled the worker never calls the write closure; re-enabling
+    /// resumes from the retained dirty flag (and saves on the next due
+    /// poll if the interval has already elapsed).
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        lock_state(&self.shared_state).enabled = enabled;
+    }
+
+    /// A clone of the worker's state as of its last poll/publish.
+    /// Point-in-time and approximate (the worker may be mid-write when
+    /// this is called); authoritative for display only — the worker's
+    /// private state, not this snapshot, drives save decisions.
+    pub fn state_snapshot(&self) -> AutosaveState {
+        *lock_state(&self.shared_state)
+    }
+
+    /// Request stop and join the worker thread. Prompt: the worker
+    /// checks the stop flag every `WORKER_POLL_MS` chunk, so this
+    /// returns within roughly one chunk plus any write already in
+    /// flight. A write closure that panics kills the worker; its join
+    /// error is swallowed here (the thread is gone either way).
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AutosaveWorkerHandle {
+    /// Best-effort stop only: set the stop flag and detach. Deliberately
+    /// does *not* join — dropping must never block (e.g. on a long write
+    /// already in flight); the detached thread notices the flag at its
+    /// next poll (≤`WORKER_POLL_MS` later, or after the in-flight
+    /// write returns) and exits, dropping its clones of the shared
+    /// flags. Call [`shutdown`](Self::shutdown) to join instead.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Spawn the background autosave worker (thread `"openreel-autosave"`)
+/// and return its handle.
+///
+/// The worker owns a private [`AutosaveState`] seeded with
+/// `last_saved == 0` (never-saved), `enabled == true`, `dirty == false`,
+/// and `interval_sec == worker_interval_sec(interval_ms)` — i.e.
+/// `ceil(interval_ms / 1000)`, floored at 1 second (see
+/// `worker_interval_sec` for the granularity floor this imposes on
+/// repeat-save pacing). It then loops, sleeping in
+/// `WORKER_POLL_MS` chunks and re-checking stop/dirty/enabled after
+/// each:
+///
+/// 1. Mirror the handle's flags into its state
+///    (`set_enabled` + `mark_dirty`) and publish a snapshot.
+/// 2. If `should_autosave_now(&state, now_unix, enabled)` — with
+///    now-from-`SystemTime` — call `write_fn()`. The never-saved seed
+///    makes the *first* dirty save due immediately (that function's
+///    sentinel branch), so a freshly spawned worker protects work
+///    without waiting a full interval; later saves are paced by
+///    `interval_sec` as usual.
+/// 3. On `Ok(())`: `mark_saved` at the post-write millisecond time.
+///    (The seconds-granularity [`AutosaveState::mark_saved_at`] would
+///    truncate to `now_unix * 1000`; the worker's state is ms-based, so
+///    it uses the ms form — same semantics, no truncation.) Edits that
+///    landed *during* the write survive: the dirty flag is cleared
+///    before the write and re-mirrored afterwards.
+/// 4. On `Err(_)`: the error string is dropped (log inside `write_fn`
+///    if needed), the state stays dirty, and the next attempt is paced
+///    to at least `interval_ms` later (`retry_not_before`) — the poll
+///    loop keeps checking stop/flags every chunk in the meantime, so
+///    failures never hot-spin and never delay shutdown.
+///
+/// If the OS refuses to spawn the thread, the returned handle is inert
+/// (its `state_snapshot` still tracks `mark_dirty`/`set_enabled` calls,
+/// but no write ever happens). A panicking `write_fn` kills the worker
+/// thread the same way `Drop` without `shutdown` detaches it; the app's
+/// remedy is [`AutosaveWorkerHandle::shutdown`] (join error swallowed)
+/// and, if desired, spawning a fresh worker.
+pub fn spawn_autosave_worker<F>(
+    mut write_fn: F,
+    interval_ms: u64,
+) -> AutosaveWorkerHandle
+where
+    F: FnMut() -> Result<(), String> + Send + 'static,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let initial_state = AutosaveState {
+        last_saved: 0,
+        dirty: false,
+        enabled: true,
+        interval_sec: worker_interval_sec(interval_ms),
+    };
+    let shared_state = Arc::new(Mutex::new(initial_state));
+
+    let thread_stop = Arc::clone(&stop);
+    let thread_dirty = Arc::clone(&dirty);
+    let thread_enabled = Arc::clone(&enabled);
+    let thread_shared = Arc::clone(&shared_state);
+    let handle = thread::Builder::new()
+        .name("openreel-autosave".to_string())
+        .spawn(move || {
+            let mut state = initial_state;
+            // Earliest ms at which a failed write may be retried;
+            // `0` = no retry pending (first attempt is gated only by
+            // should_autosave_now).
+            let mut retry_not_before_ms: u64 = 0;
+            while !thread_stop.load(Ordering::SeqCst) {
+                let enabled_now = thread_enabled.load(Ordering::SeqCst);
+                state.set_enabled(enabled_now);
+                if thread_dirty.load(Ordering::SeqCst) {
+                    state.mark_dirty();
+                }
+                publish_state(&thread_shared, state);
+
+                let now_ms = system_now_ms();
+                if now_ms >= retry_not_before_ms
+                    && should_autosave_now(&state, now_ms / MS_PER_SEC, enabled_now)
+                {
+                    // Clear before writing: an edit during the write
+                    // re-sets the flag and is re-mirrored below/next
+                    // poll instead of being cleared by this save.
+                    thread_dirty.store(false, Ordering::SeqCst);
+                    match write_fn() {
+                        Ok(()) => {
+                            state.mark_saved(system_now_ms());
+                            retry_not_before_ms = 0;
+                            if thread_dirty.load(Ordering::SeqCst) {
+                                state.mark_dirty();
+                            }
+                        }
+                        Err(_) => {
+                            // Keep dirty (state untouched) and restore
+                            // the flag; pace the retry by interval_ms.
+                            thread_dirty.store(true, Ordering::SeqCst);
+                            retry_not_before_ms =
+                                system_now_ms().saturating_add(interval_ms);
+                        }
+                    }
+                    state.set_enabled(thread_enabled.load(Ordering::SeqCst));
+                    publish_state(&thread_shared, state);
+                }
+
+                thread::sleep(Duration::from_millis(WORKER_POLL_MS));
+            }
+            publish_state(&thread_shared, state);
+        })
+        .ok();
+
+    AutosaveWorkerHandle {
+        handle,
+        stop,
+        dirty,
+        enabled,
+        shared_state,
+    }
 }
 
 /// What to do about a possible autosave of a project being opened,
@@ -1259,5 +1537,172 @@ mod tests {
         assert!(!autosave_exists(&project));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Background worker seam (spawn_autosave_worker). ---
+    //
+    // Short intervals on purpose: with `interval_ms = 50` the worker's
+    // `interval_sec` floors to 1 (see `worker_interval_sec`), but the
+    // first dirty save is due immediately via the never-saved sentinel
+    // branch of `should_autosave_now`, so every wait below is bounded
+    // well inside its 2s timeout on a healthy machine. Every handle is
+    // shut down (or, on assertion failure, dropped — which only
+    // requests stop) so no test can leak a running worker.
+
+    /// Poll `cond` every 10ms until it holds or `timeout_ms` elapses;
+    /// returns whether it held. Test-side timeout loop for worker waits.
+    fn wait_until(timeout_ms: u64, cond: impl Fn() -> bool) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            if cond() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn worker_interval_sec_ceils_to_seconds_with_1s_floor() {
+        assert_eq!(worker_interval_sec(0), 1, "floor is 1s, even for 0");
+        assert_eq!(worker_interval_sec(1), 1);
+        assert_eq!(worker_interval_sec(50), 1, "sub-second collapses to 1s");
+        assert_eq!(worker_interval_sec(1000), 1);
+        assert_eq!(worker_interval_sec(1001), 2, "ceil, not truncation");
+        assert_eq!(
+            worker_interval_sec(300_000),
+            DEFAULT_INTERVAL_SEC,
+            "whole-second budgets pass through unchanged"
+        );
+    }
+
+    #[test]
+    fn worker_saves_after_mark_dirty_within_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer_calls = Arc::clone(&calls);
+        let handle = spawn_autosave_worker(
+            move || -> Result<(), String> {
+                writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            50,
+        );
+
+        // Clean worker: several poll chunks pass with no write.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "clean means no writes");
+        assert_eq!(
+            handle.state_snapshot().interval_sec,
+            1,
+            "50ms budget floors to a 1s due interval (first save exempt)"
+        );
+
+        handle.mark_dirty();
+        assert!(
+            wait_until(2000, || calls.load(Ordering::SeqCst) >= 1),
+            "dirty worker must call the writer within 2s"
+        );
+        assert!(
+            wait_until(2000, || !handle.state_snapshot().dirty),
+            "successful write clears dirty in the published snapshot"
+        );
+        let snapshot = handle.state_snapshot();
+        assert!(snapshot.last_saved > 0, "save recorded in ms: {snapshot:?}");
+        assert!(snapshot.enabled);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_disabled_never_calls_writer_until_reenabled() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer_calls = Arc::clone(&calls);
+        let handle = spawn_autosave_worker(
+            move || -> Result<(), String> {
+                writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            50,
+        );
+
+        // Disable first, then dirty: however the polls interleave, the
+        // worker must never write while disabled.
+        handle.set_enabled(false);
+        handle.mark_dirty();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "disabled worker must not call the writer"
+        );
+        let snapshot = handle.state_snapshot();
+        assert!(!snapshot.enabled);
+        assert!(snapshot.dirty, "dirty is retained while disabled");
+
+        // Re-enabling resumes from the retained dirty flag and saves.
+        handle.set_enabled(true);
+        assert!(
+            wait_until(2000, || calls.load(Ordering::SeqCst) >= 1),
+            "re-enabled worker must save the retained dirty state within 2s"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_failed_write_keeps_dirty_and_retries_paced_not_hot_spin() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer_calls = Arc::clone(&calls);
+        // 1000ms retry pacing: easily observable, still fits the 2s waits.
+        let handle = spawn_autosave_worker(
+            move || -> Result<(), String> {
+                writer_calls.fetch_add(1, Ordering::SeqCst);
+                Err("boom".to_string())
+            },
+            1000,
+        );
+
+        handle.mark_dirty();
+        assert!(
+            wait_until(2000, || calls.load(Ordering::SeqCst) >= 1),
+            "first (immediately due) attempt within 2s"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "retry is paced by interval_ms, not retried on the next poll"
+        );
+        assert!(
+            handle.state_snapshot().dirty,
+            "failed write keeps the project dirty"
+        );
+        assert!(
+            wait_until(2000, || calls.load(Ordering::SeqCst) >= 2),
+            "paced retry attempts again within 2s"
+        );
+        assert!(handle.state_snapshot().dirty, "still dirty after failures");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_shutdown_joins_promptly() {
+        let handle = spawn_autosave_worker(|| -> Result<(), String> { Ok(()) }, 50);
+        let started = std::time::Instant::now();
+        handle.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "shutdown must join promptly (one 100ms poll chunk + slack), took {elapsed:?}"
+        );
     }
 }

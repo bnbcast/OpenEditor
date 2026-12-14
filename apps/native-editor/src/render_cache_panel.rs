@@ -22,7 +22,7 @@
 //! overflowing. Recursion depth follows directory nesting, which for
 //! a render cache (`<project>/<frame>` files) is shallow.
 //!
-//! Extension breakdown ([`extension_breakdown`] /
+//! Extension breakdown ([`extension_breakdown`](crate::render_cache_panel::extension_breakdown) /
 //! [`largest_extensions_label`]): the same walk grouped by lowercase
 //! file extension (files with no extension group under `""`), with
 //! saturating per-extension sums, sorted largest first.
@@ -57,6 +57,18 @@
 //! only those planned regular files, and
 //! [`RenderCachePanelState::plan_and_maybe_evict`] wires the two
 //! together for the panel's Evict button.
+//!
+//! Showing the cache in the file explorer
+//! ([`reveal_in_file_explorer`]): reveals/selects the cache directory
+//! with the OS file manager — Windows `explorer /select,<path>`,
+//! macOS `open -R <path>`, Linux `xdg-open` of the directory (or of a
+//! file's parent, since `xdg-open` cannot select a file); any other
+//! platform is an `"unsupported platform"` error. The command is
+//! built without spawning by [`reveal_command`] (so tests can assert
+//! its per-platform shape without launching a file manager), a
+//! missing path is rejected before any command is built, and the
+//! reveal only spawns — never waits — because `explorer /select`
+//! exits with code 1 even on success.
 //!
 //! Wire-up (embed in any settings surface):
 //!
@@ -270,7 +282,7 @@ pub fn format_bytes(bytes: u64) -> String {
 // ---------------------------------------------------------------------------
 
 /// Regular-file bytes and count for one file extension in a cache
-/// tree, as grouped by [`extension_breakdown`].
+/// tree, as grouped by [`extension_breakdown`](crate::render_cache_panel::extension_breakdown).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExtensionStats {
     /// Lowercase extension without the dot (e.g. `"mp4"`); `""` for
@@ -366,7 +378,7 @@ fn collect_extension_stats(
     // Anything else (sockets, devices, fifos) contributes nothing.
 }
 
-/// Label for the largest entries of an [`extension_breakdown`]:
+/// Label for the largest entries of an [`extension_breakdown`](crate::render_cache_panel::extension_breakdown):
 /// one line per extension, e.g. `"mp4: 1.2 GiB (34)"`, joined by
 /// newlines. Takes the first `max_rows` entries in slice order
 /// (the breakdown's bytes-descending order — this fn does not
@@ -822,6 +834,131 @@ pub fn execute_eviction(
 }
 
 // ---------------------------------------------------------------------------
+// Showing the cache in the file explorer
+// ---------------------------------------------------------------------------
+
+/// Non-spawning builder for [`reveal_in_file_explorer`]: the
+/// `(program, args)` pair that reveals/selects `path`, per platform:
+///
+/// - Windows: `("explorer", ["/select,<path>"])` — a single
+///   `"/select,..."` argument (no space after the comma), exactly as
+///   the spawn below passes it to `Command::new("explorer")`.
+/// - macOS: `("open", ["-R", "<path>"])`.
+/// - Linux: `("xdg-open", ["<target>"])`, where `<target>` is
+///   `path`'s parent for an existing regular file (`xdg-open` has no
+///   select-a-file mode, so the containing folder is opened instead),
+///   `path` itself for any other existing path, and the
+///   parent-or-`path` fallback for a missing path.
+/// - Anything else (other Unix, non-Unix): `None` (unsupported).
+///
+/// This builder spawns nothing and writes nothing, so tests assert
+/// its shape directly instead of launching a real file manager. The
+/// Windows/macOS arms are pure string formatting; the Linux arm does
+/// one read-only `std::fs::metadata` stat to tell a file (open its
+/// parent) from a directory (open itself). [`reveal_in_file_explorer`]
+/// rejects missing paths before consulting this builder, so the
+/// Linux missing-path fallback is reachable only by direct callers.
+pub fn reveal_command(path: &Path) -> Option<(String, Vec<String>)> {
+    #[cfg(windows)]
+    return Some((
+        "explorer".to_string(),
+        vec![format!("/select,{}", path.display())],
+    ));
+    #[cfg(target_os = "macos")]
+    return Some((
+        "open".to_string(),
+        vec!["-R".to_string(), path.display().to_string()],
+    ));
+    #[cfg(target_os = "linux")]
+    {
+        let target: &Path = match std::fs::metadata(path) {
+            // Existing regular file: xdg-open cannot select it, so
+            // open its parent directory (falling back to `path`
+            // itself when there is no usable parent, e.g. a bare
+            // relative filename whose parent is "").
+            Ok(metadata) if metadata.is_file() => path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path),
+            // Any other existing path (a directory, as the panel
+            // passes): open/select it itself.
+            Ok(_) => path,
+            // Missing path: parent-or-path fallback.
+            // reveal_in_file_explorer rejects missing paths before
+            // building a command, so this only serves direct callers.
+            Err(_) => path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path),
+        };
+        return Some(("xdg-open".to_string(), vec![target.display().to_string()]));
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return None;
+}
+
+/// Reveal `path` (select it, or open its folder) in the operating
+/// system's file explorer, using the command [`reveal_command`]
+/// builds for this platform: Windows
+/// `Command::new("explorer").arg("/select,<path>")`, macOS
+/// `Command::new("open").args(["-R", "<path>"])`, Linux
+/// `Command::new("xdg-open").arg(<target>)` (see [`reveal_command`]
+/// for the file-parent rule).
+///
+/// The path must exist: `std::fs::metadata(path)` is checked first
+/// (it follows links, so a broken symlink counts as missing) and a
+/// failure returns an `Err` naming `path` before any command is
+/// built or spawned. On a platform with no builder arm
+/// ([`reveal_command`] returns `None`, e.g. other Unix systems) the
+/// result is `Err("unsupported platform")`.
+///
+/// Spawn semantics: this only *spawns* the file manager and drops
+/// the child handle without waiting for it, so the child's exit
+/// status is never consulted. That matters on Windows, where
+/// `explorer /select,...` normally exits with code 1 even though
+/// the selection succeeded — treating spawn success as `Ok` is the
+/// intended behavior there. A spawn failure itself (the file
+/// manager could not be launched at all) is an `Err` naming `path`.
+///
+/// The spawn is compiled out under `cfg(test)` (`#[cfg(not(test))]`),
+/// so unit tests can exercise the existence guard (and assert
+/// [`reveal_command`]'s shape) without ever popping a real file
+/// manager on the test host; in test builds an existing `path` on a
+/// supported platform returns `Ok` after the guard and builder,
+/// without spawning.
+pub fn reveal_in_file_explorer(path: &Path) -> Result<(), String> {
+    if let Err(error) = std::fs::metadata(path) {
+        return Err(format!(
+            "cannot reveal {} in file explorer: path does not exist or cannot be accessed: {error}",
+            path.display()
+        ));
+    }
+    let Some((program, args)) = reveal_command(path) else {
+        return Err("unsupported platform".to_string());
+    };
+    #[cfg(not(test))]
+    {
+        // Spawn only, never wait(): explorer's `/select` exit code is
+        // 1 on normal success (see the fn docs), and the detached
+        // file manager outliving this call is exactly what we want.
+        std::process::Command::new(&program)
+            .args(&args)
+            .spawn()
+            .map_err(|error| {
+                format!(
+                    "failed to reveal {} in file explorer with {program}: {error}",
+                    path.display()
+                )
+            })?;
+    }
+    #[cfg(test)]
+    {
+        let _ = (&program, &args);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
@@ -857,7 +994,7 @@ pub struct RenderCachePanelState {
     /// Cached file count matching [`size_bytes`](Self::size_bytes);
     /// `None` alongside an unscanned `size_bytes`.
     pub file_count: Option<u64>,
-    /// Cached [`extension_breakdown`] snapshot matching
+    /// Cached [`extension_breakdown`](crate::render_cache_panel::extension_breakdown) snapshot matching
     /// [`size_bytes`](Self::size_bytes), shown by the panel's
     /// breakdown labels; `None` until the first scan, stale
     /// thereafter until [`refresh_size`](Self::refresh_size) runs
@@ -865,9 +1002,9 @@ pub struct RenderCachePanelState {
     /// [`extension_breakdown`](Self::extension_breakdown) does not
     /// read or populate this cache — it always walks explicitly.
     pub extension_stats: Option<Vec<ExtensionStats>>,
-    /// Confirmation of the last successful clear or eviction, if any.
+    /// Confirmation of the last successful clear, eviction, or reveal.
     pub last_message: Option<String>,
-    /// Error of the last failed clear or eviction, if any.
+    /// Error of the last failed clear, eviction, or reveal, if any.
     pub last_error: Option<String>,
 }
 
@@ -938,9 +1075,13 @@ impl RenderCachePanelState {
     /// Recompute the cached size snapshot from disk and return it.
     /// Called by [`ensure_scanned`](Self::ensure_scanned) on first
     /// use, after a clear or eviction, and by the panel's Refresh
-    /// button — deliberately not once per frame.
+    /// button — deliberately not once per frame. Also refreshes the
+    /// cached extension-breakdown snapshot (one extra walk, on
+    /// refresh only) so the panel's breakdown labels never walk per
+    /// frame either.
     pub fn refresh_size(&mut self) -> u64 {
         let stats = dir_stats(&self.dir);
+        self.extension_stats = Some(extension_breakdown(&self.dir));
         self.size_bytes = Some(stats.bytes);
         self.file_count = Some(stats.files);
         stats.bytes
@@ -953,10 +1094,11 @@ impl RenderCachePanelState {
     ///
     /// T848 note: this is an explicit walk on every call, regardless
     /// of the scanned flag — it neither requires nor populates the
-    /// cached size snapshot (`size_bytes`/`file_count` are left
-    /// untouched, scanned or not), so callers needing the snapshot
-    /// refreshed should still use [`ensure_scanned`](Self::ensure_scanned)
-    /// / [`refresh_size`](Self::refresh_size).
+    /// cached snapshots (`size_bytes`/`file_count`/`extension_stats`
+    /// are left untouched, scanned or not), so callers needing the
+    /// snapshots refreshed should still use
+    /// [`ensure_scanned`](Self::ensure_scanned) /
+    /// [`refresh_size`](Self::refresh_size).
     pub fn extension_breakdown(&self) -> Vec<ExtensionStats> {
         extension_breakdown(&self.dir)
     }
@@ -1019,6 +1161,7 @@ impl RenderCachePanelState {
             Ok(report) => {
                 self.size_bytes = Some(0);
                 self.file_count = Some(0);
+                self.extension_stats = Some(Vec::new());
                 self.last_error = None;
                 self.last_message = Some(format!(
                     "Cleared {} from the render cache.",
@@ -1127,13 +1270,17 @@ impl Default for RenderCachePanelState {
 /// Render the render-cache panel into `ui`: location, size label
 /// (with a Refresh button, since the snapshot is cached), the
 /// largest-extensions breakdown lines under the size (when scanned;
-/// top five, via [`largest_extensions_label`] over
-/// [`RenderCachePanelState::extension_breakdown`]), an editable
+/// top five, via [`largest_extensions_label`] over the cached
+/// breakdown snapshot `extension_stats`, refreshed with the size
+/// snapshot — see [`RenderCachePanelState::extension_breakdown`]
+/// for the explicit-walk variant), an editable
 /// GiB size-limit field, the over-limit warning, the Clear button
-/// (which really clears; see [`RenderCachePanelState::clear`]), and
-/// the Evict button (which evicts the oldest files to fit the limit;
-/// see [`RenderCachePanelState::plan_and_maybe_evict`]). The outcome
-/// of the last clear or eviction is shown under the buttons.
+/// (which really clears; see [`RenderCachePanelState::clear`]), the
+/// Evict button (which evicts the oldest files to fit the limit;
+/// see [`RenderCachePanelState::plan_and_maybe_evict`]), and the
+/// Show folder button (which reveals the cache directory in the OS
+/// file explorer; see [`reveal_in_file_explorer`]). The outcome of
+/// the last clear, eviction, or reveal is shown under the buttons.
 ///
 /// Lazy scan (T848): the first render calls
 /// [`RenderCachePanelState::ensure_scanned`] before reading the size
@@ -1154,14 +1301,18 @@ pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
     });
 
     // Largest extensions under the size, only once scanned (the
-    // ensure_scanned above makes that the usual case here). Explicit
-    // walk via the panel method; an empty/missing cache yields no
-    // lines.
+    // ensure_scanned above makes that the usual case here), from
+    // the cached breakdown snapshot refreshed alongside the size
+    // snapshot — no per-frame walk. An empty/missing cache (or a
+    // hand-populated size snapshot with no breakdown cache) yields
+    // no lines.
     if state.is_scanned() {
-        let label = largest_extensions_label(&state.extension_breakdown(), 5);
-        if !label.is_empty() {
-            for line in label.lines() {
-                ui.label(line);
+        if let Some(stats) = &state.extension_stats {
+            let label = largest_extensions_label(stats, 5);
+            if !label.is_empty() {
+                for line in label.lines() {
+                    ui.label(line);
+                }
             }
         }
     }
@@ -1185,6 +1336,22 @@ pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
         }
         if ui.button("Evict to size limit").clicked() {
             let _ = state.plan_and_maybe_evict(false);
+        }
+        if ui.button("Show folder").clicked() {
+            match reveal_in_file_explorer(&state.dir) {
+                Ok(()) => {
+                    let message = format!(
+                        "Opened {} in the file explorer.",
+                        state.dir.display()
+                    );
+                    state.last_error = None;
+                    state.last_message = Some(message);
+                }
+                Err(error) => {
+                    state.last_message = None;
+                    state.last_error = Some(error);
+                }
+            }
         }
     });
 
@@ -2146,19 +2313,117 @@ mod tests {
         write_file(&cache.join("a.mp4"), b"abc"); // 3
         write_file(&cache.join("sub").join("b.png"), b"de"); // 2
 
-        let state = RenderCachePanelState::new(&cache);
+        let mut state = RenderCachePanelState::new(&cache);
         assert!(!state.is_scanned());
+        assert_eq!(state.extension_stats, None);
         let expected = vec![
             ExtensionStats { extension: "mp4".to_string(), bytes: 3, files: 1 },
             ExtensionStats { extension: "png".to_string(), bytes: 2, files: 1 },
         ];
         assert_eq!(state.extension_breakdown(), expected);
         assert_eq!(state.extension_breakdown(), extension_breakdown(&cache));
-        // The explicit walk leaves the lazy snapshot untouched.
+        // The explicit walk leaves the lazy snapshots untouched.
         assert!(!state.is_scanned());
         assert_eq!(state.size_bytes, None);
         assert_eq!(state.file_count, None);
+        assert_eq!(state.extension_stats, None);
+        // refresh_size (the scan path) populates the cached
+        // breakdown the panel UI labels from, matching the method.
+        assert_eq!(state.refresh_size(), 5);
+        assert_eq!(state.extension_stats.as_deref(), Some(expected.as_slice()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reveal_missing_path_errors_naming_it_without_spawning() {
+        // Only the existence-guard path is exercised against the real
+        // fn: the spawn is cfg(not(test))-gated, and the guard also
+        // returns before any command is built, so no file manager can
+        // be launched from here. Success-path coverage is the pure
+        // builder tests below instead.
+        let missing = temp_dir("reveal-missing").join("nope").join("cache");
+        assert!(!missing.exists(), "precondition: the path is missing");
+        let error = reveal_in_file_explorer(&missing)
+            .expect_err("a missing path cannot be revealed");
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "the error names the path: {error}"
+        );
+        assert!(!missing.exists(), "the guard creates/spawns nothing");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_command_windows_uses_explorer_select() {
+        // On this host the Windows arm is the compiled one: explorer
+        // takes a single "/select,<path>" argument. Asserted against
+        // an independent literal, without spawning explorer.
+        let dir = Path::new(r"C:\Users\u\AppData\Local\OpenEditor\render-cache");
+        assert_eq!(
+            reveal_command(dir),
+            Some((
+                "explorer".to_string(),
+                vec![r"/select,C:\Users\u\AppData\Local\OpenEditor\render-cache".to_string()],
+            ))
+        );
+        // A file path selects the file the same way.
+        let file = Path::new(r"C:\cache\frame.frm");
+        assert_eq!(
+            reveal_command(file),
+            Some(("explorer".to_string(), vec![r"/select,C:\cache\frame.frm".to_string()]))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reveal_command_macos_uses_open_reveal() {
+        let dir = Path::new("/Users/u/Library/Caches/OpenEditor/render-cache");
+        assert_eq!(
+            reveal_command(dir),
+            Some((
+                "open".to_string(),
+                vec![
+                    "-R".to_string(),
+                    "/Users/u/Library/Caches/OpenEditor/render-cache".to_string(),
+                ],
+            ))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reveal_command_linux_opens_dir_itself_and_file_parent() {
+        let base = temp_dir("reveal-linux");
+        let cache = base.join("cache");
+        let file = cache.join("frame.frm");
+        write_file(&file, b"x");
+
+        // A directory (the panel's case) opens itself.
+        assert_eq!(
+            reveal_command(&cache),
+            Some(("xdg-open".to_string(), vec![cache.display().to_string()]))
+        );
+        // An existing file opens its parent directory (xdg-open
+        // cannot select a file).
+        assert_eq!(
+            reveal_command(&file),
+            Some(("xdg-open".to_string(), vec![cache.display().to_string()]))
+        );
+        // A missing path (direct builder callers only; the reveal fn
+        // rejects these first) falls back to parent-or-path.
+        let missing = cache.join("missing.frm");
+        assert_eq!(
+            reveal_command(&missing),
+            Some(("xdg-open".to_string(), vec![cache.display().to_string()]))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn reveal_command_other_platforms_is_none() {
+        assert_eq!(reveal_command(Path::new("cache")), None);
     }
 }

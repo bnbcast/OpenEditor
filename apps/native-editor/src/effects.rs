@@ -49,12 +49,22 @@
 //! [`preset_by_name`]), offered as a picker row in
 //! [`render_effects_panel`]. There is deliberately no "Warm" preset:
 //! there is no warmth/hue field, so every name describes only the
-//! brightness/contrast/saturation/blur actually set. This overlaps
-//! conceptually with the richer `color::LOOK_PRESETS` library (30
-//! looks): e.g. `Vivid` mirrors Vibrant's contrast `15` / saturation
-//! `40` slice and `Mono` mirrors B&W Classic's saturation `-100`, but
-//! these are simplified effects-panel starter presets with unspecified
-//! fields left neutral. Note `color::apply_preset` takes a
+//! brightness/contrast/saturation/blur actually set. The set fields
+//! of the sourced presets are copied from the richer
+//! `color::LOOK_PRESETS` library (30 looks) — this list is a curated
+//! subset of its values, not a parallel invention: `Vivid`'s contrast
+//! `15` / saturation `40` are Vibrant's, `Mono`'s saturation `-100`
+//! is B&W Classic's, `Muted`'s saturation `-40` is Muted's, `Soft
+//! Blur`'s sigma `1.5` is Soft Glow's `blur_px`, `Dark Moody` mirrors
+//! Moody's brightness / contrast, and `Faded` is Faded Film's
+//! brightness / contrast / saturation. Fields a preset does not set
+//! stay neutral (the counterpart's other fields are omitted, not
+//! diverged); `Bright` and `Neutral` have no color counterpart and
+//! are effects-only. Compile-time derivation from `color::LOOK_PRESETS`
+//! is not used: `color::LookPreset::to_effect_state` is not a
+//! `const fn`, so [`EFFECT_PRESETS`] remains hand-written literals
+//! whose alignment is guarded by a test against `color::LOOK_PRESETS`.
+//! Note `color::apply_preset` takes a
 //! `color::LookPreset` while this module's namesake [`apply_preset`]
 //! takes an [`EffectPreset`] — qualify call sites accordingly.
 //!
@@ -248,12 +258,12 @@ pub struct EffectPreset {
 /// | preset | brightness | contrast | saturation | blur_px |
 /// |--------|-----------:|---------:|-----------:|--------:|
 /// | Vivid | 0 | +15 | +40 | 0 |
-/// | Muted | 0 | 0 | −30 | 0 |
+/// | Muted | 0 | 0 | −40 | 0 |
 /// | Mono | 0 | 0 | −100 | 0 |
-/// | Soft Blur | 0 | 0 | 0 | 6 |
+/// | Soft Blur | 0 | 0 | 0 | 1.5 |
 /// | Bright | +25 | 0 | 0 | 0 |
-/// | Dark Moody | −20 | +10 | 0 | 0 |
-/// | Faded | +10 | −20 | −20 | 0 |
+/// | Dark Moody | −15 | +25 | 0 | 0 |
+/// | Faded | +8 | −18 | −20 | 0 |
 /// | Neutral | 0 | 0 | 0 | 0 |
 ///
 /// `Mono` is greyscale the existing way — saturation `-100` maps to
@@ -262,15 +272,35 @@ pub struct EffectPreset {
 /// [`EffectState`] has no warmth/hue field, so warm-sounding looks are
 /// deliberately not invented here.
 ///
-/// Overlap with `color.rs`: the 30-look `color::LOOK_PRESETS` library
-/// is the richer source of truth for named looks (its `Vibrant` has
-/// the same contrast `15` / saturation `40` slice as `Vivid`, its
-/// `Muted` desaturates further, and its `B&W Classic` uses the same
-/// saturation `-100` as `Mono`; `Faded` rounds `Faded Film`'s
-/// `+8`/`-18`/`-20` to `+10`/`-20`/`-20`). These are the simplified,
-/// effects-panel starter presets required here; an integrator wanting
-/// one preset catalogue should source these names from `color.rs`
-/// rather than extend both lists in parallel.
+/// Sourced subset of `color.rs`: every preset below that has a color
+/// counterpart sets exactly the counterpart's values for the fields
+/// it sets, and leaves the rest neutral (a simplified slice of the
+/// look, not a divergent value):
+///
+/// - `Vivid` ← `Vibrant` (`color-vibrant`): contrast `15`, saturation
+///   `40` (Vibrant's brightness `5` omitted);
+/// - `Muted` ← `Muted` (`color-muted`): saturation `-40` (brightness
+///   `5` / contrast `-5` omitted);
+/// - `Mono` ← `B&W Classic` (`color-bw-classic`): saturation `-100`
+///   (contrast `10` omitted);
+/// - `Soft Blur` ← `Soft Glow` (`stylized-soft-glow`): `blur_px` `1.5`
+///   (brightness `15` / contrast `-15` / saturation `-10` omitted —
+///   the name stays `Soft Blur` because this preset remains blur-only,
+///   unlike the full Soft Glow look; both use the same `blur_px`
+///   field, so the sigma value is directly comparable);
+/// - `Dark Moody` ← `Moody` (`mood-moody`): brightness `-15`,
+///   contrast `+25` (saturation `-25` omitted);
+/// - `Faded` ← `Faded Film` (`vintage-faded-film`): brightness `+8`,
+///   contrast `-18`, saturation `-20` (all of its `eq` fields).
+///
+/// `Bright` and `Neutral` have no `color::LOOK_PRESETS` counterpart
+/// and are effects-panel-only. Deriving [`EFFECT_PRESETS`] from
+/// `color::LOOK_PRESETS` at compile time is not possible without
+/// changing `color.rs`: `LookPreset::to_effect_state` is not a
+/// `const fn` (it sanitizes via non-const helpers), so the values are
+/// copied here and kept aligned by the alignment test in this module.
+/// An integrator wanting one preset catalogue should source these
+/// names from `color.rs` rather than extend both lists in parallel.
 pub const EFFECT_PRESETS: &[EffectPreset] = &[
     EffectPreset {
         name: "Vivid",
@@ -289,7 +319,9 @@ pub const EFFECT_PRESETS: &[EffectPreset] = &[
         state: EffectState {
             brightness: 0.0,
             contrast: 0.0,
-            saturation: -30.0,
+            // Aligned to color.rs `Muted` (`color-muted`) saturation
+            // -40; its brightness 5 / contrast -5 stay omitted (slice).
+            saturation: -40.0,
             blur_px: 0.0,
             enabled: true,
         },
@@ -307,12 +339,15 @@ pub const EFFECT_PRESETS: &[EffectPreset] = &[
     },
     EffectPreset {
         name: "Soft Blur",
-        description: "Gaussian blur (sigma 6 px)",
+        description: "Gaussian blur (sigma 1.5 px)",
         state: EffectState {
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
-            blur_px: 6.0,
+            // Aligned to color.rs `Soft Glow` (`stylized-soft-glow`)
+            // blur_px 1.5 (same `blur_px` field, so directly
+            // comparable); its eq fields stay omitted (blur-only slice).
+            blur_px: 1.5,
             enabled: true,
         },
     },
@@ -329,10 +364,12 @@ pub const EFFECT_PRESETS: &[EffectPreset] = &[
     },
     EffectPreset {
         name: "Dark Moody",
-        description: "Darker, slightly higher contrast",
+        description: "Darker, higher contrast",
         state: EffectState {
-            brightness: -20.0,
-            contrast: 10.0,
+            // Aligned to color.rs `Moody` (`mood-moody`) brightness
+            // -15 / contrast 25; its saturation -25 stays omitted.
+            brightness: -15.0,
+            contrast: 25.0,
             saturation: 0.0,
             blur_px: 0.0,
             enabled: true,
@@ -342,8 +379,10 @@ pub const EFFECT_PRESETS: &[EffectPreset] = &[
         name: "Faded",
         description: "Washed-out, low-contrast look",
         state: EffectState {
-            brightness: 10.0,
-            contrast: -20.0,
+            // Aligned to color.rs `Faded Film` (`vintage-faded-film`)
+            // brightness 8 / contrast -18 / saturation -20.
+            brightness: 8.0,
+            contrast: -18.0,
             saturation: -20.0,
             blur_px: 0.0,
             enabled: true,
@@ -1124,15 +1163,20 @@ mod tests {
     fn presets_have_the_specified_values() {
         // (name, brightness, contrast, saturation, blur_px): only the
         // named fields differ from neutral; there is no Warm preset
-        // because there is no warmth/hue field.
+        // because there is no warmth/hue field. Values are the
+        // intentional T984 alignment to the `color.rs` counterparts
+        // (see the `EFFECT_PRESETS` docs): Muted saturation is now
+        // color's -40 (was -30), Soft Blur sigma is now Soft Glow's
+        // 1.5 (was 6), Dark Moody mirrors Moody's -15/+25, and Faded
+        // is Faded Film's exact +8/-18/-20 (was rounded +10/-20/-20).
         let expected: [(&str, f32, f32, f32, f32); 8] = [
             ("Vivid", 0.0, 15.0, 40.0, 0.0),
-            ("Muted", 0.0, 0.0, -30.0, 0.0),
+            ("Muted", 0.0, 0.0, -40.0, 0.0),
             ("Mono", 0.0, 0.0, -100.0, 0.0),
-            ("Soft Blur", 0.0, 0.0, 0.0, 6.0),
+            ("Soft Blur", 0.0, 0.0, 0.0, 1.5),
             ("Bright", 25.0, 0.0, 0.0, 0.0),
-            ("Dark Moody", -20.0, 10.0, 0.0, 0.0),
-            ("Faded", 10.0, -20.0, -20.0, 0.0),
+            ("Dark Moody", -15.0, 25.0, 0.0, 0.0),
+            ("Faded", 8.0, -18.0, -20.0, 0.0),
             ("Neutral", 0.0, 0.0, 0.0, 0.0),
         ];
         for (name, brightness, contrast, saturation, blur_px) in expected {
@@ -1143,6 +1187,72 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn presets_align_with_color_counterparts() {
+        // T984 dedupe (one direction, minimal): the set fields of each
+        // sourced effects preset must equal the same fields of its
+        // `color::LOOK_PRESETS` counterpart — intentional alignment,
+        // guarded here because `EFFECT_PRESETS` cannot be derived from
+        // `color.rs` at compile time (`to_effect_state` is not const).
+        // Fields left neutral in an effects preset are omitted slices
+        // of the counterpart, not divergences; `Bright` and `Neutral`
+        // have no counterpart and are not covered here.
+        let look =
+            |id: &str| crate::color::preset_by_id(id).expect("color counterpart preset");
+        let fx = |name: &str| {
+            preset_by_name(name)
+                .expect("built-in preset")
+                .state
+                .clone()
+        };
+
+        let vibrant = look("color-vibrant");
+        let vivid = fx("Vivid");
+        assert_eq!(vivid.contrast, vibrant.contrast, "Vivid/Vibrant contrast");
+        assert_eq!(
+            vivid.saturation, vibrant.saturation,
+            "Vivid/Vibrant saturation"
+        );
+
+        let muted = fx("Muted");
+        assert_eq!(
+            muted.saturation,
+            look("color-muted").saturation,
+            "Muted saturation"
+        );
+
+        let mono = fx("Mono");
+        assert_eq!(
+            mono.saturation,
+            look("color-bw-classic").saturation,
+            "Mono saturation"
+        );
+
+        let soft_blur = fx("Soft Blur");
+        assert_eq!(
+            soft_blur.blur_px,
+            look("stylized-soft-glow").blur_px,
+            "Soft Blur blur_px"
+        );
+
+        let moody = look("mood-moody");
+        let dark_moody = fx("Dark Moody");
+        assert_eq!(
+            dark_moody.brightness, moody.brightness,
+            "Dark Moody brightness"
+        );
+        assert_eq!(dark_moody.contrast, moody.contrast, "Dark Moody contrast");
+
+        let faded_film = look("vintage-faded-film");
+        let faded = fx("Faded");
+        assert_eq!(faded.brightness, faded_film.brightness, "Faded brightness");
+        assert_eq!(faded.contrast, faded_film.contrast, "Faded contrast");
+        assert_eq!(
+            faded.saturation, faded_film.saturation,
+            "Faded saturation"
+        );
     }
 
     #[test]

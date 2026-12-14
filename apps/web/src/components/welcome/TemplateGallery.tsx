@@ -1,5 +1,5 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
-import { Search, Loader2, Layers } from "@/icons/lucide-compat";
+import { Search, Loader2, Layers, X } from "@/icons/lucide-compat";
 import { Alert, AlertDescription, Button, Input } from "@openreel/ui";
 import {
   SOCIAL_MEDIA_CATEGORY_INFO,
@@ -36,6 +36,32 @@ export function TemplateGallery({ onTemplateApplied }: Props) {
     [selecting, setSelecting] = useState<string | null>(null);
   const selection = useRef(0);
   const selectionTrigger = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/" ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      )
+        return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      )
+        return;
+      event.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   useEffect(() => {
     let cancelled = false;
     const requests = selection,
@@ -187,6 +213,7 @@ export function TemplateGallery({ onTemplateApplied }: Props) {
           className="pointer-events-none absolute left-4 top-1/2 z-10 -translate-y-1/2 text-fg-3"
         />
         <Input
+          ref={searchInputRef}
           aria-label={t("Search templates")}
           value={query}
           onChange={(event) => {
@@ -194,8 +221,23 @@ export function TemplateGallery({ onTemplateApplied }: Props) {
             setPage(0);
           }}
           placeholder={t("Search templates...")}
-          className="h-10 w-full rounded-xl border-border bg-bg-2 pl-11 text-fg"
+          className={`h-10 w-full rounded-xl border-border bg-bg-2 pl-11 text-fg${query ? " pr-10" : ""}`}
         />
+        {query ? (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            type="button"
+            aria-label={t("Clear search")}
+            onClick={() => {
+              setQuery("");
+              setPage(0);
+            }}
+            className="absolute right-2 top-1/2 z-10 h-7 w-7 -translate-y-1/2 text-fg-3"
+          >
+            <X size={16} aria-hidden />
+          </Button>
+        ) : null}
       </div>
       <CategoryTabs
         selectedCategory={category}

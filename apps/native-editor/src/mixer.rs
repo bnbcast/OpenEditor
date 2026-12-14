@@ -19,7 +19,16 @@
 //! `Track.audio_rack.pan` (`-1..=1`). A missing rack/volume/pan reads
 //! as unity gain / centre pan. Non-audio tracks (`track_type !=
 //! Audio`) are skipped in both directions, preserving their original
-//! index in [`TrackMixerBinding::track_index`]. The master gain is
+//! index in [`TrackMixerBinding::track_index`].
+//!
+//! Display names ride along in [`MixerState::track_names`], parallel
+//! to `tracks` (lengths may differ — see the field docs):
+//! [`track_names_from_tracks`] clones `Track.name` for audio tracks
+//! only, in the same order as [`mixer_bindings_from_tracks`], so
+//! `track_names[i]` names the track `bindings[i]` points at. Stored
+//! names are raw; the panel trims at render time via
+//! [`display_name_for_track`], falling back to `Track {i+1}` for
+//! missing/blank names. The master gain is
 //! timeline-level only — there is no per-track counterpart — and is
 //! bridged separately against `Timeline.master_audio_rack` via
 //! [`master_gain_db_from_timeline`] / [`apply_master_gain_db`] (or
@@ -344,12 +353,46 @@ pub fn effective_gain_dbs(tracks: &[TrackMixerState]) -> Vec<f32> {
         .collect()
 }
 
+/// Sanitized display label for mixer row `index` given the stored
+/// `track_names`: the trimmed stored name when one is present and
+/// non-blank, otherwise the historic auto-label `Track {index+1}`
+/// (the fallback for a missing entry, an empty name, or a
+/// whitespace-only name). Pure: the stored names are never rewritten
+/// — only their ends are trimmed for display, inner spacing is kept.
+/// See also [`MixerState::track_display_name`].
+pub fn display_name_for_track(track_names: &[String], index: usize) -> String {
+    if let Some(raw) = track_names.get(index) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!("Track {}", index + 1)
+}
+
 /// Whole-mixer state: one [`TrackMixerState`] per track plus the
 /// master (mix-bus) gain applied after every track.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct MixerState {
     /// Per-track mixer state, in track order.
     pub tracks: Vec<TrackMixerState>,
+    /// Display names, parallel to `tracks`: `track_names[i]` is the
+    /// (raw, unsanitized) name for `tracks[i]`, in the same
+    /// audio-only order as the [`TrackMixerBinding`]s built from the
+    /// same model slice (see [`track_names_from_tracks`]).
+    ///
+    /// Invariant (intent, not enforced): the two vecs line up 1:1.
+    /// Their lengths *may* differ — e.g. a hand-built literal, or
+    /// `tracks` extended after `Default` — in which case rendering
+    /// falls back to `Track {i+1}` for missing/blank entries (see
+    /// [`display_name_for_track`]). Constructors establish the
+    /// parallel length: [`MixerState::new`] fills blank placeholders
+    /// and `mixer_state_*_from_tracks` copies the real `Track.name`
+    /// values; [`MixerState::sync_track_names`] re-establishes it
+    /// after tracks are rebuilt. Stored names are kept verbatim —
+    /// trimming is display-time only, and [`MixerState::sanitize`]
+    /// deliberately does not rewrite them.
+    pub track_names: Vec<String>,
     /// Master gain in dB, `-60..=12` (`0` = unity). Uses the same
     /// range and sanitising as the track faders; there is no master
     /// mute in this prototype.
@@ -358,10 +401,16 @@ pub struct MixerState {
 
 impl MixerState {
     /// Create a mixer from `tracks` (each sanitized) with unity
-    /// master gain.
+    /// master gain. `track_names` starts as blank placeholders
+    /// parallel to `tracks` (one `""` per track, rendered as
+    /// `Track {i+1}`); supply real names via
+    /// [`MixerState::sync_track_names`] or build the state with
+    /// `mixer_state_from_tracks`, which reads `Track.name`.
     pub fn new(tracks: Vec<TrackMixerState>) -> Self {
+        let track_names = vec![String::new(); tracks.len()];
         let mut state = Self {
             tracks,
+            track_names,
             master_gain_db: 0.0,
         };
         state.sanitize();
@@ -375,6 +424,42 @@ impl MixerState {
             track.sanitize();
         }
         self.master_gain_db = clamp_gain_db(self.master_gain_db);
+    }
+
+    /// Sanitized display label for row `index` (see
+    /// [`display_name_for_track`]): the trimmed `track_names[index]`
+    /// when present and non-blank, else `Track {index+1}`. Works for
+    /// any `index` and any `track_names` length.
+    pub fn track_display_name(&self, index: usize) -> String {
+        display_name_for_track(&self.track_names, index)
+    }
+
+    /// Replace `track_names` with `names`, **resized to
+    /// `tracks.len()`**: the given entries are cloned verbatim (no
+    /// trimming — sanitizing is display-time, see
+    /// [`display_name_for_track`]); if `names` is shorter than the
+    /// track list the remainder is padded with `""` blanks (rendered
+    /// as `Track {i+1}`), and any extra entries beyond `tracks.len()`
+    /// are truncated away. After this call
+    /// `track_names.len() == tracks.len()`; editing `tracks`
+    /// afterwards may make the lengths differ again, which rendering
+    /// tolerates. Track faders/master gain are untouched.
+    pub fn sync_track_names(&mut self, names: &[String]) {
+        self.track_names.clear();
+        self.track_names.extend(names.iter().cloned());
+        self.track_names.resize(self.tracks.len(), String::new());
+    }
+
+    /// Sync `track_names` from a model track slice via
+    /// [`track_names_from_tracks`] (audio tracks only, in bindings
+    /// order), then apply [`MixerState::sync_track_names`] resize
+    /// semantics against the current `tracks` length. For a
+    /// guaranteed 1:1 alignment, rebuild `tracks` from the same
+    /// slice first (or use `mixer_state_from_tracks`, which sets
+    /// both together).
+    pub fn sync_track_names_from_tracks(&mut self, tracks: &[model::Track]) {
+        let names = track_names_from_tracks(tracks);
+        self.sync_track_names(&names);
     }
 
     /// Whether any track is currently soloed.
@@ -565,6 +650,29 @@ pub fn mixer_bindings_from_tracks(tracks: &[model::Track]) -> Vec<TrackMixerBind
         .collect()
 }
 
+/// Display names for the audio tracks in `tracks`, cloned verbatim
+/// from the model's `Track.name` (`model::Track::name`, a plain
+/// `String`), in original order with non-audio tracks skipped.
+///
+/// Alignment guarantee: this applies the *same* audio-only filter
+/// ([`is_audio_model_track`]) in the same order as
+/// [`mixer_bindings_from_tracks`], so for the same slice
+/// `names[i] == tracks[bindings[i].track_index].name` and
+/// `names.len() == bindings.len()` — `names[i]` labels exactly the
+/// row `bindings[i]` (and `MixerState::tracks[i]`, when built from
+/// the same slice) belongs to. An all-non-audio or empty input
+/// yields an empty vec. Names are *not* trimmed or otherwise
+/// sanitized here; blank/whitespace names are stored raw and only
+/// fall back to `Track {i+1}` at display time (see
+/// [`display_name_for_track`]).
+pub fn track_names_from_tracks(tracks: &[model::Track]) -> Vec<String> {
+    tracks
+        .iter()
+        .filter(|track| is_audio_model_track(track))
+        .map(|track| track.name.clone())
+        .collect()
+}
+
 /// Whole-mixer state built from `tracks`: one sanitized
 /// [`TrackMixerState`] per **audio** track, in audio-track order,
 /// with unity master gain. This constructor only receives tracks,
@@ -580,6 +688,9 @@ pub fn mixer_bindings_from_tracks(tracks: &[model::Track]) -> Vec<TrackMixerBind
 /// project indices is needed (the normal write-back flow), or pair
 /// this with [`mixer_bindings_from_tracks`] — both apply the same
 /// filter in the same order, so their states line up elementwise.
+/// `track_names` is populated the same way (see
+/// [`track_names_from_tracks`]), so `mixer.track_names[i]` lines up
+/// with `mixer.tracks[i]` / `bindings[i]` elementwise.
 pub fn mixer_state_from_tracks(tracks: &[model::Track]) -> MixerState {
     mixer_state_and_bindings_from_tracks(tracks).0
 }
@@ -588,13 +699,17 @@ pub fn mixer_state_from_tracks(tracks: &[model::Track]) -> MixerState {
 /// map each mixer row back to its original project track index.
 /// The bindings' states are the rows the [`MixerState`] starts with;
 /// after the panel edits the state, write back with
-/// [`apply_mixer_state_to_tracks`].
+/// [`apply_mixer_state_to_tracks`]. The state's `track_names` come
+/// from [`track_names_from_tracks`] over the same slice, so
+/// `mixer.track_names[i] == tracks[bindings[i].track_index].name`
+/// and all three vecs have the same (audio-only) length.
 pub fn mixer_state_and_bindings_from_tracks(
     tracks: &[model::Track],
 ) -> (MixerState, Vec<TrackMixerBinding>) {
     let bindings = mixer_bindings_from_tracks(tracks);
     let mixer = MixerState {
         tracks: bindings.iter().map(|binding| binding.state).collect(),
+        track_names: track_names_from_tracks(tracks),
         master_gain_db: 0.0,
     };
     (mixer, bindings)
@@ -766,11 +881,15 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 
 /// Render the mixer panel into an existing `ui`: a heading, one row
 /// per track (label, mute/solo toggles, gain fader and pan slider —
-/// see [`render_track_mixer_row`]; auto-labelled `Track 1`,
-/// `Track 2`, …, since [`MixerState`] carries no names), then a
-/// separator and the master gain slider. An empty mixer shows a
-/// `No audio tracks` placeholder row but still renders the master
-/// slider.
+/// see [`render_track_mixer_row`]), then a separator and the master
+/// gain slider. Each row's label is
+/// [`MixerState::track_display_name`] over `state.track_names`: the
+/// trimmed stored name when present and non-blank, else the
+/// auto-label `Track 1`, `Track 2`, … — so a shorter/longer
+/// `track_names` vec (see the field docs) renders safely, and the
+/// stored names themselves are never rewritten. An empty mixer
+/// shows a `No audio tracks` placeholder row but still renders the
+/// master slider.
 ///
 /// Mutates `state` in place (state only, no side effects); all gains
 /// and track pans are sanitized before and after the widgets run.
@@ -783,8 +902,14 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     if state.tracks.is_empty() {
         ui.label("No audio tracks");
     } else {
-        for (index, track) in state.tracks.iter_mut().enumerate() {
-            render_track_mixer_row(ui, &format!("Track {}", index + 1), track);
+        // Labels are resolved up front (owned strings) so the
+        // immutable `track_names` borrow does not overlap the
+        // mutable per-track borrow below.
+        let labels: Vec<String> = (0..state.tracks.len())
+            .map(|index| state.track_display_name(index))
+            .collect();
+        for (track, label) in state.tracks.iter_mut().zip(labels.iter()) {
+            render_track_mixer_row(ui, label, track);
         }
     }
 
@@ -1230,6 +1355,92 @@ mod tests {
     }
 
     #[test]
+    fn sync_track_names_resizes_to_tracks_and_keeps_raw_entries() {
+        let mut mixer = MixerState::new(vec![
+            track(0.0, false, false),
+            track(-3.0, true, false),
+        ]);
+        // `new` starts with blank placeholders parallel to `tracks`.
+        assert_eq!(
+            mixer.track_names,
+            vec![String::new(), String::new()],
+            "blank placeholders, one per track"
+        );
+
+        // Equal length: entries stored verbatim (no trimming here).
+        mixer.sync_track_names(&["  Vox  ".to_string(), "Bass".to_string()]);
+        assert_eq!(
+            mixer.track_names,
+            vec!["  Vox  ".to_string(), "Bass".to_string()],
+            "raw entries preserved; trimming is display-time only"
+        );
+
+        // Shorter input: padded with "" blanks up to tracks.len().
+        mixer.sync_track_names(&["Only".to_string()]);
+        assert_eq!(mixer.track_names, vec!["Only".to_string(), String::new()]);
+
+        // Longer input: extras beyond tracks.len() truncated away.
+        mixer.sync_track_names(&[
+            "A".to_string(),
+            "B".to_string(),
+            "C".to_string(),
+        ]);
+        assert_eq!(mixer.track_names, vec!["A".to_string(), "B".to_string()]);
+
+        // Empty input: every row padded blank (still parallel).
+        mixer.sync_track_names(&[]);
+        assert_eq!(
+            mixer.track_names,
+            vec![String::new(), String::new()],
+            "resized to tracks.len(), not to names.len()"
+        );
+
+        // Name sync leaves the faders alone.
+        assert_eq!(
+            mixer.tracks,
+            vec![track(0.0, false, false), track(-3.0, true, false)]
+        );
+
+        // No tracks: any supplied names truncate away entirely.
+        let mut empty = MixerState::default();
+        empty.sync_track_names(&["X".to_string()]);
+        assert!(empty.track_names.is_empty());
+    }
+
+    #[test]
+    fn track_display_name_trims_and_falls_back_to_track_n() {
+        let names = vec![
+            "  Lead  Vox  ".to_string(),
+            String::new(),
+            "   ".to_string(),
+            "Bass".to_string(),
+        ];
+        // Ends trimmed, inner spacing kept.
+        assert_eq!(display_name_for_track(&names, 0), "Lead  Vox");
+        // Empty and whitespace-only stored names fall back.
+        assert_eq!(display_name_for_track(&names, 1), "Track 2");
+        assert_eq!(display_name_for_track(&names, 2), "Track 3");
+        assert_eq!(display_name_for_track(&names, 3), "Bass");
+        // Missing entries (index beyond the vec) fall back too.
+        assert_eq!(display_name_for_track(&names, 4), "Track 5");
+        assert_eq!(display_name_for_track(&names, 99), "Track 100");
+        assert_eq!(display_name_for_track(&[], 0), "Track 1");
+
+        // The method agrees with the free helper, including when
+        // `track_names` is shorter than `tracks` (allowed mismatch).
+        let mut mixer = MixerState::new(vec![TrackMixerState::default(); 5]);
+        mixer.track_names = names;
+        for index in 0..5 {
+            assert_eq!(
+                mixer.track_display_name(index),
+                display_name_for_track(&mixer.track_names, index),
+                "row {index}"
+            );
+        }
+        assert_eq!(mixer.track_display_name(4), "Track 5");
+    }
+
+    #[test]
     fn master_linear_gain_points() {
         let mut mixer = MixerState::default();
         approx(mixer.master_linear_gain(), 1.0);
@@ -1508,6 +1719,83 @@ mod tests {
         assert!(mixer_state_from_tracks(&tracks).tracks.is_empty());
         let (_, bindings) = mixer_state_and_bindings_from_tracks(&tracks);
         assert!(bindings.is_empty());
+    }
+
+    #[test]
+    fn track_names_from_tracks_audio_only_aligns_with_bindings() {
+        // `model_track` copies its id into `name`; override `name`
+        // on the audio rows to prove the source field and that
+        // stored names stay raw (spaced / whitespace-only alike).
+        let mut spaced = model_track("a1", model::TrackType::Audio, false, false, None);
+        spaced.name = "  Drums  ".to_string();
+        let mut blank_named =
+            model_track("a3", model::TrackType::Audio, false, false, None);
+        blank_named.name = "   ".to_string();
+        let tracks = vec![
+            model_track("v0", model::TrackType::Video, false, false, None), // 0 skipped
+            spaced,                                                        // 1 audio
+            model_track("t2", model::TrackType::Text, false, false, None), // 2 skipped
+            blank_named,                                                   // 3 audio
+            model_track("i4", model::TrackType::Image, false, false, None), // 4 skipped
+            model_track("a5", model::TrackType::Audio, false, false, None), // 5 audio
+        ];
+
+        let bindings = mixer_bindings_from_tracks(&tracks);
+        let names = track_names_from_tracks(&tracks);
+
+        // Audio-only, original order, raw `Track.name` clones.
+        assert_eq!(
+            names,
+            vec![
+                "  Drums  ".to_string(),
+                "   ".to_string(),
+                "a5".to_string()
+            ],
+            "non-audio names (v0/t2/i4) absent, audio names verbatim"
+        );
+        assert_eq!(names.len(), bindings.len());
+
+        // Elementwise alignment: row i names bindings[i]'s track.
+        for (row, (name, binding)) in names.iter().zip(bindings.iter()).enumerate() {
+            assert_eq!(binding.track_index, [1usize, 3, 5][row], "row {row}");
+            assert_eq!(
+                *name, tracks[binding.track_index].name,
+                "row {row} must name the bound project track"
+            );
+        }
+
+        // A state built from the same slice carries the same
+        // alignment across names / tracks / bindings.
+        let (mixer, pair_bindings) = mixer_state_and_bindings_from_tracks(&tracks);
+        assert_eq!(pair_bindings, bindings);
+        assert_eq!(mixer.track_names, names);
+        assert_eq!(mixer.track_names.len(), mixer.tracks.len());
+        assert_eq!(mixer_state_from_tracks(&tracks).track_names, names);
+
+        // Display sanitizing differs from raw storage.
+        assert_eq!(mixer.track_display_name(0), "Drums");
+        assert_eq!(
+            mixer.track_display_name(1),
+            "Track 2",
+            "whitespace-only stored name falls back at display time"
+        );
+
+        // The from-tracks sync helper lands on the same names when
+        // the rows were rebuilt at matching length.
+        let mut rebuilt = MixerState::new(vec![TrackMixerState::default(); 3]);
+        rebuilt.sync_track_names_from_tracks(&tracks);
+        assert_eq!(rebuilt.track_names, names);
+
+        // Empty / no-audio inputs yield no names.
+        assert!(track_names_from_tracks(&[]).is_empty());
+        let no_audio = [model_track(
+            "v",
+            model::TrackType::Video,
+            false,
+            false,
+            None,
+        )];
+        assert!(track_names_from_tracks(&no_audio).is_empty());
     }
 
     #[test]
@@ -1805,6 +2093,7 @@ mod tests {
         let tracks_before = vec![track_with_pan(-3.0, true, false, 0.25)];
         let mut mixer = MixerState {
             tracks: tracks_before.clone(),
+            track_names: vec!["Lead".to_string()],
             master_gain_db: 9.0,
         };
 
@@ -1857,8 +2146,15 @@ mod tests {
                 track_with_pan(-3.0, true, true, -0.25),
                 track_with_pan(f32::NAN, false, false, f32::NAN),
             ],
+            // Shorter than `tracks` on purpose: row 0 trims, row 1 is
+            // whitespace-only, row 2 has no stored name at all.
+            track_names: vec!["  Vox  ".to_string(), "   ".to_string()],
             master_gain_db: 999.0,
         };
+        // Logical (non-egui-text) label checks for the rows below.
+        assert_eq!(mixer.track_display_name(0), "Vox");
+        assert_eq!(mixer.track_display_name(1), "Track 2");
+        assert_eq!(mixer.track_display_name(2), "Track 3");
         let ctx = Context::default();
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1875,11 +2171,17 @@ mod tests {
         assert_eq!(mixer.tracks[2].gain_db, 0.0);
         assert_eq!(mixer.tracks[2].pan, 0.0);
         assert_eq!(mixer.master_gain_db, MAX_GAIN_DB);
+        assert_eq!(
+            mixer.track_names,
+            vec!["  Vox  ".to_string(), "   ".to_string()],
+            "rendering sanitizes gains/pans, never the stored names"
+        );
 
         // An empty mixer still renders (placeholder + master slider)
         // and sanitizes the master.
         let mut empty = MixerState {
             tracks: Vec::new(),
+            track_names: Vec::new(),
             master_gain_db: f32::INFINITY,
         };
         let _ = ctx.run(RawInput::default(), |ctx| {

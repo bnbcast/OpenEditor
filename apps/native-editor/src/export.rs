@@ -1,13 +1,15 @@
 //! Serial ffmpeg export engine (native, T513): build the ffmpeg argv for a
-//! whole-file MP4 export, spawn ffmpeg with it, and surface progress parsed
-//! from ffmpeg's stderr.
+//! whole-file export (MP4 by default), spawn ffmpeg with it, and surface
+//! progress parsed from ffmpeg's stderr.
 //!
 //! The argv conventions mirror the Tauri export path
 //! (`apps/desktop-tauri/src-tauri/src/commands/export_args.rs`): `-y` first,
 //! SDR BT.709 colour pipeline, `-c:v libx264`, `-pix_fmt yuv420p`,
 //! `-preset fast` (the `balanced` default), `-c:a aac` with the audio
-//! bitrate clamped to 32..=512 kbps, `-movflags +faststart` (muxer inferred
-//! from the `.mp4` output path, so no `-f` is emitted), and
+//! bitrate clamped to 32..=512 kbps, `-movflags +faststart` for MP4
+//! (muxer inferred from the `.mp4` output path, so no `-f` is emitted;
+//! [`ExportFormat::Mkv`] instead emits an explicit `-f matroska` before
+//! the output), and
 //! `-progress pipe:2 -nostats` last-but-one. Two deliberate differences from
 //! `export_args.rs`: rate control is the explicit `-b:v <kbps>k` bitrate from
 //! [`ExportSettings`] instead of constant-quality CRF, and arguments are
@@ -64,38 +66,47 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use crate::effects::EffectState;
 
-/// Container for a serial export. Only MP4 exists today (mirroring the
-/// `export_args.rs` default path); the enum keeps the settings explicit so
-/// other containers can be refused honestly instead of guessed later.
+/// Container for a serial export. MP4 is the default (mirroring the
+/// `export_args.rs` default path); MKV is selected explicitly via
+/// [`ExportSettings::format`] and emitted as ffmpeg's `matroska` muxer
+/// by [`build_ffmpeg_args`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
     #[default]
     Mp4,
+    Mkv,
 }
 
 impl ExportFormat {
-    /// Lowercase container name (`"mp4"`).
+    /// Lowercase container name (`"mp4"` / `"mkv"`). This is the name
+    /// settings/snapshot serialization carries, not necessarily ffmpeg's
+    /// muxer name: MKV's muxer is `"matroska"` (see [`build_ffmpeg_args`]),
+    /// so do not pass `as_str()` verbatim to `-f`.
     pub fn as_str(self) -> &'static str {
         match self {
             ExportFormat::Mp4 => "mp4",
+            ExportFormat::Mkv => "mkv",
         }
     }
 
-    /// File extension implied by the container (`"mp4"`). ffmpeg infers the
-    /// muxer from the output path, so `output_path` should carry it.
+    /// File extension implied by the container (`"mp4"` / `"mkv"`). For
+    /// MP4 ffmpeg infers the muxer from the output path, so `output_path`
+    /// should carry it; for MKV the muxer is forced with `-f matroska`,
+    /// so the `.mkv` extension is advisory.
     pub fn extension(self) -> &'static str {
         self.as_str()
     }
 }
 
-/// Settings for one serial MP4 export.
+/// Settings for one serial export.
 ///
 /// Defaults ([`ExportSettings::default`] / [`ExportSettings::new`]) mirror
 /// `DEFAULT_VIDEO_SETTINGS` in `packages/core/src/export/types.ts`:
 /// 1920x1080, 30 fps, 5000 kbps video, 192 kbps audio, MP4.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportSettings {
-    /// Output `.mp4` path, passed to ffmpeg verbatim as the last argument.
+    /// Output path (`.mp4` for MP4, `.mkv` for MKV), passed to ffmpeg
+    /// verbatim as the last argument.
     pub output_path: PathBuf,
     /// Frame width in pixels (must be positive and even: `yuv420p`).
     pub width: u32,
@@ -110,7 +121,7 @@ pub struct ExportSettings {
     /// clamped to 32..=512 when a WAV is present. `0` omits `-b:a` and lets
     /// ffmpeg pick the AAC default (mirroring `export_args.rs`).
     pub audio_bitrate_kbps: u32,
-    /// Output container (MP4 only).
+    /// Output container (MP4 by default; see [`ExportFormat`]).
     pub format: ExportFormat,
 }
 
@@ -560,10 +571,10 @@ pub fn build_ffmpeg_args(
     if settings.video_bitrate_kbps == 0 {
         return Err("settings.video_bitrate_kbps must be positive".to_string());
     }
-    // MP4 is the only container; the match keeps that true by construction
-    // if a variant is ever added without argv support.
+    // Every variant has argv support below; the match keeps that true by
+    // construction if a variant is ever added without it.
     match settings.format {
-        ExportFormat::Mp4 => {}
+        ExportFormat::Mp4 | ExportFormat::Mkv => {}
     }
     if let VideoInputSpec::PngSequence(pattern) = input {
         if pattern.as_os_str().is_empty() {
@@ -662,10 +673,17 @@ pub fn build_ffmpeg_args(
         }
     }
 
-    // MP4 muxer inferred from the output extension; faststart moves the
-    // moov atom to the front for web playback. `-progress pipe:2` sends
-    // machine-readable progress to stderr (parsed by `run_export`).
-    push_pair(&mut args, "-movflags", "+faststart");
+    // Container: MP4's muxer is inferred from the output extension and
+    // faststart moves the moov atom to the front for web playback; MKV
+    // forces ffmpeg's `matroska` muxer explicitly (robust even if
+    // `output_path` lacks a `.mkv` extension) and takes no `-movflags`
+    // (MP4-specific; Matroska has no moov atom to move). `-progress
+    // pipe:2` sends machine-readable progress to stderr (parsed by
+    // `run_export`).
+    match settings.format {
+        ExportFormat::Mp4 => push_pair(&mut args, "-movflags", "+faststart"),
+        ExportFormat::Mkv => push_pair(&mut args, "-f", "matroska"),
+    }
     push_pair(&mut args, "-progress", "pipe:2");
     push(&mut args, "-nostats");
     push(&mut args, settings.output_path.as_os_str().to_os_string());
@@ -1395,6 +1413,160 @@ mod tests {
         assert_eq!(s.audio_bitrate_kbps, 192);
         assert_eq!(s.format, ExportFormat::Mp4);
         assert_eq!(ExportFormat::Mp4.extension(), "mp4");
+    }
+
+    #[test]
+    fn export_format_names_and_default_stays_mp4() {
+        // No `FromStr`/parse fn exists on `ExportFormat` in this module
+        // (parsing lives in the dialog/queue snapshots), so roundtrip
+        // here is `as_str`/`extension` agreement for each variant.
+        assert_eq!(ExportFormat::Mp4.as_str(), "mp4");
+        assert_eq!(ExportFormat::Mp4.extension(), "mp4");
+        assert_eq!(ExportFormat::Mkv.as_str(), "mkv");
+        assert_eq!(ExportFormat::Mkv.extension(), "mkv");
+        assert_eq!(ExportFormat::default(), ExportFormat::Mp4);
+        assert_eq!(ExportSettings::default().format, ExportFormat::Mp4);
+        assert_eq!(
+            ExportSettings::new("out.mkv").format,
+            ExportFormat::Mp4,
+            "new() keeps the Mp4 default regardless of path spelling"
+        );
+    }
+
+    #[test]
+    fn mkv_args_emit_matroska_muxer_before_output_without_movflags() {
+        let mut s = settings();
+        s.format = ExportFormat::Mkv;
+        s.output_path = PathBuf::from("/tmp/out.mkv");
+        let args = build_ffmpeg_args(
+            &s,
+            &VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png")),
+            Some(Path::new("/tmp/audio.wav")),
+        )
+        .expect("mkv settings build");
+        let a = str_args(&args);
+
+        // Explicit muxer (ffmpeg's name is `matroska`, not `as_str`'s
+        // `mkv`), sitting before the output path (the last element).
+        // PNG input has no input-side `-f`, so this is the only one.
+        assert!(pair(&a, "-f", "matroska"), "{}", a.join(" "));
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-f").count(), 1);
+        let f_pos = a.iter().position(|arg| arg == "-f").expect("-f present");
+        assert!(
+            f_pos + 1 < a.len() - 1,
+            "matroska pair must precede output: {}",
+            a.join(" ")
+        );
+        assert_eq!(a.last().map(String::as_str), Some("/tmp/out.mkv"));
+        // No MP4-only faststart for Matroska.
+        assert!(!a.iter().any(|x| x == "-movflags"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "+faststart"), "{}", a.join(" "));
+        // The rest of the pipeline is container-agnostic and unchanged.
+        assert!(pair(&a, "-vf", "scale=out_color_matrix=bt709:out_range=tv"));
+        assert!(pair(&a, "-c:v", "libx264"));
+        assert!(pair(&a, "-b:v", "5000k"));
+        assert!(pair(&a, "-pix_fmt", "yuv420p"));
+        assert!(pair(&a, "-c:a", "aac"));
+        assert!(pair(&a, "-b:a", "192k"));
+        assert!(pair(&a, "-progress", "pipe:2"));
+    }
+
+    #[test]
+    fn mp4_args_unchanged_golden_no_explicit_format_flag() {
+        // Golden argv for the default Mp4 settings: muxer inferred from
+        // the `.mp4` extension (no output `-f` pair), faststart kept.
+        let args = build_ffmpeg_args(
+            &settings(),
+            &VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png")),
+            Some(Path::new("/tmp/audio.wav")),
+        )
+        .expect("mp4 settings build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-framerate",
+            "30",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "frame-%06d.png",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-b:v",
+            "5000k",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        assert!(!pair(&a, "-f", "matroska"), "{}", a.join(" "));
+        assert!(!pair(&a, "-f", "mp4"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn mkv_effects_chain_still_appends_in_single_vf_arg() {
+        // `build_ffmpeg_args_with_effects` delegates to
+        // `build_ffmpeg_args`, so the Mkv container handling must
+        // survive the effects rewrite of the single `-vf` element.
+        let mut s = settings();
+        s.format = ExportFormat::Mkv;
+        s.output_path = PathBuf::from("/tmp/out.mkv");
+        let baseline =
+            build_ffmpeg_args(&s, &VideoInputSpec::Pipe, None).expect("mkv baseline build");
+        // Empty effects delegate unchanged for Mkv too.
+        assert_eq!(
+            build_ffmpeg_args_with_effects(&s, &VideoInputSpec::Pipe, None, &[])
+                .expect("mkv empty-effects build"),
+            baseline
+        );
+
+        let effects = [effect_state(25.0, 0.0, 0.0, 0.0)];
+        let args = build_ffmpeg_args_with_effects(&s, &VideoInputSpec::Pipe, None, &effects)
+            .expect("mkv effects build");
+        let a = str_args(&args);
+        let expected_vf = "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.25";
+        assert!(pair(&a, "-f", "matroska"), "{}", a.join(" "));
+        assert!(pair(&a, "-vf", expected_vf), "{}", a.join(" "));
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        assert!(!a.iter().any(|x| x == "-movflags"), "{}", a.join(" "));
+        assert_eq!(args.len(), baseline.len());
+        for (got, expected) in args.iter().zip(baseline.iter()) {
+            if expected.to_str() == Some("scale=out_color_matrix=bt709:out_range=tv") {
+                assert_eq!(got.to_str(), Some(expected_vf));
+            } else {
+                assert_eq!(got, expected);
+            }
+        }
     }
 
     #[test]

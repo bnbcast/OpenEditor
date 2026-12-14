@@ -98,6 +98,87 @@ describe("full shadcn responsive template gallery", () => {
     );
     expect(screen.getByText("No templates found")).toBeInTheDocument();
   });
+  it("filters by tag and name, clearing restores all, and matches id like native filter_templates", async () => {
+    render(<TemplateGallery />);
+    await screen.findByRole("button", { name: "YouTube Intro" });
+    const search = screen.getByRole("textbox", { name: "Search templates" });
+    fireEvent.change(search, { target: { value: "memories" } });
+    expect(
+      screen.getByRole("button", { name: "Photo Slideshow" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "YouTube Intro" }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "LOCAL ORIGINALS" } });
+    expect(
+      screen.getByRole("button", { name: "Local originals" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Photo Slideshow" }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "" } });
+    expect(
+      screen.getByRole("button", { name: "YouTube Intro" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Local originals" }),
+    ).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "builtin-quote-card" } });
+    expect(
+      screen.getByRole("button", { name: "Quote Card" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Local originals" }),
+    ).not.toBeInTheDocument();
+  });
+  it("shows a clear-search button that clears the query and restores cards", async () => {
+    render(<TemplateGallery />);
+    await screen.findByRole("button", { name: "YouTube Intro" });
+    const search = screen.getByRole("textbox", { name: "Search templates" });
+    expect(
+      screen.queryByRole("button", { name: "Clear search" }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "memories" } });
+    expect(
+      screen.getByRole("button", { name: "Photo Slideshow" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "YouTube Intro" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+    expect(
+      screen.getByRole("button", { name: "YouTube Intro" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Local originals" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Clear search" }),
+    ).not.toBeInTheDocument();
+  });
+  it("focuses the search input on / without stealing it from another field", async () => {
+    render(
+      <>
+        <TemplateGallery />
+        <input aria-label="Other field" />
+      </>,
+    );
+    await screen.findByRole("button", { name: "YouTube Intro" });
+    const search = screen.getByRole("textbox", { name: "Search templates" });
+    const other = screen.getByRole("textbox", { name: "Other field" });
+    expect(search).not.toHaveFocus();
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(search).toHaveFocus();
+    other.focus();
+    expect(other).toHaveFocus();
+    fireEvent.keyDown(other, { key: "/" });
+    expect(other).toHaveFocus();
+    expect(search).not.toHaveFocus();
+    other.blur();
+    fireEvent.keyDown(document.body, { key: "/", ctrlKey: true });
+    expect(search).not.toHaveFocus();
+  });
   it("ignores a late local selection after a different template was chosen", async () => {
     let finish!: (value: typeof local) => void;
     vi.mocked(engine.loadTemplate).mockImplementationOnce(

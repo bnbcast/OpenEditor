@@ -1002,6 +1002,35 @@ pub fn delete_keyframe(
     }
 }
 
+/// Set the `value` of the keyframe at `index` to `value`, returning
+/// whether the write happened. Pure list operation used by the panel
+/// per-row `DragValue` editors ([`render_keyframes_panel`]): on
+/// `false` the list is unchanged (the caller's temp copy is simply
+/// dropped, so the next frame re-reads the stored value — the
+/// revert). `false` when `index` is out of bounds or `value` is
+/// non-finite (`NaN`/`±∞` are never stored). Finite values are
+/// stored verbatim, at any magnitude and sign: this file defines no
+/// per-property value-range constants, so there is deliberately no
+/// clamping here or in the panel's `DragValue` — finite-only.
+/// Only `value` changes; `at_sec`/`property` and every other entry
+/// are untouched.
+pub fn set_keyframe_value(
+    keyframes: &mut Vec<KeyframeView>,
+    index: usize,
+    value: f64,
+) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    match keyframes.get_mut(index) {
+        Some(view) => {
+            view.value = value;
+            true
+        }
+        None => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Timeline clip `keyframe_secs` bridge (T720)
 // ---------------------------------------------------------------------------
@@ -1640,14 +1669,12 @@ impl KeyframesPanelState {
         added
     }
 
-    /// Replace the selected keyframe's value. Returns `false` when
-    /// nothing valid is selected.
+    /// Replace the selected keyframe's value (via
+    /// [`set_keyframe_value`]). Returns `false` — value unchanged —
+    /// when nothing valid is selected or `value` is non-finite.
     pub fn update_selected_value(&mut self, value: f64) -> bool {
-        match self.selected.and_then(|idx| self.keyframes.get_mut(idx)) {
-            Some(view) => {
-                view.value = value;
-                true
-            }
+        match self.selected {
+            Some(idx) => set_keyframe_value(&mut self.keyframes, idx, value),
             None => false,
         }
     }
@@ -1764,8 +1791,12 @@ impl KeyframesPanelState {
 /// keyframe at playhead" (enabled only while the playhead is inside
 /// `clip` and the chosen property's primary channel has no keyframe at
 /// that clip-local time), the sorted keyframe list for the selected
-/// clip (clicking a row selects it), and — for the selected keyframe —
-/// a value field plus "Delete keyframe".
+/// clip (each row is `"<at>s · <property>"` plus a per-row value
+/// `DragValue`; clicking the label selects the row), and — for the
+/// selected keyframe — a value field plus "Delete keyframe". Row
+/// value edits go through a temp copy + `changed()`
+/// ([`set_keyframe_value`], finite-only — this file has no
+/// per-property value-range constants to clamp to).
 ///
 /// `clip` is the selected clip: its timing gates the add button, its
 /// current fields supply new keyframes' values, and its `start_time`
@@ -1857,13 +1888,33 @@ pub fn render_keyframes_panel(
                 ui.label("No keyframes");
             }
             for idx in 0..state.keyframes.len() {
-                let (label, is_selected) = {
+                // Row label without the value (`KeyframeView::label`
+                // minus its trailing value): the value is shown by
+                // the per-row DragValue instead of being duplicated.
+                let (row_label, is_selected, current_value) = {
                     let view = &state.keyframes[idx];
-                    (view.label(), state.selected == Some(idx))
+                    (
+                        format!("{:.2}s · {}", view.at_sec, view.property),
+                        state.selected == Some(idx),
+                        view.value,
+                    )
                 };
-                if ui.selectable_label(is_selected, label).clicked() {
-                    seek_target = state.click_keyframe(idx, clip.start_time);
-                }
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(is_selected, row_label).clicked() {
+                        seek_target = state.click_keyframe(idx, clip.start_time);
+                    }
+                    // Per-row value edit (temp + changed, the
+                    // inspector pattern): DragValue edits a copy;
+                    // only a changed temp is written back, via
+                    // `set_keyframe_value` — a non-finite temp is
+                    // rejected there and the stored value stands.
+                    // No per-property range consts exist in this
+                    // file, so no DragValue range clamp is set.
+                    let mut temp_value = current_value;
+                    if ui.add(DragValue::new(&mut temp_value).speed(0.1)).changed() {
+                        set_keyframe_value(&mut state.keyframes, idx, temp_value);
+                    }
+                });
             }
         });
 
@@ -1872,7 +1923,13 @@ pub fn render_keyframes_panel(
         Some(idx) => {
             ui.horizontal(|ui| {
                 ui.label("Value:");
-                ui.add(DragValue::new(&mut state.keyframes[idx].value).speed(0.1));
+                // Same temp + changed + setter path as the per-row
+                // editors above (previously a direct `&mut` binding
+                // into the stored value, bypassing the finite check).
+                let mut temp_value = state.keyframes[idx].value;
+                if ui.add(DragValue::new(&mut temp_value).speed(0.1)).changed() {
+                    set_keyframe_value(&mut state.keyframes, idx, temp_value);
+                }
             });
             if ui.button("Delete keyframe").clicked() {
                 state.delete_selected();
@@ -2694,6 +2751,97 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(delete_keyframe(&mut views, 42), None);
         assert_eq!(views.len(), 1, "out-of-bounds delete is a no-op");
+    }
+
+    // -- per-row value editing: `set_keyframe_value` -------------------------
+
+    #[test]
+    fn set_keyframe_value_writes_only_the_target_row() {
+        let mut views = vec![
+            view(0.0, "opacity", 0.1),
+            view(1.5, "position.x", 12.5),
+            view(3.0, "volume", 0.6),
+        ];
+        assert!(set_keyframe_value(&mut views, 1, -40.25));
+        assert_eq!(
+            views,
+            vec![
+                view(0.0, "opacity", 0.1),
+                view(1.5, "position.x", -40.25),
+                view(3.0, "volume", 0.6),
+            ],
+            "only the target value changes; time/property/neighbours intact"
+        );
+        // Ends, zero, and a repeated overwrite all land.
+        assert!(set_keyframe_value(&mut views, 0, 0.0));
+        assert!(set_keyframe_value(&mut views, 2, 1.0));
+        assert!(set_keyframe_value(&mut views, 2, 2.0));
+        assert_eq!(views[0].value, 0.0);
+        assert_eq!(views[2].value, 2.0);
+    }
+
+    #[test]
+    fn set_keyframe_value_rejects_out_of_bounds_and_non_finite() {
+        let original = vec![view(0.0, "opacity", 0.1), view(1.0, "opacity", 0.5)];
+
+        // Out of bounds (index == len and beyond): false, unchanged.
+        let mut views = original.clone();
+        for index in [2, 99] {
+            assert!(!set_keyframe_value(&mut views, index, 1.0), "index {index}");
+            assert_eq!(views, original);
+        }
+
+        // Non-finite at a valid index: false, stored value stands
+        // (the UI drops its temp — the revert).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!set_keyframe_value(&mut views, 1, bad), "value {bad}");
+            assert_eq!(views, original, "non-finite {bad} must not be stored");
+        }
+
+        // Both invalid at once is still just false, unchanged.
+        assert!(!set_keyframe_value(&mut views, 99, f64::NAN));
+        assert_eq!(views, original);
+
+        // Empty list: every index is out of bounds.
+        let mut empty: Vec<KeyframeView> = Vec::new();
+        assert!(!set_keyframe_value(&mut empty, 0, 1.0));
+        assert!(!set_keyframe_value(&mut empty, 0, f64::NAN));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn set_keyframe_value_is_finite_only_with_no_range_clamp() {
+        // This file has no per-property value-range consts, so any
+        // finite magnitude/sign is stored verbatim (no clamping to
+        // e.g. 0..=1 for opacity/volume).
+        let mut views = vec![view(0.0, "opacity", 0.5), view(1.0, "volume", 0.5)];
+        assert!(set_keyframe_value(&mut views, 0, 42.0));
+        assert!(set_keyframe_value(&mut views, 1, -7.25));
+        assert!(set_keyframe_value(&mut views, 0, f64::MAX));
+        assert_eq!(views[0].value, f64::MAX, "finite extremes are not clamped");
+        assert_eq!(views[1].value, -7.25);
+    }
+
+    #[test]
+    fn state_update_selected_value_delegates_to_the_finite_setter() {
+        let mut state = KeyframesPanelState {
+            keyframes: vec![view(0.0, "opacity", 0.1), view(1.0, "opacity", 0.5)],
+            selected: Some(1),
+            ..KeyframesPanelState::default()
+        };
+        assert!(state.update_selected_value(0.25));
+        assert_eq!(state.keyframes[1].value, 0.25);
+        // Non-finite is rejected (previously stored verbatim).
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(!state.update_selected_value(bad), "value {bad}");
+            assert_eq!(state.keyframes[1].value, 0.25);
+        }
+        // No / stale selection stays false, list untouched.
+        state.selected = None;
+        assert!(!state.update_selected_value(1.0));
+        state.selected = Some(99);
+        assert!(!state.update_selected_value(1.0));
+        assert_eq!(state.keyframes[1].value, 0.25);
     }
 
     // -- timeline clip `keyframe_secs` bridge (T720) --------------------------

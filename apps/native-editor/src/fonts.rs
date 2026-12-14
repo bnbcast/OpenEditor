@@ -56,8 +56,33 @@
 //! (or one that becomes unreadable between the metadata check and the
 //! read) can be listed as available yet fail or be skipped at load
 //! time.
+//!
+//! # Load status
+//!
+//! Every [`try_load_fonts`] call records its *final* outcome in a
+//! process-wide [`FontLoadStatus`], readable via
+//! [`last_font_load_status`]: on success `attempted` and `registered`
+//! are `true` and `loaded_path` is the registered path; when no
+//! candidate exists or can be read, `attempted` is `true` with
+//! `registered == false` and `loaded_path == None`. Candidates that
+//! fail to read (or are empty) are skipped exactly as before and are
+//! not recorded individually — only the final outcome is. Before any
+//! call the status is the default (`attempted == false`).
+//! [`load_fonts`] delegates to [`try_load_fonts`], so it inherits this
+//! recording.
+//!
+//! Async note (T934): if a future design spawns a reader
+//! thread/task instead of reading inline, these semantics must
+//! survive — record the status at registration time (the success
+//! record once the bytes are handed to `Context::set_fonts`, the
+//! failure record once the reader has exhausted all candidates),
+//! exactly once per logical attempt, rather than when the background
+//! read starts or per candidate read. The snapshot then keeps
+//! meaning "the last completed [`try_load_fonts`] outcome" regardless
+//! of where the reading happens.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Environment variable naming an explicit font file to load first.
 ///
@@ -274,25 +299,97 @@ fn font_definitions_with(font_bytes: Vec<u8>) -> egui::FontDefinitions {
     fonts
 }
 
+/// Outcome of the most recent [`try_load_fonts`] attempt (see
+/// [`last_font_load_status`]).
+///
+/// Before any attempt this is the default: `loaded_path == None`,
+/// `registered == false`, `attempted == false`. After an attempt,
+/// `attempted` is `true`; `registered` is `true` exactly when a font
+/// was registered with the [`egui::Context`], in which case
+/// `loaded_path` is the path that was registered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontLoadStatus {
+    /// Path registered with the context by the last attempt, or
+    /// `None` when nothing was registered (no attempt yet, or no
+    /// candidate existed / could be read).
+    pub loaded_path: Option<PathBuf>,
+    /// Whether the last completed attempt registered a font via
+    /// `Context::set_fonts`. Invariant after an attempt:
+    /// `registered == loaded_path.is_some()`.
+    pub registered: bool,
+    /// Whether [`try_load_fonts`] has been called at least once.
+    pub attempted: bool,
+}
+
+/// Process-wide record of the most recent [`try_load_fonts`] outcome.
+/// Written exactly once per call, at completion (see the module docs
+/// for the async/T934 recording rule: record at registration time,
+/// not per candidate read).
+static LAST_FONT_LOAD: OnceLock<Mutex<FontLoadStatus>> = OnceLock::new();
+
+/// Lock recovering from poisoning (repo-wide pattern): the status
+/// must stay readable/writable even if a thread panicked holding it.
+fn lock_last_font_load() -> MutexGuard<'static, FontLoadStatus> {
+    LAST_FONT_LOAD
+        .get_or_init(|| Mutex::new(FontLoadStatus::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Replace the recorded status with `status` (final outcome only).
+fn record_font_load(status: FontLoadStatus) {
+    *lock_last_font_load() = status;
+}
+
+/// Clone snapshot of the outcome recorded by the most recent
+/// [`try_load_fonts`] call in this process.
+///
+/// Before any call this is [`FontLoadStatus::default`] (`attempted ==
+/// false`, `registered == false`, `loaded_path == None`). Afterwards
+/// `attempted` is `true`, and `registered == loaded_path.is_some()`
+/// — a registered path on success, `None` when no candidate existed
+/// or could be read. Per-candidate read failures are not recorded;
+/// only the final outcome of each call is. [`load_fonts`] delegates
+/// to [`try_load_fonts`], so it updates this snapshot too.
+pub fn last_font_load_status() -> FontLoadStatus {
+    lock_last_font_load().clone()
+}
+
 /// Load the first available system CJK font (see
 /// [`candidate_font_paths`]) into `ctx` as `Proportional` and
 /// `Monospace` fallbacks.
 ///
 /// Returns the path that was loaded, or `None` when no candidate
 /// exists / could be read (in which case `ctx` is left untouched and
-/// egui's built-in fonts remain in effect).
+/// egui's built-in fonts remain in effect). Either way the final
+/// outcome is recorded for [`last_font_load_status`] (see
+/// [`FontLoadStatus`]); on success the record is written at
+/// registration time, after `ctx.set_fonts(...)`.
 pub fn try_load_fonts(ctx: &egui::Context) -> Option<PathBuf> {
-    let (path, bytes) = read_first_font(
+    let Some((path, bytes)) = read_first_font(
         &candidate_font_paths(),
         |path: &Path| path.is_file(),
         |path: &Path| std::fs::read(path).ok(),
-    )?;
+    ) else {
+        record_font_load(FontLoadStatus {
+            loaded_path: None,
+            registered: false,
+            attempted: true,
+        });
+        return None;
+    };
     ctx.set_fonts(font_definitions_with(bytes));
+    record_font_load(FontLoadStatus {
+        loaded_path: Some(path.clone()),
+        registered: true,
+        attempted: true,
+    });
     Some(path)
 }
 
 /// Convenience wrapper over [`try_load_fonts`]: `true` iff a system
-/// font was loaded into `ctx`.
+/// font was loaded into `ctx`. Inherits [`try_load_fonts`]' load-status
+/// recording (see [`last_font_load_status`]).
 pub fn load_fonts(ctx: &egui::Context) -> bool {
     try_load_fonts(ctx).is_some()
 }
@@ -573,5 +670,44 @@ mod tests {
         assert!(!is_nonempty_file(&dir)); // directory, not a regular file
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn font_load_status_default_is_never_attempted() {
+        // Pure default (not the process-wide snapshot): the global
+        // starts here, but asserting that on `last_font_load_status()`
+        // would be order-dependent across parallel tests.
+        let status = FontLoadStatus::default();
+        assert_eq!(status.loaded_path, None);
+        assert!(!status.registered);
+        assert!(!status.attempted);
+    }
+
+    #[test]
+    fn try_load_fonts_records_final_outcome_and_load_fonts_inherits_it() {
+        // `LAST_FONT_LOAD` is process-wide and tests run in parallel,
+        // so this test must tolerate prior/concurrent state instead of
+        // asserting the pre-load default on the global. It is the only
+        // test that calls `try_load_fonts`/`load_fonts` (hence no other
+        // test overwrites the snapshot between the calls and reads
+        // below), and it does not mutate `FONT_PATH_ENV`. Which outcome
+        // occurs is machine-dependent (a system CJK font on a dev
+        // machine vs none on CI), so only cross-field consistency and
+        // agreement with the return value are asserted.
+        // `egui::Context::default()` is usable headless: `set_fonts`
+        // needs no display.
+        let result = try_load_fonts(&egui::Context::default());
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert_eq!(status.loaded_path, result);
+        assert_eq!(status.registered, status.loaded_path.is_some());
+
+        // The `load_fonts` wrapper delegates to `try_load_fonts` and
+        // inherits the recording (same consistency invariants).
+        let loaded = load_fonts(&egui::Context::default());
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert_eq!(status.registered, status.loaded_path.is_some());
+        assert_eq!(loaded, status.loaded_path.is_some());
     }
 }

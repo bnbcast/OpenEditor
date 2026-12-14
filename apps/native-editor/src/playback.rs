@@ -29,6 +29,13 @@
 //!   tail handling as `preview.rs`), so a chatty ffmpeg cannot deadlock
 //!   on a full pipe or grow memory without bound. The tail is exposed
 //!   via [`FramePump::stderr_tail`] once the pump ends.
+//! - Observability: the reader thread maintains atomic counters
+//!   ([`FramePump::stats`]/[`PumpStats`]) for frames/bytes successfully
+//!   sent and for a frame discarded when the receiver hangs up
+//!   mid-stream (the one `frames_dropped_stale` case; the bounded
+//!   channel blocks the reader when full rather than dropping, and
+//!   stale frames the consumer drains in `poll_latest` were already
+//!   counted as emitted).
 //!
 //! [`FramePump::poll_latest`] drains the channel to the newest frame,
 //! dropping stale ones — the display-side counterpart of the coalescing
@@ -75,11 +82,11 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Largest width/height a pump config is clamped to (sanitised).
 pub const MAX_DIMENSION: u32 = 8192;
@@ -330,6 +337,109 @@ impl PumpedFrame {
 }
 
 // ---------------------------------------------------------------------------
+// Observability
+// ---------------------------------------------------------------------------
+
+/// Point-in-time snapshot of a [`FramePump`]'s reader-thread counters
+/// and start time, returned by [`FramePump::stats`].
+///
+/// The three counters are loaded independently, so a snapshot taken
+/// while the reader is still running is approximate in the sense that
+/// the reader may increment a counter between the loads; once the
+/// reader has exited (EOF, cancel or receiver hangup) the values are
+/// exact. A restart creates a fresh pump, so counters/start time
+/// reset rather than carrying over from the previous stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PumpStats {
+    /// Frames successfully sent to the consumer channel by the reader.
+    /// This counts frames the consumer later drains as stale in
+    /// [`FramePump::poll_latest`] too: they were emitted, even if not
+    /// displayed.
+    pub frames_emitted: u64,
+    /// Frames fully read but discarded because the send failed — the
+    /// receiver hung up mid-stream (`stop`, drop, or the consumer
+    /// disappearing). This is the sole case counted here: the bounded
+    /// sync channel blocks the reader when full instead of dropping,
+    /// and a frame discarded because the cancel flag was set (or a
+    /// partial trailing frame at EOF) is not counted either. A single
+    /// reader therefore adds at most one dropped frame (it exits on
+    /// the failed send).
+    pub frames_dropped_stale: u64,
+    /// Total RGBA bytes of successfully sent frames (successful sends
+    /// only, so `frames_emitted * frame_size` for a given pump).
+    pub bytes_emitted: u64,
+    /// Wall-clock time the pump was started, in unix milliseconds
+    /// (stored as a plain `u64` on [`FramePump`]).
+    pub started_at_unix_ms: u64,
+}
+
+impl PumpStats {
+    /// Seconds between `started_at_unix_ms` and `now_unix_ms`,
+    /// saturating at `0.0` when `now_unix_ms` is earlier than the
+    /// start (clock skew / a `0` "now").
+    pub fn uptime_sec(&self, now_unix_ms: u64) -> f64 {
+        now_unix_ms.saturating_sub(self.started_at_unix_ms) as f64 / 1_000.0
+    }
+
+    /// Average emitted frames per second over the pump's uptime:
+    /// `frames_emitted / uptime_sec(now_unix_ms)`, or `0.0` when the
+    /// uptime is zero (guarded, never a division by zero).
+    pub fn frames_per_second(&self, now_unix_ms: u64) -> f64 {
+        let uptime = self.uptime_sec(now_unix_ms);
+        if uptime > 0.0 {
+            self.frames_emitted as f64 / uptime
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Thread-safe counters shared between a [`FramePump`] and its reader
+/// thread: the pump retains one clone of each `Arc<AtomicU64>`, and
+/// the supervisor/reader get clones of the same three. Counters are
+/// observational only, so `Relaxed` ordering suffices (no other data
+/// is synchronised through them).
+#[derive(Debug, Clone, Default)]
+struct PumpCounters {
+    frames_emitted: Arc<AtomicU64>,
+    frames_dropped_stale: Arc<AtomicU64>,
+    bytes_emitted: Arc<AtomicU64>,
+}
+
+impl PumpCounters {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_emitted(&self, bytes: u64) {
+        self.frames_emitted.fetch_add(1, Ordering::Relaxed);
+        self.bytes_emitted.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn record_dropped(&self) {
+        self.frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, started_at_unix_ms: u64) -> PumpStats {
+        PumpStats {
+            frames_emitted: self.frames_emitted.load(Ordering::Relaxed),
+            frames_dropped_stale: self.frames_dropped_stale.load(Ordering::Relaxed),
+            bytes_emitted: self.bytes_emitted.load(Ordering::Relaxed),
+            started_at_unix_ms,
+        }
+    }
+}
+
+/// Current wall-clock time in unix milliseconds (`0` if the system
+/// clock is set before the unix epoch).
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
 // Reader loop (generic over Read for testability)
 // ---------------------------------------------------------------------------
 
@@ -346,7 +456,14 @@ impl PumpedFrame {
 /// `start_sec` likewise (finite/non-negative, else `0.0`) and is
 /// stamped onto every emitted frame as
 /// [`PumpedFrame::start_sec`].
+///
+/// `counters` is incremented once per successful send (emitted frames
+/// and their bytes), and once — for the frame that could not be sent —
+/// when a send fails because the receiver hung up; see
+/// [`PumpStats::frames_dropped_stale`] for exactly what counts. A
+/// frame abandoned because `cancel` was set is not counted as dropped.
 /// Blocking: call on a worker thread (or directly in tests).
+#[allow(clippy::too_many_arguments)]
 fn pump_reader<R: Read>(
     mut reader: R,
     frame_size: usize,
@@ -354,6 +471,7 @@ fn pump_reader<R: Read>(
     start_sec: f64,
     tx: SyncSender<PumpedFrame>,
     cancel: &AtomicBool,
+    counters: &PumpCounters,
 ) {
     if frame_size == 0 {
         return;
@@ -380,9 +498,15 @@ fn pump_reader<R: Read>(
             rgba,
             start_sec,
         };
+        let frame_len = frame.rgba.len() as u64;
         if tx.send(frame).is_err() {
+            // Receiver hung up mid-stream: this fully-read frame is
+            // discarded, the one case counted as dropped (see
+            // `PumpStats::frames_dropped_stale`).
+            counters.record_dropped();
             break;
         }
+        counters.record_emitted(frame_len);
         index = index.saturating_add(1);
     }
 }
@@ -447,6 +571,7 @@ fn pump_supervisor(
     fps: f64,
     start_sec: f64,
     tx: SyncSender<PumpedFrame>,
+    counters: PumpCounters,
     cancel: Arc<AtomicBool>,
     stderr_text: Arc<Mutex<String>>,
     startup_tx: Sender<Result<u32, String>>,
@@ -506,7 +631,7 @@ fn pump_supervisor(
     let reader_handle = match std::thread::Builder::new()
         .name("openreel-playback-reader".to_string())
         .spawn(move || {
-            pump_reader(stdout_pipe, frame_size, fps, start_sec, tx, &reader_cancel)
+            pump_reader(stdout_pipe, frame_size, fps, start_sec, tx, &reader_cancel, &counters)
         })
     {
         Ok(handle) => handle,
@@ -571,6 +696,15 @@ pub struct FramePump {
     cancel: Arc<AtomicBool>,
     child_pid: Option<u32>,
     stderr_text: Arc<Mutex<String>>,
+    /// Reader-thread counters (see [`PumpCounters`]): this pump retains
+    /// one clone of each `Arc`, the reader thread holds the others.
+    frames_emitted: Arc<AtomicU64>,
+    frames_dropped_stale: Arc<AtomicU64>,
+    bytes_emitted: Arc<AtomicU64>,
+    /// Plain (non-atomic) start time in unix ms, set once in
+    /// [`start`](FramePump::start) and read by
+    /// [`stats`](FramePump::stats)/[`uptime_sec`](FramePump::uptime_sec).
+    started_at_unix_ms: u64,
 }
 
 impl FramePump {
@@ -607,6 +741,14 @@ impl FramePump {
         let (tx, rx) = sync_channel(PUMP_CHANNEL_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let stderr_text = Arc::new(Mutex::new(String::new()));
+        // Observability counters: created here, retained on the pump
+        // (one clone of each `Arc`), and cloned into the
+        // supervisor/reader thread.
+        let counters = PumpCounters::new();
+        let frames_emitted = Arc::clone(&counters.frames_emitted);
+        let frames_dropped_stale = Arc::clone(&counters.frames_dropped_stale);
+        let bytes_emitted = Arc::clone(&counters.bytes_emitted);
+        let started_at_unix_ms = now_unix_ms();
         let (startup_tx, startup_rx) = channel();
 
         let supervisor_cancel = Arc::clone(&cancel);
@@ -628,6 +770,7 @@ impl FramePump {
                     fps,
                     start_sec,
                     tx,
+                    counters,
                     supervisor_cancel,
                     supervisor_stderr,
                     startup_tx,
@@ -648,6 +791,10 @@ impl FramePump {
                 cancel,
                 child_pid: Some(child_pid),
                 stderr_text,
+                frames_emitted,
+                frames_dropped_stale,
+                bytes_emitted,
+                started_at_unix_ms,
             }),
             Ok(Err(msg)) => {
                 let _ = handle.join();
@@ -694,6 +841,42 @@ impl FramePump {
         self.handle
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Snapshot of the reader thread's counters
+    /// ([`PumpStats::frames_emitted`]/[`PumpStats::bytes_emitted`] per
+    /// successful send, [`PumpStats::frames_dropped_stale`] for a frame
+    /// discarded when the receiver hung up mid-stream) and this pump's
+    /// start time. See [`PumpStats`] for the exact counting rules.
+    pub fn stats(&self) -> PumpStats {
+        // Reuse the counters' snapshot (the temporary owns clones of
+        // the same three `Arc`s the reader thread increments).
+        PumpCounters {
+            frames_emitted: Arc::clone(&self.frames_emitted),
+            frames_dropped_stale: Arc::clone(&self.frames_dropped_stale),
+            bytes_emitted: Arc::clone(&self.bytes_emitted),
+        }
+        .snapshot(self.started_at_unix_ms)
+    }
+
+    /// Seconds between this pump's start
+    /// ([`PumpStats::started_at_unix_ms`]) and `now_unix_ms`,
+    /// saturating at `0.0` when `now_unix_ms` is the earlier reading.
+    pub fn uptime_sec(&self, now_unix_ms: u64) -> f64 {
+        now_unix_ms.saturating_sub(self.started_at_unix_ms) as f64 / 1_000.0
+    }
+
+    /// Average emitted frames per second since start:
+    /// [`stats`](FramePump::stats)' `frames_emitted` divided by
+    /// [`uptime_sec`](FramePump::uptime_sec), or `0.0` at zero uptime
+    /// (guarded, never a division by zero).
+    pub fn frames_per_second(&self, now_unix_ms: u64) -> f64 {
+        let uptime = self.uptime_sec(now_unix_ms);
+        if uptime > 0.0 {
+            self.stats().frames_emitted as f64 / uptime
+        } else {
+            0.0
+        }
     }
 
     /// Drain the frame channel to the newest frame, dropping stale
@@ -857,6 +1040,10 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             child_pid: None,
             stderr_text: Arc::new(Mutex::new(String::new())),
+            frames_emitted: Arc::new(AtomicU64::new(0)),
+            frames_dropped_stale: Arc::new(AtomicU64::new(0)),
+            bytes_emitted: Arc::new(AtomicU64::new(0)),
+            started_at_unix_ms: 0,
         }
     }
 
@@ -1084,10 +1271,17 @@ mod tests {
         let data: Vec<u8> = [10u8, 20, 30].iter().flat_map(|b| [*b; 4]).collect();
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel);
+        let counters = PumpCounters::new();
+        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel, &counters);
 
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 3);
+        // Counters: one per successful send, with their bytes; no drops.
+        let stats = counters.snapshot(1_000);
+        assert_eq!(stats.frames_emitted, frames.len() as u64);
+        assert_eq!(stats.bytes_emitted, 12);
+        assert_eq!(stats.frames_dropped_stale, 0);
+        assert_eq!(stats.started_at_unix_ms, 1_000);
         for (n, expected_byte) in [10u8, 20, 30].iter().enumerate() {
             let frame = &frames[n];
             assert_eq!(frame.index, n as u64);
@@ -1106,10 +1300,15 @@ mod tests {
         data.extend_from_slice(&[9, 9]); // partial third frame
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel);
+        let counters = PumpCounters::new();
+        pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &cancel, &counters);
 
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 2);
+        // The partial trailing frame is neither emitted nor "dropped".
+        assert_eq!(counters.frames_emitted.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.bytes_emitted.load(Ordering::Relaxed), 8);
+        assert_eq!(counters.frames_dropped_stale.load(Ordering::Relaxed), 0);
         assert_eq!(frames[1].index, 1);
     }
 
@@ -1117,8 +1316,11 @@ mod tests {
     fn reader_with_pre_set_cancel_emits_nothing() {
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(true);
-        pump_reader(Cursor::new(vec![1u8; 40]), 4, 25.0, 0.0, tx, &cancel);
+        let counters = PumpCounters::new();
+        pump_reader(Cursor::new(vec![1u8; 40]), 4, 25.0, 0.0, tx, &cancel, &counters);
         assert!(collect_frames(&rx).is_empty());
+        assert_eq!(counters.snapshot(0).frames_emitted, 0);
+        assert_eq!(counters.snapshot(0).frames_dropped_stale, 0);
     }
 
     #[test]
@@ -1130,8 +1332,10 @@ mod tests {
         let (tx, rx) = sync_channel(4);
         let cancel = Arc::new(AtomicBool::new(false));
         let reader_cancel = Arc::clone(&cancel);
+        let counters = PumpCounters::new();
+        let reader_counters = counters.clone();
         let handle = std::thread::spawn(move || {
-            pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &reader_cancel)
+            pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &reader_cancel, &reader_counters)
         });
 
         for _ in 0..3 {
@@ -1155,13 +1359,20 @@ mod tests {
         }
         handle.join().expect("reader thread finishes");
         assert!(drained < 10_000, "cancel should cut the stream short");
+        // Every frame actually received was counted as emitted; a
+        // cancel-abandoned frame is not a receiver-hangup drop.
+        let stats = counters.snapshot(0);
+        assert_eq!(stats.frames_emitted, (3 + drained) as u64);
+        assert_eq!(stats.bytes_emitted, stats.frames_emitted * 4);
+        assert_eq!(stats.frames_dropped_stale, 0);
     }
 
     #[test]
     fn reader_sanitises_invalid_fps_for_pts() {
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(vec![1u8; 8]), 4, f64::NAN, 0.0, tx, &cancel);
+        let counters = PumpCounters::new();
+        pump_reader(Cursor::new(vec![1u8; 8]), 4, f64::NAN, 0.0, tx, &cancel, &counters);
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 2);
         assert!((frames[1].pts_sec - 1.0 / DEFAULT_FPS).abs() < 1e-12);
@@ -1185,7 +1396,8 @@ mod tests {
     fn reader_stamps_sanitized_start_sec_on_every_frame() {
         let (tx, rx) = sync_channel(16);
         let cancel = AtomicBool::new(false);
-        pump_reader(Cursor::new(vec![1u8; 12]), 4, 25.0, 12.5, tx, &cancel);
+        let counters = PumpCounters::new();
+        pump_reader(Cursor::new(vec![1u8; 12]), 4, 25.0, 12.5, tx, &cancel, &counters);
         let frames = collect_frames(&rx);
         assert_eq!(frames.len(), 3);
         for (n, frame) in frames.iter().enumerate() {
@@ -1201,11 +1413,95 @@ mod tests {
         for bad in [-3.0, f64::NAN, f64::INFINITY] {
             let (tx, rx) = sync_channel(16);
             let cancel = AtomicBool::new(false);
-            pump_reader(Cursor::new(vec![1u8; 4]), 4, 25.0, bad, tx, &cancel);
+            let counters = PumpCounters::new();
+            pump_reader(Cursor::new(vec![1u8; 4]), 4, 25.0, bad, tx, &cancel, &counters);
             let frames = collect_frames(&rx);
             assert_eq!(frames[0].start_sec, 0.0, "start {bad}");
             assert_eq!(frames[0].absolute_pts_sec(), frames[0].pts_sec);
         }
+    }
+
+    // --- observability ---------------------------------------------------------
+
+    #[test]
+    fn reader_counts_dropped_when_receiver_hangs_up_mid_stream() {
+        // Bounded channel (4) against a 10k-frame Cursor: the reader
+        // blocks on send when full, so after we take one frame and
+        // drop the receiver, its next send must fail and be counted.
+        let data = vec![5u8; 4 * 10_000];
+        let (tx, rx) = sync_channel(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader_cancel = Arc::clone(&cancel);
+        let counters = PumpCounters::new();
+        let reader_counters = counters.clone();
+        let handle = std::thread::spawn(move || {
+            pump_reader(Cursor::new(data), 4, 25.0, 0.0, tx, &reader_cancel, &reader_counters)
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first frame before hangup");
+        drop(rx);
+
+        // Bounded wait: the dropped count must reach >= 1 promptly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while counters.frames_dropped_stale.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader did not count a dropped frame after receiver hangup"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().expect("reader thread finishes");
+
+        let stats = counters.snapshot(0);
+        assert!(stats.frames_dropped_stale >= 1, "dropped {:?}", stats);
+        // Only the few frames that fit the bounded channel (plus the
+        // one received above) can have been emitted before hangup.
+        assert!(
+            stats.frames_emitted >= 1 && stats.frames_emitted < 10_000,
+            "emitted {}",
+            stats.frames_emitted
+        );
+        assert_eq!(stats.bytes_emitted, stats.frames_emitted * 4);
+    }
+
+    #[test]
+    fn stats_snapshot_uptime_and_fps() {
+        let (tx, rx) = channel();
+        let mut pump = test_pump(rx);
+        // A fresh hand-fed pump starts at zero with epoch start time.
+        assert_eq!(pump.stats(), PumpStats::default());
+
+        pump.started_at_unix_ms = 1_000;
+        pump.frames_emitted.store(120, Ordering::Relaxed);
+        pump.frames_dropped_stale.store(3, Ordering::Relaxed);
+        pump.bytes_emitted.store(480, Ordering::Relaxed);
+
+        let stats = pump.stats();
+        assert_eq!(
+            stats,
+            PumpStats {
+                frames_emitted: 120,
+                frames_dropped_stale: 3,
+                bytes_emitted: 480,
+                started_at_unix_ms: 1_000,
+            }
+        );
+
+        // Uptime saturates at 0 for "now" at/before the start, and the
+        // fps is guarded to 0 there rather than dividing by zero.
+        for now in [0, 999, 1_000] {
+            assert_eq!(pump.uptime_sec(now), 0.0, "now {now}");
+            assert_eq!(pump.frames_per_second(now), 0.0, "now {now}");
+            assert_eq!(stats.uptime_sec(now), 0.0, "now {now}");
+            assert_eq!(stats.frames_per_second(now), 0.0, "now {now}");
+        }
+        assert!((pump.uptime_sec(2_500) - 1.5).abs() < 1e-12);
+        assert!((pump.uptime_sec(61_500) - 60.5).abs() < 1e-12);
+        // 120 frames over 1.5 s = 80 fps.
+        assert!((pump.frames_per_second(2_500) - 80.0).abs() < 1e-9);
+        assert!((stats.frames_per_second(2_500) - 80.0).abs() < 1e-9);
+        drop(tx);
     }
 
     // --- poll_latest ----------------------------------------------------------

@@ -20,7 +20,8 @@
 //! the richer one (`fps`, `rate`, `loop_enabled`, a marked loop range,
 //! `seek_clamped`).
 
-use egui::{Context, Event, InputState, Key};
+use egui::{Context, Event, Id, InputState, Key};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Frame rate used when the stored rate is invalid (mirrors the web
@@ -156,6 +157,32 @@ pub fn next_shuttle_rate(current_rate: f64, dir: i32, same_dir_recent: bool) -> 
         }
     }
     sign * MAX_SHUTTLE_RATE
+}
+
+/// Pure loop-range progress for UI display (T976):
+/// `(playhead - range_in) / (range_out - range_in)` clamped to
+/// `0.0..=1.0` — a playhead before (or at) `range_in` reads `0.0`, one
+/// at (or past) `range_out` reads `1.0`.
+///
+/// Degenerate ranges (`range_out <= range_in`, including a NaN bound,
+/// where the `>` comparison is false) return `1.0` regardless of the
+/// playhead: such a range has no span to be partway through, and the
+/// UI reads it as complete rather than dividing by a zero/negative
+/// span. A NaN playhead with a valid range reads `0.0` (not started),
+/// matching the `0.0` a NaN time sanitizes to elsewhere here; the
+/// state-level [`TransportState::loop_progress`] only passes the
+/// finite, non-degenerate range from
+/// [`TransportState::effective_loop_range`].
+pub fn loop_progress_for(playhead: f64, range_in: f64, range_out: f64) -> f32 {
+    if !(range_out > range_in) {
+        return 1.0;
+    }
+    let progress = (playhead - range_in) / (range_out - range_in);
+    if progress.is_nan() {
+        0.0
+    } else {
+        (progress as f32).clamp(0.0, 1.0)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +520,57 @@ impl TransportState {
         }
     }
 
+    /// Whether a marked loop range currently bounds looping: looping
+    /// is enabled and [`Self::effective_loop_range`] at the stored
+    /// [`Self::duration_sec`] is `Some`. The playhead position is
+    /// irrelevant — a playhead before the range still counts as
+    /// active (see [`Self::loop_progress`]).
+    pub fn is_loop_range_active(&self) -> bool {
+        self.loop_enabled && self.effective_loop_range(self.duration_sec).is_some()
+    }
+
+    /// Progress of the playhead through the effective loop range, for
+    /// UI progress bars (T976): `Some(p)` with `p` in `0.0..=1.0` from
+    /// [`loop_progress_for`] over
+    /// [`Self::effective_loop_range`] at the stored
+    /// [`Self::duration_sec`] — so a duration shrink shortens the
+    /// denominator via the clamped out point. A playhead before the
+    /// range in point reads `0.0`, one past the effective out point
+    /// reads `1.0`. `None` when `loop_enabled` is false or there is
+    /// no effective range (unset/partial/invalid range, or one lying
+    /// wholly at/past a shrunk duration).
+    pub fn loop_progress(&self) -> Option<f32> {
+        if !self.loop_enabled {
+            return None;
+        }
+        let (range_in, range_out) = self.effective_loop_range(self.duration_sec)?;
+        Some(loop_progress_for(self.playhead_sec, range_in, range_out))
+    }
+
+    /// Seconds until the playhead reaches the effective loop-range
+    /// out point (T976): `Some(range_out - playhead)` clamped to
+    /// `>= 0.0`, over [`Self::effective_loop_range`] at the stored
+    /// [`Self::duration_sec`]. At the in point this is the effective
+    /// range length, at/past the out point it is `0.0`, and before
+    /// the in point it exceeds the range length (it still counts the
+    /// lead-in to the out point). `None` under the same conditions
+    /// as [`Self::loop_progress`].
+    pub fn loop_remaining_sec(&self) -> Option<f64> {
+        if !self.loop_enabled {
+            return None;
+        }
+        let (range_in, range_out) = self.effective_loop_range(self.duration_sec)?;
+        // A NaN playhead reads as the range start, matching
+        // `loop_progress_for` (progress `0.0`), so the two helpers
+        // agree instead of one returning a full span and the other 0.
+        let playhead = if self.playhead_sec.is_nan() {
+            range_in
+        } else {
+            self.playhead_sec
+        };
+        Some((range_out - playhead).max(0.0))
+    }
+
     /// Toggle play/pause (the Space action): pauses when playing in
     /// either direction, otherwise plays forward at normal speed.
     pub fn toggle_playing(&mut self) {
@@ -827,6 +905,82 @@ impl TimelineViewState {
 // Keyboard shortcuts
 // ---------------------------------------------------------------------------
 
+/// Lock recovering from poisoning: app state must stay usable even if a
+/// thread panicked while holding it (mirrors `mcp_server::lock()`).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The timeline canvas widget's egui id (T962, A11Y-AUDIT §1.4), recorded
+/// every frame by `timeline::timeline_ui_readonly` via
+/// [`register_canvas_id`] right after it allocates the canvas. A plain
+/// process-wide slot instead of threading the id through every caller of
+/// [`handle_shortcuts`]: the canvas id is stable while the layout is, and
+/// [`handle_shortcuts`] runs before the timeline panel each frame, so it
+/// reads the previous frame's registration — fine, because the id does not
+/// change frame-to-frame and the canvas cannot hold focus on the very
+/// first frame, before any registration.
+static TIMELINE_CANVAS_ID: OnceLock<Mutex<Option<Id>>> = OnceLock::new();
+
+/// Record the timeline canvas widget's egui id (see `TIMELINE_CANVAS_ID`).
+/// Called every frame by the timeline widget after allocating its canvas;
+/// overwrites with the same value while the layout is stable.
+pub fn register_canvas_id(id: Id) {
+    let slot = TIMELINE_CANVAS_ID.get_or_init(|| Mutex::new(None));
+    *lock(slot) = Some(id);
+}
+
+/// The most recently registered timeline canvas id, if any (see
+/// [`register_canvas_id`]).
+pub fn canvas_id() -> Option<Id> {
+    let slot = TIMELINE_CANVAS_ID.get_or_init(|| Mutex::new(None));
+    *lock(slot)
+}
+
+/// Pure focus-aware consumption predicate for [`handle_shortcuts`] (T962,
+/// A11Y-AUDIT §1.4): may `key` be consumed from the input given the
+/// currently focused widget `focused` and the registered timeline canvas
+/// id `canvas`?
+///
+/// - Focus-sensitive keys (`Space`, `ArrowLeft`, `ArrowRight`, `Home`,
+///   `End` — plain and Shift chords share the same `Key` here) are
+///   consumed only when nothing is focused, or when the focused widget
+///   *is* the timeline canvas. Any other focused widget keeps them:
+///   `Space` activates a focused button and arrows adjust a focused
+///   slider instead of toggling play / stepping the playhead.
+/// - Every other key (`J`/`K`/`L`, `=`/`-` zoom) is always consumed:
+///   egui widgets do not activate or adjust on those keys by default.
+///   (A focused *text* edit is handled separately, before this predicate
+///   is consulted — see [`handle_shortcuts`].)
+///
+/// With `focused == None` (the un-focused default path) every key is
+/// consumed, exactly as before T962.
+pub fn should_consume_for_focus(focused: Option<Id>, canvas: Option<Id>, key: Key) -> bool {
+    match key {
+        Key::Space | Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => {
+            focused.is_none() || focused == canvas
+        }
+        _ => true,
+    }
+}
+
+/// Whether the focused widget `id` is a text-editing widget (T962).
+///
+/// egui 0.29's [`Context::wants_keyboard_input`] cannot be used for the
+/// text-field guard in [`handle_shortcuts`]: there it is simply
+/// `focused().is_some()` (`context.rs:2576`), i.e. *any* focused widget
+/// counts, so a blanket early-return on it would also block the
+/// J/K/L/zoom keys on a focused button and the transport keys on the
+/// focused timeline canvas. A real [`egui::TextEdit`] (and anything
+/// embedding one, e.g. `DragValue`) instead stores a persisted
+/// `TextEditState` under its focus id every frame it is created
+/// (`text_edit/builder.rs:768` in egui 0.29.1), so probing for that state
+/// under the focused id distinguishes text focus from button/slider/
+/// canvas focus. A miss (no such state) safely reads as non-text.
+fn focused_is_text_edit(ctx: &Context, id: Id) -> bool {
+    egui::widgets::text_edit::TextEditState::load(ctx, id).is_some()
+}
+
 /// Consume one key press from `input`, returning whether it was present.
 ///
 /// Exact-modifier matching (T744 P0-1 / T748): the press must have
@@ -895,10 +1049,21 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 /// K resets the tier chain); OS key-repeats never count as presses.
 ///
 /// Notes:
-/// - Returns `false` without consuming anything while
-///   [`Context::wants_keyboard_input`] (a text field etc. has focus).
-/// - Matching presses are consumed from the input, so a focused button
-///   does not also activate on `Space`.
+/// - Returns `false` without consuming anything while a *text* edit has
+///   focus (see `focused_is_text_edit`; egui 0.29's
+///   [`Context::wants_keyboard_input`] is any-focus, not text-only, so it
+///   cannot serve as this guard).
+/// - Focus-aware consumption (T962, A11Y-AUDIT §1.4): `Space`, arrows
+///   (plain and Shift) and `Home`/`End` are not consumed (and do not act)
+///   while a non-canvas widget holds focus
+///   ([`should_consume_for_focus`]), so a focused button still activates
+///   on `Space` and a focused slider still adjusts on arrows instead of
+///   toggling play / stepping the playhead here. When nothing is focused,
+///   or the registered timeline canvas itself is focused (see
+///   [`register_canvas_id`]), those keys behave exactly as before. The
+///   J/K/L letters and `=`/`-` zoom keys are consumed regardless of
+///   non-text focus: no egui widget activates/adjusts on them by default.
+/// - Otherwise matching presses are consumed from the input.
 /// - At most one action fires per call (priority in the order above):
 ///   `Space` beats `K` beats `J`/`L` beat loop toggle, which beat
 ///   stepping/±1s seeks, Home/End and zoom; held arrows/zoom keys
@@ -914,8 +1079,21 @@ pub fn handle_shortcuts(
     transport: &mut TransportState,
     view: &mut TimelineViewState,
 ) -> bool {
-    if ctx.wants_keyboard_input() {
-        return false;
+    // Text-input guard (T962): only a focused *text* edit blocks every
+    // shortcut here, so typing `j`/`k`/`l`/`=`/`-` into a field cannot
+    // shuttle/zoom. This replaces the former blanket
+    // `ctx.wants_keyboard_input()` early-return, which in egui 0.29 is
+    // `focused().is_some()` for *any* widget (see
+    // `focused_is_text_edit`): keeping it verbatim would block the
+    // letters/zoom on a focused button and every key on the focused
+    // timeline canvas. Non-text focus is handled per-key below via
+    // `should_consume_for_focus`.
+    let focused = ctx.memory(|m| m.focused());
+    let registered_canvas = canvas_id();
+    if let Some(focused_id) = focused {
+        if Some(focused_id) != registered_canvas && focused_is_text_edit(ctx, focused_id) {
+            return false;
+        }
     }
 
     // Exact modifiers only (see `take_key_press`): plain = no
@@ -939,18 +1117,30 @@ pub fn handle_shortcuts(
     ) = ctx.input_mut(|input| {
         let zoom_in_plain = take_key_press(input, Key::Equals, true, false);
         let zoom_in_shift = take_key_press(input, Key::Equals, true, true);
+        // Focus-sensitive keys (Space/arrows/Home/End, plain *and* Shift
+        // chords) are only taken when `should_consume_for_focus` allows
+        // it for the current focus — short-circuiting `&&` leaves the
+        // press in the input for the focused widget when it does not.
+        // J/K/L and `=`/`-` zoom are taken regardless of non-text focus.
         (
-            take_key_press(input, Key::Space, false, false),
+            should_consume_for_focus(focused, registered_canvas, Key::Space)
+                && take_key_press(input, Key::Space, false, false),
             take_key_press(input, Key::J, false, false),
             take_key_press(input, Key::K, false, false),
             take_key_press(input, Key::L, false, false),
             take_key_press(input, Key::L, false, true),
-            take_key_press(input, Key::ArrowLeft, true, false),
-            take_key_press(input, Key::ArrowRight, true, false),
-            take_key_press(input, Key::ArrowLeft, true, true),
-            take_key_press(input, Key::ArrowRight, true, true),
-            take_key_press(input, Key::Home, false, false),
-            take_key_press(input, Key::End, false, false),
+            should_consume_for_focus(focused, registered_canvas, Key::ArrowLeft)
+                && take_key_press(input, Key::ArrowLeft, true, false),
+            should_consume_for_focus(focused, registered_canvas, Key::ArrowRight)
+                && take_key_press(input, Key::ArrowRight, true, false),
+            should_consume_for_focus(focused, registered_canvas, Key::ArrowLeft)
+                && take_key_press(input, Key::ArrowLeft, true, true),
+            should_consume_for_focus(focused, registered_canvas, Key::ArrowRight)
+                && take_key_press(input, Key::ArrowRight, true, true),
+            should_consume_for_focus(focused, registered_canvas, Key::Home)
+                && take_key_press(input, Key::Home, false, false),
+            should_consume_for_focus(focused, registered_canvas, Key::End)
+                && take_key_press(input, Key::End, false, false),
             zoom_in_plain | zoom_in_shift,
             take_key_press(input, Key::Minus, true, false),
         )
@@ -1383,6 +1573,148 @@ mod tests {
         assert_eq!(t.loop_out_sec, Some(5.0));
     }
 
+    // --- loop progress helpers (T976) -----------------------------------------
+
+    #[test]
+    fn loop_progress_for_table_and_degenerate_range() {
+        // (playhead, range_in, range_out, expected)
+        let cases: [(f64, f64, f64, f32); 14] = [
+            (0.0, 2.0, 5.0, 0.0),     // before the in point
+            (1.999, 2.0, 5.0, 0.0),   // just before the in point (clamped)
+            (2.0, 2.0, 5.0, 0.0),     // at the in point
+            (2.75, 2.0, 5.0, 0.25),   // quarter through
+            (3.5, 2.0, 5.0, 0.5),     // mid-range
+            (5.0, 2.0, 5.0, 1.0),     // at the out point
+            (8.0, 2.0, 5.0, 1.0),     // past the out point (clamped)
+            // Degenerate `out <= in` reads complete (1.0), wherever the
+            // playhead is — the documented choice on `loop_progress_for`.
+            (0.0, 5.0, 5.0, 1.0),
+            (5.0, 5.0, 5.0, 1.0),
+            (10.0, 5.0, 5.0, 1.0),
+            (3.0, 5.0, 2.0, 1.0), // reversed span
+            (3.0, f64::NAN, 5.0, 1.0),
+            (3.0, 2.0, f64::NAN, 1.0),
+            (f64::NAN, 2.0, 5.0, 0.0), // NaN playhead: not started
+        ];
+        for (playhead, range_in, range_out, expected) in cases {
+            let actual = loop_progress_for(playhead, range_in, range_out);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "loop_progress_for({playhead}, {range_in}, {range_out}): \
+                 expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_progress_helpers_follow_enabled_and_effective_range() {
+        fn enabled_range_state() -> TransportState {
+            let mut t = TransportState::new(10.0, 30.0);
+            assert!(t.set_loop_in(2.0));
+            assert!(t.set_loop_out(5.0));
+            assert!(t.toggle_loop());
+            t
+        }
+
+        // Looping off: no progress, however valid the range/playhead.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(3.5);
+        assert!(!t.is_loop_range_active());
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_remaining_sec(), None);
+
+        // Looping on but only a partial range marked: still none.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(!t.is_loop_range_active());
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_remaining_sec(), None);
+
+        // Enabled with a valid range: progress/remaining track the
+        // playhead across, before and past the range endpoints.
+        let mut t = enabled_range_state();
+        // (playhead, expected progress, expected remaining seconds)
+        let cases: [(f64, f32, f64); 5] = [
+            (0.0, 0.0, 5.0), // before in: 0, remaining counts to the out point
+            (2.0, 0.0, 3.0), // at in: full effective span remains
+            (3.5, 0.5, 1.5), // mid-range
+            (5.0, 1.0, 0.0), // at out
+            (8.0, 1.0, 0.0), // past out: clamped, never negative
+        ];
+        for (playhead, expected_progress, expected_remaining) in cases {
+            t.seek_clamped(playhead);
+            assert!(t.is_loop_range_active(), "playhead {playhead}");
+            let progress = t.loop_progress().expect("active range has progress");
+            assert!(
+                (progress - expected_progress).abs() < 1e-6,
+                "playhead {playhead}: expected progress {expected_progress}, got {progress}"
+            );
+            let remaining = t
+                .loop_remaining_sec()
+                .expect("active range has remaining seconds");
+            approx(remaining, expected_remaining, 1e-9);
+        }
+
+        // Toggling loop off, or clearing the range while on, drops
+        // every helper back to inactive/`None`.
+        assert!(!t.toggle_loop());
+        assert!(!t.is_loop_range_active());
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_remaining_sec(), None);
+        assert!(t.toggle_loop());
+        t.clear_loop_range();
+        assert!(!t.is_loop_range_active());
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_remaining_sec(), None);
+    }
+
+    #[test]
+    fn loop_progress_helpers_use_duration_clamped_effective_range() {
+        // The raw range is 2..8, but shrinking the duration to 5 makes
+        // the effective range 2..5 — progress and remaining must use
+        // the clamped out point, not the stored one.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(8.0));
+        t.set_duration(5.0);
+        assert_eq!(t.effective_loop_range(t.duration_sec), Some((2.0, 5.0)));
+        t.seek_clamped(3.5);
+        assert!(t.is_loop_range_active());
+        // Effective: (3.5 - 2) / (5 - 2) = 0.5 (raw would be 0.25).
+        approx(t.loop_progress().unwrap() as f64, 0.5, 1e-6);
+        // Effective remaining: 5 - 3.5 = 1.5 (raw would be 4.5).
+        approx(t.loop_remaining_sec().unwrap(), 1.5, 1e-9);
+        t.seek_clamped(5.0);
+        assert_eq!(t.loop_progress(), Some(1.0));
+        assert_eq!(t.loop_remaining_sec(), Some(0.0));
+
+        // Shrinking so the in point is no longer inside the timeline
+        // removes the effective range: inactive, despite loop_enabled.
+        t.set_duration(2.0);
+        assert!(t.loop_enabled);
+        assert!(!t.is_loop_range_active());
+        assert_eq!(t.loop_progress(), None);
+        assert_eq!(t.loop_remaining_sec(), None);
+
+        // Unknown duration (0.0): the effective range is the raw
+        // range, and progress still clamps past its out point.
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.toggle_loop());
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(3.5);
+        assert!(t.is_loop_range_active());
+        approx(t.loop_progress().unwrap() as f64, 0.5, 1e-6);
+        approx(t.loop_remaining_sec().unwrap(), 1.5, 1e-9);
+        t.seek_clamped(9.0);
+        assert_eq!(t.loop_progress(), Some(1.0));
+        assert_eq!(t.loop_remaining_sec(), Some(0.0));
+    }
+
     #[test]
     fn shuttle_keys_escalate_and_cap() {
         let mut t = TransportState::new(60.0, 30.0);
@@ -1402,12 +1734,171 @@ mod tests {
         t.shuttle_stop();
         assert!(!t.playing);
         assert_eq!(t.rate, 1.0);
+        assert_eq!(t.last_shuttle_dir, 0, "stop/K clears the tier chain");
+        assert_eq!(t.last_shuttle_press, None);
         // Rate multiplies the tick.
         t.shuttle_reverse();
         t.shuttle_reverse();
         t.seek_clamped(10.0);
         t.tick(1.0);
         approx(t.playhead_sec, 8.0, 1e-9);
+    }
+
+    #[test]
+    fn next_shuttle_rate_tiers_mirror_web() {
+        // T901 web parity: tiers are magnitudes 1, 2, 4 capped at
+        // MAX_SHUTTLE_RATE (`source-monitor-store.ts:117-121` symmetric
+        // nextShuttleRate; `useKeyboardShortcuts.ts:360-361` timeline L
+        // `min(4, rate * 2)`). There is no web -5/-10/8x tier.
+        assert_eq!(SHUTTLE_RATE_TIERS, [1.0, 2.0, 4.0]);
+        assert_eq!(*SHUTTLE_RATE_TIERS.last().unwrap(), MAX_SHUTTLE_RATE);
+
+        // Not recent (first press / opposite / expired / reset): tier 1
+        // in `dir`, whatever the current rate was.
+        assert_eq!(next_shuttle_rate(0.0, -1, false), -1.0);
+        assert_eq!(next_shuttle_rate(1.0, -1, false), -1.0);
+        assert_eq!(next_shuttle_rate(-4.0, 1, false), 1.0);
+        assert_eq!(next_shuttle_rate(4.0, 1, false), 1.0);
+
+        // Recent same-direction: 1 -> 2 -> 4 -> 4 in both directions.
+        assert_eq!(next_shuttle_rate(-1.0, -1, true), -2.0);
+        assert_eq!(next_shuttle_rate(-2.0, -1, true), -4.0);
+        assert_eq!(next_shuttle_rate(-4.0, -1, true), -4.0, "capped");
+        assert_eq!(next_shuttle_rate(1.0, 1, true), 2.0);
+        assert_eq!(next_shuttle_rate(2.0, 1, true), 4.0);
+        assert_eq!(next_shuttle_rate(4.0, 1, true), 4.0, "capped");
+
+        // Between tiers steps to the next tier above the magnitude; a
+        // zero/non-finite current reads as magnitude 0 (tier 1).
+        assert_eq!(next_shuttle_rate(0.5, -1, true), -1.0);
+        assert_eq!(next_shuttle_rate(3.0, 1, true), 4.0);
+        assert_eq!(next_shuttle_rate(0.0, 1, true), 1.0);
+        assert_eq!(next_shuttle_rate(f64::NAN, -1, true), -1.0);
+        assert_eq!(next_shuttle_rate(f64::INFINITY, 1, true), 1.0);
+
+        // No direction: the documented reset rate.
+        assert_eq!(next_shuttle_rate(-4.0, 0, true), 1.0);
+    }
+
+    #[test]
+    fn shuttle_press_window_escalates_expires_and_resets() {
+        // Synthetic instants through the thin state integration, so the
+        // window boundary is exact (real-time presses would be
+        // flaky here). Timestamps are monotonic offsets from one base.
+        let mut t = TransportState::new(60.0, 30.0);
+        let base = Instant::now();
+        // Plain `+ Duration` (offsets are <= ~11 s, never near overflow).
+        let at = |ms: u64| base + Duration::from_millis(ms);
+
+        // J,J,J,J within the window: -1 -> -2 -> -4 -> -4 (cap).
+        t.apply_shuttle_press(-1, at(0));
+        assert_eq!(t.rate, -1.0);
+        assert_eq!(t.last_shuttle_dir, -1);
+        assert_eq!(t.last_shuttle_press, Some(at(0)));
+        assert!(t.playing);
+        t.apply_shuttle_press(-1, at(100));
+        assert_eq!(t.rate, -2.0);
+        t.apply_shuttle_press(-1, at(200));
+        assert_eq!(t.rate, -4.0);
+        t.apply_shuttle_press(-1, at(300));
+        assert_eq!(t.rate, -4.0, "capped at the top tier");
+
+        // 501 ms after the last press the window has expired: tier 1.
+        t.apply_shuttle_press(-1, at(300 + ESCALATION_WINDOW_MS + 1));
+        assert_eq!(t.rate, -1.0, "expired window restarts at tier 1");
+        // ...and a press right after that escalates again.
+        t.apply_shuttle_press(-1, at(300 + ESCALATION_WINDOW_MS + 101));
+        assert_eq!(t.rate, -2.0);
+
+        // Opposite direction resets to tier 1, then escalates itself.
+        t.apply_shuttle_press(1, at(300 + ESCALATION_WINDOW_MS + 201));
+        assert_eq!(t.rate, 1.0, "opposite direction restarts at tier 1");
+        assert_eq!(t.last_shuttle_dir, 1);
+        t.apply_shuttle_press(1, at(300 + ESCALATION_WINDOW_MS + 301));
+        assert_eq!(t.rate, 2.0);
+
+        // K (stop) breaks the chain even inside the window: the next
+        // press is tier 1, not a continuation of the pre-stop tier.
+        t.stop();
+        assert_eq!(t.last_shuttle_dir, 0);
+        assert_eq!(t.last_shuttle_press, None);
+        t.apply_shuttle_press(1, at(300 + ESCALATION_WINDOW_MS + 401));
+        assert_eq!(t.rate, 1.0, "post-K press restarts at tier 1");
+
+        // The window boundary itself is inclusive (<= WINDOW): exactly
+        // 500 ms after the previous press still escalates, 501 ms does
+        // not.
+        let mut t = TransportState::new(60.0, 30.0);
+        t.apply_shuttle_press(-1, at(10_000));
+        assert_eq!(t.rate, -1.0);
+        t.apply_shuttle_press(-1, at(10_000 + ESCALATION_WINDOW_MS));
+        assert_eq!(t.rate, -2.0, "exactly at the window edge escalates");
+        t.apply_shuttle_press(-1, at(10_000 + 2 * ESCALATION_WINDOW_MS + 1));
+        assert_eq!(t.rate, -1.0, "one ms past the edge restarts");
+    }
+
+    #[test]
+    fn handle_shortcuts_shuttle_escalation_opposite_and_k_reset() {
+        use egui::{Event, Modifiers, RawInput};
+
+        fn tap(
+            ctx: &Context,
+            transport: &mut TransportState,
+            view: &mut TimelineViewState,
+            key: Key,
+        ) -> bool {
+            // Release-then-press (see the Space/L test above): egui
+            // would otherwise rewrite a re-press of a still-down
+            // synthetic key to an OS repeat, which J/L ignore. Real
+            // Instant::now() stamps make each tap land well inside
+            // ESCALATION_WINDOW_MS of the previous one.
+            let ev = |pressed: bool| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![ev(false), ev(true)],
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            handle_shortcuts(ctx, transport, view)
+        }
+
+        let ctx = Context::default();
+        let mut transport = TransportState::new(60.0, 30.0);
+        let mut view = TimelineViewState::new();
+
+        // J,J,J,J: -1 -> -2 -> -4 -> -4 (cap), still playing.
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, -1.0);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, -2.0);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, -4.0);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, -MAX_SHUTTLE_RATE, "capped");
+        assert!(transport.playing);
+
+        // L (opposite direction) resets to tier 1, then escalates.
+        assert!(tap(&ctx, &mut transport, &mut view, Key::L));
+        assert_eq!(transport.rate, 1.0);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::L));
+        assert_eq!(transport.rate, 2.0);
+
+        // K stops and resets the chain: the next J is tier 1 again,
+        // not a resumed -2/-4.
+        assert!(tap(&ctx, &mut transport, &mut view, Key::K));
+        assert!(!transport.playing);
+        assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.last_shuttle_dir, 0);
+        assert_eq!(transport.last_shuttle_press, None);
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, -1.0, "post-K J restarts at tier 1");
     }
 
     #[test]
@@ -2020,5 +2511,270 @@ mod tests {
             key_event(Key::Equals, false, alt)
         ));
         assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
+    }
+
+    // --- focus-aware consumption (T962, A11Y-AUDIT §1.4) ---------------------
+
+    #[test]
+    fn should_consume_for_focus_table() {
+        let canvas = Id::new("transport-test-canvas");
+        let other = Id::new("transport-test-other-widget");
+        let sensitive = [
+            Key::Space,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Home,
+            Key::End,
+        ];
+        // Nothing focused: the pre-T962 default path — consume everything,
+        // whether or not a canvas id has been registered.
+        for key in sensitive {
+            assert!(should_consume_for_focus(None, Some(canvas), key), "{key:?}");
+            assert!(should_consume_for_focus(None, None, key), "{key:?}");
+        }
+        // The timeline canvas itself focused: consume (transport keeps
+        // Space/arrows/Home/End in the timeline context; Shift+arrows
+        // share the ArrowLeft/ArrowRight `Key`s covered here).
+        for key in sensitive {
+            assert!(
+                should_consume_for_focus(Some(canvas), Some(canvas), key),
+                "{key:?}"
+            );
+        }
+        // Any other widget focused: do not consume the sensitive keys, so
+        // Space activates a focused button and arrows adjust a focused
+        // slider. This holds with or without a registered canvas.
+        for key in sensitive {
+            assert!(
+                !should_consume_for_focus(Some(other), Some(canvas), key),
+                "{key:?}"
+            );
+            assert!(
+                !should_consume_for_focus(Some(other), None, key),
+                "{key:?}"
+            );
+        }
+        // Letters and zoom are consumed regardless of (non-text) focus:
+        // no egui widget activates/adjusts on them by default.
+        for key in [Key::J, Key::K, Key::L, Key::Equals, Key::Minus] {
+            for focused in [None, Some(canvas), Some(other)] {
+                assert!(
+                    should_consume_for_focus(focused, Some(canvas), key),
+                    "{key:?} focused={focused:?}"
+                );
+            }
+        }
+    }
+
+    /// Focused-widget harness (T962): widget focus is established with
+    /// `request_focus()` in one `ctx.run` frame (egui applies it at the
+    /// next frame's `begin_pass`) and the key press lands in the next
+    /// frame, with `handle_shortcuts` called *before* the panel — the
+    /// production order. This is the only test that touches the global
+    /// canvas-id registry, so parallel test threads cannot race it.
+    #[test]
+    fn handle_shortcuts_yields_to_focused_widgets_but_not_canvas() {
+        use egui::{CentralPanel, Event, Modifiers, RawInput, Sense, Slider, Vec2};
+
+        fn key_events(key: Key) -> Vec<Event> {
+            // Release-then-press, as in the tests above: egui would
+            // otherwise rewrite a re-press of a still-down synthetic key
+            // to an OS repeat, which Space/J/K/L ignore.
+            vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        }
+
+        let ctx = Context::default();
+        let mut transport = TransportState::new(10.0, 30.0);
+        let mut view = TimelineViewState::new();
+        let mut handled = false;
+        let mut focused_at_handle: Option<Id> = None;
+
+        // -- Focused button: Space activates it, transport stays out. --
+        let mut button_id: Option<Id> = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut clicked = false;
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::Space),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_handle = ctx.memory(|m| m.focused());
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    clicked = ui.button("Activate").clicked();
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_handle, button_id,
+            "harness: button must hold focus in the action frame"
+        );
+        assert!(!handled, "Space must not be consumed with a button focused");
+        assert!(clicked, "focused button must receive the Space activation");
+        assert!(
+            !transport.playing,
+            "transport must not toggle play on focused-button Space"
+        );
+
+        // -- Focused button: letters and zoom still reach transport. --
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::L),
+                ..Default::default()
+            },
+            |ctx| {
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("Activate");
+                });
+            },
+        );
+        assert!(handled, "L must still shuttle with a button focused");
+        assert!(transport.playing);
+        assert_eq!(transport.rate, 1.0, "first L press is tier 1");
+        let zoom_before = view.px_per_sec;
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::Equals),
+                ..Default::default()
+            },
+            |ctx| {
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.button("Activate");
+                });
+            },
+        );
+        assert!(handled, "= must still zoom with a button focused");
+        assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
+
+        // -- Focused slider: arrows adjust it, not the playhead. --
+        transport.shuttle_stop();
+        let mut slider_value = 5.0_f64;
+        let mut slider_id: Option<Id> = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(Slider::new(&mut slider_value, 0.0..=10.0).step_by(1.0));
+                slider_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::ArrowRight),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_handle = ctx.memory(|m| m.focused());
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(Slider::new(&mut slider_value, 0.0..=10.0).step_by(1.0));
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_handle, slider_id,
+            "harness: slider must hold focus in the action frame"
+        );
+        assert!(!handled, "arrows must not be consumed with a slider focused");
+        assert_eq!(transport.playhead_sec, 0.0, "playhead must not step");
+        assert_eq!(slider_value, 6.0, "one ArrowRight step_by(1.0) applies");
+
+        // -- Focused text edit: even letters stay with the field. --
+        let mut text = String::from("hi");
+        let mut text_id: Option<Id> = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::L),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_handle = ctx.memory(|m| m.focused());
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_handle, text_id,
+            "harness: text edit must hold focus in the action frame"
+        );
+        assert!(!handled, "no shortcut may fire while a text edit is focused");
+        assert!(!transport.playing, "L must not shuttle while typing");
+        assert_eq!(text, "hi");
+
+        // -- Focused timeline canvas: Space toggles play again. --
+        let mut canvas_widget_id: Option<Id> = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let (_rect, response) =
+                    ui.allocate_exact_size(Vec2::new(120.0, 24.0), Sense::click_and_drag());
+                canvas_widget_id = Some(response.id);
+                response.request_focus();
+                // Mirrors `timeline::timeline_ui_readonly` (T962).
+                register_canvas_id(response.id);
+            });
+        });
+        assert_eq!(
+            canvas_id(),
+            canvas_widget_id,
+            "registry must round-trip the canvas id"
+        );
+        let mut canvas_widget_id_action: Option<Id> = None;
+        let _ = ctx.run(
+            RawInput {
+                events: key_events(Key::Space),
+                ..Default::default()
+            },
+            |ctx| {
+                focused_at_handle = ctx.memory(|m| m.focused());
+                handled = handle_shortcuts(ctx, &mut transport, &mut view);
+                CentralPanel::default().show(ctx, |ui| {
+                    let (_rect, response) =
+                        ui.allocate_exact_size(Vec2::new(120.0, 24.0), Sense::click_and_drag());
+                    canvas_widget_id_action = Some(response.id);
+                });
+            },
+        );
+        assert_eq!(
+            focused_at_handle, canvas_widget_id,
+            "harness: canvas must hold focus in the action frame"
+        );
+        assert_eq!(
+            canvas_widget_id_action, canvas_widget_id,
+            "harness: canvas id must be stable across frames"
+        );
+        assert!(handled, "Space must toggle play with the canvas focused");
+        assert!(transport.playing);
     }
 }

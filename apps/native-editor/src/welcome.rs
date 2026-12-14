@@ -81,6 +81,17 @@
 //! [`filter_recents`] for the match rules); filtering never mutates
 //! the list or the selection.
 //!
+//! Recents keyboard navigation (T989) operates on that same
+//! full-list selection: `ArrowDown` / `ArrowUp` move it by one row
+//! through [`move_recent_selection`] (CLAMP, no wrap; from no
+//! selection Down picks the first row, Up the last) and `Enter`
+//! opens the selected project (the row Open button's deferred flag
+//! -> [`WelcomeAction::OpenProject`]). Keys are read only while
+//! `wants_keyboard_input` is false, so arrows / Enter typed into
+//! the focused recents search field (T875) are never hijacked;
+//! navigation still indexes the full list when a filter hides the
+//! selected row.
+//!
 //! Recent-project thumbnails (T566) use a sidecar convention: for a
 //! project at `<dir>/foo.oreel` the cached thumbnail is
 //! `<dir>/foo.oreel.thumb.png` (see [`thumb_cache_path`]). A sidecar
@@ -897,6 +908,54 @@ pub fn filter_recents(recents: &[RecentProject], query: &str) -> Vec<RecentProje
         .collect()
 }
 
+/// Next selection for the recents list after moving by `delta` rows
+/// over a list of `len` entries (T989 keyboard navigation: the
+/// welcome panel feeds `+1` for `ArrowDown` and `-1` for
+/// `ArrowUp`).
+///
+/// CLAMP, no wrap: the result is clamped into `0..len`, so moving
+/// down from the last row stays on the last row and moving up from
+/// the first row stays on the first row — the selection never
+/// wraps around to the other end. `delta` may be any `i32`
+/// (magnitudes past either edge clamp to that edge).
+///
+/// From no selection (`current == None`) the direction alone picks
+/// an end row: any positive `delta` selects `Some(0)` and any
+/// negative `delta` selects `Some(len - 1)`; `delta == 0` keeps
+/// `None` (no direction was entered). An empty list (`len == 0`)
+/// always yields `None`, whatever `current` / `delta` were.
+///
+/// A stale out-of-bounds `current` (hand-built state, or a list
+/// that just shrank) is clamped the same way: the final clamp
+/// brings every non-empty result back into `0..len`.
+///
+/// This indexes the *full* recents list, exactly like
+/// [`WelcomeState::selected`]: the T875 search filter only changes
+/// which rows are rendered, so keyboard navigation moves the
+/// selection through hidden rows too and never consults
+/// [`filtered_recent_indices`].
+pub fn move_recent_selection(current: Option<usize>, len: usize, delta: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = (len - 1) as i128;
+    let next = match current {
+        None => {
+            if delta > 0 {
+                0
+            } else if delta < 0 {
+                last
+            } else {
+                return None;
+            }
+        }
+        // i128 so a huge stale index plus a large delta cannot
+        // overflow before the clamp.
+        Some(index) => (index as i128 + delta as i128).clamp(0, last),
+    };
+    Some(next as usize)
+}
+
 /// The projects directory: `$OPENREEL_PROJECTS_DIR` when set and
 /// non-blank, otherwise `<home>/Documents/OpenEditor`.
 pub fn default_projects_dir() -> PathBuf {
@@ -1241,7 +1300,9 @@ pub struct WelcomeState {
     pub recents_query: String,
     /// Directory `recent` was scanned from; [`Self::refresh`] rescans it.
     pub projects_dir: PathBuf,
-    /// Index into `recent` of the highlighted row, if any.
+    /// Index into `recent` (the full list, even under an active
+    /// T875 filter) of the highlighted row, if any. Keyboard
+    /// navigation (T989) moves it with [`move_recent_selection`].
     pub selected: Option<usize>,
     /// Templates gallery state (the active category pill).
     pub templates_state: TemplatesState,
@@ -1529,7 +1590,16 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// [`WelcomeState::visible_recent_indices`] so selection and the
 /// row Open/Remove buttons keep acting on full-list indices, and a
 /// non-empty list with no matches shows
-/// [`NO_MATCHING_RECENT_TEXT`] instead of the rows.
+/// [`NO_MATCHING_RECENT_TEXT`] instead of the rows. Keyboard
+/// navigation (T989) runs alongside the mouse flags: while no
+/// widget wants keyboard input (so the focused search field keeps
+/// its arrows / Enter), `ArrowDown` / `ArrowUp` key events move
+/// [`WelcomeState::selected`] by one row over the full list via
+/// [`move_recent_selection`] (applied after the layout closure,
+/// after any refresh / remove / row-click selection), and
+/// `Enter` opens the then-selected project through the same
+/// deferred `open_path` flag as the Open buttons
+/// ([`WelcomeAction::OpenProject`]).
 pub fn show_welcome_with_thumb_loader(
     ui: &mut egui::Ui,
     state: &mut WelcomeState,
@@ -1558,6 +1628,49 @@ pub fn show_welcome_with_thumb_loader(
     let mut remove_path: Option<PathBuf> = None;
     let mut recovery_accept_requested = false;
     let mut recovery_dismiss_requested = false;
+    let mut keyboard_nav_delta: i32 = 0;
+    let mut keyboard_enter_requested = false;
+
+    // Keyboard navigation (T989): read this frame's arrow/Enter
+    // key events before the layout closure (so no widget below
+    // can consume them first), recording only deferred flags like
+    // the mouse clicks below — applied to `state.selected` /
+    // `action` after the closure. The `wants_keyboard_input`
+    // guard keeps the keys away from a focused text field: the
+    // T875 recents search field (and egui's in-field editing)
+    // keeps its arrows / Enter. Key-repeat presses count, so a
+    // held arrow moves one row per repeat event; Ctrl/Alt/Cmd-
+    // modified presses are left alone (app-level chords, not
+    // list navigation).
+    if !ctx.wants_keyboard_input() {
+        let (delta, enter) = ui.input(|input| {
+            let mut delta: i32 = 0;
+            let mut enter = false;
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd
+                    {
+                        continue;
+                    }
+                    match *key {
+                        egui::Key::ArrowDown => delta = delta.saturating_add(1),
+                        egui::Key::ArrowUp => delta = delta.saturating_sub(1),
+                        egui::Key::Enter => enter = true,
+                        _ => {}
+                    }
+                }
+            }
+            (delta, enter)
+        });
+        keyboard_nav_delta = delta;
+        keyboard_enter_requested = enter;
+    }
 
     ui.vertical_centered(|ui| {
         ui.add_space(24.0);
@@ -1716,6 +1829,28 @@ pub fn show_welcome_with_thumb_loader(
     }
     if let Some(index) = clicked_row {
         state.select(index);
+    }
+    // Keyboard navigation (T989), deferred like the clicks above
+    // and applied to the selection the refresh / remove / row-
+    // click flags left behind, over the full list
+    // (`state.recent.len()` — never the T875 filtered view, so an
+    // active search filter does not change where arrows land).
+    if keyboard_nav_delta != 0 {
+        state.selected =
+            move_recent_selection(state.selected, state.recent.len(), keyboard_nav_delta);
+    }
+    // Enter activates the selected recent: a row click only
+    // selects (`clicked_row` above), whereas activation is the
+    // Open buttons' deferred `open_path` (which becomes
+    // `WelcomeAction::OpenProject` below), so Enter fills that
+    // same flag with the post-move selected project, when one is
+    // present. A mouse Open click in the same frame keeps
+    // precedence (`open_path` already set); no selection or an
+    // empty list is a no-op.
+    if keyboard_enter_requested && open_path.is_none() {
+        if let Some(project) = state.selected_project() {
+            open_path = Some(project.path.clone());
+        }
     }
     if let Some(path) = open_path {
         action = WelcomeAction::OpenProject(path);
@@ -2404,6 +2539,196 @@ mod tests {
         assert_eq!(action, WelcomeAction::None);
         assert_eq!(state.visible_recent_indices(), [0, 1, 2]);
         assert_eq!(state.selected, Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- recents keyboard navigation (T989) ---------------------------
+    //
+    // CLAMP semantics (no wrap): see `move_recent_selection`.
+
+    #[test]
+    fn move_recent_selection_clamps_no_wrap_none_start_and_empty() {
+        // (current, len, delta, expected)
+        let cases = [
+            // Empty list: always `None`.
+            (None, 0, 1, None),
+            (None, 0, -1, None),
+            (None, 0, 0, None),
+            (Some(0), 0, 1, None),
+            (Some(2), 0, -1, None),
+            // No selection yet: direction picks an end row, any
+            // magnitude; zero keeps `None`.
+            (None, 3, 1, Some(0)),
+            (None, 3, 99, Some(0)),
+            (None, 3, -1, Some(2)),
+            (None, 3, -99, Some(2)),
+            (None, 3, 0, None),
+            (None, 1, 1, Some(0)),
+            (None, 1, -1, Some(0)),
+            // Ordinary moves, including a zero delta.
+            (Some(0), 3, 1, Some(1)),
+            (Some(1), 3, 1, Some(2)),
+            (Some(1), 3, -1, Some(0)),
+            (Some(1), 3, 0, Some(1)),
+            // Clamp at the edges — never wrap to the other end.
+            (Some(2), 3, 1, Some(2)),
+            (Some(0), 3, -1, Some(0)),
+            (Some(2), 3, 99, Some(2)),
+            (Some(0), 3, -99, Some(0)),
+            (Some(1), 3, 99, Some(2)),
+            (Some(1), 3, -99, Some(0)),
+            // Single row: every move stays put.
+            (Some(0), 1, 1, Some(0)),
+            (Some(0), 1, -1, Some(0)),
+            (Some(0), 1, 0, Some(0)),
+            // Stale out-of-bounds selection clamps back in bounds.
+            (Some(99), 3, 0, Some(2)),
+            (Some(99), 3, 1, Some(2)),
+            (Some(99), 3, -1, Some(2)),
+            (Some(4), 3, -99, Some(0)),
+        ];
+        for (current, len, delta, expected) in cases {
+            assert_eq!(
+                move_recent_selection(current, len, delta),
+                expected,
+                "current={current:?} len={len} delta={delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_smoke_recents_keyboard_navigation_moves_and_opens() {
+        use egui::{Event, Modifiers, RawInput};
+
+        // One synthetic key tap per `ctx.run` frame (release then
+        // press, the transport-tests pattern: egui tracks
+        // `keys_down` across frames and would rewrite a re-press
+        // of a still-down synthetic key to a repeat). The sentinel
+        // proves each run actually produced its action.
+        fn run_key(
+            ctx: &egui::Context,
+            state: &mut WelcomeState,
+            key: egui::Key,
+        ) -> WelcomeAction {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+            let ev = |pressed: bool| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![ev(false), ev(true)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = show_welcome_panel(ctx, &mut *state);
+                },
+            );
+            action
+        }
+
+        let dir = temp_fixture_dir("keyboard-nav-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        let fixture = filter_fixture();
+        state.recent = fixture.clone();
+        state.selected = Some(0);
+        let ctx = egui::Context::default();
+
+        // Down moves, then clamps at the last row (no wrap to 0).
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowDown),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowDown),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowDown),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            state.selected,
+            Some(2),
+            "ArrowDown at the last row clamps, never wraps"
+        );
+
+        // Up moves back and clamps at the first row.
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowUp),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowUp),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowUp),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(0));
+
+        // From no selection: Down picks the first row, Up the last.
+        state.selected = None;
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowDown),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(0));
+        state.selected = None;
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowUp),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(2));
+
+        // Enter opens the selected recent (full-list index 2) and
+        // leaves the selection where it was.
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::Enter),
+            WelcomeAction::OpenProject(fixture[2].path.clone())
+        );
+        assert_eq!(state.selected, Some(2));
+
+        // T875 filter active: navigation still moves over the
+        // *full* list (selected row 2 is hidden by "film", and
+        // row 1 is hidden too), and Enter opens that hidden
+        // selection exactly like the Open button does. The query
+        // itself is untouched.
+        state.recents_query = "film".to_string();
+        assert_eq!(state.visible_recent_indices(), [0]);
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowUp),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, Some(1), "full-list move under a filter");
+        assert_eq!(state.recents_query, "film");
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::Enter),
+            WelcomeAction::OpenProject(fixture[1].path.clone())
+        );
+        state.recents_query.clear();
+
+        // Empty list: arrows and Enter are no-ops.
+        state.recent.clear();
+        state.selected = None;
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::ArrowDown),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, None);
+        assert_eq!(
+            run_key(&ctx, &mut state, egui::Key::Enter),
+            WelcomeAction::None
+        );
+        assert_eq!(state.selected, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

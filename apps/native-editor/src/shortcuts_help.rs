@@ -58,6 +58,13 @@
 //! is the stateful entry point rendering the search box; the older
 //! `&mut bool` entries remain as compatibility shims showing the full
 //! unfiltered list, since a bare flag has nowhere to keep typed text.
+//!
+//! Copy export (T1008): [`shortcuts_to_plain_text`] and
+//! [`shortcuts_to_markdown`] serialise the full [`SHORTCUTS`] list for
+//! pasting elsewhere. The panel's Copy buttons live in the shared
+//! inner render, so both the stateful window and the legacy `&mut bool`
+//! shims offer them; they always copy the full list, even when the
+//! search query filters the rows on screen.
 
 use egui::{Context, RichText, TextEdit, Window};
 
@@ -144,6 +151,42 @@ pub fn filter_shortcuts(query: &str) -> Vec<(&'static str, &'static str)> {
         .copied()
         .filter(|(key, action)| format!("{key} {action}").to_lowercase().contains(&needle))
         .collect()
+}
+
+/// Serialise every [`SHORTCUTS`] row as plain text (T1008), for pasting
+/// into notes, docs, or bug reports outside the panel.
+///
+/// The first line is the header `OpenEditor Native shortcuts (N)`
+/// (with `N` = `SHORTCUTS.len()`), followed by one `Key — Action` line
+/// per row, in display order. Lines are joined by `\n` with no
+/// trailing newline, so the output has exactly `SHORTCUTS.len() + 1`
+/// lines.
+pub fn shortcuts_to_plain_text() -> String {
+    // The const list is the panel's source of truth and is non-empty
+    // by construction (asserted in the tests); a header-only export
+    // would mean that invariant broke.
+    assert!(!SHORTCUTS.is_empty(), "SHORTCUTS must not be empty");
+    let mut out = format!("OpenEditor Native shortcuts ({})", SHORTCUTS.len());
+    for (key, action) in SHORTCUTS {
+        out.push_str(&format!("\n{key} — {action}"));
+    }
+    out
+}
+
+/// Serialise every [`SHORTCUTS`] row as a Markdown table (T1008), for
+/// pasting into docs or issues.
+///
+/// The first line is the header `| Key | Action |`, the second is the
+/// separator row `| --- | --- |`, then one `| Key | Action |` line per
+/// row, in display order. Lines are joined by `\n` with no trailing
+/// newline, so the output has exactly `SHORTCUTS.len() + 2` lines.
+pub fn shortcuts_to_markdown() -> String {
+    assert!(!SHORTCUTS.is_empty(), "SHORTCUTS must not be empty");
+    let mut out = String::from("| Key | Action |\n| --- | --- |");
+    for (key, action) in SHORTCUTS {
+        out.push_str(&format!("\n| {key} | {action} |"));
+    }
+    out
 }
 
 /// Whether a key press should open this help window (T793, D7): plain
@@ -342,9 +385,23 @@ fn render_shortcuts_help_inner(
                 "Shortcuts are ignored while a text field has keyboard focus.",
             ));
             ui.separator();
-            if ui.button(t("Close")).clicked() {
-                close_requested = true;
-            }
+            // Copy export (T1008): both buttons copy the full list via
+            // `ctx.copy_text` (the captions/ai_chat panel pattern).
+            // They live in this shared inner render, so the stateful
+            // window and the legacy `&mut bool` shims alike offer
+            // them; the copies always cover every row, even when the
+            // search query filters the grid above.
+            ui.horizontal(|ui| {
+                if ui.button(t("Copy as text")).clicked() {
+                    ui.ctx().copy_text(shortcuts_to_plain_text());
+                }
+                if ui.button(t("Copy as Markdown")).clicked() {
+                    ui.ctx().copy_text(shortcuts_to_markdown());
+                }
+                if ui.button(t("Close")).clicked() {
+                    close_requested = true;
+                }
+            });
         });
 
     if close_requested {
@@ -656,5 +713,98 @@ mod tests {
         });
         assert!(!closed.open, "closed help window must stay closed");
         assert_eq!(closed.query, "");
+    }
+
+    #[test]
+    fn shortcuts_to_plain_text_exact_format_for_full_list() {
+        // Empty export is impossible: the const list is non-empty.
+        assert!(
+            !SHORTCUTS.is_empty(),
+            "SHORTCUTS const must be non-empty (T1008 export invariant)"
+        );
+
+        // Build the expected output dynamically from the const, so a
+        // row added to SHORTCUTS extends both the export and this
+        // test instead of breaking a hard-coded literal.
+        let header = format!("OpenEditor Native shortcuts ({})", SHORTCUTS.len());
+        let mut expected = header.clone();
+        for (key, action) in SHORTCUTS {
+            expected.push_str(&format!("\n{key} — {action}"));
+        }
+
+        let text = shortcuts_to_plain_text();
+        assert_eq!(text, expected);
+
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            SHORTCUTS.len() + 1,
+            "header plus one `Key — Action` line per SHORTCUTS row"
+        );
+        assert_eq!(lines[0], header);
+
+        let (first_key, first_action) = SHORTCUTS.first().copied().expect("non-empty list");
+        assert_eq!(lines[1], format!("{first_key} — {first_action}"));
+        let (last_key, last_action) = SHORTCUTS.last().copied().expect("non-empty list");
+        assert_eq!(
+            lines[lines.len() - 1],
+            format!("{last_key} — {last_action}")
+        );
+
+        for (key, action) in SHORTCUTS {
+            assert!(
+                text.contains(&format!("{key} — {action}")),
+                "plain-text export is missing row for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcuts_to_markdown_exact_format_for_full_list() {
+        assert!(
+            !SHORTCUTS.is_empty(),
+            "SHORTCUTS const must be non-empty (T1008 export invariant)"
+        );
+
+        let mut expected = String::from("| Key | Action |\n| --- | --- |");
+        for (key, action) in SHORTCUTS {
+            expected.push_str(&format!("\n| {key} | {action} |"));
+        }
+
+        let markdown = shortcuts_to_markdown();
+        assert_eq!(markdown, expected);
+
+        let lines: Vec<&str> = markdown.lines().collect();
+        assert_eq!(
+            lines.len(),
+            SHORTCUTS.len() + 2,
+            "header + separator + one table row per SHORTCUTS row"
+        );
+        assert_eq!(lines[0], "| Key | Action |");
+        // Exactly one header separator row, directly under the header.
+        assert_eq!(lines[1], "| --- | --- |");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| **line == "| --- | --- |")
+                .count(),
+            1,
+            "exactly one markdown separator row"
+        );
+
+        let (first_key, first_action) = SHORTCUTS.first().copied().expect("non-empty list");
+        assert_eq!(lines[2], format!("| {first_key} | {first_action} |"));
+        let (last_key, last_action) = SHORTCUTS.last().copied().expect("non-empty list");
+        assert_eq!(
+            lines[lines.len() - 1],
+            format!("| {last_key} | {last_action} |")
+        );
+
+        for (key, action) in SHORTCUTS {
+            assert!(
+                markdown.contains(&format!("| {key} | {action} |")),
+                "markdown export is missing row for {key:?}"
+            );
+        }
     }
 }

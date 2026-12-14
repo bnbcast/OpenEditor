@@ -53,7 +53,8 @@
 //! fallback when editor-core yields no duration. No timeout is
 //! enforced on the probe child (it runs off the UI thread, and `-i`
 //! header reads are short-lived); a failed probe leaves the probed
-//! fields at `None` (never panics, never blocks the UI).
+//! fields at `None` and records why in [`MediaItem::probe_error`]
+//! (never panics, never blocks the UI; see [`probe_status_label`]).
 
 use crate::timeline;
 use editor_core::probe::MediaProbe;
@@ -309,6 +310,16 @@ pub struct MediaItem {
     /// `None` until probing finishes (or forever, if probing fails or
     /// the kind needs no probe).
     pub duration_sec: Option<f64>,
+    /// Reason the most recent probe failed (e.g. `"could not run
+    /// ffprobe: …"` when the program could not be spawned, or `"no
+    /// probe data from ffmpeg"` when it ran but its output carried no
+    /// usable signal; see `spawn_probe_thread`); `None` for a newly
+    /// imported item and after a successful probe (cleared by
+    /// [`apply_media_probe`]). Set by
+    /// [`MediaPool::poll_probe_results`] on failure. The panel row
+    /// shows only the short [`probe_status_label`] text; this field
+    /// carries the detail.
+    pub probe_error: Option<String>,
     /// Probed frame width in pixels; `None` until probing finishes, for
     /// media without a video stream, or when the probe reports a zero
     /// (or unrepresentably large) dimension (see [`apply_media_probe`]).
@@ -338,6 +349,7 @@ impl fmt::Debug for MediaItem {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("duration_sec", &self.duration_sec)
+            .field("probe_error", &self.probe_error)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("has_video", &self.has_video)
@@ -358,6 +370,7 @@ impl PartialEq for MediaItem {
             && self.name == other.name
             && self.kind == other.kind
             && self.duration_sec == other.duration_sec
+            && self.probe_error == other.probe_error
             && self.width == other.width
             && self.height == other.height
             && self.has_video == other.has_video
@@ -376,6 +389,7 @@ impl Clone for MediaItem {
             name: self.name.clone(),
             kind: self.kind,
             duration_sec: self.duration_sec,
+            probe_error: self.probe_error.clone(),
             width: self.width,
             height: self.height,
             has_video: self.has_video,
@@ -402,6 +416,7 @@ impl MediaItem {
             name,
             kind: classify_path(&path),
             duration_sec: None,
+            probe_error: None,
             width: None,
             height: None,
             has_video: None,
@@ -622,9 +637,20 @@ pub fn has_thumbnail_sidecar(media_path: &Path) -> bool {
 /// is exactly `width * height * 4` bytes; a missing/unreadable file,
 /// a zero or overflowing dimension pair, or any size mismatch
 /// (truncated, stale, or generated at other dimensions) yields `None`.
+///
+/// The expected size is checked against `metadata` *before* the file
+/// is read (R1/R8 of `JSON-LIMITS-AUDIT.md`), so a missing,
+/// non-file (e.g. directory), or wrong-size sidecar — including an
+/// oversize planted one — is rejected without materializing it. The
+/// post-read length check is kept as a guard against the file
+/// changing between the `metadata` check and the read.
 pub fn load_thumbnail_rgba(sidecar_path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     let expected = width.checked_mul(height)?.checked_mul(4)?;
     if expected == 0 {
+        return None;
+    }
+    let metadata = std::fs::metadata(sidecar_path).ok()?;
+    if !metadata.is_file() || metadata.len() != u64::from(expected) {
         return None;
     }
     let bytes = std::fs::read(sidecar_path).ok()?;
@@ -769,9 +795,11 @@ fn sanitized_dimension(dimension: Option<u64>) -> Option<u32> {
 /// `width`/`height` take the sanitized probe dimension (missing, zero,
 /// or overflowing `u32` becomes `None`), and
 /// `has_video`/`has_audio` become
-/// `Some(probe.has_video)` / `Some(probe.has_audio)`. Pure and never
-/// panics.
+/// `Some(probe.has_video)` / `Some(probe.has_audio)`. Applying a probe
+/// is a successful probe, so it also clears any earlier
+/// [`MediaItem::probe_error`]. Pure and never panics.
 pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
+    item.probe_error = None;
     if let Some(duration_sec) = duration_from_probe(probe) {
         item.duration_sec = Some(duration_sec);
     }
@@ -855,6 +883,48 @@ fn build_probe_args(path: &Path) -> Vec<OsString> {
     ]
 }
 
+/// Why one probe-program attempt yielded no usable [`MediaProbe`],
+/// distinguished so a background probe can surface a reason (see
+/// [`ProbeResult::error`]) instead of collapsing both to `None`: the
+/// program could not be spawned at all (`"could not run {program}: …"`),
+/// or it ran but its output carried no usable signal (`"no probe data
+/// from {program}"`; the exit status is ignored, as `ffmpeg -i` with
+/// no output file means an error exit by design).
+enum ProbeAttemptFailure {
+    SpawnFailed(String),
+    NoSignal(String),
+}
+
+/// One [`probe_with_program`] attempt, retaining the failure reason
+/// (see [`ProbeAttemptFailure`]) instead of collapsing it to `None`.
+fn probe_with_program_attempt(
+    program: &str,
+    path: &Path,
+) -> Result<MediaProbe, ProbeAttemptFailure> {
+    let output = Command::new(program)
+        .args(build_probe_args(path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| {
+            ProbeAttemptFailure::SpawnFailed(format!("could not run {program}: {error}"))
+        })?;
+    let probe = probe_from_stderr(&String::from_utf8_lossy(&output.stderr));
+    let usable = duration_from_probe(&probe).is_some()
+        || sanitized_dimension(probe.width).is_some()
+        || sanitized_dimension(probe.height).is_some()
+        || probe.has_video
+        || probe.has_audio;
+    if usable {
+        Ok(probe)
+    } else {
+        Err(ProbeAttemptFailure::NoSignal(format!(
+            "no probe data from {program}"
+        )))
+    }
+}
+
 /// Run one probe program against `path` (when `path` is a local file),
 /// parse its stderr via `editor-core` (see [`probe_from_stderr`];
 /// spawning stays here because editor-core is pure-text only), and
@@ -865,22 +935,11 @@ fn build_probe_args(path: &Path) -> Vec<OsString> {
 /// usable duration, no sanitized dimension, and no video/audio
 /// stream), so callers trying several programs in order move on to
 /// the next candidate instead of settling for a garbage parse -- the
-/// same fallback role the duration-only probe's `None` played.
+/// same fallback role the duration-only probe's `None` played. (The
+/// background-probe path uses `probe_with_program_attempt` directly
+/// so it can retain *why* an attempt failed.)
 pub fn probe_with_program(program: &str, path: &Path) -> Option<MediaProbe> {
-    let output = Command::new(program)
-        .args(build_probe_args(path))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let probe = probe_from_stderr(&String::from_utf8_lossy(&output.stderr));
-    let usable = duration_from_probe(&probe).is_some()
-        || sanitized_dimension(probe.width).is_some()
-        || sanitized_dimension(probe.height).is_some()
-        || probe.has_video
-        || probe.has_audio;
-    usable.then_some(probe)
+    probe_with_program_attempt(program, path).ok()
 }
 
 /// Run one probe program against `path` and keep only its duration
@@ -909,17 +968,33 @@ pub fn probe_duration_blocking(path: &Path) -> Option<f64> {
 /// Carries the whole editor-core [`MediaProbe`] (duration,
 /// dimensions, and stream flags) instead of a pre-extracted duration,
 /// so [`MediaPool::poll_probe_results`] can map it onto the item via
-/// [`apply_media_probe`]. No `PartialEq`: `MediaProbe` has none.
+/// [`apply_media_probe`]. `error` carries *why* the probe failed
+/// (`"could not run {program}: …"` for a spawn failure, `"no probe
+/// data from {program}"` for a program that ran but yielded no usable
+/// signal, `"could not start probe thread: …"` when the worker thread
+/// itself could not be spawned); it is `None` on success. Poll applies
+/// it to [`MediaItem::probe_error`] only when `probe` is `None`.
+/// No `PartialEq`: `MediaProbe` has none.
 #[derive(Debug, Clone)]
 pub struct ProbeResult {
     pub id: MediaId,
     pub path: PathBuf,
     pub probe: Option<MediaProbe>,
+    pub error: Option<String>,
 }
 
 /// Spawn a named background thread that probes `programs` in order for
-/// `id`/`path` and reports exactly one [`ProbeResult`] on `tx` (a
-/// thread-spawn failure reports `probe: None` instead).
+/// `id`/`path` and reports exactly one [`ProbeResult`] on `tx`. On
+/// failure the result carries a reason in [`ProbeResult::error`]
+/// instead of a bare `probe: None`: a program that ran but produced
+/// no usable data (`"no probe data from {program}"`) is reported in
+/// preference to a spawn failure (`"could not run {program}: …"`) --
+/// it is the more informative reason (the program exists; the file
+/// yielded nothing) -- and only when no program ran at all does the
+/// spawn failure surface. Success reports `error: None`. A
+/// thread-spawn failure reports `probe: None` with a
+/// `"could not start probe thread: …"` reason instead (a send on a
+/// disconnected channel is simply dropped, as before).
 fn spawn_probe_thread(
     tx: Sender<ProbeResult>,
     id: MediaId,
@@ -931,20 +1006,45 @@ fn spawn_probe_thread(
     let spawned = std::thread::Builder::new()
         .name("media-pool-probe".to_string())
         .spawn(move || {
-            let probe = programs
-                .iter()
-                .find_map(|program| probe_with_program(program, &thread_path));
+            let mut probe: Option<MediaProbe> = None;
+            let mut spawn_error: Option<String> = None;
+            let mut no_signal_error: Option<String> = None;
+            for program in &programs {
+                match probe_with_program_attempt(program, &thread_path) {
+                    Ok(found) => {
+                        probe = Some(found);
+                        break;
+                    }
+                    Err(ProbeAttemptFailure::SpawnFailed(error)) => {
+                        spawn_error = Some(error);
+                    }
+                    Err(ProbeAttemptFailure::NoSignal(error)) => {
+                        no_signal_error = Some(error);
+                    }
+                }
+            }
+            let error = if probe.is_some() {
+                None
+            } else if let Some(error) = no_signal_error {
+                Some(error)
+            } else if let Some(error) = spawn_error {
+                Some(error)
+            } else {
+                Some("no probe programs configured".to_string())
+            };
             let _ = thread_tx.send(ProbeResult {
                 id,
                 path: thread_path,
                 probe,
+                error,
             });
         });
-    if spawned.is_err() {
+    if let Err(error) = spawned {
         let _ = tx.send(ProbeResult {
             id,
             path,
             probe: None,
+            error: Some(format!("could not start probe thread: {error}")),
         });
     }
 }
@@ -967,6 +1067,37 @@ pub fn format_duration(duration_sec: f64) -> String {
     } else {
         format!("{m:02}:{s:02}.{cs:02}")
     }
+}
+
+/// Short probe-status label for one pooled item, for the panel row.
+/// Pure. A known duration wins and is shown in the existing
+/// [`format_duration`] style (the style the panel already used, so
+/// known durations look unchanged); otherwise a recorded
+/// [`MediaItem::probe_error`] shows the short `"probe failed"` (the
+/// full reason stays in `probe_error` for detail/tooltips); otherwise
+/// `"unknown duration"`. The in-flight state cannot be decided from
+/// the item alone -- see [`probe_status_label_for`].
+pub fn probe_status_label(item: &MediaItem) -> String {
+    if let Some(duration_sec) = item.duration_sec {
+        return format_duration(duration_sec);
+    }
+    if item.probe_error.is_some() {
+        return "probe failed".to_string();
+    }
+    "unknown duration".to_string()
+}
+
+/// [`probe_status_label`] for a pooled item, additionally aware of the
+/// pool's in-flight probes: an item with no known duration whose id is
+/// in the pool's pending set shows `"probing…"`. A known duration
+/// still wins (as in the panel's previous inline match), and a
+/// recorded [`MediaItem::probe_error`] shows once the probe is no
+/// longer pending. Pure.
+pub fn probe_status_label_for(pool: &MediaPool, item: &MediaItem) -> String {
+    if item.duration_sec.is_none() && pool.probe_pending.contains(&item.id) {
+        return "probing…".to_string();
+    }
+    probe_status_label(item)
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,9 +1422,28 @@ impl MediaPool {
         for result in results {
             self.probe_pending.remove(&result.id);
             self.probe_done.insert(result.id);
-            if let Some(probe) = result.probe.as_ref() {
-                if let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) {
-                    apply_media_probe(item, probe);
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) {
+                match result.probe.as_ref() {
+                    // Success: apply the probe (which itself clears
+                    // `probe_error`); clear again here so the poll path
+                    // does not depend on that internal detail.
+                    Some(probe) => {
+                        apply_media_probe(item, probe);
+                        item.probe_error = None;
+                    }
+                    // Failure: keep every probed field as-is and record
+                    // why -- the result's reason when it carries one,
+                    // else a generic fallback so a failure never lands
+                    // reason-less again.
+                    None => {
+                        item.probe_error = Some(
+                            result
+                                .error
+                                .clone()
+                                .filter(|error| !error.is_empty())
+                                .unwrap_or_else(|| "probe failed".to_string()),
+                        );
+                    }
                 }
             }
         }
@@ -1327,9 +1477,16 @@ impl MediaPool {
             return actions;
         }
 
-        let pending: Vec<MediaId> = self.probe_pending.iter().copied().collect();
+        // Precompute rows' probe-status labels (duration / probing… /
+        // probe failed / unknown duration) before borrowing items for
+        // the scroll area; see [`probe_status_label_for`].
+        let status_labels: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| probe_status_label_for(self, item))
+            .collect();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in &self.items {
+            for (item, status_label) in self.items.iter().zip(&status_labels) {
                 ui.horizontal(|ui| {
                     if item.thumb.is_some() {
                         // Thumbnail painting lands with generation;
@@ -1341,17 +1498,7 @@ impl MediaPool {
                     if item.proxy_path.is_some() {
                         ui.label("Proxy");
                     }
-                    match item.duration_sec {
-                        Some(duration_sec) => {
-                            ui.label(format_duration(duration_sec));
-                        }
-                        None if pending.contains(&item.id) => {
-                            ui.label("probing…");
-                        }
-                        None => {
-                            ui.label("unknown duration");
-                        }
-                    }
+                    ui.label(status_label.as_str());
                     if ui.button("Add to timeline").clicked() {
                         actions.push(MediaPoolAction::AddToTimeline(item.id));
                     }
@@ -1895,6 +2042,7 @@ mod tests {
         assert_eq!(item.name, "My Clip.MP4");
         assert_eq!(item.kind, MediaKind::Video);
         assert_eq!(item.duration_sec, None);
+        assert_eq!(item.probe_error, None);
         assert_eq!(item.width, None);
         assert_eq!(item.height, None);
         assert_eq!(item.has_video, None);
@@ -2001,6 +2149,7 @@ mod tests {
             id,
             path: PathBuf::from("/media/clip.mp4"),
             probe: Some(probe),
+            error: None,
         })
         .expect("send probe result");
         assert_eq!(pool.poll_probe_results(), 1);
@@ -2010,6 +2159,7 @@ mod tests {
         assert_eq!(item.height, Some(1080));
         assert_eq!(item.has_video, Some(true));
         assert_eq!(item.has_audio, Some(true));
+        assert_eq!(item.probe_error, None);
         assert_eq!(pool.probe_pending_count(), 0);
         assert!(pool.probe_done.contains(&id));
         // A second poll is a no-op.
@@ -2022,16 +2172,19 @@ mod tests {
             id: MediaId(999),
             path: PathBuf::from("/media/gone.mp4"),
             probe: Some(probe),
+            error: None,
         })
         .expect("send unknown-id result");
         assert_eq!(pool.poll_probe_results(), 1);
         assert_eq!(pool.get(id).and_then(|item| item.duration_sec), Some(12.5));
         assert_eq!(pool.get(id).and_then(|item| item.width), Some(1920));
-        // A failed probe (probe: None) is consumed and changes nothing.
+        // A failed probe (probe: None) is consumed, changes no probed
+        // field, and records its reason on the item.
         tx.send(ProbeResult {
             id,
             path: PathBuf::from("/media/clip.mp4"),
             probe: None,
+            error: Some("no probe data from ffmpeg".to_string()),
         })
         .expect("send failed-probe result");
         assert_eq!(pool.poll_probe_results(), 1);
@@ -2039,6 +2192,36 @@ mod tests {
         assert_eq!(item.duration_sec, Some(12.5));
         assert_eq!(item.width, Some(1920));
         assert_eq!(item.has_audio, Some(true));
+        assert_eq!(item.probe_error.as_deref(), Some("no probe data from ffmpeg"));
+        // A subsequent successful probe clears the recorded error.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(12.5);
+        probe.has_video = true;
+        probe.has_audio = true;
+        tx.send(ProbeResult {
+            id,
+            path: PathBuf::from("/media/clip.mp4"),
+            probe: Some(probe),
+            error: None,
+        })
+        .expect("send recovery-probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled after recovery");
+        assert_eq!(item.probe_error, None);
+        assert_eq!(item.duration_sec, Some(12.5));
+        // A failure carrying no reason still records a generic one,
+        // so it never lands reason-less again.
+        tx.send(ProbeResult {
+            id,
+            path: PathBuf::from("/media/clip.mp4"),
+            probe: None,
+            error: None,
+        })
+        .expect("send reason-less failed-probe result");
+        assert_eq!(pool.poll_probe_results(), 1);
+        let item = pool.get(id).expect("item still pooled after fallback");
+        assert_eq!(item.probe_error.as_deref(), Some("probe failed"));
+        assert_eq!(item.duration_sec, Some(12.5));
     }
 
     #[test]
@@ -2048,6 +2231,13 @@ mod tests {
         let started = pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]);
         assert_eq!(started, 1);
         assert_eq!(pool.probe_pending_count(), 1);
+        // While pending (until polled) the pool-aware label honestly
+        // reports the in-flight state, not "unknown duration".
+        {
+            let item = pool.get(id).expect("pending item still pooled");
+            assert_eq!(probe_status_label_for(&pool, item), "probing…");
+            assert_eq!(probe_status_label(item), "unknown duration");
+        }
         // A second request does not double-spawn while pending.
         assert_eq!(
             pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]),
@@ -2066,6 +2256,22 @@ mod tests {
         assert_eq!(item.height, None);
         assert_eq!(item.has_video, None);
         assert_eq!(item.has_audio, None);
+        // The spawn failure is surfaced, naming the program that
+        // could not be run, instead of collapsing to "unknown".
+        let probe_error = item
+            .probe_error
+            .as_deref()
+            .expect("spawn failure recorded on the item");
+        assert!(
+            probe_error.starts_with("could not run "),
+            "unexpected probe_error: {probe_error}"
+        );
+        assert!(
+            probe_error.contains("definitely-missing-probe-xyz"),
+            "probe_error must name the program: {probe_error}"
+        );
+        assert_eq!(probe_status_label(item), "probe failed");
+        assert_eq!(probe_status_label_for(&pool, item), "probe failed");
         // Images are never probed.
         pool.add_path("/media/photo.png");
         assert_eq!(
@@ -2083,6 +2289,80 @@ mod tests {
         assert_eq!(format_duration(-1.0), "--:--");
         assert_eq!(format_duration(f64::NAN), "--:--");
         assert_eq!(format_duration(f64::INFINITY), "--:--");
+    }
+
+    #[test]
+    fn probe_status_labels_cover_duration_pending_failed_and_unknown() {
+        // Item-only label: unknown -> failed -> duration (existing
+        // `format_duration` style, winning over a recorded error).
+        let mut item = MediaItem::new("/media/clip.mp4");
+        assert_eq!(probe_status_label(&item), "unknown duration");
+        item.probe_error = Some("could not run ffprobe: missing".to_string());
+        assert_eq!(probe_status_label(&item), "probe failed");
+        item.duration_sec = Some(83.45);
+        assert_eq!(probe_status_label(&item), "01:23.45");
+        assert_eq!(probe_status_label(&item), format_duration(83.45));
+
+        // Pool-aware label: pending reads "probing…" (winning over a
+        // stale recorded error while re-probing), a recorded failure
+        // reads "probe failed" once no longer pending, a known
+        // duration still wins over pending, and an unprobed,
+        // unfailed item stays "unknown duration".
+        let mut pool = MediaPool::new();
+        let failed_id = pool.add_path("/media/failed.mp4");
+        let pending_id = pool.add_path("/media/pending.mp4");
+        let known_id = pool.add_path("/media/known.mp4");
+        let unknown_id = pool.add_path("/media/unknown.mp4");
+        for pooled in pool.items.iter_mut() {
+            if pooled.id == failed_id {
+                pooled.probe_error = Some("could not run ffprobe: missing".to_string());
+            }
+            if pooled.id == pending_id {
+                pooled.probe_error = Some("no probe data from ffmpeg".to_string());
+            }
+            if pooled.id == known_id {
+                pooled.duration_sec = Some(12.5);
+            }
+        }
+        pool.probe_pending.insert(pending_id);
+        pool.probe_pending.insert(known_id);
+
+        let failed = pool.get(failed_id).expect("failed item pooled");
+        assert_eq!(probe_status_label_for(&pool, failed), "probe failed");
+        assert_eq!(probe_status_label(failed), "probe failed");
+
+        let pending = pool.get(pending_id).expect("pending item pooled");
+        assert_eq!(probe_status_label_for(&pool, pending), "probing…");
+        // The item alone cannot see the pending set.
+        assert_eq!(probe_status_label(pending), "probe failed");
+
+        let known = pool.get(known_id).expect("known item pooled");
+        assert_eq!(probe_status_label_for(&pool, known), "00:12.50");
+
+        let unknown = pool.get(unknown_id).expect("unknown item pooled");
+        assert_eq!(probe_status_label_for(&pool, unknown), "unknown duration");
+    }
+
+    #[test]
+    fn apply_media_probe_clears_probe_error_and_clone_keeps_it() {
+        let mut item = MediaItem::new("/media/clip.mp4");
+        item.probe_error = Some("could not run ffprobe: missing".to_string());
+        // Clone carries the recorded failure instead of dropping it.
+        assert_eq!(item.clone(), item);
+        assert_eq!(item.clone().probe_error.as_deref(), Some("could not run ffprobe: missing"));
+        // A differing `probe_error` breaks equality.
+        let mut other = item.clone();
+        other.probe_error = Some("no probe data from ffmpeg".to_string());
+        assert_ne!(other, item);
+        assert_ne!(format!("{:?}", other), format!("{:?}", item));
+
+        // Applying a successful probe clears the recorded error.
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(1.0);
+        probe.has_video = true;
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.probe_error, None);
+        assert_eq!(item.duration_sec, Some(1.0));
     }
 
     fn pooled_item(path: &str, duration_sec: Option<f64>) -> MediaItem {
@@ -2603,6 +2883,27 @@ mod tests {
         std::fs::create_dir(&sidecar).expect("create sidecar-named dir");
         assert!(!has_thumbnail_sidecar(&media));
         assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_thumbnail_rgba_rejects_oversize_sidecar() {
+        // T963/R1+R8: a sidecar larger than `width * height * 4` is
+        // rejected by the `metadata` length pre-check (behaviorally:
+        // `None`) without being read as a valid thumbnail; the same
+        // bytes at their exact dimensions still load.
+        let dir = thumb_temp_dir("oversize-sidecar");
+        let media = dir.join("clip.mp4");
+        let sidecar = thumbnail_cache_path_for_media(&media);
+        // 16 bytes: exact for 2x2, oversize for 2x1 (expected 8) and
+        // 1x1 (expected 4).
+        let pixels: Vec<u8> = (0..16_u8).collect();
+        std::fs::write(&sidecar, &pixels).expect("write synthetic oversize sidecar");
+
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 1), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, 1, 1), None);
+        assert_eq!(load_thumbnail_rgba(&sidecar, 2, 2), Some(pixels));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

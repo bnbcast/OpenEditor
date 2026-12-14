@@ -10,10 +10,12 @@
 //!
 //! # i18n coordination (T504)
 //!
-//! This module is deliberately independent of `crate::i18n`: it never
-//! names the `I18n` type, so it compiles whether or not the integrator
-//! has wired `pub mod i18n;` into `lib.rs`. Callers pass a translator
-//! closure instead:
+//! This module never names the `I18n` type: callers pass a translator
+//! closure instead (below). The one exception is the first-run default
+//! language: the private `default_language()` delegates to
+//! `crate::i18n::default_language()` (T1011 detection: env >
+//! system locale > `"en"`, cached), reached only when no explicit
+//! language is saved:
 //!
 //! ```ignore
 //! // With T504's I18n available:
@@ -64,13 +66,19 @@ pub const CORRUPT_BACKUP_SUFFIX: &str = ".corrupt.bak";
 /// Per-app directory appended to `%APPDATA%` / `$XDG_CONFIG_HOME`.
 pub const APP_DIR_NAME: &str = "OpenEditor";
 
-/// Locale code used when none is configured or recognized.
+/// Locale code used when a *supplied* code is empty/unknown: the
+/// normalization fallback in [`normalize_language`] (applied by
+/// [`Settings::sanitize_all`]). This is NOT the first-run default: a
+/// missing `language` field / [`Settings::default`] delegates to
+/// `crate::i18n::default_language()` (detected, ending in `"en"`) via
+/// the private `default_language()`.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
 /// `(locale code, autonym)` pairs offered in the language combo, in
 /// display order. Mirrors `i18n::LANGUAGE_NAMES` (T504) and
-/// `packages/i18n/src/*.json`; duplicated here so this module stays
-/// independent of the i18n module.
+/// `packages/i18n/src/*.json`; duplicated here for the combo list
+/// (the only i18n dependency in this module is the detected
+/// first-run default in `default_language()`).
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
     ("zh-CN", "简体中文"),
@@ -147,8 +155,16 @@ pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
 /// the tallest real display height (see [`MAX_WINDOW_WIDTH`]).
 pub const MAX_WINDOW_HEIGHT: f32 = 4320.0;
 
+/// First-run default language, reached only via absence points (the
+/// serde missing-field default on `Settings::language` and
+/// `Settings::default()`): delegates to `crate::i18n::default_language()`
+/// — OS detection (env > system locale > `"en"`), cached process-wide.
+/// An explicit persisted `language` (including a deliberate `"en"` on
+/// a non-English host) never reaches this fn and is never re-detected;
+/// [`normalize_language`] only maps unknown supplied codes to
+/// [`DEFAULT_LANGUAGE`].
 fn default_language() -> String {
-    DEFAULT_LANGUAGE.to_string()
+    crate::i18n::default_language()
 }
 
 fn default_true() -> bool {
@@ -264,11 +280,24 @@ pub struct Settings {
     /// `last_export_dir`.
     #[serde(default)]
     pub last_open_dir: Option<String>,
+    /// Persisted first-run onboarding progress (T908). Missing from
+    /// older settings JSON -> a fresh
+    /// `crate::onboarding::OnboardingState::new()` via serde's
+    /// `default` (which uses `OnboardingState::default()`, delegating
+    /// to `new()`). No `sanitize_all` entry is needed: the value is
+    /// self-describing serde data with its own per-field defaults
+    /// (`current` -> `Welcome`, `completed` -> empty, bools ->
+    /// `false`), so it sanitizes itself on parse.
+    #[serde(default)]
+    pub onboarding_state: crate::onboarding::OnboardingState,
 }
 
 impl Default for Settings {
-    /// English, dark theme, autosave on — matching the web app's
-    /// settings-store defaults (`language: "en"`, `autoSave: true`).
+    /// Detected language (`default_language()` ->
+    /// `crate::i18n::default_language()`), dark theme, autosave on —
+    /// theme/autosave matching the web app's settings-store defaults
+    /// (`autoSave: true`); the language is the detected first-run
+    /// locale rather than the web store's static `"en"`.
     fn default() -> Self {
         Self {
             language: default_language(),
@@ -284,6 +313,7 @@ impl Default for Settings {
             window_height: DEFAULT_WINDOW_HEIGHT,
             window_maximized: false,
             last_open_dir: None,
+            onboarding_state: crate::onboarding::OnboardingState::new(),
         }
     }
 }
@@ -444,8 +474,12 @@ impl Settings {
     /// `640..=7680` / `480..=4320` with non-finite -> the defaults
     /// ([`clamp_window_width`] / [`clamp_window_height`]).
     /// `voiceover_muted_while_recording` and `window_maximized` are
-    /// plain `bool`s and need no sanitizing. Called by
-    /// [`Settings::load_from_path`] on every successful parse;
+    /// plain `bool`s and need no sanitizing. `onboarding_state` is
+    /// likewise a deliberate no-op here: it is self-describing serde
+    /// data whose own per-field defaults sanitize it on parse (see
+    /// the field docs), so this method enumerates no handling for it
+    /// and adding the field required no change to the logic below.
+    /// Called by [`Settings::load_from_path`] on every successful parse;
     /// setters below apply the same rules so direct assignment is
     /// the only way to hold an unsanitized value.
     pub fn sanitize_all(&mut self) {
@@ -462,6 +496,8 @@ impl Settings {
         self.window_width = clamp_window_width(self.window_width);
         self.window_height = clamp_window_height(self.window_height);
         self.last_open_dir = last_open_dir;
+        // `onboarding_state`: deliberately untouched (see doc above) —
+        // its serde per-field defaults already sanitize it on load.
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -681,8 +717,9 @@ where
 /// case-insensitive, `_` treated as `-`, a bare/prefixed `zh` maps to
 /// `"zh-CN"`, any other known base language (`fr-FR` -> `fr`) is used
 /// as-is, and unknown/empty input falls back to [`DEFAULT_LANGUAGE`].
-/// (Same rules as T504's `i18n::normalize_locale`, kept local so this
-/// module does not depend on it.)
+/// (Same rules as T504's `i18n::normalize_locale`, kept local here:
+/// this fn returns a `&'static str` code and owns the settings-side
+/// `"en"` fallback via [`DEFAULT_LANGUAGE`], unlike detection.)
 pub fn normalize_language(input: &str) -> &'static str {
     let normalized = input.trim().replace('_', "-");
     if normalized.is_empty() {
@@ -896,9 +933,18 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_english_dark_autosave() {
+    fn defaults_are_detected_language_dark_autosave() {
         let settings = Settings::default();
-        assert_eq!(settings.language, "en");
+        // Host-independent: the first-run default is the i18n-detected
+        // locale for this host (cached), so pin membership in the
+        // shipped locales and equality with the detector — never a
+        // specific host locale such as `"en"`.
+        assert!(
+            crate::i18n::LOCALES.contains(&settings.language.as_str()),
+            "default language {:?} not in i18n::LOCALES",
+            settings.language
+        );
+        assert_eq!(settings.language, crate::i18n::default_language());
         assert!(settings.theme_dark);
         assert!(settings.autosave);
         // Export/voiceover defaults (new fields).
@@ -941,6 +987,10 @@ mod tests {
             window_height: 950.25,
             window_maximized: true,
             last_open_dir: Some("/tmp/projects".to_string()),
+            // `onboarding_state` (T908) added after this literal was
+            // written: `..Default` keeps it compiling and pins the
+            // expected value to the fresh onboarding default.
+            ..Settings::default()
         };
 
         expected
@@ -1150,10 +1200,18 @@ mod tests {
         std::fs::write(&path, r#"{"theme_dark": false}"#).expect("write partial file");
 
         let loaded = Settings::load_from_path(&path);
+        // Missing `language` takes the detected first-run default
+        // (host-independent: shipped locale + detector equality), not
+        // a hardcoded `"en"`; the rest of the literal is `..Default`.
+        assert!(
+            crate::i18n::LOCALES.contains(&loaded.language.as_str()),
+            "missing-field language {:?} not in i18n::LOCALES",
+            loaded.language
+        );
+        assert_eq!(loaded.language, crate::i18n::default_language());
         assert_eq!(
             loaded,
             Settings {
-                language: "en".to_string(),
                 theme_dark: false,
                 autosave: true,
                 ..Settings::default()
@@ -1177,6 +1235,47 @@ mod tests {
 
         std::fs::write(&path, r#"{"language": "xx-YY"}"#).expect("write unknown file");
         assert_eq!(Settings::load_from_path(&path).language, "en");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_language_detects_but_explicit_english_stays_english() {
+        // Missing field: the serde default delegates to i18n
+        // detection. Host-independent — pin only membership in the
+        // shipped locales and equality with the (cached) detector,
+        // never a specific host locale.
+        let missing: Settings =
+            serde_json::from_str(r#"{}"#).expect("empty JSON parses with defaults");
+        assert!(
+            crate::i18n::LOCALES.contains(&missing.language.as_str()),
+            "detected language {:?} not in i18n::LOCALES",
+            missing.language
+        );
+        assert_eq!(missing.language, crate::i18n::default_language());
+
+        // Explicit `"en"`: the serde default only runs when the field
+        // is absent, so a saved English choice stays `"en"` even on a
+        // host whose detected locale differs — raw deserialize and
+        // the sanitizing file-load path alike.
+        let explicit: Settings =
+            serde_json::from_str(r#"{"language": "en"}"#).expect("explicit-en JSON parses");
+        assert_eq!(explicit.language, "en");
+
+        let dir = temp_dir("explicit-en");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"language": "en"}"#).expect("write explicit-en file");
+        assert_eq!(Settings::load_from_path(&path).language, "en");
+
+        std::fs::write(&path, "{}").expect("write missing-language file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(
+            crate::i18n::LOCALES.contains(&loaded.language.as_str()),
+            "detected language {:?} not in i18n::LOCALES",
+            loaded.language
+        );
+        assert_eq!(loaded.language, crate::i18n::default_language());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1236,6 +1335,9 @@ mod tests {
     #[test]
     fn language_name_resolves_autonym() {
         let mut settings = Settings::default();
+        // Explicit `"en"` (not the host-detected default) so the
+        // expected autonym is host-independent.
+        settings.language = "en".to_string();
         assert_eq!(settings.language_name(), "English");
         settings.language = "vi".to_string();
         assert_eq!(settings.language_name(), "Tiếng Việt");
@@ -1549,6 +1651,100 @@ mod tests {
         std::fs::write(&path, r#"{"window_maximized": false}"#)
             .expect("write unmaximized file");
         assert!(!Settings::load_from_path(&path).window_maximized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_state_roundtrip_preserves_progressed_step_and_completed() {
+        use crate::onboarding::{OnboardingState, OnboardingStep};
+
+        let dir = temp_dir("onboarding-roundtrip");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        let mut expected = Settings::default();
+        assert_eq!(expected.onboarding_state, OnboardingState::new());
+        expected.onboarding_state.advance();
+        expected.onboarding_state.advance();
+        // Advance twice from `new()`: Welcome -> Format -> Templates,
+        // with Welcome and Format recorded completed.
+        assert_eq!(
+            expected.onboarding_state.current(),
+            OnboardingStep::Templates
+        );
+        assert_eq!(
+            expected.onboarding_state.completed,
+            vec![OnboardingStep::Welcome, OnboardingStep::Format]
+        );
+
+        expected
+            .save_to_path(&path)
+            .expect("save settings with progressed onboarding");
+
+        let text = std::fs::read_to_string(&path).expect("settings file written");
+        assert!(text.contains("\"onboarding_state\""), "json: {text}");
+        assert!(text.contains("\"current\": \"Templates\""), "json: {text}");
+
+        // Load runs `sanitize_all`, which deliberately leaves
+        // `onboarding_state` untouched; the progressed value must
+        // survive it (and the whole-settings equality) intact.
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.onboarding_state, expected.onboarding_state);
+        assert_eq!(
+            loaded.onboarding_state.current(),
+            OnboardingStep::Templates
+        );
+        assert_eq!(
+            loaded.onboarding_state.completed,
+            vec![OnboardingStep::Welcome, OnboardingStep::Format]
+        );
+        assert!(!loaded.onboarding_state.is_complete());
+        assert!(loaded.onboarding_state.is_completed(OnboardingStep::Welcome));
+        assert!(loaded.onboarding_state.is_completed(OnboardingStep::Format));
+        assert!(!loaded.onboarding_state.is_completed(OnboardingStep::Templates));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_state_legacy_json_without_field_defaults_to_new() {
+        use crate::onboarding::{OnboardingState, OnboardingStep};
+
+        let dir = temp_dir("onboarding-legacy");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Pre-T908 shape: no `onboarding_state` key at all.
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false}"#,
+        )
+        .expect("write legacy file without onboarding_state");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(!loaded.theme_dark);
+        assert_eq!(loaded.onboarding_state, OnboardingState::new());
+        // `Default` delegates to `new()` in onboarding.rs, and serde's
+        // `#[serde(default)]` on the field uses that `Default` impl.
+        assert_eq!(loaded.onboarding_state, OnboardingState::default());
+        assert_eq!(
+            loaded.onboarding_state.current(),
+            OnboardingStep::Welcome
+        );
+        assert!(loaded.onboarding_state.completed.is_empty());
+        assert!(!loaded.onboarding_state.skip_on_startup);
+        assert!(!loaded.onboarding_state.skipped);
+        assert!(!loaded.onboarding_state.is_complete());
+        assert!(loaded.onboarding_state.should_show_on_startup());
+
+        // Extreme legacy case: empty object (also no field anywhere).
+        std::fs::write(&path, "{}").expect("write empty file");
+        assert_eq!(
+            Settings::load_from_path(&path).onboarding_state,
+            OnboardingState::new()
+        );
+        assert_eq!(Settings::load_from_path(&path), Settings::default());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

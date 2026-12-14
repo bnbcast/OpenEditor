@@ -55,6 +55,10 @@
 //!   lists and applies them via [`ApplySnapshotFn`] (default
 //!   [`replace_all`]); see its docs for when to prefer it over the
 //!   fine-grained [`MoveClipCommand`].
+//! - Targeted trim: [`TrimClipCommand`] mirrors [`MoveClipCommand`] for
+//!   one clip's `(start, duration)` pair (index-based apply fn, see
+//!   [`ApplyTrimFn`]); prefer it over a whole-list [`SnapshotCommand`]
+//!   when only one clip's trim should be undone.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -121,6 +125,21 @@ pub type ApplyMoveFn<C> = fn(&mut Vec<C>, &str, f64);
 /// joint change to both aliases (with their call sites), not a fix
 /// applied to `ApplySnapshotFn` in isolation.
 pub type ApplySnapshotFn<T> = fn(&mut Vec<T>, &[T]);
+
+/// Applies a trim to the clip at `clip_index` in `clips`: set that
+/// clip's start to `start` and its duration to `duration` (both
+/// seconds). Argument order is `(clips, clip_index, start, duration)`.
+/// A plain `fn` pointer (not a closure) so [`TrimClipCommand`] stays
+/// closure-free, exactly like [`ApplyMoveFn`] for [`MoveClipCommand`].
+///
+/// Contract for implementations: an out-of-range `clip_index` (or any
+/// other inapplicable target) must be a no-op, never a panic — see the
+/// index-staleness caveat on [`TrimClipCommand`]. Sanitising the
+/// values (e.g. clamping a negative/non-finite `start`, or a
+/// non-positive `duration`) is likewise the apply fn's job, mirroring
+/// `apply_timeline_move` in `app.rs`; the command stores the recorded
+/// `f32`s verbatim.
+pub type ApplyTrimFn<T> = fn(&mut Vec<T>, usize, f32, f32);
 
 /// Undo/redo history. `undo` holds applied commands (most recent last);
 /// `redo` holds undone commands (most recently undone last).
@@ -410,6 +429,146 @@ impl MoveClipCommand<Clip> {
 
 /// Convenience alias for the common demo-clip instantiation.
 pub type ClipMoveCommand = MoveClipCommand<Clip>;
+
+/// Trims one clip: `redo` applies `after` and `undo` applies `before`,
+/// each a `(start, duration)` pair in seconds, to the clip at
+/// `clip_index` in the shared vector, via the supplied
+/// [`ApplyTrimFn`]. Mirrors [`MoveClipCommand`] (shared handle +
+/// fn-pointer apply + absolute before/after values, no borrowed state,
+/// no closures) at single-clip granularity, and is the targeted
+/// counterpart for a trim of [`SnapshotCommand`]: undoing this command
+/// touches only the one clip, preserving intervening edits to other
+/// clips, instead of overwriting the whole list with a snapshot.
+///
+/// The command is generic over the clip type `T` with no trait bound
+/// (deliberately no `TrimTarget`-style trait): `undo.rs` knows nothing
+/// about any concrete clip type's fields. The caller supplies the
+/// specialized apply fn — in `app.rs`, an `apply_timeline_trim` for
+/// `Vec<timeline::TimelineClip>` mirroring `apply_timeline_move`
+/// there: set `start_sec`/`duration_sec` on `clips.get_mut(clip_index)`
+/// (sanitised), and do nothing when that is `None`. A trim changes
+/// neither the vector's length nor its order, so index-aligned
+/// parallel metadata (e.g. `app.rs`'s `clip_media` vec) needs no
+/// adjustment from the apply fn.
+///
+/// # Index-staleness caveat (contract)
+///
+/// The command stores a *position* (`clip_index`), not a clip
+/// identity. That is the same index basis the app already uses for
+/// moves: `apply_timeline_move` receives the index stringified into
+/// `MoveClipCommand`'s `clip_id` and parses it back, whereas here the
+/// index travels as a native `usize` and the apply fn receives it
+/// directly — no string round-trip, but equally no identity check.
+/// (In this module, the demo [`Clip`] move command's `clip_id` *is* a
+/// real identity; the app's timeline use of it is not.)
+///
+/// Consequently, if clips are inserted, removed, or reordered before
+/// `clip_index` between `execute` and a later undo/redo, the index
+/// may address a different clip — which no apply fn can detect,
+/// because `T` is assumed to expose no identity to check — or fall
+/// out of range. The apply-fn contract (see [`ApplyTrimFn`]) is that
+/// an out-of-range index is a silent no-op, never a panic. Callers
+/// must only record a trim whose index stays stable under normal
+/// stack LIFO discipline, and must invalidate/resync the stack on
+/// structural edits that shift indices (the app's delete path already
+/// does this: it clears the undo stack and re-syncs the shared clips
+/// after removing a clip).
+///
+/// Values are stored and applied verbatim as absolute assignments:
+/// no validation or clamping happens in the command itself, so
+/// undo/redo stay idempotent and align with whichever sanitisation
+/// the apply fn performs. Like `MoveClipCommand::with_apply`, the
+/// apply fn receives the locked vector and must not access the same
+/// [`SharedClips`] handle re-entrantly (that would panic on the
+/// `RefCell` borrow). Callers normally do not pre-apply the trim:
+/// [`CommandStack::execute`] calls `redo` once, applying `after`.
+/// (For a live trim drag already applied to the list, that first
+/// `redo` simply re-applies `after` absolutely — idempotent, exactly
+/// as for moves.)
+pub struct TrimClipCommand<T> {
+    /// Index of the trimmed clip in the shared vector (see the
+    /// index-staleness caveat in the type docs).
+    pub clip_index: usize,
+    /// `(start, duration)` in seconds before the trim; applied by `undo`.
+    pub before: (f32, f32),
+    /// `(start, duration)` in seconds after the trim; applied by `redo`.
+    pub after: (f32, f32),
+    clips: SharedClips<T>,
+    apply: ApplyTrimFn<T>,
+    label: String,
+}
+
+impl<T> TrimClipCommand<T> {
+    /// Trim the clip at `clip_index` in `clips` from `before` to
+    /// `after`, each a `(start, duration)` pair in seconds, using the
+    /// caller-supplied `apply` fn (required: there is no default
+    /// apply fn and no trait bound on `T` — see the type docs).
+    /// Equivalent to [`with_apply`](Self::with_apply) with the pairs
+    /// unpacked.
+    pub fn new(
+        clips: SharedClips<T>,
+        clip_index: usize,
+        before: (f32, f32),
+        after: (f32, f32),
+        apply: ApplyTrimFn<T>,
+    ) -> Self {
+        Self::with_apply(clips, clip_index, before.0, before.1, after.0, after.1, apply)
+    }
+
+    /// Trim command over `clips` using a custom `apply` fn for clip
+    /// type `T` (mirrors `MoveClipCommand::with_apply`): the apply fn
+    /// receives the locked vector and must not access the same
+    /// [`SharedClips`] handle re-entrantly (that would panic on the
+    /// `RefCell` borrow). `before_start`/`before_duration` are
+    /// restored on undo; `after_start`/`after_duration` are applied
+    /// on redo.
+    pub fn with_apply(
+        clips: SharedClips<T>,
+        clip_index: usize,
+        before_start: f32,
+        before_duration: f32,
+        after_start: f32,
+        after_duration: f32,
+        apply: ApplyTrimFn<T>,
+    ) -> Self {
+        Self {
+            clip_index,
+            before: (before_start, before_duration),
+            after: (after_start, after_duration),
+            clips,
+            apply,
+            label: "Trim clip".to_string(),
+        }
+    }
+
+    /// The shared clip vector this command mutates.
+    pub fn clips(&self) -> &SharedClips<T> {
+        &self.clips
+    }
+
+    fn set_trim(&self, start: f32, duration: f32) {
+        (self.apply)(
+            &mut self.clips.borrow_mut(),
+            self.clip_index,
+            start,
+            duration,
+        );
+    }
+}
+
+impl<T> Undoable for TrimClipCommand<T> {
+    fn undo(&mut self) {
+        self.set_trim(self.before.0, self.before.1);
+    }
+
+    fn redo(&mut self) {
+        self.set_trim(self.after.0, self.after.1);
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
 
 /// Default [`ApplySnapshotFn`]: replace `target`'s contents wholesale
 /// with a clone of `snapshot` (clear, then extend). The length may
@@ -1225,6 +1384,114 @@ mod tests {
         replace_all(&mut target, &[4, 5]);
         replace_all(&mut target, &[4, 5]);
         assert_eq!(target, [4, 5]);
+    }
+
+    // --- TrimClipCommand tests --------------------------------------------
+
+    /// Fake [`ApplyTrimFn`] for `Vec<i32>`: records each call by
+    /// appending the `(clip_index, start * 10, duration * 10)` triple
+    /// to the target itself. A plain fn pointer cannot capture a log
+    /// (unlike the `Recording` test double for `Undoable`), so the
+    /// target doubles as the log; its leading sentinel elements stay
+    /// put, proving only the addressed index was targeted. Honours the
+    /// apply-fn contract: an out-of-range index is a no-op.
+    fn recording_trim_apply(clips: &mut Vec<i32>, clip_index: usize, start: f32, duration: f32) {
+        if clips.get(clip_index).is_none() {
+            return;
+        }
+        clips.push(clip_index as i32);
+        clips.push((start * 10.0) as i32);
+        clips.push((duration * 10.0) as i32);
+    }
+
+    #[test]
+    fn trim_command_execute_undo_redo_via_stack_records_apply_calls() {
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![10, 20, 30]));
+        let cmd = TrimClipCommand::new(
+            target.clone(),
+            1,
+            (1.0, 9.0),
+            (2.5, 4.0),
+            recording_trim_apply,
+        );
+        assert_eq!(cmd.clip_index, 1);
+        assert_eq!(cmd.before, (1.0, 9.0));
+        assert_eq!(cmd.after, (2.5, 4.0));
+        assert!(Rc::ptr_eq(cmd.clips(), &target));
+        assert_eq!(cmd.label(), "Trim clip");
+
+        let mut stack = CommandStack::new();
+        // execute applies `after` (index 1, start 2.5, duration 4.0).
+        stack.execute(Box::new(cmd));
+        assert_eq!(*target.borrow(), [10, 20, 30, 1, 25, 40]);
+        assert!(stack.can_undo() && !stack.can_redo());
+        assert_eq!(stack.peek_undo_label(), Some("Trim clip"));
+
+        // undo applies `before` (index 1, start 1.0, duration 9.0).
+        assert!(stack.undo());
+        assert_eq!(*target.borrow(), [10, 20, 30, 1, 25, 40, 1, 10, 90]);
+        assert!(stack.can_redo());
+        assert_eq!(stack.peek_redo_label(), Some("Trim clip"));
+
+        // redo re-applies `after` absolutely (not a delta).
+        assert!(stack.redo());
+        assert_eq!(
+            *target.borrow(),
+            [10, 20, 30, 1, 25, 40, 1, 10, 90, 1, 25, 40]
+        );
+
+        assert!(stack.undo());
+        assert_eq!(
+            *target.borrow(),
+            [10, 20, 30, 1, 25, 40, 1, 10, 90, 1, 25, 40, 1, 10, 90]
+        );
+        assert!(!stack.can_undo());
+    }
+
+    #[test]
+    fn trim_command_with_apply_expanded_form_direct_undo_redo() {
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![7]));
+        let mut cmd = TrimClipCommand::with_apply(
+            target.clone(),
+            0,
+            0.0,
+            5.0,
+            3.0,
+            2.0,
+            recording_trim_apply,
+        );
+        assert_eq!(cmd.label(), "Trim clip");
+        assert_eq!(cmd.before, (0.0, 5.0), "expanded args unpack into `before`");
+        assert_eq!(cmd.after, (3.0, 2.0), "expanded args unpack into `after`");
+
+        cmd.redo();
+        assert_eq!(*target.borrow(), [7, 0, 30, 20]);
+        cmd.undo();
+        assert_eq!(*target.borrow(), [7, 0, 30, 20, 0, 0, 50]);
+    }
+
+    #[test]
+    fn trim_command_out_of_range_index_is_noop_via_apply_contract() {
+        // The command never indexes the vector itself; the fake apply
+        // honours the contract (out-of-range = no-op), so execute /
+        // undo / redo neither panic nor touch the target, while the
+        // stack still records and walks the (no-op) entry normally.
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![10, 20]));
+        let mut stack = CommandStack::new();
+        stack.execute(Box::new(TrimClipCommand::new(
+            target.clone(),
+            99,
+            (0.0, 1.0),
+            (1.0, 2.0),
+            recording_trim_apply,
+        )));
+        assert_eq!(*target.borrow(), [10, 20]);
+        assert!(stack.can_undo());
+
+        assert!(stack.undo());
+        assert_eq!(*target.borrow(), [10, 20]);
+        assert!(stack.redo());
+        assert_eq!(*target.borrow(), [10, 20]);
     }
 
     // --- CompoundCommand test doubles -------------------------------------

@@ -126,6 +126,18 @@
 //! (e.g. `"540"`) and overflowing frames previously built garbage argv
 //! (dropped end / saturated `u64`); they now return `Err`.
 //!
+//! EXPORT CTX VALIDATION (T1015): `validate_export_ctx` is the single
+//! strict extractor for the whole-export geometry/timing/output keys
+//! (`width`/`height`/`frameRate` from ctx first, falling back to
+//! `settings.*`; `outputPath` from ctx only; `totalFrames` optional --
+//! see its doc for the validation table). `build_args` delegates to it
+//! at its single geometry extraction point, so the builder's errors for
+//! those fields are unchanged (same field-naming strings) and valid
+//! argv is byte-identical. Behaviour changes inherited from the
+//! validator: a malformed `ctx.totalFrames` (previously never read, so
+//! silently ignored) now returns `Err`, and a width/height above
+//! `u32::MAX` (previously formatted into argv) now returns `Err`.
+//!
 //! Electron -> Rust mapping (single-pass SDR software path):
 //!
 //! | Electron | here |
@@ -355,6 +367,141 @@ pub fn validate_segment_ctx(ctx: &Value) -> Result<SegmentSpec, String> {
     })
 }
 
+/// Validated whole-export geometry/timing/output (T1015): the fields
+/// `build_args` needs for the rawvideo pipe input and the output path,
+/// as extracted by [`validate_export_ctx`].
+///
+/// Field mapping -- adapted to the keys the builder actually reads:
+/// `ctx.width`/`ctx.height`/`ctx.frameRate` first (the T21
+/// `TauriFfmpegArgsContext` copies, which are the snapped/resolved
+/// ones), falling back to `settings.width`/`settings.height`/
+/// `settings.frameRate` exactly as the builder's inline extraction did;
+/// `ctx.outputPath` (no settings fallback); and `ctx.totalFrames`,
+/// which the builder has never read for argv construction. The spec
+/// carries the declared frame count for callers that need it, validated
+/// when present; the argv remains independent of it, as before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportSpec {
+    /// `ctx.width`, else `settings.width`: positive integer fitting `u32`.
+    pub width: u32,
+    /// `ctx.height`, else `settings.height`: positive integer fitting `u32`.
+    pub height: u32,
+    /// `ctx.frameRate`, else `settings.frameRate`: finite and > 0
+    /// (fractional NTSC rates such as 29.97 are kept verbatim).
+    pub frame_rate: f64,
+    /// `ctx.totalFrames` when present and non-null, else `None`.
+    /// Validated (non-negative integer) but unused by `build_args`.
+    pub total_frames: Option<u64>,
+    /// `ctx.outputPath`: non-empty after trimming, preserved verbatim
+    /// (the builder pushes it as the last argv element unchanged).
+    pub output_path: String,
+}
+
+/// One present `ctx.totalFrames` as a non-negative integer, or a
+/// field-naming error. Absent/null yields `None`. Mirrors
+/// `segment_int_value`'s acceptance: JSON unsigned integers exactly,
+/// integral floats (`900.0`) kept, strings, booleans, fractional or
+/// negative numbers, and values > u64::MAX rejected. The builder never
+/// read this key before T1015, so malformed values previously built
+/// argv with the key silently ignored; they now return `Err`
+/// (validated, still unused for argv construction).
+fn export_total_frames_value(ctx: &Value) -> Result<Option<u64>, String> {
+    let Some(value) = field(ctx, "totalFrames") else {
+        return Ok(None);
+    };
+    let err = || format!("ctx.totalFrames must be a non-negative integer, got {value}");
+    match value {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return Ok(Some(u));
+            }
+            if let Some(f) = n.as_f64() {
+                // 18446744073709551616.0 == 2^64 (one past u64::MAX): the
+                // strict `<` keeps `f as u64` from saturating.
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0 {
+                    return Ok(Some(f as u64));
+                }
+            }
+            Err(err())
+        }
+        _ => Err(err()),
+    }
+}
+
+/// Strictly validate and extract the whole-export ctx (T1015), the
+/// single extraction point `build_args` delegates to for its geometry,
+/// timing and output values. Every error names the offending field.
+///
+/// | ctx key | required | rule |
+/// | --- | --- | --- |
+/// | `settings` | no (see below) | an object when present and non-null (the builder's own rule) |
+/// | `width` | yes | positive integer, `ctx` first then `settings.width`, fitting `u32` |
+/// | `height` | yes | positive integer, `ctx` first then `settings.height`, fitting `u32` |
+/// | `frameRate` | yes | finite number > 0, `ctx` first then `settings.frameRate` |
+/// | `outputPath` | yes | non-empty (after trim) string, `ctx` only, kept verbatim |
+/// | `totalFrames` | no | non-negative integer when present (absent/null = `None`), `ctx` only |
+///
+/// Fallback/shadowing mirrors the builder's pre-T1015 inline extraction
+/// exactly: a present-but-invalid ctx value does NOT fall back to a
+/// valid settings value (e.g. `width: "1920"` with `settings.width:
+/// 1920` is rejected), and the width/height/frameRate/outputPath error
+/// strings are byte-identical to the builder's former inline messages,
+/// in the same order (width, height, frameRate, outputPath). The
+/// `settings` key itself is not required here: when `ctx` supplies
+/// every fallback-capable field a settings-less ctx extracts fine for
+/// standalone callers, while `build_args` keeps its own stricter gate
+/// (`ctx.settings` present and an object) before delegating.
+///
+/// Behaviour changes vs the pre-T1015 inline extraction: a malformed
+/// `ctx.totalFrames` (previously never read) now returns `Err` instead
+/// of being silently ignored, and a width/height above `u32::MAX`
+/// (previously formatted into the `-s` argv element) now returns
+/// `Err` naming the field, because the spec carries `u32` dims. Valid
+/// ctxs extract exactly the values the builder used, so its argv is
+/// unchanged.
+pub fn validate_export_ctx(ctx: &Value) -> Result<ExportSpec, String> {
+    // Fallback container for width/height/frameRate: a present, non-null
+    // `settings` must be an object (the builder's rule); an absent/null
+    // one leaves only the ctx copies (see the doc above).
+    let null_settings = Value::Null;
+    let settings = match field(ctx, "settings") {
+        Some(s) if s.is_object() => s,
+        Some(_) => return Err("ctx.settings must be an object".to_string()),
+        None => &null_settings,
+    };
+    // `positive_int` and the frameRate expression are the builder's
+    // former inline extraction verbatim, error strings included.
+    let width = positive_int(ctx, settings, "width")?;
+    let width = u32::try_from(width).map_err(|_| {
+        "ctx.width (or settings.width) must be a positive integer that fits in u32".to_string()
+    })?;
+    let height = positive_int(ctx, settings, "height")?;
+    let height = u32::try_from(height).map_err(|_| {
+        "ctx.height (or settings.height) must be a positive integer that fits in u32".to_string()
+    })?;
+    let frame_rate = field(ctx, "frameRate")
+        .or_else(|| field(settings, "frameRate"))
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or_else(|| {
+            "ctx.frameRate (or settings.frameRate) must be a positive number".to_string()
+        })?;
+    let output_path = match str_field(ctx, "outputPath") {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => return Err("ctx.outputPath is required (non-empty string)".to_string()),
+    };
+    // Checked last so the builder-mirrored fields above keep their
+    // pre-T1015 precedence; totalFrames validation is new (T1015).
+    let total_frames = export_total_frames_value(ctx)?;
+    Ok(ExportSpec {
+        width,
+        height,
+        frame_rate,
+        total_frames,
+        output_path,
+    })
+}
+
 /// `export-job.ts::threadQueueSize`: raw RGBA packets buffered for the pipe
 /// input, bounded by a 512 MiB budget, clamped to 4..=64 packets.
 fn thread_queue_size(width: u64, height: u64) -> u64 {
@@ -576,21 +723,24 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         }
     }
 
-    // --- Geometry / timing / output (ctx first, settings as fallback).
-    let width = positive_int(ctx, settings, "width")?;
-    let height = positive_int(ctx, settings, "height")?;
-    let frame_rate = field(ctx, "frameRate")
-        .or_else(|| field(settings, "frameRate"))
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .ok_or_else(|| {
-            "ctx.frameRate (or settings.frameRate) must be a positive number".to_string()
-        })?;
-
-    let output_path = match str_field(ctx, "outputPath") {
-        Some(p) if !p.trim().is_empty() => p.to_string(),
-        _ => return Err("ctx.outputPath is required (non-empty string)".to_string()),
-    };
+    // --- Geometry / timing / output (ctx first, settings as fallback),
+    // extracted by the single validator (T1015) so `build_args` and
+    // `validate_export_ctx` share one set of field-naming errors. Called
+    // here, at the extraction point it replaces -- not at the top of
+    // `build_args` -- so the codec/container/HDR/rate/encoder/segment
+    // checks above keep their existing precedence and messages, and
+    // valid argv is byte-identical. `total_frames` is validated by the
+    // delegation but unused here: argv construction has never read
+    // `ctx.totalFrames`.
+    let ExportSpec {
+        width: spec_width,
+        height: spec_height,
+        frame_rate,
+        total_frames: _,
+        output_path,
+    } = validate_export_ctx(ctx)?;
+    let width = u64::from(spec_width);
+    let height = u64::from(spec_height);
 
     // Optional mixdown WAV: present (and non-blank) on the normal
     // audio-before-video Tauri flow; absent means a video-only export. A
@@ -1492,6 +1642,314 @@ mod tests {
 
         // Segment mode: pipe only (WAV ignored there): 1 input.
         scan(&build_args(&segment_ctx()).expect("segment builds"), 1);
+    }
+
+    #[test]
+    fn validate_export_ctx_extracts_valid_spec() {
+        assert_eq!(
+            validate_export_ctx(&base_ctx()).expect("valid ctx"),
+            ExportSpec {
+                width: 1920,
+                height: 1080,
+                frame_rate: 30.0,
+                total_frames: Some(900),
+                output_path: "/tmp/out.mp4".to_string(),
+            }
+        );
+        assert_eq!(
+            validate_export_ctx(&segment_ctx()).expect("valid segment ctx"),
+            ExportSpec {
+                width: 1920,
+                height: 1080,
+                frame_rate: 30.0,
+                total_frames: Some(180),
+                output_path: "/sess/segment-0002.ts".to_string(),
+            }
+        );
+        // Minimal ctx-only shape: `settings` is not required by the
+        // validator when ctx supplies every fallback-capable field, and
+        // a fractional frame rate is kept verbatim (the builder's rule).
+        let minimal = json!({
+            "width": 1280, "height": 720, "frameRate": 29.97,
+            "totalFrames": 300, "outputPath": "/tmp/min.mp4"
+        });
+        assert_eq!(
+            validate_export_ctx(&minimal).expect("minimal ctx"),
+            ExportSpec {
+                width: 1280,
+                height: 720,
+                frame_rate: 29.97,
+                total_frames: Some(300),
+                output_path: "/tmp/min.mp4".to_string(),
+            }
+        );
+        // Absent/null `totalFrames` extracts as `None`; an integral
+        // float keeps the builder's former `as_f64` acceptance.
+        let mut ctx = base_ctx();
+        ctx.as_object_mut()
+            .expect("ctx object")
+            .remove("totalFrames");
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("no totalFrames").total_frames,
+            None
+        );
+        let mut ctx = base_ctx();
+        ctx["totalFrames"] = Value::Null;
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("null totalFrames").total_frames,
+            None
+        );
+        let mut ctx = base_ctx();
+        ctx["totalFrames"] = json!(900.0);
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("float totalFrames").total_frames,
+            Some(900)
+        );
+        // Settings fallback (the builder's rule): with the ctx copies
+        // removed, dims/rate come from `settings.*`...
+        let mut ctx = base_ctx();
+        for key in ["width", "height", "frameRate"] {
+            ctx.as_object_mut().expect("ctx object").remove(key);
+        }
+        ctx["settings"]["width"] = json!(1280);
+        ctx["settings"]["height"] = json!(720);
+        ctx["settings"]["frameRate"] = json!(24);
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("settings fallback ctx"),
+            ExportSpec {
+                width: 1280,
+                height: 720,
+                frame_rate: 24.0,
+                total_frames: Some(900),
+                output_path: "/tmp/out.mp4".to_string(),
+            }
+        );
+        // ...and a present ctx value still wins over the settings copy.
+        let mut ctx = base_ctx();
+        ctx["settings"]["width"] = json!(640);
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("ctx precedence ctx").width,
+            1920
+        );
+        // `outputPath` is preserved verbatim (trimming is only the
+        // builder's emptiness check), exactly as the argv push did.
+        let mut ctx = base_ctx();
+        ctx["outputPath"] = json!("  /tmp/out.mp4  ");
+        assert_eq!(
+            validate_export_ctx(&ctx).expect("padded outputPath ctx").output_path,
+            "  /tmp/out.mp4  "
+        );
+    }
+
+    #[test]
+    fn validate_export_ctx_rejects_invalid_fields_naming_field() {
+        // width: missing in both places (base settings carry no width),
+        // zero/negative/fractional/wrong-typed, and above u32::MAX.
+        let mut ctx = base_ctx();
+        ctx.as_object_mut().expect("ctx object").remove("width");
+        let err = validate_export_ctx(&ctx).expect_err("missing width rejected");
+        assert!(err.contains("ctx.width"), "{err}");
+        for value in [
+            json!(0),
+            json!(-1920),
+            json!(1920.5),
+            json!("1920"),
+            json!(true),
+            json!(5_000_000_000u64),
+        ] {
+            let mut ctx = base_ctx();
+            ctx["width"] = value.clone();
+            let err = validate_export_ctx(&ctx).expect_err("invalid width rejected");
+            assert!(err.contains("ctx.width"), "width={value}: {err}");
+        }
+        // Shadowing (the builder's rule): an invalid ctx width does not
+        // fall back to a valid settings width.
+        let mut ctx = base_ctx();
+        ctx["width"] = json!("1920");
+        ctx["settings"]["width"] = json!(1920);
+        let err = validate_export_ctx(&ctx).expect_err("shadowed width rejected");
+        assert!(err.contains("ctx.width"), "{err}");
+
+        // height: same rule set as width.
+        let mut ctx = base_ctx();
+        ctx.as_object_mut().expect("ctx object").remove("height");
+        let err = validate_export_ctx(&ctx).expect_err("missing height rejected");
+        assert!(err.contains("ctx.height"), "{err}");
+        for value in [
+            json!(0),
+            json!(-1080),
+            json!(1080.5),
+            json!("1080"),
+            json!(true),
+            json!(5_000_000_000u64),
+        ] {
+            let mut ctx = base_ctx();
+            ctx["height"] = value.clone();
+            let err = validate_export_ctx(&ctx).expect_err("invalid height rejected");
+            assert!(err.contains("ctx.height"), "height={value}: {err}");
+        }
+
+        // frameRate: missing in both places, zero/negative (fps <= 0),
+        // wrong-typed, and shadowed by an invalid ctx value.
+        let mut ctx = base_ctx();
+        ctx.as_object_mut()
+            .expect("ctx object")
+            .remove("frameRate");
+        let err = validate_export_ctx(&ctx).expect_err("missing frameRate rejected");
+        assert!(err.contains("ctx.frameRate"), "{err}");
+        for value in [json!(0), json!(-30), json!("30"), json!(true)] {
+            let mut ctx = base_ctx();
+            ctx["frameRate"] = value.clone();
+            let err = validate_export_ctx(&ctx).expect_err("invalid frameRate rejected");
+            assert!(err.contains("ctx.frameRate"), "frameRate={value}: {err}");
+        }
+        let mut ctx = base_ctx();
+        ctx["frameRate"] = json!(0);
+        ctx["settings"]["frameRate"] = json!(30);
+        let err = validate_export_ctx(&ctx).expect_err("shadowed frameRate rejected");
+        assert!(err.contains("ctx.frameRate"), "{err}");
+
+        // outputPath: missing, blank, or non-string (ctx only, no
+        // settings fallback in the builder).
+        let mut ctx = base_ctx();
+        ctx.as_object_mut()
+            .expect("ctx object")
+            .remove("outputPath");
+        let err = validate_export_ctx(&ctx).expect_err("missing outputPath rejected");
+        assert!(err.contains("ctx.outputPath"), "{err}");
+        for value in [json!(""), json!("   "), json!(42), Value::Null, json!(true)] {
+            let mut ctx = base_ctx();
+            ctx["outputPath"] = value.clone();
+            let err = validate_export_ctx(&ctx).expect_err("invalid outputPath rejected");
+            assert!(err.contains("ctx.outputPath"), "outputPath={value}: {err}");
+        }
+
+        // totalFrames: malformed values are rejected naming the field
+        // (new in T1015; the builder previously never read the key).
+        for value in [
+            json!("900"),
+            json!(900.5),
+            json!(-1),
+            json!(true),
+            json!(1e30),
+        ] {
+            let mut ctx = base_ctx();
+            ctx["totalFrames"] = value.clone();
+            let err = validate_export_ctx(&ctx).expect_err("invalid totalFrames rejected");
+            assert!(
+                err.contains("ctx.totalFrames"),
+                "totalFrames={value}: {err}"
+            );
+        }
+
+        // A present, non-null `settings` must be an object (the
+        // builder's rule), even when ctx supplies every other field.
+        let mut ctx = base_ctx();
+        ctx["settings"] = json!("not-an-object");
+        let err = validate_export_ctx(&ctx).expect_err("non-object settings rejected");
+        assert!(err.contains("ctx.settings"), "{err}");
+        assert!(err.contains("must be an object"), "{err}");
+    }
+
+    #[test]
+    fn valid_whole_file_argv_is_unchanged_golden() {
+        // Full-argv golden for the valid fixture (T1015 delegation must
+        // not change the argv; the pair-wise asserts in
+        // `default_h264_argv_matches_electron_shape` pin the same
+        // elements). 1920x1080@30, quality 80 balanced -> crf 22/fast,
+        // keyframe 60, mixdown WAV at 192k.
+        let args = build_args(&base_ctx()).expect("default ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn builder_rejects_invalid_export_ctx_naming_field() {
+        // T1015: `build_args` delegates to `validate_export_ctx` at its
+        // geometry extraction point, so an invalid geometry/timing/
+        // output ctx now fails there with the same field-naming message
+        // class the inline builder produced (totalFrames excepted: it
+        // is newly validated). Every case keeps the earlier builder
+        // gates (codec/container/HDR/rate/encoder) valid.
+        let mut ctx = base_ctx();
+        ctx["width"] = json!(0);
+        let err = build_args(&ctx).expect_err("invalid width must be rejected");
+        assert!(err.contains("ctx.width"), "{err}");
+
+        let mut ctx = base_ctx();
+        ctx.as_object_mut().expect("ctx object").remove("height");
+        let err = build_args(&ctx).expect_err("missing height must be rejected");
+        assert!(err.contains("ctx.height"), "{err}");
+
+        let mut ctx = base_ctx();
+        ctx["frameRate"] = json!(0);
+        let err = build_args(&ctx).expect_err("invalid frameRate must be rejected");
+        assert!(err.contains("ctx.frameRate"), "{err}");
+
+        let mut ctx = base_ctx();
+        ctx["outputPath"] = json!("   ");
+        let err = build_args(&ctx).expect_err("blank outputPath must be rejected");
+        assert!(err.contains("ctx.outputPath"), "{err}");
+
+        let mut ctx = base_ctx();
+        ctx["totalFrames"] = json!("900");
+        let err = build_args(&ctx).expect_err("invalid totalFrames must be rejected");
+        assert!(err.contains("ctx.totalFrames"), "{err}");
     }
 
     #[test]

@@ -219,6 +219,79 @@ pub fn parse_audio_stream_line(line: &str) -> Option<ParsedAudioStream> {
     })
 }
 
+/// Loudness measurements from ffmpeg's `loudnorm` filter summary
+/// (`print_format=json`), one `pub` field per measured input value plus
+/// the `target_offset` the filter reports for a second measuring pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnormStats {
+    pub input_i: f64,
+    pub input_tp: f64,
+    pub input_lra: f64,
+    pub input_thresh: f64,
+    pub target_offset: f64,
+}
+
+/// ffmpeg argument fragment that makes `loudnorm` print its measurement
+/// summary as a JSON block on stderr:
+/// `["-af", "loudnorm=print_format=json"]`.
+pub fn loudnorm_args() -> [&'static str; 2] {
+    ["-af", "loudnorm=print_format=json"]
+}
+
+/// [`loudnorm_args`] as owned argv strings, in the `build_*_args` style of
+/// `decode_args::build_decode_args`.
+pub fn build_loudnorm_args() -> Vec<String> {
+    loudnorm_args().iter().map(|s| s.to_string()).collect()
+}
+
+/// Parse the `loudnorm` JSON summary out of ffmpeg stderr.
+///
+/// `ffmpeg -af loudnorm=print_format=json` prints the summary as a single
+/// `{...}` block among banner / stream / progress lines; this finds the
+/// LAST balanced `{...}` object by scanning backwards from the last `}`
+/// with a naive brace depth, parses that slice alone with
+/// `serde_json::from_str` into a generic `Value`, and extracts the numeric
+/// `input_i` / `input_tp` / `input_lra` / `input_thresh` / `target_offset`
+/// fields. Any missing or non-number field rejects the whole parse
+/// (`None`): ffmpeg prints these values as JSON numbers, so a profile
+/// whose values are e.g. strings is an unexpected / different JSON shape,
+/// not something to coerce. If the last block is unparseable or incomplete
+/// the result is likewise `None` -- earlier blocks are never fallen back to.
+///
+/// Limitation: the backward depth scan is string-blind -- a `{` or `}` inside
+/// a JSON string value would miscount the matching. The loudnorm summary
+/// holds only numbers (plus the brace-free `normalization_type` name that
+/// is ignored here), so naive matching is sufficient for its output.
+pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnormStats> {
+    let bytes = stderr.as_bytes();
+    let end = bytes.iter().rposition(|&b| b == b'}')?;
+    let mut depth: i32 = 0;
+    let mut start = None;
+    for i in (0..=end).rev() {
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                depth -= 1;
+                if depth == 0 {
+                    start = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let start = start?;
+    let value: serde_json::Value = serde_json::from_str(&stderr[start..=end]).ok()?;
+    let num = |key: &str| value.get(key).and_then(|v| v.as_f64());
+    Some(LoudnormStats {
+        input_i: num("input_i")?,
+        input_tp: num("input_tp")?,
+        input_lra: num("input_lra")?,
+        input_thresh: num("input_thresh")?,
+        target_offset: num("target_offset")?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +412,128 @@ mod tests {
         .expect("weird-layout stream");
         assert_eq!(weird.channels, 0);
         assert_eq!(layout_label_for_stream(&weird), "unknown");
+    }
+
+    #[test]
+    fn build_loudnorm_args_fragment() {
+        assert_eq!(loudnorm_args(), ["-af", "loudnorm=print_format=json"]);
+        assert_eq!(
+            build_loudnorm_args(),
+            vec!["-af".to_string(), "loudnorm=print_format=json".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_loudnorm_json_embedded_in_noisy_stderr() {
+        let stderr = "\
+ffmpeg version 6.1 Copyright (c) 2000-2023 the FFmpeg developers\n\
+  built with gcc 13 (Rev2, Built by MSYS2 project)\n\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'input.mp4':\n\
+  Duration: 00:00:30.00, start: 0.000000, bitrate: 1200 kb/s\n\
+  Stream #0:0: Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s (default)\n\
+Stream mapping:\n\
+  Stream #0:0 -> #0:0 (aac (native) -> pcm_s16le (native))\n\
+[Parsed_loudnorm_0 @ 0x000001f2a4b0] \n\
+{\n\
+    \"input_i\": -23.5,\n\
+    \"input_tp\": -3.25,\n\
+    \"input_lra\": 7.5,\n\
+    \"input_thresh\": -33.75,\n\
+    \"output_i\": -16.0,\n\
+    \"output_tp\": -1.0,\n\
+    \"output_lra\": 6.0,\n\
+    \"output_thresh\": -26.25,\n\
+    \"normalization_type\": \"dynamic\",\n\
+    \"target_offset\": 0.25\n\
+}\n\
+size=   65536kB time=00:00:30.00 bitrate=17895.7kbits/s speed= 120x\n";
+        let stats = parse_loudnorm_json(stderr).expect("loudnorm summary");
+        assert_eq!(
+            stats,
+            LoudnormStats {
+                input_i: -23.5,
+                input_tp: -3.25,
+                input_lra: 7.5,
+                input_thresh: -33.75,
+                target_offset: 0.25,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_loudnorm_json_missing_field_is_none() {
+        // `target_offset` absent: a missing field rejects the whole parse.
+        let stderr = r#"{
+    "input_i": -23.5,
+    "input_tp": -3.25,
+    "input_lra": 7.5,
+    "input_thresh": -33.75,
+    "output_i": -16.0
+}"#;
+        assert_eq!(parse_loudnorm_json(stderr), None);
+        assert_eq!(parse_loudnorm_json("{}"), None);
+        assert_eq!(parse_loudnorm_json("no json at all"), None);
+        assert_eq!(parse_loudnorm_json(""), None);
+    }
+
+    #[test]
+    fn parse_loudnorm_json_malformed_braces_is_none() {
+        // Truncated block: no closing brace at all.
+        let truncated = "noise {\n    \"input_i\": -23.5,\n    \"input_tp\": -3.25\n";
+        assert_eq!(parse_loudnorm_json(truncated), None);
+        // One `}` too many: backward depth never / no longer matches the
+        // opening brace of a balanced object.
+        let extra_close = "{\"input_i\": -23.5, \"input_tp\": -3.25, \"input_lra\": 7.5, \
+            \"input_thresh\": -33.75, \"target_offset\": 0.25}}\n";
+        assert_eq!(parse_loudnorm_json(extra_close), None);
+        // Balanced braces but not valid JSON inside.
+        assert_eq!(parse_loudnorm_json("{input_i: -23.5}"), None);
+    }
+
+    #[test]
+    fn parse_loudnorm_json_string_numbers_rejected() {
+        // ffmpeg prints these fields as JSON numbers; quoted numbers are a
+        // non-number field type here and reject the whole parse.
+        let stderr = r#"{
+    "input_i": "-23.5",
+    "input_tp": "-3.25",
+    "input_lra": "7.5",
+    "input_thresh": "-33.75",
+    "target_offset": "0.25"
+}"#;
+        assert_eq!(parse_loudnorm_json(stderr), None);
+    }
+
+    #[test]
+    fn parse_loudnorm_json_last_block_wins() {
+        let stderr = "\
+[Parsed_loudnorm_0 @ 0xaaaa] \n\
+{\n\
+    \"input_i\": -10.5,\n\
+    \"input_tp\": -1.5,\n\
+    \"input_lra\": 3.5,\n\
+    \"input_thresh\": -20.5,\n\
+    \"target_offset\": -0.5\n\
+}\n\
+[Parsed_loudnorm_0 @ 0xaaaa] \n\
+{\n\
+    \"input_i\": -23.5,\n\
+    \"input_tp\": -3.25,\n\
+    \"input_lra\": 7.5,\n\
+    \"input_thresh\": -33.75,\n\
+    \"target_offset\": 0.25\n\
+}\n\
+trailing progress line without braces\n";
+        let stats = parse_loudnorm_json(stderr).expect("last loudnorm block");
+        assert_eq!(stats.input_i, -23.5);
+        assert_eq!(stats.input_tp, -3.25);
+        assert_eq!(stats.input_lra, 7.5);
+        assert_eq!(stats.input_thresh, -33.75);
+        assert_eq!(stats.target_offset, 0.25);
+
+        // A later (incomplete) block shadows an earlier valid one: no
+        // fallback to the earlier block.
+        let shadowed = format!("{stderr}{{}}");
+        assert_eq!(parse_loudnorm_json(&shadowed), None);
     }
 }

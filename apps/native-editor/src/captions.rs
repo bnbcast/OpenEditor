@@ -53,9 +53,14 @@
 //! delta per cue so no start goes below zero), trim keeps only the part
 //! of each cue overlapping a range, and a single-edge nudge is rejected
 //! when it would leave a cue shorter than [`MIN_CUE_DURATION_SEC`].
+//! [`split_cue_at`] splits one cue into two at a strictly interior time,
+//! dividing its words proportionally by the time fraction (with a
+//! full-text-duplication fallback for single-word cues — `CaptionCueView`
+//! carries no per-word timings, only `text` + `speaker`).
 //! [`CaptionsPanelState`] wraps them (`shift_cues` / `shift_selected` /
-//! `nudge_selected_edge` / `trim_cues_to_range`) keeping the selection
-//! valid; no panel buttons are wired for them yet.
+//! `nudge_selected_edge` / `trim_cues_to_range` /
+//! `split_selected_at_playhead`) keeping the selection valid; no panel
+//! buttons are wired for them yet.
 //!
 //! Pure caption find & replace ([`CaptionSearchOptions`] /
 //! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
@@ -543,6 +548,84 @@ pub fn nudge_cue_times(cue: &mut CaptionCueView, edge: CueEdge, delta_sec: f64) 
 }
 
 // ---------------------------------------------------------------------------
+// Pure helpers: split cue at a time
+// ---------------------------------------------------------------------------
+
+/// Split the cue at `index` into two cues at `at_sec`, returning `true`
+/// iff the split happened. The left half keeps `index` (its `end_sec`
+/// becomes `at_sec`); the right half is inserted at `index + 1` with
+/// `start_sec = at_sec`, the original `end_sec`, and the same speaker.
+/// The list is never re-sorted, so all other cues keep their order.
+///
+/// * Guard (reject, don't clamp): `at_sec` must be finite and strictly
+///   interior (`start_sec < at_sec < end_sec`). An out-of-bounds
+///   `index`, a non-finite `at_sec`, a cue with a non-finite start/end,
+///   or an at on/outside either edge leaves `cues` completely untouched
+///   and returns `false`.
+/// * Text split: [`CaptionCueView`] carries only `text` + `speaker`
+///   (there are no per-word timings on the view), so words are derived
+///   with `split_whitespace`. For `n >= 2` words the left word count is
+///   `round((at - start) / (end - start) * n)` clamped to `1..=n-1`, so
+///   both halves always get at least one word; each half's text is its
+///   words joined with a single space (whitespace runs in the original
+///   are normalized away in this case). For `n < 2` words (a single
+///   word, empty, or whitespace-only text) there is no word boundary to
+///   split at, so the documented fallback duplicates the full original
+///   text verbatim into both halves. Pure.
+pub fn split_cue_at(cues: &mut Vec<CaptionCueView>, index: usize, at_sec: f64) -> bool {
+    if !at_sec.is_finite() {
+        return false;
+    }
+    let Some(cue) = cues.get(index) else {
+        return false;
+    };
+    let start_sec = cue.start_sec;
+    let end_sec = cue.end_sec;
+    if !start_sec.is_finite() || !end_sec.is_finite() {
+        return false;
+    }
+    if !(start_sec < at_sec && at_sec < end_sec) {
+        return false;
+    }
+    // Guaranteed positive and finite-bounded by the strict check above;
+    // still verify the fraction before touching anything (an overflowing
+    // duration could otherwise yield a non-finite fraction).
+    let fraction = (at_sec - start_sec) / (end_sec - start_sec);
+    if !fraction.is_finite() {
+        return false;
+    }
+    let (left_text, right_text, speaker) = {
+        let words: Vec<&str> = cue.text.split_whitespace().collect();
+        let speaker = cue.speaker.clone();
+        if words.len() < 2 {
+            (cue.text.clone(), cue.text.clone(), speaker)
+        } else {
+            let n = words.len();
+            let left_count = (fraction * n as f64)
+                .round()
+                .clamp(1.0, (n - 1) as f64) as usize;
+            (
+                words[..left_count].join(" "),
+                words[left_count..].join(" "),
+                speaker,
+            )
+        }
+    };
+    cues[index].end_sec = at_sec;
+    cues[index].text = left_text;
+    cues.insert(
+        index + 1,
+        CaptionCueView {
+            start_sec: at_sec,
+            end_sec,
+            text: right_text,
+            speaker,
+        },
+    );
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Pure helpers: caption find & replace (literal search, web parity)
 // ---------------------------------------------------------------------------
 
@@ -934,7 +1017,7 @@ pub const ASS_PLAY_RES_Y: u32 = 1080;
 
 /// Font size in the default ASS style: **48** at
 /// [`ASS_PLAY_RES_X`]×[`ASS_PLAY_RES_Y`], for the scaling reason above.
-/// This is [`AssStyle::default`]'s value; [`AssStyle::sanitized`] clamps
+/// This is `AssStyle::default()`'s value; [`AssStyle::sanitized`] clamps
 /// sizes to `12..=200`.
 pub const ASS_FONT_SIZE: u32 = 48;
 
@@ -957,7 +1040,7 @@ pub const ASS_ALIGNMENT: u32 = 2;
 /// the single emitted `Style:` line (and the `PlayResX`/`PlayResY`
 /// header) that T722 previously hard-coded.
 ///
-/// [`Self::default`] is exactly the former fixed style — Arial at
+/// `AssStyle::default()` is exactly the former fixed style — Arial at
 /// [`ASS_FONT_SIZE`] (48), opaque white primary, [`ASS_OUTLINE_WIDTH`]
 /// (2), [`ASS_ALIGNMENT`] (2, bottom-center), [`ASS_PLAY_RES_X`]×
 /// [`ASS_PLAY_RES_Y`] (1920x1080) — so [`build_ass`], which delegates
@@ -1119,7 +1202,7 @@ fn sanitize_ass_speaker(speaker: &str) -> String {
 }
 
 /// Build a SubStation Alpha (ASS) document from `cues` with the
-/// default style ([`AssStyle::default`]). Delegates to
+/// default style (`AssStyle::default()`). Delegates to
 /// [`build_ass_with_style`], so the output is byte-identical to the
 /// former fixed-style T722 builder. Pure; writes no files.
 pub fn build_ass(cues: &[CaptionCueView]) -> String {
@@ -1277,7 +1360,7 @@ pub struct CaptionsPanelState {
     pub replacement: String,
     /// ASS export style used by the panel's "Copy ASS" button (via
     /// [`build_ass_with_style`]; it sanitizes internally). The default
-    /// is the former fixed T722 style ([`AssStyle::default`]), so an
+    /// is the former fixed T722 style (`AssStyle::default()`), so an
     /// untouched panel copies byte-identical output to the old
     /// `build_ass`. The export row edits `font_size` only.
     pub ass_style: AssStyle,
@@ -1442,6 +1525,32 @@ impl CaptionsPanelState {
             }
         };
         nudge_cue_times(&mut self.cues[idx], edge, delta_sec)
+    }
+
+    /// Split the selected cue at `playhead_sec` (see [`split_cue_at`]),
+    /// returning `true` iff the split happened. On success the selection
+    /// is clamped to the left half: it stays at the split cue's index
+    /// (the right half is the new cue at `index + 1`). A playhead on or
+    /// outside the selected cue's edges (or non-finite) is a `false`
+    /// no-op with the cues untouched and a valid selection kept. No
+    /// selection reports `false`; a stale out-of-bounds selection is
+    /// cleared and reported as `false` (the [`Self::nudge_selected_edge`]
+    /// pattern).
+    pub fn split_selected_at_playhead(&mut self, playhead_sec: f64) -> bool {
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return false;
+            }
+        };
+        let split = split_cue_at(&mut self.cues, idx, playhead_sec);
+        if split {
+            // Left half keeps the split cue's index, so the selection
+            // is already clamped onto it.
+            self.selected = Some(idx);
+        }
+        split
     }
 
     /// Trim the cue list to `[range_start, range_end]` (see
@@ -2858,6 +2967,156 @@ mod tests {
         assert_eq!(state.trim_cues_to_range(5.0, 5.0), 0);
         assert_eq!(state.cues, before);
         assert_eq!(state.selected, Some(1));
+    }
+
+    // -- cue split at a time -----------------------------------------------------
+
+    #[test]
+    fn split_mid_two_word_cue_splits_text_into_halves() {
+        let mut cues = vec![
+            CaptionCueView::new(0.0, 4.0, "hello world", Some("Ada".to_string())),
+            cue(6.0, 8.0, "next"),
+        ];
+        // Fraction 2/4 = 0.5 * 2 words = 1 word left, 1 word right.
+        assert!(split_cue_at(&mut cues, 0, 2.0));
+        assert_eq!(cues.len(), 3);
+        // Left half keeps index 0, start and speaker; text is first word.
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 2.0));
+        assert_eq!(cues[0].text, "hello");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        // Right half inserted at index 1 with the original end/speaker.
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (2.0, 4.0));
+        assert_eq!(cues[1].text, "world");
+        assert_eq!(cues[1].speaker, Some("Ada".to_string()));
+        // Following cue shifted to index 2, untouched.
+        assert_eq!(cues[2], cue(6.0, 8.0, "next"));
+    }
+
+    #[test]
+    fn split_word_count_is_proportional_and_clamped_to_both_halves() {
+        // Early split: round(0.1 * 4) = 0, clamped to 1 word on the left.
+        let mut cues = vec![cue(0.0, 10.0, "one two three four")];
+        assert!(split_cue_at(&mut cues, 0, 1.0));
+        assert_eq!(cues[0].text, "one");
+        assert_eq!(cues[1].text, "two three four");
+
+        // Late split: round(0.9 * 4) = 4, clamped to n - 1 = 3 words left.
+        let mut cues = vec![cue(0.0, 10.0, "one two three four")];
+        assert!(split_cue_at(&mut cues, 0, 9.0));
+        assert_eq!(cues[0].text, "one two three");
+        assert_eq!(cues[1].text, "four");
+
+        // Mid split of four words: round(0.5 * 4) = 2 words per half, and
+        // whitespace runs in the original collapse to single spaces.
+        let mut cues = vec![cue(0.0, 10.0, "one   two\nthree four")];
+        assert!(split_cue_at(&mut cues, 0, 5.0));
+        assert_eq!(cues[0].text, "one two");
+        assert_eq!(cues[1].text, "three four");
+    }
+
+    #[test]
+    fn split_single_word_cue_duplicates_full_text_fallback() {
+        let mut cues = vec![CaptionCueView::new(
+            1.0,
+            5.0,
+            "hello",
+            Some("Ada".to_string()),
+        )];
+        assert!(split_cue_at(&mut cues, 0, 3.0));
+        assert_eq!(cues.len(), 2);
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (1.0, 3.0));
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (3.0, 5.0));
+        // Documented fallback: the full text appears in both halves.
+        assert_eq!(cues[0].text, "hello");
+        assert_eq!(cues[1].text, "hello");
+        assert_eq!(cues[1].speaker, Some("Ada".to_string()));
+
+        // Empty / whitespace-only text (0 words) duplicates verbatim too.
+        for text in ["", "   "] {
+            let mut cues = vec![cue(0.0, 2.0, text)];
+            assert!(split_cue_at(&mut cues, 0, 1.0), "text {text:?}");
+            assert_eq!(cues[0].text, text);
+            assert_eq!(cues[1].text, text);
+        }
+    }
+
+    #[test]
+    fn split_boundary_rejects_leave_cues_untouched() {
+        let original = vec![cue(2.0, 6.0, "hello world"), cue(8.0, 9.0, "next")];
+        // at == start, at < start, at == end, at > end, and non-finite at
+        // all reject with the list completely untouched.
+        for at in [2.0, 1.0, 6.0, 7.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cues = original.clone();
+            assert!(!split_cue_at(&mut cues, 0, at), "at {at}");
+            assert_eq!(cues, original, "at {at} must leave cues untouched");
+        }
+        // Zero-length and backwards cues have no strictly interior time.
+        for degenerate in [cue(3.0, 3.0, "zero"), cue(5.0, 2.0, "backwards")] {
+            let mut cues = vec![degenerate.clone()];
+            assert!(!split_cue_at(&mut cues, 0, 3.0));
+            assert_eq!(cues, vec![degenerate]);
+        }
+        // A cue with a non-finite time rejects too, untouched.
+        let mut cues = vec![cue(f64::NAN, 5.0, "hi")];
+        assert!(!split_cue_at(&mut cues, 0, 2.0));
+        assert!(cues[0].start_sec.is_nan());
+        assert_eq!((cues[0].end_sec, cues[0].text.as_str()), (5.0, "hi"));
+        assert_eq!(cues.len(), 1);
+    }
+
+    #[test]
+    fn split_invalid_index_rejects_and_leaves_cues_untouched() {
+        let original = vec![cue(0.0, 4.0, "hello world")];
+        for index in [1usize, 99] {
+            let mut cues = original.clone();
+            assert!(!split_cue_at(&mut cues, index, 2.0), "index {index}");
+            assert_eq!(cues, original, "index {index} must be a no-op");
+        }
+        let mut empty: Vec<CaptionCueView> = Vec::new();
+        assert!(!split_cue_at(&mut empty, 0, 2.0));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn state_split_selected_at_playhead_clamps_selection_to_left_half() {
+        let mut state = CaptionsPanelState {
+            cues: vec![
+                cue(0.0, 2.0, "a"),
+                CaptionCueView::new(2.0, 6.0, "hello world", Some("Ada".to_string())),
+                cue(8.0, 10.0, "c"),
+            ],
+            selected: Some(1),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.split_selected_at_playhead(4.0));
+        assert_eq!(state.cues.len(), 4);
+        // Selection stays on the left half (index 1), not the new cue.
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.selected_cue().map(|c| c.text.as_str()), Some("hello"));
+        assert_eq!((state.cues[1].start_sec, state.cues[1].end_sec), (2.0, 4.0));
+        assert_eq!((state.cues[2].start_sec, state.cues[2].end_sec), (4.0, 6.0));
+        assert_eq!(state.cues[2].text, "world");
+        assert_eq!(state.cues[2].speaker, Some("Ada".to_string()));
+        assert_eq!(state.cues[3], cue(8.0, 10.0, "c"));
+
+        // Playhead at the selected cue's start (or non-finite): a false
+        // no-op, cues untouched and the valid selection kept.
+        let before = state.cues.clone();
+        assert!(!state.split_selected_at_playhead(2.0));
+        assert!(!state.split_selected_at_playhead(f64::NAN));
+        assert_eq!(state.cues, before);
+        assert_eq!(state.selected, Some(1));
+
+        // No selection: false no-op.
+        state.selected = None;
+        assert!(!state.split_selected_at_playhead(3.0));
+        assert_eq!(state.cues, before);
+
+        // Stale selection: cleared and reported false, cues untouched.
+        state.selected = Some(99);
+        assert!(!state.split_selected_at_playhead(3.0));
+        assert_eq!(state.selected, None);
+        assert_eq!(state.cues, before);
     }
 
     // -- caption find & replace: options + count ------------------------------

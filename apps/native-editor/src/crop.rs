@@ -1,7 +1,7 @@
 //! Crop panel prototype (T554): per-edge crop fractions, aspect-preset
-//! fitting inside the source texture rect, an egui panel (one slider per
-//! edge, preset buttons, reset), and pure conversion to/from
-//! [`crate::model::Crop`].
+//! fitting inside the source texture rect, an egui panel (one slider
+//! plus a numeric `%` `DragValue` per edge, preset buttons, reset), and
+//! pure conversion to/from [`crate::model::Crop`].
 //!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/timeline.ts` — `Transform.crop` is
@@ -61,7 +61,7 @@
 
 use std::str::FromStr;
 
-use egui::{Button, Pos2, Rect, Slider, Ui, Vec2};
+use egui::{Button, DragValue, Pos2, Rect, Slider, Ui, Vec2};
 
 use crate::model;
 
@@ -79,6 +79,10 @@ pub const MIN_VISIBLE_FRACTION: f32 = 0.01;
 /// (`1 - MIN_VISIBLE_FRACTION`): the pair is scaled back to this bound
 /// when it would otherwise swallow the whole texture.
 pub const MAX_EDGE_PAIR_FRACTION: f32 = 0.99;
+/// Largest single-edge percentage (`MAX_EDGE_FRACTION * 100`, i.e.
+/// `90.0`): the `DragValue` range in the panel and the clamp bound of
+/// [`edge_from_percent`].
+pub const MAX_EDGE_PERCENT: f32 = MAX_EDGE_FRACTION * 100.0;
 
 /// Clamp one edge fraction into `0.0..=0.9`.
 ///
@@ -88,6 +92,29 @@ pub fn clamp_edge(value: f32) -> f32 {
         value.clamp(MIN_EDGE_FRACTION, MAX_EDGE_FRACTION)
     } else {
         0.0
+    }
+}
+
+/// One edge fraction as percentage points (`0.0..=MAX_EDGE_PERCENT`):
+/// `clamp_edge(edge) * 100.0`, so the edge is sanitised exactly as in
+/// [`CropRect::sanitize`] first (non-finite -> `0.0`, `< 0` -> `0.0`,
+/// `> 0.9` -> `90.0`). Inverse of [`edge_from_percent`] for a single
+/// edge. Pure.
+pub fn edge_percent(edge: f32) -> f32 {
+    clamp_edge(edge) * 100.0
+}
+
+/// Percentage points to an edge fraction: finite input is clamped to
+/// `0.0..=MAX_EDGE_PERCENT` and divided by `100.0`; non-finite input
+/// falls back to `MIN_EDGE_FRACTION` (`0.0`), mirroring [`clamp_edge`]
+/// (so `+inf` yields `0.0`, not `0.9`). Single-edge only — the
+/// opposite-edge pair sum is not enforced here;
+/// [`CropRect::sanitize`] (`sanitize_pair`) handles that. Pure.
+pub fn edge_from_percent(pct: f32) -> f32 {
+    if pct.is_finite() {
+        pct.clamp(MIN_EDGE_FRACTION * 100.0, MAX_EDGE_PERCENT) / 100.0
+    } else {
+        MIN_EDGE_FRACTION
     }
 }
 
@@ -884,11 +911,25 @@ pub fn drag_crop(
 
 /// Render the crop controls into `ui`: one slider per edge
 /// (`0..=90%`, additionally capped by the opposite edge so the pair
-/// always leaves at least [`MIN_VISIBLE_FRACTION`] visible), a row of
-/// aspect-preset buttons ([`ASPECT_PRESETS`]; clicking one shrinks the
-/// rect to that aspect inside the texture — see [`fit_aspect`]), a
-/// visible-size readout, and a Reset button restoring the identity
-/// rect.
+/// always leaves at least [`MIN_VISIBLE_FRACTION`] visible), each row
+/// carrying a numeric `%` [`DragValue`] beside the slider as its
+/// readout/edit (the slider's own value label is hidden in favour of
+/// it), a row of aspect-preset buttons ([`ASPECT_PRESETS`]; clicking
+/// one shrinks the rect to that aspect inside the texture — see
+/// [`fit_aspect`]), a visible-size readout, and a Reset button
+/// restoring the identity rect.
+///
+/// Pair-clamp interaction: the slider is capped by its opposite edge
+/// (`max_for`), but the `%` `DragValue` deliberately spans the full
+/// per-edge `0..=MAX_EDGE_PERCENT` (`90%`) range. A typed/changed
+/// percent goes through a temp bound to the widget, then
+/// `edge_from_percent(pct)` is written into the edge and the rect is
+/// sanitised (after every row, and again at the end). If the typed
+/// edge over-fills its pair, `sanitize_pair` proportionally scales
+/// *both* edges back to [`MAX_EDGE_PAIR_FRACTION`] — e.g. typing
+/// `80%` Left with `50%` Right already present lands at
+/// `80/130 * 99%` / `50/130 * 99%`, not at `80%` — preserving the
+/// pair's ratio and never leaving a zero/negative visible area.
 ///
 /// `texture_width`/`texture_height` are the source texture size in
 /// px. Non-finite or non-positive sizes disable the non-`Free` preset
@@ -912,18 +953,42 @@ pub fn render_crop_panel(
         MAX_EDGE_FRACTION.min(MAX_EDGE_PAIR_FRACTION - opposite).max(MIN_EDGE_FRACTION)
     };
     let edge_slider = |ui: &mut Ui, value: &mut f32, text: &str, max: f32| {
-        ui.add(
-            Slider::new(value, MIN_EDGE_FRACTION..=max)
-                .text(text)
-                .clamping(egui::SliderClamping::Always)
-                .show_value(true)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
+        ui.horizontal(|ui| {
+            ui.add(
+                Slider::new(value, MIN_EDGE_FRACTION..=max)
+                    .text(text)
+                    .clamping(egui::SliderClamping::Always)
+                    .show_value(false),
+            );
+            // Numeric % readout/edit beside the slider: percent temp
+            // bound to the DragValue, applied only on `changed()`.
+            // Full 0..=90% range (not capped by the opposite edge);
+            // the caller sanitises after the row, so an over-full
+            // pair is scaled back by `sanitize_pair` (see doc above).
+            let mut pct = edge_percent(*value);
+            if ui
+                .add(
+                    DragValue::new(&mut pct)
+                        .range(MIN_EDGE_FRACTION * 100.0..=MAX_EDGE_PERCENT)
+                        .speed(1.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                *value = edge_from_percent(pct);
+            }
+        });
     };
+    // Sanitise after each row so a `DragValue` edit that over-fills a
+    // pair is pair-scaled before the next row reads its opposite cap.
     edge_slider(ui, &mut crop.left, "Left", max_for(crop.right));
+    crop.sanitize();
     edge_slider(ui, &mut crop.top, "Top", max_for(crop.bottom));
+    crop.sanitize();
     edge_slider(ui, &mut crop.right, "Right", max_for(crop.left));
+    crop.sanitize();
     edge_slider(ui, &mut crop.bottom, "Bottom", max_for(crop.top));
+    crop.sanitize();
 
     ui.label(format!(
         "Visible {:.0}% × {:.0}%",
@@ -1156,6 +1221,153 @@ mod tests {
         assert_close(rect.center_x(), 0.5, "center_x of scaled pair");
         // center_y: top 0 + 0.75 / 2.
         assert_close(rect.center_y(), 0.375, "center_y");
+    }
+
+    // --- edge percent helpers + numeric panel edit (T1004) -------------------
+
+    #[test]
+    fn edge_percent_matrix_sanitizes_via_clamp_edge() {
+        for (edge, expected) in [
+            (0.0, 0.0),
+            (0.1, 10.0),
+            (0.45, 45.0),
+            (0.9, 90.0),
+            (-0.5, 0.0),
+            (2.0, 90.0),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+        ] {
+            assert_close(edge_percent(edge), expected, &format!("edge_percent({edge})"));
+        }
+        assert_eq!(MAX_EDGE_PERCENT, 90.0);
+        assert_close(edge_percent(MAX_EDGE_FRACTION), MAX_EDGE_PERCENT, "at cap");
+    }
+
+    #[test]
+    fn edge_from_percent_matrix_clamps_finite_else_zero() {
+        for (pct, expected) in [
+            (0.0, 0.0),
+            (10.0, 0.1),
+            (45.0, 0.45),
+            (90.0, 0.9),
+            (-10.0, 0.0),
+            (180.0, 0.9),
+            // Non-finite falls back to 0 (mirrors clamp_edge), even
+            // for +inf, which must NOT saturate to the 0.9 cap.
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+        ] {
+            assert_close(
+                edge_from_percent(pct),
+                expected,
+                &format!("edge_from_percent({pct})"),
+            );
+        }
+        // Round trips in both directions (single edge, no pair cap).
+        for pct in [0.0, 10.0, 12.5, 45.0, 90.0] {
+            assert_close(edge_percent(edge_from_percent(pct)), pct, "pct round trip");
+        }
+        for edge in [0.0, 0.1, 0.125, 0.45, 0.9] {
+            assert_close(edge_from_percent(edge_percent(edge)), edge, "edge round trip");
+        }
+    }
+
+    #[test]
+    fn edge_percent_setter_then_sanitize_scales_over_full_pair() {
+        // The panel's numeric-edit path, applied directly: set the
+        // edge fraction from percent, then sanitize(). Left 80%
+        // typed over an existing Right 50%: the pair sum (1.30)
+        // exceeds MAX_EDGE_PAIR_FRACTION, so sanitize_pair scales
+        // BOTH edges by 0.99 / 1.30 (ratio 80:50 preserved).
+        let mut rect = CropRect::new(0.0, 0.0, 0.5, 0.0);
+        rect.left = edge_from_percent(80.0);
+        rect.sanitize();
+        assert!(
+            rect.left + rect.right <= MAX_EDGE_PAIR_FRACTION + 1e-6,
+            "left+right = {}",
+            rect.left + rect.right
+        );
+        assert_close(rect.left + rect.right, MAX_EDGE_PAIR_FRACTION, "left+right at cap");
+        assert_close(rect.left, 0.8 * (MAX_EDGE_PAIR_FRACTION / 1.3), "left scaled");
+        assert_close(rect.right, 0.5 * (MAX_EDGE_PAIR_FRACTION / 1.3), "right scaled");
+        assert_close(rect.left / rect.right, 80.0 / 50.0, "pair ratio preserved");
+        assert_sanitized(rect, "left 80% + right 50%");
+
+        // Same interaction on the vertical pair.
+        let mut rect = CropRect::new(0.1, 0.0, 0.2, 0.5);
+        rect.top = edge_from_percent(80.0);
+        rect.sanitize();
+        assert!(
+            rect.top + rect.bottom <= MAX_EDGE_PAIR_FRACTION + 1e-6,
+            "top+bottom = {}",
+            rect.top + rect.bottom
+        );
+        assert_close(rect.top, 0.8 * (MAX_EDGE_PAIR_FRACTION / 1.3), "top scaled");
+        assert_close(rect.bottom, 0.5 * (MAX_EDGE_PAIR_FRACTION / 1.3), "bottom scaled");
+        assert_close(rect.left, 0.1, "horizontal pair untouched");
+        assert_close(rect.right, 0.2, "horizontal pair untouched");
+        assert_sanitized(rect, "top 80% + bottom 50%");
+
+        // In-range typed percent is untouched by sanitize.
+        let mut rect = CropRect::new(0.0, 0.0, 0.5, 0.0);
+        rect.left = edge_from_percent(30.0);
+        rect.sanitize();
+        assert_close(rect.left, 0.3, "left 30% in range");
+        assert_close(rect.right, 0.5, "right untouched in range");
+
+        // Typed percent above the per-edge cap clamps to 90% first.
+        let mut rect = CropRect::default();
+        rect.left = edge_from_percent(150.0);
+        rect.sanitize();
+        assert_close(rect.left, 0.9, "left clamped to 90%");
+        assert_sanitized(rect, "left 150%");
+    }
+
+    #[test]
+    fn render_crop_panel_smoke_sanitizes_and_leaves_valid_rect_unchanged() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // No input events: sliders/DragValues must not move a valid
+        // rect on their own; rendering proves the rows run headless.
+        let mut rect = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let before = rect;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_crop_panel(ui, &mut rect, 1920.0, 1080.0);
+            });
+        });
+        assert_eq!(rect, before, "valid rect unchanged without input");
+        assert_sanitized(rect, "smoke valid");
+
+        // Panel sanitizes before/after the widgets: over-full pair
+        // scales to the cap, NaN -> 0, over-cap -> 0.9.
+        let mut dirty = CropRect { left: 0.8, top: f32::NAN, right: 0.5, bottom: 2.0 };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_crop_panel(ui, &mut dirty, 1920.0, 1080.0);
+            });
+        });
+        assert_sanitized(dirty, "smoke dirty");
+        assert!(
+            dirty.left + dirty.right <= MAX_EDGE_PAIR_FRACTION + 1e-6,
+            "left+right = {}",
+            dirty.left + dirty.right
+        );
+        assert_close(dirty.top, 0.0, "smoke dirty top");
+        assert_close(dirty.bottom, 0.9, "smoke dirty bottom");
+
+        // Identity rect with an unavailable texture size renders too
+        // (aspect presets disabled label, no panic).
+        let mut empty = CropRect::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_crop_panel(ui, &mut empty, 0.0, 0.0);
+            });
+        });
+        assert_eq!(empty, CropRect::default());
     }
 
     // --- aspect presets ------------------------------------------------------

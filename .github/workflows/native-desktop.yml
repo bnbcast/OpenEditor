@@ -234,15 +234,19 @@ jobs:
           }
 
       # Smoke launch of the raw built exe. windows-latest only — process/
-      # window-title polling only, deliberately no screenshot harness.
+      # window-title polling is the gate; a best-effort screenshot captured
+      # while the process is still running (after the title is confirmed,
+      # before it is stopped) is a visual diagnostics artifact only and
+      # never affects the verdict.
       # Adapted from tauri-desktop.yml's smoke block; the differences are
       # the exe discovery (recursive search for openeditor-native.exe under
       # target/release, excluding deps/, instead of a flat glob excluding
       # bundle/ and the ffmpeg sidecar) and the summary heading.
       # Diagnostics: stdout/stderr are redirected to $RUNNER_TEMP logs and
       # printed (tail) on early exit/at step end with the crash log if
-      # present; an always() upload preserves them even when smoke fails.
-      - name: Smoke launch built exe (process/title only, no screenshot)
+      # present, and the screenshot PNG joins them in smoke-diagnostics/;
+      # an always() upload preserves them even when smoke fails.
+      - name: Smoke launch built exe (process/title gate, screenshot diagnostics)
         shell: powershell
         timeout-minutes: 2
         env:
@@ -270,6 +274,7 @@ jobs:
           Write-Host "Smoke launching $exe"
           $smokeStdout = "$env:RUNNER_TEMP\smoke-stdout.log"
           $smokeStderr = "$env:RUNNER_TEMP\smoke-stderr.log"
+          $smokeScreenshot = "$env:RUNNER_TEMP\smoke-welcome.png"
           $crashLog = "$env:APPDATA\OpenEditorNative\crashes\crash.log"
           $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr
           Write-Host "Started process Id=$($proc.Id)"
@@ -315,6 +320,105 @@ jobs:
             $current = Get-Process -Id $proc.Id -ErrorAction Stop
             $workingSet64 = $current.WorkingSet64
             Write-Host "Smoke launch OK: MainWindowTitle='$title' WorkingSet64=$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)"
+            # Best-effort screenshot while the process is still running
+            # (visual diagnostics only; the title check above remains the
+            # gate and a failed capture must never fail this step).
+            try {
+              $proc.Refresh()
+              $hwnd = $proc.MainWindowHandle
+              if ($hwnd -eq [IntPtr]::Zero) {
+                $hwnd = (Get-Process -Id $proc.Id -ErrorAction Stop).MainWindowHandle
+              }
+              if ($hwnd -eq [IntPtr]::Zero) { throw "no MainWindowHandle for process $($proc.Id)" }
+              Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+              if (-not ([System.Management.Automation.PSTypeName]'NativeSmokeCapture').Type) {
+                Add-Type -ErrorAction Stop -TypeDefinition @"
+                using System;
+                using System.Runtime.InteropServices;
+                public struct SmokeRECT {
+                  public int Left;
+                  public int Top;
+                  public int Right;
+                  public int Bottom;
+                }
+                public static class NativeSmokeCapture {
+                  [DllImport("user32.dll", SetLastError = true)]
+                  public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+                  [DllImport("user32.dll", SetLastError = true)]
+                  public static extern bool GetWindowRect(IntPtr hWnd, out SmokeRECT lpRect);
+                  [DllImport("user32.dll", SetLastError = true)]
+                  public static extern bool GetClientRect(IntPtr hWnd, out SmokeRECT lpRect);
+                }
+          "@
+              }
+              $windowRect = New-Object SmokeRECT
+              if (-not [NativeSmokeCapture]::GetWindowRect($hwnd, [ref]$windowRect)) {
+                throw "GetWindowRect failed for hwnd $hwnd"
+              }
+              $windowWidth = $windowRect.Right - $windowRect.Left
+              $windowHeight = $windowRect.Bottom - $windowRect.Top
+              if ($windowWidth -le 0 -or $windowHeight -le 0) {
+                throw "GetWindowRect returned empty size ${windowWidth}x${windowHeight}"
+              }
+              $clientRect = New-Object SmokeRECT
+              $clientWidth = $windowWidth
+              $clientHeight = $windowHeight
+              if ([NativeSmokeCapture]::GetClientRect($hwnd, [ref]$clientRect)) {
+                $clientWidth = $clientRect.Right - $clientRect.Left
+                $clientHeight = $clientRect.Bottom - $clientRect.Top
+              }
+              if ($clientWidth -le 0 -or $clientHeight -le 0) {
+                throw "GetClientRect returned empty size ${clientWidth}x${clientHeight}"
+              }
+              $printOk = $false
+              $bitmap = [System.Drawing.Bitmap]::new($clientWidth, $clientHeight)
+              try {
+                $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+                try {
+                  $hdc = $graphics.GetHdc()
+                  try {
+                    # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
+                    $printOk = [NativeSmokeCapture]::PrintWindow($hwnd, $hdc, 3)
+                  } finally {
+                    $graphics.ReleaseHdc($hdc)
+                  }
+                } finally {
+                  $graphics.Dispose()
+                }
+                if ($printOk) {
+                  $bitmap.Save($smokeScreenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                }
+              } finally {
+                $bitmap.Dispose()
+              }
+              $screenshotValid = $false
+              if ((Test-Path $smokeScreenshot) -and ((Get-Item $smokeScreenshot).Length -gt 8192)) {
+                $screenshotValid = $true
+              }
+              if (-not $screenshotValid) {
+                Write-Host "PrintWindow capture invalid (PrintWindow=$printOk); falling back to CopyFromScreen of window rect ..."
+                $fallbackBitmap = [System.Drawing.Bitmap]::new($windowWidth, $windowHeight)
+                try {
+                  $fallbackGraphics = [System.Drawing.Graphics]::FromImage($fallbackBitmap)
+                  try {
+                    $fallbackSize = [System.Drawing.Size]::new($windowWidth, $windowHeight)
+                    $fallbackGraphics.CopyFromScreen($windowRect.Left, $windowRect.Top, 0, 0, $fallbackSize)
+                  } finally {
+                    $fallbackGraphics.Dispose()
+                  }
+                  $fallbackBitmap.Save($smokeScreenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                } finally {
+                  $fallbackBitmap.Dispose()
+                }
+              }
+              if (Test-Path $smokeScreenshot) {
+                Write-Host "Smoke screenshot saved: $smokeScreenshot ($((Get-Item $smokeScreenshot).Length) bytes)"
+              } else {
+                Write-Warning "Smoke screenshot capture produced no file at $smokeScreenshot (diagnostics only, non-gating)"
+              }
+            } catch {
+              Write-Warning "Smoke screenshot capture failed (diagnostics only, non-gating): $($_.Exception.Message)"
+            }
           }
           $workingSetText = if ($null -ne $workingSet64) { "$workingSet64 bytes ($([math]::Round($workingSet64 / 1MB, 2)) MiB)" } else { "n/a (no window)" }
           $summaryLines = @(
@@ -371,6 +475,7 @@ jobs:
           if (Test-Path $smokeStderr) { Copy-Item -Path $smokeStderr -Destination (Join-Path $diagDir "smoke-stderr.log") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $crashLog) { Copy-Item -Path $crashLog -Destination (Join-Path $diagDir "crash.log") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $mcpEndpoint) { Copy-Item -Path $mcpEndpoint -Destination (Join-Path $diagDir "mcp-endpoint.json") -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $smokeScreenshot) { Copy-Item -Path $smokeScreenshot -Destination (Join-Path $diagDir "smoke-welcome.png") -Force -ErrorAction SilentlyContinue }
           if ($failure) {
             Write-Host "::error::$failure"
             exit 1

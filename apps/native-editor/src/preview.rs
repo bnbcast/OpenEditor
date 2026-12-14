@@ -17,7 +17,10 @@
 //! `media_native_frame` / `decode_one_frame`, read for this spike): the
 //! one-shot shape is the same — spawn ffmpeg per requested frame, require a
 //! full `width * height * 4` bytes on stdout (extra bytes truncated), and
-//! surface a collapsed ffmpeg-stderr tail on failure. Deliberate minimal
+//! surface a collapsed ffmpeg-stderr tail on failure. A grab whose
+//! dimensions are zero or exceed [`MAX_GRAB_DIMENSION`], or whose
+//! `width * height * 4` exceeds [`MAX_GRAB_BYTES`], is rejected before
+//! any ffmpeg spawn (T970; see [`grab_frame_too_large`]). Deliberate minimal
 //! divergences: seek directly by time (`-ss` before `-i`) instead of by
 //! frame index, a plain `scale=<probe w>:<probe h>` filter; the free
 //! grab functions can optionally precede it with a `crop=...` filter
@@ -88,6 +91,7 @@ use std::time::{Duration, Instant};
 use crate::crop::CropRect;
 use crate::playback::{
     FramePump, FramePumpConfig, PumpedFrame, MAX_DIMENSION as PUMP_MAX_DIMENSION,
+    MAX_FRAME_BYTES as PUMP_MAX_FRAME_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -259,6 +263,41 @@ pub fn expected_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)
+}
+
+/// Largest width or height (in pixels) a one-shot frame grab will spawn
+/// ffmpeg for. Mirrors the pump's per-side cap
+/// ([`crate::playback::MAX_DIMENSION`], reused here so the grab and pump
+/// caps cannot drift apart); the pump clamps to this cap while the
+/// grab path rejects above it before spawning (T970).
+pub const MAX_GRAB_DIMENSION: u32 = PUMP_MAX_DIMENSION;
+
+/// Upper bound on one grabbed RGBA frame's byte size (512 MiB). Mirrors
+/// the pump's cap ([`crate::playback::MAX_FRAME_BYTES`]); a grab whose
+/// `width * height * 4` exceeds this is rejected before spawning (T970).
+pub const MAX_GRAB_BYTES: u64 = PUMP_MAX_FRAME_BYTES as u64;
+
+/// Whether a one-shot grab at `width`x`height` exceeds the grab caps
+/// ([`MAX_GRAB_DIMENSION`] per side or [`MAX_GRAB_BYTES`] total) and so
+/// must be rejected before spawning ffmpeg (T970). Checked `u64`
+/// arithmetic throughout: dimensions near `u32::MAX`, whose byte count
+/// would overflow, are reported as too large, never wrapped to a small
+/// size. Zero dimensions are *invalid*, not oversized, and return
+/// `false` here — callers reject them separately with an
+/// "invalid frame size" error (see
+/// `PreviewPane::request_frame_if_needed`). Boundary: `8192x8192` is
+/// allowed (256 MiB, within both caps).
+pub fn grab_frame_too_large(width: u32, height: u32) -> bool {
+    if width > MAX_GRAB_DIMENSION || height > MAX_GRAB_DIMENSION {
+        return true;
+    }
+    match (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+    {
+        Some(bytes) => bytes > MAX_GRAB_BYTES,
+        None => true,
+    }
 }
 
 /// Validate raw ffmpeg `rgba` output against the expected frame size and
@@ -700,7 +739,9 @@ pub fn grab_frame_rgba_with_crop(
 }
 
 /// [`grab_frame_rgba_with_crop`] with an explicit timeout and optional
-/// cancellation flag. The child is waited on with `try_wait` polling
+/// cancellation flag. Zero or oversized dimensions (see
+/// [`grab_frame_too_large`]) are rejected before argv is built or any
+/// child is spawned (T970). The child is waited on with `try_wait` polling
 /// (stdout/stderr drained concurrently by reader threads, so a frame
 /// larger than the pipe buffer cannot deadlock); on timeout or when
 /// `cancel` is set the child is killed and reaped and an `Err` is
@@ -721,8 +762,17 @@ fn grab_frame_rgba_with_crop_timed(
             return Err("frame grab cancelled".to_string());
         }
     }
-    let expected = expected_rgba_bytes(width, height)
-        .ok_or_else(|| format!("invalid frame dimensions {width}x{height}"))?;
+    // T970: reject oversized grabs before building argv / spawning
+    // ffmpeg, so a huge probed/composition size cannot make ffmpeg
+    // allocate and stream an unbounded frame into `read_to_end` below.
+    // (Checked first so overflowing huge dims report oversized; zero
+    // dims are not "too large" and fall through to the invalid check.)
+    if grab_frame_too_large(width, height) {
+        return Err(grab_frame_oversized_error(width, height));
+    }
+    let expected = expected_rgba_bytes(width, height).ok_or_else(|| {
+        format!("invalid frame size {width}x{height} (zero or overflowing dimensions)")
+    })?;
     if !time_sec.is_finite() {
         return Err(format!("frame time must be finite, got {time_sec}"));
     }
@@ -873,6 +923,31 @@ fn oversized_frame_error(width: usize, height: usize, max_side: usize) -> Option
     } else {
         None
     }
+}
+
+/// Rejection reason for a grab exceeding [`MAX_GRAB_DIMENSION`] or
+/// [`MAX_GRAB_BYTES`] (T970), used pre-spawn by both the pane request
+/// path and the blocking grab worker. Reuses [`oversized_frame_error`]
+/// for the per-side cap (same message style as the poll-time texture
+/// check); a frame over the byte cap reports that cap instead.
+fn grab_frame_oversized_error(width: u32, height: u32) -> String {
+    if let Some(bytes) = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+    {
+        if bytes > MAX_GRAB_BYTES {
+            return format!(
+                "frame {width}x{height} ({bytes} bytes) exceeds the maximum grab size \
+                 ({MAX_GRAB_BYTES} bytes)"
+            );
+        }
+    }
+    if let Some(err) =
+        oversized_frame_error(width as usize, height as usize, MAX_GRAB_DIMENSION as usize)
+    {
+        return err;
+    }
+    format!("frame {width}x{height} exceeds the maximum grab size ({MAX_GRAB_BYTES} bytes)")
 }
 
 /// Stateful preview pane: current frame texture, transport, and the
@@ -1696,6 +1771,41 @@ impl PreviewPane {
         }
     }
 
+    /// Pre-spawn dimension guard for one-shot grabs (T970): returns
+    /// `true` when the grab must not spawn — zero dimensions record an
+    /// "invalid frame size" error, dimensions/bytes over
+    /// [`MAX_GRAB_DIMENSION`]/[`MAX_GRAB_BYTES`] (see
+    /// [`grab_frame_too_large`]) record the oversized error
+    /// ([`grab_frame_oversized_error`]). On rejection the attempted-key
+    /// and grabbed-frame trackers are set exactly as `spawn_grab` sets
+    /// them, so a failing size is not re-evaluated (or re-reported)
+    /// every frame until the playhead crosses a frame boundary or a
+    /// forced retry clears the trackers.
+    fn reject_unusable_grab_dims(
+        &mut self,
+        width: u32,
+        height: u32,
+        key: &RequestKey,
+    ) -> bool {
+        let error = if width == 0 || height == 0 {
+            Some(format!("invalid frame size {width}x{height}"))
+        } else if grab_frame_too_large(width, height) {
+            Some(grab_frame_oversized_error(width, height))
+        } else {
+            None
+        };
+        let Some(error) = error else {
+            return false;
+        };
+        self.last_attempted_key = Some(key.clone());
+        self.last_grabbed_frame = Some(frame_index(
+            self.transport.playhead_sec,
+            self.transport.frame_rate,
+        ));
+        self.last_error = Some(error);
+        true
+    }
+
     /// Spawn a grab for the current playhead if the source is valid, no grab
     /// is in flight, the playhead is in a different frame than the last
     /// spawned grab ([`should_grab`] — this also covers paused scrub/step
@@ -1705,6 +1815,9 @@ impl PreviewPane {
     /// [`Self::request_frame_now`] to retry.) While the pump path is
     /// supplying this frame ([`should_use_pump`]) no grab is spawned;
     /// this is also the fallback used when the pump is absent/dead.
+    /// Zero/oversized source dimensions are rejected pre-spawn via
+    /// `reject_unusable_grab_dims` (T970) and record `last_error`
+    /// instead of spawning.
     pub fn request_frame_if_needed(&mut self, ctx: &Context) {
         if should_use_pump(
             self.effective_playing(),
@@ -1728,14 +1841,17 @@ impl PreviewPane {
         let Some(source) = self.source.as_ref() else {
             return;
         };
-        if source.width == 0 || source.height == 0 {
-            return;
-        }
         let key = request_key(source, self.transport.playhead_sec, self.transport.frame_rate);
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
         }
         let (path, width, height) = (source.path.clone(), source.width, source.height);
+        // T970: pre-spawn guard — zero dims are invalid and dims/bytes
+        // over the grab caps are oversized; neither may spawn a grab
+        // thread or ffmpeg (recorded in `last_error` + trackers).
+        if self.reject_unusable_grab_dims(width, height, &key) {
+            return;
+        }
         self.spawn_grab(ctx, path, width, height, key);
     }
 
@@ -1764,6 +1880,12 @@ impl PreviewPane {
         height: u32,
         key: RequestKey,
     ) {
+        // T970: belt-and-braces pre-spawn guard (the request path above
+        // already checks): never spawn the worker thread — and so never
+        // ffmpeg — for zero/oversized dimensions, whatever the caller.
+        if self.reject_unusable_grab_dims(width, height, &key) {
+            return;
+        }
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         let (tx, rx): (Sender<FrameMessage>, Receiver<FrameMessage>) = channel();
@@ -2611,6 +2733,122 @@ mod tests {
         assert!(err.contains("exceeds the maximum texture size"), "{err}");
         assert!(oversized_frame_error(16, 4096, 2048).is_some());
         assert!(oversized_frame_error(16, 16, 0).is_some(), "zero limit rejects all");
+    }
+
+    // --- grab size caps (T970) ------------------------------------------------
+
+    #[test]
+    fn grab_caps_mirror_the_pump_caps() {
+        assert_eq!(MAX_GRAB_DIMENSION, 8192);
+        assert_eq!(MAX_GRAB_DIMENSION, crate::playback::MAX_DIMENSION);
+        assert_eq!(MAX_GRAB_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_GRAB_BYTES, crate::playback::MAX_FRAME_BYTES as u64);
+    }
+
+    #[test]
+    fn grab_frame_too_large_boundary_zero_and_overflow() {
+        // Allowed: ordinary sizes and the exact 8192x8192 boundary
+        // (per-side caps inclusive; 8192*8192*4 = 256 MiB <= byte cap).
+        assert!(!grab_frame_too_large(1, 1));
+        assert!(!grab_frame_too_large(1920, 1080));
+        assert!(!grab_frame_too_large(MAX_GRAB_DIMENSION, MAX_GRAB_DIMENSION));
+        assert!(!grab_frame_too_large(8192, 1));
+        assert!(!grab_frame_too_large(1, 8192));
+        // Per-side cap exceeded (the grabs `composition_dims` can produce).
+        assert!(grab_frame_too_large(8193, 8192));
+        assert!(grab_frame_too_large(8192, 8193));
+        assert!(grab_frame_too_large(8193, 8193));
+        // Dimension cap isolated from the byte cap: 16384x8192 is
+        // exactly 512 MiB, so the byte check alone would pass it
+        // (not `>`), and only the per-side cap rejects it.
+        assert!(grab_frame_too_large(16384, 8192));
+        assert!(grab_frame_too_large(8192, 16384));
+        // Byte cap exceeded (necessarily also over the per-side cap at
+        // these limits: the largest in-cap frame is 256 MiB).
+        assert!(grab_frame_too_large(16384, 16384), "1 GiB");
+        assert!(grab_frame_too_large(32768, 32768), "4 GiB");
+        // Zero dims are invalid, not oversized: the helper returns
+        // `false` and callers reject them with "invalid frame size"
+        // (covered by the pane/worker tests below).
+        assert!(!grab_frame_too_large(0, 0));
+        assert!(!grab_frame_too_large(0, 8192));
+        assert!(!grab_frame_too_large(8192, 0));
+        // Overflow near `u32::MAX` must report too large, never wrap
+        // around to a small (allowed) byte count.
+        assert!(grab_frame_too_large(u32::MAX, u32::MAX));
+        assert!(grab_frame_too_large(u32::MAX, 1));
+        assert!(grab_frame_too_large(1, u32::MAX));
+        assert!(grab_frame_too_large(u32::MAX / 2, u32::MAX / 2));
+    }
+
+    #[test]
+    fn grab_oversized_error_covers_byte_and_dimension_caps() {
+        // Over the byte cap: reports the byte cap (pump `FrameTooLarge`
+        // message style, with the actual size).
+        let byte_err = grab_frame_oversized_error(16384, 16384);
+        assert!(byte_err.contains("exceeds the maximum grab size"), "{byte_err}");
+        assert!(byte_err.contains(&MAX_GRAB_BYTES.to_string()), "{byte_err}");
+        assert!(byte_err.contains("16384x16384"), "{byte_err}");
+        // Over only the per-side cap: reuses the T665 texture-size
+        // helper's message, at the grab dimension cap.
+        let dim_err = grab_frame_oversized_error(16384, 8);
+        assert!(dim_err.contains("exceeds the maximum texture size"), "{dim_err}");
+        assert!(dim_err.contains("8192px per side"), "{dim_err}");
+        // Overflowing dims still produce an oversized message.
+        assert!(grab_frame_oversized_error(u32::MAX, u32::MAX).contains("exceeds"));
+    }
+
+    #[test]
+    fn grab_worker_rejects_oversized_and_zero_dims_before_spawning() {
+        // A nonexistent ffmpeg path: any spawn attempt would fail with
+        // "could not run ffmpeg", so a different error proves the grab
+        // was rejected before `Command::spawn`.
+        let missing = Path::new("openreel-no-such-ffmpeg-binary-xyz");
+        let err = grab_frame_rgba_with(missing, Path::new("in.mov"), 0.0, 16384, 16384)
+            .expect_err("oversized grab rejected");
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!err.contains("could not run ffmpeg"), "pre-spawn: {err}");
+        let err = grab_frame_rgba_with(missing, Path::new("in.mov"), 0.0, 0, 360)
+            .expect_err("zero-width grab rejected");
+        assert!(err.contains("invalid frame size"), "{err}");
+        assert!(!err.contains("could not run ffmpeg"), "pre-spawn: {err}");
+    }
+
+    #[test]
+    fn pane_request_rejects_oversized_and_zero_dims_without_spawning() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 16384,
+            height: 16384,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        pane.request_frame_if_needed(&ctx);
+        assert!(!pane.is_decoding(), "oversized grab must not spawn");
+        assert!(pane.texture().is_none());
+        assert_eq!(pane.last_grabbed_frame(), Some(0), "marked attempted");
+        let err = pane.last_error().expect("oversize surfaces as an error");
+        assert!(err.contains("exceeds"), "{err}");
+        // A forced retry re-runs the guard and still spawns nothing.
+        pane.request_frame_now(&ctx);
+        assert!(!pane.is_decoding(), "forced oversized grab must not spawn");
+        let err = pane.last_error().expect("oversize surfaces as an error");
+        assert!(err.contains("exceeds"), "{err}");
+
+        // Zero dims: "invalid frame size", likewise without spawning.
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 0,
+            height: 360,
+            duration_sec: 12.0,
+            frame_rate: 24.0,
+        });
+        pane.request_frame_if_needed(&ctx);
+        assert!(!pane.is_decoding(), "zero-dim grab must not spawn");
+        let err = pane.last_error().expect("invalid size surfaces as an error");
+        assert!(err.contains("invalid frame size"), "{err}");
     }
 
     #[test]

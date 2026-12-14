@@ -21,8 +21,9 @@
 //! [`format_timecode`], [`choose_tick_step_sec`], [`visible_time_range`],
 //! [`intersects_viewport`], [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
-//! [`peaks_for_clip_range`], [`peak_bar_rects`], [`cell_rects`],
-//! [`keyframe_diamond_points`],
+//! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
+//! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
+//! [`for_each_keyframe_diamond`],
 //! [`TimelineClip::effective_end`]/[`TimelineClip::speed_badge`])
 //! that are unit-tested without a `Context`.
 //!
@@ -185,6 +186,7 @@ use egui::{
     TextureId, Ui, Vec2,
 };
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::mixer::TrackMixerState;
@@ -497,12 +499,14 @@ impl TimelineClip {
     /// Label as painted on the timeline: the `label` plus the
     /// [`Self::speed_badge`] when the clip plays at a non-normal rate
     /// (`"Intro ×2.0"`), the bare badge when the label is empty
-    /// (`"×2.0"`), and the plain label otherwise.
-    pub fn display_label(&self) -> String {
+    /// (`"×2.0"`), and the plain label otherwise. At a normal rate
+    /// this borrows `label` ([`Cow::Borrowed`], no allocation); a
+    /// rated clip owns its formatted badge text.
+    pub fn display_label(&self) -> Cow<'_, str> {
         match self.speed_badge() {
-            Some(badge) if self.label.is_empty() => badge,
-            Some(badge) => format!("{} {badge}", self.label),
-            None => self.label.clone(),
+            Some(badge) if self.label.is_empty() => Cow::Owned(badge),
+            Some(badge) => Cow::Owned(format!("{} {badge}", self.label)),
+            None => Cow::Borrowed(&self.label),
         }
     }
 }
@@ -1328,7 +1332,7 @@ fn keyboard_nudge_frame_sec(fps: f64) -> f32 {
 /// Pure exact-modifier dispatch for the canvas keyboard-nudge keys
 /// (T900, A11Y-AUDIT P1#2): the signed delta in seconds for one
 /// `Left`/`Right` press, or `None` for no nudge. Additive to (and
-/// independent of) [`apply_timeline_editing_key_presses`], whose
+/// independent of) `apply_timeline_editing_key_presses`, whose
 /// signature/T749 tests are unchanged.
 ///
 /// | Key | Modifiers | Delta |
@@ -1338,7 +1342,7 @@ fn keyboard_nudge_frame_sec(fps: f64) -> f32 {
 /// | either | `Alt` and/or `Ctrl`/`Cmd` (`cmd`), any `Shift` | — (no-op) |
 /// | both arrows, or neither | any | — (no-op) |
 ///
-/// `fps` is sanitized by [`sanitized_nudge_fps`] (finite `> 0` kept,
+/// `fps` is sanitized by `sanitized_nudge_fps` (finite `> 0` kept,
 /// else 30 fps); only the plain-arrow row reads it. Key repeat is the
 /// caller's concern, exactly as for the editing keys: this helper
 /// sees the `key_pressed` booleans, so a held arrow (repeat events
@@ -3154,14 +3158,17 @@ pub const KEYFRAME_DIAMOND_HALF_SIZE_PX: f32 = 4.0;
 /// skipped. A non-positive/non-finite `duration_sec`, a non-positive
 /// or non-finite `half_size_px`, or a degenerate/non-finite
 /// `clip_rect` (zero/negative width or height, inverted, or any
-/// non-finite coordinate) yields an empty vec. Input order is
-/// preserved (times are stored unsorted, duplicates kept).
-pub fn keyframe_diamond_points(
+/// non-finite coordinate) invokes `paint_diamond` zero times. Input
+/// order is preserved (times are stored unsorted, duplicates kept).
+/// Zero-allocation core of [`keyframe_diamond_points`]; paint calls
+/// this directly instead of materialising the whole vec per frame.
+pub fn for_each_keyframe_diamond(
     clip_rect: Rect,
     duration_sec: f32,
     keyframe_secs: &[f32],
     half_size_px: f32,
-) -> Vec<[Pos2; 4]> {
+    mut paint_diamond: impl FnMut([Pos2; 4]),
+) {
     if !duration_sec.is_finite()
         || duration_sec <= 0.0
         || !half_size_px.is_finite()
@@ -3173,18 +3180,38 @@ pub fn keyframe_diamond_points(
         || clip_rect.width() <= 0.0
         || clip_rect.height() <= 0.0
     {
-        return Vec::new();
+        return;
     }
     let center_y = clip_rect.max.y - half_size_px;
-    keyframe_secs
+    for sec in keyframe_secs
         .iter()
         .copied()
         .filter(|sec| sec.is_finite() && *sec >= 0.0 && *sec <= duration_sec)
-        .map(|sec| {
-            let center_x = clip_rect.min.x + (sec / duration_sec) * clip_rect.width();
-            marker_diamond_points(center_x, center_y, half_size_px)
-        })
-        .collect()
+    {
+        let center_x = clip_rect.min.x + (sec / duration_sec) * clip_rect.width();
+        paint_diamond(marker_diamond_points(center_x, center_y, half_size_px));
+    }
+}
+
+/// Vec-collecting wrapper over [`for_each_keyframe_diamond`] (same
+/// inputs, guards and ordering; bad inputs yield an empty vec).
+pub fn keyframe_diamond_points(
+    clip_rect: Rect,
+    duration_sec: f32,
+    keyframe_secs: &[f32],
+    half_size_px: f32,
+) -> Vec<[Pos2; 4]> {
+    let mut diamonds = Vec::new();
+    for_each_keyframe_diamond(
+        clip_rect,
+        duration_sec,
+        keyframe_secs,
+        half_size_px,
+        |diamond| {
+            diamonds.push(diamond);
+        },
+    );
+    diamonds
 }
 
 /// Hover hit rect for a marker at screen `x` on the ruler: spans the
@@ -3211,10 +3238,14 @@ pub fn marker_paint_color(marker: &crate::markers::MarkerView) -> Color32 {
 
 /// Parse `#rrggbb` / `rrggbb` into a [`Color32`]; `None` for any
 /// other shape. Mirrors `app::parse_hex_color` (kept local so this
-/// module stays standalone). Pure.
+/// module stays standalone). Pure. As is any non-ASCII text:
+/// `len()` is a byte count, so a 6-byte string like `"€€"` has no
+/// char boundaries at 2/4 and the `[0..2]`-style slices below
+/// would panic without the `is_ascii` guard (mirrors
+/// `shapes::parse_hex_color` / `collab::color32_from_hex`).
 fn parse_marker_hex_color(text: &str) -> Option<Color32> {
     let hex = text.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let channel = |pair: &str| u8::from_str_radix(pair, 16).ok();
@@ -3296,16 +3327,18 @@ pub fn peaks_for_clip_range(
 /// Amplitudes are taken by absolute value and clamped to `0.0..=1.0`
 /// (non-finite paints as silence), a non-zero peak gets at least a
 /// 1pt-tall bar so quiet audio stays visible, and silent peaks get no
-/// rect at all. An empty slice or a degenerate/non-finite rect yields
-/// an empty vec.
-pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
+/// rect at all. An empty slice or a degenerate/non-finite rect invokes
+/// `paint_bar` zero times. Zero-allocation core of
+/// [`peak_bar_rects`]; paint calls this directly instead of
+/// materialising the whole vec per frame.
+pub fn for_each_peak_bar_rect(peaks: &[f32], clip_rect: Rect, mut paint_bar: impl FnMut(Rect)) {
     if peaks.is_empty()
         || !clip_rect.min.x.is_finite()
         || !clip_rect.min.y.is_finite()
         || !clip_rect.max.x.is_finite()
         || !clip_rect.max.y.is_finite()
     {
-        return Vec::new();
+        return;
     }
     let inner = Rect::from_min_max(
         Pos2::new(
@@ -3318,17 +3351,16 @@ pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
         ),
     );
     if inner.width() <= 0.0 || inner.height() <= 0.0 {
-        return Vec::new();
+        return;
     }
     let slot_width = inner.width() / peaks.len() as f32;
     // Bars take 75% of their slot, leaving a 25% gutter between buckets
     // (same proportion as `waveform::render_waveform`).
     let bar_width = (slot_width * 0.75).min(slot_width);
     if bar_width <= 0.0 {
-        return Vec::new();
+        return;
     }
     let center_y = inner.center().y;
-    let mut rects = Vec::with_capacity(peaks.len());
     for (index, &peak) in peaks.iter().enumerate() {
         let amplitude = if peak.is_finite() {
             peak.abs().clamp(0.0, 1.0)
@@ -3343,11 +3375,20 @@ pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
             continue;
         }
         let x = inner.min.x + index as f32 * slot_width + (slot_width - bar_width) / 2.0;
-        rects.push(Rect::from_min_size(
+        paint_bar(Rect::from_min_size(
             Pos2::new(x, center_y - bar_height / 2.0),
             Vec2::new(bar_width, bar_height),
         ));
     }
+}
+
+/// Vec-collecting wrapper over [`for_each_peak_bar_rect`] (same inputs
+/// and guards; empty/degenerate inputs yield an empty vec).
+pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
+    let mut rects = Vec::with_capacity(peaks.len());
+    for_each_peak_bar_rect(peaks, clip_rect, |rect| {
+        rects.push(rect);
+    });
     rects
 }
 
@@ -3379,8 +3420,10 @@ const MAX_THUMB_CELLS: usize = 10_000;
 /// texture repeats in every cell — a [`TimelineClip`] stores one id, no
 /// per-frame frames — and each cell stretches the texture to fill it.
 /// An empty/inverted/non-finite `clip_rect`, or a non-finite/non-positive
-/// `cell_w`, yields an empty vec.
-pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
+/// `cell_w`, invokes `paint_cell` zero times. Zero-allocation core of
+/// [`cell_rects`] (the [`MAX_THUMB_CELLS`] cap lives here); paint calls
+/// this directly instead of materialising the whole vec per frame.
+pub fn for_each_cell_rect(clip_rect: Rect, cell_w: f32, mut paint_cell: impl FnMut(Rect)) {
     if !clip_rect.min.x.is_finite()
         || !clip_rect.min.y.is_finite()
         || !clip_rect.max.x.is_finite()
@@ -3390,13 +3433,12 @@ pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
         || !cell_w.is_finite()
         || cell_w <= 0.0
     {
-        return Vec::new();
+        return;
     }
     // The float-to-int cast saturates, so the cap clamp also covers an
     // astronomically small `cell_w`; `NaN` is excluded above.
     let count = ((clip_rect.width() / cell_w) as usize).clamp(1, MAX_THUMB_CELLS);
     let cell_width = clip_rect.width() / count as f32;
-    let mut rects = Vec::with_capacity(count);
     for index in 0..count {
         let min_x = clip_rect.min.x + index as f32 * cell_width;
         // Anchor the last cell's right edge on the rect itself so float
@@ -3406,11 +3448,20 @@ pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
         } else {
             clip_rect.min.x + (index + 1) as f32 * cell_width
         };
-        rects.push(Rect::from_min_max(
+        paint_cell(Rect::from_min_max(
             Pos2::new(min_x, clip_rect.min.y),
             Pos2::new(max_x, clip_rect.max.y),
         ));
     }
+}
+
+/// Vec-collecting wrapper over [`for_each_cell_rect`] (same inputs,
+/// guards and [`MAX_THUMB_CELLS`] cap; bad inputs yield an empty vec).
+pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    for_each_cell_rect(clip_rect, cell_w, |rect| {
+        rects.push(rect);
+    });
     rects
 }
 
@@ -3608,6 +3659,15 @@ pub fn timeline_ui_readonly(
             Vec2::new(content_width, content_height),
             Sense::click_and_drag(),
         );
+        // T962 (A11Y-AUDIT §1.4): publish the canvas id every frame so
+        // `transport::handle_shortcuts` (which runs before this panel)
+        // can tell "the timeline canvas itself is focused" — where its
+        // Space/arrows/Home/End consumption stays in force — from any
+        // other focused widget, whose keys transport must leave alone.
+        // `Response::id` is the canvas widget's stable egui id while the
+        // layout is stable; re-registering the same value each frame is
+        // the intended steady state.
+        crate::transport::register_canvas_id(canvas_response.id);
         if canvas_response.clicked() {
             canvas_response.request_focus();
         }
@@ -4185,7 +4245,9 @@ pub fn timeline_ui_readonly(
                 Id::new(("timeline.marker", index)),
                 Sense::hover(),
             );
-            response.on_hover_text(marker_hover_text(marker));
+            if response.hovered() {
+                response.on_hover_text(marker_hover_text(marker));
+            }
         }
 
         // Clips. Linked selection (T615): every clip in the linked
@@ -4230,7 +4292,7 @@ pub fn timeline_ui_readonly(
             // at 70% opacity, hence the tint). The caller keeps the
             // owning `TextureHandle` alive (see the `thumb` field).
             if let Some(thumb) = clip.thumb {
-                for cell_rect in cell_rects(rect, THUMB_CELL_WIDTH_PX) {
+                for_each_cell_rect(rect, THUMB_CELL_WIDTH_PX, |cell_rect| {
                     painter.image(
                         thumb,
                         cell_rect,
@@ -4238,7 +4300,7 @@ pub fn timeline_ui_readonly(
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::from_white_alpha(179),
                     );
-                }
+                });
             }
             // Waveform strip (T535): dark mini-bars on the clip fill,
             // under the outline and label painted below. Peaks are
@@ -4252,27 +4314,28 @@ pub fn timeline_ui_readonly(
                     start_sec + duration_sec,
                 );
                 let bar_color = peak_bar_color_for(fill);
-                for bar_rect in peak_bar_rects(visible_peaks, rect) {
+                for_each_peak_bar_rect(visible_peaks, rect, |bar_rect| {
                     painter.rect_filled(bar_rect, Rounding::ZERO, bar_color);
-                }
+                });
             }
             // Keyframe diamonds (T602): one small high-contrast diamond
             // per keyframe along the clip's bottom edge, on top of the
             // waveform bars and under the outline below. Fractions are
             // against the clip's own duration, so during a trim preview
             // the diamonds stretch with the painted rect like the peaks.
-            for diamond in keyframe_diamond_points(
+            for_each_keyframe_diamond(
                 rect,
                 clip.duration_sec,
                 &clip.keyframe_secs,
                 KEYFRAME_DIAMOND_HALF_SIZE_PX,
-            ) {
-                painter.add(Shape::convex_polygon(
-                    diamond.to_vec(),
-                    Color32::WHITE,
-                    Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
-                ));
-            }
+                |diamond| {
+                    painter.add(Shape::convex_polygon(
+                        diamond.to_vec(),
+                        Color32::WHITE,
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
+                    ));
+                },
+            );
             if is_selected {
                 painter.rect_stroke(
                     rect,
@@ -4307,15 +4370,17 @@ pub fn timeline_ui_readonly(
             // Label plus the `×2.0`-style speed badge at non-normal
             // rates (see `TimelineClip::display_label`); an empty
             // display text (no label, normal speed) paints nothing.
-            let display_text = clip.display_label();
-            if rect.width() > 44.0 && !display_text.is_empty() {
-                painter.text(
-                    Pos2::new(rect.min.x + 6.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    display_text.as_str(),
-                    FontId::proportional(11.0),
-                    text_color_for(fill),
-                );
+            if rect.width() > 44.0 {
+                let display_text = clip.display_label();
+                if !display_text.is_empty() {
+                    painter.text(
+                        Pos2::new(rect.min.x + 6.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        display_text.as_str(),
+                        FontId::proportional(11.0),
+                        text_color_for(fill),
+                    );
+                }
             }
         }
 
@@ -6222,6 +6287,32 @@ mod tests {
     }
 
     #[test]
+    fn for_each_peak_bar_rect_matches_peak_bar_rects() {
+        let collect = |peaks: &[f32], rect: Rect| {
+            let mut rects = Vec::new();
+            for_each_peak_bar_rect(peaks, rect, |bar_rect| rects.push(bar_rect));
+            rects
+        };
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        // Normal case (silence skipped, over-unity clamped) and pure
+        // silence (NaN/inf/zero): callback output equals the Vec wrapper.
+        assert_eq!(
+            collect(&[0.0, 0.5, 1.0, 2.0], rect),
+            peak_bar_rects(&[0.0, 0.5, 1.0, 2.0], rect)
+        );
+        assert_eq!(
+            collect(&[f32::NAN, f32::INFINITY, 0.0], rect),
+            peak_bar_rects(&[f32::NAN, f32::INFINITY, 0.0], rect)
+        );
+        assert_eq!(collect(&[], rect), peak_bar_rects(&[], rect));
+        // Degenerate rects (no room for the inset, non-finite): no callbacks.
+        let tiny = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(5.0, 5.0));
+        assert_eq!(collect(&[1.0], tiny), peak_bar_rects(&[1.0], tiny));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(100.0, 30.0));
+        assert_eq!(collect(&[1.0], nan_rect), peak_bar_rects(&[1.0], nan_rect));
+    }
+
+    #[test]
     fn peak_bar_color_is_darker_than_clip_fill() {
         let fill = Color32::from_rgb(80, 140, 220);
         let bars = peak_bar_color_for(fill);
@@ -6366,6 +6457,40 @@ mod tests {
     }
 
     #[test]
+    fn for_each_cell_rect_matches_cell_rects_and_caps_count() {
+        let collect = |rect: Rect, cell_w: f32| {
+            let mut rects = Vec::new();
+            for_each_cell_rect(rect, cell_w, |cell_rect| rects.push(cell_rect));
+            rects
+        };
+        // Exact-multiple tiling, remainder widening, and narrower-than-one:
+        // callback output equals the Vec wrapper in every case.
+        let exact = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(220.0, 230.0));
+        assert_eq!(collect(exact, 60.0), cell_rects(exact, 60.0));
+        let remainder = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(130.0, 30.0));
+        assert_eq!(collect(remainder, 60.0), cell_rects(remainder, 60.0));
+        let narrow = Rect::from_min_max(Pos2::new(10.0, 5.0), Pos2::new(40.0, 35.0));
+        assert_eq!(
+            collect(narrow, THUMB_CELL_WIDTH_PX),
+            cell_rects(narrow, THUMB_CELL_WIDTH_PX)
+        );
+        // Bad cell widths and degenerate rects: zero callbacks.
+        for bad_width in [0.0, -60.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(collect(exact, bad_width), cell_rects(exact, bad_width));
+        }
+        let flat = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(120.0, 0.0));
+        assert_eq!(collect(flat, 60.0), cell_rects(flat, 60.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(120.0, 30.0));
+        assert_eq!(collect(nan_rect, 60.0), cell_rects(nan_rect, 60.0));
+        // Cap without allocating the vec: exactly MAX_THUMB_CELLS callbacks
+        // on a huge rect at a tiny cell width.
+        let huge = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200_000.0, 30.0));
+        let mut count = 0usize;
+        for_each_cell_rect(huge, 1.0, |_cell_rect| count += 1);
+        assert_eq!(count, MAX_THUMB_CELLS);
+    }
+
+    #[test]
     fn split_duplicate_and_freeze_preserve_thumb() {
         let thumb = TextureId::Managed(3);
         // Split: both pieces keep the id (like peaks).
@@ -6493,6 +6618,44 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // T960/T818 (mirrors `shapes.rs` T854): `len()` is a byte
+        // count, so these are all exactly 6 bytes after the `#`
+        // strip (`#€€` included: `trim_start_matches('#')` strips
+        // it) and passed the old len-only guard — for all but
+        // `"ééé"` the char boundaries do not fall at 2/4, so
+        // slicing `[0..2]` / `[2..4]` / `[4..6]` panicked
+        // (`"ééé"` is boundary-aligned and merely failed the
+        // radix parse). Reachable unsanitized from a project
+        // file via `markers.rs` `color` (see `marker_paint_color`).
+        for bad in ["€€", "😀ab", "a€bc", "1€ab", "#€€", "ééé"] {
+            assert_eq!(
+                bad.trim_start_matches('#').len(),
+                6,
+                "{bad:?} is 6 bytes"
+            );
+            assert_eq!(parse_marker_hex_color(bad), None, "{bad:?}");
+            assert_eq!(
+                marker_paint_color(&marker(0.0, "x", bad)),
+                DEFAULT_MARKER_PAINT_COLOR,
+                "{bad:?}"
+            );
+        }
+        // Mixed string with a byte length other than 6 (8 bytes
+        // here): already caught by the len guard.
+        assert_eq!(parse_marker_hex_color("12€456"), None);
+        assert_eq!(
+            marker_paint_color(&marker(0.0, "x", "12€456")),
+            DEFAULT_MARKER_PAINT_COLOR
+        );
+        // Valid six-digit colours are unchanged.
+        assert_eq!(
+            parse_marker_hex_color("#3b82f6"),
+            Some(Color32::from_rgb(0x3b, 0x82, 0xf6))
+        );
+        assert_eq!(
+            marker_paint_color(&marker(0.0, "x", "#3b82f6")),
+            Color32::from_rgb(0x3b, 0x82, 0xf6)
+        );
     }
 
     #[test]
@@ -6573,6 +6736,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn for_each_keyframe_diamond_matches_keyframe_diamond_points() {
+        let collect = |rect: Rect, duration: f32, secs: &[f32], half: f32| {
+            let mut diamonds = Vec::new();
+            for_each_keyframe_diamond(rect, duration, secs, half, |diamond| {
+                diamonds.push(diamond);
+            });
+            diamonds
+        };
+        let rect = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 40.0));
+        // Normal (inclusive endpoints) and unsorted-with-duplicates inputs.
+        assert_eq!(
+            collect(rect, 4.0, &[0.0, 1.0, 2.0, 4.0], KEYFRAME_DIAMOND_HALF_SIZE_PX),
+            keyframe_diamond_points(rect, 4.0, &[0.0, 1.0, 2.0, 4.0], KEYFRAME_DIAMOND_HALF_SIZE_PX)
+        );
+        assert_eq!(
+            collect(rect, 4.0, &[2.0, 0.0, 2.0], 4.0),
+            keyframe_diamond_points(rect, 4.0, &[2.0, 0.0, 2.0], 4.0)
+        );
+        // Out-of-range / non-finite times are skipped identically.
+        let mixed = [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 4.1, 1.0];
+        assert_eq!(
+            collect(rect, 4.0, &mixed, 4.0),
+            keyframe_diamond_points(rect, 4.0, &mixed, 4.0)
+        );
+        assert_eq!(collect(rect, 4.0, &[], 4.0), keyframe_diamond_points(rect, 4.0, &[], 4.0));
+        // Bad durations, half-sizes and degenerate rects: zero callbacks.
+        for bad_duration in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                collect(rect, bad_duration, &[1.0], 4.0),
+                keyframe_diamond_points(rect, bad_duration, &[1.0], 4.0)
+            );
+        }
+        for bad_half in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                collect(rect, 4.0, &[1.0], bad_half),
+                keyframe_diamond_points(rect, 4.0, &[1.0], bad_half)
+            );
+        }
+        let flat = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(200.0, 0.0));
+        let skinny = Rect::from_min_size(Pos2::new(100.0, 10.0), Vec2::new(0.0, 30.0));
+        let inverted = Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(100.0, 10.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 10.0), Pos2::new(300.0, 40.0));
+        for bad_rect in [flat, skinny, inverted, nan_rect] {
+            assert_eq!(
+                collect(bad_rect, 4.0, &[1.0], 4.0),
+                keyframe_diamond_points(bad_rect, 4.0, &[1.0], 4.0)
+            );
+        }
+    }
+
     // -- linked selection (T615) ---------------------------------------------
 
     #[test]
@@ -6622,17 +6836,31 @@ mod tests {
         assert_eq!(rated("c", 1.0).speed_badge(), None);
         assert_eq!(clip(0, 0.0, 2.0).speed_badge(), None);
         // Badge-only text when the label is empty.
-        assert_eq!(rated("", 2.0).display_label(), "×2.0");
-        assert_eq!(rated("", 0.5).display_label(), "×0.5");
+        assert_eq!(rated("", 2.0).display_label().as_str(), "×2.0");
+        assert_eq!(rated("", 0.5).display_label().as_str(), "×0.5");
         // Label plus badge; plain label (or empty) at normal speed.
-        assert_eq!(rated("Intro", 2.0).display_label(), "Intro ×2.0");
-        assert_eq!(rated("Intro", 1.0).display_label(), "Intro");
-        assert_eq!(rated("", 1.0).display_label(), "");
+        assert_eq!(rated("Intro", 2.0).display_label().as_str(), "Intro ×2.0");
+        assert_eq!(rated("Intro", 1.0).display_label().as_str(), "Intro");
+        assert_eq!(rated("", 1.0).display_label().as_str(), "");
         // A rate written straight into the pub field is sanitized on read.
         let mut direct = clip(0, 0.0, 2.0);
         direct.speed_rate = 2.0;
         assert_eq!(direct.speed_badge().as_deref(), Some("×2.0"));
-        assert_eq!(direct.display_label(), "clip ×2.0");
+        assert_eq!(direct.display_label().as_str(), "clip ×2.0");
+    }
+
+    #[test]
+    fn display_label_borrows_label_at_normal_rate() {
+        // Zero-alloc hot path: at normal rate the label is borrowed,
+        // not cloned; a rated clip owns its badge text.
+        let plain = TimelineClip::new(0, 0.0, 2.0, "Intro", Color32::BLACK);
+        assert!(matches!(plain.display_label(), Cow::Borrowed(s) if s == "Intro"));
+        let rated_clip =
+            TimelineClip::new(0, 0.0, 2.0, "Intro", Color32::BLACK).with_speed_rate(2.0);
+        assert!(matches!(rated_clip.display_label(), Cow::Owned(s) if s == "Intro ×2.0"));
+        let badge_only =
+            TimelineClip::new(0, 0.0, 2.0, "", Color32::BLACK).with_speed_rate(2.0);
+        assert!(matches!(badge_only.display_label(), Cow::Owned(s) if s == "×2.0"));
     }
 
     // -- track headers (T616) -------------------------------------------------
@@ -6919,7 +7147,15 @@ mod tests {
         // Invalid fps falls back to 30 fps for the plain (frame) row,
         // including absurd finite rates whose 1/fps would overflow or
         // underflow f32; the Shift row never reads fps.
-        for bad_fps in [0.0, -24.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e308, 1e-300] {
+        for bad_fps in [
+            0.0,
+            -24.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e308,
+            1e-300,
+        ] {
             assert_delta(
                 delta(false, true, false, false, false, bad_fps),
                 1.0 / 30.0,
@@ -6944,10 +7180,7 @@ mod tests {
         }
 
         // Overflow caps at f32::MAX instead of becoming infinite.
-        assert_eq!(
-            nudged_start_sec(f32::MAX, f32::MAX),
-            Some(f32::MAX)
-        );
+        assert_eq!(nudged_start_sec(f32::MAX, f32::MAX), Some(f32::MAX));
 
         // Equivalence with the delegated-to ops on sanitized starts:
         // the outcome helper's mirrored clamp must not drift from
@@ -6988,11 +7221,7 @@ mod tests {
         state.selected = Some(99);
         assert!(!nudge_selected_by_keyboard(&mut state, &mut clips, 1.0));
         state.selected = Some(0);
-        assert!(!nudge_selected_by_keyboard(
-            &mut state,
-            &mut clips,
-            f32::INFINITY
-        ));
+        assert!(!nudge_selected_by_keyboard(&mut state, &mut clips, f32::INFINITY));
         assert_eq!(clips, before);
 
         // Zero delta on a valid index is the ops' true no-op (contrast

@@ -30,7 +30,11 @@
 //!   [`validate_project_path`]) reporting structural problems as
 //!   errors and recoverable oddities as warnings in a
 //!   [`ProjectValidation`] report; inspecting a project never
-//!   modifies it.
+//!   modifies it. The validated save wrappers
+//!   ([`save_project_model_validated`] /
+//!   [`save_project_as_validated`]) run that validation first and
+//!   refuse to write at all when it reports errors (warnings alone
+//!   never block a save).
 //!
 //! # Threading caveat (blocking dialogs)
 //!
@@ -71,7 +75,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,6 +93,13 @@ pub const PROJECT_FILTER_NAME: &str = "OpenReel Project";
 /// bare file name). Same set the rest of the app accepts: `.oreel`,
 /// `.openreel`, `.json`.
 pub const PROJECT_EXTENSIONS: &[&str] = &["oreel", "openreel", "json"];
+
+/// Maximum project-file size read by [`load_project`] /
+/// [`load_project_model`] (256 MiB, R1 of `JSON-LIMITS-AUDIT.md`).
+/// Compat fixtures are 9--52 KB and real keyframe/waveform-heavy
+/// projects are tens of MB at most, so this is >10x headroom while
+/// keeping a crafted file's parse amplification bounded.
+pub const MAX_PROJECT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default file name offered by [`save_project_dialog`] when the caller
 /// passes an empty name.
@@ -253,6 +264,32 @@ fn ensure_project_extension(path: &Path) -> PathBuf {
     }
 }
 
+/// Read the whole file at `path`, refusing files larger than `cap`
+/// bytes (R1 of `JSON-LIMITS-AUDIT.md`).
+///
+/// Reads via `File::open` + `Read::take(cap + 1)`, so at most
+/// `cap + 1` bytes are ever read even if the file grows between any
+/// metadata check and the read (TOCTOU-safe; the `+1` distinguishes
+/// "exactly `cap`" from "over `cap`"). A file over `cap` fails with
+/// [`ProjectIoError::Io`] wrapping an [`io::ErrorKind::InvalidData`]
+/// error (`"project file exceeds 256 MiB limit: <path>"` at the
+/// production cap, [`MAX_PROJECT_FILE_BYTES`]); other open/read
+/// failures map to [`ProjectIoError::Io`] as usual.
+pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(ProjectIoError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("project file exceeds 256 MiB limit: {}", path.display()),
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Load and parse the project file at `path` (any of the accepted project
 /// extensions; content is parsed as JSON regardless of extension).
 ///
@@ -263,9 +300,19 @@ fn ensure_project_extension(path: &Path) -> PathBuf {
 /// Only the typed loader ([`load_project_model`]) enforces the
 /// current schema version, because it must interpret the document
 /// as the current typed model.
+///
+/// The read is capped at [`MAX_PROJECT_FILE_BYTES`] via
+/// [`read_capped`]; a larger file fails with [`ProjectIoError::Io`]
+/// (`InvalidData`) before any parsing.
 pub fn load_project(path: impl AsRef<Path>) -> Result<ProjectModel> {
     let path = path.as_ref().to_path_buf();
-    let text = fs::read_to_string(&path)?;
+    // Capped read (R1), then UTF-8 decoding with the same semantics
+    // `fs::read_to_string` had: invalid UTF-8 is an `Io` error with
+    // kind `InvalidData`, not a JSON error.
+    let bytes = read_capped(&path, MAX_PROJECT_FILE_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|err| {
+        ProjectIoError::Io(io::Error::new(io::ErrorKind::InvalidData, err))
+    })?;
     let value: Value = serde_json::from_str(&text)?;
     Ok(ProjectModel::from_value(path, value))
 }
@@ -397,14 +444,18 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
 }
 
 /// Load the project file at `path` as a typed
-/// [`model::ProjectFile`]: the file bytes are parsed with
-/// `serde_json::from_slice`. Files holding a bare `model::Project`
-/// document (no `{version, project}` envelope) are accepted too and
-/// wrapped in a fresh envelope at [`model::SCHEMA_VERSION`]. Filesystem
-/// failures map to [`ProjectIoError::Io`]; when neither shape parses,
-/// the envelope parse error is returned as [`ProjectIoError::Json`]
-/// (the envelope is the primary on-disk format, so its diagnostic is
-/// the more useful one).
+/// [`model::ProjectFile`]: the read is capped at
+/// [`MAX_PROJECT_FILE_BYTES`] via [`read_capped`], envelope documents
+/// are typed-parsed from the already-parsed gate `Value` with
+/// `serde_json::from_value`, and the bare path below parses the
+/// bytes directly with `serde_json::from_slice`. Files holding a
+/// bare `model::Project` document (no `{version, project}` envelope)
+/// are accepted too and wrapped in a fresh envelope at
+/// [`model::SCHEMA_VERSION`]. Filesystem failures map to
+/// [`ProjectIoError::Io`]; when neither shape parses, the envelope
+/// parse error is returned as [`ProjectIoError::Json`] (the envelope
+/// is the primary on-disk format, so its diagnostic is the more
+/// useful one).
 ///
 /// Envelope documents — detected exactly as `project_root` detects
 /// them (no top-level `mediaLibrary`, and a top-level `"project"`
@@ -421,18 +472,30 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
 /// parse exactly as before. The raw loader ([`load_project`]) is
 /// not gated; see its docs for why.
 pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> {
-    let bytes = fs::read(path)?;
+    let bytes = read_capped(path.as_ref(), MAX_PROJECT_FILE_BYTES)?;
+
+    let wrap_bare = |project: model::Project| model::ProjectFile {
+        version: model::SCHEMA_VERSION.to_owned(),
+        minimum_reader_version: None,
+        capabilities: None,
+        project,
+        extra: BTreeMap::new(),
+    };
 
     // Schema gate (envelopes only; see above). Detection copies
     // `project_root`'s envelope test exactly (lines above): no
     // top-level `mediaLibrary`, and `"project"` present as an
     // object. A rejection stops the load here (no bare-`Project`
     // fallback, whose error would hide the version diagnostic); a
-    // pass re-serializes the gated value (currently always the
-    // input unchanged) so the typed parse below sees exactly what
-    // the gate approved. Non-JSON and bare documents fall through
-    // untouched.
-    let gated_bytes = match serde_json::from_slice::<Value>(&bytes) {
+    // pass (currently always the input unchanged) is typed-parsed
+    // straight from the gated `Value` via `from_value` (R2) — the
+    // same `Value` the gate approved, with no `to_vec` +
+    // `from_slice` round-trip and no second parse of the bytes.
+    // A `from_value` failure keeps the old fallback shape: try the
+    // bare `Project` parse on the original bytes, else return the
+    // envelope error as `Json`. Non-JSON and bare documents fall
+    // through to the unchanged byte path below.
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(value)
             if value.get("mediaLibrary").is_none()
                 && value.get("project").is_some_and(Value::is_object) =>
@@ -441,21 +504,20 @@ pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> 
             let value = model::ensure_current_schema(value).map_err(|err| {
                 ProjectIoError::Json(serde_json::Error::custom(err))
             })?;
-            Some(serde_json::to_vec(&value)?)
+            return match serde_json::from_value::<model::ProjectFile>(value) {
+                Ok(file) => Ok(file),
+                Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
+                    Ok(project) => Ok(wrap_bare(project)),
+                    Err(_) => Err(envelope_err.into()),
+                },
+            };
         }
-        _ => None,
-    };
-    let bytes = gated_bytes.unwrap_or(bytes);
+        _ => {}
+    }
     match serde_json::from_slice::<model::ProjectFile>(&bytes) {
         Ok(file) => Ok(file),
         Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
-            Ok(project) => Ok(model::ProjectFile {
-                version: model::SCHEMA_VERSION.to_owned(),
-                minimum_reader_version: None,
-                capabilities: None,
-                project,
-                extra: BTreeMap::new(),
-            }),
+            Ok(project) => Ok(wrap_bare(project)),
             Err(_) => Err(envelope_err.into()),
         },
     }
@@ -761,6 +823,78 @@ pub fn validate_project_file(file: &model::ProjectFile) -> ProjectValidation {
 pub fn validate_project_path(path: &Path) -> std::result::Result<ProjectValidation, String> {
     let file = load_project_file(path)?;
     Ok(validate_project_file(&file))
+}
+
+/// The single `Err` message for a failed validation: the first error,
+/// plus `(+N more)` when further errors were found. `None` when the
+/// report has no errors (warnings alone never fail a save).
+fn project_validation_failure(validation: &ProjectValidation) -> Option<String> {
+    let first = validation.errors.first()?;
+    let extra = validation.errors.len() - 1;
+    if extra > 0 {
+        Some(format!("project validation failed: {first} (+{extra} more)"))
+    } else {
+        Some(format!("project validation failed: {first}"))
+    }
+}
+
+/// Save `file` to `path` only if it passes [`validate_project_file`]
+/// with no errors.
+///
+/// Validation runs first, before any filesystem access for writing:
+/// when the report's errors are non-empty this returns
+/// `Err("project validation failed: {first error} (+N more)")` (the
+/// `(+N more)` suffix appears only when there are further errors)
+/// **without writing anything** — no file is created at `path`, an
+/// existing file at `path` is left untouched (content and mtime
+/// preserved, and no rolling `.bak`/temp files are produced), and the
+/// underlying atomic save is never entered.
+///
+/// Warnings do **not** block the save: a project whose validation has
+/// only warnings (e.g. clips overlapping on the same track, or a
+/// `timeline.duration` shorter than the latest clip end) is written
+/// exactly as a clean project is; the warnings are simply not
+/// surfaced by this `String`-error wrapper. Callers that need them
+/// should call [`validate_project_file`] themselves.
+///
+/// When validation passes (warnings allowed), this delegates to
+/// [`save_project_model`], mapping any filesystem/serialization
+/// failure through [`ProjectIoError`]'s `Display` into the `Err`
+/// string.
+pub fn save_project_model_validated(
+    path: &Path,
+    file: &model::ProjectFile,
+) -> std::result::Result<(), String> {
+    if let Some(message) = project_validation_failure(&validate_project_file(file)) {
+        return Err(message);
+    }
+    save_project_model(path, file).map_err(|err| err.to_string())
+}
+
+/// Save-As form of [`save_project_model_validated`]: save `file` to
+/// `path`, returning the path written, only if it passes
+/// [`validate_project_file`] with no errors.
+///
+/// Mirrors [`save_project_as`]'s argument order and return value
+/// (`(file, path) -> Result<PathBuf, String>`) as a drop-in validated
+/// replacement for it (which in turn delegates to
+/// [`save_project_model`] / [`save_project`]'s atomic write/rename,
+/// including the rolling `.bak` on overwrite). Validation runs
+/// first, before any filesystem access for writing: on errors it
+/// returns the same
+/// `Err("project validation failed: {first error} (+N more)")` as
+/// [`save_project_model_validated`] **without writing** (no file
+/// created, an existing file at `path` untouched, no `.bak`/temp
+/// litter). Warnings alone do not block the save (see
+/// [`save_project_model_validated`]).
+pub fn save_project_as_validated(
+    file: &model::ProjectFile,
+    path: &Path,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(message) = project_validation_failure(&validate_project_file(file)) {
+        return Err(message);
+    }
+    save_project_as(file, path)
 }
 
 /// Canonical autosave sibling path for `project_path`:
@@ -1125,6 +1259,60 @@ mod tests {
             std::process::id()
         ));
         assert!(load_project(&path).is_err());
+    }
+
+    #[test]
+    fn read_capped_accepts_exact_cap_and_rejects_over_cap() {
+        // T963/R1: `read_capped` is tested directly with a small cap
+        // (an integration oversize test would need a >256 MiB file).
+        assert_eq!(MAX_PROJECT_FILE_BYTES, 256 * 1024 * 1024);
+        let dir = temp_test_dir("t963-read-capped");
+        let path = dir.join("capped.bin");
+        fs::write(&path, b"123456789").unwrap(); // 9 bytes
+
+        // Exactly at the cap and under it: Ok, bytes unchanged.
+        assert_eq!(read_capped(&path, 9).unwrap(), b"123456789".to_vec());
+        assert_eq!(read_capped(&path, 100).unwrap(), b"123456789".to_vec());
+
+        // Over the cap: `Io(InvalidData)` naming the limit and path.
+        let err = read_capped(&path, 8).unwrap_err();
+        match &err {
+            ProjectIoError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("over-cap read must be ProjectIoError::Io, got: {other:?}"),
+        }
+        let message = err.to_string();
+        assert!(
+            message.contains("project file exceeds 256 MiB limit:")
+                && message.contains(&path.display().to_string()),
+            "unexpected over-cap error: {message}"
+        );
+
+        // Missing file is still a plain `Io` error.
+        assert!(matches!(
+            read_capped(&dir.join("missing.bin"), 8),
+            Err(ProjectIoError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_invalid_utf8_stays_io_error_not_json() {
+        // T963: `load_project` went `read_to_string` -> capped bytes
+        // + `String::from_utf8`; invalid UTF-8 must keep the old
+        // `read_to_string` class (`Io`/`InvalidData`), not `Json`.
+        let dir = temp_test_dir("t963-invalid-utf8");
+        let path = dir.join("bad-utf8.oreel");
+        fs::write(&path, [0xff_u8, 0xfe, 0x7b]).unwrap();
+        match load_project(&path) {
+            Err(ProjectIoError::Io(io_err)) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("invalid UTF-8 must be ProjectIoError::Io, got: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1947,6 +2135,156 @@ mod tests {
         let bad_path = dir.join("bad.oreel");
         fs::write(&bad_path, b"not json").unwrap();
         assert!(validate_project_path(&bad_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- save_*_validated (T991) ---
+
+    #[test]
+    fn save_validated_rejects_invalid_file_and_creates_no_file() {
+        let dir = temp_test_dir("t991-validated-no-file");
+        let path = dir.join("invalid.oreel");
+
+        // Width 0 (mutated default) is a single validation error.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.settings.width = 0;
+        let err = save_project_model_validated(&path, &file).unwrap_err();
+        assert!(
+            err.starts_with("project validation failed:"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("settings.width") && err.contains("got 0"),
+            "error must name the first validation failure: {err}"
+        );
+        assert!(
+            !err.contains("more"),
+            "a single error claims no further errors: {err}"
+        );
+        assert!(!path.exists(), "rejected save must not create the file");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "rejected save must leave no temp/backup litter"
+        );
+
+        // The Save-As validated wrapper rejects identically, also
+        // without creating anything.
+        let err_as = save_project_as_validated(&file, &path).unwrap_err();
+        assert_eq!(err_as, err);
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_validated_rejected_overwrite_preserves_existing_file_and_mtime() {
+        let dir = temp_test_dir("t991-validated-preserve");
+        let path = dir.join("movie.oreel");
+
+        // Seed a valid file with the validated save itself.
+        let file = default_project_file(NewProjectSpec::horizontal());
+        save_project_model_validated(&path, &file).unwrap();
+        let bytes_before = fs::read(&path).unwrap();
+        let mtime_before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            !backup_path_for(&path).exists(),
+            "first save creates no rolling backup"
+        );
+
+        // Two errors (width, then height): the message carries the
+        // first and counts the rest.
+        let mut invalid = default_project_file(NewProjectSpec::horizontal());
+        invalid.project.settings.width = 0;
+        invalid.project.settings.height = 0;
+        let err = save_project_model_validated(&path, &invalid).unwrap_err();
+        assert!(
+            err.starts_with("project validation failed: ") && err.contains("settings.width"),
+            "first error must be reported: {err}"
+        );
+        assert!(
+            err.contains("(+1 more)"),
+            "second error must be counted: {err}"
+        );
+
+        // Existing file untouched: byte-identical content, same mtime,
+        // and no rolling backup from the rejected overwrite.
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            mtime_before,
+            "rejected overwrite must not touch mtime"
+        );
+        assert!(
+            !backup_path_for(&path).exists(),
+            "rejected save must not create a rolling backup"
+        );
+        assert_eq!(load_project_model(&path).unwrap(), file);
+
+        // Same preservation through the Save-As validated wrapper.
+        let err_as = save_project_as_validated(&invalid, &path).unwrap_err();
+        assert_eq!(err_as, err);
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime_before);
+        assert!(!backup_path_for(&path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_validated_valid_file_round_trips() {
+        let dir = temp_test_dir("t991-validated-roundtrip");
+
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.name = "Validated Sample".to_string();
+
+        // Validated typed save -> typed load round-trips exactly.
+        let path = dir.join("valid.oreel");
+        save_project_model_validated(&path, &file).unwrap();
+        assert_eq!(load_project_model(&path).unwrap(), file);
+
+        // Validated Save-As returns the written path and round-trips
+        // through both loaders.
+        let as_path = dir.join("valid-as.oreel");
+        assert_eq!(save_project_as_validated(&file, &as_path).unwrap(), as_path);
+        assert_eq!(load_project_model(&as_path).unwrap(), file);
+        assert_eq!(load_project_file(&as_path).unwrap(), file);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_validated_allows_warnings_only_overlap() {
+        let dir = temp_test_dir("t991-validated-warnings-ok");
+
+        // Overlapping clips on one track: warning only, no errors.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        push_validation_media(&mut file, "media-1");
+        push_validation_clip(&mut file, 0, "clip-a", "media-1", 0.0, 5.0);
+        push_validation_clip(&mut file, 0, "clip-b", "media-1", 3.0, 5.0);
+        let validation = validate_project_file(&file);
+        assert!(
+            validation.errors.is_empty(),
+            "fixture must be warnings-only: {:?}",
+            validation.errors
+        );
+        assert!(
+            validation_has(&validation.warnings, &["overlaps", "clip-a", "clip-b"]),
+            "fixture must carry the overlap warning: {:?}",
+            validation.warnings
+        );
+
+        // Warnings do not block either validated save, and the saved
+        // project round-trips exactly.
+        let path = dir.join("overlap.oreel");
+        save_project_model_validated(&path, &file).unwrap();
+        assert_eq!(load_project_model(&path).unwrap(), file);
+
+        let as_path = dir.join("overlap-as.oreel");
+        assert_eq!(save_project_as_validated(&file, &as_path).unwrap(), as_path);
+        assert_eq!(load_project_model(&as_path).unwrap(), file);
 
         let _ = fs::remove_dir_all(&dir);
     }

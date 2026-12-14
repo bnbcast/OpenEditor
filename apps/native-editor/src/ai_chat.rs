@@ -40,13 +40,19 @@
 //! [`AiBackend`] into the state's messages — text chunks are buffered
 //! and finalized as one assistant message on success; failures are
 //! recorded as a local error message (mid-stream) or in the state's
-//! `ai_error` field (before any text). The panel's Send button and
-//! starter chips are deliberately unchanged and still use
-//! [`ChatState::send`]'s local-error/not-wired-placeholder path until
-//! the integrator wires a real backend into the panel: they must then
-//! append the user turn (without the placeholder) and call `run_reply`
-//! with an `AiBackend` built from the `ai_settings` provider/model/
-//! API-key settings — the HTTP client/crate choice is the integrator's
+//! `ai_error` field (before any text). [`send_with_backend`] is the
+//! composed seam for the integrator who constructs a backend: it
+//! applies a staged last-user edit or appends the trimmed user turn
+//! itself (never [`ChatState::send`]'s placeholder/local-error reply),
+//! clears the draft, then calls `run_reply` and propagates its
+//! result. The panel's Send button and starter chips are deliberately
+//! unchanged and still use [`ChatState::send`]'s
+//! local-error/not-wired-placeholder path until the integrator wires
+//! a real backend into the panel (no backend instance is stored in
+//! `ChatState`, so the render fn cannot call the seam yet): the
+//! integrator must then rewire Send to `send_with_backend` with an
+//! `AiBackend` built from the `ai_settings` provider/model/API-key
+//! settings — the HTTP client/crate choice is the integrator's
 //! (this module has none, performs no network I/O itself, and adds no
 //! dependencies). [`NotWiredAiBackend`] is the honest placeholder
 //! backend until then.
@@ -356,6 +362,20 @@ impl ChatState {
             self.messages.push(ChatMsg::error(MISSING_API_KEY_MESSAGE));
         }
         true
+    }
+
+    /// Method form of [`can_send_with_backend`]: whether the draft
+    /// can be sent via [`send_with_backend`] (trimmed draft non-blank).
+    pub fn can_send_with_backend(&self) -> bool {
+        can_send_with_backend(self)
+    }
+
+    /// Method form of [`send_with_backend`] (see it for the
+    /// blank-draft, staged-edit, and backend-error semantics). The
+    /// panel's Send button deliberately does not call this yet — it
+    /// has no backend instance to pass.
+    pub fn send_with_backend(&mut self, backend: &dyn AiBackend) -> Result<(), AiError> {
+        send_with_backend(self, backend)
     }
 
     /// Fill the draft with chip `index` from [`CHAT_STARTER_PROMPTS`]
@@ -855,6 +875,75 @@ pub fn run_reply(state: &mut AiChatState, backend: &dyn AiBackend) -> Result<(),
     }
 }
 
+/// Whether `state` can be sent through [`send_with_backend`]: the
+/// `draft` trimmed is non-empty. Deliberately the same predicate as
+/// [`ChatState::can_send`] — not gated on `api_key_set` (the backend
+/// the integrator hands in owns the connection; [`NotWiredAiBackend`]
+/// fails honestly) nor on the `editing_last_user` staging flag.
+/// Note a non-blank draft staged for editing a conversation with no
+/// user message still satisfies this, while [`send_with_backend`]
+/// then returns the "nothing to send" error.
+pub fn can_send_with_backend(state: &ChatState) -> bool {
+    !state.draft.trim().is_empty()
+}
+
+/// Send `state`'s draft through `backend` and stream its reply: the
+/// composition the integrator uses once a real [`AiBackend`] is
+/// constructed (e.g. from `ai_settings` in `app.rs`). Additive seam
+/// only — the panel's Send button does **not** call this yet (no
+/// backend instance is stored in [`ChatState`], so the render fn
+/// cannot) and keeps [`ChatState::send`]'s placeholder/local-error
+/// path until the integrator rewires it.
+///
+/// Steps, in order:
+///
+/// 1. Blank draft (empty/whitespace after trimming): returns
+///    `Err(AiError::Transport("empty message"))` and changes nothing
+///    — no message appended, `draft` (including a staged edit) and
+///    the `editing_last_user` flag left untouched for correction,
+///    and `backend` is not called.
+/// 2. Staging (`state.editing_last_user`): applies
+///    [`edit_last_user_message`] with the draft first, replacing the
+///    last user turn and truncating its tail. Since the draft is
+///    known non-blank here, that op can only refuse when there is no
+///    user message to edit; then nothing is appended or changed and
+///    `Err(AiError::Transport("nothing to send"))` is returned
+///    (draft + staging flag preserved). On success the draft is
+///    cleared and the staging flag cleared (the edit op already
+///    clears the flag; re-asserted here).
+/// 3. Otherwise appends the user turn exactly as the user-append
+///    part of [`ChatState::send`]/[`ChatState::send_text`] does
+///    (trimmed text, draft consumed) — but *without* their
+///    placeholder or missing-key error reply, and without consulting
+///    `api_key_set` (the backend owns the connection). This function
+///    does not call `send()`.
+/// 4. Calls [`run_reply`] and propagates its result, so a backend
+///    failure before any text lands in `state.ai_error` (the user
+///    turn — or edited turn — is kept and the draft stays cleared);
+///    a mid-stream failure appends an error message instead (see
+///    [`run_reply`]). Success appends the one assistant reply.
+pub fn send_with_backend(state: &mut ChatState, backend: &dyn AiBackend) -> Result<(), AiError> {
+    if state.draft.trim().is_empty() {
+        return Err(AiError::Transport("empty message".to_string()));
+    }
+    if state.editing_last_user {
+        let staged = state.draft.clone();
+        if !edit_last_user_message(state, &staged) {
+            return Err(AiError::Transport("nothing to send".to_string()));
+        }
+        state.draft.clear();
+        state.editing_last_user = false;
+    } else {
+        // Only the user-append part of `send()`/`send_text()`
+        // (trimmed turn, draft consumed) — no placeholder reply.
+        let text = std::mem::take(&mut state.draft);
+        state
+            .messages
+            .push(ChatMsg::user(text.trim().to_string()));
+    }
+    run_reply(state, backend)
+}
+
 // ---------------------------------------------------------------------------
 // Panel UI
 // ---------------------------------------------------------------------------
@@ -872,9 +961,13 @@ pub fn run_reply(state: &mut AiChatState, backend: &dyn AiBackend) -> Result<(),
 /// labelled "Save edit", with a "Cancel edit" escape), and a
 /// trailing assistant reply carries a `Regenerate` button
 /// (truncation via `regenerate_last_reply`). Neither button calls a
-/// backend — the panel has no `AiBackend` wired yet, so once the
-/// integrator wires one, the panel must follow a saved edit /
-/// regenerate with `run_reply` (see those ops for the pairing).
+/// backend — the panel has no `AiBackend` wired yet (none is stored
+/// in `ChatState`), so the Send/Save-edit button likewise keeps the
+/// legacy `send()`/edit-only path below rather than
+/// [`send_with_backend`]: that seam is for the `app.rs` integrator
+/// who constructs the backend and can then rewire panel Send to it.
+/// Until then a wired panel must follow a saved edit / regenerate
+/// with `run_reply` (see those ops for the pairing).
 ///
 /// Clicks discovered while rendering are applied to `state` after the
 /// widgets that produced them, so borrows never overlap.
@@ -1028,6 +1121,10 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         state.draft.clear();
     }
     if send_requested {
+        // Deliberately the legacy `send()`/edit-only path: no
+        // `AiBackend` is stored in `state` yet, so this cannot call
+        // `send_with_backend`. The integrator who constructs a
+        // backend (in `app.rs`) rewires this branch to it.
         if state.editing_last_user {
             // The pure op deliberately leaves the draft alone, so
             // the panel (borrowing it as the edit buffer) clears
@@ -1662,6 +1759,224 @@ mod tests {
         state.new_chat();
         assert_eq!(state.ai_error, None);
         assert!(state.messages.is_empty());
+    }
+
+    // -- send_with_backend / can_send_with_backend (T997 seam)--------------
+
+    #[test]
+    fn send_with_backend_happy_path_appends_user_once_and_assistant_reply() {
+        let mut state = configured();
+        state.draft = "  add a title card  ".to_string();
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("Title ".to_string()),
+            AiChunk::Text("added".to_string()),
+            AiChunk::Done,
+        ]);
+
+        assert_eq!(send_with_backend(&mut state, &backend), Ok(()));
+
+        // Trimmed user turn appended exactly once, no placeholder or
+        // missing-key reply from the legacy `send()` path.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("add a title card"),
+                ChatMsg::assistant("Title added"),
+            ]
+        );
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|m| m.is_user() && m.text == "add a title card")
+                .count(),
+            1,
+            "user turn must be appended once: {:?}",
+            state.messages
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|m| m.text != NOT_WIRED_MESSAGE && !m.is_error()),
+            "no legacy placeholder/error reply: {:?}",
+            state.messages
+        );
+        assert_eq!(state.draft, "", "draft cleared on send");
+        assert!(!state.editing_last_user);
+        assert_eq!(state.ai_error, None);
+        // The user turn was appended before `run_reply` snapshotted
+        // its history, and the pending reply is not in that snapshot.
+        assert_eq!(
+            backend.seen_history(),
+            vec![ChatMsg::user("add a title card")]
+        );
+    }
+
+    #[test]
+    fn send_with_backend_edit_staging_sends_edited_text_and_truncates_tail() {
+        let mut state = state_with(vec![
+            ChatMsg::user("first"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::user("old ask"),
+            ChatMsg::assistant("stale answer"),
+            ChatMsg::error("stale error"),
+        ]);
+        state.draft = "  revised ask  ".to_string();
+        state.editing_last_user = true;
+        let backend = FakeBackend::ok(vec![
+            AiChunk::Text("fresh".to_string()),
+            AiChunk::Done,
+        ]);
+
+        // Method form delegates to the free function.
+        assert_eq!(state.send_with_backend(&backend), Ok(()));
+
+        // Edited (trimmed) text replaces the last user turn — not
+        // appended as a new turn — and its whole tail is gone.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("first"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::user("revised ask"),
+                ChatMsg::assistant("fresh"),
+            ]
+        );
+        assert_eq!(state.draft, "", "draft cleared after staged edit");
+        assert!(!state.editing_last_user, "staging flag cleared");
+        assert_eq!(state.ai_error, None);
+        assert_eq!(
+            backend.seen_history(),
+            vec![
+                ChatMsg::user("first"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::user("revised ask"),
+            ],
+            "backend sees the edited turn, never the truncated tail"
+        );
+    }
+
+    #[test]
+    fn send_with_backend_blank_draft_errors_and_appends_nothing() {
+        for draft in ["", "   ", "\t\n"] {
+            let mut state =
+                state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("reply")]);
+            state.draft = draft.to_string();
+            state.ai_error = Some("keep error".to_string());
+            let before = state.clone();
+            let backend = FakeBackend::ok(vec![
+                AiChunk::Text("must not arrive".to_string()),
+                AiChunk::Done,
+            ]);
+
+            let error =
+                send_with_backend(&mut state, &backend).expect_err("blank draft must err");
+            assert_eq!(error, AiError::Transport("empty message".to_string()));
+            assert_eq!(error.code(), "transport");
+            assert_eq!(
+                state, before,
+                "blank draft {draft:?} must change nothing (incl. draft/ai_error)"
+            );
+            assert!(
+                backend.seen_history().is_empty(),
+                "backend must not be called for a blank draft"
+            );
+        }
+
+        // A blank *staged edit* likewise errors without touching the
+        // conversation, the draft, or the staging flag.
+        let mut state = state_with(vec![ChatMsg::user("hi"), ChatMsg::assistant("reply")]);
+        state.draft = "   ".to_string();
+        state.editing_last_user = true;
+        let before = state.clone();
+        let backend = FakeBackend::ok(vec![AiChunk::Text("nope".to_string())]);
+
+        let error = send_with_backend(&mut state, &backend).expect_err("blank edit must err");
+        assert_eq!(error, AiError::Transport("empty message".to_string()));
+        assert_eq!(state, before, "blank staged edit must change nothing");
+        assert!(state.editing_last_user);
+        assert!(backend.seen_history().is_empty());
+    }
+
+    #[test]
+    fn send_with_backend_backend_error_keeps_user_and_sets_ai_error() {
+        let mut state = configured();
+        state.draft = "do something".to_string();
+        // Failure before any text streams: `run_reply` semantics put
+        // the display text in `ai_error` and append no message.
+        let backend =
+            FakeBackend::failing(vec![], AiError::Transport("connection refused".to_string()));
+
+        let error = send_with_backend(&mut state, &backend).expect_err("backend must fail");
+        assert_eq!(error, AiError::Transport("connection refused".to_string()));
+        assert_eq!(error.code(), "transport");
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("do something")],
+            "user turn is kept despite the backend failure"
+        );
+        assert_eq!(state.ai_error, Some("connection refused".to_string()));
+        assert_eq!(state.draft, "", "draft stays cleared on backend error");
+        assert!(!state.editing_last_user);
+        assert_eq!(
+            backend.seen_history(),
+            vec![ChatMsg::user("do something")]
+        );
+    }
+
+    #[test]
+    fn send_with_backend_edit_staging_without_user_message_errors_nothing_to_send() {
+        // Non-blank draft, but no user turn exists for the staged
+        // edit to apply to: `edit_last_user_message` refuses, so the
+        // seam returns "nothing to send" and changes nothing.
+        let mut state = state_with(vec![ChatMsg::assistant("a"), ChatMsg::error("e")]);
+        state.draft = "revised".to_string();
+        state.editing_last_user = true;
+        let before = state.clone();
+        let backend = FakeBackend::ok(vec![AiChunk::Text("nope".to_string())]);
+
+        let error =
+            send_with_backend(&mut state, &backend).expect_err("edit without user must err");
+        assert_eq!(error, AiError::Transport("nothing to send".to_string()));
+        assert_eq!(error.code(), "transport");
+        assert_eq!(state, before, "refused edit must change nothing");
+        assert!(backend.seen_history().is_empty());
+    }
+
+    #[test]
+    fn can_send_with_backend_table_is_trimmed_draft_non_blank_only() {
+        let cases: [(&str, bool); 5] = [
+            ("", false),
+            ("   ", false),
+            ("\t\n", false),
+            ("x", true),
+            ("  x y  ", true),
+        ];
+        for (draft, expected) in cases {
+            // Neither the key flag nor the staging flag gates it:
+            // the predicate is exactly "trimmed draft non-blank"
+            // (same as `ChatState::can_send`).
+            for api_key_set in [false, true] {
+                for editing_last_user in [false, true] {
+                    let mut state =
+                        ChatState::with_connection("openai", "gpt-4o", api_key_set);
+                    state.draft = draft.to_string();
+                    state.editing_last_user = editing_last_user;
+                    let before = state.clone();
+
+                    assert_eq!(
+                        can_send_with_backend(&state),
+                        expected,
+                        "draft {draft:?} api_key_set={api_key_set} \
+                         editing_last_user={editing_last_user}"
+                    );
+                    assert_eq!(state.can_send_with_backend(), expected);
+                    assert_eq!(state.can_send(), expected);
+                    assert_eq!(state, before, "can_send_with_backend is pure");
+                }
+            }
+        }
     }
 
     // -- message ops: edit / regenerate / clear / counts --------------------

@@ -7,6 +7,7 @@
 //! ```text
 //! cargo run -p openreel-native-editor -- [--version | --help] [project-path]
 //! cargo run -p openreel-native-editor -- <media-path> <width> <height> [duration-sec] [fps]
+//! cargo run -p openreel-native-editor -- --preview <media-path> --width <n> --height <n> [--duration <s>] [--fps <f>]
 //! ```
 //!
 //! CLI seam (T797): `CliArgs` / `parse_cli_args` / `parse_cli_args_os` /
@@ -19,10 +20,16 @@
 //!
 //! The classifier (T896: `is_preview_invocation` /
 //! `classify_launch_mode` / `effective_project_path`) then
-//! disambiguates the two documented forms above, whose first
+//! disambiguates the documented forms above, whose first
 //! positional coincides: it is a preview media path only when a
 //! valid `<width> <height>` tail follows in the raw argv, and a
-//! project path otherwise.
+//! project path otherwise. T1009 adds the explicit long-flag
+//! preview form (`parse_preview_flags`): a `--preview` token
+//! anywhere after argv0 (and before a `--` separator) claims the
+//! launch first -- a valid flag form beats any positional form,
+//! while a missing/invalid flag form falls through to the
+//! untouched positional classifier (so a pure flag attempt lands
+//! in `Editor` mode, with a usage hint from `main`).
 //!
 //! With no (valid) preview-spike arguments the full editor starts on
 //! the welcome screen via the wgpu->glow fallback in `app.rs`.
@@ -148,7 +155,9 @@ pub enum CliLaunchMode {
     /// [duration-sec] [fps]` exactly as parsed by the original
     /// preview branch in `main` (`width`/`height` are the `f64`
     /// parses truncated via `as u32`; missing/invalid
-    /// `duration`/`fps` default to `0.0`).
+    /// `duration`/`fps` default to `0.0`). The T1009 long-flag
+    /// form (`--preview <media> --width <n> --height <n> ...`)
+    /// constructs this same variant with the same semantics.
     Preview {
         path: String,
         width: u32,
@@ -198,19 +207,123 @@ fn preview_launch_mode(args: &[OsString]) -> Option<CliLaunchMode> {
     None
 }
 
-/// Whether `args` (argv0 included) is a preview-spike invocation,
-/// under exactly the original preview-branch predicate: see
-/// `preview_launch_mode`. In particular the media path's contents
-/// and any trailing tokens beyond `[fps]` do not affect the
-/// result, and a lone project path (no valid dimensions after it)
-/// is not a preview invocation.
+/// Index of the first `--preview` flag token in `args` (argv0
+/// skipped), stopping the search at a `--` separator (which ends
+/// flag parsing, mirroring `parse_cli_args_os`). `None` when no
+/// such token precedes any separator.
+fn preview_flag_index(args: &[OsString]) -> Option<usize> {
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--" {
+            return None;
+        }
+        if lossy == "--preview" {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Parse the explicit long-flag preview form (T1009) from `args`
+/// (argv0 included), returning the same `CliLaunchMode::Preview`
+/// variant the positional form builds. Pure: no I/O, no panics.
+///
+/// Form: `--preview <media> --width <n> --height <n>
+/// [--duration <s>] [--fps <f>]`. A `--preview` token anywhere
+/// after argv0 (before any `--` separator) triggers the parse,
+/// even after a positional; `--width`/`--height`/`--duration`/
+/// `--fps` may follow in any order, interleaved with the media
+/// token (the first non-flag, non-value token after `--preview`
+/// is the media path; later such tokens are ignored). Known
+/// flags consume the next token as their value unconditionally;
+/// unknown flag tokens (leading `-`, longer than one byte,
+/// including `--flag=value` spellings, which are NOT supported)
+/// are ignored without consuming the next token, and `--` ends
+/// the scan. A repeated flag's last occurrence wins.
+///
+/// Dimension values mirror the positional tail-parse exactly:
+/// parsed as `f64`, truncated with `as u32`, and both must be
+/// `> 0`; a missing, unparsable, zero, or negative dimension
+/// (including a missing final value) yields `None`.
+/// `duration`/`fps` are optional and likewise mirror the
+/// positional form: missing or unparsable values default to
+/// `0.0` without invalidating the launch. A missing media token
+/// also yields `None`.
+pub fn parse_preview_flags(args: &[OsString]) -> Option<CliLaunchMode> {
+    let mut index = preview_flag_index(args)? + 1;
+    let mut path: Option<String> = None;
+    let mut width: Option<String> = None;
+    let mut height: Option<String> = None;
+    let mut duration: Option<String> = None;
+    let mut fps: Option<String> = None;
+    while index < args.len() {
+        let token = args[index].to_string_lossy().into_owned();
+        match token.as_str() {
+            "--" => break,
+            "--width" | "--height" | "--duration" | "--fps" => {
+                let value = args
+                    .get(index + 1)
+                    .map(|arg| arg.to_string_lossy().into_owned());
+                match token.as_str() {
+                    "--width" => width = value,
+                    "--height" => height = value,
+                    "--duration" => duration = value,
+                    _ => fps = value,
+                }
+                index += 2;
+            }
+            text if text.len() > 1 && text.starts_with('-') => {
+                // Unknown flag (incl. a repeated `--preview`):
+                // ignored, does not consume the next token.
+                index += 1;
+            }
+            _ => {
+                if path.is_none() {
+                    path = Some(token);
+                }
+                index += 1;
+            }
+        }
+    }
+    let parse_dim = |slot: &Option<String>| {
+        slot.as_ref()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0) as u32
+    };
+    let width = parse_dim(&width);
+    let height = parse_dim(&height);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let parse_optional = |slot: &Option<String>| {
+        slot.as_ref()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    Some(CliLaunchMode::Preview {
+        path: path?,
+        width,
+        height,
+        duration: parse_optional(&duration),
+        fps: parse_optional(&fps),
+    })
+}
+
+/// Whether `args` (argv0 included) is a preview-spike invocation:
+/// either the original positional preview-branch predicate (see
+/// `preview_launch_mode`) or a valid long-flag form (see
+/// `parse_preview_flags`, T1009). In particular the media path's
+/// contents and any trailing tokens beyond `[fps]` do not affect
+/// the positional result, and a lone project path (no valid
+/// dimensions after it) is not a preview invocation.
 pub fn is_preview_invocation(args: &[OsString]) -> bool {
-    preview_launch_mode(args).is_some()
+    preview_launch_mode(args).is_some() || parse_preview_flags(args).is_some()
 }
 
 /// The project path to actually open for parsed `cli` + raw
 /// `args` (argv0 included): `cli.project_path`, except `None`
-/// when the invocation is a preview invocation (its first
+/// when the invocation is a preview invocation in either form
+/// (positional tail or valid `--preview` flags; its first
 /// positional is a media path, not a project) or when
 /// `--version`/`--help` was given (those exit before any launch).
 pub fn effective_project_path(cli: &CliArgs, args: &[OsString]) -> Option<PathBuf> {
@@ -225,14 +338,27 @@ pub fn effective_project_path(cli: &CliArgs, args: &[OsString]) -> Option<PathBu
 /// included) in the same precedence `main` has always applied:
 /// `--version`/`--help` first (reported as inert `Editor { None }`
 /// -- the enum has no exit variants, and `main` returns on those
-/// flags before consulting the mode), then a valid preview tail
-/// (`Preview`), otherwise the full editor with
-/// [`effective_project_path`] as its project.
+/// flags before consulting the mode), then a valid `--preview`
+/// long-flag form (T1009; `parse_preview_flags` -- a `--preview`
+/// token anywhere after argv0, before `--`, triggers it, so a
+/// valid flag form wins even over an earlier positional), then
+/// a valid positional preview tail (`Preview`), otherwise the
+/// full editor with [`effective_project_path`] as its project.
+///
+/// A `--preview` form with missing/invalid dimensions parses to
+/// `None` and falls through to the untouched positional logic
+/// below: a pure flag attempt therefore lands in `Editor` mode
+/// (and `main` prints a flag usage hint), while an argv carrying
+/// both an invalid flag attempt and a valid positional tail
+/// still launches the positional preview.
 pub fn classify_launch_mode(cli: &CliArgs, args: &[OsString]) -> CliLaunchMode {
     if cli.print_version || cli.show_help {
         return CliLaunchMode::Editor {
             project_path: None,
         };
+    }
+    if let Some(mode) = parse_preview_flags(args) {
+        return mode;
     }
     match preview_launch_mode(args) {
         Some(mode) => mode,
@@ -256,10 +382,16 @@ fn main() -> eframe::Result<()> {
     if cli.show_help {
         println!("Usage: openeditor-native [OPTIONS] [PROJECT_PATH]");
         println!("       openeditor-native <media-path> <width> <height> [duration-sec] [fps]  (preview spike)");
+        println!("       openeditor-native --preview <media-path> --width <n> --height <n> [--duration <s>] [--fps <f>]  (preview spike, long-flag form)");
         println!();
         println!("Options:");
         println!("  -h, --help       Print help and exit");
         println!("  -V, --version    Print version and exit");
+        println!("  --preview <media>  Preview spike launch; <media> follows --preview (requires --width and --height)");
+        println!("      --width <n>    Preview width, > 0 (required with --preview)");
+        println!("      --height <n>   Preview height, > 0 (required with --preview)");
+        println!("      --duration <s> Preview duration in seconds (default 0)");
+        println!("      --fps <f>      Preview frame rate (default 0)");
         println!();
         println!("Arguments:");
         println!("  [PROJECT_PATH]   Project file to open at startup (app wiring follows)");
@@ -271,7 +403,9 @@ fn main() -> eframe::Result<()> {
     // preview-branch tail-parse moved verbatim (see
     // `preview_launch_mode`), so a valid preview launch below is
     // unchanged; what changes is that the first positional is now
-    // only ever treated as a project in `Editor` mode.
+    // only ever treated as a project in `Editor` mode. T1009: a
+    // valid `--preview` flag form is checked before that
+    // positional predicate (see `classify_launch_mode`).
     let raw_args: Vec<OsString> = env::args_os().collect();
     let mode = classify_launch_mode(&cli, &raw_args);
     match mode {
@@ -293,7 +427,17 @@ fn main() -> eframe::Result<()> {
             // `> 0` (including a lone project path), then fell
             // through to the full editor. In `Editor` mode that
             // condition is exactly "a first raw token exists".
-            if raw_args.get(1).is_some() {
+            // T1009: an attempted `--preview` flag form that did
+            // not parse (missing/invalid dimensions or media)
+            // gets the flag-form hint instead; a pure flag
+            // attempt always lands here in `Editor` mode.
+            if preview_flag_index(&raw_args).is_some() {
+                eprintln!(
+                    "preview spike: usage: --preview <media-path> --width <n> --height <n> \
+                     [--duration <s>] [--fps <f>] \
+                     (probe dimensions are required; starting the full editor)"
+                );
+            } else if raw_args.get(1).is_some() {
                 eprintln!(
                     "preview spike: usage: <media-path> <width> <height> [duration-sec] [fps] \
                      (probe dimensions are required; starting the full editor)"
@@ -628,6 +772,392 @@ mod tests {
         assert_eq!(
             effective(&["openeditor-native", "media.mp4", "640", "480", "--version"]),
             None
+        );
+    }
+
+    // ---- T1009: explicit `--preview` long-flag form ----
+
+    #[test]
+    fn parse_preview_flags_full_and_any_order() {
+        let expected = CliLaunchMode::Preview {
+            path: "media.mp4".to_string(),
+            width: 640,
+            height: 480,
+            duration: 1.5,
+            fps: 30.0,
+        };
+        // Canonical order.
+        assert_eq!(
+            parse_preview_flags(&os_args(&[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--duration",
+                "1.5",
+                "--fps",
+                "30",
+            ])),
+            Some(expected.clone())
+        );
+        // Any order: flags (and the media token) interleaved.
+        assert_eq!(
+            parse_preview_flags(&os_args(&[
+                "openeditor-native",
+                "--preview",
+                "--fps",
+                "30",
+                "--height",
+                "480",
+                "media.mp4",
+                "--width",
+                "640",
+                "--duration",
+                "1.5",
+            ])),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn parse_preview_flags_partial_and_optional_defaults() {
+        // Only the required flags: optionals default to 0.0.
+        assert_eq!(
+            parse_preview_flags(&os_args(&[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ])),
+            Some(CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            })
+        );
+        // One optional present.
+        assert_eq!(
+            parse_preview_flags(&os_args(&[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--height",
+                "480",
+                "--width",
+                "640",
+                "--fps",
+                "24",
+            ])),
+            Some(CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 24.0,
+            })
+        );
+        // Missing/unparsable optionals mirror the positional form:
+        // they default to 0.0 without invalidating the launch.
+        for tail in [
+            &["--duration", "abc", "--fps", "xyz"][..],
+            &["--duration"][..],
+        ] {
+            let mut args = vec!["openeditor-native", "--preview", "media.mp4", "--width", "640", "--height", "480"];
+            args.extend_from_slice(tail);
+            assert_eq!(
+                parse_preview_flags(&os_args(&args)),
+                Some(CliLaunchMode::Preview {
+                    path: "media.mp4".to_string(),
+                    width: 640,
+                    height: 480,
+                    duration: 0.0,
+                    fps: 0.0,
+                }),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_preview_flags_missing_or_invalid_dims() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &["openeditor-native"],
+            // No `--preview` token: the pure flag parser never
+            // accepts the positional form.
+            &["openeditor-native", "media.mp4", "640", "480"],
+            // argv0 is skipped: a `--preview` argv0 does not count.
+            &["--preview", "media.mp4", "--width", "640", "--height", "480"],
+            &["openeditor-native", "--preview"],
+            &["openeditor-native", "--preview", "media.mp4"],
+            // Missing media (both values are consumed as flag values).
+            &["openeditor-native", "--preview", "--width", "640", "--height", "480"],
+            // Missing one dimension.
+            &["openeditor-native", "--preview", "media.mp4", "--height", "480"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "640"],
+            // Unparsable / zero / negative dimensions.
+            &["openeditor-native", "--preview", "media.mp4", "--width", "abc", "--height", "480"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "640", "--height", "xyz"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "0", "--height", "480"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "640", "--height", "0"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "0.9", "--height", "480"],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "-640", "--height", "480"],
+            // Flag with no following value.
+            &["openeditor-native", "--preview", "media.mp4", "--height", "480", "--width"],
+            // `--flag=value` spellings are not supported.
+            &["openeditor-native", "--preview", "media.mp4", "--width=640", "--height=480"],
+            // Dimensions after a `--` separator do not count.
+            &["openeditor-native", "--preview", "media.mp4", "--", "--width", "640", "--height", "480"],
+        ];
+        for args in cases {
+            assert_eq!(parse_preview_flags(&os_args(args)), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parse_preview_flags_truncates_dims_like_positional() {
+        // The f64 -> u32 truncation matches `preview_launch_mode`.
+        assert_eq!(
+            parse_preview_flags(&os_args(&[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640.9",
+                "--height",
+                "480.9",
+            ])),
+            Some(CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn classify_preview_flag_precedence() {
+        // Defined precedence (T1009): a `--preview` token anywhere
+        // after argv0 (before `--`) triggers the flag parse, and a
+        // VALID flag form wins over any positional -- including a
+        // positional that precedes it (flags after a positional
+        // are not ignored by the classifier, whatever `CliArgs`
+        // recorded as the first positional).
+        assert_eq!(
+            classify_strs(&[
+                "openeditor-native",
+                "proj.oreel",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--duration",
+                "1.5",
+                "--fps",
+                "30",
+            ]),
+            CliLaunchMode::Preview {
+                path: "media.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 1.5,
+                fps: 30.0,
+            }
+        );
+        // Valid flag form also beats a valid positional preview.
+        assert_eq!(
+            classify_strs(&[
+                "openeditor-native",
+                "positional.mp4",
+                "111",
+                "222",
+                "--preview",
+                "flag.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ]),
+            CliLaunchMode::Preview {
+                path: "flag.mp4".to_string(),
+                width: 640,
+                height: 480,
+                duration: 0.0,
+                fps: 0.0,
+            }
+        );
+        // An INVALID flag attempt falls through to the untouched
+        // positional logic: a separately valid positional tail
+        // still launches its preview (duration/fps slots read the
+        // `--preview`/`flag.mp4` tokens and default to 0.0).
+        assert_eq!(
+            classify_strs(&[
+                "openeditor-native",
+                "positional.mp4",
+                "111",
+                "222",
+                "--preview",
+                "flag.mp4",
+                "--width",
+                "0",
+                "--height",
+                "480",
+            ]),
+            CliLaunchMode::Preview {
+                path: "positional.mp4".to_string(),
+                width: 111,
+                height: 222,
+                duration: 0.0,
+                fps: 0.0,
+            }
+        );
+        // `--preview` after a `--` separator is a positional, not
+        // a flag: editor mode with that token as the project.
+        assert_eq!(
+            classify_strs(&[
+                "openeditor-native",
+                "--",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("--preview")),
+            }
+        );
+        // Version/help keep their existing top precedence over
+        // both preview forms.
+        for args in [
+            &[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--help",
+            ][..],
+            &[
+                "openeditor-native",
+                "--version",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ][..],
+        ] {
+            assert_eq!(
+                classify_strs(args),
+                CliLaunchMode::Editor { project_path: None },
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_preview_flag_invalid_falls_back_to_editor() {
+        // Pure flag attempts with missing/invalid dimensions land
+        // in Editor mode via the positional classifier (`main`
+        // prints the flag usage hint there), with the first
+        // positional as the would-be project, exactly like an
+        // invalid positional preview tail.
+        for args in [
+            &["openeditor-native", "--preview", "media.mp4", "--width", "640"][..],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "abc", "--height", "480"][..],
+            &["openeditor-native", "--preview", "media.mp4", "--width", "0", "--height", "480"][..],
+            &["openeditor-native", "--preview", "media.mp4"][..],
+        ] {
+            assert_eq!(
+                classify_strs(args),
+                CliLaunchMode::Editor {
+                    project_path: Some(PathBuf::from("media.mp4")),
+                },
+                "{args:?}"
+            );
+        }
+        // Bare `--preview`: editor with no project.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--preview"]),
+            CliLaunchMode::Editor { project_path: None }
+        );
+        // An invalid flag attempt after a project positional
+        // keeps that project.
+        assert_eq!(
+            classify_strs(&[
+                "openeditor-native",
+                "proj.oreel",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "0",
+                "--height",
+                "480",
+            ]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+    }
+
+    #[test]
+    fn preview_flag_form_suppresses_effective_project() {
+        let valid = &[
+            "openeditor-native",
+            "--preview",
+            "media.mp4",
+            "--width",
+            "640",
+            "--height",
+            "480",
+        ][..];
+        assert!(is_preview_invocation(&os_args(valid)));
+        assert!(!is_preview_invocation(&os_args(&[
+            "openeditor-native",
+            "--preview",
+            "media.mp4",
+            "--width",
+            "0",
+            "--height",
+            "480",
+        ])));
+        // `CliArgs` alone records the media as the first
+        // positional, but effectively it is a media path, never
+        // a project; an invalid flag attempt leaves it a project.
+        let raw = os_args(valid);
+        let cli = parse_cli_args_os(raw.iter().cloned());
+        assert_eq!(cli.project_path, Some(PathBuf::from("media.mp4")));
+        assert_eq!(effective_project_path(&cli, &raw), None);
+        let raw = os_args(&[
+            "openeditor-native",
+            "--preview",
+            "media.mp4",
+            "--width",
+            "0",
+            "--height",
+            "480",
+        ]);
+        let cli = parse_cli_args_os(raw.iter().cloned());
+        assert_eq!(
+            effective_project_path(&cli, &raw),
+            Some(PathBuf::from("media.mp4"))
         );
     }
 

@@ -56,8 +56,10 @@
 //! a real backend plugs into:
 //
 //! - [`CaptureBackend`] trait (`start_monitor` / `start_recording` /
-//!   `stop` -> [`RecordedTake`] / `cancel`) plus the default
-//!   [`NotWiredBackend`], whose every start/stop returns
+//!   `stop` -> [`RecordedTake`] / `cancel`, plus `enumerate_devices`
+//!   -> `Vec<CaptureDevice>` with a default impl returning
+//!   [`VoiceoverError::CaptureNotWired`]) plus the default
+//!   [`NotWiredBackend`], whose every start/stop/enumeration returns
 //!   [`VoiceoverError::CaptureNotWired`]. Typed failures travel as
 //!   [`VoiceoverError`] (Display + `code()` / `web_error_kind()` codes
 //!   mirroring the web recorder's error kinds).
@@ -67,7 +69,7 @@
 //!   (which diffs/drives the state and swaps a real backend in later).
 //!   TODO(integrator): add the `cpal` crate (or the ffmpeg `-f dshow`
 //!   shortcut -- choice per `ci-logs/VOICEOVER-CAPTURE-OPTIONS.md`),
-//!   enumerate input devices, compute a per-frame RMS/peak level for
+//!   implement `enumerate_devices`, compute a per-frame RMS/peak level for
 //!   the meter sampler, write a WAV file, and dispatch
 //!   `BeginSaving`/`Saved` (or legacy `Stop`) with the real file -- or
 //!   `FailWith` on a stream error. TODO(wasapi): on Windows evaluate
@@ -1013,6 +1015,31 @@ pub fn sorted_takes(takes: &[RecordedTake]) -> Vec<RecordedTake> {
     deduped
 }
 
+/// One enumerated audio input device, as reported by
+/// [`CaptureBackend::enumerate_devices`]. `name` is the device name
+/// the backend expects in `start_monitor` / `start_recording`
+/// (matching the panel's `device_name` text); `is_default` marks the
+/// system-default input, if the backend knows which one it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureDevice {
+    /// Device name (e.g. `"USB Mic"`); passed verbatim to the backend
+    /// when this device is selected.
+    pub name: String,
+    /// Whether this is the system-default input device.
+    pub is_default: bool,
+}
+
+impl CaptureDevice {
+    /// Build a device entry; `name` is trimmed (surrounding
+    /// whitespace from a backend enumeration is never significant).
+    pub fn new(name: impl Into<String>, is_default: bool) -> Self {
+        Self {
+            name: name.into().trim().to_string(),
+            is_default,
+        }
+    }
+}
+
 /// Backend-agnostic capture seam (shapes per the capture audit §4 so
 /// either a cpal backend or an ffmpeg `-f dshow` backend can implement
 /// it). The app owns the (boxed) backend and drives it against the
@@ -1031,11 +1058,30 @@ pub trait CaptureBackend {
     /// Discard any in-progress capture and release the device.
     /// Must not panic and is a no-op when idle.
     fn cancel(&mut self);
+    /// Enumerate the available input devices, in the backend's own
+    /// order (the panel preserves it verbatim; see
+    /// [`VoiceoverPanelState::refresh_devices`]).
+    ///
+    /// The default implementation returns
+    /// [`VoiceoverError::CaptureNotWired`], so backends written before
+    /// enumeration existed keep compiling unchanged.
+    ///
+    /// An empty list is `Ok(vec![])`, **not** an error: it simply
+    /// means no devices were enumerated (the panel then keeps its
+    /// free-text device field). Failures are typed
+    /// [`VoiceoverError`]s instead -- `CaptureNotWired` when
+    /// enumeration is unsupported, `NoDevice` /
+    /// `DeviceUnavailable(..)` / `Io(..)` for platform failures.
+    /// No new error variant was needed for enumeration.
+    fn enumerate_devices(&self) -> Result<Vec<CaptureDevice>, VoiceoverError> {
+        Err(VoiceoverError::CaptureNotWired)
+    }
 }
 
-/// Placeholder backend used until a real one lands: every start/stop
-/// fails honestly with [`VoiceoverError::CaptureNotWired`]; `cancel`
-/// is a no-op. Never pretends a take happened.
+/// Placeholder backend used until a real one lands: every
+/// start/stop/enumeration fails honestly with
+/// [`VoiceoverError::CaptureNotWired`]; `cancel` is a no-op. Never
+/// pretends a take happened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NotWiredBackend;
 
@@ -1053,6 +1099,13 @@ impl CaptureBackend for NotWiredBackend {
     }
 
     fn cancel(&mut self) {}
+
+    // Explicit override (rather than relying on the trait default,
+    // which returns the same error) so the not-wired message stays
+    // obvious at this call site.
+    fn enumerate_devices(&self) -> Result<Vec<CaptureDevice>, VoiceoverError> {
+        Err(VoiceoverError::CaptureNotWired)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,7 +1576,8 @@ pub fn fake_mic_level(elapsed_sec: f64) -> f32 {
 // ---------------------------------------------------------------------------
 
 /// Everything the voiceover panel shows/edits: the take lifecycle
-/// [`VoiceoverState`], the input-device name, the last sampled meter
+/// [`VoiceoverState`], the input-device name (plus the enumerated
+/// device list, see [`Self::refresh_devices`]), the last sampled meter
 /// level, where the next/current take file belongs, the remembered
 /// preferences, and the takes recorded this session.
 #[derive(Debug, Clone, PartialEq)]
@@ -1531,10 +1585,25 @@ pub struct VoiceoverPanelState {
     /// Take lifecycle state (see [`transition`]).
     pub state: VoiceoverState,
     /// Input device name. Blank/whitespace means "system default"
-    /// (see [`Self::effective_device_name`]). A future capture backend
-    /// populates this from device enumeration (TODO: cpal/WASAPI);
+    /// (see [`Self::effective_device_name`]). Free text until a
+    /// backend enumerates devices ([`Self::refresh_devices`]): once
+    /// `devices` is non-empty the panel picks from that list instead
+    /// (selection writes back here via [`Self::set_device_name`]);
     /// kept in sync into `prefs.device_name` by [`Self::sanitize`].
     pub device_name: String,
+    /// Input devices from the last successful [`Self::refresh_devices`],
+    /// in the backend's order (never sorted/filtered here). Empty
+    /// until the first successful refresh, and also after a refresh
+    /// that successfully enumerated zero devices. See
+    /// [`Self::device_names`].
+    pub devices: Vec<CaptureDevice>,
+    /// Failure of the last [`Self::refresh_devices`], if any. Set on
+    /// `Err` (the previous `devices` list is kept intact) and cleared
+    /// on the next success. There was no pre-existing device-error
+    /// field on the panel, so this is the record of the failure; it
+    /// deliberately does **not** drive the lifecycle state into
+    /// `Error` -- a failed refresh is not a failed take.
+    pub devices_error: Option<VoiceoverError>,
     /// Last meter sample in `0.0..=1.0`; refreshed by [`Self::tick`]
     /// and by the panel renderer, `0.0` whenever the meter is not
     /// live (`Monitoring`/`Countdown`/`Recording`).
@@ -1584,6 +1653,8 @@ impl Default for VoiceoverPanelState {
         Self {
             state: VoiceoverState::Idle,
             device_name: DEFAULT_DEVICE_NAME.to_string(),
+            devices: Vec::new(),
+            devices_error: None,
             mic_level: 0.0,
             output_path: None,
             prefs: VoiceoverPrefs::default(),
@@ -1669,12 +1740,58 @@ impl VoiceoverPanelState {
         }
     }
 
+    /// Refresh [`Self::devices`] from `backend`'s enumeration
+    /// ([`CaptureBackend::enumerate_devices`]); returns the number of
+    /// devices now stored.
+    ///
+    /// Defined semantics:
+    ///
+    /// - `Ok(devices)`: the stored list is **replaced** wholesale
+    ///   (backend order preserved verbatim -- no sorting, deduping,
+    ///   or filtering), [`Self::devices_error`] is cleared, and
+    ///   `Ok(count)` is returned. An empty enumeration is `Ok(0)`
+    ///   with an empty stored list, **not** an error. The current
+    ///   selection ([`Self::device_name`] / `prefs.device_name`) is
+    ///   not auto-changed: picking a device stays an explicit user
+    ///   action (panel picker / [`Self::set_device_name`]).
+    /// - `Err(error)`: the previous `devices` list is kept intact,
+    ///   the failure is recorded in [`Self::devices_error`], and the
+    ///   error is returned. The lifecycle state is untouched, so a
+    ///   failed refresh can never destroy a take in flight; an
+    ///   integrator that wants it treated as a capture failure can
+    ///   dispatch [`VoiceoverEvent::FailWith`] itself.
+    pub fn refresh_devices(
+        &mut self,
+        backend: &dyn CaptureBackend,
+    ) -> Result<usize, VoiceoverError> {
+        match backend.enumerate_devices() {
+            Ok(devices) => {
+                let count = devices.len();
+                self.devices = devices;
+                self.devices_error = None;
+                Ok(count)
+            }
+            Err(error) => {
+                self.devices_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Names of the currently stored devices ([`Self::devices`]), in
+    /// stored (backend) order; empty when nothing was enumerated.
+    pub fn device_names(&self) -> Vec<String> {
+        self.devices.iter().map(|device| device.name.clone()).collect()
+    }
+
     /// Re-sanitize in place: state cleaned (see
     /// [`VoiceoverState::sanitized`]), meter level clamped, prefs
     /// cleaned, timeline position/duration sanitized, and the device
     /// name mirrored into `prefs.device_name`. The `device_name`
     /// text itself is left alone so typing is never fought mid-edit;
     /// use [`Self::effective_device_name`] for display/backend use.
+    /// The enumerated `devices` list and `devices_error` are likewise
+    /// left alone (only [`Self::refresh_devices`] changes them).
     pub fn sanitize(&mut self) {
         self.state = self.state.sanitized();
         self.mic_level = sanitize_mic_level(self.mic_level);
@@ -1900,11 +2017,13 @@ impl VoiceoverPanelState {
 /// Per frame this advances the countdown/recording clocks (egui
 /// predicted dt), re-samples the meter through `mic_level_sampler`
 /// (called while meter-live: monitoring/countdown/recording), shows
-/// the device name in an editable field (free text until the picker
-/// wave), the countdown slider, and Record / Stop / Cancel / Reset
-/// buttons plus a Check level toggle, enabled per phase. Esc cancels
-/// a countdown/recording (web parity). Button clicks are applied
-/// through the pure [`transition`] reducer immediately.
+/// the device name in a picker when [`VoiceoverPanelState::devices`]
+/// is non-empty (populated by an integrator calling
+/// [`VoiceoverPanelState::refresh_devices`]) and otherwise in the
+/// free-text field, the countdown slider, and Record / Stop / Cancel /
+/// Reset buttons plus a Check level toggle, enabled per phase. Esc
+/// cancels a countdown/recording (web parity). Button clicks are
+/// applied through the pure [`transition`] reducer immediately.
 ///
 /// Stop uses [`VoiceoverPanelState::output_path`] as the take file; if
 /// it is unset the click dispatches `Fail` with
@@ -1944,14 +2063,54 @@ pub fn render_voiceover_panel(
     ui.separator();
 
     // Device name (not editable while busy: the backend would be using it).
-    ui.horizontal(|ui| {
-        ui.label("Microphone:")
-            .on_hover_text("Input device name (TODO: populated by cpal/WASAPI enumeration)");
-        ui.add_enabled(
-            !busy,
-            TextEdit::singleline(&mut state.device_name).desired_width(180.0),
-        );
-    });
+    // With enumerated devices this is a picker; without any it stays
+    // the free-text field (device count shown either way).
+    if state.devices.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label("Microphone:").on_hover_text(
+                "Input device name (free text until a backend enumerates devices)",
+            );
+            ui.add_enabled(
+                !busy,
+                TextEdit::singleline(&mut state.device_name).desired_width(180.0),
+            );
+            ui.label(format!("{} device(s)", state.devices.len()));
+        });
+    } else {
+        // Collect the pick in a local while the combo iterates the
+        // device list, then apply it via `set_device_name` (which
+        // also mirrors into prefs) once that borrow is over. While
+        // busy the choice is locked, shown as a plain label instead.
+        let device_count = state.devices.len();
+        let mut chosen_name = state.effective_device_name().to_string();
+        let previous_name = chosen_name.clone();
+        let selected_text = chosen_name.clone();
+        ui.horizontal(|ui| {
+            if busy {
+                ui.label(format!("Microphone: {selected_text}"));
+            } else {
+                egui::ComboBox::from_label("Microphone:")
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        for device in &state.devices {
+                            let text = if device.is_default {
+                                format!("{} (default)", device.name)
+                            } else {
+                                device.name.clone()
+                            };
+                            ui.selectable_value(&mut chosen_name, device.name.clone(), text);
+                        }
+                    });
+            }
+            ui.label(format!("{device_count} device(s)"));
+        });
+        if chosen_name != previous_name {
+            state.set_device_name(chosen_name);
+        }
+    }
+    if let Some(error) = &state.devices_error {
+        ui.colored_label(Color32::RED, error.to_string());
+    }
 
     // Meter (sampler already applied by tick above) + Check level toggle.
     let level = sanitize_mic_level(state.mic_level);
@@ -2422,6 +2581,9 @@ mod tests {
         let panel = VoiceoverPanelState::default();
         assert_eq!(panel.state, VoiceoverState::Idle);
         assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+        assert!(panel.devices.is_empty(), "no devices enumerated yet");
+        assert_eq!(panel.devices_error, None);
+        assert!(panel.device_names().is_empty());
         assert_eq!(panel.mic_level, 0.0);
         assert_eq!(panel.output_path, None);
 
@@ -3210,6 +3372,11 @@ mod tests {
             Err(VoiceoverError::CaptureNotWired)
         );
         assert_eq!(backend.stop(), Err(VoiceoverError::CaptureNotWired));
+        // Explicit enumerate_devices override on NotWiredBackend.
+        assert_eq!(
+            backend.enumerate_devices(),
+            Err(VoiceoverError::CaptureNotWired)
+        );
         backend.cancel(); // no-op, must never panic
 
         // Object-safe: the app can hold it as Box<dyn CaptureBackend>.
@@ -3218,7 +3385,232 @@ mod tests {
             boxed.start_recording(None),
             Err(VoiceoverError::CaptureNotWired)
         );
+        assert_eq!(
+            boxed.enumerate_devices(),
+            Err(VoiceoverError::CaptureNotWired)
+        );
         boxed.cancel();
+    }
+
+    // --- T996: CaptureDevice enumeration + refresh_devices ----------------
+
+    /// Fake backend returning a preset enumeration result; the
+    /// capture methods stay honestly not-wired.
+    struct FakeEnumeratingBackend {
+        devices: Result<Vec<CaptureDevice>, VoiceoverError>,
+    }
+
+    impl CaptureBackend for FakeEnumeratingBackend {
+        fn start_monitor(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn start_recording(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn stop(&mut self) -> Result<RecordedTake, VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn cancel(&mut self) {}
+
+        fn enumerate_devices(&self) -> Result<Vec<CaptureDevice>, VoiceoverError> {
+            self.devices.clone()
+        }
+    }
+
+    /// Minimal backend implementing only the required methods, so it
+    /// relies on the trait's default `enumerate_devices`.
+    struct MinimalBackend;
+
+    impl CaptureBackend for MinimalBackend {
+        fn start_monitor(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn start_recording(&mut self, _device: Option<&str>) -> Result<(), VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn stop(&mut self) -> Result<RecordedTake, VoiceoverError> {
+            Err(VoiceoverError::CaptureNotWired)
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    fn capture_device(name: &str, is_default: bool) -> CaptureDevice {
+        CaptureDevice {
+            name: name.to_string(),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn enumerate_devices_default_impl_reports_not_wired() {
+        // A backend that never overrides enumerate_devices gets the
+        // default Err(CaptureNotWired) -- directly and via trait object.
+        let minimal = MinimalBackend;
+        assert_eq!(
+            minimal.enumerate_devices(),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        let boxed: Box<dyn CaptureBackend> = Box::new(MinimalBackend);
+        assert_eq!(
+            boxed.enumerate_devices(),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        // NotWiredBackend's explicit override reports the same.
+        assert_eq!(
+            NotWiredBackend.enumerate_devices(),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+
+        // Refreshing from the default-ing backend records the error
+        // and stores nothing.
+        let mut panel = VoiceoverPanelState::default();
+        assert_eq!(
+            panel.refresh_devices(&minimal),
+            Err(VoiceoverError::CaptureNotWired)
+        );
+        assert!(panel.devices.is_empty());
+        assert_eq!(panel.devices_error, Some(VoiceoverError::CaptureNotWired));
+    }
+
+    #[test]
+    fn refresh_devices_stores_fake_backend_devices_in_order() {
+        // Deliberately non-alphabetical, default last: stored order
+        // must be the backend's order verbatim.
+        let expected = vec![
+            capture_device("Zebra USB Mic", false),
+            capture_device("Alpha Headset", false),
+            CaptureDevice::new("  Built-in Microphone  ", true),
+        ];
+        assert_eq!(expected[2].name, "Built-in Microphone", "new() trims");
+        let backend = FakeEnumeratingBackend {
+            devices: Ok(expected.clone()),
+        };
+
+        let mut panel = VoiceoverPanelState::default();
+        assert_eq!(panel.refresh_devices(&backend), Ok(3));
+        assert_eq!(panel.devices, expected);
+        assert_eq!(panel.devices_error, None);
+        assert_eq!(
+            panel.device_names(),
+            vec![
+                "Zebra USB Mic".to_string(),
+                "Alpha Headset".to_string(),
+                "Built-in Microphone".to_string(),
+            ],
+            "device_names preserves backend order"
+        );
+        // Refresh only stores the list: no selection/state side effects.
+        assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+        assert_eq!(panel.prefs.device_name, None);
+        assert_eq!(panel.state, VoiceoverState::Idle);
+        assert!(panel.devices[2].is_default);
+        assert!(!panel.devices[0].is_default);
+
+        // Same through a boxed trait object.
+        let boxed: Box<dyn CaptureBackend> = Box::new(FakeEnumeratingBackend {
+            devices: Ok(expected.clone()),
+        });
+        let mut boxed_panel = VoiceoverPanelState::default();
+        assert_eq!(boxed_panel.refresh_devices(&*boxed), Ok(3));
+        assert_eq!(boxed_panel.devices, expected);
+    }
+
+    #[test]
+    fn refresh_devices_empty_list_is_ok_not_error() {
+        let mut panel = VoiceoverPanelState::default();
+        let empty = FakeEnumeratingBackend { devices: Ok(vec![]) };
+        assert_eq!(panel.refresh_devices(&empty), Ok(0));
+        assert!(panel.devices.is_empty());
+        assert!(panel.device_names().is_empty());
+        assert_eq!(panel.devices_error, None);
+
+        // A successful empty refresh also replaces a previous list.
+        let populated = FakeEnumeratingBackend {
+            devices: Ok(vec![capture_device("USB Mic", true)]),
+        };
+        assert_eq!(panel.refresh_devices(&populated), Ok(1));
+        assert_eq!(panel.refresh_devices(&empty), Ok(0));
+        assert!(panel.devices.is_empty());
+        assert_eq!(panel.devices_error, None);
+    }
+
+    #[test]
+    fn refresh_devices_error_keeps_previous_devices_and_records_error() {
+        let mut panel = VoiceoverPanelState::default();
+        let good = FakeEnumeratingBackend {
+            devices: Ok(vec![
+                capture_device("USB Mic", false),
+                capture_device("Built-in Microphone", true),
+            ]),
+        };
+        assert_eq!(panel.refresh_devices(&good), Ok(2));
+        let previous = panel.devices.clone();
+
+        let failure = VoiceoverError::DeviceUnavailable("mic busy".to_string());
+        let failing = FakeEnumeratingBackend {
+            devices: Err(failure.clone()),
+        };
+        assert_eq!(panel.refresh_devices(&failing), Err(failure.clone()));
+        assert_eq!(panel.devices, previous, "previous list kept intact on Err");
+        assert_eq!(
+            panel.device_names(),
+            vec!["USB Mic".to_string(), "Built-in Microphone".to_string()]
+        );
+        assert_eq!(panel.devices_error, Some(failure));
+        // A failed refresh is not a failed take: lifecycle untouched.
+        assert_eq!(panel.state, VoiceoverState::Idle);
+        assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+
+        // The next successful refresh replaces the list and clears
+        // the recorded error. NoDevice reuses the existing variant.
+        let only = FakeEnumeratingBackend {
+            devices: Ok(vec![capture_device("Only Mic", true)]),
+        };
+        assert_eq!(panel.refresh_devices(&only), Ok(1));
+        assert_eq!(panel.device_names(), vec!["Only Mic".to_string()]);
+        assert_eq!(panel.devices_error, None);
+
+        let no_device = FakeEnumeratingBackend {
+            devices: Err(VoiceoverError::NoDevice),
+        };
+        assert_eq!(
+            panel.refresh_devices(&no_device),
+            Err(VoiceoverError::NoDevice)
+        );
+        assert_eq!(panel.device_names(), vec!["Only Mic".to_string()]);
+        assert_eq!(panel.devices_error, Some(VoiceoverError::NoDevice));
+    }
+
+    #[test]
+    fn render_panel_smoke_with_enumerated_devices() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let mut panel = VoiceoverPanelState::default();
+        let backend = FakeEnumeratingBackend {
+            devices: Ok(vec![
+                capture_device("USB Mic", false),
+                capture_device("Built-in Microphone", true),
+            ]),
+        };
+        assert_eq!(panel.refresh_devices(&backend), Ok(2));
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
+            });
+        });
+        // Picker path rendered without disturbing state or selection
+        // (no click in a headless frame).
+        assert_eq!(panel.state, VoiceoverState::Idle);
+        assert_eq!(panel.devices.len(), 2);
+        assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+        assert_eq!(panel.devices_error, None);
     }
 
     // --- T657: takes list + panel flows ------------------------------------

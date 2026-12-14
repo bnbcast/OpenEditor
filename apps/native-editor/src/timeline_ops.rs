@@ -378,6 +378,104 @@ pub fn slip_selected(
     )
 }
 
+/// Convenience bounded form of [`slip_clip`]: slip the clip at
+/// `clip_index` by `delta_sec` *timeline* seconds (positive moves
+/// the source window later), deriving the headrooms from the clip
+/// and `source_duration_sec` instead of taking them as arguments.
+/// The clip slice is only read (and never mutated, as with
+/// [`slip_clip`]); only `*slip` is replaced.
+///
+/// Derivation. A [`TimelineClip`] has **no source in/out points and
+/// no source-offset field** (its fields are track/start/duration/
+/// label/colour/peaks/thumb/keyframes/group/speed rate), and
+/// [`SlipState`] carries only its offset from the base window, so
+/// the one source position available here is that offset. This op
+/// therefore interprets it as the current in-point against a base
+/// window anchored at the source head: base in-point `0.0`, trim
+/// floor `0.0`, source limit `source_duration_sec`, base out-point
+/// equal to the clip's source span (`sanitize_non_negative(
+/// duration_sec) * rate`, with the rate read via
+/// [`crate::timeline::sanitize_speed_rate`]). The web slip bounds
+/// `[-(inPoint - trimFloor) / rate, (limit - outPoint) / rate]` on
+/// the timeline delta are then exactly the requirement that the
+/// slipped window stays inside the source, and — because the
+/// delegate adds the (rate-converted) delta to the current offset
+/// before clamping it — the current offset cancels out of the
+/// resulting headrooms, leaving absolute offset headrooms
+/// `headroom_before_sec = 0.0` (the base in-point cannot decrease)
+/// and `headroom_after_sec = source_duration_sec - source_span`
+/// (capped at `f32::MAX`). The stored offset stays in *source*
+/// seconds (the timeline delta is multiplied by the rate before
+/// delegating, mirroring the web `delta * speed` shift), so
+/// [`SlipState::source_in_sec`] / `source_out_sec` remain coherent
+/// at any rate. A caller whose base in-point is not `0.0` cannot
+/// use this anchoring and should pass explicit headrooms to
+/// [`slip_clip`] instead (see the T670 section docs).
+///
+/// Delegation: [`slip_clip`] requires `&mut [TimelineClip]` (it
+/// never mutates any clip) while this variant takes `&`, so this
+/// applies the same finite-delta/index validation and delegates
+/// the offset computation to `crate::timeline::slip_clip` — the
+/// delegate [`slip_clip`] itself forwards to — with the computed
+/// headrooms.
+///
+/// Returns `true` when the clip exists and the new offset was
+/// stored — including a zero delta and a delta clamped all the way
+/// to a bound (either re-clamps a stored offset lying outside the
+/// source range, delegate behaviour). Returns `false`, leaving
+/// `*slip` untouched, when `clip_index` is out of range,
+/// `delta_sec` is non-finite, `source_duration_sec` is invalid
+/// (non-finite or `<= 0.0`), or the clip's source span exceeds
+/// `source_duration_sec` (the window cannot fit the source at
+/// all). Frame-snapping and image/motion rejection are not
+/// representable (see the T670 section docs).
+pub fn slip_clip_bounded(
+    clips: &[TimelineClip],
+    clip_index: usize,
+    slip: &mut SlipState,
+    delta_sec: f32,
+    source_duration_sec: f64,
+) -> bool {
+    if !delta_sec.is_finite()
+        || !source_duration_sec.is_finite()
+        || source_duration_sec <= 0.0
+    {
+        return false;
+    }
+    let Some(clip) = clips.get(clip_index) else {
+        return false;
+    };
+    let rate = crate::timeline::sanitize_speed_rate(clip.speed_rate) as f64;
+    let source_span_sec = sanitize_non_negative(clip.duration_sec) as f64 * rate;
+    if source_span_sec > source_duration_sec {
+        return false;
+    }
+    // Absolute offset headrooms under the base-at-source-head
+    // anchoring documented above: the in-point may not decrease
+    // below 0, and the out-point may not pass the source limit.
+    let headroom_before_sec = 0.0f32;
+    let headroom_after_sec = clamp_non_negative_to_f32(source_duration_sec - source_span_sec);
+    // Timeline delta -> source delta (`delta * speed`, as the web
+    // planner shifts), capped in magnitude so the cast to the
+    // delegate's `f32` delta cannot overflow to infinity (which
+    // the delegate would treat as "unchanged, unclamped").
+    let source_delta_sec = delta_sec as f64 * rate;
+    let source_delta_sec = if source_delta_sec > f32::MAX as f64 {
+        f32::MAX
+    } else if source_delta_sec < -(f32::MAX as f64) {
+        -f32::MAX
+    } else {
+        source_delta_sec as f32
+    };
+    *slip = crate::timeline::slip_clip(
+        *slip,
+        source_delta_sec,
+        headroom_before_sec,
+        headroom_after_sec,
+    );
+    true
+}
+
 /// Slide the clip at `clip_index` by `delta_sec` (positive moves it
 /// later), web-style: delegates to `crate::timeline::slide_clip`, so
 /// the subject's `start_sec` moves by the applied delta with its
@@ -1424,6 +1522,106 @@ mod tests {
 
         assert!(!slip_selected(&mut clips, Some(9), &mut slip, 1.0, 5.0, 5.0));
         approx(slip.offset_sec, 2.0);
+    }
+
+    // --- slip_clip_bounded -----------------------------------------------------
+
+    #[test]
+    fn slip_clip_bounded_clamps_at_both_source_ends() {
+        // Clip 0 spans 3s of source; source is 10s, so the offset
+        // range is [0, 10 - 3] at any current offset.
+        let clips = vec![clip(0.0, 3.0, 1.0), clip(10.0, 9.0, 1.0)];
+        let before = clips.clone();
+        let mut slip = SlipState::default();
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 2.0, 10.0));
+        approx(slip.offset_sec, 2.0);
+        // Forward bound: out-point reaches the source limit exactly.
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 100.0, 10.0));
+        approx(slip.offset_sec, 7.0);
+        approx(slip.source_in_sec(0.0), 7.0);
+        approx(slip.source_out_sec(3.0), 10.0);
+        // Backward bound: in-point stops at the source head, not
+        // below it, however far the current offset had slipped.
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, -100.0, 10.0));
+        approx(slip.offset_sec, 0.0);
+        approx(slip.source_in_sec(0.0), 0.0);
+        assert_eq!(clips, before);
+
+        // A clip exactly filling the source has no room either way.
+        let clips = vec![clip(0.0, 3.0, 1.0)];
+        let mut slip = SlipState::new(2.0);
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 5.0, 3.0));
+        approx(slip.offset_sec, 0.0);
+    }
+
+    #[test]
+    fn slip_clip_bounded_is_rate_aware() {
+        // 4s on the timeline at 2x spans 8s of source; a 20s source
+        // leaves [0, 12] of source offset, and a 1s timeline delta
+        // shifts the window by 2 source seconds (delta * rate).
+        let clips = vec![clip(0.0, 4.0, 2.0)];
+        let mut slip = SlipState::default();
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 1.0, 20.0));
+        approx(slip.offset_sec, 2.0);
+        approx(slip.source_in_sec(0.0), 2.0);
+        approx(slip.source_out_sec(8.0), 10.0);
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 100.0, 20.0));
+        approx(slip.offset_sec, 12.0);
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, -100.0, 20.0));
+        approx(slip.offset_sec, 0.0);
+
+        // An unsanitised stored rate of 100 behaves as the 4x clamp:
+        // span is 2 * 4 = 8s of a 10s source, leaving 2s of room.
+        let mut clips = vec![clip(0.0, 2.0, 1.0)];
+        clips[0].speed_rate = 100.0;
+        let mut slip = SlipState::default();
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 1.0, 10.0));
+        approx(slip.offset_sec, 2.0);
+    }
+
+    #[test]
+    fn slip_clip_bounded_zero_delta_reclamps_into_bounds() {
+        let clips = vec![clip(0.0, 3.0, 1.0)];
+        let mut slip = SlipState::new(100.0);
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 0.0, 10.0));
+        approx(slip.offset_sec, 7.0);
+        let mut slip = SlipState::new(-5.0);
+        assert!(slip_clip_bounded(&clips, 0, &mut slip, 0.0, 10.0));
+        approx(slip.offset_sec, 0.0);
+    }
+
+    #[test]
+    fn slip_clip_bounded_false_and_untouched_on_bad_inputs() {
+        let clips = vec![clip(0.0, 3.0, 1.0)];
+        let before = clips.clone();
+        let mut slip = SlipState::new(1.5);
+
+        // Bad index (slip unchanged), including an empty slice.
+        assert!(!slip_clip_bounded(&clips, 9, &mut slip, 1.0, 10.0));
+        assert!(!slip_clip_bounded(&clips, usize::MAX, &mut slip, 1.0, 10.0));
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert!(!slip_clip_bounded(&empty, 0, &mut slip, 1.0, 10.0));
+        approx(slip.offset_sec, 1.5);
+
+        // Invalid source duration: zero, negative, non-finite.
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                !slip_clip_bounded(&clips, 0, &mut slip, 1.0, bad),
+                "source {bad}"
+            );
+            approx(slip.offset_sec, 1.5);
+        }
+
+        // Source shorter than the clip's 3s span cannot fit it.
+        assert!(!slip_clip_bounded(&clips, 0, &mut slip, 1.0, 2.5));
+        approx(slip.offset_sec, 1.5);
+
+        // Non-finite delta, mirroring slip_clip's rejection.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!slip_clip_bounded(&clips, 0, &mut slip, bad, 10.0), "delta {bad}");
+            approx(slip.offset_sec, 1.5);
+        }
+        assert_eq!(clips, before);
     }
 
     // --- slide_clip (web slide) / slide_selected ------------------------------

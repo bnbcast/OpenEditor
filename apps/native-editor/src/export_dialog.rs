@@ -32,6 +32,13 @@
 //! but the queued path does: the [`ExportRunner`] returned by
 //! [`ExportDialogState::confirm_and_start_export`] can be cancelled via
 //! `crate::export_queue::cancel_export`, which kills the ffmpeg child.
+//!
+//! Queue persistence seam: [`save_queue_snapshot`] /
+//! [`load_queue_snapshot`] delegate verbatim to
+//! `crate::export_queue::save_queue_to_path` / `load_queue_from_path`
+//! (the caller owns the queue and chooses the path), and
+//! [`default_queue_snapshot_path`] supplies the interim default
+//! location until the app layer passes a settings-driven path.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,8 +53,8 @@ use crate::export::{
     ExportFormat, ExportProgress, ExportSettings, VideoInputSpec,
 };
 use crate::export_queue::{
-    run_next_in_background_with_runner, ExportJobId, ExportQueue, ExportRunner,
-    ExportRunnerConfig, JobState, EXPORT_CANCELLED_ERROR,
+    load_queue_from_path, run_next_in_background_with_runner, save_queue_to_path, ExportJobId,
+    ExportQueue, ExportRunner, ExportRunnerConfig, JobState, EXPORT_CANCELLED_ERROR,
 };
 
 /// Default file name offered by [`save_export_dialog`].
@@ -55,6 +62,14 @@ pub const DEFAULT_EXPORT_FILE_NAME: &str = "output.mp4";
 
 /// File extensions in the export save-dialog filter.
 pub const EXPORT_EXTENSIONS: &[&str] = &["mp4"];
+
+/// Environment variable overriding the default export-queue snapshot
+/// path (see [`default_queue_snapshot_path`]).
+pub const EXPORT_QUEUE_SNAPSHOT_ENV_VAR: &str = "OPENREEL_EXPORT_QUEUE_PATH";
+
+/// File name of the default export-queue snapshot, resolved relative
+/// to the process working directory (see [`default_queue_snapshot_path`]).
+pub const DEFAULT_QUEUE_SNAPSHOT_FILE_NAME: &str = "export-queue.json";
 
 const MIN_DIMENSION_PX: u32 = 16;
 const MAX_DIMENSION_PX: u32 = 16_384;
@@ -322,6 +337,71 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
     Ok(settings)
 }
 
+// ---------------------------------------------------------------------------
+// Export-queue persistence seam
+// ---------------------------------------------------------------------------
+
+/// Persist queue STATE (jobs with settings/label/state, plus the id
+/// counter) to `path`, delegating verbatim to
+/// `crate::export_queue::save_queue_to_path`: pretty JSON written
+/// atomically (temp sibling + rename, rolling `<path>.bak`, missing
+/// parents created). Restore semantics are `export_queue`'s: a job
+/// saved while running reloads as queued (never resumed mid-encode),
+/// terminal jobs are preserved, and job ids are never reused. Errors
+/// propagate unchanged (they name the path).
+///
+/// This is a free function taking the path explicitly -- rather than
+/// stored dialog state -- because the caller owns the queue (in
+/// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
+/// location too; [`ExportDialogState`] deliberately stays exactly the
+/// settings/run-result fields documented on it.
+pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
+    save_queue_to_path(queue, path)
+}
+
+/// Load queue STATE previously written by [`save_queue_snapshot`],
+/// delegating verbatim to `crate::export_queue::load_queue_from_path`
+/// (same restore semantics: running jobs reload as queued, terminal
+/// jobs preserved). A missing/unreadable file or invalid snapshot is
+/// an `Err` naming the path -- never a silently emptied queue. The
+/// caller wraps the result in `Arc<Mutex<...>>` again as its app layer
+/// requires.
+pub fn load_queue_snapshot(path: &Path) -> Result<ExportQueue, String> {
+    load_queue_from_path(path)
+}
+
+/// Seam default location for the export-queue snapshot: the
+/// [`EXPORT_QUEUE_SNAPSHOT_ENV_VAR`] environment variable when set to
+/// a non-blank value, otherwise the relative path
+/// [`DEFAULT_QUEUE_SNAPSHOT_FILE_NAME`] (`export-queue.json`),
+/// resolved against the process working directory at save/load time.
+///
+/// This module has no application-directories or settings knowledge,
+/// so this default is only a seam for now: the integrator (`app.rs`,
+/// which owns the queue) should pass a settings-driven path explicitly
+/// to [`save_queue_snapshot`] / [`load_queue_snapshot`] instead of
+/// relying on the working-directory fallback.
+pub fn default_queue_snapshot_path() -> PathBuf {
+    default_queue_snapshot_path_from(
+        std::env::var(EXPORT_QUEUE_SNAPSHOT_ENV_VAR)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Pure core of [`default_queue_snapshot_path`] over an already-read
+/// environment value, so the override/fallback rules are testable
+/// without mutating the process environment (the `fonts.rs`
+/// `candidate_font_paths_with` pattern): a non-blank override wins
+/// (surrounding whitespace ignored), anything else falls back to
+/// [`DEFAULT_QUEUE_SNAPSHOT_FILE_NAME`].
+fn default_queue_snapshot_path_from(env_override: Option<&str>) -> PathBuf {
+    if let Some(override_path) = env_override.map(str::trim).filter(|value| !value.is_empty()) {
+        return PathBuf::from(override_path);
+    }
+    PathBuf::from(DEFAULT_QUEUE_SNAPSHOT_FILE_NAME)
+}
+
 /// Show the native save dialog for the export output, pre-filled with
 /// `default_name` (see [`ensure_mp4_extension`]). Returns the chosen
 /// path, or `None` if the user cancelled. An empty `default_name` falls
@@ -508,6 +588,22 @@ impl ExportDialogState {
         let settings = settings_from_json_value(value)?;
         self.settings = settings;
         Ok(())
+    }
+
+    /// Persist `queue` to [`default_queue_snapshot_path`] via
+    /// [`save_queue_snapshot`], for callers using the seam default.
+    ///
+    /// There is deliberately no stored `queue_path` field to consult:
+    /// [`ExportDialogState`] is exactly the settings + run-state fields
+    /// documented above, the caller owns the queue, and the snapshot
+    /// location should be the caller's explicit choice. Callers with a
+    /// settings-driven path should call
+    /// [`save_queue_snapshot(queue, path)`](save_queue_snapshot)
+    /// directly instead of this convenience; `self` carries no queue
+    /// state and is kept only for symmetry with the other dialog
+    /// persistence methods.
+    pub fn persist_queue(&self, queue: &ExportQueue) -> Result<(), String> {
+        save_queue_snapshot(queue, &default_queue_snapshot_path())
     }
 
     /// Record the latest progress line (call from the UI thread with
@@ -1598,5 +1694,134 @@ mod tests {
         });
         assert!(!clicked);
         assert_eq!(state, before);
+    }
+
+    /// Unique empty directory under the OS temp dir for one test (the
+    /// `export_queue.rs` persistence-test pattern).
+    fn queue_snapshot_temp_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "openreel-native-editor-export-dialog-queue-{tag}-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn queue_snapshot_seam_roundtrips_via_export_queue_direct_load() {
+        let dir = queue_snapshot_temp_dir("roundtrip");
+        // Nested path: the delegated save creates missing parents.
+        let path = dir.join("nested").join("export-queue.json");
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(ExportSettings::new("render/queued.mp4"), "Queued");
+        queue.jobs[0].settings.width = 1280;
+        let running = queue.enqueue(ExportSettings::new("render/running.mp4"), "Running");
+        let done = queue.enqueue(ExportSettings::new("render/done.mp4"), "Done");
+        let failed = queue.enqueue(ExportSettings::new("render/failed.mp4"), "Failed");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("render/done.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+
+        // Save via the dialog seam, load via `export_queue` directly:
+        // the seam must be a verbatim delegation, not a second format.
+        save_queue_snapshot(&queue, &path).expect("dialog seam saves queue");
+        assert!(path.is_file());
+        let restored =
+            crate::export_queue::load_queue_from_path(&path).expect("export_queue loads seam file");
+        assert_eq!(restored.len(), 4);
+        let queued_job = restored.get(queued).expect("queued job survives");
+        assert_eq!(queued_job.label, "Queued");
+        assert_eq!(queued_job.settings.width, 1280);
+        assert_eq!(queued_job.state, JobState::Queued);
+        assert_eq!(
+            restored.get(running).expect("running job survives").state,
+            JobState::Queued,
+            "interrupted encode restarts queued, never resumes"
+        );
+        assert_eq!(
+            restored.get(done).expect("done job survives").state,
+            JobState::Done {
+                path: PathBuf::from("render/done.mp4"),
+            }
+        );
+        assert_eq!(
+            restored.get(failed).expect("failed job survives").state,
+            JobState::Failed {
+                error: "encode exploded".to_string(),
+            }
+        );
+
+        // The dialog loader reads the same file identically...
+        let via_dialog = load_queue_snapshot(&path).expect("dialog seam loads queue");
+        assert_eq!(via_dialog.len(), restored.len());
+        assert_eq!(
+            via_dialog.get(done).expect("done job survives").state,
+            restored.get(done).expect("done job survives").state
+        );
+        assert_eq!(
+            via_dialog.get(failed).expect("failed job survives").state,
+            restored.get(failed).expect("failed job survives").state
+        );
+
+        // ...and the reverse delegation: `export_queue` save, dialog load.
+        let direct_path = dir.join("direct.json");
+        crate::export_queue::save_queue_to_path(&queue, &direct_path)
+            .expect("export_queue saves directly");
+        let via_dialog = load_queue_snapshot(&direct_path).expect("dialog seam loads direct file");
+        assert_eq!(via_dialog.len(), 4);
+        assert_eq!(
+            via_dialog.get(running).expect("running job survives").state,
+            JobState::Queued
+        );
+
+        // A missing snapshot file is a named Err through the seam too.
+        let err = load_queue_snapshot(&dir.join("missing.json"))
+            .expect_err("missing snapshot must fail");
+        assert!(err.contains("failed to read export queue"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_queue_snapshot_path_from_falls_back_and_honors_override() {
+        // No override (or a blank one): relative `export-queue.json`,
+        // resolved against the process working directory at use time.
+        for override_value in [None, Some(""), Some("   ")] {
+            let path = default_queue_snapshot_path_from(override_value);
+            assert_eq!(path, PathBuf::from(DEFAULT_QUEUE_SNAPSHOT_FILE_NAME));
+            assert!(path.is_relative(), "{path:?}");
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("export-queue.json")
+            );
+        }
+
+        // A non-blank override wins verbatim (whitespace trimmed).
+        assert_eq!(
+            default_queue_snapshot_path_from(Some("custom/queue.json")),
+            PathBuf::from("custom/queue.json")
+        );
+        assert_eq!(
+            default_queue_snapshot_path_from(Some("  custom/queue.json  ")),
+            PathBuf::from("custom/queue.json")
+        );
+        assert_eq!(
+            EXPORT_QUEUE_SNAPSHOT_ENV_VAR,
+            "OPENREEL_EXPORT_QUEUE_PATH",
+            "public default reads this variable on every call"
+        );
     }
 }

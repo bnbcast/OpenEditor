@@ -477,6 +477,24 @@ impl Track {
     pub fn duration_of_track(&self) -> f64 {
         self.clips.iter().map(Clip::end_time).fold(0.0, f64::max)
     }
+
+    /// Display name for this track: the trimmed `name` when it is
+    /// non-blank after trimming, else `Track {index + 1}`.
+    ///
+    /// `index` is the track's zero-based position, used only for the
+    /// fallback. The fallback format mirrors `default_track_name` in
+    /// `timeline.rs` exactly (`format!("Track {}", track + 1)`, so
+    /// index `0` reads `"Track 1"`). A name that is empty or all
+    /// whitespace falls back; surrounding whitespace on a non-blank
+    /// name is trimmed (interior whitespace is preserved). Pure.
+    pub fn display_name(&self, index: usize) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            format!("Track {}", index + 1)
+        } else {
+            name.to_string()
+        }
+    }
 }
 
 /// `TrackType`: the `Track.type` union from `types/timeline.ts`.
@@ -668,6 +686,45 @@ impl Clip {
         } else {
             0.0
         }
+    }
+
+    /// Label to show for this clip, by descending precedence:
+    ///
+    /// 1. This clip's own `label`, when present (`Some`) and non-blank
+    ///    after trimming — returned trimmed.
+    /// 2. `media_name` (the caller-resolved `MediaItem.name` for
+    ///    `media_id`, or `None` when unresolved), when non-blank after
+    ///    trimming — returned trimmed.
+    /// 3. This clip's `id`, returned verbatim.
+    ///
+    /// Trimming is `str::trim` (both ends, Unicode whitespace; interior
+    /// whitespace is preserved). A `None`, empty, or all-whitespace
+    /// candidate is skipped and the next precedence level applies, so
+    /// blank/whitespace-only labels and media names fall through
+    /// instead of producing a blank display string.
+    ///
+    /// Ambiguity: despite the name, `Clip.label` is not a free-text
+    /// title in the TS model — it is `MediaLabelId | null` (see the
+    /// field doc above), a Premiere-style palette id such as `"rose"`
+    /// or `"violet"`. This helper therefore surfaces that trimmed
+    /// palette id first (with typical palette ids, `media_name` is
+    /// only reached when the label is absent/`null`); no palette-name
+    /// resolution (e.g. `"rose"` -> `"Rose"`) is performed here.
+    /// Pure: reads `label`/`id` and the argument only, never mutates.
+    pub fn display_label(&self, media_name: Option<&str>) -> String {
+        if let Some(label) = &self.label {
+            let label = label.trim();
+            if !label.is_empty() {
+                return label.to_string();
+            }
+        }
+        if let Some(name) = media_name {
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        self.id.clone()
     }
 
     // No `is_audio` helper: `Clip` carries no kind/media-type field;
@@ -2101,5 +2158,75 @@ mod tests {
         assert_eq!(project.total_media_count(), 0);
         project.media_library.items.push(item);
         assert_eq!(project.total_media_count(), 1);
+    }
+
+    #[test]
+    fn clip_display_label_precedence_and_trimming() {
+        let mut clip = test_clip(0.0, 1.0); // id "clip-test", label None
+
+        // Own label wins over a present media name, returned trimmed.
+        // `label` is a `MediaLabelId` palette id in the TS model
+        // (e.g. "rose"), surfaced verbatim after trimming.
+        clip.label = Some("  rose  ".to_string());
+        assert_eq!(clip.display_label(Some("three-scenes.mp4")), "rose");
+        assert_eq!(clip.display_label(None), "rose");
+
+        // No label: the media name wins, returned trimmed (ends only;
+        // interior whitespace is preserved).
+        clip.label = None;
+        assert_eq!(
+            clip.display_label(Some("  three-scenes.mp4  ")),
+            "three-scenes.mp4"
+        );
+        assert_eq!(clip.display_label(Some("  two  words ")), "two  words");
+
+        // Neither: the clip id is the terminal fallback.
+        assert_eq!(clip.display_label(None), "clip-test");
+    }
+
+    #[test]
+    fn clip_display_label_blank_fallbacks_to_id() {
+        let mut clip = test_clip(0.0, 1.0);
+
+        // Blank/whitespace-only label falls through to the media name.
+        for blank in ["", "   ", "\t\n "] {
+            clip.label = Some(blank.to_string());
+            assert_eq!(
+                clip.display_label(Some("media.mp4")),
+                "media.mp4",
+                "label {blank:?} must fall through to the media name"
+            );
+            // ...and with no usable media name either, to the clip id.
+            assert_eq!(clip.display_label(None), "clip-test");
+            assert_eq!(clip.display_label(Some("")), "clip-test");
+            assert_eq!(clip.display_label(Some("  \t ")), "clip-test");
+        }
+
+        // Absent label + blank media name likewise yields the id.
+        clip.label = None;
+        assert_eq!(clip.display_label(Some("   ")), "clip-test");
+        assert_eq!(clip.display_label(Some("")), "clip-test");
+    }
+
+    #[test]
+    fn track_display_name_trims_and_defaults() {
+        let mut track = test_track(Vec::new());
+
+        // Non-blank name wins regardless of index, returned trimmed.
+        track.name = "Main".to_string();
+        assert_eq!(track.display_name(0), "Main");
+        assert_eq!(track.display_name(7), "Main");
+        track.name = "  Music  ".to_string();
+        assert_eq!(track.display_name(5), "Music");
+
+        // Blank/whitespace-only name falls back to `Track {index + 1}`,
+        // mirroring `timeline::default_track_name`.
+        for blank in ["", "   ", "\t\n"] {
+            track.name = blank.to_string();
+            assert_eq!(track.display_name(0), "Track 1", "name {blank:?}");
+            assert_eq!(track.display_name(1), "Track 2", "name {blank:?}");
+            assert_eq!(track.display_name(4), "Track 5", "name {blank:?}");
+            assert_eq!(track.display_name(9), "Track 10", "name {blank:?}");
+        }
     }
 }

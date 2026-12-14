@@ -23,6 +23,7 @@
 
 use crate::model;
 use egui::{DragValue, Grid, ScrollArea, SidePanel, Slider, TextEdit};
+use std::path::Path;
 
 /// Minimum clip scale, in percent.
 pub const MIN_SCALE_PERCENT: f32 = 10.0;
@@ -969,6 +970,231 @@ impl Default for ClipPropsView {
     fn default() -> Self {
         Self::new(ClipKind::Video, String::new())
     }
+}
+
+/// Serialize the transform + timing subset of a [`ClipPropsView`] as
+/// pretty JSON.
+///
+/// Exactly these snake_case keys are emitted (all numbers):
+///
+/// - `position_x` / `position_y` — canvas position;
+/// - `scale_x_percent` / `scale_y_percent` — per-axis scale in percent
+///   (the legacy `scale_percent` mirror is *not* emitted: it is derived
+///   from `scale_x_percent` by [`ClipPropsView::sanitize`]);
+/// - `rotation_degrees` — rotation in degrees;
+/// - `opacity` — effective opacity in `0..=1`;
+/// - `start_sec` / `duration_sec` — timeline timing in seconds (the
+///   T902 fields; see [`props_from_json`] for accepted input aliases).
+///
+/// Nothing else is included — no `name`, `kind`, volume/pan/mute, text,
+/// stabilization, or aspect-lock state.
+///
+/// The view is cloned and [`sanitize`](ClipPropsView::sanitize)d first
+/// (the input is never mutated), so out-of-range values are clamped and
+/// non-finite values become their neutral fallbacks instead of failing
+/// to serialize; the result is always finite JSON numbers. A round trip
+/// through [`props_from_json`] therefore preserves every emitted field
+/// of a sanitized view exactly.
+///
+/// View-only note: a preset applies to the VIEW only. [`props_from_json`]
+/// returns a [`ClipPropsView`] and neither fn writes a `model::Clip`.
+/// Note `app.rs` `reconcile_inspector` does not call
+/// [`apply_to_model_clip`](ClipPropsView::apply_to_model_clip) fully
+/// today (partial reconcile, T823), so even a loaded preset does not
+/// reach the model clip until that reconcile is completed and the
+/// caller applies the view.
+pub fn props_to_json(view: &ClipPropsView) -> String {
+    let mut clean = view.clone();
+    clean.sanitize();
+    let value = serde_json::json!({
+        "position_x": f64::from(clean.position_x),
+        "position_y": f64::from(clean.position_y),
+        "scale_x_percent": f64::from(clean.scale_x_percent),
+        "scale_y_percent": f64::from(clean.scale_y_percent),
+        "rotation_degrees": f64::from(clean.rotation_degrees),
+        "opacity": f64::from(clean.opacity),
+        "start_sec": clean.start_sec,
+        "duration_sec": clean.duration_sec,
+    });
+    // Infallible by construction: the sanitized tree holds only finite
+    // numbers, so serialization of this plain `Value` cannot fail; any
+    // unexpected error degrades to an empty object.
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Short name for a JSON value's type, for preset error messages.
+fn preset_json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Read the optional numeric field `field` of a preset object as `f64`:
+/// `Ok(None)` when the key is absent, `Err` naming `field` when it is
+/// present but not a finite JSON number (wrong type, `null`, or a
+/// number that overflows `f64`).
+fn preset_number_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<f64>, String> {
+    match object.get(field) {
+        None => Ok(None),
+        Some(value) => {
+            let number = value.as_f64().ok_or_else(|| {
+                format!(
+                    "preset field `{field}`: expected a finite number, found {}",
+                    preset_json_type_name(value)
+                )
+            })?;
+            if number.is_finite() {
+                Ok(Some(number))
+            } else {
+                Err(format!(
+                    "preset field `{field}`: expected a finite number, found non-finite `{number}`"
+                ))
+            }
+        }
+    }
+}
+
+/// Read the first present field of `fields` (canonical key first, then
+/// aliases) via [`preset_number_field`]; `Ok(None)` when none is present.
+fn preset_number_first(
+    object: &serde_json::Map<String, serde_json::Value>,
+    fields: &[&str],
+) -> Result<Option<f64>, String> {
+    for field in fields {
+        if let Some(number) = preset_number_field(object, field)? {
+            return Ok(Some(number));
+        }
+    }
+    Ok(None)
+}
+
+/// Read an optional preset field as `f32`, additionally rejecting
+/// finite `f64` values that overflow `f32` (naming `field`).
+fn preset_f32_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<f32>, String> {
+    match preset_number_field(object, field)? {
+        None => Ok(None),
+        Some(number) => {
+            let narrowed = number as f32;
+            if narrowed.is_finite() {
+                Ok(Some(narrowed))
+            } else {
+                Err(format!(
+                    "preset field `{field}`: expected a finite number, found non-finite `{number}`"
+                ))
+            }
+        }
+    }
+}
+
+/// Parse a transform preset (see [`props_to_json`] for the emitted
+/// format) back into a [`ClipPropsView`].
+///
+/// The top level must be a JSON object; malformed JSON and a
+/// non-object top level are `Err`s. Parsing is partial: any of the
+/// preset fields may be missing, in which case its value comes from
+/// the [`ClipPropsView::new`] defaults (`ClipPropsView::new(ClipKind::Video, "")`,
+/// which is also what `ClipPropsView::default()` is — so a loaded
+/// preset has kind `Video` and an empty name). Present fields are
+/// overlaid onto those defaults; a present field that is not a finite
+/// JSON number (string, boolean, `null`, array, object, or an
+/// overflowing/non-finite number) is an `Err` naming that field.
+/// Unknown fields are ignored. For timing inputs the aliases `start`
+/// / `start_time` (for `start_sec`) and `duration` (for
+/// `duration_sec`) are also accepted when the canonical key is absent.
+///
+/// The result is [`sanitize`](ClipPropsView::sanitize)d before being
+/// returned, so finite but out-of-range values are clamped into range
+/// (e.g. `opacity: 2` -> `1`, a negative `duration_sec` -> the
+/// [`MIN_CLIP_DURATION_SEC`] floor) rather than rejected, and the
+/// legacy `scale_percent` mirror is synced from `scale_x_percent`.
+///
+/// View-only note: a preset applies to the VIEW only — this returns a
+/// [`ClipPropsView`] and writes no `model::Clip`. Note `app.rs`
+/// `reconcile_inspector` does not call
+/// [`apply_to_model_clip`](ClipPropsView::apply_to_model_clip) fully
+/// today (partial reconcile, T823), so a loaded preset does not reach
+/// the model clip until that reconcile is completed and the caller
+/// applies the view.
+pub fn props_from_json(json: &str) -> Result<ClipPropsView, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid preset JSON: {e}"))?;
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "invalid preset JSON: expected a top-level object, found {}",
+            preset_json_type_name(&value)
+        )
+    })?;
+
+    // Missing fields keep the `::new()` defaults; present fields are
+    // overlaid (validated finite numbers) and sanitized below.
+    let mut view = ClipPropsView::new(ClipKind::Video, String::new());
+    if let Some(position_x) = preset_f32_field(object, "position_x")? {
+        view.position_x = position_x;
+    }
+    if let Some(position_y) = preset_f32_field(object, "position_y")? {
+        view.position_y = position_y;
+    }
+    if let Some(scale_x_percent) = preset_f32_field(object, "scale_x_percent")? {
+        view.scale_x_percent = scale_x_percent;
+    }
+    if let Some(scale_y_percent) = preset_f32_field(object, "scale_y_percent")? {
+        view.scale_y_percent = scale_y_percent;
+    }
+    if let Some(rotation_degrees) = preset_f32_field(object, "rotation_degrees")? {
+        view.rotation_degrees = rotation_degrees;
+    }
+    if let Some(opacity) = preset_f32_field(object, "opacity")? {
+        view.opacity = opacity;
+    }
+    if let Some(start_sec) = preset_number_first(object, &["start_sec", "start", "start_time"])? {
+        view.start_sec = start_sec;
+    }
+    if let Some(duration_sec) = preset_number_first(object, &["duration_sec", "duration"])? {
+        view.duration_sec = duration_sec;
+    }
+    view.sanitize();
+    Ok(view)
+}
+
+/// Write `view`'s transform preset to `path` as pretty JSON (see
+/// [`props_to_json`]).
+///
+/// Thin wrapper: a direct `fs::write` of exactly the
+/// [`props_to_json`] output (creating/truncating the file). The parent
+/// directory is NOT created — the caller owns ensuring it exists, so a
+/// missing parent is an `Err` (as a `String`).
+pub fn save_props_preset(path: impl AsRef<Path>, view: &ClipPropsView) -> Result<(), String> {
+    let path = path.as_ref();
+    let json = props_to_json(view);
+    std::fs::write(path, json)
+        .map_err(|e| format!("failed to write preset to {}: {e}", path.display()))
+}
+
+/// Read a transform preset previously written by [`save_props_preset`].
+///
+/// Thin wrapper: `fs::read_to_string` plus [`props_from_json`], so
+/// read/parse failures are `Err`s (`String`s) describing `path`. A
+/// missing file is an `Err`, not a default view.
+///
+/// The returned view is view state only (see the view-only note on
+/// [`props_from_json`]): loading a preset does not apply it to any
+/// `model::Clip`.
+pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String> {
+    let path = path.as_ref();
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read preset from {}: {e}", path.display()))?;
+    props_from_json(&json).map_err(|e| format!("invalid preset in {}: {e}", path.display()))
 }
 
 /// Render the stabilization section into an existing `ui`.
@@ -2379,5 +2605,168 @@ mod tests {
             ClipKind::from(crate::model::TrackType::Graphics),
             ClipKind::Image
         );
+    }
+
+    // --- transform preset persistence (props_to_json / props_from_json) ---
+
+    #[test]
+    fn preset_roundtrip_full_view_preserves_all_fields() {
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.position_x = 12.5;
+        view.position_y = -7.25;
+        view.set_scale_x(150.5);
+        view.set_scale_y(75.25);
+        view.rotation_degrees = -30.5;
+        view.opacity = 0.4;
+        view.set_start_sec(2.5);
+        view.set_duration_sec(3.25);
+        // Fields outside the preset subset must not affect the round trip.
+        view.volume = 0.25;
+        view.sanitize();
+
+        let json = props_to_json(&view);
+        // Pretty JSON object with exactly the documented snake_case keys.
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("preset is valid JSON");
+        let object = parsed.as_object().expect("preset is an object");
+        for key in [
+            "position_x",
+            "position_y",
+            "scale_x_percent",
+            "scale_y_percent",
+            "rotation_degrees",
+            "opacity",
+            "start_sec",
+            "duration_sec",
+        ] {
+            assert!(object.contains_key(key), "missing key {key} in {json}");
+        }
+        assert_eq!(object.len(), 8, "unexpected extra keys in {json}");
+
+        let loaded = props_from_json(&json).expect("preset parses");
+        assert_eq!(loaded.position_x, view.position_x);
+        assert_eq!(loaded.position_y, view.position_y);
+        assert_eq!(loaded.scale_x_percent, view.scale_x_percent);
+        assert_eq!(loaded.scale_y_percent, view.scale_y_percent);
+        assert_eq!(loaded.scale_percent, view.scale_x_percent);
+        assert_eq!(loaded.rotation_degrees, view.rotation_degrees);
+        assert_eq!(loaded.opacity, view.opacity);
+        assert_eq!(loaded.start_sec, view.start_sec);
+        assert_eq!(loaded.duration_sec, view.duration_sec);
+    }
+
+    #[test]
+    fn preset_partial_json_fills_missing_fields_from_defaults() {
+        let loaded = props_from_json(r#"{"opacity": 0.5}"#).expect("partial preset parses");
+
+        assert_eq!(loaded.opacity, 0.5);
+        // Everything not present comes from the `::new()` defaults.
+        let defaults = ClipPropsView::new(ClipKind::Video, String::new());
+        assert_eq!(loaded.position_x, defaults.position_x);
+        assert_eq!(loaded.position_y, defaults.position_y);
+        assert_eq!(loaded.scale_x_percent, defaults.scale_x_percent);
+        assert_eq!(loaded.scale_y_percent, defaults.scale_y_percent);
+        assert_eq!(loaded.scale_percent, defaults.scale_percent);
+        assert_eq!(loaded.rotation_degrees, defaults.rotation_degrees);
+        assert_eq!(loaded.start_sec, defaults.start_sec);
+        assert_eq!(loaded.duration_sec, defaults.duration_sec);
+        assert_eq!(loaded.duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(loaded.kind, defaults.kind);
+        assert_eq!(loaded.name, defaults.name);
+    }
+
+    #[test]
+    fn preset_wrong_type_is_err_naming_the_field() {
+        let err = props_from_json(r#"{"opacity": "half"}"#).unwrap_err();
+        assert!(err.contains("opacity"), "error should name field: {err}");
+
+        let err = props_from_json(r#"{"position_x": true}"#).unwrap_err();
+        assert!(
+            err.contains("position_x"),
+            "error should name field: {err}"
+        );
+
+        let err = props_from_json(r#"{"duration_sec": null}"#).unwrap_err();
+        assert!(
+            err.contains("duration_sec"),
+            "error should name field: {err}"
+        );
+
+        // Non-finite / overflowing numbers are rejected, not sanitized.
+        assert!(props_from_json(r#"{"opacity": 1e999}"#).is_err());
+    }
+
+    #[test]
+    fn preset_unknown_fields_are_ignored() {
+        let loaded = props_from_json(
+            r#"{"opacity": 0.5, "bogus": 123, "nested": {"x": 1}, "scale_percent": 999, "name": "nope"}"#,
+        )
+        .expect("unknown fields do not fail parsing");
+
+        assert_eq!(loaded.opacity, 0.5);
+        // Unknown keys overlay nothing: defaults (and the derived
+        // `scale_percent` mirror) are untouched.
+        assert_eq!(loaded.scale_x_percent, 100.0);
+        assert_eq!(loaded.scale_percent, 100.0);
+        assert_eq!(loaded.position_x, 0.0);
+        assert_eq!(loaded.name, "");
+    }
+
+    #[test]
+    fn preset_sanitizes_out_of_range_finite_values() {
+        let loaded = props_from_json(
+            r#"{"opacity": 2.0, "scale_x_percent": 9999.0, "rotation_degrees": 270.0, "duration_sec": 0.0, "start_sec": -3.0}"#,
+        )
+        .expect("finite out-of-range values parse");
+        assert_eq!(loaded.opacity, MAX_OPACITY);
+        assert_eq!(loaded.scale_x_percent, MAX_SCALE_PERCENT);
+        assert_eq!(loaded.rotation_degrees, MAX_ROTATION_DEGREES);
+        assert_eq!(loaded.duration_sec, MIN_CLIP_DURATION_SEC);
+        assert_eq!(loaded.start_sec, DEFAULT_START_SEC);
+    }
+
+    #[test]
+    fn preset_timing_aliases_are_accepted_on_input() {
+        let loaded = props_from_json(r#"{"start": 2.5, "duration": 3.5}"#)
+            .expect("timing aliases parse");
+        assert_eq!(loaded.start_sec, 2.5);
+        assert_eq!(loaded.duration_sec, 3.5);
+
+        // The canonical key wins when both are present.
+        let loaded =
+            props_from_json(r#"{"start_sec": 1.0, "start": 2.5}"#).expect("canonical wins");
+        assert_eq!(loaded.start_sec, 1.0);
+    }
+
+    #[test]
+    fn preset_file_roundtrip_and_missing_parent_is_err() {
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.position_x = 10.0;
+        view.opacity = 0.25;
+        view.set_duration_sec(4.5);
+        view.sanitize();
+
+        let dir = std::env::temp_dir();
+        let path =
+            dir.join(format!("openreel-inspector-preset-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        save_props_preset(&path, &view).expect("preset saves");
+        let contents = std::fs::read_to_string(&path).expect("preset file reads");
+        assert_eq!(contents, props_to_json(&view));
+
+        let loaded = load_props_preset(&path).expect("preset loads");
+        assert_eq!(loaded.position_x, view.position_x);
+        assert_eq!(loaded.opacity, view.opacity);
+        assert_eq!(loaded.duration_sec, view.duration_sec);
+        let _ = std::fs::remove_file(&path);
+
+        // Thin wrapper: parent directory is not created.
+        let missing_parent = dir
+            .join(format!("openreel-inspector-preset-no-dir-{}", std::process::id()))
+            .join("preset.json");
+        assert!(save_props_preset(&missing_parent, &view).is_err());
+        // A missing file is an `Err`, not a default view.
+        assert!(load_props_preset(&missing_parent).is_err());
     }
 }

@@ -47,6 +47,18 @@
 //! missing-glyph ("tofu") boxes until a CJK-capable font with proper
 //! fallback is registered with the renderer. Wiring font fallback is left
 //! to the rendering layer; do not expect this module to fix glyph coverage.
+//!
+//! # First-run language detection
+//!
+//! When no explicit language is saved, [`default_language`] (the same
+//! value as [`detect_language`]) supplies the first-run default: env
+//! `LANGUAGE` (colon-separated list) > `LC_ALL` > `LC_MESSAGES` > `LANG`,
+//! then the OS preferred-language list (`sys_locale::get_locales()`), then
+//! `"en"`. Detection is cached process-wide and applies only to the
+//! *absence* of an explicit value — a persisted explicit language
+//! (including a deliberate `"en"`) is never re-detected or overridden; on
+//! first save the detected value freezes as an ordinary explicit value.
+//! `I18n::default()` deliberately remains `"en"`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -105,21 +117,24 @@ pub fn languages() -> &'static [(&'static str, &'static str)] {
     LANGUAGE_NAMES
 }
 
-/// Normalize a user/system locale string to one of [`LOCALES`].
+/// Fallible twin of [`normalize_locale`]: normalize `raw` to a shipped
+/// locale, or `None` when unsupported (instead of the `"en"` fallback).
 ///
-/// Matching is case-insensitive and treats `_` as `-` (`zh_CN` -> `zh-CN`).
-/// A bare or prefixed `zh` maps to `"zh-CN"` (mirroring the TypeScript
-/// `resolveLocale` in `packages/i18n/src/index.ts`); any other base language
-/// present in [`LOCALES`] (`fr-FR` -> `fr`) is used as-is. Unknown or empty
-/// input falls back to `"en"`.
-pub fn normalize_locale(input: &str) -> &'static str {
-    let normalized = input.trim().replace('_', "-");
+/// Rules are identical to [`normalize_locale`]: trim, `_` -> `-`,
+/// case-insensitive exact match against [`LOCALES`], then base-language
+/// match (`fr-FR` -> `fr`), with any `zh` base (`zh`, `zh-TW`, `zh-Hant`,
+/// ...) mapping unconditionally to `"zh-CN"`. A supported English input
+/// returns `Some("en")`, which distinguishes a deliberate/first-preference
+/// English from an unsupported fallback — detection relies on that to stop
+/// at a supported `"en"` rather than falling through to later candidates.
+pub fn try_normalize_locale(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('_', "-");
     if normalized.is_empty() {
-        return "en";
+        return None;
     }
     for &locale in LOCALES {
         if normalized.eq_ignore_ascii_case(locale) {
-            return locale;
+            return Some(locale.to_string());
         }
     }
     let base = normalized
@@ -128,14 +143,129 @@ pub fn normalize_locale(input: &str) -> &'static str {
         .unwrap_or_default()
         .to_ascii_lowercase();
     if base == "zh" {
-        return "zh-CN";
+        return Some("zh-CN".to_string());
     }
     for &locale in LOCALES {
         if base.eq_ignore_ascii_case(locale) {
+            return Some(locale.to_string());
+        }
+    }
+    None
+}
+
+/// Normalize a user/system locale string to one of [`LOCALES`].
+///
+/// Matching is case-insensitive and treats `_` as `-` (`zh_CN` -> `zh-CN`).
+/// A bare or prefixed `zh` maps to `"zh-CN"` (mirroring the TypeScript
+/// `resolveLocale` in `packages/i18n/src/index.ts`); any other base language
+/// present in [`LOCALES`] (`fr-FR` -> `fr`) is used as-is. Unknown or empty
+/// input falls back to `"en"`.
+pub fn normalize_locale(input: &str) -> &'static str {
+    try_normalize_locale(input)
+        .and_then(|normalized| {
+            LOCALES
+                .iter()
+                .copied()
+                .find(|&locale| locale == normalized.as_str())
+        })
+        .unwrap_or("en")
+}
+
+/// Strip POSIX `.encoding` / `@modifier` suffixes (`fr_FR.UTF-8` -> `fr_FR`,
+/// `zh_TW.UTF-8@dict` -> `zh_TW`); also trims surrounding whitespace.
+fn strip_posix_suffix(value: &str) -> &str {
+    value.trim().split(['.', '@']).next().unwrap_or_default()
+}
+
+/// Candidate locales from environment variables, in precedence order:
+/// `LANGUAGE` (colon-separated priority list, split on `:`) > `LC_ALL` >
+/// `LC_MESSAGES` > `LANG`. Empty/whitespace entries are dropped. Pure:
+/// reads only via `get_env`.
+fn env_language_candidates<F>(get_env: &F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = Vec::new();
+    if let Some(language) = get_env("LANGUAGE") {
+        for part in language.split(':') {
+            let part = strip_posix_suffix(part);
+            if !part.is_empty() {
+                out.push(part.to_string());
+            }
+        }
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Some(value) = get_env(key) {
+            let stripped = strip_posix_suffix(&value);
+            if !stripped.is_empty() {
+                out.push(stripped.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Pure detection core: first *supported* candidate wins — env candidates
+/// (`LANGUAGE` colon list > `LC_ALL` > `LC_MESSAGES` > `LANG`, see
+/// `env_language_candidates`) in order, then `system_locales` (the OS
+/// preferred-language list) in order. Unsupported candidates fall through;
+/// a supported `"en"` stops the search (web `resolveLocale` parity);
+/// if nothing is supported, `"en"`.
+///
+/// Explicit persisted settings are never consulted here and must never be
+/// overridden by detection: callers invoke this only for the first-run
+/// default when no explicit language is present (see [`default_language`]).
+pub fn detect_language_from<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    system_locales: &[String],
+) -> String {
+    for candidate in env_language_candidates(&get_env)
+        .iter()
+        .chain(system_locales.iter())
+    {
+        if let Some(locale) = try_normalize_locale(strip_posix_suffix(candidate)) {
             return locale;
         }
     }
-    "en"
+    "en".to_string()
+}
+
+/// Process-wide cache for [`detect_language`]: the platform query runs once.
+static DETECTED_LANGUAGE: OnceLock<String> = OnceLock::new();
+
+/// First-run default language: OS-detected locale (env chain first, then
+/// the platform preferred-language list, then `"en"`; see
+/// [`detect_language_from`]), normalized to a shipped locale. Cached for
+/// the process lifetime.
+///
+/// This applies only when no explicit language is saved. An explicit
+/// persisted setting — including a deliberate choice of English on a
+/// non-English OS — is never re-detected or overridden; detection hooks
+/// only the absence of a value (missing/corrupt settings, missing field).
+pub fn detect_language() -> String {
+    DETECTED_LANGUAGE
+        .get_or_init(|| {
+            let system_locales: Vec<String> = sys_locale::get_locales().collect();
+            detect_language_from(|key| std::env::var(key).ok(), &system_locales)
+        })
+        .clone()
+}
+
+/// Alias for [`detect_language`] (the name used in the T943 design doc).
+pub fn detected_system_language() -> String {
+    detect_language()
+}
+
+/// Default language to use when no explicit language is saved: the
+/// detected system language ([`detect_language`]).
+///
+/// Explicit settings are never re-detected: a persisted `settings.language`
+/// (even `"en"` chosen deliberately) goes through the existing
+/// normalization/sanitization path unchanged. This function is only
+/// reached via absence points — the serde missing-field default and
+/// `Settings::default()` — never as `"if language == en then detect"`.
+pub fn default_language() -> String {
+    detect_language()
 }
 
 /// Parse a flat locale JSON document (`{"File": "文件", ...}`).
@@ -799,6 +929,185 @@ mod tests {
         assert_eq!(normalize_locale("fr-FR"), "fr");
         assert_eq!(normalize_locale(""), "en");
         assert_eq!(normalize_locale("xx-YY"), "en");
+    }
+
+    #[test]
+    fn try_normalize_locale_matrix() {
+        // Supported: exact, base-language, and case/underscore variants.
+        let supported: &[(&str, &str)] = &[
+            ("en", "en"),
+            ("en-GB", "en"),
+            ("EN_us", "en"),
+            ("fr", "fr"),
+            ("fr-FR", "fr"),
+            ("FR_fr", "fr"),
+            ("cs-CZ", "cs"),
+            ("tr-TR", "tr"),
+            ("vi-VN", "vi"),
+            ("zh-CN", "zh-CN"),
+            ("ZH_cn", "zh-CN"),
+            ("zh", "zh-CN"),
+            // Existing zh mapping: any zh base -> zh-CN (incl. Traditional).
+            ("zh-TW", "zh-CN"),
+            ("zh-Hant-TW", "zh-CN"),
+            ("zh-HK", "zh-CN"),
+            ("  fr  ", "fr"),
+        ];
+        for &(input, expected) in supported {
+            assert_eq!(
+                try_normalize_locale(input),
+                Some(expected.to_string()),
+                "try_normalize_locale({input:?})"
+            );
+            assert_eq!(normalize_locale(input), expected, "normalize_locale({input:?})");
+        }
+        // Unsupported / empty -> None (no "en" fallback in the twin).
+        for input in ["", "  ", "de", "de-DE", "xx-YY", "C", "POSIX"] {
+            assert_eq!(try_normalize_locale(input), None, "try_normalize_locale({input:?})");
+            assert_eq!(normalize_locale(input), "en", "normalize fallback for {input:?}");
+        }
+        // Supported en is Some("en"), distinct from unsupported None above.
+        assert_eq!(try_normalize_locale("en-US"), Some("en".to_string()));
+    }
+
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            for &(name, value) in pairs {
+                if name == key {
+                    return Some(value.to_string());
+                }
+            }
+            None
+        }
+    }
+
+    fn system(locales: &[&str]) -> Vec<String> {
+        locales.iter().map(|locale| (*locale).to_string()).collect()
+    }
+
+    #[test]
+    fn detect_language_from_env_priority_colon_list_and_fallthrough() {
+        // Precedence: LANGUAGE > LC_ALL > LC_MESSAGES > LANG.
+        assert_eq!(
+            detect_language_from(
+                env_from(&[
+                    ("LANGUAGE", "tr"),
+                    ("LC_ALL", "fr_FR"),
+                    ("LC_MESSAGES", "cs_CZ"),
+                    ("LANG", "vi_VN"),
+                ]),
+                &system(&["en"]),
+            ),
+            "tr"
+        );
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LC_ALL", "fr_FR"), ("LC_MESSAGES", "cs_CZ"), ("LANG", "vi_VN")]),
+                &system(&[]),
+            ),
+            "fr"
+        );
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LC_MESSAGES", "cs_CZ"), ("LANG", "vi_VN")]),
+                &system(&[]),
+            ),
+            "cs"
+        );
+        assert_eq!(
+            detect_language_from(env_from(&[("LANG", "vi_VN")]), &system(&[])),
+            "vi"
+        );
+        // LANGUAGE colon list: first supported entry wins.
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LANGUAGE", "fr_FR.UTF-8:en_US")]),
+                &system(&["cs"]),
+            ),
+            "fr"
+        );
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LANGUAGE", "de-DE:cs_CZ")]),
+                &system(&[]),
+            ),
+            "cs"
+        );
+        // Unsupported LANGUAGE entries fall through to LC_ALL.
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LANGUAGE", "de:xx"), ("LC_ALL", "tr")]),
+                &system(&[]),
+            ),
+            "tr"
+        );
+        // Unsupported env falls through to the system list (order kept).
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LC_ALL", "de_DE.UTF-8")]),
+                &system(&["fr-FR"]),
+            ),
+            "fr"
+        );
+        // POSIX suffix/modifier stripping; zh base rule applies.
+        assert_eq!(
+            detect_language_from(env_from(&[("LANG", "zh_TW.UTF-8@dict")]), &system(&[])),
+            "zh-CN"
+        );
+        assert_eq!(
+            detect_language_from(env_from(&[("LANG", "zh-Hant-TW")]), &system(&[])),
+            "zh-CN"
+        );
+        // C locale does not block later candidates.
+        assert_eq!(
+            detect_language_from(env_from(&[("LANG", "C.UTF-8")]), &system(&["vi-VN"])),
+            "vi"
+        );
+        // Blanks are treated as unset.
+        assert_eq!(
+            detect_language_from(
+                env_from(&[("LANGUAGE", "  "), ("LC_ALL", ""), ("LANG", "")]),
+                &system(&["tr"]),
+            ),
+            "tr"
+        );
+        // Nothing anywhere -> "en".
+        assert_eq!(detect_language_from(env_from(&[]), &system(&[])), "en");
+    }
+
+    #[test]
+    fn detect_language_from_supported_en_stops_the_search() {
+        // System list: supported en first -> en, later fr never reached.
+        assert_eq!(
+            detect_language_from(env_from(&[]), &system(&["en-GB", "fr"])),
+            "en"
+        );
+        // Env en wins over a supported system locale.
+        assert_eq!(
+            detect_language_from(env_from(&[("LANG", "en_US")]), &system(&["fr"])),
+            "en"
+        );
+        // Platform list loop skips unsupported entries only.
+        assert_eq!(
+            detect_language_from(env_from(&[]), &system(&["de-DE", "cs-CZ"])),
+            "cs"
+        );
+    }
+
+    #[test]
+    fn detect_language_is_a_shipped_locale() {
+        // Host-independent invariant: whatever the CI/dev machine locale,
+        // the cached detector always lands on a shipped locale, and
+        // repeated calls (cache) agree.
+        let detected = detect_language();
+        assert!(
+            LOCALES.contains(&detected.as_str()),
+            "detect_language() = {detected:?} not in LOCALES"
+        );
+        assert_eq!(detect_language(), detected);
+        assert_eq!(detected_system_language(), detected);
+        assert_eq!(default_language(), detected);
+        assert!(LOCALES.contains(&default_language().as_str()));
     }
 
     #[test]

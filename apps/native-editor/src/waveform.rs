@@ -22,6 +22,9 @@
 //! temp-sibling-plus-rename save, and [`load_peaks_cache`] /
 //! [`cached_peaks_for_media`] read it back only when it validates
 //! (current version, `peaks.len() == buckets`, finite values).
+//! [`decode_peaks_for_media`] wires the sidecar into the decode path
+//! on its worker thread (see that function for the flow and the v1
+//! no-mtime-check limitation).
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -169,6 +172,13 @@ pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
 /// this version.
 pub const PEAKS_CACHE_VERSION: u32 = 1;
 
+/// Maximum peaks sidecar size [`load_peaks_cache`] will read
+/// (8 MiB, R1/R8 of `JSON-LIMITS-AUDIT.md`). A sidecar larger than
+/// this (by `metadata` length, checked before any read) is a miss,
+/// exactly like a missing/corrupt one. Real caches are one float per
+/// bucket, so well under this bound.
+pub const MAX_PEAKS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// On-disk peaks sidecar for one media file: the bucketized peaks from
 /// [`compute_peaks`] / [`decode_peaks_for_media`], so reopening a
 /// project can render its waveform without decoding the media again.
@@ -240,12 +250,25 @@ pub fn save_peaks_cache(path: &Path, cache: &PeaksCache) -> Result<(), String> {
 /// Loads and validates the peaks cache at `path`.
 ///
 /// Returns `None` — never panics, never a partial result — when the
-/// file is missing/unreadable, is not a [`PeaksCache`] JSON document,
-/// or fails validation (`version != PEAKS_CACHE_VERSION`,
-/// `buckets == 0`, `peaks.len() != buckets`, or any non-finite peak).
-/// A corrupt or stale sidecar is indistinguishable from no sidecar,
+/// file is missing/unreadable, is larger than
+/// [`MAX_PEAKS_CACHE_BYTES`] (checked via `metadata` before any
+/// read, so an oversize planted sidecar is never materialized),
+/// is not a [`PeaksCache`] JSON document, or fails validation
+/// (`version != PEAKS_CACHE_VERSION`, `buckets == 0`,
+/// `peaks.len() != buckets`, or any non-finite peak). A corrupt,
+/// oversize, or stale sidecar is indistinguishable from no sidecar,
 /// so callers can simply fall back to decoding.
 pub fn load_peaks_cache(path: &Path) -> Option<PeaksCache> {
+    load_peaks_cache_with_cap(path, MAX_PEAKS_CACHE_BYTES)
+}
+
+/// [`load_peaks_cache`] with an explicit byte cap, factored out so
+/// tests can exercise the oversize rejection with a small cap
+/// instead of writing >8 MiB.
+fn load_peaks_cache_with_cap(path: &Path, cap: u64) -> Option<PeaksCache> {
+    if std::fs::metadata(path).ok()?.len() > cap {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let cache: PeaksCache = serde_json::from_str(&text).ok()?;
     if cache.version != PEAKS_CACHE_VERSION
@@ -315,6 +338,28 @@ pub fn level_at_time(peaks: &[f32], playhead01: f32) -> f32 {
 /// `Vec` (or disconnects if the send itself fails because the caller
 /// dropped it). Every error — ffmpeg missing/failing to spawn, a decode
 /// failure (non-zero exit), or a read error — sends an empty `Vec`.
+///
+/// Sidecar cache (T977, wiring the T904 cache): the cache check runs
+/// *inside* the worker thread, before any decode — not synchronously
+/// on the caller (typically UI) thread before spawning. A hit
+/// ([`cached_peaks_for_media`] at exactly `buckets`) is sent and the
+/// worker never spawns ffmpeg; a miss decodes exactly as before and,
+/// on success only (a non-empty result of `buckets` peaks), saves the
+/// peaks to [`peaks_cache_path`] as a [`PEAKS_CACHE_VERSION`] best
+/// effort before sending them — save errors (e.g. a read-only media
+/// directory) are ignored and never change the result, and a failed
+/// decode (empty result) writes nothing. Keeping the check inside the
+/// worker keeps both the sidecar read (capped at
+/// [`MAX_PEAKS_CACHE_BYTES`]) and the save's filesystem IO off the
+/// caller thread; the only cost on a hit is the thread spawn itself,
+/// and the return type/flow is unchanged.
+///
+/// Limitation (v1): the sidecar carries no mtime/size/hash of the
+/// media, so no staleness check is possible — if the media file is
+/// replaced or edited in place after its cache was written, the stale
+/// cached peaks are returned until the sidecar is removed or a
+/// different bucket count is requested. A future version should store
+/// and validate a media fingerprint (mtime + size at minimum).
 pub fn decode_peaks_for_media(
     path: impl AsRef<Path> + Send + 'static,
     buckets: usize,
@@ -327,7 +372,26 @@ pub fn decode_peaks_for_media(
     let spawned = std::thread::Builder::new()
         .name("waveform-decode".to_string())
         .spawn(move || {
-            let peaks = decode_peaks_blocking(&path, buckets);
+            // Cache first, inside the worker (see doc): a hit sends
+            // without spawning ffmpeg; a miss decodes, then saves
+            // best-effort on success before sending.
+            let peaks = match cached_peaks_for_media(&path, buckets) {
+                Some(cached) => cached,
+                None => {
+                    let peaks = decode_peaks_blocking(&path, buckets);
+                    if !peaks.is_empty() && peaks.len() == buckets {
+                        let _ = save_peaks_cache(
+                            &peaks_cache_path(&path),
+                            &PeaksCache {
+                                version: PEAKS_CACHE_VERSION,
+                                buckets,
+                                peaks: peaks.clone(),
+                            },
+                        );
+                    }
+                    peaks
+                }
+            };
             let _ = thread_tx.send(peaks);
         });
     if spawned.is_err() {
@@ -866,12 +930,77 @@ mod tests {
     fn decode_of_missing_file_sends_empty_vec() {
         // ffmpeg absent, or present-but-unable-to-open the path: either
         // way the channel must deliver an empty vec, never an error.
+        // No sidecar exists for this path either, so this is the cache
+        // miss -> decode -> fail path; the empty result must not be
+        // saved as a cache (the success-only guard in the worker).
         let missing = PathBuf::from("waveform-definitely-missing-media.xyz");
         let rx = decode_peaks_for_media(missing, 8);
         let peaks = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("decode thread must send a result");
         assert!(peaks.is_empty());
+    }
+
+    #[test]
+    fn decode_peaks_for_media_returns_cached_peaks_without_media_file() {
+        // T977 hit path: a pre-seeded valid sidecar beside a media path
+        // that does not exist on disk. If the worker attempted an
+        // ffmpeg decode it could only fail (empty vec, as in
+        // `decode_of_missing_file_sends_empty_vec`), so receiving the
+        // cached peaks exactly proves the cache short-circuits before
+        // any ffmpeg spawn (the worker thread itself still spawns).
+        let dir = peaks_cache_temp_dir("decode-cache-hit");
+        let media_path = dir.join("clip.wav");
+        assert!(!media_path.exists(), "media file must not exist");
+        let cached_peaks = vec![0.125_f32, 0.5, 0.25, 1.0];
+        save_peaks_cache(
+            &peaks_cache_path(&media_path),
+            &PeaksCache {
+                version: PEAKS_CACHE_VERSION,
+                buckets: cached_peaks.len(),
+                peaks: cached_peaks.clone(),
+            },
+        )
+        .unwrap();
+
+        let rx = decode_peaks_for_media(media_path, cached_peaks.len());
+        let peaks = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("decode thread must send a result");
+        assert_eq!(peaks, cached_peaks);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_peaks_for_media_cache_miss_at_other_resolution_falls_through() {
+        // A sidecar at a different bucket count is a miss, not a hit:
+        // the worker falls through to a decode, which fails for this
+        // nonexistent media file and yields the usual empty vec. The
+        // failed decode must leave the existing sidecar untouched (no
+        // save on failure).
+        let dir = peaks_cache_temp_dir("decode-cache-miss");
+        let media_path = dir.join("clip.wav");
+        assert!(!media_path.exists(), "media file must not exist");
+        let cache = PeaksCache {
+            version: PEAKS_CACHE_VERSION,
+            buckets: 2,
+            peaks: vec![0.5, 0.25],
+        };
+        save_peaks_cache(&peaks_cache_path(&media_path), &cache).unwrap();
+
+        let rx = decode_peaks_for_media(media_path.clone(), 4);
+        let peaks = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("decode thread must send a result");
+        assert!(peaks.is_empty());
+        assert_eq!(
+            load_peaks_cache(&peaks_cache_path(&media_path)),
+            Some(cache),
+            "failed decode must not overwrite the existing sidecar"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn meter_test_rect() -> egui::Rect {
@@ -1174,6 +1303,40 @@ mod tests {
                 "case {name} must not load: {contents}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_peaks_cache_rejects_file_over_cap() {
+        // T963/R1+R8: oversize sidecars are a miss, checked by
+        // `metadata` before any read. Exercised via the internal
+        // small-cap helper (writing >8 MiB here would also work but
+        // is needless weight for the same code path).
+        assert_eq!(MAX_PEAKS_CACHE_BYTES, 8 * 1024 * 1024);
+        let dir = peaks_cache_temp_dir("cap");
+        let path = dir.join("capped.peaks.json");
+        let contents = r#"{"version":1,"buckets":2,"peaks":[0.5,0.25]}"#;
+        std::fs::write(&path, contents).unwrap();
+
+        // Valid document, exact-size and roomy caps: loads.
+        let expected = PeaksCache {
+            version: 1,
+            buckets: 2,
+            peaks: vec![0.5, 0.25],
+        };
+        assert_eq!(
+            load_peaks_cache_with_cap(&path, contents.len() as u64),
+            Some(expected.clone())
+        );
+        assert_eq!(load_peaks_cache_with_cap(&path, u64::MAX), Some(expected));
+
+        // Same valid document over a smaller cap: None (oversize
+        // rejection happens before parsing, by length alone).
+        assert_eq!(load_peaks_cache_with_cap(&path, 8), None);
+        // ...and through the public entry point at the real cap the
+        // small file still loads (control for the wiring).
+        assert!(load_peaks_cache(&path).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

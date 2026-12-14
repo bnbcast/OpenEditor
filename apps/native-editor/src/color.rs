@@ -45,7 +45,10 @@
 //! ```
 //!
 //! The pure form for non-UI callers is [`apply_preset`] /
-//! [`apply_preset_by_id`] (or [`LookPreset::to_effect_state`]).
+//! [`apply_preset_by_id`] (or [`LookPreset::to_effect_state`]); the
+//! [`apply_look_preset`] / [`apply_look_preset_by_id`] names are the
+//! same bridge spelled out, for call sites that would otherwise have
+//! to qualify `color::apply_preset` against `effects::apply_preset`.
 //!
 //! Histogram scope (T777): [`histogram_from_rgba`] computes 256-bin
 //! per-channel RGB + Rec.709 luma counts from packed RGBA bytes
@@ -623,6 +626,35 @@ pub fn apply_preset_by_id(state: &mut EffectState, id: &str) -> bool {
     match preset_by_id(id) {
         Some(preset) => {
             apply_preset(state, preset);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Bridge from a look preset to an [`crate::effects::EffectState`]:
+/// assigns `preset.to_effect_state()` (enabled, with the preset's
+/// adjustments) into `state` wholesale — no merging — then
+/// [`EffectState::sanitize`]s in place. `to_effect_state` already
+/// sanitizes, so the second sanitize is idempotent; it also clamps a
+/// hand-built out-of-range preset (all built-in [`LOOK_PRESETS`] are
+/// already in range). Equivalent to [`apply_preset`]; this spelling
+/// avoids the `color::apply_preset` / `effects::apply_preset` name
+/// collision. Pure: no rendering or export wiring.
+pub fn apply_look_preset(state: &mut crate::effects::EffectState, preset: &LookPreset) {
+    *state = preset.to_effect_state();
+    state.sanitize();
+}
+
+/// Apply the built-in look preset with `id` to `state` in place (see
+/// [`apply_look_preset`]). Returns `true` when the id matched a preset
+/// (exact, case-sensitive, via [`preset_by_id`]); an unknown id leaves
+/// `state` untouched and returns `false`. Equivalent to
+/// [`apply_preset_by_id`].
+pub fn apply_look_preset_by_id(state: &mut crate::effects::EffectState, id: &str) -> bool {
+    match preset_by_id(id) {
+        Some(preset) => {
+            apply_look_preset(state, preset);
             true
         }
         None => false,
@@ -1401,6 +1433,94 @@ mod tests {
         assert!(!apply_preset_by_id(&mut state, "no-such-look"));
         assert!(!apply_preset_by_id(&mut state, ""));
         assert_eq!(state, dirty_state());
+    }
+
+    #[test]
+    fn apply_look_preset_bridge_matches_to_effect_state_exactly() {
+        for item in LOOK_PRESETS {
+            // Built-in preset values are already in the EffectState
+            // ranges, so sanitize is a no-op for them and the applied
+            // state equals the raw preset fields exactly.
+            for value in [item.brightness, item.contrast, item.saturation] {
+                assert!(
+                    (effects::MIN_ADJUSTMENT..=effects::MAX_ADJUSTMENT).contains(&value),
+                    "{}: {value}",
+                    item.id
+                );
+            }
+            assert!(
+                (effects::MIN_BLUR_PX..=effects::MAX_BLUR_PX).contains(&item.blur_px),
+                "{}: {}",
+                item.id,
+                item.blur_px
+            );
+
+            let mut state = dirty_state();
+            apply_look_preset(&mut state, item);
+            assert_eq!(state, item.to_effect_state(), "{}", item.id);
+            assert_eq!(state.brightness, item.brightness, "{}", item.id);
+            assert_eq!(state.contrast, item.contrast, "{}", item.id);
+            assert_eq!(state.saturation, item.saturation, "{}", item.id);
+            assert_eq!(state.blur_px, item.blur_px, "{}", item.id);
+            assert!(state.enabled, "{}", item.id);
+
+            // The bridge agrees with the pre-existing apply_preset path.
+            let mut via_apply_preset = dirty_state();
+            apply_preset(&mut via_apply_preset, item);
+            assert_eq!(state, via_apply_preset, "{}", item.id);
+        }
+    }
+
+    #[test]
+    fn apply_look_preset_by_id_overwrites_exactly_and_unknown_is_untouched() {
+        let mut state = dirty_state();
+        assert!(apply_look_preset_by_id(&mut state, "cinematic-noir"));
+        assert_eq!(state, preset("cinematic-noir").to_effect_state());
+        assert_eq!(
+            (state.brightness, state.contrast, state.saturation, state.blur_px),
+            (-5.0, 40.0, -100.0, 0.0)
+        );
+        assert!(state.enabled);
+
+        let mut untouched = dirty_state();
+        assert!(!apply_look_preset_by_id(&mut untouched, "no-such-look"));
+        assert!(!apply_look_preset_by_id(&mut untouched, ""));
+        // Case-sensitive: only the exact core id matches.
+        assert!(!apply_look_preset_by_id(&mut untouched, "Cinematic-Noir"));
+        assert_eq!(untouched, dirty_state());
+    }
+
+    #[test]
+    fn apply_look_preset_sanitizes_out_of_range_preset_values() {
+        // No built-in preset needs clamping (asserted above), but a
+        // hand-built one does: sanitize clamps finite values into
+        // range and falls back to neutral for non-finite ones.
+        let wild = LookPreset {
+            id: "test-wild",
+            name: "Wild",
+            category: LookCategory::Stylized,
+            description: "out of range",
+            brightness: 250.0,
+            contrast: -300.0,
+            saturation: f32::INFINITY,
+            blur_px: 150.0,
+        };
+        let mut state = dirty_state();
+        apply_look_preset(&mut state, &wild);
+        assert_eq!(
+            (state.brightness, state.contrast, state.saturation, state.blur_px),
+            (100.0, -100.0, 0.0, 100.0)
+        );
+        assert!(state.enabled);
+        assert_eq!(state, wild.to_effect_state());
+
+        let negative = LookPreset { brightness: f32::NAN, blur_px: -4.0, ..wild };
+        apply_look_preset(&mut state, &negative);
+        assert_eq!(
+            (state.brightness, state.contrast, state.saturation, state.blur_px),
+            (0.0, -100.0, 0.0, 0.0)
+        );
+        assert_eq!(state, negative.to_effect_state());
     }
 
     #[test]

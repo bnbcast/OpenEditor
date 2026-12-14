@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
   activateProject: vi.fn(),
   releaseFile: vi.fn(),
   reportCrash: vi.fn(),
+  loadEditorModule: vi.fn(async () => ({})),
+  engineInitialize: vi.fn(async () => {}),
+  effectsInitialize: vi.fn(async () => undefined),
   crashApp: false,
 }));
 vi.mock("../services/project-manager", () => ({
@@ -41,6 +44,25 @@ vi.mock("../services/agent/host-singleton", () => ({
 }));
 vi.mock("../services/agent/export-job-runner", () => ({
   createExportJobRunner: mocks.createRunner,
+}));
+// Downstream seams of the real `ensureEditorInitialized` singleton in
+// `../hooks/useEditorPreload` (kept unmocked so its exactly-once promise is
+// the code under test): DesktopApp triggers it redundantly (hashchange
+// handler + editorRoute effect + menu actions), so the singleton guarantee
+// is observable as these downstream calls running once, not as a count of
+// `ensureEditorInitialized` invocations.
+vi.mock("../editor-loader", () => ({
+  loadEditorModule: mocks.loadEditorModule,
+  getLoadedEditor: () => null,
+}));
+vi.mock("../stores/engine-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../stores/engine-store")>();
+  actual.useEngineStore.setState({ initialize: mocks.engineInitialize });
+  return actual;
+});
+vi.mock("../bridges/effects-bridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../bridges/effects-bridge")>()),
+  initializeEffectsBridge: mocks.effectsInitialize,
 }));
 import { DesktopApp } from "./DesktopApp";
 
@@ -303,5 +325,67 @@ describe("first-run onboarding integration", () => {
     render(<DesktopApp />);
     act(() => useOnboardingStore.getState().markDone());
     await waitFor(() => expect(set).toHaveBeenCalledWith(expect.objectContaining({ v: 1, status: "done" })));
+  });
+});
+
+describe("deferred editor initialization (T845)", () => {
+  // The `ensureEditorInitialized` singleton is module-level state with no
+  // reset seam, so each case re-imports DesktopApp fresh
+  // (`vi.resetModules()` + dynamic import, as in share-intent.test.ts) to
+  // observe its downstream load/initialize calls from a clean singleton.
+  // This describe is last in the file so the module reset cannot leak
+  // fresh store instances into the statically imported suites above.
+  async function importFreshDesktopApp() {
+    vi.resetModules();
+    const fresh = await import("./DesktopApp");
+    return fresh.DesktopApp;
+  }
+
+  it("does not initialize the editor on the welcome route while idle time passes", async () => {
+    const FreshDesktopApp = await importFreshDesktopApp();
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", (callback: () => void) => window.setTimeout(callback, 0));
+    vi.stubGlobal("cancelIdleCallback", window.clearTimeout.bind(window));
+    try {
+      render(<FreshDesktopApp />);
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(window.location.hash).toBe("#/welcome");
+      expect(mocks.loadEditorModule).not.toHaveBeenCalled();
+      expect(mocks.engineInitialize).not.toHaveBeenCalled();
+      expect(mocks.effectsInitialize).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("initializes the editor exactly once on hashchange to the editor route", async () => {
+    const FreshDesktopApp = await importFreshDesktopApp();
+    const view = render(<FreshDesktopApp />);
+    expect(mocks.engineInitialize).not.toHaveBeenCalled();
+    act(() => {
+      window.location.hash = "#/editor";
+      window.dispatchEvent(new Event("hashchange"));
+    });
+    await waitFor(() => expect(mocks.loadEditorModule).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.engineInitialize).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.effectsInitialize).toHaveBeenCalledOnce());
+    expect(window.location.hash).toBe("#/editor");
+    view.unmount();
+  });
+
+  it("shares one initialization across a hashchange and a native-menu new-project trigger", async () => {
+    const FreshDesktopApp = await importFreshDesktopApp();
+    const view = render(<FreshDesktopApp />);
+    act(() => {
+      window.location.hash = "#/editor";
+      window.dispatchEvent(new Event("hashchange"));
+    });
+    act(() => menuAction("newProject"));
+    await waitFor(() => expect(mocks.loadEditorModule).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.engineInitialize).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.effectsInitialize).toHaveBeenCalledOnce());
+    view.unmount();
   });
 });

@@ -1,10 +1,14 @@
 //! First-run onboarding state machine (T908): pure value, no egui.
 //!
-//! Persistence seam is serde only — [`OnboardingState`] derives
-//! `Serialize`/`Deserialize` so `settings.rs` can embed it later;
-//! this module performs no I/O and `settings.rs` is untouched here.
-//! The integrator wiring note at the bottom shows the exact
-//! `settings.rs` addition that is still needed.
+//! Persistence seam is serde — [`OnboardingState`] derives
+//! `Serialize`/`Deserialize` so `settings.rs` can embed it later.
+//! The free helpers [`state_to_json`] / [`state_from_json`] convert
+//! to/from JSON strings (sanitizing `completed` on the way in), and
+//! [`save_state_to_path`] / [`load_state_from_path`] delegate file
+//! I/O to `crate::project_io` (inheriting its atomic save and
+//! rolling `.bak` backup). `settings.rs` is untouched here; the
+//! integrator wiring note below shows the exact `settings.rs`
+//! addition that is still needed.
 //!
 //! # Web parity (what each step mirrors)
 //!
@@ -86,6 +90,8 @@
 //! settings.onboarding_state = state.clone();
 //! let _ = settings.save();
 //! ```
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -174,8 +180,9 @@ fn default_step() -> OnboardingStep {
 }
 
 /// Serializable onboarding progress value (see module docs for the
-/// exact semantics). Persistence is owned by `settings.rs` later;
-/// this type is only the value.
+/// exact semantics). File persistence goes through
+/// [`save_state_to_path`] / [`load_state_from_path`] below (or
+/// embedding in `settings.rs` later).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingState {
     /// Step currently shown. Defaults to `Welcome` when absent from
@@ -307,6 +314,91 @@ impl OnboardingState {
         *self = Self::new();
         self.skip_on_startup = skip_on_startup;
     }
+}
+
+/// Restore the `completed` invariants after deserialization:
+/// drop `Done` (never recorded as completed, per T908 semantics)
+/// and dedupe, keeping first-occurrence order. There is no
+/// pre-existing sanitize/re-sanitize method on
+/// [`OnboardingState`], so this is done manually here.
+fn sanitize_completed(state: &mut OnboardingState) {
+    let mut sanitized: Vec<OnboardingStep> = Vec::new();
+    for step in state.completed.drain(..) {
+        if step != OnboardingStep::Done && !sanitized.contains(&step) {
+            sanitized.push(step);
+        }
+    }
+    state.completed = sanitized;
+}
+
+/// Serialize `state` as pretty-printed JSON.
+///
+/// Infallible in practice — [`OnboardingState`] is plain enums,
+/// bools, and a `Vec` of enums with derived `Serialize` — so a
+/// serialization error (which cannot happen for these types) is
+/// treated as a programming error via `expect`.
+pub fn state_to_json(state: &OnboardingState) -> String {
+    serde_json::to_string_pretty(state).expect("OnboardingState serializes")
+}
+
+/// Parse `state` from a JSON string, sanitizing `completed`
+/// (deduped, `Done` removed; see `sanitize_completed`).
+///
+/// Missing fields take the per-field serde defaults, so `"{}"`
+/// loads as [`OnboardingState::new`] and partial JSON (e.g. older
+/// settings files) loads with the absent fields defaulted. An
+/// unknown step name (in `current` or `completed`) is an `Err` —
+/// serde's enum decoding rejects unknown variants rather than
+/// silently defaulting — as is malformed JSON or a wrongly-typed
+/// field.
+pub fn state_from_json(json: &str) -> Result<OnboardingState, String> {
+    let mut state: OnboardingState =
+        serde_json::from_str(json).map_err(|err| err.to_string())?;
+    sanitize_completed(&mut state);
+    Ok(state)
+}
+
+/// Save `state` as JSON to `path`.
+///
+/// Delegates to `crate::project_io::save_project(path, &value)`
+/// (with `value` from `serde_json::to_value(state)`), inheriting
+/// that save's atomicity and rolling backup exactly: serialize
+/// first, write + flush + `sync_all` a uniquely named temp sibling
+/// in the destination directory, copy any existing non-empty target
+/// to `<path>.bak`, then rename over `path` (including the Windows
+/// rename-replace fallback); missing parent directories are
+/// created, and a failed save leaves any previous file intact.
+///
+/// # Errors
+///
+/// Returns `Err(String)` (the mapped `Display` of the underlying
+/// serialization / `crate::project_io::ProjectIoError`) on any
+/// serialization or filesystem failure.
+pub fn save_state_to_path(path: &Path, state: &OnboardingState) -> Result<(), String> {
+    let value = serde_json::to_value(state).map_err(|err| err.to_string())?;
+    crate::project_io::save_project(path, &value).map_err(|err| err.to_string())
+}
+
+/// Load onboarding state from the JSON file at `path`, sanitizing
+/// `completed` exactly as [`state_from_json`] does.
+///
+/// Delegates reading/parsing to `crate::project_io::load_project`
+/// (the raw `Value` loader — capped read, version-agnostic) and
+/// extracts the state from the returned
+/// `ProjectModel.value` via `serde_json::from_value`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` (the mapped `Display` of the underlying
+/// `crate::project_io::ProjectIoError` / serde error) when the
+/// file is missing/unreadable, is not valid JSON, has wrongly-typed
+/// fields, or names an unknown step.
+pub fn load_state_from_path(path: &Path) -> Result<OnboardingState, String> {
+    let model = crate::project_io::load_project(path).map_err(|err| err.to_string())?;
+    let mut state: OnboardingState =
+        serde_json::from_value(model.value).map_err(|err| err.to_string())?;
+    sanitize_completed(&mut state);
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -484,6 +576,25 @@ mod tests {
         assert_eq!(state, OnboardingState::new());
     }
 
+    /// Unique empty directory under the OS temp dir for one test
+    /// (same pattern as `project_io`'s tests; no `tempfile` dep).
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "openreel-native-editor-onboarding-{tag}-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn progress_labels_cover_every_step() {
         let mut state = OnboardingState::new();
@@ -566,5 +677,127 @@ mod tests {
     fn serde_rejects_unknown_step_names() {
         let err = serde_json::from_str::<OnboardingState>(r#"{"current":"Bogus"}"#);
         assert!(err.is_err(), "unknown variant must not silently load");
+    }
+
+    #[test]
+    fn state_json_roundtrips_progressed_state_with_both_skip_flags() {
+        // Advance x2 + "skip on startup" preference.
+        let mut state = OnboardingState::new();
+        state.advance();
+        state.advance();
+        state.set_skip_on_startup(true);
+        assert_eq!(state.current(), Templates);
+        assert_eq!(state.completed, vec![Welcome, Format]);
+
+        let json = state_to_json(&state);
+        // Pretty-printed: indented, colon followed by a space.
+        assert!(json.contains('\n'), "pretty JSON expected: {json}");
+        assert!(
+            json.contains("\"current\": \"Templates\""),
+            "json: {json}"
+        );
+        assert_eq!(state_from_json(&json).expect("round-trips"), state);
+
+        // Advance x2 + skip() ("skipped" flag, flow ended at Done).
+        let mut skipped = OnboardingState::new();
+        skipped.advance();
+        skipped.advance();
+        skipped.skip();
+        assert_eq!(skipped.current(), Done);
+        assert!(skipped.is_skipped());
+        let json = state_to_json(&skipped);
+        assert!(json.contains("\"skipped\": true"), "json: {json}");
+        assert_eq!(state_from_json(&json).expect("round-trips"), skipped);
+    }
+
+    #[test]
+    fn state_from_json_defaults_partial_and_rejects_invalid() {
+        // Partial JSON: {} loads as a fresh state, absent fields
+        // in a partial object take the serde defaults.
+        assert_eq!(
+            state_from_json("{}").expect("empty parses"),
+            OnboardingState::new()
+        );
+        let partial = state_from_json(r#"{"current":"Templates"}"#).expect("partial parses");
+        assert_eq!(partial.current(), Templates);
+        assert!(partial.completed.is_empty());
+        assert!(!partial.skip_on_startup);
+        assert!(!partial.skipped);
+
+        // Invalid step string: serde's enum decoding rejects
+        // unknown variants (in either field) rather than defaulting.
+        assert!(state_from_json(r#"{"current":"Bogus"}"#).is_err());
+        assert!(state_from_json(r#"{"completed":["Bogus"]}"#).is_err());
+        // Malformed JSON and wrongly-typed fields are Err too.
+        assert!(state_from_json("not json").is_err());
+        assert!(state_from_json(r#"{"skip_on_startup":"yes"}"#).is_err());
+    }
+
+    #[test]
+    fn state_from_json_sanitizes_completed_dedupes_and_drops_done() {
+        let loaded = state_from_json(
+            r#"{"current":"Format","completed":["Welcome","Welcome","Done"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.current(), Format);
+        assert_eq!(loaded.completed, vec![Welcome]);
+
+        // First-occurrence order is preserved for the survivors.
+        let loaded = state_from_json(
+            r#"{"completed":["Shortcuts","Welcome","Shortcuts","Done","Format","Welcome"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.completed, vec![Shortcuts, Welcome, Format]);
+    }
+
+    #[test]
+    fn save_and_load_state_roundtrip_via_project_io_in_tempdir() {
+        let dir = temp_test_dir("t1010-roundtrip");
+        // Nested path: save_project creates missing parents.
+        let path = dir.join("nested").join("onboarding.json");
+
+        let mut state = OnboardingState::new();
+        state.advance();
+        state.advance();
+        state.set_skip_on_startup(true);
+        save_state_to_path(&path, &state).expect("saves");
+        assert!(path.exists());
+
+        let loaded = load_state_from_path(&path).expect("loads back");
+        assert_eq!(loaded, state);
+
+        // Overwriting save: new content loads back, and the
+        // previous save is left in the rolling `.bak` that
+        // `project_io::save_project` writes before the rename.
+        let mut next = OnboardingState::new();
+        next.skip();
+        save_state_to_path(&path, &next).expect("overwrites");
+        assert_eq!(load_state_from_path(&path).expect("reloads"), next);
+        assert!(
+            crate::project_io::backup_path_for(&path).exists(),
+            "overwriting save must leave the inherited rolling .bak"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_from_path_sanitizes_completed_and_missing_file_is_err() {
+        let dir = temp_test_dir("t1010-load-sanitize");
+        let path = dir.join("onboarding.json");
+        std::fs::write(
+            &path,
+            r#"{"completed":["Welcome","Welcome","Done"]}"#,
+        )
+        .expect("seed raw state file");
+
+        let loaded = load_state_from_path(&path).expect("loads");
+        assert_eq!(loaded.completed, vec![Welcome]);
+        assert_eq!(loaded.current(), Welcome);
+
+        let missing = dir.join("missing.json");
+        assert!(load_state_from_path(&missing).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

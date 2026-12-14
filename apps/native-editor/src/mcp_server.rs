@@ -48,7 +48,16 @@
 //!   before the body read). The whole request (headers + body) also has
 //!   an overall read deadline (`TOTAL_READ_TIMEOUT`), not just the
 //!   per-read socket timeout, so a slow-drip peer cannot pin a
-//!   connection thread indefinitely.
+//!   connection thread indefinitely. At most [`MAX_MCP_CONNECTIONS`]
+//!   connection threads run at once: a slot is try-acquired
+//!   (non-blocking) at accept time, before `handle_connection`, and
+//!   released by an RAII guard when the handler returns. A connection
+//!   accepted while all slots are taken gets an immediate
+//!   `503 {"error":"too many connections"}` and is closed without
+//!   spawning a thread — that overflow path intentionally bypasses
+//!   auth/body handling (shedding unauthenticated flood traffic before
+//!   any thread is spent on it is the point of the cap); admitted
+//!   connections keep the auth-before-body ordering unchanged.
 //! - endpoint descriptor written atomically (temp file + rename, mode 0600
 //!   on unix) to `~/.openreel/mcp-endpoint.json` as `{url, port, token}` —
 //!   the same file the stdio shim reads; `OPENREEL_MCP_ENDPOINT_FILE`
@@ -135,7 +144,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -150,6 +159,12 @@ pub const SERVER_NAME: &str = "openeditor-native";
 /// `serverInfo.version` reported by `initialize`. Keep in sync with the
 /// `openeditor-native` package version in `Cargo.toml` (2.0.2).
 pub const SERVER_VERSION: &str = "2.0.2";
+/// Maximum number of concurrent MCP connection threads (audit F4
+/// remainder): slots are try-acquired non-blocking at accept time; a
+/// connection arriving while this many are in flight gets an immediate
+/// `503 {"error":"too many connections"}` and is closed without
+/// spawning a thread (see the accept loop).
+pub const MAX_MCP_CONNECTIONS: usize = 16;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -610,7 +625,9 @@ fn write_endpoint_file(port: u16, token: &str) {
 // ---------------------------------------------------------------------------
 
 /// Bind `127.0.0.1:0`, publish the endpoint file, and spawn the accept
-/// thread (one thread per connection). Returns `Some((port, token))`.
+/// thread (bounded thread-per-connection: at most
+/// [`MAX_MCP_CONNECTIONS`] concurrent connection threads, excess
+/// connections get `503`). Returns `Some((port, token))`.
 /// Returns `None` if the loopback bind or the follow-up `local_addr`
 /// lookup fails (after logging via `eprintln!`); callers must continue
 /// without MCP rather than aborting app startup.
@@ -636,22 +653,88 @@ pub fn start_native_mcp(state: Arc<Mutex<NativeMcpState>>) -> Option<(u16, Strin
 
     write_endpoint_file(port, &token);
     let accept_token = token.clone();
+    let slots = Arc::new(ConnectionSlots::new());
 
-    thread::spawn(move || accept_loop(listener, state, accept_token));
+    thread::spawn(move || accept_loop(listener, state, accept_token, slots));
     Some((port, token))
 }
 
-fn accept_loop(listener: TcpListener, state: Arc<Mutex<NativeMcpState>>, token: String) {
-    // Deferred (audit F4 remainder): still one unbounded thread per
-    // connection — no pool/semaphore cap yet. The overall read
-    // deadline bounds how long each such thread can be pinned by a
-    // slow peer, but connection-count bounding is follow-up work.
+/// In-flight MCP connection count plus the condition variable notified
+/// whenever a slot is released (see `SlotGuard::drop`). The accept loop
+/// only ever try-acquires (non-blocking) today, so nothing waits on `cv`
+/// yet; it is notified on release so a future blocking admission wait
+/// has the wakeup already wired. This is accept-loop server state —
+/// created in `start_native_mcp` and shared via `Arc` between
+/// `accept_loop` and each spawned `SlotGuard` — not part of the
+/// app-visible [`NativeMcpState`] snapshot.
+struct ConnectionSlots {
+    current: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ConnectionSlots {
+    fn new() -> Self {
+        Self {
+            current: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// Non-blocking try-acquire of one connection slot: increments the
+/// in-flight count and returns `true` iff it was below
+/// [`MAX_MCP_CONNECTIONS`]. Pair a successful acquire with exactly one
+/// `SlotGuard` (whose `Drop` decrements + notifies) before spawning a
+/// connection thread. Factored as a pure count operation so the
+/// acquire/release semantics are unit-testable without sockets.
+pub(crate) fn try_acquire_slot(state: &ConnectionSlots) -> bool {
+    let mut current = lock(&state.current);
+    if *current >= MAX_MCP_CONNECTIONS {
+        return false;
+    }
+    *current += 1;
+    true
+}
+
+/// RAII owner of one acquired connection slot (private): moving it into
+/// the spawned connection thread guarantees the count is decremented
+/// (and waiters notified) when the handler returns — or when the closure
+/// is dropped if spawning itself fails.
+struct SlotGuard {
+    slots: Arc<ConnectionSlots>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        {
+            let mut current = lock(&self.slots.current);
+            *current = current.saturating_sub(1);
+        }
+        self.slots.cv.notify_all();
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    state: Arc<Mutex<NativeMcpState>>,
+    token: String,
+    slots: Arc<ConnectionSlots>,
+) {
+    // Bounded thread-per-connection (audit F4 remainder): each accepted
+    // socket goes through `admit_connection`, which try-acquires a slot
+    // before spawning; at the cap the excess connection is answered
+    // `503` and closed instead of spawning. The overall read deadline
+    // in `handle_connection` still bounds how long each admitted thread
+    // can be pinned by a slow peer.
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let conn_state = Arc::clone(&state);
-                let conn_token = token.clone();
-                thread::spawn(move || handle_connection(stream, conn_state, conn_token));
+                admit_connection(
+                    stream,
+                    Arc::clone(&slots),
+                    Arc::clone(&state),
+                    token.clone(),
+                );
             }
             Err(_) => {
                 // Transient accept error (e.g. EMFILE): do not busy-spin.
@@ -659,6 +742,40 @@ fn accept_loop(listener: TcpListener, state: Arc<Mutex<NativeMcpState>>, token: 
             }
         }
     }
+}
+
+/// Admit one accepted socket: try-acquire a connection slot
+/// non-blocking, at accept time and *before* `handle_connection`.
+///
+/// Over the cap: no thread is spawned; the socket is answered
+/// immediately with the same JSON error shape as the other HTTP errors
+/// (`503 {"error":"too many connections"}`), written before the stream
+/// is dropped/closed. This path intentionally bypasses auth (and any
+/// body handling) — shedding over-limit unauthenticated flood traffic
+/// without spending a thread or an auth check on it is the point of
+/// the cap.
+///
+/// Under the cap: spawn the connection thread with a `SlotGuard` moved
+/// into the closure, so the slot is held for the handler's whole
+/// lifetime and released (decrement + notify) when it returns. The
+/// auth-before-body ordering inside `handle_connection` is unchanged.
+fn admit_connection(
+    mut stream: TcpStream,
+    slots: Arc<ConnectionSlots>,
+    state: Arc<Mutex<NativeMcpState>>,
+    token: String,
+) {
+    if !try_acquire_slot(&slots) {
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = stream.set_nodelay(true);
+        write_json(&mut stream, 503, &json!({"error": "too many connections"}));
+        return;
+    }
+    let slot_guard = SlotGuard { slots };
+    thread::spawn(move || {
+        let _slot_guard = slot_guard;
+        handle_connection(stream, state, token);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -829,6 +946,7 @@ fn status_text(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -1566,6 +1684,108 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
         assert!(response.contains("\"result\":{}"), "response: {response}");
+    }
+
+    #[test]
+    fn connection_slots_try_acquire_and_guard_release_count_semantics() {
+        // Pure count semantics (audit F4 remainder): `try_acquire_slot`
+        // increments up to the cap and then fails non-blocking; dropping
+        // a `SlotGuard` decrements (and notifies) exactly once.
+        assert_eq!(MAX_MCP_CONNECTIONS, 16);
+        let slots = Arc::new(ConnectionSlots::new());
+        assert_eq!(*lock(&slots.current), 0);
+
+        let mut guards: Vec<SlotGuard> = Vec::new();
+        for expected in 1..=MAX_MCP_CONNECTIONS {
+            assert!(try_acquire_slot(&slots), "acquire #{expected} must succeed");
+            guards.push(SlotGuard {
+                slots: Arc::clone(&slots),
+            });
+            assert_eq!(*lock(&slots.current), expected);
+        }
+
+        // At the cap: non-blocking failure, count unchanged.
+        assert!(!try_acquire_slot(&slots));
+        assert_eq!(*lock(&slots.current), MAX_MCP_CONNECTIONS);
+
+        // Releasing one guard frees exactly one slot...
+        drop(guards.pop().expect("held guard"));
+        assert_eq!(*lock(&slots.current), MAX_MCP_CONNECTIONS - 1);
+        assert!(try_acquire_slot(&slots));
+        guards.push(SlotGuard {
+            slots: Arc::clone(&slots),
+        });
+        assert_eq!(*lock(&slots.current), MAX_MCP_CONNECTIONS);
+        assert!(!try_acquire_slot(&slots));
+
+        // ...and releasing every guard drains the count back to zero,
+        // after which acquisition succeeds again.
+        drop(guards);
+        assert_eq!(*lock(&slots.current), 0);
+        assert!(try_acquire_slot(&slots));
+        let guard = SlotGuard {
+            slots: Arc::clone(&slots),
+        };
+        assert_eq!(*lock(&slots.current), 1);
+        drop(guard);
+        assert_eq!(*lock(&slots.current), 0);
+    }
+
+    #[test]
+    fn over_limit_connection_gets_503_before_auth() {
+        // Integration (T852 `exchange_one` pattern, driven through the
+        // real accept-side admission `admit_connection`): hold every
+        // slot, then connect. The excess connection must be answered
+        // `503 {"error":"too many connections"}` and closed without
+        // auth or body handling — the client sends no credentials and
+        // no body at all, proving the 503 arrives ahead of both.
+        let slots = Arc::new(ConnectionSlots::new());
+        let mut held_guards: Vec<SlotGuard> = Vec::new();
+        for _ in 0..MAX_MCP_CONNECTIONS {
+            assert!(try_acquire_slot(&slots));
+            held_guards.push(SlotGuard {
+                slots: Arc::clone(&slots),
+            });
+        }
+        assert!(!try_acquire_slot(&slots));
+        assert_eq!(*lock(&slots.current), MAX_MCP_CONNECTIONS);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let state = Arc::new(Mutex::new(sample_state()));
+        let server_slots = Arc::clone(&slots);
+        let server = thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept test client");
+            admit_connection(stream, server_slots, state, "a".repeat(64));
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test client");
+        // Bound the failure mode (as in `exchange_one`): ~5 s, not the
+        // server's read deadline.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client read timeout");
+        // Nothing sent: no Authorization header, no body. A 503 here
+        // can only have come from the accept-time slot check.
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).expect("read response");
+        server.join().expect("server thread");
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(response.starts_with("HTTP/1.1 503"), "response: {response}");
+        assert!(
+            response.contains("Service Unavailable"),
+            "response: {response}"
+        );
+        assert!(
+            response.contains("{\"error\":\"too many connections\"}"),
+            "response: {response}"
+        );
+
+        // The rejected connection never took a slot; releasing the held
+        // guards frees every slot for the next connection.
+        assert_eq!(*lock(&slots.current), MAX_MCP_CONNECTIONS);
+        drop(held_guards);
+        assert_eq!(*lock(&slots.current), 0);
+        assert!(try_acquire_slot(&slots));
     }
 
     #[test]

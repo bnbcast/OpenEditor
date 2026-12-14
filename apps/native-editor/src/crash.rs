@@ -35,7 +35,8 @@
 //! Support bundle (T893): [`export_crash_bundle`] assembles a single
 //! shareable text file from the current crash log plus its `.1`
 //! backup (when present), under a small header (title, generated
-//! timestamp, log path and size). A missing log still produces a
+//! timestamp, log path and size, plus the [`system_info_lines`]
+//! system-context lines added by T1006). A missing log still produces a
 //! bundle carrying a `no crash log recorded` placeholder; unreadable
 //! logs/backups and other IO failures are returned as `Err(String)`
 //! rather than panicking, so callers can surface them in UI.
@@ -71,6 +72,8 @@ const APPDATA_ENV: &str = "APPDATA";
 const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 /// Environment variable naming the user's home directory (last fallback).
 const HOME_ENV: &str = "HOME";
+/// Environment variable gating backtraces in panic reports.
+const RUST_BACKTRACE_ENV: &str = "RUST_BACKTRACE";
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -391,6 +394,96 @@ pub fn crash_bundle_file_name(unix_secs: u64) -> String {
     )
 }
 
+/// Operating-system label for [`system_info_lines`], selected by
+/// `cfg!` in the same small-match style as `about.rs`'s
+/// `platform_label` helpers: `windows` / `macos` / `linux`, else
+/// `other`.
+fn target_os_label() -> &'static str {
+    match (
+        cfg!(target_os = "windows"),
+        cfg!(target_os = "macos"),
+        cfg!(target_os = "linux"),
+    ) {
+        (true, _, _) => "windows",
+        (_, true, _) => "macos",
+        (_, _, true) => "linux",
+        _ => "other",
+    }
+}
+
+/// CPU-architecture label for [`system_info_lines`], selected by
+/// `cfg!` (same pattern as `target_os_label`): `x86_64` /
+/// `aarch64`, else `other`.
+fn target_arch_label() -> &'static str {
+    match (
+        cfg!(target_arch = "x86_64"),
+        cfg!(target_arch = "aarch64"),
+    ) {
+        (true, _) => "x86_64",
+        (_, true) => "aarch64",
+        _ => "other",
+    }
+}
+
+/// Label for the `RUST_BACKTRACE` value in [`system_info_lines`]:
+/// `unset` when absent, verbatim `1` / `full` for those recognized
+/// values, and `other:<value>` (control chars become spaces, ends
+/// trimmed, truncated to 16 chars with a trailing `...` when longer)
+/// for anything else, so an arbitrary env value can neither forge
+/// extra bundle lines nor bloat the header. Pure over the raw value.
+fn rust_backtrace_label(raw: Option<&str>) -> String {
+    match raw {
+        None => "unset".to_owned(),
+        Some("1") => "1".to_owned(),
+        Some("full") => "full".to_owned(),
+        Some(other) => {
+            let cleaned: String = other
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .trim()
+                .to_owned();
+            let truncated: String = cleaned.chars().take(16).collect();
+            if cleaned.chars().count() > 16 {
+                format!("other:{truncated}...")
+            } else {
+                format!("other:{truncated}")
+            }
+        }
+    }
+}
+
+/// System-info lines for the crash-bundle header (T1006): stable
+/// `key: value` lines identifying the build and runtime context a
+/// support bundle was generated in — app version
+/// (`env!("CARGO_PKG_VERSION")`), OS/architecture (`cfg!`, same
+/// small-match pattern as `about.rs`'s `platform_label`), pointer
+/// width (`usize::BITS`), the `RUST_BACKTRACE` setting (see
+/// `rust_backtrace_label`) and whether the crash hook is currently
+/// installed (the `INSTALLED` atomic).
+///
+/// Pure-ish: no IO and no clock; the only runtime reads are the
+/// `RUST_BACKTRACE` environment variable and the `INSTALLED` atomic,
+/// so the lines are deterministic apart from those two. Each line is
+/// exactly one physical line (no embedded newlines).
+pub fn system_info_lines() -> Vec<String> {
+    vec![
+        format!("app version: {}", env!("CARGO_PKG_VERSION")),
+        format!("os: {}", target_os_label()),
+        format!("arch: {}", target_arch_label()),
+        format!("pointer width: {}", usize::BITS),
+        format!(
+            "{}: {}",
+            RUST_BACKTRACE_ENV,
+            rust_backtrace_label(std::env::var(RUST_BACKTRACE_ENV).ok().as_deref())
+        ),
+        format!(
+            "crash hook installed: {}",
+            INSTALLED.load(Ordering::SeqCst)
+        ),
+    ]
+}
+
 /// Assemble a shareable crash support bundle from the log at
 /// `log_path` and write it into `dest_dir` (created with
 /// `create_dir_all` when missing), returning the bundle path
@@ -403,6 +496,12 @@ pub fn crash_bundle_file_name(unix_secs: u64) -> String {
 /// generated: <YYYY-MM-DDTHH:MM:SS.mmmZ>
 /// log path: <log_path display>
 /// log size: <bytes> bytes
+/// app version: <CARGO_PKG_VERSION>     (system-info lines, T1006)
+/// os: <windows|macos|linux|other>
+/// arch: <x86_64|aarch64|other>
+/// pointer width: <usize::BITS>
+/// RUST_BACKTRACE: <unset|1|full|other:...>
+/// crash hook installed: <true|false>
 /// --- crash log ---
 /// <crash log content, verbatim>
 /// --- crash log backup (.1) ---     (only when a backup exists)
@@ -463,6 +562,13 @@ pub fn export_crash_bundle(log_path: &Path, dest_dir: &Path) -> Result<PathBuf, 
         )
         .as_bytes(),
     );
+    // T1006: system-info lines sit under the existing header lines
+    // and before the log section, so existing header-line assertions
+    // (`generated:` / `log path:` / `log size:`) still hold verbatim.
+    for line in system_info_lines() {
+        bundle.extend_from_slice(line.as_bytes());
+        bundle.push(b'\n');
+    }
     bundle.extend_from_slice(b"--- crash log ---\n");
     match &log_content {
         Some(bytes) => {
@@ -883,6 +989,95 @@ mod tests {
     }
 
     #[test]
+    fn system_info_lines_carry_version_os_arch_and_pointer_width() {
+        let lines = system_info_lines();
+        assert!(
+            lines.contains(&format!("app version: {}", env!("CARGO_PKG_VERSION"))),
+            "version line is env! CARGO_PKG_VERSION: {lines:?}"
+        );
+        // Expected OS/arch computed independently from cfg! here
+        // (not via the crate's private helpers), following the
+        // about.rs platform_label pattern's windows/macos/linux +
+        // x86_64/aarch64 buckets (anything else is `other`).
+        let expected_os = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "other"
+        };
+        assert!(
+            lines.contains(&format!("os: {expected_os}")),
+            "os line matches cfg! on this host: {lines:?}"
+        );
+        let expected_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "other"
+        };
+        assert!(
+            lines.contains(&format!("arch: {expected_arch}")),
+            "arch line matches cfg! on this host: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!("pointer width: {}", usize::BITS)),
+            "pointer width matches usize::BITS: {lines:?}"
+        );
+        // Single-line `key: value` shape for every entry.
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\n') && line.contains(": ")),
+            "every system-info line is one `key: value` line: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn system_info_lines_report_backtrace_env_and_hook_state() {
+        let lines = system_info_lines();
+        // Expected backtrace label from the same raw env read the
+        // pure-ish fn makes (the test harness may or may not set
+        // RUST_BACKTRACE, so this must not hardcode `unset`).
+        let expected_backtrace = format!(
+            "RUST_BACKTRACE: {}",
+            rust_backtrace_label(std::env::var("RUST_BACKTRACE").ok().as_deref())
+        );
+        assert!(
+            lines.contains(&expected_backtrace),
+            "backtrace line reflects the RUST_BACKTRACE env read: {lines:?}"
+        );
+        let expected_hook = format!(
+            "crash hook installed: {}",
+            INSTALLED.load(Ordering::SeqCst)
+        );
+        assert!(
+            lines.contains(&expected_hook),
+            "hook line reflects the INSTALLED atomic: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn rust_backtrace_label_maps_unset_known_and_truncates_other() {
+        assert_eq!(rust_backtrace_label(None), "unset");
+        assert_eq!(rust_backtrace_label(Some("1")), "1");
+        assert_eq!(rust_backtrace_label(Some("full")), "full");
+        assert_eq!(rust_backtrace_label(Some("0")), "other:0");
+        // Long/other values are truncated to 16 chars plus `...`.
+        assert_eq!(
+            rust_backtrace_label(Some("abcdefghijklmnopqrstuvwxyz")),
+            "other:abcdefghijklmnop..."
+        );
+        // Control chars (incl. newlines) cannot forge bundle header
+        // lines: they become spaces and ends are trimmed.
+        assert_eq!(rust_backtrace_label(Some("a\nb\x07c")), "other:a b c");
+        assert_eq!(rust_backtrace_label(Some("  padded  ")), "other:padded");
+    }
+
+    #[test]
     fn export_bundle_assembles_header_log_and_backup_verbatim() {
         let dir = unique_temp_dir("bundle-full");
         let _ = std::fs::remove_dir_all(&dir);
@@ -924,6 +1119,23 @@ mod tests {
             contents.contains(&format!("log size: {} bytes\n", current.len())),
             "header carries the current log size: {contents:?}"
         );
+        // T1006: system-info lines are inserted under the existing
+        // header lines above (existing header assertions preserved
+        // verbatim) and must all appear before the log section.
+        let header_end = contents
+            .find("--- crash log ---\n")
+            .expect("log section separator present");
+        for line in system_info_lines() {
+            assert!(
+                contents.contains(&format!("{line}\n")),
+                "bundle header carries system-info line {line:?}: {contents:?}"
+            );
+            let line_at = contents.find(&line).expect("system-info line present");
+            assert!(
+                line_at < header_end,
+                "system-info line {line:?} precedes the log section: {contents:?}"
+            );
+        }
         assert!(
             contents.contains(current),
             "current log content verbatim: {contents:?}"

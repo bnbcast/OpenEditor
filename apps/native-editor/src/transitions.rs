@@ -31,6 +31,16 @@
 //! the per-kind clamp/defaults, which supersede the global range
 //! wherever they are narrower.
 //!
+//! Track persistence write-back (T986): [`apply_transitions_to_track`] /
+//! [`sync_track_transitions`] replace a `model::Track`'s `transitions`
+//! from a `&[CutTransition]` (clip ids taken from `track.clips` in
+//! stored order, fed through the existing
+//! [`TransitionsState::to_models`] mapping), and
+//! [`transitions_from_track`] reads a track back via
+//! [`CutTransition::from_model`]. Replace-all semantics: stale entries
+//! — and unknown-kind entries, which `from_model` filters out — are
+//! dropped; see those functions for the data-loss caveat.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -52,12 +62,14 @@
 //!   duration used here.
 //!
 //! State only: the panel mutates a [`TransitionsState`] in place — it does
-//! not touch the project or any `Track.transitions` yet. When wiring into
+//! not touch the project or any `Track.transitions` itself. When wiring into
 //! the app, hold a `TransitionsState` field, call
 //! [`render_transitions_panel`] with the track's cut count
-//! (`clips.len().saturating_sub(1)`), and on save/apply convert with
-//! [`TransitionsState::to_models`] (clip ids in timeline order; cut `i`
-//! sits between clips `i` and `i + 1`):
+//! (`clips.len().saturating_sub(1)`), and on save/apply write back with
+//! [`apply_transitions_to_track`] / [`sync_track_transitions`] (T986,
+//! which feed the cuts through [`TransitionsState::to_models`] using the
+//! track's clip ids in stored order; cut `i` sits between clips `i` and
+//! `i + 1`), or convert manually with `to_models` as below:
 //!
 //! ```ignore
 //! egui::SidePanel::right("transitions_panel").show(ctx, |ui| {
@@ -1578,6 +1590,111 @@ impl TransitionsState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Track transitions write-back / read-back (T986)
+// ---------------------------------------------------------------------------
+
+/// Replace `track.transitions` with pair transitions built from `cuts`:
+/// `cuts[i]` becomes the transition between `track.clips[i]` and
+/// `track.clips[i + 1]`.
+///
+/// `CutTransition` carries no clip ids (only kind + duration), so — unlike
+/// [`TransitionsState::to_models`], which takes clip ids separately — the
+/// ids here are taken verbatim from `track.clips` in stored order (the
+/// clips are not re-sorted by start time). Internally the cuts are loaded
+/// into a throwaway [`TransitionsState`] and converted with the existing
+/// `to_models` mapping, so written transitions inherit its exact shape:
+/// id `"transition-{i}"`, `clipAId`/`clipBId` set, no `edge`, empty
+/// `params`/`extra`, and the duration panel-sanitised
+/// ([`clamp_duration_sec`] via `CutTransition::to_model`) on a copy — the
+/// shared `cuts` slice is not mutated and no kind is changed.
+///
+/// Replace-all semantics: the previous `track.transitions` vec is
+/// discarded outright, not merged or appended to, so stale transitions
+/// (for cuts that no longer exist or are no longer supplied) are removed.
+/// Only the `transitions` field is touched; `track.clips` is only read
+/// (for ids) and every other field is left unchanged.
+///
+/// Data-loss caveat: because the old vec is discarded and
+/// [`CutTransition`] cannot represent everything a stored
+/// `model::Transition` can, applying permanently drops anything not
+/// represented in `cuts` — pre-existing entries with an unknown
+/// `transition_type` (no core wire string, see
+/// [`CutTransition::from_model`]), explicit edge transitions, and the
+/// `params`/`extra`/id of even known-kind entries (ids are regenerated as
+/// `"transition-{i}"`). There is deliberately no preserving-unknown
+/// variant: callers that must keep unknown entries should merge them
+/// into `track.transitions` themselves after calling this, or not use
+/// this helper. The same caveat applies to a read-modify-write round
+/// trip via [`transitions_from_track`] (which filters unknown kinds
+/// out) followed by this function.
+///
+/// Bounds: cuts past the last clip pair (`cuts.len()` exceeding
+/// `track.clips.len().saturating_sub(1)`, including tracks with fewer
+/// than two clips) are skipped, exactly as in
+/// [`TransitionsState::to_models`], so fewer than `cuts.len()`
+/// transitions may be written — use [`sync_track_transitions`] to get
+/// the written count. An empty `cuts` therefore clears
+/// `track.transitions`. No edge transitions are synthesised for the
+/// first/last clip: only pair transitions between consecutive clips are
+/// written.
+pub fn apply_transitions_to_track(track: &mut model::Track, cuts: &[CutTransition]) {
+    let mut state = TransitionsState::new();
+    for (index, cut) in cuts.iter().enumerate() {
+        state.set_cut(index, *cut);
+    }
+    let models = {
+        let clip_ids: Vec<&str> = track.clips.iter().map(|clip| clip.id.as_str()).collect();
+        state.to_models(&clip_ids)
+    };
+    track.transitions = models;
+}
+
+/// Read a track's transitions back into panel cuts: every entry of
+/// `track.transitions` with a known core kind, in stored order, via
+/// [`CutTransition::from_model`]. Pure read — `track` is not mutated.
+///
+/// This is the read-side counterpart of [`apply_transitions_to_track`]:
+/// for known kinds it round-trips kind + (sanitised) duration.
+///
+/// Filtering / lossy caveats (inherited from `from_model`): entries
+/// whose `transition_type` is not a known core wire string are dropped
+/// (filtered out, never coerced to a default kind), durations are
+/// panel-sanitised ([`clamp_duration_sec`]), and clip ids, `edge`,
+/// `params` and `extra` have no counterpart on [`CutTransition`] and
+/// are dropped. Consequently a read-modify-write cycle
+/// (`transitions_from_track` then [`sync_track_transitions`])
+/// permanently loses unknown-kind transitions and edge/param detail
+/// even for known kinds — see [`apply_transitions_to_track`] for the
+/// replace-all data-loss caveat. An empty `transitions` vec reads back
+/// as an empty vec.
+pub fn transitions_from_track(track: &model::Track) -> Vec<CutTransition> {
+    track
+        .transitions
+        .iter()
+        .filter_map(CutTransition::from_model)
+        .collect()
+}
+
+/// Replace `track.transitions` from `cuts` (see
+/// [`apply_transitions_to_track`] for the replace-all mapping and
+/// data-loss caveat) and return the number of transitions written.
+///
+/// This is the one-way write direction only (`cuts` -> track): existing
+/// transitions are replaced, not read or merged. The count is
+/// `track.transitions.len()` after the replace: it equals
+/// `min(cuts.len(), track.clips.len().saturating_sub(1))` — so it is
+/// `0` for empty `cuts` (which clears the track) and whenever the
+/// track has fewer than two clips, and it falls short of `cuts.len()`
+/// when `cuts` has more entries than there are clip pairs to attach
+/// them to. [`apply_transitions_to_track`] is the same operation
+/// without the count, for callers that do not need to detect
+/// truncation.
+pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) -> usize {
+    apply_transitions_to_track(track, cuts);
+    track.transitions.len()
+}
+
 /// Render the transitions panel into `ui`: cut selector (prev/next buttons
 /// plus an index slider), a grid of kind buttons, a duration slider
 /// (`0.1..=2.0`s), and an "Apply to all cuts" button copying the selected
@@ -2975,5 +3092,219 @@ mod tests {
             CutTransition::new_with_default(TransitionKind::MorphCut).duration_sec,
             1.5
         );
+    }
+
+    // --- track transitions write-back / read-back (T986) -------------------
+
+    /// Minimal `model::Clip` with the given id (other fields inert here):
+    /// built from the same minimal JSON fixture as `model::test_clip`
+    /// because spelling out every `model::Clip` field would swamp the
+    /// transition tests — only `id` is read by the T986 helpers.
+    fn model_clip_with_id(id: &str) -> crate::model::Clip {
+        let mut clip: crate::model::Clip = serde_json::from_str(
+            r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+        )
+        .expect("minimal clip JSON must parse");
+        clip.id = id.to_string();
+        clip
+    }
+
+    /// `model::Track` with clips `clip_ids` (in order) and the given
+    /// stored transitions — the track-side counterpart of the
+    /// `model_transition` helper above.
+    fn track_with_clip_ids(
+        clip_ids: &[&str],
+        transitions: Vec<crate::model::Transition>,
+    ) -> crate::model::Track {
+        crate::model::Track {
+            id: "track-test".to_string(),
+            track_type: crate::model::TrackType::Video,
+            mode: None,
+            role: None,
+            name: "Track test".to_string(),
+            clips: clip_ids.iter().map(|&id| model_clip_with_id(id)).collect(),
+            transitions,
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack: None,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn apply_transitions_to_track_then_from_roundtrips_known_kinds() {
+        let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
+        let cuts = vec![
+            CutTransition::new(TransitionKind::Wipe, 0.75),
+            CutTransition::new(TransitionKind::Crossfade, 1.0),
+        ];
+        apply_transitions_to_track(&mut track, &cuts);
+
+        // Same mapping as TransitionsState::to_models: cut i joins clips
+        // i and i + 1 with the deterministic id "transition-{i}".
+        assert_eq!(track.transitions.len(), 2);
+        assert_eq!(track.transitions[0].id, "transition-0");
+        assert_eq!(track.transitions[0].clip_a_id, "a");
+        assert_eq!(track.transitions[0].clip_b_id.as_deref(), Some("b"));
+        assert_eq!(track.transitions[0].edge, None);
+        assert_eq!(track.transitions[0].transition_type, "wipe");
+        assert_eq!(track.transitions[0].duration, 0.75);
+        assert_eq!(track.transitions[1].id, "transition-1");
+        assert_eq!(track.transitions[1].clip_a_id, "b");
+        assert_eq!(track.transitions[1].clip_b_id.as_deref(), Some("c"));
+        assert_eq!(track.transitions[1].edge, None);
+        assert_eq!(track.transitions[1].transition_type, "crossfade");
+        assert_eq!(track.transitions[1].duration, 1.0);
+        assert!(
+            track
+                .transitions
+                .iter()
+                .all(|transition| transition.params.is_empty() && transition.extra.is_empty())
+        );
+
+        assert_eq!(transitions_from_track(&track), cuts);
+    }
+
+    #[test]
+    fn apply_transitions_to_track_sanitizes_durations_and_touches_only_transitions() {
+        let mut track = track_with_clip_ids(&["a", "b"], Vec::new());
+        let raw = CutTransition {
+            kind: TransitionKind::Zoom,
+            duration_sec: 99.0,
+        };
+        apply_transitions_to_track(&mut track, &[raw]);
+
+        // Duration clamped on the copy that reaches the model (via the
+        // to_models/to_model path); the read-back agrees.
+        assert_eq!(track.transitions.len(), 1);
+        assert_eq!(track.transitions[0].duration, MAX_DURATION_SEC);
+        assert_eq!(
+            transitions_from_track(&track),
+            vec![CutTransition::new(TransitionKind::Zoom, MAX_DURATION_SEC)]
+        );
+
+        // Only `transitions` changed: id/name and the clips (ids and
+        // order, read for the mapping) are untouched.
+        assert_eq!(track.id, "track-test");
+        assert_eq!(track.name, "Track test");
+        let clip_ids: Vec<&str> = track.clips.iter().map(|clip| clip.id.as_str()).collect();
+        assert_eq!(clip_ids, vec!["a", "b"]);
+        assert_eq!(track.clips.len(), 2);
+    }
+
+    #[test]
+    fn sync_track_transitions_is_replace_all_and_drops_unknown_kinds() {
+        let mut track = track_with_clip_ids(
+            &["a", "b", "c"],
+            vec![
+                model_transition("stale-known", "a", Some("b"), None, "zoom", 0.5),
+                model_transition("stale-unknown", "a", Some("b"), None, "dissolve", 1.0),
+                model_transition("stale-edge", "c", None, Some("out"), "glitch", 1.25),
+            ],
+        );
+
+        // Read-back first: known kinds only, stored order, the unknown
+        // ("dissolve" is not a core type) entry filtered out.
+        assert_eq!(
+            transitions_from_track(&track),
+            vec![
+                CutTransition::new(TransitionKind::Zoom, 0.5),
+                CutTransition::new(TransitionKind::Glitch, 1.25),
+            ]
+        );
+
+        // Replace-all: stale known, unknown and edge entries are all
+        // gone; only the supplied cut remains, with a fresh id.
+        let written = sync_track_transitions(
+            &mut track,
+            &[CutTransition::new(TransitionKind::Wipe, 0.75)],
+        );
+        assert_eq!(written, 1);
+        assert_eq!(track.transitions.len(), 1);
+        assert_eq!(track.transitions[0].id, "transition-0");
+        assert_eq!(track.transitions[0].transition_type, "wipe");
+        assert_eq!(
+            transitions_from_track(&track),
+            vec![CutTransition::new(TransitionKind::Wipe, 0.75)]
+        );
+
+        // Documented data-loss caveat, count behaviour: an unknown-kind
+        // entry does not survive a from -> sync read-modify-write cycle.
+        let mut track = track_with_clip_ids(
+            &["a", "b"],
+            vec![
+                model_transition("bad", "a", Some("b"), None, "nope", 1.0),
+                model_transition("good", "a", Some("b"), None, "crossfade", 1.0),
+            ],
+        );
+        let read_back = transitions_from_track(&track);
+        assert_eq!(
+            read_back,
+            vec![CutTransition::new(TransitionKind::Crossfade, 1.0)]
+        );
+        assert_eq!(sync_track_transitions(&mut track, &read_back), 1);
+        assert_eq!(track.transitions.len(), 1);
+        assert_eq!(track.transitions[0].transition_type, "crossfade");
+        assert!(track.transitions.iter().all(|transition| transition.id != "bad"));
+    }
+
+    #[test]
+    fn empty_cuts_clear_track_transitions() {
+        let mut track = track_with_clip_ids(
+            &["a", "b"],
+            vec![model_transition("t", "a", Some("b"), None, "wipe", 0.75)],
+        );
+        assert_eq!(sync_track_transitions(&mut track, &[]), 0);
+        assert!(track.transitions.is_empty());
+        assert!(transitions_from_track(&track).is_empty());
+
+        track
+            .transitions
+            .push(model_transition("t2", "a", Some("b"), None, "zoom", 0.5));
+        apply_transitions_to_track(&mut track, &[]);
+        assert!(track.transitions.is_empty(), "apply with no cuts clears too");
+    }
+
+    #[test]
+    fn sync_track_transitions_count_is_capped_by_clip_pairs() {
+        let cuts = vec![
+            CutTransition::new(TransitionKind::Wipe, 0.5),
+            CutTransition::new(TransitionKind::Zoom, 0.5),
+            CutTransition::new(TransitionKind::Glitch, 0.5),
+        ];
+
+        // Two clips = one pair: only the first cut is writable, the
+        // rest have no following clip (to_models skipping inherited).
+        let mut track = track_with_clip_ids(&["a", "b"], Vec::new());
+        assert_eq!(sync_track_transitions(&mut track, &cuts), 1);
+        assert_eq!(transitions_from_track(&track), vec![cuts[0]]);
+
+        // Fewer than two clips: nothing writable, and replace-all still
+        // clears whatever was stored (incl. edge transitions).
+        let mut single = track_with_clip_ids(
+            &["only"],
+            vec![model_transition("x", "only", None, Some("out"), "wipe", 1.0)],
+        );
+        assert_eq!(sync_track_transitions(&mut single, &cuts), 0);
+        assert!(single.transitions.is_empty());
+
+        let mut no_clips = track_with_clip_ids(
+            &[],
+            vec![model_transition("y", "a", Some("b"), None, "wipe", 1.0)],
+        );
+        assert_eq!(sync_track_transitions(&mut no_clips, &cuts), 0);
+        assert!(no_clips.transitions.is_empty());
+        assert!(transitions_from_track(&no_clips).is_empty());
     }
 }

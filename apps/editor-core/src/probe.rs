@@ -8,10 +8,11 @@
 //! (wiring deferred); this duplication is tracked in NATIVE-CORE-SHARING.md
 //! and should be collapsed when desktop-tauri delegates to this crate.
 //!
-//! Visibility exception to the verbatim copy: `parse_dims` and
-//! `parse_duration_secs` are `pub` here (private `fn` in media.rs) so shells
-//! and tests can call the named helpers directly; all other helpers keep
-//! their original private visibility and bodies are identical.
+//! Visibility exception to the verbatim copy: `parse_dims`,
+//! `sanitized_dims` (T1013) and `parse_duration_secs` are `pub` here
+//! (private `fn` in media.rs) so shells and tests can call the named
+//! helpers directly; all other helpers keep their original private
+//! visibility and bodies are identical.
 
 use serde::Serialize;
 
@@ -34,8 +35,12 @@ pub struct MediaProbe {
     /// Seconds; absent (`undefined` in JS) for stills / unreadable durations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Pixels; `Some` only for sanitized dims (`1..=u32::MAX` per side,
+    /// stored as `u64` because downstream consumers take `u64` — see
+    /// `sanitized_dims`). Zero/overflow/absent dims stay `None` (T1013).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u64>,
+    /// Same range rule as `width`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,25 +119,90 @@ fn number_before(line: &str, needle: &str) -> Option<f64> {
     tok.trim_end_matches(',').parse().ok()
 }
 
-/// `, 1920x1080` — comma, then 2–5 digits, `x`, 2–5 digits (Electron's size regex).
-pub fn parse_dims(line: &str) -> Option<(u64, u64)> {
-    // `match_indices` yields (byte index, matched slice); the matched slice is
-    // just "," itself, so the remainder must be taken from `line` at the index.
-    for (idx, _) in line.match_indices(',') {
-        let rest = line[idx + 1..].trim_start();
-        let w: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !(2..=5).contains(&w.len()) {
-            continue;
+/// Gate a raw `(width, height)` pair into the representable range:
+/// both sides must be `> 0` and `<= u32::MAX`; zero or `u32` overflow
+/// on either side yields `None`. Applied inside `parse_dims` and again
+/// at the `MediaProbe` assignment in `parse_ffmpeg_probe`, so a stored
+/// dimension is always a positive `u32`-range value widened to `u64`
+/// (`MediaProbe.width`/`height` stay `u64`: downstream consumers such
+/// as native-editor's `sanitized_dimension(Option<u64>)` take `u64`).
+pub fn sanitized_dims(w: u64, h: u64) -> Option<(u32, u32)> {
+    let w = u32::try_from(w).ok()?;
+    let h = u32::try_from(h).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Parse one dims token at the start of `rest`, returning the pair and
+/// the token's byte length. `w`/`h` are runs of ASCII digits (no sign,
+/// no internal space) joined by a lowercase `x`, validated through
+/// `sanitized_dims`; the character after `h` (if any) must not glue
+/// onto the token (alphanumeric, `_`, `+`, `-`, `.` all reject).
+fn parse_dims_candidate(rest: &str) -> Option<((u64, u64), usize)> {
+    let w_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if w_len == 0 {
+        return None;
+    }
+    let after_x = rest.get(w_len..)?.strip_prefix('x')?;
+    let h_len = after_x.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if h_len == 0 {
+        return None;
+    }
+    if let Some(next) = after_x.get(h_len..).and_then(|tail| tail.chars().next()) {
+        if next.is_alphanumeric() || matches!(next, '_' | '+' | '-' | '.') {
+            return None;
         }
-        let Some(after) = rest[w.len()..].strip_prefix('x') else {
-            continue;
-        };
-        let h: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !(2..=5).contains(&h.len()) {
-            continue;
+    }
+    let w: u64 = rest[..w_len].parse().ok()?;
+    let h: u64 = after_x[..h_len].parse().ok()?;
+    let (w, h) = sanitized_dims(w, h)?;
+    Some(((u64::from(w), u64::from(h)), w_len + 1 + h_len))
+}
+
+/// Strict dims grammar (T1013): `<w>x<h>` where `w` and `h` are decimal
+/// `u64` values `> 0` and `<= u32::MAX` (overflow — including strings
+/// too long for `u64` — is `None`), joined by a lowercase `x` only
+/// (`1920X1080` is rejected). No signs and no spaces *within* the
+/// token; outer whitespace is trimmed. Two input shapes are accepted:
+///
+/// - bare: the whole trimmed input is exactly one token (`"1920x1080"`);
+/// - legacy line form: an ffmpeg stream line whose comma-separated
+///   field is the token (`", 1920x1080 [SAR 1:1 ...], 25 fps"`), as
+///   passed by `parse_ffmpeg_probe`. In this form the token must end
+///   at a non-gluing delimiter (whitespace, `,`, `[`, ...).
+///
+/// Behaviour changes vs the pre-T1013 parser (comma, then 2–5 digits,
+/// `x`, 2–5 digits, anything after `h` ignored):
+///
+/// - zero on either side is now `None` (`00x1080`/`1920x00` previously
+///   yielded `Some((0, _))`; single-digit `0x1080` was already `None`
+///   via the old 2–5 digit rule, now via the value rule);
+/// - values `> u32::MAX` on either side are now `None`;
+/// - a glued suffix after `h` (`1920x1080abc`, `1920x1080p`) is now
+///   rejected instead of ignored, and a rejected candidate no longer
+///   short-circuits the line scan;
+/// - bare inputs without a comma (`"1920x1080"`), 1-digit dims
+///   (`5x5`), and 6+-digit dims fitting `u32` (`123456x1080`) are now
+///   accepted (previously `None` by the digit-count rule).
+///
+/// Unchanged: uppercase `X`, signs, and internal spaces were already
+/// rejected by the old digit-run/`x` scan and stay rejected.
+pub fn parse_dims(input: &str) -> Option<(u64, u64)> {
+    let trimmed = input.trim();
+    // Bare form: the whole trimmed input is exactly one token.
+    if let Some((dims, consumed)) = parse_dims_candidate(trimmed) {
+        if consumed == trimmed.len() {
+            return Some(dims);
         }
-        if let (Ok(w), Ok(h)) = (w.parse::<u64>(), h.parse::<u64>()) {
-            return Some((w, h));
+    }
+    // Legacy line form: `match_indices` yields (byte index, ","); the
+    // remainder must be taken from `input` at the index.
+    for (idx, _) in input.match_indices(',') {
+        let rest = input[idx + 1..].trim_start();
+        if let Some((dims, _)) = parse_dims_candidate(rest) {
+            return Some(dims);
         }
     }
     None
@@ -357,9 +427,12 @@ pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
                 }
             }
         }
-        if let Some((w, h)) = parse_dims(line) {
-            probe.width = Some(w);
-            probe.height = Some(h);
+        // `parse_dims` already sanitizes; re-apply `sanitized_dims` at
+        // the assignment so this path can never store a zero or
+        // `> u32::MAX` dimension in `MediaProbe` (T1013).
+        if let Some((w, h)) = parse_dims(line).and_then(|(w, h)| sanitized_dims(w, h)) {
+            probe.width = Some(u64::from(w));
+            probe.height = Some(u64::from(h));
         }
         let fps = number_before(line, "fps")
             .filter(|v| *v > 0.0)
@@ -581,5 +654,119 @@ mod tests {
             parse_duration_secs("Duration: 00:00:75.50, start: 0"),
             Some(75.5)
         );
+    }
+
+    // --- parse_dims / sanitized_dims strict grammar (T1013) -------------
+    // Existing probe fixtures above are unchanged: their dims
+    // (1920x1080, 720x480) are valid under the strict grammar. The
+    // cases below pin the behaviour changes documented on
+    // `parse_dims`: zero/overflow/glued-suffix rejects are new, as are
+    // the bare-form and 1-digit/6+-digit accepts. Uppercase `X`,
+    // signs, and internal spaces were already rejected and stay so.
+
+    #[test]
+    fn sanitized_dims_accepts_in_range_and_rejects_zero_or_overflow() {
+        assert_eq!(sanitized_dims(1920, 1080), Some((1920, 1080)));
+        assert_eq!(sanitized_dims(1, 1), Some((1, 1)));
+        assert_eq!(
+            sanitized_dims(u64::from(u32::MAX), u64::from(u32::MAX)),
+            Some((u32::MAX, u32::MAX))
+        );
+        for (w, h) in [
+            (0, 1080),
+            (1920, 0),
+            (0, 0),
+            (u64::from(u32::MAX) + 1, 1080),
+            (1920, u64::from(u32::MAX) + 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(sanitized_dims(w, h), None, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn parse_dims_accepts_bare_and_line_forms() {
+        for (input, expected) in [
+            ("1920x1080", (1920, 1080)),
+            // Outer whitespace is trimmed.
+            ("  1920x1080  ", (1920, 1080)),
+            ("\t640x480\n", (640, 480)),
+            // 1-digit dims: accepted now (no 2–5 digit rule).
+            ("5x5", (5, 5)),
+            // `u32::MAX` itself still fits.
+            ("4294967295x1", (4294967295, 1)),
+        ] {
+            assert_eq!(parse_dims(input), Some(expected), "{input:?}");
+        }
+        // Legacy line form used by `parse_ffmpeg_probe` (unchanged).
+        assert_eq!(
+            parse_dims(
+                "Stream #0:0: Video: h264 (High), yuv420p(progressive), \
+                 1920x1080 [SAR 1:1 DAR 16:9], 25 fps"
+            ),
+            Some((1920, 1080))
+        );
+    }
+
+    #[test]
+    fn parse_dims_rejects_zero_uppercase_signs_spaces_and_overflow() {
+        for input in [
+            // Zero on either side (T1013 change for zero-padded forms).
+            "0x1080",
+            "1920x0",
+            "0x0",
+            "00x1080",
+            "1920x00",
+            // Only lowercase `x` separates (already rejected before).
+            "1920X1080",
+            // No spaces within the token (already rejected before).
+            "1920 x1080",
+            "1920x 1080",
+            "1920 x 1080",
+            "19 20x1080",
+            // No signs (already rejected before).
+            "+1920x1080",
+            "-1920x1080",
+            "1920x-1080",
+            "1920x+1080",
+            // `u32` overflow, and strings too long even for `u64`.
+            "4294967296x1080",
+            "1920x4294967296",
+            "999999999999999999999999999x1080",
+            // Malformed / glued suffix (glued suffix is a T1013 change).
+            "",
+            "1920",
+            "1920x",
+            "x1080",
+            "1920xx1080",
+            "1920x1080abc",
+            "1920x1080.5",
+        ] {
+            assert_eq!(parse_dims(input), None, "{input:?}");
+        }
+        // Line form with a zero candidate is still `None` overall.
+        assert_eq!(
+            parse_dims("Stream #0:0: Video: h264, yuv420p, 0x1080, 25 fps"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ffmpeg_probe_rejects_zero_and_overflow_dims() {
+        // T1013 wiring: dims go through `sanitized_dims` at assignment,
+        // so a zero/overflow token leaves width/height `None` while
+        // the stream still counts as video.
+        for dims in ["0x1080", "1920x0", "4294967296x1080"] {
+            let stderr = format!(
+                "Input #0, mov, from 'clip.mp4':\n\
+                 Duration: 00:00:01.00, start: 0, bitrate: 1 kb/s\n\
+                 Stream #0:0: Video: h264 (High), yuv420p, {dims} \
+                 [SAR 1:1 DAR 16:9], 25 fps\n"
+            );
+            let probe = parse_ffmpeg_probe(&stderr);
+            assert!(probe.has_video, "{dims}");
+            assert_eq!(probe.width, None, "{dims}");
+            assert_eq!(probe.height, None, "{dims}");
+        }
     }
 }

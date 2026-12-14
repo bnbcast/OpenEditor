@@ -6,8 +6,9 @@
 //! description, the crash-log path ([`crash_log_path_display`]), an
 //! "Open source" collapsing section listing the direct dependencies
 //! and their licenses ([`OPEN_SOURCE_CREDITS`] via [`credits_text`]),
-//! and buttons to open the GitHub repository ([`REPO_URL`], via
-//! `Context::open_url`) or close the window. Follows the
+//! a "Copy diagnostics" button ([`diagnostics_text`], via
+//! `ui.ctx().copy_text`), and buttons to open the GitHub repository
+//! ([`REPO_URL`], via `Context::open_url`) or close the window. Follows the
 //! `shortcuts_help.rs` pattern: while `open` is `false` it is a no-op,
 //! and closing the window (close box or the Close button) sets it to
 //! `false`.
@@ -169,6 +170,29 @@ pub fn credits_text() -> String {
         .join("\n")
 }
 
+/// Plain-text diagnostics summary for the "Copy diagnostics" button,
+/// ready to paste into a bug report:
+///
+/// - first line: `"{APP_NAME} {BUILD_VERSION}"`
+/// - `"Platform: {platform_label()}"`
+/// - `"Crash log: {crash_log_path_display()}"`
+/// - `"Fonts: {path display or 'none'}"`, where the path comes from
+///   `crate::fonts::first_available_font` — the first system font
+///   candidate present as a non-empty file, or `none` if there is none.
+pub fn diagnostics_text() -> String {
+    let fonts = crate::fonts::first_available_font()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{} {}\nPlatform: {}\nCrash log: {}\nFonts: {}",
+        APP_NAME,
+        BUILD_VERSION,
+        platform_label(),
+        crash_log_path_display(),
+        fonts,
+    )
+}
+
 /// Show the About window.
 ///
 /// `open` is bound to the window's close box: while it is `false` this
@@ -200,6 +224,9 @@ pub fn render_about_window(ctx: &Context, open: &mut bool) {
                 .show(ui, |ui| {
                     ui.label(RichText::new(credits_text()).small());
                 });
+            if ui.button("Copy diagnostics").clicked() {
+                ui.ctx().copy_text(diagnostics_text());
+            }
             ui.horizontal(|ui| {
                 if ui.button("GitHub Repository").clicked() {
                     ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
@@ -406,6 +433,55 @@ mod tests {
         for (line, (name, license)) in lines.iter().zip(OPEN_SOURCE_CREDITS.iter()) {
             assert_eq!(line.to_string(), format!("{name} — {license}"));
         }
+    }
+
+    #[test]
+    fn diagnostics_text_contains_version_platform_and_crash_log_suffix() {
+        let text = diagnostics_text();
+
+        let first_line = format!("{} {}", APP_NAME, BUILD_VERSION);
+        assert!(
+            text.starts_with(&first_line),
+            "diagnostics must start with {first_line:?}: {text:?}"
+        );
+        assert!(
+            text.contains(&format!("Platform: {}", platform_label())),
+            "diagnostics must contain the platform label: {text:?}"
+        );
+        assert!(
+            text.contains(&format!("Crash log: {}", crash_log_path_display())),
+            "diagnostics must contain the crash-log path display: {text:?}"
+        );
+        let crash_line = text
+            .lines()
+            .find(|line| line.starts_with("Crash log:"))
+            .expect("diagnostics must have a Crash log line");
+        assert!(
+            crash_line.ends_with("crash.log"),
+            "crash log line must end with crash.log: {crash_line:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_text_has_fonts_line() {
+        let text = diagnostics_text();
+        let fonts_line = text
+            .lines()
+            .find(|line| line.starts_with("Fonts:"))
+            .expect("diagnostics must have a Fonts line");
+        assert!(
+            fonts_line.starts_with("Fonts:"),
+            "fonts line must start with \"Fonts:\": {fonts_line:?}"
+        );
+        let value = fonts_line
+            .strip_prefix("Fonts: ")
+            .expect("fonts line must be \"Fonts: <value>\"");
+        assert!(!value.trim().is_empty(), "empty fonts value: {fonts_line:?}");
+        // Value is the first available font's display path, or "none".
+        let expected = crate::fonts::first_available_font()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        assert_eq!(value, expected.as_str());
     }
 
     #[test]

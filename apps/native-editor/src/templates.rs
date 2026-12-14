@@ -57,7 +57,9 @@
 //! convenience. The gallery above filters by pill only; for a
 //! search box use [`show_templates_gallery_with_search`], passing
 //! a caller-owned `String` to hold the query (see its docs for why
-//! the query is not a [`TemplatesState`] field).
+//! the query is not a [`TemplatesState`] field), or hold a
+//! [`TemplatesGalleryState`] (pill state plus query in one value)
+//! and call [`show_templates_gallery_stateful`].
 //!
 //! List/detail UI can also use the owned [`TemplateSummary`] projection
 //! ([`summary_for`] / [`summaries_for`]: id, name, duration in seconds,
@@ -1293,7 +1295,9 @@ impl TemplatesAction {
 /// query would drop the `Copy` derive, which existing callers
 /// rely on when copying the state in and out of layout closures.
 /// Search state is a caller-owned `String` passed to
-/// [`show_templates_gallery_with_search`] instead.
+/// [`show_templates_gallery_with_search`] instead — or bundled
+/// with this state in a [`TemplatesGalleryState`] for
+/// [`show_templates_gallery_stateful`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TemplatesState {
     /// Active pill filter; [`TemplateCategory::All`] shows everything.
@@ -1343,6 +1347,43 @@ impl TemplatesState {
 }
 
 impl Default for TemplatesState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// App-held templates gallery state bundling the pill filter with
+/// the search query: [`TemplatesState`] plus the caller-owned
+/// `String` that [`show_templates_gallery_with_search`] takes
+/// separately.
+///
+/// [`TemplatesState`] deliberately stays `Copy` (see its docs), so
+/// the query does not live there; this wrapper is the single held
+/// value for apps that want both together, passed to
+/// [`show_templates_gallery_stateful`]. It is not `Copy` (the
+/// `String` cannot be), so take it out with `std::mem::take` (its
+/// [`Default`] is the empty query on the `All` pill) when a layout
+/// closure also needs other `&mut` state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TemplatesGalleryState {
+    /// Pill filter state (see [`TemplatesState`]).
+    pub state: TemplatesState,
+    /// Search-box text, matched by [`filter_templates`] (blank
+    /// matches everything under the active pill).
+    pub query: String,
+}
+
+impl TemplatesGalleryState {
+    /// Gallery showing every template with an empty search query.
+    pub fn new() -> Self {
+        Self {
+            state: TemplatesState::new(),
+            query: String::new(),
+        }
+    }
+}
+
+impl Default for TemplatesGalleryState {
     fn default() -> Self {
         Self::new()
     }
@@ -1484,6 +1525,17 @@ pub fn show_templates_gallery_with_search(
     search_query: &mut String,
 ) -> TemplatesAction {
     show_templates_gallery_inner(ui, state, Some(search_query))
+}
+
+/// Like [`show_templates_gallery_with_search`], but takes the
+/// bundled [`TemplatesGalleryState`] the app holds (pill filter
+/// plus search query), delegating with `&mut gallery.state` and
+/// `&mut gallery.query`.
+pub fn show_templates_gallery_stateful(
+    ui: &mut Ui,
+    gallery: &mut TemplatesGalleryState,
+) -> TemplatesAction {
+    show_templates_gallery_with_search(ui, &mut gallery.state, &mut gallery.query)
 }
 
 /// Shared gallery rendering behind [`show_templates_gallery`] and
@@ -2267,6 +2319,44 @@ mod tests {
             spec(use_template.template_id().expect("id")).name,
             "Quote Card"
         );
+    }
+
+    // -- stateful gallery wrapper (T988) --------------------------------------
+
+    #[test]
+    fn gallery_state_new_and_default_have_empty_query_and_all_filter() {
+        let via_new = TemplatesGalleryState::new();
+        let via_default = TemplatesGalleryState::default();
+        assert_eq!(via_new, via_default);
+        assert_eq!(via_new.query, "");
+        assert_eq!(via_new.state, TemplatesState::new());
+        assert_eq!(via_new.state, TemplatesState::default());
+        assert_eq!(via_new.state.filter, TemplateCategory::All);
+        assert_eq!(via_new.state.filtered_count(), 9);
+    }
+
+    #[test]
+    fn gallery_stateful_render_preserves_query_and_filter() {
+        // Headless smoke (the `ctx.run` pattern used by the
+        // welcome.rs tests): no input events, so nothing is
+        // clicked, but the delegating render must run and leave
+        // the held query/filter untouched.
+        let ctx = egui::Context::default();
+        let mut gallery = TemplatesGalleryState::new();
+        gallery.query = "promo".to_string();
+        gallery.state.select(TemplateCategory::TikTok);
+
+        // Sentinel proves the frame actually assigned the action.
+        let mut action = TemplatesAction::UseTemplate("builtin-sentinel");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = show_templates_gallery_stateful(ui, &mut gallery);
+            });
+        });
+
+        assert_eq!(action, TemplatesAction::None);
+        assert_eq!(gallery.query, "promo");
+        assert_eq!(gallery.state.filter, TemplateCategory::TikTok);
     }
 
     // -- apply_template (content instantiation) -------------------------------

@@ -55,6 +55,17 @@
 //! returns the match it points at), invalidated whenever the query or
 //! cues change via the setters and [`apply_transcription`].
 //!
+//! Speaker filter prefix (T982): a search whose trimmed text starts
+//! with `speaker:` (any casing) restricts matches to cues whose
+//! sanitized speaker equals the given name case-insensitively —
+//! `speaker:Ann honey` searches `honey` among Ann's cues only, and
+//! `speaker:Ann` alone lists all of Ann's cues (no word matches to
+//! cycle through). [`parse_speaker_query`] splits such a query into
+//! the filter and the text query; see it for the quoted form
+//! (`speaker:"Ada Lovelace" honey`) and edge cases. Without the
+//! prefix, search behaviour is unchanged (legacy substring /
+//! speaker-name search plus phrase search).
+//!
 //! [`matching_cue_count`] counts the visible set (all cues for an empty
 //! query); [`highlighted_cue_count`] counts only cues highlighted by a
 //! non-empty query, so the two differ exactly for the empty query.
@@ -447,7 +458,9 @@ impl TranscriptCueView {
     /// Whether this cue matches `query`: an empty/whitespace query matches
     /// every cue (no filter); otherwise the query must be a substring of
     /// the cue text, of some word's text, or of the speaker name
-    /// (case-insensitive). Pure.
+    /// (case-insensitive). A `speaker:` prefix (see
+    /// [`parse_speaker_query`]) additionally requires the cue's
+    /// sanitized speaker to equal the filter name. Pure.
     pub fn matches_search(&self, query: &str) -> bool {
         cue_matches_search(self, query)
     }
@@ -517,15 +530,105 @@ pub fn sort_cues(cues: &mut [TranscriptCueView]) {
 // Search: matching / highlighting (pure)
 // ---------------------------------------------------------------------------
 
+/// Split a search query into an optional speaker filter and the text
+/// query to search for (T982). Returns `(speaker_filter, text_query)`.
+///
+/// Syntax — a `speaker:` prefix is recognized **only at the start**
+/// of the query (after trimming leading whitespace), case-insensitively
+/// (`speaker:`, `Speaker:`, `SPEAKER:` all count); a `speaker:` later
+/// in the text is ordinary search text:
+///
+/// - Unquoted: `speaker:Ann honey` -> `(Some("Ann"), "honey")`. The
+///   name is the run of non-whitespace immediately after the colon
+///   (it must be adjacent — a space after the colon means an empty
+///   name, below); the remainder is the text query, trimmed.
+/// - Quoted: `speaker:"Ada Lovelace" honey` -> `(Some("Ada
+///   Lovelace"), "honey")`. A `"` immediately after the colon opens a
+///   quoted name (for names with spaces) that runs to the next `"`;
+///   there is no escape processing, so the first `"` closes it, and
+///   text right after the closing quote needs no separating space.
+/// - Unterminated quote: `speaker:"Ada Lovelace honey` -> `(Some("Ada
+///   Lovelace honey"), "")` — everything after the opening quote is
+///   the speaker name and the text query is empty.
+/// - Speaker only: `speaker:Ann` -> `(Some("Ann"), "")`. The empty
+///   text query means "every cue by this speaker" for the legacy /
+///   panel-visible path (see [`cue_matches_search`]); the phrase
+///   search still yields no word matches for an empty text query.
+/// - Empty/blank name: `speaker:`, `speaker: honey`,
+///   `speaker:"" honey`, and `speaker:"   " honey` all yield
+///   `(None, <text after the name segment>)` — a name that is blank
+///   after sanitizing is no filter at all (mirroring the web source
+///   search, which omits an empty speaker), but the prefix is still
+///   consumed so `speaker:` itself is never searched as text.
+/// - No prefix: `(None, query)` with the query returned **verbatim**
+///   (untrimmed), so unprefixed searches behave exactly as before.
+///
+/// The returned speaker name is sanitized with
+/// `sanitized_speaker_name` (trimmed; `\r`/`\n` flattened to spaces)
+/// and its original casing is preserved; matching folds case later
+/// (see [`cue_speaker_matches`]). The returned text query is trimmed.
+/// Pure; never panics (the prefix check is byte-safe via `get(..8)`).
+pub fn parse_speaker_query(query: &str) -> (Option<String>, String) {
+    let trimmed = query.trim();
+    let has_prefix = trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("speaker:"));
+    if !has_prefix {
+        return (None, query.to_string());
+    }
+    // Byte 8 is a char boundary: the recognized prefix is pure ASCII.
+    let rest = &trimmed[8..];
+    let (raw_speaker, text) = if let Some(quoted) = rest.strip_prefix('"') {
+        match quoted.find('"') {
+            Some(end) => (&quoted[..end], quoted[end + 1..].trim().to_string()),
+            // Unterminated quote: the rest of the query is the name.
+            None => (quoted, String::new()),
+        }
+    } else {
+        match rest.find(|c: char| c.is_whitespace()) {
+            Some(end) => (&rest[..end], rest[end..].trim().to_string()),
+            None => (rest, String::new()),
+        }
+    };
+    (sanitized_speaker_name(raw_speaker), text)
+}
+
+/// Whether `cue` passes a speaker filter: `None` (or a blank name,
+/// which sanitizes to `None`) imposes no restriction and passes every
+/// cue; `Some(name)` requires the cue's sanitized speaker (see
+/// `sanitized_speaker_name` — trimmed, `\r`/`\n` flattened) to equal
+/// the sanitized filter name case-insensitively (Unicode lower-case
+/// equality). This is exact equality, not substring: `"Ada"` does not
+/// match `"Ada Lovelace"` or `"Adaline"`, and a cue with no/blank
+/// speaker never matches a named filter. Pure.
+pub fn cue_speaker_matches(cue: &TranscriptCueView, speaker: Option<&str>) -> bool {
+    let wanted = match speaker.and_then(sanitized_speaker_name) {
+        Some(wanted) => wanted,
+        None => return true,
+    };
+    let wanted = wanted.to_lowercase();
+    cue_sanitized_speaker(cue)
+        .is_some_and(|actual| actual.to_lowercase() == wanted)
+}
+
 /// Whether `cue` matches `query` (see [`TranscriptCueView::matches_search`]).
 /// Pure.
 ///
-/// Legacy substring semantics, kept unchanged for compatibility: the panel
-/// still uses this path for speaker-name matches and partial-word cue
-/// filtering. Phrase-accurate matching is [`search_transcript_words`]; the
+/// Legacy substring semantics, unchanged when the query has no
+/// `speaker:` prefix: the panel still uses this path for speaker-name
+/// matches and partial-word cue filtering. With a prefix (see
+/// [`parse_speaker_query`]), the cue must first pass the speaker
+/// filter ([`cue_speaker_matches`]) and then match the remaining text
+/// query by the same legacy substring rule — an empty text query
+/// (`speaker:Ann` alone) therefore matches every cue by that speaker.
+/// Phrase-accurate matching is [`search_transcript_words`]; the
 /// panel's visible set is the union of the two.
 pub fn cue_matches_search(cue: &TranscriptCueView, query: &str) -> bool {
-    let normalized = normalize_search_query(query);
+    let (speaker, text) = parse_speaker_query(query);
+    if !cue_speaker_matches(cue, speaker.as_deref()) {
+        return false;
+    }
+    let normalized = normalize_search_query(&text);
     if normalized.is_empty() {
         return true;
     }
@@ -540,14 +643,20 @@ pub fn cue_matches_search(cue: &TranscriptCueView, query: &str) -> bool {
             .is_some_and(|speaker| text_matches_normalized(speaker, &normalized))
 }
 
-/// Whether `cue` is highlighted by `query`: non-empty query and a match.
-/// Pure.
+/// Whether `cue` is highlighted by `query`: the query is active (a
+/// non-empty text query or a non-blank `speaker:` filter) and the cue
+/// matches it. A bare `speaker:` (blank name, empty text) activates
+/// nothing and highlights no cue. Pure.
 pub fn cue_is_highlighted(cue: &TranscriptCueView, query: &str) -> bool {
-    !normalize_search_query(query).is_empty() && cue_matches_search(cue, query)
+    let (speaker, text) = parse_speaker_query(query);
+    let active = speaker.is_some() || !normalize_search_query(&text).is_empty();
+    active && cue_matches_search(cue, query)
 }
 
 /// Indices of the cues matching `query`, in slice order. An empty query
-/// matches every cue, so this returns `0..cues.len()`. Pure.
+/// matches every cue, so this returns `0..cues.len()`. A `speaker:`
+/// prefix restricts the result to that speaker's cues (see
+/// [`cue_matches_search`]). Pure.
 pub fn matching_cue_indices(cues: &[TranscriptCueView], query: &str) -> Vec<usize> {
     cues.iter()
         .enumerate()
@@ -571,9 +680,15 @@ pub fn highlighted_cue_count(cues: &[TranscriptCueView], query: &str) -> usize {
 }
 
 /// Total number of words matching `query` across all cues (0 for an empty
-/// query). A cue that matches only via its speaker contributes 0. Pure.
+/// query). A cue that matches only via its speaker contributes 0. A
+/// `speaker:` prefix restricts the count to that speaker's cues and
+/// matches the remaining text query (0 for a speaker-only query). Pure.
 pub fn matching_word_count(cues: &[TranscriptCueView], query: &str) -> usize {
-    cues.iter().map(|cue| cue.word_match_count(query)).sum()
+    let (speaker, text) = parse_speaker_query(query);
+    cues.iter()
+        .filter(|cue| cue_speaker_matches(cue, speaker.as_deref()))
+        .map(|cue| cue.word_match_count(&text))
+        .sum()
 }
 
 /// One phrase-accurate search hit from [`search_transcript_words`]:
@@ -662,16 +777,56 @@ fn cue_word_tokens(cue: &TranscriptCueView) -> Vec<String> {
 /// whitespace-split `text` tokens when `words` is empty (see
 /// [`TranscriptMatch`]). Matches are returned in cue order, then word
 /// order. Pure.
+///
+/// This entry point searches with no speaker restriction and is kept
+/// unchanged for existing callers: it delegates to
+/// [`search_transcript_words_filtered`] with `speaker: None`. For a
+/// `speaker:`-prefixed query, split it first with
+/// [`parse_speaker_query`] and pass both parts to the filtered form.
 pub fn search_transcript_words(
     cues: &[TranscriptCueView],
     query: &str,
+) -> Vec<TranscriptMatch> {
+    search_transcript_words_filtered(cues, query, None)
+}
+
+/// [`search_transcript_words`] with an optional speaker prefilter
+/// (T982): only cues passing [`cue_speaker_matches`] for `speaker`
+/// are scanned — `None` (or a blank name) scans every cue, `Some(name)`
+/// scans only cues whose sanitized speaker equals the sanitized name
+/// case-insensitively. Non-passing cues contribute no matches, and
+/// match indices still address the original `cues` slice.
+///
+/// `query` is the plain text query (tokenization and phrase rules are
+/// exactly [`search_transcript_words`]'s); a `speaker:` prefix inside
+/// `query` is **not** parsed here — split a raw query with
+/// [`parse_speaker_query`] and pass the text part. A speaker-only
+/// search (empty text query) yields no matches, as before; listing
+/// the speaker's cues is the legacy path's job
+/// ([`cue_matches_search`]). Pure.
+pub fn search_transcript_words_filtered(
+    cues: &[TranscriptCueView],
+    query: &str,
+    speaker: Option<&str>,
 ) -> Vec<TranscriptMatch> {
     let needle = search_query_tokens(query);
     if needle.is_empty() {
         return Vec::new();
     }
+    // Sanitize the filter once; `None` here means "no restriction"
+    // (either no filter was given or the name was blank).
+    let wanted = speaker
+        .and_then(sanitized_speaker_name)
+        .map(|name| name.to_lowercase());
     let mut matches = Vec::new();
     for (cue_index, cue) in cues.iter().enumerate() {
+        if let Some(wanted) = &wanted {
+            let passes = cue_sanitized_speaker(cue)
+                .is_some_and(|actual| actual.to_lowercase() == *wanted);
+            if !passes {
+                continue;
+            }
+        }
         let hay = cue_word_tokens(cue);
         if hay.len() < needle.len() {
             continue;
@@ -1386,7 +1541,10 @@ pub fn apply_transcription(
 
 /// State for the transcript panel: the cue views, the raw search text, the
 /// phrase-match cursor/cache (invalidated on query/cues change, see
-/// [`Self::set_search_text`] / [`apply_transcription`]), and
+/// [`Self::set_search_text`] / [`apply_transcription`]), a speaker
+/// filter derived on the fly from the search text (see
+/// [`Self::speaker_filter`]; computed, never stored, so direct field
+/// edits stay correct), and
 /// the last clicked word as `(cue_index, word_index)` into `cues`, plus
 /// the transcription settings/status from the T688 backend seam
 /// (`whisper_model_path` / `whisper_language` / `transcribe_message` /
@@ -1475,6 +1633,17 @@ impl TranscriptPanelState {
         normalize_search_query(&self.search_text).is_empty()
     }
 
+    /// The `speaker:` filter derived from the current search text, or
+    /// `None` when the query has no (non-blank) speaker prefix
+    /// (see [`parse_speaker_query`] for the syntax). Computed on the
+    /// fly on every call — there is no stored field to desync, so this
+    /// stays correct when `search_text` is assigned directly (as the
+    /// render path's `TextEdit` does) as well as via
+    /// [`Self::set_search_text`]. Pure.
+    pub fn speaker_filter(&self) -> Option<String> {
+        parse_speaker_query(&self.search_text).0
+    }
+
     /// Replace the search text (raw; matching normalizes on use). Any
     /// phrase-match cursor/cache is invalidated: a cursor into the old
     /// query's matches must never carry over to the new query. Pure
@@ -1507,7 +1676,10 @@ impl TranscriptPanelState {
     /// changed since the cache snapshot, or the cursor fell out of
     /// bounds). Returns the fresh matches. Pure state update.
     fn refresh_match_cache(&mut self) -> Vec<TranscriptMatch> {
-        let matches = search_transcript_words(&self.cues, &self.search_text);
+        // Parse the `speaker:` prefix fresh each refresh so the cache
+        // follows the raw search text however it was edited.
+        let (speaker, text) = parse_speaker_query(&self.search_text);
+        let matches = search_transcript_words_filtered(&self.cues, &text, speaker.as_deref());
         if self.cached_matches_query != self.search_text {
             self.match_cursor = None;
         }
@@ -1524,11 +1696,18 @@ impl TranscriptPanelState {
 
     /// Phrase-accurate matches for the current search text (see
     /// [`search_transcript_words`]); empty for an empty/punctuation-only
-    /// query. Recomputed fresh on each call — the panel is small, and
-    /// this keeps the result correct even if `cues`/`search_text` were
-    /// assigned directly. Pure.
+    /// text query. A `speaker:` prefix in the search text restricts
+    /// the matches to that speaker's cues (the query is parsed fresh
+    /// via [`parse_speaker_query`] and the parts passed to
+    /// [`search_transcript_words_filtered`]); a speaker-only query
+    /// (`speaker:Ann`) has an empty text part and therefore no phrase
+    /// matches, though its cues still show via
+    /// [`Self::visible_cue_indices`]. Recomputed fresh on each call —
+    /// the panel is small, and this keeps the result correct even if
+    /// `cues`/`search_text` were assigned directly. Pure.
     pub fn search_matches(&self) -> Vec<TranscriptMatch> {
-        search_transcript_words(&self.cues, &self.search_text)
+        let (speaker, text) = parse_speaker_query(&self.search_text);
+        search_transcript_words_filtered(&self.cues, &text, speaker.as_deref())
     }
 
     /// The match the cursor currently points at, or `None` when no match
@@ -1610,7 +1789,10 @@ impl TranscriptPanelState {
     /// holding a phrase-accurate match ([`search_transcript_words`]).
     /// The union only ever *adds* cues the legacy path missed — e.g. a
     /// punctuation-insensitive phrase hit — so every legacy-visible cue
-    /// stays visible. Pure.
+    /// stays visible. With a `speaker:` prefix both sides are gated to
+    /// that speaker (legacy via [`cue_matches_search`]'s filter, phrase
+    /// via [`Self::search_matches`]), and a speaker-only query lists
+    /// exactly that speaker's cues. Pure.
     pub fn visible_cue_indices(&self) -> Vec<usize> {
         let legacy = matching_cue_indices(&self.cues, &self.search_text);
         if self.is_search_empty() {
@@ -1797,7 +1979,9 @@ impl TranscriptPanelState {
 
 /// Render the transcript panel: a search field with a matching-cue count,
 /// then a scrollable list of cues (timecode range + speaker header, words
-/// below as clickable labels). While the search is non-empty only matching
+/// below as clickable labels). The search field accepts a `speaker:`
+/// prefix (see [`parse_speaker_query`]) restricting the panel to one
+/// speaker's cues. While the search is non-empty only matching
 /// cues are shown, matching words and cue headers are highlighted, and the
 /// count reads "M of N cues match". Enter in the search field steps to the
 /// next phrase match and Shift+Enter to the previous one (wrap-around;
@@ -1827,7 +2011,8 @@ pub fn render_transcript_panel(
     ui.horizontal(|ui| {
         ui.label("Search:");
         let search_response = ui.add(
-            egui::TextEdit::singleline(&mut state.search_text).hint_text("Filter transcript"),
+            egui::TextEdit::singleline(&mut state.search_text)
+                .hint_text("Filter transcript (speaker:Ann)"),
         );
         // The TextEdit binds `search_text` directly, bypassing
         // `set_search_text`; a changed value invalidates the match cursor.
@@ -1901,7 +2086,11 @@ pub fn render_transcript_panel(
         ui.label(error.as_str());
     }
 
-    let query = normalize_search_query(&state.search_text);
+    // Word/header highlighting keys off the text part of the query; a
+    // `speaker:` prefix gates visibility/phrase matches instead (see
+    // `parse_speaker_query`).
+    let (speaker_filter, search_text_query) = parse_speaker_query(&state.search_text);
+    let query = normalize_search_query(&search_text_query);
     let visible = state.visible_cue_indices();
     // Phrase matches drive word highlighting below (a multi-word query
     // highlights zero words through the legacy whole-query-per-word path).
@@ -1934,7 +2123,12 @@ pub fn render_transcript_panel(
                     Some(speaker) => format!("{}  {speaker}", cue.timecode_range()),
                     None => cue.timecode_range(),
                 };
-                let header_response = if cue_is_highlighted(cue, &query) {
+                // Highlight the header on a text/speaker-name match, or
+                // whenever a speaker filter selected this cue.
+                let header_highlighted = cue_is_highlighted(cue, &query)
+                    || (speaker_filter.is_some()
+                        && cue_speaker_matches(cue, speaker_filter.as_deref()));
+                let header_response = if header_highlighted {
                     ui.selectable_label(false, egui::RichText::new(header).strong())
                 } else {
                     ui.selectable_label(false, header)
@@ -2574,6 +2768,246 @@ mod tests {
         // Legacy speaker search still works through the same union.
         state.set_search_text("ada");
         assert_eq!(state.visible_cue_indices(), vec![1]);
+    }
+
+    // -- T982: speaker: filter ------------------------------------------------
+
+    fn speaker_search_fixture() -> Vec<TranscriptCueView> {
+        vec![
+            TranscriptCueView::new(
+                "a1",
+                0.0,
+                2.0,
+                "honey pot",
+                Some("Ada".to_string()),
+                vec![view_word("honey", 0.0, 1.0), view_word("pot", 1.0, 2.0)],
+            ),
+            TranscriptCueView::new(
+                "b1",
+                2.0,
+                4.0,
+                "honey pot",
+                Some("Bob".to_string()),
+                vec![view_word("honey", 2.0, 3.0), view_word("pot", 3.0, 4.0)],
+            ),
+            TranscriptCueView::new(
+                "a2",
+                4.0,
+                6.0,
+                "pot honey",
+                Some("  ada ".to_string()),
+                vec![view_word("pot", 4.0, 5.0), view_word("honey", 5.0, 6.0)],
+            ),
+            TranscriptCueView::new(
+                "al1",
+                6.0,
+                8.0,
+                "honey",
+                Some("Ada Lovelace".to_string()),
+                vec![view_word("honey", 6.0, 8.0)],
+            ),
+            TranscriptCueView::new(
+                "n1",
+                8.0,
+                10.0,
+                "honey",
+                None,
+                vec![view_word("honey", 8.0, 10.0)],
+            ),
+            TranscriptCueView::new(
+                "al2",
+                10.0,
+                12.0,
+                "honey pie",
+                Some(" Ada\nLovelace ".to_string()),
+                vec![view_word("honey", 10.0, 11.0), view_word("pie", 11.0, 12.0)],
+            ),
+        ]
+    }
+
+    #[test]
+    fn parse_speaker_query_table() {
+        // (query, expected speaker, expected text)
+        let cases: &[(&str, Option<&str>, &str)] = &[
+            ("speaker:Ann honey", Some("Ann"), "honey"),
+            ("speaker:Ann", Some("Ann"), ""),
+            // Prefix casing is irrelevant; name/text casing is preserved.
+            ("SPEAKER:Ann honey", Some("Ann"), "honey"),
+            ("Speaker:ann HONEY", Some("ann"), "HONEY"),
+            ("  speaker:Ann honey  ", Some("Ann"), "honey"),
+            ("speaker:Ann   honeymoon  pie", Some("Ann"), "honeymoon  pie"),
+            // Quoted names may contain spaces.
+            (
+                "speaker:\"Ada Lovelace\" honey",
+                Some("Ada Lovelace"),
+                "honey",
+            ),
+            ("speaker:\"Ada Lovelace\"", Some("Ada Lovelace"), ""),
+            ("speaker:\"Ada Lovelace\"honey", Some("Ada Lovelace"), "honey"),
+            // Unterminated quote: the rest of the query is the name.
+            (
+                "speaker:\"Ada Lovelace honey",
+                Some("Ada Lovelace honey"),
+                "",
+            ),
+            ("speaker:\"", None, ""),
+            // Empty/blank name = no filter, prefix still consumed.
+            ("speaker:", None, ""),
+            ("speaker: honey", None, "honey"),
+            ("speaker:\"\" honey", None, "honey"),
+            ("speaker:\"   \" honey", None, "honey"),
+            // No prefix: original query returned verbatim.
+            ("honey", None, "honey"),
+            ("  honey  ", None, "  honey  "),
+            ("speaker honey", None, "speaker honey"),
+            ("x speaker:Ann honey", None, "x speaker:Ann honey"),
+            ("", None, ""),
+        ];
+        for &(query, speaker, text) in cases {
+            assert_eq!(
+                parse_speaker_query(query),
+                (speaker.map(str::to_string), text.to_string()),
+                "query: {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_filtered_search_prefilters_by_sanitized_speaker_equality() {
+        let cues = speaker_search_fixture();
+        // Exact (sanitized, case-insensitive) equality: "Ada" hits the
+        // padded/lower-case "  ada " cue but not "Ada Lovelace".
+        let ada_honey = vec![tm(0, 0, 1), tm(2, 1, 2)];
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey", Some("Ada")),
+            ada_honey
+        );
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey", Some("ADA")),
+            ada_honey
+        );
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey", Some(" ada ")),
+            ada_honey
+        );
+        // Multi-word names, including the newline-sanitized cue speaker.
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey", Some("Ada Lovelace")),
+            vec![tm(3, 0, 1), tm(5, 0, 1)]
+        );
+        // The phrase rules are unchanged inside the prefilter.
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey pot", Some("Ada")),
+            vec![tm(0, 0, 2)]
+        );
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey pot", Some("Bob")),
+            vec![tm(1, 0, 2)]
+        );
+        // None and blank both mean "no restriction"; the legacy entry
+        // point delegates with None and agrees.
+        let all_honey = vec![
+            tm(0, 0, 1),
+            tm(1, 0, 1),
+            tm(2, 1, 2),
+            tm(3, 0, 1),
+            tm(4, 0, 1),
+            tm(5, 0, 1),
+        ];
+        assert_eq!(search_transcript_words_filtered(&cues, "honey", None), all_honey);
+        assert_eq!(
+            search_transcript_words_filtered(&cues, "honey", Some("")),
+            all_honey
+        );
+        assert_eq!(search_transcript_words(&cues, "honey"), all_honey);
+        // Equality, not substring; unknown speakers match nothing.
+        assert!(search_transcript_words_filtered(&cues, "honey", Some("Ad")).is_empty());
+        assert!(search_transcript_words_filtered(&cues, "honey", Some("Zed")).is_empty());
+        // Speaker-only (empty text query) yields no phrase matches.
+        assert!(search_transcript_words_filtered(&cues, "", Some("Ada")).is_empty());
+
+        // The per-cue predicate follows the same rules.
+        assert!(cue_speaker_matches(&cues[0], Some("ADA")));
+        assert!(!cue_speaker_matches(&cues[3], Some("Ada")));
+        assert!(cue_speaker_matches(&cues[4], None));
+        assert!(cue_speaker_matches(&cues[4], Some("  ")));
+        assert!(!cue_speaker_matches(&cues[4], Some("Ada")));
+    }
+
+    #[test]
+    fn speaker_prefix_legacy_path_and_panel_state_filter_by_speaker() {
+        let cues = search_fixture(); // Ada / anonymous / Bob
+        // Legacy path with a prefix: speaker gate + substring text match.
+        assert!(cue_matches_search(&cues[0], "speaker:Ada hello"));
+        assert!(cue_matches_search(&cues[2], "speaker:Bob nothing"));
+        assert!(!cue_matches_search(&cues[2], "speaker:Ada nothing"));
+        assert!(cue_matches_search(&cues[0], "speaker:Ada"));
+        assert!(!cue_matches_search(&cues[1], "speaker:Ada"));
+        assert!(cue_is_highlighted(&cues[0], "speaker:Ada"));
+        assert!(!cue_is_highlighted(&cues[0], "speaker:"));
+        // No prefix: legacy behaviour unchanged.
+        assert!(cue_matches_search(&cues[0], "ADA"));
+        assert_eq!(matching_cue_indices(&cues, "speaker:Ada"), vec![0]);
+        assert_eq!(matching_cue_indices(&cues, "world"), vec![0, 1]);
+        assert_eq!(matching_word_count(&cues, "speaker:Ada world"), 1);
+        assert_eq!(matching_word_count(&cues, "world"), 2);
+        assert_eq!(highlighted_cue_count(&cues, "speaker:Ada"), 1);
+
+        let mut state = TranscriptPanelState::new(search_fixture());
+        state.set_search_text("speaker:Ada world");
+        assert_eq!(state.speaker_filter(), Some("Ada".to_string()));
+        assert_eq!(state.search_matches(), vec![tm(0, 1, 2)]);
+        assert_eq!(state.visible_cue_indices(), vec![0]);
+        assert_eq!(state.matching_cue_count(), 1);
+        assert_eq!(state.highlighted_cue_count(), 1);
+        assert_eq!(state.matching_word_count(), 1);
+        assert_eq!(state.match_count_text(), "1 of 3 cues match");
+        assert_eq!(state.next_match(), Some(tm(0, 1, 2)));
+        assert_eq!(state.cached_matches, state.search_matches());
+        assert_eq!(state.cached_matches_query, "speaker:Ada world");
+
+        // Derived on the fly: direct field assignment (as the render
+        // TextEdit does) is honoured without going through the setter.
+        state.search_text = "SPEAKER:ada WORLD".to_string();
+        assert_eq!(state.speaker_filter(), Some("ada".to_string()));
+        assert_eq!(state.search_matches(), vec![tm(0, 1, 2)]);
+        assert_eq!(state.visible_cue_indices(), vec![0]);
+
+        // Speaker-only: the speaker's cues list; no phrase matches.
+        state.set_search_text("speaker:Ada");
+        assert_eq!(state.speaker_filter(), Some("Ada".to_string()));
+        assert!(state.search_matches().is_empty());
+        assert_eq!(state.next_match(), None);
+        assert_eq!(state.visible_cue_indices(), vec![0]);
+        assert_eq!(state.matching_cue_count(), 1);
+        assert_eq!(state.highlighted_cue_count(), 1);
+        assert_eq!(state.matching_word_count(), 0);
+        assert_eq!(state.match_count_text(), "1 of 3 cues match");
+
+        // No prefix: panel behaviour is exactly the pre-T982 paths.
+        state.set_search_text("world");
+        assert_eq!(state.speaker_filter(), None);
+        assert_eq!(state.visible_cue_indices(), vec![0, 1]);
+        assert_eq!(state.search_matches(), vec![tm(0, 1, 2), tm(1, 1, 2)]);
+    }
+
+    #[test]
+    fn speaker_prefix_quoted_name_with_spaces_filters_panel_search() {
+        let mut state = TranscriptPanelState::new(speaker_search_fixture());
+        state.set_search_text("speaker:\"Ada Lovelace\" honey");
+        assert_eq!(state.speaker_filter(), Some("Ada Lovelace".to_string()));
+        assert_eq!(state.search_matches(), vec![tm(3, 0, 1), tm(5, 0, 1)]);
+        assert_eq!(state.visible_cue_indices(), vec![3, 5]);
+
+        // Unterminated quote: everything after it is the (non-matching)
+        // speaker name and the text query is empty.
+        state.set_search_text("speaker:\"Ada Lovelace honey");
+        assert_eq!(
+            state.speaker_filter(),
+            Some("Ada Lovelace honey".to_string())
+        );
+        assert!(state.search_matches().is_empty());
+        assert!(state.visible_cue_indices().is_empty());
     }
 
     #[test]
