@@ -733,14 +733,15 @@ mod tests {
         );
         assert!(centered.bg_rect.width() > centered.text_rect.width());
 
-        // Left-aligned at the edge: bg would leave the preview, so it is
-        // intersected back to the preview edge.
+        // Left-aligned: bg starts at the text inset minus the bg padding
+        // (16 - 8 = 8), still inside the preview.
         let left = TextClipStyle {
             align: TextAlign::Left,
             ..TextClipStyle::default()
         }
         .layout(preview(), Vec2::new(200.0, 50.0));
-        assert_eq!(left.bg_rect.left(), preview().left());
+        assert_eq!(left.bg_rect.left(), PREVIEW_PADDING_PX - BG_PADDING_X_PX);
+        assert!(left.bg_rect.left() >= preview().left());
     }
 
     #[test]

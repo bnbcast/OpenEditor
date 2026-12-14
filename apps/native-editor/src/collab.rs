@@ -72,29 +72,29 @@ pub const PARTICIPANT_COLOR_PALETTE: [&str; 8] = [
 /// the first and last words. The result is uppercased (Unicode-aware,
 /// so multi-char uppercase expansions are kept whole). Pure.
 pub fn avatar_initials(name: &str) -> String {
-    let mut words = name.split_whitespace();
-    let (Some(first), second) = (words.next(), words.next()) else {
-        return "?".to_string();
-    };
-    match second {
-        // Single word: first two characters (one if that is all there is).
-        None => first.chars().take(2).collect::<String>().to_uppercase(),
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.len() {
+        0 => "?".to_string(),
+        // Single word: its first two characters (one if that is all
+        // there is).
+        1 => words[0].chars().take(2).collect::<String>().to_uppercase(),
         // Several words: first char of the first and of the last word.
-        Some(_) => {
-            let last = words.last().unwrap_or_else(|| {
-                // `words` was advanced past `second`; the last word is
-                // at worst `second` itself, recovered by the caller
-                // path below. Unreachable in practice because the
-                // re-split fallback handles the two-word case.
-                first
-            });
-            let _ = last;
+        _ => {
             let mut initials = String::new();
-            initials.extend(first.chars().next().into_iter().flat_map(char::to_uppercase));
-            // Re-derive the last word without holding the iterator.
-            if let Some(last_word) = name.split_whitespace().last() {
-                initials.extend(last_word.chars().next().into_iter().flat_map(char::to_uppercase));
-            }
+            initials.extend(
+                words[0]
+                    .chars()
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase),
+            );
+            initials.extend(
+                words[words.len() - 1]
+                    .chars()
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_uppercase),
+            );
             initials
         }
     }
@@ -671,7 +671,7 @@ mod tests {
 
         // Passing no URL overrides a stored one and errors honestly.
         let mut state = PresenceState::with_server_url(Some("https://collab.example.test"));
-        assert!(state.connected == false);
+        assert!(!state.connected, "configuring a URL does not by itself connect");
         assert!(!state.toggle_connect_with(None));
         assert_eq!(state.server_url, None);
         assert_eq!(state.error.as_deref(), Some(CLOUD_NOT_CONFIGURED));
@@ -734,19 +734,18 @@ mod tests {
         let blank = participant("  ", "", false);
         ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                paint_avatar(&painter, Pos2::new(20.0, 20.0), 14.0, &ada);
+                paint_avatar(ui.painter(), Pos2::new(20.0, 20.0), 14.0, &ada);
                 paint_avatar_initials(
-                    &painter,
+                    ui.painter(),
                     Pos2::new(60.0, 20.0),
                     14.0,
                     &blank.initials(),
                     blank.color32(),
                 );
                 // Degenerate radii paint nothing and must not panic.
-                paint_avatar(&painter, Pos2::new(20.0, 60.0), 0.0, &ada);
-                paint_avatar(&painter, Pos2::new(20.0, 60.0), -3.0, &ada);
-                paint_avatar(&painter, Pos2::new(20.0, 60.0), f32::NAN, &ada);
+                paint_avatar(ui.painter(), Pos2::new(20.0, 60.0), 0.0, &ada);
+                paint_avatar(ui.painter(), Pos2::new(20.0, 60.0), -3.0, &ada);
+                paint_avatar(ui.painter(), Pos2::new(20.0, 60.0), f32::NAN, &ada);
                 show_avatar(ui, &ada);
                 show_avatar(ui, &blank);
             });

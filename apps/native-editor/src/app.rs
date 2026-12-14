@@ -681,6 +681,13 @@ impl NativeEditorApp {
         *self.undo_clips.borrow_mut() = self.timeline_clips.clone();
     }
 
+    /// Mark the project as having unsaved changes (T619). Called on
+    /// timeline / inspector edits only — selection changes alone do not
+    /// dirty the project.
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     fn composition_dims(&self) -> (u32, u32) {
         if let Some(f) = &self.project_file {
             let (w, h) = (f.project.settings.width, f.project.settings.height);
@@ -723,7 +730,9 @@ impl NativeEditorApp {
                     }
                     ui.separator();
                     if ui.button(self.i18n.t("Quit", &[])).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        // T619: route through the unsaved-changes guard
+                        // instead of closing unconditionally.
+                        self.request_close(ctx);
                     }
                 });
                 ui.menu_button(self.i18n.t("Edit", &[]), |ui| {
@@ -822,6 +831,128 @@ impl NativeEditorApp {
         );
     }
 
+    // -- unsaved-changes guard (T619) ------------------------------------
+
+    /// Project display name for the window title: typed project name,
+    /// else the raw loaded project's name, when present and non-blank.
+    fn project_display_name(&self) -> Option<String> {
+        self.project_file
+            .as_ref()
+            .map(|f| f.project.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                self.project
+                    .as_ref()
+                    .and_then(|p| p.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+            })
+    }
+
+    /// Push the current [`window_title`] (with `*` suffix while dirty) to
+    /// the OS window, but only when it changed since the last send.
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = window_title(self.project_display_name().as_deref(), self.dirty);
+        if self.last_window_title.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_window_title = Some(title);
+        }
+    }
+
+    /// Close entry point for File > Quit: prompt when dirty, close
+    /// immediately when clean.
+    fn request_close(&mut self, ctx: &egui::Context) {
+        match close_guard(self.dirty) {
+            CloseGuard::Allow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CloseGuard::Prompt => self.close_prompt_open = true,
+        }
+    }
+
+    /// OS close button / Alt+F4 (T619). egui 0.29 reports this as
+    /// [`egui::ViewportEvent::Close`] — exposed as
+    /// `ViewportInfo::close_requested`; there is no `CloseRequested`
+    /// variant in 0.29. For the root viewport the app exits after the
+    /// frame unless the close is vetoed with
+    /// [`egui::ViewportCommand::CancelClose`], which is what the dirty
+    /// (Prompt) path sends before showing the dialog. The Allow path
+    /// simply lets the close proceed.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if !requested {
+            return;
+        }
+        match close_guard(self.dirty) {
+            CloseGuard::Allow => self.close_prompt_open = false,
+            CloseGuard::Prompt => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt_open = true;
+            }
+        }
+    }
+
+    /// Apply a dialog answer via the pure [`close_resolution`] machine.
+    /// `Save` runs [`Self::save_project`] first (which clears `dirty` on
+    /// success) and only closes when it returned `true`; a failed or
+    /// cancelled save stays in the dialog. `Discard` / successful `Save`
+    /// clear `dirty` before sending `Close`, so a `ViewportEvent::Close`
+    /// echoed by the backend for our own close command takes the Allow
+    /// path instead of re-prompting.
+    fn apply_close_choice(&mut self, ctx: &egui::Context, choice: CloseChoice) {
+        let saved = matches!(choice, CloseChoice::Save) && self.save_project();
+        match close_resolution(choice, saved) {
+            CloseResolution::Close => {
+                self.dirty = false;
+                self.close_prompt_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            CloseResolution::StayOpen => {
+                if matches!(choice, CloseChoice::Cancel) {
+                    self.close_prompt_open = false;
+                }
+                // Failed/cancelled Save: keep the dialog open (the
+                // status line already explains why the save did not land).
+            }
+        }
+    }
+
+    /// Save / Discard / Cancel confirmation shown while `dirty` when a
+    /// close is requested. The window's own close (X) button counts as
+    /// Cancel.
+    fn close_confirm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt_open {
+            return;
+        }
+        let mut choice: Option<CloseChoice> = None;
+        let mut open = true;
+        egui::Window::new(self.i18n.t("Unsaved changes", &[]))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    self.i18n
+                        .t("The current project has unsaved changes. Save before closing?", &[]),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(self.i18n.t("Save", &[])).clicked() {
+                        choice = Some(CloseChoice::Save);
+                    }
+                    if ui.button(self.i18n.t("Discard", &[])).clicked() {
+                        choice = Some(CloseChoice::Discard);
+                    }
+                    if ui.button(self.i18n.t("Cancel", &[])).clicked() {
+                        choice = Some(CloseChoice::Cancel);
+                    }
+                });
+            });
+        if !open && choice.is_none() {
+            choice = Some(CloseChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.apply_close_choice(ctx, choice);
+        }
+    }
+
     // -- welcome / project lifecycle -----------------------------------
 
     fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
@@ -859,6 +990,9 @@ impl NativeEditorApp {
             value,
         ));
         self.rebuild_from_project();
+        // T619: a brand-new project exists only in memory (no path on
+        // disk yet), so it counts as unsaved until the first save.
+        self.dirty = true;
         self.status_line = format!(
             "New project ({}x{} @{} fps) — unsaved",
             spec.width, spec.height, spec.fps
@@ -901,6 +1035,10 @@ impl NativeEditorApp {
         self.inspector_props = None;
         self.inspector_synced_to = None;
         self.undo_stack.clear();
+        // T619: mirrors were just rebuilt from the loaded model, so the
+        // project is clean again (callers re-dirty when appropriate,
+        // e.g. a brand-new never-saved project).
+        self.dirty = false;
         self.preview.clear_source();
         self.waveform_peaks.clear();
         self.waveform_rx = None;
@@ -1082,12 +1220,15 @@ impl NativeEditorApp {
         }
     }
 
-    fn save_project(&mut self) {
+    /// Save the project; returns whether the write landed on disk
+    /// (T619: the close guard's Save path only closes on `true`, and
+    /// only a successful save clears `dirty`).
+    fn save_project(&mut self) -> bool {
         if self.project.is_none() && self.project_file.is_none() {
             self.status_line =
                 "No project to save. Use File > Open or create one from the welcome screen."
                     .to_string();
-            return;
+            return false;
         }
         self.sync_typed_from_mirror();
         let value = match &self.project_file {
@@ -1095,7 +1236,7 @@ impl NativeEditorApp {
                 Ok(v) => v,
                 Err(e) => {
                     self.status_line = format!("Save failed (serialize): {e}");
-                    return;
+                    return false;
                 }
             },
             None => self
@@ -1122,15 +1263,18 @@ impl NativeEditorApp {
         };
         let Some(path) = target else {
             self.status_line = "Save cancelled".to_string();
-            return;
+            return false;
         };
         match project_io::save_project(&path, &value) {
             Ok(()) => {
                 self.project = Some(project_io::ProjectModel::from_value(path.clone(), value));
+                self.dirty = false;
                 self.status_line = format!("Saved {}", path.display());
+                true
             }
             Err(e) => {
                 self.status_line = format!("Save failed: {e}");
+                false
             }
         }
     }
@@ -1190,6 +1334,51 @@ impl NativeEditorApp {
         }
     }
 
+    /// OS file drag-and-drop (T618): egui 0.29 reports native drops as
+    /// `RawInput::dropped_files` (there is no `Event::CopyFiles` /
+    /// `Event::DroppedFiles` variant in 0.29), so poll them at the top
+    /// of `update()` and import into the media pool via
+    /// `media_pool::MediaPool::add_dropped_files` (supported
+    /// video/audio/image extensions only; see
+    /// `media_pool::dropped_paths`). Editor screen only: the pool
+    /// panel lives there, and a project open/new rebuild clears the
+    /// pool, so drops on the welcome screen would be silently lost —
+    /// explain via the status line instead. Runs before the frame's
+    /// panels are drawn, so newly dropped items appear in the pool in
+    /// the same frame. Pool import alone does not dirty the project:
+    /// pooled items reach the typed model only when added to the
+    /// timeline (`add_pool_item`).
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        if !self.screen.is_editor() {
+            self.status_line =
+                "Drop media files in the editor to import them into the media pool.".to_string();
+            return;
+        }
+        let offered = dropped.len();
+        let added = self.media_pool.add_dropped_files(&dropped);
+        self.status_line = if added.is_empty() {
+            format!(
+                "Dropped {offered} file(s) — no new media imported \
+                 (only video/audio/image files are imported, and duplicates are skipped)."
+            )
+        } else {
+            let names: Vec<String> = added
+                .iter()
+                .filter_map(|id| self.media_pool.get(*id))
+                .map(|item| item.name.clone())
+                .collect();
+            format!(
+                "Imported {} dropped file(s): {}",
+                added.len(),
+                names.join(", ")
+            )
+        };
+    }
+
     /// Keep `inspector_props` bound to the selected mirror clip: rebuild
     /// on selection change, sync edits (name, text content) back into
     /// the mirror clip / native text clip otherwise.
@@ -1227,7 +1416,12 @@ impl NativeEditorApp {
         let Some(props) = self.inspector_props.clone() else {
             return;
         };
-        self.timeline_clips[idx].label = props.name.clone();
+        // T619: inspector edits dirty the project only when the synced-back
+        // value actually changed (mere selection / unchanged props do not).
+        if self.timeline_clips[idx].label != props.name {
+            self.timeline_clips[idx].label = props.name.clone();
+            self.mark_dirty();
+        }
         if props.kind == inspector::ClipKind::Text {
             let tid = self
                 .clip_media
@@ -1235,7 +1429,10 @@ impl NativeEditorApp {
                 .and_then(|m| m.text_id.clone());
             if let Some(tid) = tid {
                 if let Some(tc) = self.text_clips.iter_mut().find(|c| c.id == tid) {
-                    tc.style.text = props.text_content.clone();
+                    if tc.style.text != props.text_content {
+                        tc.style.text = props.text_content.clone();
+                        self.mark_dirty();
+                    }
                 }
             }
         }
@@ -1378,6 +1575,7 @@ impl NativeEditorApp {
         self.reconcile_inspector();
         self.load_preview_for_selection(idx);
         self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
         self.status_line = format!("Added {} to timeline at {:.2}s", item.name, start);
     }
 
@@ -1407,6 +1605,7 @@ impl NativeEditorApp {
         self.inspector_synced_to = None;
         self.reconcile_inspector();
         self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
         self.status_line = format!(
             "Added text clip \"{}\" at {:.2}s (not yet persisted in model save)",
             clip.style.text, clip.start_time
@@ -1416,6 +1615,7 @@ impl NativeEditorApp {
     fn do_undo(&mut self) {
         if self.undo_stack.undo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            self.mark_dirty();
             self.status_line = "Undo".to_string();
         }
     }
@@ -1423,6 +1623,7 @@ impl NativeEditorApp {
     fn do_redo(&mut self) {
         if self.undo_stack.redo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            self.mark_dirty();
             self.status_line = "Redo".to_string();
         }
     }
@@ -1523,6 +1724,7 @@ impl NativeEditorApp {
                     self.inspector_synced_to = None;
                     self.undo_stack.clear();
                     self.sync_undo_clips_from_timeline();
+                    self.mark_dirty();
                     self.status_line = "Deleted clip".to_string();
                 }
             }
@@ -1542,12 +1744,19 @@ impl NativeEditorApp {
                         ),
                     ));
                     self.timeline_clips = self.undo_clips.borrow().clone();
+                    self.mark_dirty();
                     self.status_line = format!(
                         "Moved clip {} to {:.2}s",
                         mv.clip_index, mv.start_sec
                     );
                 }
             }
+        }
+        // T619: a finished trim drag was already applied to the slice by
+        // `timeline_ui`; only the dirty flag is owed here. (Selection
+        // changes above deliberately do not dirty the project.)
+        if outcome.trimmed_clip.is_some() {
+            self.mark_dirty();
         }
 
         // Central (last): preview + waveform + text overlay.
@@ -1646,7 +1855,11 @@ impl eframe::App for NativeEditorApp {
             self.last_theme_applied = Some(self.settings.theme_dark);
         }
         self.poll_waveform(ctx);
+        self.handle_dropped_files(ctx);
         self.update_mcp();
+        // T619: intercept an OS close request before anything else draws,
+        // so a dirty project is vetoed (`CancelClose`) this very frame.
+        self.handle_close_request(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -1663,6 +1876,11 @@ impl eframe::App for NativeEditorApp {
                 self.editor_ui(ctx);
             }
         }
+
+        // T619: reflect `dirty` edits made this frame in the window title,
+        // then show the unsaved-changes dialog if a close is pending.
+        self.sync_window_title(ctx);
+        self.close_confirm_dialog(ctx);
     }
 }
 
@@ -1761,5 +1979,86 @@ mod tests {
             inspector_kind_for(None, model::TrackType::Graphics),
             inspector::ClipKind::Video
         );
+    }
+
+    #[test]
+    fn close_guard_allows_clean_and_prompts_when_dirty() {
+        assert_eq!(CloseGuard::Allow, close_guard(false));
+        assert_eq!(CloseGuard::Prompt, close_guard(true));
+    }
+
+    #[test]
+    fn close_resolution_save_only_closes_after_successful_save() {
+        assert_eq!(
+            close_resolution(CloseChoice::Save, true),
+            CloseResolution::Close
+        );
+        assert_eq!(
+            close_resolution(CloseChoice::Save, false),
+            CloseResolution::StayOpen
+        );
+        assert_eq!(
+            close_resolution(CloseChoice::Discard, true),
+            CloseResolution::Close
+        );
+        assert_eq!(
+            close_resolution(CloseChoice::Discard, false),
+            CloseResolution::Close
+        );
+        assert_eq!(
+            close_resolution(CloseChoice::Cancel, true),
+            CloseResolution::StayOpen
+        );
+        assert_eq!(
+            close_resolution(CloseChoice::Cancel, false),
+            CloseResolution::StayOpen
+        );
+    }
+
+    #[test]
+    fn window_title_suffixes_star_only_when_dirty() {
+        assert_eq!(
+            window_title(Some("My Project"), false),
+            "My Project — OpenEditor Native"
+        );
+        assert_eq!(
+            window_title(Some("My Project"), true),
+            "My Project — OpenEditor Native *"
+        );
+        assert_eq!(window_title(None, false), "OpenEditor Native");
+        assert_eq!(window_title(None, true), "OpenEditor Native *");
+        // Blank/whitespace names fall back to the bare app title.
+        assert_eq!(window_title(Some(""), false), "OpenEditor Native");
+        assert_eq!(window_title(Some("  "), true), "OpenEditor Native *");
+    }
+
+    #[test]
+    fn inspector_rename_marks_dirty_only_on_change() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            4.0,
+            "old",
+            egui::Color32::RED,
+        ));
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = Some(0);
+        app.inspector_props = Some(inspector::ClipProps::new(
+            inspector::ClipKind::Video,
+            "old".to_string(),
+        ));
+        // Unchanged inspector props (mere selection/sync) stay clean.
+        app.reconcile_inspector();
+        assert!(!app.dirty, "unchanged inspector props must stay clean");
+        // An actual rename synced back into the mirror clip dirties.
+        app.inspector_props = Some(inspector::ClipProps::new(
+            inspector::ClipKind::Video,
+            "new".to_string(),
+        ));
+        app.reconcile_inspector();
+        assert!(app.dirty, "inspector rename must mark dirty");
+        assert_eq!(app.timeline_clips[0].label, "new");
+        assert_eq!(close_guard(app.dirty), CloseGuard::Prompt);
     }
 }

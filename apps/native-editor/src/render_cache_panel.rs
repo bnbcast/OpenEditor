@@ -797,7 +797,9 @@ mod tests {
         assert_eq!(report.bytes, 7);
         assert_eq!(report.files, 2);
         assert_eq!(report.entries_removed, 0);
-        assert_eq!(clear_render_cache_contents(&cache, true), Ok(report));
+        let result = clear_render_cache_contents(&cache, true);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), report);
 
         assert!(cache.join("a.txt").exists(), "dry run must not delete");
         assert!(cache.join("sub").join("b.bin").exists(), "dry run must not delete");

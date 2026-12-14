@@ -561,7 +561,7 @@ pub fn apply_template(
     let total_duration = f64::from(spec.duration_secs);
     base_project_file.project.timeline.duration = total_duration;
     let clip_duration = if spec.placeholder_count > 0 {
-        total_duration / spec.placeholder_count as f64
+        total_duration / (spec.placeholder_count as f64)
     } else {
         0.0
     };
@@ -612,7 +612,7 @@ pub fn apply_template(
         let number = index + 1;
         let name = placeholder_name(spec, index);
         let media_id = format!("{}-placeholder-media-{number}", spec.id);
-        let start_time = clip_duration * index as f64;
+        let start_time = clip_duration * (index as f64);
         clips.push(model::Clip {
             id: format!("{}-placeholder-{number}", spec.id),
             media_id: media_id.clone(),

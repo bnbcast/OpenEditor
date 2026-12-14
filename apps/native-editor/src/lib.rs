@@ -14,6 +14,7 @@ pub mod app;
 pub mod audio_rack;
 pub mod autosave;
 pub mod captions;
+pub mod collab;
 pub mod color;
 pub mod crash;
 pub mod crop;

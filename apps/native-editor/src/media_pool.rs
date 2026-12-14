@@ -32,6 +32,11 @@
 //! their `path()`s, or [`pick_files_stub`] (imports nothing) until a
 //! shared picker exists.
 //!
+//! OS drag-and-drop is handled by the app shell polling egui's
+//! `ctx.input(|i| i.raw.dropped_files.clone())` each frame and calling
+//! [`MediaPool::add_dropped_files`] (which filters via
+//! [`dropped_paths`]); the pool panel itself needs no changes.
+//!
 //! Durations come from a background thread per item running
 //! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by the pure
 //! [`parse_duration_secs`]. No timeout is enforced on the probe child
@@ -127,6 +132,50 @@ pub fn classify_path(path: &Path) -> MediaKind {
         .and_then(|ext| ext.to_str())
         .map(classify_extension)
         .unwrap_or(MediaKind::Unknown)
+}
+
+// ---------------------------------------------------------------------------
+// OS drag-and-drop import (pure helpers, T618)
+// ---------------------------------------------------------------------------
+
+/// Whether `path` can be imported into the pool from an OS drop (or a
+/// file dialog): non-empty and its extension classifies to a known
+/// video/audio/image kind (see [`classify_path`], case-insensitive).
+/// Unsupported extensions and extensionless paths (dropped folders
+/// included) are rejected.
+pub fn is_supported_media_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && classify_path(path) != MediaKind::Unknown
+}
+
+/// Keep only importable paths (see [`is_supported_media_path`]) from
+/// `paths`, preserving input order and dropping duplicates within the
+/// batch (identity is [`media_id_for_path`], the same dedupe the pool
+/// itself applies). Pure: no filesystem access — a path that does not
+/// exist on disk still passes here and is left to probing/import.
+pub fn supported_media_paths<I: IntoIterator<Item = PathBuf>>(paths: I) -> Vec<PathBuf> {
+    let mut seen: HashSet<MediaId> = HashSet::new();
+    let mut kept = Vec::new();
+    for path in paths {
+        if !is_supported_media_path(&path) {
+            continue;
+        }
+        if seen.insert(media_id_for_path(&path)) {
+            kept.push(path);
+        }
+    }
+    kept
+}
+
+/// Extract the importable filesystem paths from one frame's OS-dropped
+/// files (T618). egui 0.29 has no `Event::CopyFiles`/`DroppedFiles`
+/// variant: the native backend reports drops as
+/// `RawInput::dropped_files: Vec<egui::DroppedFile>` (read it via
+/// `ctx.input(|i| i.raw.dropped_files.clone())`), with `path` set by
+/// egui-winit. Entries without a path (the web backend carries
+/// `name`/`bytes` instead — the pool is path-based) and unsupported
+/// extensions are skipped; see [`supported_media_paths`].
+pub fn dropped_paths(dropped: &[egui::DroppedFile]) -> Vec<PathBuf> {
+    supported_media_paths(dropped.iter().filter_map(|file| file.path.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +550,17 @@ impl MediaPool {
     ) -> Vec<MediaId> {
         let paths = pick_files();
         let added = self.add_paths(paths);
+        self.request_probes();
+        added
+    }
+
+    /// Import files dropped from the OS onto the window (T618; see
+    /// [`dropped_paths`]), requesting duration probes for the new
+    /// items like [`Self::import_via_dialog`]. Returns the ids of the
+    /// newly added items; unsupported types, pathless entries, and
+    /// duplicates of already pooled paths are skipped.
+    pub fn add_dropped_files(&mut self, dropped: &[egui::DroppedFile]) -> Vec<MediaId> {
+        let added = self.add_paths(dropped_paths(dropped));
         self.request_probes();
         added
     }
@@ -1109,5 +1169,96 @@ mod tests {
         let before = clips.clone();
         assert!(!add_media_to_timeline(&pool, &mut clips, MediaId(999), 1));
         assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn supported_media_path_filter_by_extension() {
+        assert!(is_supported_media_path(Path::new("/media/clip.mp4")));
+        assert!(is_supported_media_path(Path::new("/media/CLIP.MKV")));
+        assert!(is_supported_media_path(Path::new("song.FlaC")));
+        assert!(is_supported_media_path(Path::new("/media/photo.JPEG")));
+        assert!(!is_supported_media_path(Path::new("/media/notes.txt")));
+        assert!(!is_supported_media_path(Path::new("/media/archive.tar.gz")));
+        assert!(!is_supported_media_path(Path::new("/media/noext")));
+        assert!(!is_supported_media_path(Path::new("")));
+        assert!(!is_supported_media_path(Path::new("/media/folder")));
+    }
+
+    #[test]
+    fn supported_media_paths_filters_and_dedupes_in_order() {
+        let kept = supported_media_paths([
+            PathBuf::from("/media/a.mp4"),
+            PathBuf::from("/media/notes.txt"),
+            PathBuf::from("/media/b.PNG"),
+            PathBuf::from("/media/a.mp4"),
+            PathBuf::from("/media/c.mp3"),
+        ]);
+        assert_eq!(
+            kept,
+            vec![
+                PathBuf::from("/media/a.mp4"),
+                PathBuf::from("/media/b.PNG"),
+                PathBuf::from("/media/c.mp3"),
+            ]
+        );
+        assert!(supported_media_paths(Vec::<PathBuf>::new()).is_empty());
+        assert!(supported_media_paths([PathBuf::from("/media/x.txt")]).is_empty());
+    }
+
+    fn dropped_file(path: Option<&str>) -> egui::DroppedFile {
+        egui::DroppedFile {
+            path: path.map(PathBuf::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dropped_paths_extracts_supported_paths_only() {
+        // Synthetic egui 0.29 drops: native entries carry `path`; a
+        // pathless entry (web-style name/bytes drop) is skipped.
+        let dropped = vec![
+            dropped_file(Some("/media/clip.mp4")),
+            dropped_file(Some("/media/notes.txt")),
+            dropped_file(Some("/media/song.mp3")),
+            dropped_file(None),
+            dropped_file(Some("/media/clip.mp4")),
+            dropped_file(Some("/media/photo.png")),
+        ];
+        assert_eq!(
+            dropped_paths(&dropped),
+            vec![
+                PathBuf::from("/media/clip.mp4"),
+                PathBuf::from("/media/song.mp3"),
+                PathBuf::from("/media/photo.png"),
+            ]
+        );
+        assert!(dropped_paths(&[]).is_empty());
+    }
+
+    #[test]
+    fn pool_add_dropped_files_imports_supported_new_items_only() {
+        // Images only, so no duration probes spawn in this test.
+        let mut pool = MediaPool::new();
+        let dropped = vec![
+            dropped_file(Some("/media/photo.png")),
+            dropped_file(Some("/media/notes.txt")),
+            dropped_file(None),
+            dropped_file(Some("/media/pic.jpg")),
+            dropped_file(Some("/media/photo.png")),
+        ];
+        let added = pool.add_dropped_files(&dropped);
+        assert_eq!(added.len(), 2);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.get(added[0]).map(|item| item.name.as_str()),
+            Some("photo.png")
+        );
+        assert_eq!(
+            pool.get(added[1]).map(|item| item.kind),
+            Some(MediaKind::Image)
+        );
+        // Dropping again imports nothing new (pool dedupe).
+        assert!(pool.add_dropped_files(&dropped).is_empty());
+        assert_eq!(pool.len(), 2);
     }
 }

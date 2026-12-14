@@ -58,9 +58,10 @@
 //! box instead. The loader is called every frame and must cache its
 //! `TextureHandle`s by path itself.
 //!
-//! This module depends only on `std` and `eframe::egui` (which is
-//! present under both the 0.29 and 0.30 scaffold dependency sets) and
-//! deliberately avoids version-specific egui APIs.
+//! This module depends only on `std`, `eframe::egui` (which is
+//! present under both the 0.29 and 0.30 scaffold dependency sets),
+//! and the sibling [`crate::templates`] gallery, and deliberately
+//! avoids version-specific egui APIs.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1735,33 +1736,44 @@ mod tests {
 
     #[test]
     fn load_thumb_texture_only_calls_loader_when_fresh() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         let dir = temp_fixture_dir("thumb-loader");
         let project_path = dir.join("clip.oreel");
         std::fs::write(&project_path, b"{}").expect("write project fixture");
 
         let ctx = egui::Context::default();
-        let mut calls: Vec<PathBuf> = Vec::new();
-        let mut loader = |_: &egui::Context, path: &Path| -> Option<egui::TextureHandle> {
-            calls.push(path.to_path_buf());
-            None
-        };
+        let calls: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+        let loader_calls = Rc::clone(&calls);
+        let mut loader =
+            move |_: &egui::Context, path: &Path| -> Option<egui::TextureHandle> {
+                loader_calls.borrow_mut().push(path.to_path_buf());
+                None
+            };
 
         // Missing sidecar: loader not called, no texture.
         assert!(load_thumb_texture(&mut loader, &ctx, &project_path).is_none());
-        assert!(calls.is_empty(), "missing sidecar must not reach the loader");
+        assert!(
+            calls.borrow().is_empty(),
+            "missing sidecar must not reach the loader"
+        );
 
         // Fresh sidecar: loader called once, with the sidecar path
         // (its `None` still yields no texture / placeholder box).
         std::fs::write(thumb_cache_path(&project_path), b"png").expect("write thumb");
         assert!(load_thumb_texture(&mut loader, &ctx, &project_path).is_none());
-        assert_eq!(calls, [thumb_cache_path(&project_path)]);
+        assert_eq!(*calls.borrow(), [thumb_cache_path(&project_path)]);
 
         // Stale sidecar: loader not called again.
-        calls.clear();
+        calls.borrow_mut().clear();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&project_path, b"{ \"edited\": true }").expect("rewrite project");
         assert!(load_thumb_texture(&mut loader, &ctx, &project_path).is_none());
-        assert!(calls.is_empty(), "stale sidecar must not reach the loader");
+        assert!(
+            calls.borrow().is_empty(),
+            "stale sidecar must not reach the loader"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

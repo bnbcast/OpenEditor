@@ -18,7 +18,7 @@
 //! [`find_clips`]/[`FindState`],
 //! [`format_timecode`], [`choose_tick_step_sec`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
-//! [`peaks_for_clip_range`], [`peak_bar_rects`],
+//! [`peaks_for_clip_range`], [`peak_bar_rects`], [`cell_rects`],
 //! [`keyframe_diamond_points`],
 //! [`TimelineClip::effective_end`]/[`TimelineClip::speed_badge`])
 //! that are unit-tested without a `Context`.
@@ -104,6 +104,12 @@
 //!   the label/selection outline. This is an approximation — peaks are
 //!   computed once for the whole clip, so trims/scrolling do not crop
 //!   them (see [`peaks_for_clip_range`]).
+//! - A clip with `thumb: Some(..)` (see `TimelineClip::thumb`) also
+//!   paints a filmstrip (T612): the one stored texture repeated across
+//!   segment cells ([`cell_rects`], about [`THUMB_CELL_WIDTH_PX`] each)
+//!   over the clip fill and under the waveform bars/label. The clip
+//!   stores only the texture id; the caller keeps the owning
+//!   `TextureHandle` alive (see the `thumb` field).
 //! - A clip with a non-empty `keyframe_secs` (see
 //!   `TimelineClip::with_keyframes`) also paints a small diamond per
 //!   keyframe along the bottom edge of the clip rect (T602, see
@@ -135,8 +141,8 @@
 //!   fixed strings, which is fine for a single bottom panel.
 
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui,
-    Vec2,
+    Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke,
+    TextureId, Ui, Vec2,
 };
 
 use std::collections::BTreeMap;
@@ -197,9 +203,10 @@ const SPEED_RATE_EPSILON: f32 = 1e-6;
 /// Times are `f32` seconds (see the module docs for the `f64` transport
 /// boundary). [`TimelineClip::new`] sanitizes: a non-finite or negative
 /// `start_sec` becomes `0.0`, a non-finite or negative `duration_sec`
-/// becomes `0.0`, and `peaks`/`group_id` start as `None` (attach peaks
-/// with [`TimelineClip::with_peaks`], a link group with
-/// [`TimelineClip::with_group_id`]); `keyframe_secs` starts empty
+/// becomes `0.0`, and `peaks`/`group_id`/`thumb` start as `None` (attach
+/// peaks with [`TimelineClip::with_peaks`], a link group with
+/// [`TimelineClip::with_group_id`], a filmstrip thumbnail with
+/// [`TimelineClip::with_thumb`]); `keyframe_secs` starts empty
 /// (attach keyframe times with [`TimelineClip::with_keyframes`]);
 /// `speed_rate` starts at `1.0`
 /// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]).
@@ -230,6 +237,25 @@ pub struct TimelineClip {
     /// (non-finite values paint as silence), so out-of-range input is
     /// stored verbatim but never overflows the clip rect.
     pub peaks: Option<Vec<f32>>,
+    /// Filmstrip thumbnail texture for this clip (T612), or `None` (the
+    /// [`TimelineClip::new`] default) to paint no strip. Attached with
+    /// [`TimelineClip::with_thumb`]; when present, painting repeats this
+    /// one texture across segment cells over the clip fill (see
+    /// [`cell_rects`]).
+    ///
+    /// This is deliberately a plain [`TextureId`], *not* an
+    /// `egui::TextureHandle` (contrast the `thumb` field of
+    /// `media_pool::MediaItem`, which needs manual `Debug`/`Clone`/
+    /// `PartialEq` because a handle has no `Debug` impl): `TextureId` is
+    /// `Copy + Debug + PartialEq`, so this struct's derives keep working.
+    /// The trade-off is ownership — a clip does not keep the texture
+    /// allocated, so the caller must keep the `TextureHandle` it took
+    /// the id from (`handle.id()`) alive for as long as the clip paints
+    /// it; dropping the last handle frees the managed texture and the
+    /// strip then paints nothing. A [`TimelineClip`] also stores no
+    /// per-frame filmstrip frames: the same texture repeats in every
+    /// cell, like the whole-clip peaks approximation.
+    pub thumb: Option<TextureId>,
     /// Keyframe times for this clip, in **clip-local** seconds
     /// (`0.0` is the clip's first instant, `duration_sec` its end —
     /// the time base of `crate::keyframes` views and of model
@@ -282,6 +308,7 @@ impl TimelineClip {
             label: label.into(),
             color,
             peaks: None,
+            thumb: None,
             keyframe_secs: Vec::new(),
             group_id: None,
             speed_rate: 1.0,
@@ -298,6 +325,19 @@ impl TimelineClip {
     /// paints exactly like `None`.
     pub fn with_peaks(mut self, peaks: Vec<f32>) -> Self {
         self.peaks = Some(peaks);
+        self
+    }
+
+    /// Attach a filmstrip thumbnail texture id (see the `thumb` field)
+    /// and return the clip, for chaining off [`Self::new`] (and
+    /// combinable with [`Self::with_peaks`]):
+    /// `TimelineClip::new(..).with_thumb(texture_handle.id())`.
+    /// The signature of [`Self::new`] is unchanged, so existing callers
+    /// keep compiling and simply get `thumb: None`. The caller must
+    /// keep the owning `TextureHandle` alive while the id is painted
+    /// (see the `thumb` field).
+    pub fn with_thumb(mut self, thumb: TextureId) -> Self {
+        self.thumb = Some(thumb);
         self
     }
 
@@ -424,6 +464,224 @@ impl TimelineClip {
             Some(badge) => format!("{} {badge}", self.label),
             None => self.label.clone(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track headers (pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// One mini button in a track header (T616), left to right: mute,
+/// solo, lock, eye. The M/S buttons drive [`TrackMixerState`]; Lock
+/// and Eye drive the `track_locked` / `track_hidden` maps on
+/// [`TimelineState`] (mirroring the project model's `Track.locked` /
+/// `Track.hidden`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackHeaderButton {
+    /// Mute toggle (`TrackMixerState::muted`).
+    Mute,
+    /// Solo toggle (`TrackMixerState::soloed`).
+    Solo,
+    /// Lock toggle (`TimelineState::track_locked`).
+    Lock,
+    /// Show/hide toggle (`TimelineState::track_hidden`; on = visible).
+    Eye,
+}
+
+impl TrackHeaderButton {
+    /// All four header buttons, in left-to-right painting order.
+    pub const ALL: [TrackHeaderButton; 4] = [
+        TrackHeaderButton::Mute,
+        TrackHeaderButton::Solo,
+        TrackHeaderButton::Lock,
+        TrackHeaderButton::Eye,
+    ];
+
+    /// Left-to-right position (0..=3) of this button in the header row.
+    pub fn index(self) -> usize {
+        match self {
+            TrackHeaderButton::Mute => 0,
+            TrackHeaderButton::Solo => 1,
+            TrackHeaderButton::Lock => 2,
+            TrackHeaderButton::Eye => 3,
+        }
+    }
+
+    /// Short painted label: `M`, `S`, `Lock`, `Eye`.
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackHeaderButton::Mute => "M",
+            TrackHeaderButton::Solo => "S",
+            TrackHeaderButton::Lock => "Lock",
+            TrackHeaderButton::Eye => "Eye",
+        }
+    }
+
+    /// Hover tooltip explaining this button.
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            TrackHeaderButton::Mute => "Mute track",
+            TrackHeaderButton::Solo => "Solo track",
+            TrackHeaderButton::Lock => "Lock track",
+            TrackHeaderButton::Eye => "Show/hide track (eye)",
+        }
+    }
+}
+
+/// A track-header mini button pressed during one widget frame,
+/// reported via [`TimelineOutcome::header_toggled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackHeaderToggle {
+    /// Track row whose header was pressed.
+    pub track: usize,
+    /// Which mini button was pressed.
+    pub button: TrackHeaderButton,
+}
+
+/// Paint rect for one track row's header in the left gutter: the
+/// [`TRACK_HEADER_WIDTH`]-wide strip at the left of the row starting
+/// at `canvas_min` (the widget canvas origin, as passed from
+/// `timeline_ui_readonly`). Pure; a non-finite origin yields an empty
+/// rect at the origin.
+pub fn track_header_rect(canvas_min: Pos2, track: usize) -> Rect {
+    if !canvas_min.x.is_finite() || !canvas_min.y.is_finite() {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+    }
+    Rect::from_min_size(
+        Pos2::new(
+            canvas_min.x,
+            canvas_min.y
+                + RULER_HEIGHT
+                + TRACK_GAP
+                + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
+        ),
+        Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
+    )
+}
+
+/// Paint rect for `button` inside a track `header` rect: four equal
+/// buttons in a row along the header's bottom edge (the name sits
+/// above them), in [`TrackHeaderButton::index`] order. Pure. A
+/// non-finite or inverted `header` yields an empty rect at the
+/// origin; a header narrower/shorter than the standard layout clamps
+/// the buttons instead of overflowing the header width.
+pub fn track_header_button_rect(header: Rect, button: TrackHeaderButton) -> Rect {
+    if !header.min.x.is_finite()
+        || !header.min.y.is_finite()
+        || !header.max.x.is_finite()
+        || !header.max.y.is_finite()
+        || header.max.x < header.min.x
+        || header.max.y < header.min.y
+    {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+    }
+    let available_w =
+        (header.width() - 2.0 * TRACK_HEADER_PADDING_PX - 3.0 * TRACK_HEADER_BUTTON_GAP_PX)
+            .max(0.0);
+    let button_w = available_w / 4.0;
+    let button_h = TRACK_HEADER_BUTTON_HEIGHT.min(header.height()).max(0.0);
+    let x = header.min.x
+        + TRACK_HEADER_PADDING_PX
+        + button.index() as f32 * (button_w + TRACK_HEADER_BUTTON_GAP_PX);
+    let y = (header.max.y - TRACK_HEADER_BUTTON_BOTTOM_PAD_PX - button_h).max(header.min.y);
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(button_w, button_h))
+}
+
+/// Fallback header name for a track without a custom entry:
+/// `"Track 1"`, `"Track 2"`, … (same convention as the mixer panel).
+pub fn default_track_name(track: usize) -> String {
+    format!("Track {}", track + 1)
+}
+
+/// Header name for `track`: the custom entry in `names` when present
+/// and non-blank, else [`default_track_name`]. Pure.
+pub fn track_display_name(names: &BTreeMap<usize, String>, track: usize) -> String {
+    match names.get(&track) {
+        Some(name) if !name.trim().is_empty() => name.clone(),
+        _ => default_track_name(track),
+    }
+}
+
+/// Whether `tracks[track]` is muted. Out-of-range tracks read as
+/// unmuted. Pure.
+pub fn track_is_muted(tracks: &[TrackMixerState], track: usize) -> bool {
+    tracks.get(track).map_or(false, |t| t.muted)
+}
+
+/// Whether `tracks[track]` is soloed. Out-of-range tracks read as
+/// unsoloed. Pure.
+pub fn track_is_soloed(tracks: &[TrackMixerState], track: usize) -> bool {
+    tracks.get(track).map_or(false, |t| t.soloed)
+}
+
+/// Toggle `tracks[track].muted` and return the new value, or `None`
+/// (slice unchanged) when `track` is out of range. Only that one
+/// track's mute flag changes — its gain/solo and every other track
+/// are untouched. Pure.
+pub fn toggle_track_mute(tracks: &mut [TrackMixerState], track: usize) -> Option<bool> {
+    let track_state = tracks.get_mut(track)?;
+    track_state.muted = !track_state.muted;
+    Some(track_state.muted)
+}
+
+/// Toggle `tracks[track].soloed` and return the new value, or `None`
+/// (slice unchanged) when `track` is out of range. Only that one
+/// track's solo flag changes. Pure.
+pub fn toggle_track_solo(tracks: &mut [TrackMixerState], track: usize) -> Option<bool> {
+    let track_state = tracks.get_mut(track)?;
+    track_state.soloed = !track_state.soloed;
+    Some(track_state.soloed)
+}
+
+/// Whether `track` is locked in a lock map (missing entry = unlocked). Pure.
+pub fn track_is_locked(locked: &BTreeMap<usize, bool>, track: usize) -> bool {
+    locked.get(&track).copied().unwrap_or(false)
+}
+
+/// Toggle `track` in a lock map and return the new value. Only that
+/// track's entry changes. Pure.
+pub fn toggle_track_locked(locked: &mut BTreeMap<usize, bool>, track: usize) -> bool {
+    let new_value = !track_is_locked(locked, track);
+    locked.insert(track, new_value);
+    new_value
+}
+
+/// Whether `track` is hidden in a hidden map (missing entry = visible). Pure.
+pub fn track_is_hidden(hidden: &BTreeMap<usize, bool>, track: usize) -> bool {
+    hidden.get(&track).copied().unwrap_or(false)
+}
+
+/// Whether `track` is visible: the negation of [`track_is_hidden`]
+/// (the Eye button's on state). Pure.
+pub fn track_is_visible(hidden: &BTreeMap<usize, bool>, track: usize) -> bool {
+    !track_is_hidden(hidden, track)
+}
+
+/// Toggle `track` in a hidden map and return the new *hidden* value
+/// (`true` = eye off). Only that track's entry changes. Pure.
+pub fn toggle_track_hidden(hidden: &mut BTreeMap<usize, bool>, track: usize) -> bool {
+    let new_value = !track_is_hidden(hidden, track);
+    hidden.insert(track, new_value);
+    new_value
+}
+
+/// Toggle `track`'s visibility in a hidden map and return the new
+/// *visible* value (the Eye button). Pure.
+pub fn toggle_track_visible(hidden: &mut BTreeMap<usize, bool>, track: usize) -> bool {
+    !toggle_track_hidden(hidden, track)
+}
+
+/// Name text actually painted in a header: names longer than
+/// [`TRACK_HEADER_NAME_MAX_CHARS`] characters are cut with an ellipsis
+/// so a long custom name cannot paint over the buttons below it.
+const TRACK_HEADER_NAME_MAX_CHARS: usize = 24;
+
+fn header_name_text(name: &str) -> String {
+    if name.chars().count() <= TRACK_HEADER_NAME_MAX_CHARS {
+        name.to_string()
+    } else {
+        let head: String = name.chars().take(TRACK_HEADER_NAME_MAX_CHARS - 1).collect();
+        format!("{head}…")
     }
 }
 
@@ -609,6 +867,103 @@ impl TimelineState {
         } else {
             SNAP_THRESHOLD_PX / px_per_sec
         }
+    }
+
+    // -- track headers (T616) -------------------------------------------
+    // Thin wrappers over the free pure helpers below, applied to this
+    // state's own `track_mixer` / lock / hidden / name collections.
+    // Every toggle touches only its own track: muting track A never
+    // changes track B's gain, mute, solo, lock or hidden flags.
+
+    /// Grow [`Self::track_mixer`] with default entries until it covers
+    /// `track_count` tracks. Existing entries (and all map entries)
+    /// are preserved verbatim; the vec never shrinks.
+    pub fn ensure_track_headers(&mut self, track_count: usize) {
+        while self.track_mixer.len() < track_count {
+            self.track_mixer.push(TrackMixerState::default());
+        }
+    }
+
+    /// Header name for `track`: the custom [`Self::track_names`]
+    /// entry when present and non-empty, else [`default_track_name`].
+    pub fn track_name(&self, track: usize) -> String {
+        track_display_name(&self.track_names, track)
+    }
+
+    /// Set (or, for an empty name, clear) the custom header name of
+    /// `track`. Other tracks' names are untouched.
+    pub fn set_track_name(&mut self, track: usize, name: impl Into<String>) {
+        let name = name.into();
+        if name.is_empty() {
+            self.track_names.remove(&track);
+        } else {
+            self.track_names.insert(track, name);
+        }
+    }
+
+    /// Whether `track` is muted (its header M button). Tracks past
+    /// the end of [`Self::track_mixer`] read as unmuted.
+    pub fn track_muted(&self, track: usize) -> bool {
+        track_is_muted(&self.track_mixer, track)
+    }
+
+    /// Whether `track` is soloed (its header S button).
+    pub fn track_soloed(&self, track: usize) -> bool {
+        track_is_soloed(&self.track_mixer, track)
+    }
+
+    /// Whether `track` is locked (its header Lock button). Missing
+    /// map entries read as unlocked.
+    pub fn track_locked(&self, track: usize) -> bool {
+        track_is_locked(&self.track_locked, track)
+    }
+
+    /// Whether `track` is hidden (its header Eye button off).
+    /// Missing map entries read as visible.
+    pub fn track_hidden(&self, track: usize) -> bool {
+        track_is_hidden(&self.track_hidden, track)
+    }
+
+    /// Whether `track` is visible — the negation of
+    /// [`Self::track_hidden`], i.e. the Eye button's on state.
+    pub fn track_visible(&self, track: usize) -> bool {
+        !self.track_hidden(track)
+    }
+
+    /// Toggle `track`'s mute flag in [`Self::track_mixer`], growing
+    /// the vec with defaults first when needed. Returns the new
+    /// muted value. No other track (or flag) is affected.
+    pub fn toggle_track_mute(&mut self, track: usize) -> bool {
+        self.ensure_track_headers(track + 1);
+        toggle_track_mute(&mut self.track_mixer, track).unwrap_or(false)
+    }
+
+    /// Toggle `track`'s solo flag in [`Self::track_mixer`], growing
+    /// the vec with defaults first when needed. Returns the new
+    /// soloed value. No other track (or flag) is affected.
+    pub fn toggle_track_solo(&mut self, track: usize) -> bool {
+        self.ensure_track_headers(track + 1);
+        toggle_track_solo(&mut self.track_mixer, track).unwrap_or(false)
+    }
+
+    /// Toggle `track`'s entry in [`Self::track_locked`]. Returns the
+    /// new locked value. No other track is affected.
+    pub fn toggle_track_locked(&mut self, track: usize) -> bool {
+        toggle_track_locked(&mut self.track_locked, track)
+    }
+
+    /// Toggle `track`'s entry in [`Self::track_hidden`] (the Eye
+    /// button). Returns the new hidden value (`true` = eye off).
+    /// No other track is affected.
+    pub fn toggle_track_hidden(&mut self, track: usize) -> bool {
+        toggle_track_hidden(&mut self.track_hidden, track)
+    }
+
+    /// Toggle `track`'s visibility (the Eye button). Returns the new
+    /// visible value — the negation of [`Self::toggle_track_hidden`]'s
+    /// return.
+    pub fn toggle_track_eye(&mut self, track: usize) -> bool {
+        !self.toggle_track_hidden(track)
     }
 }
 
@@ -1146,9 +1501,14 @@ fn keyframe_secs_from(keyframe_secs: &[f32], cut_local_sec: f32) -> Vec<f32> {
 /// start, track, colour, label and peaks with a shortened duration, and
 /// a new clip (derived label, see `derived_split_label`) is inserted
 /// right after it covering `[playhead_sec, original_end)`. Both pieces
-/// keep a copy of the original peaks (the whole-clip-stretched
+/// keep a copy of the original peaks and group_id (the
+/// whole-clip-stretched
 /// approximation of [`peaks_for_clip_range`]; neither piece is
-/// re-bucketed). Returns `true` if a split happened.
+/// re-bucketed). Keyframes split at the cut instead: times before
+/// it stay (clip-local) on the left piece, times at/after it move
+/// to the right piece rebased by the cut (see
+/// `keyframe_secs_before`/`keyframe_secs_from`). Returns `true` if
+/// a split happened.
 ///
 /// No-ops (return `false`, slice unchanged) when the playhead is
 /// non-finite, exactly on a clip edge/boundary between neighbours, or
@@ -1172,10 +1532,12 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
         original.color,
     );
     // `new` defaults peaks to None; the right piece keeps the original
-    // clip's peaks verbatim (`None` stays `None`) and its group_id, so
-    // both pieces stay linked to the same group. The left piece keeps
-    // its peaks untouched in `clips[index]`.
+    // clip's peaks verbatim (`None` stays `None`), its group_id (so both
+    // pieces stay linked to the same group) and its `thumb` id (the
+    // `Copy` texture id repeats on both pieces). The left piece keeps
+    // its peaks/thumb untouched in `clips[index]`.
     right_piece.peaks = original.peaks.clone();
+    right_piece.thumb = original.thumb;
     right_piece.group_id = original.group_id.clone();
     clips[index].duration_sec = playhead - start_sec;
     clips.insert(index + 1, right_piece);
@@ -1184,7 +1546,7 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
 
 /// Freeze-frame `clips[clip_idx]` at `at_sec`: insert a held copy of the
 /// clip lasting `hold_sec` seconds and return `true`. The held copy
-/// starts at `at_sec`, keeps the clip's track/colour/peaks, and is
+/// starts at `at_sec`, keeps the clip's track/colour/peaks/thumb, and is
 /// labelled with the `"(freeze)"` suffix (see `derived_freeze_label`).
 ///
 /// In the middle of the clip (`start < at_sec < end`) this mirrors
@@ -1250,9 +1612,10 @@ pub fn freeze_frame_at(
         original.color,
     );
     // `new` defaults peaks to None; the held copy keeps the original
-    // clip's peaks verbatim (`None` stays `None`) and its group_id, as
-    // in a split.
+    // clip's peaks verbatim (`None` stays `None`), its group_id and its
+    // `thumb` id, as in a split.
     freeze.peaks = original.peaks.clone();
+    freeze.thumb = original.thumb;
     freeze.group_id = original.group_id.clone();
 
     if at_sec == end_sec {
@@ -1279,6 +1642,8 @@ pub fn freeze_frame_at(
         original.color,
     );
     right_piece.peaks = original.peaks.clone();
+    right_piece.thumb = original.thumb;
+    right_piece.group_id = original.group_id.clone();
     clips[clip_idx].duration_sec = at_sec - start_sec;
     clips.insert(clip_idx + 1, freeze);
     clips.insert(clip_idx + 2, right_piece);
@@ -1626,10 +1991,12 @@ pub fn duplicate_selected(
         derived_copy_label(&original.label),
         original.color,
     );
-    // `new` defaults peaks/group_id to None; the copy keeps the
-    // original's peaks and group verbatim (`None` stays `None`), so a
-    // duplicated clip stays linked to its group.
+    // `new` defaults peaks/group_id/thumb to None; the copy keeps the
+    // original's peaks, group and `thumb` id verbatim (`None` stays
+    // `None`), so a duplicated clip stays linked to its group and keeps
+    // its filmstrip.
     copy.peaks = original.peaks.clone();
+    copy.thumb = original.thumb;
     copy.group_id = original.group_id.clone();
     let new_index = index + 1;
     clips.insert(new_index, copy);
@@ -2248,7 +2615,7 @@ fn parse_marker_hex_color(text: &str) -> Option<Color32> {
     if hex.len() != 6 {
         return None;
     }
-    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok()?;
+    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok();
     Some(Color32::from_rgb(
         channel(&hex[0..2])?,
         channel(&hex[2..4])?,
@@ -2270,11 +2637,14 @@ pub fn marker_hover_text(marker: &crate::markers::MarkerView) -> String {
 }
 
 /// Timeline length to paint/use: the largest of the declared duration,
-/// every clip end, and `0.0` (invalid values count as `0.0`).
+/// every clip's rate-aware end ([`TimelineClip::effective_end`], so a
+/// sped clip contributes `start + duration / rate`), and `0.0`
+/// (invalid values count as `0.0`). At the default `1.0×` rate this
+/// is exactly the largest raw clip end.
 pub fn effective_duration_sec(declared_sec: f32, clips: &[TimelineClip]) -> f32 {
     let mut duration = sanitize_non_negative(declared_sec);
     for clip in clips {
-        duration = duration.max(sanitize_non_negative(clip.end_sec()));
+        duration = duration.max(sanitize_non_negative(clip.effective_end()));
     }
     duration
 }
@@ -2380,6 +2750,69 @@ pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
 }
 
 // ---------------------------------------------------------------------------
+// Filmstrip thumbnails (T612, pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Target width (points) of one filmstrip thumbnail cell painted across
+/// a clip with a [`TimelineClip::thumb`], mirroring the web timeline's
+/// `floor(width / 60)` thumbnail count in `timeline/ClipComponent.tsx`.
+pub const THUMB_CELL_WIDTH_PX: f32 = 60.0;
+
+/// Hard cap on filmstrip cells per clip, so a huge clip rect at a tiny
+/// `cell_w` cannot turn into an unbounded allocation/paint loop (the
+/// analogue of `MAX_TICKS` for the ruler).
+const MAX_THUMB_CELLS: usize = 10_000;
+
+/// Cell rects tiling `clip_rect` for a repeating filmstrip thumbnail:
+/// `floor(clip_rect.width() / cell_w)` cells (at least one, at most
+/// `MAX_THUMB_CELLS`), laid left-to-right at the full `clip_rect`
+/// height. `cell_w` is a *target* width, not an exact one — cells widen
+/// slightly (`width / count`) so they tile the rect exactly, with no gap
+/// and no sliver remainder cell (mirroring the web's `floor(width / 60)`
+/// count with cells stretched to fill), except when the count cap kicks
+/// in. A clip narrower than `cell_w` gets a single cell spanning the
+/// rect.
+///
+/// Approximation (intentional, like [`peaks_for_clip_range`]): the same
+/// texture repeats in every cell — a [`TimelineClip`] stores one id, no
+/// per-frame frames — and each cell stretches the texture to fill it.
+/// An empty/inverted/non-finite `clip_rect`, or a non-finite/non-positive
+/// `cell_w`, yields an empty vec.
+pub fn cell_rects(clip_rect: Rect, cell_w: f32) -> Vec<Rect> {
+    if !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+        || !cell_w.is_finite()
+        || cell_w <= 0.0
+    {
+        return Vec::new();
+    }
+    // The float-to-int cast saturates, so the cap clamp also covers an
+    // astronomically small `cell_w`; `NaN` is excluded above.
+    let count = ((clip_rect.width() / cell_w) as usize).clamp(1, MAX_THUMB_CELLS);
+    let cell_width = clip_rect.width() / count as f32;
+    let mut rects = Vec::with_capacity(count);
+    for index in 0..count {
+        let min_x = clip_rect.min.x + index as f32 * cell_width;
+        // Anchor the last cell's right edge on the rect itself so float
+        // drift can never overshoot `clip_rect.max.x`.
+        let max_x = if index + 1 == count {
+            clip_rect.max.x
+        } else {
+            clip_rect.min.x + (index + 1) as f32 * cell_width
+        };
+        rects.push(Rect::from_min_max(
+            Pos2::new(min_x, clip_rect.min.y),
+            Pos2::new(max_x, clip_rect.max.y),
+        ));
+    }
+    rects
+}
+
+// ---------------------------------------------------------------------------
 // Widget
 // ---------------------------------------------------------------------------
 
@@ -2432,8 +2865,10 @@ pub fn timeline_ui(
 /// moves/trims like [`timeline_ui`], plus a requested delete
 /// (`Delete`), duplicate (`Ctrl`/`Cmd+D`) or split at the playhead
 /// (`Ctrl`/`Cmd+B`, no selection required) via [`delete_selected`] /
-/// [`duplicate_selected`] / [`split_at_playhead`]. The applied index (if
-/// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip`
+/// [`duplicate_selected`] / [`split_at_playhead`], plus a context-menu
+/// freeze (`freeze_requested`) via [`freeze_frame_at`] at the playhead
+/// clamped into the selected clip. The applied index (if
+/// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip` / `frozen_clip`
 /// and `selected`/`selection_changed` reflect the post-edit state.
 /// This is the entry point to prefer for editing; it needs `Vec`
 /// because split/duplicate insert and delete removes.
@@ -2917,6 +3352,22 @@ pub fn timeline_ui_readonly(
                 clip.color
             };
             painter.rect_filled(rect, Rounding::same(3.0), fill);
+            // Filmstrip thumbnails (T612): the clip's one texture
+            // repeated per segment cell across the rect, under the
+            // waveform bars and label below (the web filmstrip paints
+            // at 70% opacity, hence the tint). The caller keeps the
+            // owning `TextureHandle` alive (see the `thumb` field).
+            if let Some(thumb) = clip.thumb {
+                for cell_rect in cell_rects(rect, THUMB_CELL_WIDTH_PX) {
+                    painter.image(
+                        thumb,
+                        cell_rect,
+                        // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha(179),
+                    );
+                }
+            }
             // Waveform strip (T535): dark mini-bars on the clip fill,
             // under the outline and label painted below. Peaks are
             // precomputed on the clip; painting never decodes audio.
@@ -2964,11 +3415,15 @@ pub fn timeline_ui_readonly(
                     handle_stroke,
                 );
             }
-            if rect.width() > 44.0 && !clip.label.is_empty() {
+            // Label plus the `×2.0`-style speed badge at non-normal
+            // rates (see `TimelineClip::display_label`); an empty
+            // display text (no label, normal speed) paints nothing.
+            let display_text = clip.display_label();
+            if rect.width() > 44.0 && !display_text.is_empty() {
                 painter.text(
                     Pos2::new(rect.min.x + 6.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    clip.label.as_str(),
+                    display_text.as_str(),
                     FontId::proportional(11.0),
                     text_color_for(fill),
                 );
@@ -4491,6 +4946,150 @@ mod tests {
         assert!(split_at_playhead(&mut plain, 1.0));
         assert_eq!(plain[0].peaks, None);
         assert_eq!(plain[1].peaks, None);
+    }
+
+    // -- filmstrip thumbnails (T612) ----------------------------------------
+
+    #[test]
+    fn clip_new_defaults_thumb_to_none_and_with_thumb_builder_attaches_it() {
+        let plain = clip(1, 2.0, 3.0);
+        assert_eq!(plain.thumb, None);
+        let direct = TimelineClip::new(0, 0.0, 4.0, "Intro", Color32::from_rgb(80, 140, 220));
+        assert_eq!(direct.thumb, None);
+
+        let thumb = TextureId::User(7);
+        let built = clip(1, 2.0, 3.0).with_thumb(thumb);
+        assert_eq!(built.thumb, Some(thumb));
+        // The rest of the clip is untouched by the builder.
+        assert_eq!(built.track, 1);
+        approx(built.start_sec, 2.0);
+        approx(built.duration_sec, 3.0);
+        assert_eq!(built.label, "clip");
+        assert_eq!(built.color, Color32::from_rgb(80, 140, 220));
+        assert_eq!(built.peaks, None);
+        // `TextureId` is Copy/Debug/PartialEq, so the derived traits on
+        // the clip keep working with a thumb attached (no manual impls
+        // like `TextureHandle` in `media_pool`).
+        assert_eq!(built, built.clone());
+        assert!(format!("{built:?}").contains("User(7)"));
+
+        // The builders compose, and the pub field can be cleared again
+        // by direct assignment.
+        let both = clip(0, 0.0, 1.0).with_peaks(vec![0.5]).with_thumb(thumb);
+        assert_eq!(both.peaks, Some(vec![0.5]));
+        assert_eq!(both.thumb, Some(thumb));
+        let mut cleared = clip(0, 0.0, 1.0).with_thumb(thumb);
+        cleared.thumb = None;
+        assert_eq!(cleared.thumb, None);
+    }
+
+    #[test]
+    fn cell_rects_exact_multiple_tiles_at_cell_width() {
+        // 120 wide at a 60 target: two exact 60-wide cells, full height.
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(220.0, 230.0));
+        let cells = cell_rects(rect, 60.0);
+        assert_eq!(cells.len(), 2);
+        approx(cells[0].min.x, 100.0);
+        approx(cells[0].max.x, 160.0);
+        approx(cells[0].width(), 60.0);
+        approx(cells[1].min.x, 160.0);
+        approx(cells[1].max.x, 220.0);
+        for cell in &cells {
+            approx(cell.min.y, 200.0);
+            approx(cell.max.y, 230.0);
+            approx(cell.height(), 30.0);
+        }
+    }
+
+    #[test]
+    fn cell_rects_remainder_widens_cells_to_tile_exactly() {
+        // floor(130 / 60) = 2 cells widened to 65 each: no gap, no sliver.
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(130.0, 30.0));
+        let cells = cell_rects(rect, 60.0);
+        assert_eq!(cells.len(), 2);
+        approx(cells[0].width(), 65.0);
+        approx(cells[1].width(), 65.0);
+        approx(cells[0].min.x, 0.0);
+        approx(cells[0].max.x, cells[1].min.x);
+        approx(cells[1].max.x, 130.0);
+        // The count floors rather than rounds: 179 / 60 floors to 2 cells.
+        let wide = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(179.0, 30.0));
+        let cells = cell_rects(wide, 60.0);
+        assert_eq!(cells.len(), 2);
+        approx(cells[0].width(), 89.5);
+        approx(cells[1].max.x, 179.0);
+    }
+
+    #[test]
+    fn cell_rects_narrower_than_one_cell_is_a_single_cell() {
+        // At least one cell even when the clip is narrower than `cell_w`.
+        let rect = Rect::from_min_max(Pos2::new(10.0, 5.0), Pos2::new(40.0, 35.0));
+        let cells = cell_rects(rect, THUMB_CELL_WIDTH_PX);
+        assert_eq!(cells.len(), 1);
+        approx(cells[0].min.x, 10.0);
+        approx(cells[0].max.x, 40.0);
+        approx(cells[0].min.y, 5.0);
+        approx(cells[0].max.y, 35.0);
+    }
+
+    #[test]
+    fn cell_rects_rejects_invalid_cell_widths_and_degenerate_rects() {
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(120.0, 30.0));
+        for bad_width in [0.0, -60.0, f32::NAN, f32::INFINITY] {
+            assert!(cell_rects(rect, bad_width).is_empty(), "cell_w {bad_width}");
+        }
+        // Degenerate rects (zero/inverted size) paint nothing.
+        let flat = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(120.0, 0.0));
+        let skinny = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(0.0, 30.0));
+        let inverted = Rect::from_min_max(Pos2::new(120.0, 30.0), Pos2::new(0.0, 0.0));
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(120.0, 30.0));
+        assert!(cell_rects(flat, 60.0).is_empty());
+        assert!(cell_rects(skinny, 60.0).is_empty());
+        assert!(cell_rects(inverted, 60.0).is_empty());
+        assert!(cell_rects(nan_rect, 60.0).is_empty());
+    }
+
+    #[test]
+    fn cell_rects_caps_the_cell_count() {
+        // A tiny `cell_w` on a huge rect caps at MAX_THUMB_CELLS cells
+        // instead of allocating one rect per point.
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200_000.0, 30.0));
+        let cells = cell_rects(rect, 1.0);
+        assert_eq!(cells.len(), MAX_THUMB_CELLS);
+        approx(cells[0].min.x, 0.0);
+        approx(cells[0].width(), 20.0);
+        approx(cells[cells.len() - 1].max.x, 200_000.0);
+    }
+
+    #[test]
+    fn split_duplicate_and_freeze_preserve_thumb() {
+        let thumb = TextureId::Managed(3);
+        // Split: both pieces keep the id (like peaks).
+        let mut clips = vec![clip(0, 0.0, 4.0).with_thumb(thumb)];
+        assert!(split_at_playhead(&mut clips, 2.0));
+        assert_eq!(clips[0].thumb, Some(thumb));
+        assert_eq!(clips[1].thumb, Some(thumb));
+
+        // Duplicate: the copy keeps the id.
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        let copy_index = duplicate_selected(&mut state, &mut clips).expect("duplicate");
+        assert_eq!(clips[copy_index].thumb, Some(thumb));
+
+        // Freeze-frame in the middle: left piece, held copy and
+        // remainder all keep the id.
+        let mut frozen = vec![clip(0, 0.0, 4.0).with_thumb(thumb)];
+        assert!(freeze_frame_at(&mut frozen, 0, 2.0, 1.0));
+        assert_eq!(frozen.len(), 3);
+        assert!(frozen.iter().all(|c| c.thumb == Some(thumb)));
+
+        // `None` stays `None` through split/duplicate/freeze.
+        let mut plain = vec![clip(0, 0.0, 4.0)];
+        assert!(split_at_playhead(&mut plain, 1.0));
+        assert_eq!(plain[0].thumb, None);
+        assert_eq!(plain[1].thumb, None);
+        assert!(freeze_frame_at(&mut plain, 0, 0.5, 1.0));
+        assert!(plain.iter().all(|c| c.thumb.is_none()));
     }
 
     // -- ruler markers (T601) ---------------------------------------------

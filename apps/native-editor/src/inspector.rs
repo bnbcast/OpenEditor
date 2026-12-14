@@ -40,6 +40,17 @@ pub const MAX_ROTATION_DEGREES: f32 = 180.0;
 pub const MIN_VOLUME: f32 = 0.0;
 /// Maximum clip volume (linear gain).
 pub const MAX_VOLUME: f32 = 1.0;
+/// Minimum text font size, in px (matches the web Text section's size
+/// input minimum).
+pub const MIN_FONT_SIZE: f32 = 8.0;
+/// Maximum text font size, in px (matches the web Text section's size
+/// input maximum).
+pub const MAX_FONT_SIZE: f32 = 500.0;
+/// Default text font size, in px (web `DEFAULT_TEXT_STYLE.fontSize` /
+/// native `text_clip::DEFAULT_FONT_SIZE_PX`).
+pub const DEFAULT_FONT_SIZE: f32 = 48.0;
+/// Default text alignment (web `DEFAULT_TEXT_STYLE.textAlign`).
+pub const DEFAULT_ALIGN: &str = "center";
 /// Minimum stabilization smoothness.
 pub const MIN_SMOOTHNESS: f32 = 0.0;
 /// Maximum stabilization smoothness.
@@ -118,6 +129,55 @@ pub fn clamp_smoothness(value: f32) -> f32 {
     } else {
         DEFAULT_SMOOTHNESS
     }
+}
+
+/// Clamp a text font size into `8..=500` px.
+///
+/// Non-finite input falls back to [`DEFAULT_FONT_SIZE`] (`48.0`).
+pub fn clamp_font_size(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        DEFAULT_FONT_SIZE
+    }
+}
+
+/// Sanitize a text alignment string to one of the segmented-button values
+/// `"left" | "center" | "right"`.
+///
+/// Surrounding whitespace and case are normalized first. Anything else —
+/// including values the native three-button alignment control cannot
+/// represent, such as `"justify"` (which `app.rs` maps to center when
+/// loading a model text clip) — falls back to [`DEFAULT_ALIGN`].
+pub fn sanitize_align(align: &str) -> String {
+    match align.trim().to_ascii_lowercase().as_str() {
+        "left" => "left".to_string(),
+        "right" => "right".to_string(),
+        _ => DEFAULT_ALIGN.to_string(),
+    }
+}
+
+/// Clamp one RGBA channel into `0..=1`; non-finite input falls back to
+/// `fallback` (0 for color channels, 1 for alpha — see
+/// [`clamp_rgba`]).
+fn clamp_color_channel(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+/// Sanitize an RGBA color (`0..=1` per channel): every channel is clamped
+/// into range, with non-finite color channels falling back to `0.0` and a
+/// non-finite alpha falling back to opaque (`1.0`).
+fn clamp_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        clamp_color_channel(rgba[0], 0.0),
+        clamp_color_channel(rgba[1], 0.0),
+        clamp_color_channel(rgba[2], 0.0),
+        clamp_color_channel(rgba[3], 1.0),
+    ]
 }
 
 /// Kind of clip shown in the inspector; gates the kind-specific controls.
@@ -264,6 +324,23 @@ pub struct ClipPropsView {
     /// Stabilization settings; only meaningful for video clips. View-only
     /// (see [`StabilizationState`]): no analysis runs in the native build.
     pub stabilization: StabilizationState,
+    /// Text font size in px, clamped to `8..=500`; only meaningful for
+    /// text clips. Maps to `model::TextStyle::font_size` /
+    /// `text_clip::TextClipStyle::font_size_px` at the app boundary.
+    pub font_size: f32,
+    /// Horizontal text alignment: `"left" | "center" | "right"`, sanitized
+    /// by [`sanitize_align`] (anything else falls back to `"center"`); only
+    /// meaningful for text clips. Maps to `model::TextStyle::text_align`.
+    pub align: String,
+    /// Whether a background box is shown behind the text; only meaningful
+    /// for text clips. When `false`, the text has no background box
+    /// (`model::TextStyle::background_color` is transparent / the native
+    /// style's `bg` is `None`).
+    pub show_background: bool,
+    /// Background-box color as RGBA (`0..=1` per channel, straight alpha);
+    /// only meaningful for text clips while `show_background` is set.
+    /// Maps to `text_clip::TextClipStyle::bg`.
+    pub background_color: [f32; 4],
 }
 
 /// Alias matching the shorthand name used for the inspector's bound struct.
@@ -283,6 +360,10 @@ impl ClipPropsView {
             volume: 1.0,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
+            font_size: DEFAULT_FONT_SIZE,
+            align: DEFAULT_ALIGN.to_string(),
+            show_background: false,
+            background_color: [0.0, 0.0, 0.0, 1.0],
         }
     }
 
@@ -301,6 +382,23 @@ impl ClipPropsView {
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
         self.stabilization.sanitize();
+        self.font_size = clamp_font_size(self.font_size);
+        let align = sanitize_align(&self.align);
+        self.align = align;
+        self.background_color = clamp_rgba(self.background_color);
+    }
+
+    /// Background-box color for a text clip: `Some(background_color)`
+    /// (channels clamped to `0..=1`, exactly as in
+    /// [`sanitize`](Self::sanitize)) while `show_background` is set, or
+    /// `None` for no background box. This is the value to write into
+    /// `text_clip::TextClipStyle::bg` at the app boundary.
+    pub fn background_color_rgba(&self) -> Option<[f32; 4]> {
+        if self.show_background {
+            Some(clamp_rgba(self.background_color))
+        } else {
+            None
+        }
     }
 
     /// Build a view from a model clip.
@@ -345,7 +443,9 @@ impl ClipPropsView {
     ///
     /// `name` should be the referenced media item's name when the caller
     /// has resolved `clip.media_id`; `text_content` is left empty because
-    /// [`model::Clip`] carries no text (see [`model::TextClip`]).
+    /// [`model::Clip`] carries no text (see [`model::TextClip`]), and the
+    /// remaining text fields (`font_size`, `align`, `show_background`,
+    /// `background_color`) likewise start from their neutral defaults.
     pub fn from_model_clip_with_context(
         clip: &model::Clip,
         kind: ClipKind,
@@ -369,6 +469,15 @@ impl ClipPropsView {
             // default instead of guessing a mapping (see
             // `StabilizationState`).
             stabilization: StabilizationState::default(),
+            // `model::Clip` carries no text style either (that lives on
+            // the separate `model::TextClip`), so the text fields start
+            // from their neutral defaults (`48px`, centered, no
+            // background) — callers with a resolved text clip overwrite
+            // them, as `app.rs` does for `text_content`.
+            font_size: DEFAULT_FONT_SIZE,
+            align: DEFAULT_ALIGN.to_string(),
+            show_background: false,
+            background_color: [0.0, 0.0, 0.0, 1.0],
         };
         view.sanitize();
         view
@@ -396,9 +505,11 @@ impl ClipPropsView {
     /// unchanged and this slider is effectively inert until the blend
     /// opacity is raised elsewhere.
     ///
-    /// `name`, `kind`, and `text_content` have no [`model::Clip`] field
-    /// to write to (name/kind come from the media/track context, text
-    /// lives on [`model::TextClip`]), so they are view-only here.
+    /// `name`, `kind`, and the text fields (`text_content`, `font_size`,
+    /// `align`, `show_background`, `background_color`) have no
+    /// [`model::Clip`] field to write to (name/kind come from the
+    /// media/track context, text style lives on [`model::TextClip`] /
+    /// its `TextStyle`), so they are view-only here.
     /// `stabilization` is likewise view-only for now:
     /// `model::Clip::stabilization` is an untyped `Option<Value>` that
     /// is not yet ported, so it is preserved untouched rather than
@@ -591,15 +702,65 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 ui.add_space(8.0);
             }
 
-            // Text content (text clips only).
+            // Text (text clips only).
             if clip.kind.is_text() {
-                ui.label("Text content");
-                ui.add(
-                    TextEdit::multiline(&mut clip.text_content)
-                        .hint_text("Clip text")
-                        .desired_rows(3)
-                        .desired_width(ui.available_width()),
-                );
+                let _ = egui::CollapsingHeader::new("Text")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label("Text content");
+                        ui.add(
+                            TextEdit::multiline(&mut clip.text_content)
+                                .hint_text("Clip text")
+                                .desired_rows(3)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(4.0);
+
+                        ui.add(
+                            Slider::new(
+                                &mut clip.font_size,
+                                MIN_FONT_SIZE..=MAX_FONT_SIZE,
+                            )
+                            .text("Font size")
+                            .clamp_to_range(true)
+                            .custom_formatter(|v, _| format!("{v:.0}px")),
+                        );
+
+                        // Alignment segmented buttons; `align` is stored
+                        // as `"left" | "center" | "right"` (sanitized to
+                        // `"center"` for anything else).
+                        ui.horizontal(|ui| {
+                            ui.label("Align");
+                            for (value, label) in
+                                [("left", "Left"), ("center", "Center"), ("right", "Right")]
+                            {
+                                if ui.selectable_label(clip.align == value, label).clicked() {
+                                    clip.align = value.to_string();
+                                }
+                            }
+                        });
+
+                        ui.checkbox(&mut clip.show_background, "Background");
+                        if clip.show_background {
+                            ui.horizontal(|ui| {
+                                ui.label("Background color");
+                                let mut bg =
+                                    crate::text_clip::color32_from_rgba(clip.background_color);
+                                egui::widgets::color_picker::color_edit_button_srgba(
+                                    ui,
+                                    &mut bg,
+                                    egui::widgets::color_picker::Alpha::OnlyBlend,
+                                );
+                                clip.background_color = [
+                                    f32::from(bg.r()) / 255.0,
+                                    f32::from(bg.g()) / 255.0,
+                                    f32::from(bg.b()) / 255.0,
+                                    f32::from(bg.a()) / 255.0,
+                                ];
+                            });
+                        }
+                    });
+                ui.add_space(8.0);
             }
         });
 }
@@ -691,6 +852,122 @@ mod tests {
         assert_eq!(clamp_volume(1.5), 1.0);
         assert_eq!(clamp_volume(0.25), 0.25);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn font_size_clamp_within_8_to_500() {
+        assert_eq!(clamp_font_size(0.0), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(7.9), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(-12.0), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(501.0), MAX_FONT_SIZE);
+        assert_eq!(clamp_font_size(10_000.0), MAX_FONT_SIZE);
+        assert_eq!(clamp_font_size(MIN_FONT_SIZE), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(MAX_FONT_SIZE), MAX_FONT_SIZE);
+        assert_eq!(clamp_font_size(48.0), 48.0);
+        assert_eq!(clamp_font_size(100.5), 100.5);
+    }
+
+    #[test]
+    fn font_size_clamp_non_finite_falls_back_to_default() {
+        assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+        assert_eq!(clamp_font_size(f32::INFINITY), DEFAULT_FONT_SIZE);
+        assert_eq!(clamp_font_size(f32::NEG_INFINITY), DEFAULT_FONT_SIZE);
+        assert_eq!(DEFAULT_FONT_SIZE, 48.0);
+    }
+
+    #[test]
+    fn align_sanitize_keeps_valid_values() {
+        assert_eq!(sanitize_align("left"), "left");
+        assert_eq!(sanitize_align("center"), "center");
+        assert_eq!(sanitize_align("right"), "right");
+        // Case and surrounding whitespace are normalized.
+        assert_eq!(sanitize_align(" LEFT "), "left");
+        assert_eq!(sanitize_align("Center"), "center");
+        assert_eq!(sanitize_align("RIGHT"), "right");
+    }
+
+    #[test]
+    fn align_sanitize_falls_back_to_center() {
+        assert_eq!(sanitize_align(""), DEFAULT_ALIGN);
+        assert_eq!(sanitize_align("   "), DEFAULT_ALIGN);
+        assert_eq!(sanitize_align("middle"), DEFAULT_ALIGN);
+        assert_eq!(sanitize_align("centre"), DEFAULT_ALIGN);
+        assert_eq!(sanitize_align("blah"), DEFAULT_ALIGN);
+        // Not one of the three segmented-button values (the native
+        // preview align enum has no justify), so it falls back too.
+        assert_eq!(sanitize_align("justify"), DEFAULT_ALIGN);
+        assert_eq!(DEFAULT_ALIGN, "center");
+    }
+
+    #[test]
+    fn text_defaults_are_neutral() {
+        let clip = ClipPropsView::default();
+        assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(clip.align, DEFAULT_ALIGN);
+        assert!(!clip.show_background);
+        assert_eq!(clip.background_color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(clip.background_color_rgba(), None);
+
+        let text = ClipPropsView::new(ClipKind::Text, "title");
+        assert_eq!(text.font_size, 48.0);
+        assert_eq!(text.align, "center");
+    }
+
+    #[test]
+    fn sanitize_clamps_text_fields() {
+        let mut clip = ClipPropsView::new(ClipKind::Text, "title");
+        clip.font_size = 999.0;
+        clip.align = "diagonal".to_string();
+        clip.background_color = [2.0, -1.0, f32::NAN, 3.0];
+
+        clip.sanitize();
+
+        assert_eq!(clip.font_size, MAX_FONT_SIZE);
+        assert_eq!(clip.align, "center");
+        // Channels clamp to 0..=1; a non-finite color channel falls
+        // back to 0.0.
+        assert_eq!(clip.background_color, [1.0, 0.0, 0.0, 1.0]);
+
+        clip.font_size = 1.0;
+        clip.align = " Right ".to_string();
+        clip.background_color = [0.25, 0.5, 0.75, f32::NAN];
+        clip.sanitize();
+
+        assert_eq!(clip.font_size, MIN_FONT_SIZE);
+        assert_eq!(clip.align, "right");
+        // A non-finite alpha falls back to opaque.
+        assert_eq!(clip.background_color, [0.25, 0.5, 0.75, 1.0]);
+
+        clip.font_size = f32::NAN;
+        clip.sanitize();
+        assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn sanitize_keeps_valid_align_values() {
+        for value in ["left", "center", "right"] {
+            let mut clip = ClipPropsView::new(ClipKind::Text, "title");
+            clip.align = value.to_string();
+            clip.sanitize();
+            assert_eq!(clip.align, value);
+        }
+    }
+
+    #[test]
+    fn background_color_rgba_gated_by_show_background() {
+        let mut clip = ClipPropsView::new(ClipKind::Text, "title");
+        clip.background_color = [1.0, 0.5, 0.0, 0.8];
+        assert_eq!(clip.background_color_rgba(), None);
+
+        clip.show_background = true;
+        assert_eq!(clip.background_color_rgba(), Some([1.0, 0.5, 0.0, 0.8]));
+
+        // Out-of-range channels are clamped in the returned value too.
+        clip.background_color = [2.0, -1.0, 0.25, f32::INFINITY];
+        assert_eq!(
+            clip.background_color_rgba(),
+            Some([1.0, 0.0, 0.25, 1.0])
+        );
     }
 
     #[test]
@@ -829,6 +1106,10 @@ mod tests {
         assert_eq!(clip.opacity, 1.0);
         assert_eq!(clip.rotation_degrees, 0.0);
         assert_eq!(clip.volume, 1.0);
+        assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(clip.align, DEFAULT_ALIGN);
+        assert!(!clip.show_background);
+        assert_eq!(clip.background_color, [0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -921,6 +1202,11 @@ mod tests {
         assert!((view.opacity - 0.4).abs() < 1e-6, "opacity = {}", view.opacity);
         assert_eq!(view.volume, 0.6);
         assert_eq!(view.text_content, "");
+        // model::Clip carries no text style: neutral text defaults.
+        assert_eq!(view.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(view.align, DEFAULT_ALIGN);
+        assert!(!view.show_background);
+        assert_eq!(view.background_color, [0.0, 0.0, 0.0, 1.0]);
 
         // Caller-supplied media/track context wins over the defaults.
         let audio =

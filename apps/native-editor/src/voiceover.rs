@@ -533,6 +533,14 @@ impl VoiceoverPanelState {
     pub fn is_recording(&self) -> bool {
         self.state.is_recording()
     }
+
+    pub fn is_recorded(&self) -> bool {
+        self.state.is_recorded()
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.state.is_error()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -588,11 +596,11 @@ pub fn render_voiceover_panel(
     let level = sanitize_mic_level(state.mic_level);
     ui.horizontal(|ui| {
         ui.label("Mic level");
-        ui.add(
-            ProgressBar::new(level)
-                .desired_width(180.0)
-                .show_percentage(false),
-        );
+        // egui 0.29.1 `ProgressBar::new` defaults to `text: None` (no
+        // in-bar percentage); its 0-arg `show_percentage()` would
+        // *enable* an in-bar "NN%", so it is deliberately not called.
+        // The adjacent label below already shows the level percent.
+        ui.add(ProgressBar::new(level).desired_width(180.0));
         ui.label(format!("{:.0}%", level * 100.0));
     });
 
@@ -702,7 +710,7 @@ mod tests {
             error("boom"),
         ] {
             assert_eq!(
-                transition(from, VoiceoverEvent::Record),
+                transition(from.clone(), VoiceoverEvent::Record),
                 recording(0.0),
                 "from {from:?}"
             );

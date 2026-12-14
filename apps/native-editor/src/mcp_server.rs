@@ -784,6 +784,7 @@ fn seek_requested_sec(arguments: &Value) -> Option<f64> {
         "seconds",
     ]
     .iter()
+    .copied()
     .find_map(|key| {
         arguments
             .get(key)
@@ -998,6 +999,127 @@ mod tests {
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], json!("get_app_state"));
         assert_eq!(tools[1]["name"], json!("future_tool"));
+    }
+
+    #[test]
+    fn tools_list_includes_default_timeline_tools() {
+        let state = NativeMcpState::default();
+        let message = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let reply = handle_rpc_message(&message, &state).expect("tools/list replies");
+        let tools = reply["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_app_state",
+                "get_timeline_state",
+                "get_selected_clip",
+                "seek"
+            ]
+        );
+        // Every listed tool keeps the permissive generic inputSchema.
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            assert_eq!(tool["inputSchema"]["additionalProperties"], json!(true));
+        }
+    }
+
+    #[test]
+    fn get_timeline_state_tool_call_returns_playhead_and_duration() {
+        let state = sample_state();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_timeline_state", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["playheadSec"], json!(12.5));
+        assert_eq!(result["structuredContent"]["durationSec"], json!(30.0));
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        assert!(text.contains("\"durationSec\": 30.0"), "text: {text}");
+    }
+
+    #[test]
+    fn get_selected_clip_tool_call_returns_label_or_none() {
+        let state = sample_state();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "get_selected_clip", "arguments": {}},
+        });
+        let reply = handle_rpc_message(&message, &state).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["selected"], json!(true));
+        assert_eq!(
+            result["structuredContent"]["selectedClipLabel"],
+            json!("Intro clip")
+        );
+
+        let unselected = NativeMcpState {
+            selected_clip_label: None,
+            ..sample_state()
+        };
+        let reply = handle_rpc_message(&message, &unselected).expect("tools/call replies");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["structuredContent"]["selected"], json!(false));
+        assert_eq!(result["structuredContent"]["selectedClipLabel"], Value::Null);
+    }
+
+    #[test]
+    fn seek_tool_call_clamps_target_without_applying_it() {
+        let state = sample_state();
+        let call = |arguments: Value| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "seek", "arguments": arguments},
+            });
+            handle_rpc_message(&message, &state).expect("tools/call replies")
+        };
+
+        // In-range target: reported as-is, playhead itself untouched.
+        let reply = call(json!({"positionSec": 20.0}));
+        let result = &reply["result"];
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["playheadSec"], json!(12.5));
+        assert_eq!(structured["durationSec"], json!(30.0));
+        assert_eq!(structured["requestedSec"], json!(20.0));
+        assert_eq!(structured["targetSec"], json!(20.0));
+        assert_eq!(structured["clamped"], json!(false));
+        assert_eq!(structured["applied"], json!(false));
+
+        // Past the end / before the start: clamped to the timeline.
+        let reply = call(json!({"positionSec": 999.0}));
+        assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(30.0));
+        assert_eq!(reply["result"]["structuredContent"]["clamped"], json!(true));
+        let reply = call(json!({"positionSec": -5.0}));
+        assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(0.0));
+        assert_eq!(reply["result"]["structuredContent"]["clamped"], json!(true));
+
+        // Aliases are accepted too.
+        let reply = call(json!({"timeSec": 3.5}));
+        assert_eq!(reply["result"]["structuredContent"]["targetSec"], json!(3.5));
+
+        // Missing/invalid position: tool error, not a JSON-RPC error.
+        for arguments in [json!({}), json!({"positionSec": "soon"})] {
+            let reply = call(arguments);
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                json!("INVALID_ARGUMENT")
+            );
+        }
     }
 
     #[test]
