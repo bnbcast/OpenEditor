@@ -409,9 +409,10 @@ pub fn is_valid_display_name(name: &str) -> bool {
 
 /// State for the presence panel: the participants currently in the
 /// project, whether (per the connect-toggle stub) we are connected,
-/// the configured collaboration server URL if any, and the last
+/// the configured collaboration server URL if any, the invite key
+/// typed into the panel's Invite key field if any, and the last
 /// connect error text if any.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceState {
     pub participants: Vec<Participant>,
     pub connected: bool,
@@ -419,10 +420,41 @@ pub struct PresenceState {
     /// `None`/blank means no server is configured (see
     /// [`PresenceState::set_server_url`]).
     pub server_url: Option<String>,
+    /// Invite `key` capability for a keyed room, as typed in the
+    /// panel (blank = keyless join). In-memory only: `#[serde(skip)]`
+    /// keeps it out of any serialized form (it reaches the server
+    /// solely as the `key` field of the `hello` frame, see
+    /// [`CollabIdentity`]) and the manual `Debug` impl below redacts
+    /// it. A key pasted as `?key=...` on the room URL is recovered
+    /// at connect time instead (see
+    /// [`PresenceState::effective_invite_key`]); it is not stored
+    /// here until the app's connect wiring copies it in.
+    #[serde(skip)]
+    pub invite_key: String,
     /// Last connect error, e.g. [`CLOUD_NOT_CONFIGURED`] after a
     /// connect attempt with no server URL. Cleared on a successful
     /// (stub) connect and on disconnect.
     pub error: Option<String>,
+}
+
+impl fmt::Debug for PresenceState {
+    /// Redacts the `invite_key` capability (`"<redacted>"` when
+    /// non-blank, `""` when blank) so logs/test failures never leak
+    /// it, mirroring [`CollabIdentity`]'s `Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let invite_key = if self.invite_key.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("PresenceState")
+            .field("participants", &self.participants)
+            .field("connected", &self.connected)
+            .field("server_url", &self.server_url)
+            .field("invite_key", &invite_key)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 impl PresenceState {
@@ -463,6 +495,29 @@ impl PresenceState {
         self.server_url
             .as_deref()
             .is_some_and(|url| !url.trim().is_empty())
+    }
+
+    /// The invite key to put in the `hello` frame on the next
+    /// connect (T2450, D1): the panel's typed [`Self::invite_key`]
+    /// when non-blank (after sanitizing), else the `key` recovered
+    /// from a pasted room URL via [`parse_room_url`] (so pasting a
+    /// full invite URL with `?key=...` joins a keyed room with no
+    /// separate typing), else `""` -- the unchanged keyless-join
+    /// behaviour for keyless rooms. The result is sanitized the
+    /// same way as the wire key ([`sanitize_collab_key`]: trimmed,
+    /// control chars dropped); [`CollabIdentity::new`] sanitizes
+    /// again when the caller builds the hello identity.
+    pub fn effective_invite_key(&self) -> String {
+        let typed = sanitize_collab_key(&self.invite_key);
+        if !typed.is_empty() {
+            return typed;
+        }
+        match self.server_url.as_deref() {
+            Some(url) => parse_room_url(url)
+                .map(|(_base_without_key, key)| sanitize_collab_key(&key))
+                .unwrap_or_default(),
+            None => String::new(),
+        }
     }
 
     /// Connect (stub). With no server URL this stays disconnected,
@@ -4352,12 +4407,16 @@ pub fn show_avatar(ui: &mut Ui, participant: &Participant) -> Response {
 // ---------------------------------------------------------------------------
 
 /// Draw the presence panel into `ui`: a heading, the server-URL
-/// field, the Connect/Disconnect toggle with a connection status
-/// label, the recorded error text when there is one (in red), and
-/// the participant list (avatar circle + name, with `" (you)"` for
-/// the local user). Clicking the toggle applies
-/// [`PresenceState::toggle_connect`]; editing the URL field applies
-/// [`PresenceState::set_server_url`].
+/// field, the invite-key field, the Connect/Disconnect toggle with
+/// a connection status label, the recorded error text when there
+/// is one (in red), and the participant list (avatar circle +
+/// name, with `" (you)"` for the local user). Clicking the toggle
+/// applies [`PresenceState::toggle_connect`]; editing the URL
+/// field applies [`PresenceState::set_server_url`]; editing the
+/// invite-key field writes [`PresenceState::invite_key`] directly
+/// (blank = keyless join; a `?key=...` pasted onto the room URL is
+/// recovered at connect time, see
+/// [`PresenceState::effective_invite_key`]).
 pub fn show_presence_panel(ui: &mut Ui, state: &mut PresenceState) {
     ui.heading("Collaboration");
 
@@ -4375,6 +4434,19 @@ pub fn show_presence_panel(ui: &mut Ui, state: &mut PresenceState) {
     {
         state.set_server_url(Some(&url_input));
     }
+
+    // Invite key field (T2450, D1): password-masked (egui renders
+    // bullets, never the raw text; same widget as the API-key field
+    // in `ai_settings`). Blank = keyless join, the previous
+    // behaviour; alternatively a `?key=...` on the pasted room URL
+    // is recovered at connect time (see `effective_invite_key`).
+    ui.label("Invite key");
+    ui.add(
+        TextEdit::singleline(&mut state.invite_key)
+            .password(true)
+            .hint_text("Room invite key (blank for keyless rooms)")
+            .desired_width(240.0),
+    );
 
     // Connect toggle + status.
     let button_label = if state.connected { "Disconnect" } else { "Connect" };
@@ -7621,6 +7693,76 @@ mod tests {
         assert_eq!(ws_url_for_room("https://x.test:99999", "room-1"), None);
         assert_eq!(ws_url_for_room("//x.test", "room-1"), None);
         assert_eq!(ws_url_for_room("://x.test", "room-1"), None);
+    }
+
+    // -- invite key resolution (T2450, D1) ---------------------------------
+
+    #[test]
+    fn effective_invite_key_prefers_typed_field_then_url_then_blank() {
+        // Blank everywhere: the previous keyless-join behaviour.
+        assert_eq!(PresenceState::default().effective_invite_key(), "");
+
+        // A `?key=...` on the pasted room URL supplies the key.
+        let mut state = PresenceState::with_server_url(Some(
+            "ws://h.test/v1/collab/rooms/r/ws?key=urlkey",
+        ));
+        assert_eq!(state.effective_invite_key(), "urlkey");
+
+        // The typed panel field wins over the URL key (trimmed).
+        state.invite_key = "  typedkey  ".to_string();
+        assert_eq!(state.effective_invite_key(), "typedkey");
+
+        // A blank-typed field falls back to the URL key again.
+        state.invite_key = "   ".to_string();
+        assert_eq!(state.effective_invite_key(), "urlkey");
+
+        // A room URL with no key param stays keyless.
+        let keyless = PresenceState::with_server_url(Some(
+            "ws://h.test/v1/collab/rooms/r/ws",
+        ));
+        assert_eq!(keyless.effective_invite_key(), "");
+
+        // The resolved key is what lands in the hello frame; an
+        // empty resolution keeps the keyless hello (`"key":""`).
+        state.invite_key = "enteredkey".to_string();
+        let identity = CollabIdentity::new(
+            "c-native",
+            state.effective_invite_key(),
+            "Ada Lovelace",
+            "#e5484d",
+        );
+        let hello_json: serde_json::Value =
+            serde_json::from_str(&hello_frame(&identity)).expect("hello is JSON");
+        assert_eq!(hello_json["key"].as_str(), Some("enteredkey"));
+        let keyless_identity = CollabIdentity::new(
+            "c-native",
+            keyless.effective_invite_key(),
+            "Ada Lovelace",
+            "#e5484d",
+        );
+        let keyless_hello: serde_json::Value =
+            serde_json::from_str(&hello_frame(&keyless_identity)).expect("hello is JSON");
+        assert_eq!(keyless_hello["key"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn presence_state_invite_key_is_memory_only_and_redacted_in_debug() {
+        let mut state = PresenceState::default();
+        state.invite_key = "topsecretkey".to_string();
+
+        // Serde-skip: the capability never enters a serialized form
+        // and a round-trip restores a blank key.
+        let serialized = serde_json::to_string(&state).expect("state serializes");
+        assert!(!serialized.contains("topsecretkey"), "{serialized}");
+        assert!(!serialized.contains("invite_key"), "{serialized}");
+        let restored: PresenceState =
+            serde_json::from_str(&serialized).expect("state deserializes");
+        assert_eq!(restored.invite_key, "");
+
+        // Debug redacts a non-blank key like `CollabIdentity` does.
+        let debug = format!("{state:?}");
+        assert!(!debug.contains("topsecretkey"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     // -- invite-link room URLs (AUDIT-COLLAB-312) ---------------------------
