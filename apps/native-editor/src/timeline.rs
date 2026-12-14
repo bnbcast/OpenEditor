@@ -56,7 +56,7 @@
 //! [`intersects_viewport`], [`clip_interaction_needed`],
 //! [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
-//! [`clip_tooltip_text`],
+//! [`clip_tooltip_text`], [`truncate_clip_label`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
 //! [`for_each_keyframe_diamond`],
@@ -126,11 +126,14 @@
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
 //!   via the hover response. Markers past the painted timeline end
 //!   are skipped.
-//! - Clips (T2399): hovering a clip shows [`clip_tooltip_text`]
-//!   (its painted [`TimelineClip::display_label`], duration, and
-//!   1-based track) via the clip interact response, so clips too
-//!   narrow for their painted label (the `> 44.0`px paint gate)
-//!   are still identifiable at low zoom.
+//! - Clips (T2399/T2446): painted labels appear from
+//!   [`CLIP_LABEL_MIN_WIDTH_PX`] (24px) wide, truncated with `…` to
+//!   fit via [`truncate_clip_label`] (was a `> 44.0`px gate that
+//!   left low-zoom clips anonymous bars), and hovering a clip shows
+//!   [`clip_tooltip_text`] (its painted
+//!   [`TimelineClip::display_label`], duration, and 1-based track)
+//!   via the clip interact response, so clips below the painted
+//!   gate are still identifiable at low zoom.
 //! - Transition spans (T2329): `(start_sec, end_sec, track)` entries
 //!   in [`TimelineState::transition_spans`] paint as translucent
 //!   amber overlays (with edge lines at both ends) on their track
@@ -5899,8 +5902,9 @@ pub fn marker_hover_text(marker: &crate::markers::MarkerView) -> String {
 /// [`default_track_name`] — `"Intro — 01:05 · Track 2"`. A clip
 /// whose display label is blank/whitespace-only falls back to the
 /// generic `"Clip"` name. This is the hover identity for clips too
-/// narrow to paint their label (the paint pass gates labels at
-/// `> 44.0`px wide), where the bar alone is anonymous. Pure.
+/// narrow to paint their label (the paint pass paints labels from
+/// [`CLIP_LABEL_MIN_WIDTH_PX`] wide since T2446; below that the bar
+/// alone is anonymous). Pure.
 pub fn clip_tooltip_text(clip: &TimelineClip) -> String {
     let display_label = clip.display_label();
     let name = display_label.trim();
@@ -5910,6 +5914,71 @@ pub fn clip_tooltip_text(clip: &TimelineClip) -> String {
         format_timecode(clip.duration_sec),
         default_track_name(clip.track)
     )
+}
+
+/// Minimum painted clip-rect width (px) for a clip label (T2446):
+/// at/above this the label paints, truncated to fit (see
+/// [`truncate_clip_label`]); below it nothing paints, since even a
+/// 1-2 char stub would be noise. Replaces the old `> 44.0`px gate,
+/// under which low-zoom clips were anonymous bars.
+pub const CLIP_LABEL_MIN_WIDTH_PX: f32 = 24.0;
+/// Font size (points) of painted clip labels: the paint site uses
+/// `FontId::proportional(CLIP_LABEL_FONT_SIZE)` (11.0, the size the
+/// clip label has always painted at).
+const CLIP_LABEL_FONT_SIZE: f32 = 11.0;
+/// Total horizontal inset (px) reserved around a painted clip label:
+/// the available label width is `rect.width() - CLIP_LABEL_INSET_PX`
+/// (the label starts 6px inside the rect's left edge).
+const CLIP_LABEL_INSET_PX: f32 = 8.0;
+/// Fallback average glyph width as a fraction of the font size
+/// (`0.6 * CLIP_LABEL_FONT_SIZE` px per char), used only when the
+/// paint site cannot derive a per-char width from the measured
+/// full-label galley width.
+const CLIP_LABEL_CHAR_WIDTH_FACTOR: f32 = 0.6;
+
+/// Truncate a clip label to fit `max_width` px at an assumed
+/// `char_px` px per char (T2446): the pure core of the low-zoom
+/// clip-label paint (see the paint site in `timeline_ui`, which
+/// derives `char_px` from the real measured galley width of the
+/// label, falling back to `0.6 *` the 11px label font size).
+///
+/// Pinned rules (all counts are Unicode scalar values via
+/// `str::chars`, and the `…` ellipsis counts as one char):
+/// - an empty `label` returns `""`;
+/// - a non-finite or `<= 0.0` `max_width` or `char_px` returns `""`
+///   (no basis to fit anything);
+/// - if `char_count * char_px <= max_width` the label returns
+///   unchanged (the full label fits — the common `>= 44.0`px case
+///   paints exactly as before);
+/// - otherwise, with `slots = floor(max_width / char_px)`:
+///   `slots == 0` returns `""` (not even the ellipsis fits),
+///   `slots == 1` returns `"…"` (ellipsis only), and larger slots
+///   return the first `slots - 1` chars plus `"…"`, so the result
+///   is at most `slots * char_px <= max_width` px wide. Pure.
+pub fn truncate_clip_label(label: &str, max_width: f32, char_px: f32) -> String {
+    if label.is_empty()
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !char_px.is_finite()
+        || char_px <= 0.0
+    {
+        return String::new();
+    }
+    let char_count = label.chars().count();
+    if (char_count as f32) * char_px <= max_width {
+        return label.to_string();
+    }
+    let slots = (max_width / char_px).floor();
+    if slots < 1.0 {
+        return String::new();
+    }
+    if slots < 2.0 {
+        return "…".to_string();
+    }
+    let keep = (slots as usize).saturating_sub(1);
+    let mut truncated: String = label.chars().take(keep).collect();
+    truncated.push('…');
+    truncated
 }
 
 /// Timeline length to paint/use: the largest of the declared duration,
@@ -6864,8 +6933,9 @@ pub fn timeline_ui_readonly(
             let response = ui.interact(clip_interact_rect, clip_id, Sense::click_and_drag());
             // Clip hover tooltip (T2399): name + duration + track for
             // bars too narrow to paint their label (see the paint
-            // pass's `> 44.0`px gate); only while hovered, like the
-            // marker tooltip below. `on_hover_text` consumes and
+            // pass's `CLIP_LABEL_MIN_WIDTH_PX` gate, T2446); only
+            // while hovered, like the marker tooltip below.
+            // `on_hover_text` consumes and
             // returns the response (egui 0.29), so rebind it — the
             // click/drag/context-menu handling below is unchanged.
             let response = if response.hovered() {
@@ -7884,17 +7954,78 @@ pub fn timeline_ui_readonly(
                 // Label plus the `×2.0`-style speed badge at non-normal
                 // rates (see `TimelineClip::display_label`); an empty
                 // display text (no label, normal speed) paints nothing.
-                if rect.width() > 44.0 {
+                // T2446: labels paint from `CLIP_LABEL_MIN_WIDTH_PX`
+                // (24px; was a `> 44.0`px gate leaving low-zoom clips
+                // anonymous bars), truncated to fit
+                // `rect.width() - CLIP_LABEL_INSET_PX` via
+                // `truncate_clip_label`. The full label is measured
+                // with the real fonts (`Painter::layout_no_wrap`,
+                // egui 0.29) and paints byte-identical to the old
+                // path when it fits; when it does not, the measured
+                // average char width feeds `truncate_clip_label`
+                // (falling back to `CLIP_LABEL_CHAR_WIDTH_FACTOR *
+                // CLIP_LABEL_FONT_SIZE` px/char), and a short
+                // measurement loop drops characters while the
+                // truncated candidate still measures too wide (a
+                // wide-glyph prefix can exceed the string average).
+                if rect.width() >= CLIP_LABEL_MIN_WIDTH_PX {
                     let display_text_cow = clip.display_label();
                     let display_text: &str = &display_text_cow;
                     if !display_text.is_empty() {
-                        painter.text(
-                            Pos2::new(rect.min.x + 6.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            display_text,
-                            FontId::proportional(11.0),
-                            text_color_for(fill),
-                        );
+                        let font_id = FontId::proportional(CLIP_LABEL_FONT_SIZE);
+                        let label_color = text_color_for(fill);
+                        let avail_width = rect.width() - CLIP_LABEL_INSET_PX;
+                        let full_width = painter
+                            .layout_no_wrap(display_text.to_string(), font_id, label_color)
+                            .size()
+                            .x;
+                        let paint_text: Cow<'_, str> = if full_width <= avail_width {
+                            Cow::Borrowed(display_text)
+                        } else {
+                            let char_count = display_text.chars().count();
+                            let char_px = if char_count > 0
+                                && full_width.is_finite()
+                                && full_width > 0.0
+                            {
+                                full_width / (char_count as f32)
+                            } else {
+                                CLIP_LABEL_FONT_SIZE * CLIP_LABEL_CHAR_WIDTH_FACTOR
+                            };
+                            let mut truncated =
+                                truncate_clip_label(display_text, avail_width, char_px);
+                            while !truncated.is_empty()
+                                && painter
+                                    .layout_no_wrap(truncated.clone(), font_id, label_color)
+                                    .size()
+                                    .x
+                                    > avail_width
+                            {
+                                match truncated.strip_suffix('…') {
+                                    Some(prefix) => {
+                                        let mut prefix = prefix.to_string();
+                                        prefix.pop();
+                                        truncated = if prefix.is_empty() {
+                                            String::new()
+                                        } else {
+                                            prefix + "…"
+                                        };
+                                    }
+                                    None => {
+                                        truncated.pop();
+                                    }
+                                }
+                            }
+                            Cow::Owned(truncated)
+                        };
+                        if !paint_text.is_empty() {
+                            painter.text(
+                                Pos2::new(rect.min.x + 6.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                paint_text.as_ref(),
+                                font_id,
+                                label_color,
+                            );
+                        }
                     }
                 }
             }
@@ -11890,6 +12021,58 @@ mod tests {
         let rated =
             TimelineClip::new(2, 0.0, 4.0, "Intro", Color32::BLACK).with_speed_rate(2.0);
         assert_eq!(clip_tooltip_text(&rated), "Intro ×2.0 — 00:04 · Track 3");
+    }
+
+    #[test]
+    fn truncate_clip_label_fits_truncates_and_sanitizes() {
+        // T2446 table at a clean 10px/char: fits unchanged (exact fit
+        // included), truncation keeps `slots - 1` chars plus `…`
+        // (`slots = floor(max_width / char_px)`), empty stays empty,
+        // a single slot is the ellipsis alone, and a sub-char width
+        // or an invalid input paints nothing.
+        let table: [(&str, f32, f32, &str); 12] = [
+            // (label, max_width, char_px, expected)
+            ("Intro", 100.0, 10.0, "Intro"), // roomy fit
+            ("Intro", 50.0, 10.0, "Intro"),  // exact fit: 5 * 10 <= 50
+            ("IntroClip", 50.0, 10.0, "Intr…"), // 9*10 > 50, slots=5
+            ("IntroClip", 55.0, 10.0, "Intr…"), // floor(5.5) = 5 slots
+            ("IntroClip", 59.0, 10.0, "Intr…"), // floor(5.9) = 5 slots
+            ("", 50.0, 10.0, ""),            // empty label
+            ("Intro", 15.0, 10.0, "…"),      // one slot: ellipsis only
+            ("Intro", 9.0, 10.0, ""),        // zero slots: not even `…`
+            ("Intro", 0.0, 10.0, ""),        // zero width
+            ("Intro", 50.0, 0.0, ""),        // zero char width
+            ("café", 40.0, 10.0, "café"),    // 4 chars (not 5 bytes) fit
+            ("caféMenu", 40.0, 10.0, "caf…"), // multibyte-safe truncation
+        ];
+        for (label, max_width, char_px, expected) in table {
+            assert_eq!(
+                truncate_clip_label(label, max_width, char_px),
+                expected,
+                "label={label:?} max_width={max_width} char_px={char_px}"
+            );
+        }
+        // Negative / non-finite inputs paint nothing.
+        assert_eq!(truncate_clip_label("Intro", -5.0, 10.0), "");
+        assert_eq!(truncate_clip_label("Intro", f32::NAN, 10.0), "");
+        assert_eq!(truncate_clip_label("Intro", 50.0, f32::NAN), "");
+        assert_eq!(truncate_clip_label("Intro", 50.0, -10.0), "");
+        // Paint-scale case: at the 24px gate the available width is
+        // 24 - 8 = 16px and the fallback char width is 0.6 * 11px,
+        // so a rated label truncates to its first char plus `…`.
+        assert_eq!(CLIP_LABEL_MIN_WIDTH_PX, 24.0);
+        let fallback_char_px = CLIP_LABEL_FONT_SIZE * CLIP_LABEL_CHAR_WIDTH_FACTOR;
+        assert_eq!(
+            truncate_clip_label(
+                "Intro ×2.0",
+                CLIP_LABEL_MIN_WIDTH_PX - CLIP_LABEL_INSET_PX,
+                fallback_char_px
+            ),
+            "I…"
+        );
+        // A label that fits at the old `> 44.0`px gate width paints
+        // unchanged at the new gate too (avail = 45 - 8 = 37px here).
+        assert_eq!(truncate_clip_label("Intro", 37.0, fallback_char_px), "Intro");
     }
 
     // -- keyframe diamonds (T602) -------------------------------------------

@@ -1352,6 +1352,20 @@ pub fn filter_recents(recents: &[RecentProject], query: &str) -> Vec<RecentProje
         .collect()
 }
 
+/// Whether the recents header shows its Clear button (T2449):
+/// `true` only for a query that is non-blank after trimming — the
+/// same blank-after-trim rule [`filter_recents`] applies (a
+/// whitespace-only query already matches every project, so there
+/// is nothing to clear) and the media-pool filter's Clear
+/// condition (`filter_query.trim()` non-empty, T2231). Pure:
+/// mutates nothing. The predicate is deliberately query-only:
+/// the search field is disabled while the list is empty (T2252),
+/// so in the normal flow a non-blank query could only have been
+/// typed against a non-empty list.
+pub fn show_recents_clear(query: &str) -> bool {
+    !query.trim().is_empty()
+}
+
 /// Next selection for the recents list after moving by `delta` rows
 /// over a list of `len` entries (T989 keyboard navigation: the
 /// welcome panel feeds `+1` for `ArrowDown` and `-1` for
@@ -2808,7 +2822,12 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// order, full-list indices) so selection and the row
 /// Open/Remove/Pin buttons keep acting on full-list indices, and a
 /// non-empty list with no matches shows
-/// [`NO_MATCHING_RECENT_TEXT`] instead of the rows. Keyboard
+/// [`NO_MATCHING_RECENT_TEXT`] instead of the rows. A non-blank
+/// query (see [`show_recents_clear`], T2449) also shows a small
+/// Clear button beside the search field — mirroring the media
+/// pool's T2231 Clear — whose click is deferred like Refresh:
+/// `recents_query.clear()` is applied after the layout closure,
+/// so the full list reappears next frame. Keyboard
 /// navigation (T989) runs alongside the mouse flags: while no
 /// text edit holds focus (so the focused search field keeps its
 /// arrows / Enter; a focused button no longer blocks nav, T2282),
@@ -2865,6 +2884,7 @@ pub fn show_welcome_with_thumb_loader(
     let mut clicked_row: Option<usize> = None;
     let mut open_path: Option<PathBuf> = None;
     let mut refresh_requested = false;
+    let mut clear_recents_query_requested = false;
     let mut remove_path: Option<PathBuf> = None;
     let mut pin_toggle_path: Option<PathBuf> = None;
     let mut recovery_accept_requested = false;
@@ -3121,6 +3141,19 @@ pub fn show_welcome_with_thumb_loader(
                             .hint_text(RECENTS_SEARCH_HINT_TEXT)
                             .desired_width(220.0),
                     );
+                    // Clear affordance (T2449), beside the search
+                    // field: shown only for a non-blank query (see
+                    // `show_recents_clear` — whitespace-only already
+                    // matches everything, like the media pool's
+                    // T2231 Clear for a non-blank `filter_query`).
+                    // Deferred like Refresh above: the click only
+                    // records the flag; `recents_query.clear()` is
+                    // applied after the layout closure.
+                    if show_recents_clear(&state.recents_query) {
+                        if ui.button("Clear").clicked() {
+                            clear_recents_query_requested = true;
+                        }
+                    }
                 });
                 ui.add_space(8.0);
 
@@ -3240,6 +3273,14 @@ pub fn show_welcome_with_thumb_loader(
         }
     }
 
+    // Recents-search Clear (T2449), deferred like Refresh: the
+    // header button only records the flag; clearing here (after
+    // the layout closure) keeps this frame's filtered rows
+    // consistent — the full list reappears next frame. Independent
+    // of refresh below: `refresh()` does not touch the query.
+    if clear_recents_query_requested {
+        state.recents_query.clear();
+    }
     if refresh_requested {
         state.refresh();
     }
@@ -4783,6 +4824,21 @@ mod tests {
     }
 
     #[test]
+    fn show_recents_clear_non_blank_trimmed_only() {
+        // T2449 table: blank-after-trim hides Clear (a
+        // whitespace-only query already matches everything — see
+        // `filter_recents`), any non-blank trimmed content shows
+        // it (the media pool's T2231 non-blank `filter_query`
+        // condition, mirrored).
+        for query in ["", "   ", "\t", " \n "] {
+            assert!(!show_recents_clear(query), "{query:?} hides Clear");
+        }
+        for query in ["film", " film ", "a", "\tbeta\n"] {
+            assert!(show_recents_clear(query), "{query:?} shows Clear");
+        }
+    }
+
+    #[test]
     fn welcome_state_visible_recents_preserves_full_list_and_selection() {
         let dir = temp_fixture_dir("filter-state");
         let fixture = filter_fixture();
@@ -4871,6 +4927,57 @@ mod tests {
         assert_eq!(action, WelcomeAction::None);
         assert_eq!(state.visible_recent_indices(), [0, 1, 2]);
         assert_eq!(state.selected, Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_recents_clear_button_renders_without_clicks() {
+        // T2449 render smoke (mirrors the filtered-recents smoke
+        // above): a non-blank query renders the header Clear
+        // button, a blank one does not (see `show_recents_clear`);
+        // a no-click frame emits no action and does not clear the
+        // query — the click itself is the deferred flag +
+        // `recents_query.clear()` after the layout closure, which
+        // the headless harness cannot click, so this smoke proves
+        // the render/no-click round-trip only (like the browse
+        // smoke). Both the matching and no-match queries show
+        // Clear; the no-match case is the T2231 media-pool shape.
+        let dir = temp_fixture_dir("clear-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        // T1132: settle the async scan before hand-assigning the
+        // fixture, or its (empty) result would clear it at the
+        // render-time poll.
+        poll_until_scanned(&mut state);
+        state.recent = filter_fixture();
+        state.selected = Some(2);
+        let ctx = egui::Context::default();
+        // Sentinel: proves each `run` actually produced its action.
+        let sentinel = WelcomeAction::NewProject(NewProjectSpec::vertical());
+
+        for (query, visible) in [
+            ("film", vec![0usize]),
+            ("no-such-project", Vec::<usize>::new()),
+            ("", vec![0usize, 1, 2]),
+        ] {
+            state.recents_query = query.to_string();
+            assert_eq!(
+                show_recents_clear(&state.recents_query),
+                !query.trim().is_empty(),
+                "{query:?} Clear visibility"
+            );
+            let mut action = sentinel.clone();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                action = show_welcome_panel(ctx, &mut state);
+            });
+            assert_eq!(action, WelcomeAction::None, "{query:?} no-click action");
+            assert_eq!(
+                state.recents_query, query,
+                "{query:?} survives a no-click render"
+            );
+            assert_eq!(state.visible_recent_indices(), visible, "{query:?} rows");
+            assert_eq!(state.selected, Some(2), "{query:?} selection preserved");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

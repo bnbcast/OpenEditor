@@ -34,7 +34,8 @@
 //! `"Whisper language"`, plus the T1439 `"Whisper CLI"`; the edit
 //! hints stay raw literals, like other panels), plus the T1655
 //! render-cache keys (`"Render cache"`, `"Enable render cache"`,
-//! `"Render cache directory"`, `"Render cache max size"`), plus the
+//! `"Render cache directory"`, `"Render cache max size"`, plus the
+//! T2448 `"Browse…"` key), plus the
 //! T1755 keys (`"Autosave interval (s)"`, `"Audio output device"`,
 //! `"Default audio channels"`, `"System default"`, `"Use file"`),
 //! plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`), the
@@ -2109,6 +2110,66 @@ pub fn take_install_font_requested(ctx: &egui::Context) -> bool {
     requested
 }
 
+/// egui temp-data id under which the System tab's render-cache
+/// directory "Browse…" button latches its request (`bool`, T2448,
+/// gap T2316 3.11.6 note: the directory was a bare `TextEdit` while
+/// the web build has a folder picker) — the action channel for a
+/// button that needs a folder dialog, mirroring
+/// [`SETTINGS_INSTALL_FONT_TEMP_ID_STR`] (T2323):
+/// [`show_settings_window`] returns only the `changed` bool, and
+/// this window opens no dialogs itself (app-side picker hosting,
+/// mirroring the captions/LUT pattern), so the button latches
+/// here and the app shell consumes it via
+/// [`take_pick_cache_dir_requested`] in the same frame and runs
+/// its picker. Session-only temp data, like
+/// [`SETTINGS_TAB_TEMP_ID_STR`].
+#[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+pub const SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR: &str =
+    "openeditor.settings.pick_cache_dir_requested";
+
+/// Latch a render-cache directory "Browse…" request (see
+/// [`SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR`]): writes `true` via
+/// `ctx.data_mut(|data| data.insert_temp(.., true))`.
+#[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+pub fn request_pick_cache_dir(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR), true);
+    });
+}
+
+/// Consume a latched "Browse…" request: returns the stored flag
+/// (default `false`) and clears it back to `false`, so one click
+/// yields exactly one `true` for the app shell's picker.
+#[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+pub fn take_pick_cache_dir_requested(ctx: &egui::Context) -> bool {
+    let requested = ctx
+        .data(|data| {
+            data.get_temp::<bool>(egui::Id::new(SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR))
+        })
+        .unwrap_or(false);
+    if requested {
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR), false);
+        });
+    }
+    requested
+}
+
+/// Pure core of the app-side render-cache picker apply (T2448):
+/// maps a `project_io::pick_folder` result to the string the
+/// caller hands to [`Settings::set_render_cache_dir`].
+///
+/// `None` (cancelled dialog) -> `None`, meaning *keep* the
+/// current `render_cache_dir` untouched — the caller must only
+/// call the setter on `Some`, since the setter maps `None` to
+/// "no override" and would clear a stored directory. `Some(p)`
+/// -> `Some(p.to_string_lossy().into_owned())`; the setter then
+/// trims (blank -> `None`), matching the `TextEdit` row's path.
+#[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+pub fn cache_dir_from_pick(picked: Option<PathBuf>) -> Option<String> {
+    picked.map(|path| path.to_string_lossy().into_owned())
+}
+
 /// Title of the settings tab at `index` in [`SETTINGS_TABS`]
 /// (T2168), or `None` when `index` is out of range
 /// (`index >= SETTINGS_TABS.len()`). Unlike
@@ -2637,6 +2698,33 @@ fn show_settings_window(
                 );
                 if response.changed() {
                     settings.set_render_cache_dir(Some(render_cache_dir_text.clone()));
+                }
+                // T2448 (gap T2316 3.11.6): "Browse…" beside the
+                // TextEdit, mirroring the web folder picker. Like
+                // the Fonts "Install font…" button this window
+                // opens no dialog itself: desktop latches
+                // [`request_pick_cache_dir`] and
+                // `app.rs::settings_window` consumes it the same
+                // frame to run `project_io::pick_folder`. Android
+                // has no rfd backend, so the button is disabled
+                // there (app.rs menu pattern, T2265) and the latch
+                // is never set, hence never consumed.
+                #[cfg(not(target_os = "android"))]
+                {
+                    if ui.button(translate("Browse…")).clicked() {
+                        request_pick_cache_dir(ctx);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(format!(
+                            "{} (unavailable on Android)",
+                            translate("Browse…")
+                        )),
+                    )
+                    .on_hover_text("File picker not available on Android yet");
                 }
             });
 
@@ -4551,6 +4639,63 @@ mod tests {
         assert!(take_install_font_requested(&ctx));
         assert!(!take_install_font_requested(&ctx));
         assert_eq!(tab_for_group_title("Fonts"), 4);
+    }
+
+    #[test]
+    fn pick_cache_dir_request_temp_defaults_false_and_takes_once() {
+        // T2448: the render-cache "Browse…" latch mirrors the
+        // install-font latch above: own id string, defaults
+        // false, one request yields exactly one `true` take, and
+        // taking it does not disturb the install-font latch.
+        assert_eq!(
+            SETTINGS_PICK_CACHE_DIR_TEMP_ID_STR,
+            "openeditor.settings.pick_cache_dir_requested"
+        );
+        let ctx = egui::Context::default();
+        assert!(!take_pick_cache_dir_requested(&ctx));
+        request_pick_cache_dir(&ctx);
+        request_install_font(&ctx);
+        assert!(take_pick_cache_dir_requested(&ctx));
+        assert!(!take_pick_cache_dir_requested(&ctx));
+        // Independent id: the font request is still latched.
+        assert!(take_install_font_requested(&ctx));
+        assert!(!take_install_font_requested(&ctx));
+    }
+
+    #[test]
+    fn cache_dir_from_pick_table() {
+        // T2448: pure core of the app-side picker apply. A cancel
+        // (`None`) maps to `None` = keep the stored directory
+        // (the caller applies only on `Some`); a pick maps to its
+        // lossy string, which the setter then trims.
+        assert_eq!(cache_dir_from_pick(None), None);
+        // Separator-free literals are platform-stable; multi-
+        // component expectations go through the same lossy
+        // conversion (Windows renders `\` separators).
+        assert_eq!(
+            cache_dir_from_pick(Some(PathBuf::from("render-cache"))),
+            Some("render-cache".to_string())
+        );
+        let multi = PathBuf::from("relative").join("cache");
+        assert_eq!(
+            cache_dir_from_pick(Some(multi.clone())),
+            Some(multi.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            cache_dir_from_pick(Some(PathBuf::from(""))),
+            Some(String::new())
+        );
+        // End-to-end with the real setter: cancel keeps, pick sets.
+        let mut settings = Settings::default();
+        settings.set_render_cache_dir(Some("old-cache".to_string()));
+        if let Some(dir) = cache_dir_from_pick(None) {
+            settings.set_render_cache_dir(Some(dir));
+        }
+        assert_eq!(settings.render_cache_dir.as_deref(), Some("old-cache"));
+        if let Some(dir) = cache_dir_from_pick(Some(PathBuf::from("new-cache"))) {
+            settings.set_render_cache_dir(Some(dir));
+        }
+        assert_eq!(settings.render_cache_dir.as_deref(), Some("new-cache"));
     }
 
     #[test]

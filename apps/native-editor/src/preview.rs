@@ -3096,6 +3096,32 @@ impl PreviewPane {
         self.last_grabbed_frame = None;
     }
 
+    /// Load a fully probed [`PreviewSource`] like [`Self::load_source`]
+    /// but preserve the pane playhead and playing flag across the load
+    /// (T2444 multicam angle-switch slice, seam §3.3 steps 3-4):
+    /// `load_source` resets the transport to `0.0`/paused, so the
+    /// playhead + playing are captured first and restored in the same
+    /// call — `play()` before `seek(..)` so `play`'s restart-at-end
+    /// wrap cannot move a preserved end-of-media playhead (the seek
+    /// then clamps to the new duration itself). Everything else
+    /// `load_source` resets stays reset: texture, retained frame,
+    /// pump/grab, and the loop range are dropped, and the
+    /// caller-owned external-playing mirror is untouched by
+    /// `load_source`, so it survives untouched too. The preserved
+    /// playhead is in the *pane's* clock verbatim — mapping a shared
+    /// timeline time into a new angle's media time (`mediaTime =
+    /// sharedTime - offset`, seam §3.3 step 4) is the caller's job
+    /// before this call, not this loader's.
+    pub fn load_source_preserving_playhead(&mut self, source: PreviewSource) {
+        let playhead_sec = self.transport.playhead_sec;
+        let playing = self.transport.playing;
+        self.load_source(source);
+        if playing {
+            self.transport.play();
+        }
+        self.transport.seek(playhead_sec);
+    }
+
     pub fn clear_source(&mut self) {
         self.source = None;
         self.texture = None;
@@ -6655,6 +6681,50 @@ mod tests {
         pane.clear_source();
         assert!(!pane.transport.loop_enabled, "clear_source clears loop");
         assert_eq!(pane.transport.loop_range(), None);
+    }
+
+    #[test]
+    fn load_source_preserving_playhead_keeps_position_and_playing() {
+        // T2444: the multicam reload-on-switch seam — `load_source`
+        // alone resets to 0/paused; the preserving variant lands on
+        // the same frame still playing, with the new source loaded
+        // and no loop range carried over.
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource {
+            path: PathBuf::from("cam1.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        pane.transport.seek(7.5);
+        pane.transport.play();
+        assert!(pane.transport.set_loop_in(1.0));
+        pane.load_source_preserving_playhead(PreviewSource {
+            path: PathBuf::from("cam2.mov"),
+            width: 640,
+            height: 360,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        assert_eq!(pane.source_path(), Some(Path::new("cam2.mov")));
+        assert_eq!(pane.transport.playhead_sec, 7.5);
+        assert!(pane.transport.playing);
+        assert!(!pane.transport.loop_enabled, "loop range is not preserved");
+        assert_eq!(pane.transport.loop_range(), None);
+        // Paused stays paused, at the same playhead.
+        pane.transport.pause();
+        pane.load_source_preserving_playhead(PreviewSource::new("cam3.mov", 320, 180));
+        assert_eq!(pane.transport.playhead_sec, 7.5);
+        assert!(!pane.transport.playing);
+        // A playhead past the new duration clamps (seek semantics)
+        // instead of wrapping via `play()`'s end-restart.
+        pane.transport.play();
+        let mut short = PreviewSource::new("cam4.mov", 320, 180);
+        short.duration_sec = 5.0;
+        pane.load_source_preserving_playhead(short);
+        assert_eq!(pane.transport.playhead_sec, 5.0);
+        assert!(pane.transport.playing);
     }
 
     #[test]
