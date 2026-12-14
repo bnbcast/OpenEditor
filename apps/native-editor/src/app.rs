@@ -3063,18 +3063,14 @@ pub struct NativeEditorApp {
     /// owned by the caller per `render_shapes_panel_with_zorder`;
     /// reset on project rebuild.
     shape_selected: Option<usize>,
-    /// T2319 wgpu-surface heal (ui-audit-window-surface): whether the
-    /// one-shot first-frame `InnerSize` nudge (see `update`) has been
+    /// T2319/T2420 wgpu-surface heal (ui-audit-window-surface): whether
+    /// the one-shot equal-size `InnerSize` nudge (see `update`) has been
     /// sent; `false` in `blank`.
     surface_inner_size_sent: bool,
     /// Maximized state seen on the previous frame (T2319), for
     /// detecting a maximized -> restored transition; `false` in
     /// `blank`.
     surface_was_maximized: bool,
-    /// Pending second step of the T2319 two-frame size nudge: the
-    /// pre-nudge inner size (points) to restore on the next frame;
-    /// `None` when no nudge is in flight (`blank` seed).
-    surface_nudge_restore: Option<egui::Vec2>,
 }
 
 impl NativeEditorApp {
@@ -3280,7 +3276,6 @@ impl NativeEditorApp {
             shape_selected: None,
             surface_inner_size_sent: false,
             surface_was_maximized: false,
-            surface_nudge_restore: None,
         }
     }
 
@@ -6725,12 +6720,16 @@ impl NativeEditorApp {
     /// and merely opening the panel must neither write those
     /// defaults onto the model nor dirty the project. (Explicitly
     /// re-picking the default crossfade on a previously unset cut
-    /// is therefore also not written; every other kind/duration
-    /// edit is.) Edits apply via the lib's upsert
+    /// is therefore also not written; every other kind/duration/
+    /// alignment edit is — T2423: the changed quadruple carries
+    /// `cut.alignment`, so a Start/End cut (or a Start→Center change,
+    /// which `previous == cut` already detects) persists via the
+    /// model's `params.alignment` instead of being dropped here.)
+    /// Edits apply via the lib's upsert
     /// `apply_transition_cuts_to_track` on the typed track at
     /// `track` (the same mirror→typed index mapping the panel
     /// label uses), preserving unknown-kind/edge entries and
-    /// existing ids/params. The panel has no remove-cut UI, so
+    /// existing ids/other params. The panel has no remove-cut UI, so
     /// upsert-only is complete for its edits; stale pair entries
     /// for since-deleted clips are left untouched (they no longer
     /// match any consecutive pair). Apply precedes `mark_dirty()`
@@ -6742,7 +6741,12 @@ impl NativeEditorApp {
         before: &std::collections::BTreeMap<usize, crate::transitions::CutTransition>,
         track: Option<usize>,
     ) -> bool {
-        let changed: Vec<(usize, crate::transitions::TransitionKind, f64)> = self
+        let changed: Vec<(
+            usize,
+            crate::transitions::TransitionKind,
+            f64,
+            crate::transitions::TransitionAlignment,
+        )> = self
             .transitions_state
             .cuts
             .iter()
@@ -6751,7 +6755,7 @@ impl NativeEditorApp {
                 // Pure materialization by the render's
                 // `sync_cut_count` (see doc): not an edit.
                 None if *cut == crate::transitions::CutTransition::default() => None,
-                _ => Some((index, cut.kind, cut.duration_sec)),
+                _ => Some((index, cut.kind, cut.duration_sec, cut.alignment)),
             })
             .collect();
         if changed.is_empty() {
@@ -10810,6 +10814,8 @@ impl NativeEditorApp {
             // (`transition_cuts_from_track` inverse of the panel
             // write-back); `transitions_window` reseeds when the
             // panel track changes. Seeding alone never dirties.
+            // T2423: the bridge quadruples carry `params.alignment`,
+            // so reseeding preserves Start/End instead of Center.
             self.transitions_state = f
                 .project
                 .timeline
@@ -14791,9 +14797,9 @@ impl NativeEditorApp {
     }
 }
 
-/// Whether a wgpu-surface heal size nudge is owed this frame (T2319,
-/// `ci-logs/ui-audit-window-surface.md` §4 option A): on the first
-/// frame (`first_frame_done == false`, i.e.
+/// Whether a wgpu-surface heal size nudge is owed this frame
+/// (T2319/T2420, `ci-logs/ui-audit-window-surface.md` §4 option A):
+/// on the first frame (`first_frame_done == false`, i.e.
 /// `surface_inner_size_sent` not yet set) or on a maximized ->
 /// restored transition (`was_max && !now_max`). Entering maximized,
 /// staying maximized, and steady windowed frames owe nothing — the
@@ -14821,32 +14827,36 @@ fn inspector_just_opened(prev_open: bool, now_open: bool) -> bool {
     !prev_open && now_open
 }
 
-/// First step of the T2319 two-frame size nudge (points): the current
-/// inner size grown by 1 pt per axis (≥1 physical px per axis at any
-/// scale factor ≥ 1.0; grown, not shrunk, so no minimum-size clamp
-/// can absorb it).
+/// Target size of the wgpu-surface heal nudge (points): the CURRENT
+/// inner size unchanged (T2420; replaces T2319's +1 pt grow/restore).
 ///
-/// Why not send the current size unchanged? Vendored path for
-/// `ViewportCommand::InnerSize`: `egui_winit::process_viewport_commands`
-/// (`egui-winit-0.29.1 lib.rs:1345`) -> `Window::request_inner_size`
-/// (`winit-0.30.13 windows/window.rs:236`, which calls `set_size`
-/// unconditionally — no equal-size guard; only its maximized-flag
-/// clear is gated on a size change, :243) -> `SetWindowPos`
-/// (`window_state.rs:465`) -> Windows `WM_SIZE` -> `WindowEvent::Resized`
-/// (`event_loop.rs:1397`, also unconditional) -> eframe
-/// `on_window_resized` (`wgpu_integration.rs:769`; glow twin
-/// `glow_integration.rs:767`) -> `Painter::on_window_resized`
+/// Vendored path for `ViewportCommand::InnerSize`:
+/// `egui_winit::process_viewport_commands` (`egui-winit-0.29.1
+/// lib.rs:1345`) -> `Window::request_inner_size` (`winit-0.30.13
+/// windows/window.rs:236`, calls `set_size` unconditionally — no
+/// equal-size guard; only its maximized-flag clear is gated on a size
+/// change, :243) -> `SetWindowPos` (`window_state.rs:465`, also
+/// unconditional) -> Windows `WM_SIZE` -> `WindowEvent::Resized`
+/// (`event_loop.rs:1397`, unconditional) -> eframe `on_window_resized`
+/// (`wgpu_integration.rs:769`) -> `Painter::on_window_resized`
 /// (`egui-wgpu-0.29.1 winit.rs:396`) -> `configure_surface` (:342).
-/// But `WM_SIZE` generation for an identical rect is Windows-internal
-/// (not in the vendored sources) and may be coalesced away (audit §4
-/// caveat) — exactly the stable-window/short-surface case being
-/// healed. A guaranteed real size change traverses every layer, so:
-/// step 1 sends this nudged size, step 2 (next frame,
-/// `surface_nudge_restore`) sends the exact pre-nudge size back; each
-/// step's `Resized` reconfigures the surface, ending at the correct
-/// size after a 1-frame 1 pt flicker. Pure; no I/O.
-fn surface_nudge_size(current: egui::Vec2) -> egui::Vec2 {
-    current + egui::vec2(1.0, 1.0)
+/// Timing: the surface already exists before the first `update()` —
+/// eframe creates it in `resumed` (`init_run_state`
+/// `painter.set_window`, `wgpu_integration.rs:202`, before the app
+/// creator :271) and the per-frame `set_window` is a no-op for
+/// existing surfaces (`egui-wgpu winit.rs:215`), while viewport
+/// commands are applied only after the first paint + show
+/// (`handle_viewport_output` :697, after paint :650 and
+/// `post_rendering` :693) — so a frame-1 equal-size send cannot race
+/// surface creation. T2319's two rapid real resizes (grow, then
+/// restore next frame, both async `SetWindowPos`) left this machine's
+/// DX12/WARP swapchain presenting permanent white (@6bb759f, T2420)
+/// under the default `SkipFrame` surface-error handler, which never
+/// recreates the surface. Equal-size instead degrades to the
+/// pre-T2319 baseline (white strips only) if Windows coalesces the
+/// `WM_SIZE`, rather than poisoning the swapchain. Pure; no I/O.
+fn surface_nudge_target(current: egui::Vec2) -> egui::Vec2 {
+    current
 }
 
 /// Whether a live inner size (points) can be nudged (T2319): finite
@@ -14860,23 +14870,22 @@ fn surface_size_usable(size: egui::Vec2) -> bool {
 
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // T2319: wgpu-surface heal (ui-audit-window-surface §2.2/§4A):
-        // eframe 0.29 configures the swapchain at creation and only
-        // reconfigures on `WindowEvent::Resized` (the per-frame size
-        // recheck is Linux-only); a startup/restore size that lands
-        // without a processed `Resized` (hidden window + monitor
-        // clamp) leaves the surface permanently short (white strips).
-        // Force the event path via the two-frame `InnerSize` nudge
-        // (see `surface_nudge_size`): once on the first frame and once
-        // on a maximized -> restored transition. Viewport info is
-        // refreshed live from the OS window each frame
-        // (`egui_winit::update_viewport_info` reads `inner_size()` /
-        // `is_maximized()`), so `inner_rect` / `maximized` here are
-        // the window's actual current state. The send is deferred
-        // (without consuming the one-shot) while maximized — a size
-        // request must not fight the maximized state — or with no
-        // usable live size; a pending step-2 restore likewise waits
-        // out a maximized frame.
+        // T2319/T2420: wgpu-surface heal (ui-audit-window-surface
+        // §2.2/§4A): eframe 0.29 configures the swapchain at creation
+        // and only reconfigures on `WindowEvent::Resized` (the
+        // per-frame size recheck is Linux-only); a startup/restore
+        // size that lands without a processed `Resized` (hidden
+        // window + monitor clamp) leaves the surface permanently
+        // short (white strips). Force the event path via a one-shot
+        // equal-size `InnerSize` nudge (see `surface_nudge_target`):
+        // once on the first frame and once on a maximized -> restored
+        // transition. Viewport info is refreshed live from the OS
+        // window each frame (`egui_winit::update_viewport_info` reads
+        // `inner_size()` / `is_maximized()`), so `inner_rect` /
+        // `maximized` here are the window's actual current state. The
+        // send is deferred (without consuming the one-shot) while
+        // maximized — a size request must not fight the maximized
+        // state — or with no usable live size.
         {
             let (now_maximized, current_size) = ctx.input(|i| {
                 let viewport = i.viewport();
@@ -14885,31 +14894,18 @@ impl eframe::App for NativeEditorApp {
                     viewport.inner_rect.map(|r| r.size()),
                 )
             });
-            if !now_maximized {
-                if let Some(restore_size) = self.surface_nudge_restore.take() {
-                    // Nudge step 2: back to the exact pre-nudge size;
-                    // this second real size change reconfigures the
-                    // surface at the correct size. (A user resize in
-                    // the one-frame gap is overridden by this restore
-                    // — the accepted cost of the two-frame nudge.)
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore_size));
-                } else if surface_resize_needed(
+            if !now_maximized
+                && surface_resize_needed(
                     self.surface_inner_size_sent,
                     self.surface_was_maximized,
                     now_maximized,
-                ) {
-                    if let Some(size) = current_size.filter(|s| surface_size_usable(*s)) {
-                        // Nudge step 1: grow by 1 pt/axis so the size
-                        // really changes (see `surface_nudge_size`).
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                            surface_nudge_size(size),
-                        ));
-                        self.surface_nudge_restore = Some(size);
-                        self.surface_inner_size_sent = true;
-                        // Guarantee the step-2 frame runs even if the
-                        // app would otherwise idle.
-                        ctx.request_repaint();
-                    }
+                )
+            {
+                if let Some(size) = current_size.filter(|s| surface_size_usable(*s)) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        surface_nudge_target(size),
+                    ));
+                    self.surface_inner_size_sent = true;
                 }
             }
             self.surface_was_maximized = now_maximized;
@@ -19883,7 +19879,12 @@ mod tests {
         // Stored pair transition at cut 0 (wipe, 0.75s).
         crate::transitions::apply_transition_cuts_to_track(
             &mut file.project.timeline.tracks[0],
-            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Center,
+            )],
         );
         app.project_file = Some(file);
         // Seed exactly as rebuild/window seeding does.
@@ -19923,7 +19924,12 @@ mod tests {
         );
         assert_eq!(
             cuts,
-            vec![(0, crate::transitions::TransitionKind::Zoom, 0.5)],
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+                crate::transitions::TransitionAlignment::Center,
+            )],
             "edited cut upserted; materialized cut-1 default not written"
         );
 
@@ -20057,7 +20063,12 @@ mod tests {
         ];
         crate::transitions::apply_transition_cuts_to_track(
             &mut file.project.timeline.tracks[0],
-            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Center,
+            )],
         );
         app.project_file = Some(file);
         let seeded = {
@@ -20094,7 +20105,12 @@ mod tests {
         );
         assert_eq!(
             cuts,
-            vec![(0, crate::transitions::TransitionKind::Flash, 0.3)],
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Flash,
+                0.3,
+                crate::transitions::TransitionAlignment::Center,
+            )],
             "preset upserted; materialized cut-1 default not written"
         );
     }
@@ -20120,7 +20136,12 @@ mod tests {
             vec![clip_with_id("a"), clip_with_id("b")];
         crate::transitions::apply_transition_cuts_to_track(
             &mut file.project.timeline.tracks[0],
-            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Center,
+            )],
         );
         app.project_file = Some(file);
         app.rebuild_from_project();
@@ -20131,6 +20152,190 @@ mod tests {
                 crate::transitions::TransitionKind::Wipe,
                 0.75,
             ))
+        );
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn transitions_writeback_persists_start_alignment_and_center_clears_params() {
+        // T2423 (mirror of the T2303 write-back test above): a panel
+        // cut with alignment Start writes back to the model as
+        // `params.alignment == "start"` (previously dropped at the
+        // app triple conversion); reseeding from the model preserves
+        // Start instead of resetting Center; editing back to Center
+        // removes the key, leaving `params` empty (golden preserved).
+        fn clip_with_id(id: &str) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips = vec![
+            clip_with_id("a"),
+            clip_with_id("b"),
+            clip_with_id("c"),
+        ];
+        // Stored pair transition at cut 0 (wipe, 0.75s, Center).
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Center,
+            )],
+        );
+        app.project_file = Some(file);
+        let seeded = {
+            let f = app.project_file.as_ref().expect("typed project");
+            crate::transitions::seed_transitions_state_from_track_cuts(
+                &crate::transitions::transition_cuts_from_track(
+                    &f.project.timeline.tracks[0],
+                ),
+            )
+        };
+        app.transitions_state = seeded;
+        app.transitions_track = Some(0);
+
+        // Open-panel simulation: snapshot, render materializes the
+        // cut-1 default, user edits cut 0 to Zoom/Start.
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.sync_cut_count(2);
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new_with_alignment(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+                crate::transitions::TransitionAlignment::Start,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "alignment write-back must dirty");
+        let track = &app.project_file.as_ref().expect("typed").project.timeline.tracks[0];
+        assert_eq!(track.transitions.len(), 1, "only the edited cut is written");
+        assert_eq!(
+            track.transitions[0].params.get("alignment"),
+            Some(&serde_json::Value::String("start".to_string())),
+            "Start alignment persisted as params.alignment"
+        );
+        assert_eq!(
+            track.transitions[0].alignment(),
+            crate::transitions::TransitionAlignment::Start
+        );
+        assert_eq!(
+            crate::transitions::transition_cuts_from_track(track),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+                crate::transitions::TransitionAlignment::Start,
+            )]
+        );
+
+        // Reseed (the rebuild/window path) preserves Start.
+        let reseeded = {
+            let f = app.project_file.as_ref().expect("typed project");
+            crate::transitions::seed_transitions_state_from_track_cuts(
+                &crate::transitions::transition_cuts_from_track(
+                    &f.project.timeline.tracks[0],
+                ),
+            )
+        };
+        assert_eq!(
+            reseeded.get(0),
+            Some(crate::transitions::CutTransition::new_with_alignment(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+                crate::transitions::TransitionAlignment::Start,
+            )),
+            "reseed preserves Start, not reset to Center"
+        );
+
+        // Center roundtrip: alignment-only edit back to Center
+        // removes `params.alignment`; params stays empty.
+        app.dirty = false;
+        let before_center = app.transitions_state.cuts.clone();
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before_center, Some(0)));
+        assert!(app.dirty, "Center roundtrip write-back must dirty");
+        let track = &app.project_file.as_ref().expect("typed").project.timeline.tracks[0];
+        assert!(
+            track.transitions[0].params.is_empty(),
+            "Center roundtrip leaves params empty (golden preserved)"
+        );
+        assert_eq!(
+            track.transitions[0].alignment(),
+            crate::transitions::TransitionAlignment::Center
+        );
+        assert_eq!(
+            crate::transitions::transition_cuts_from_track(track),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+                crate::transitions::TransitionAlignment::Center,
+            )]
+        );
+    }
+
+    #[test]
+    fn rebuild_seeds_transitions_state_preserving_start_alignment() {
+        // T2423 (mirror of the T2303 rebuild test above): a stored
+        // Start alignment survives `rebuild_from_project` seeding
+        // into the panel state instead of resetting to Center.
+        fn clip_with_id(id: &str) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips =
+            vec![clip_with_id("a"), clip_with_id("b")];
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(
+                0,
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )],
+        );
+        assert_eq!(
+            file.project.timeline.tracks[0].transitions[0]
+                .params
+                .get("alignment"),
+            Some(&serde_json::Value::String("start".to_string())),
+            "stored model alignment is Start before rebuild"
+        );
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.transitions_track, Some(0));
+        assert_eq!(
+            app.transitions_state.get(0),
+            Some(crate::transitions::CutTransition::new_with_alignment(
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )),
+            "rebuild seed preserves Start, not reset to Center"
         );
         assert!(!app.dirty, "seeding alone must not dirty");
     }
@@ -25224,12 +25429,17 @@ mod tests {
     }
 
     #[test]
-    fn surface_nudge_size_grows_one_point_per_axis() {
+    fn surface_nudge_target_is_equal_size() {
+        // T2420: single-shot equal-size nudge (no +1 pt growth).
         assert_eq!(
-            surface_nudge_size(egui::vec2(1440.0, 864.0)),
-            egui::vec2(1441.0, 865.0)
+            surface_nudge_target(egui::vec2(1440.0, 864.0)),
+            egui::vec2(1440.0, 864.0)
         );
-        assert_eq!(surface_nudge_size(egui::vec2(1.0, 1.0)), egui::vec2(2.0, 2.0));
+        assert_eq!(surface_nudge_target(egui::vec2(1.0, 1.0)), egui::vec2(1.0, 1.0));
+        assert_eq!(
+            surface_nudge_target(egui::vec2(1152.5, 691.25)),
+            egui::vec2(1152.5, 691.25)
+        );
     }
 
     #[test]
@@ -25247,6 +25457,5 @@ mod tests {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.surface_inner_size_sent);
         assert!(!app.surface_was_maximized);
-        assert_eq!(app.surface_nudge_restore, None);
     }
 }

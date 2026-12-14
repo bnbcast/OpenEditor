@@ -145,7 +145,9 @@
 //! [`TransitionsState`] (the state-side counterpart of the T1307 bridge
 //! reads above), and [`seed_transitions_state_from_track_cuts`] /
 //! [`load_track_cuts_into_state`] accept the bridge's
-//! `(usize, TransitionKind, f64)` triples directly.
+//! `(usize, TransitionKind, f64, TransitionAlignment)` quadruples
+//! directly (T2423: alignment threaded through, so seeded cuts keep
+//! their model `params.alignment` instead of resetting to Center).
 //!
 //! Transition pixel rects (T2061): [`transition_pixel_rects`] maps
 //! each stored cut's aligned transition window (centred for
@@ -2899,10 +2901,10 @@ pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) 
 // address any other track.
 
 /// Apply indexed transition cuts to `track`: for each
-/// `(clip_index, kind, duration_sec)`, upsert the pair transition at
-/// cut `clip_index` (between `track.clips[clip_index]` and the
-/// following clip) in `track.transitions`, and return how many cut
-/// entries were applied.
+/// `(clip_index, kind, duration_sec, alignment)`, upsert the pair
+/// transition at cut `clip_index` (between `track.clips[clip_index]`
+/// and the following clip) in `track.transitions`, and return how
+/// many cut entries were applied.
 ///
 /// This adapts the per-clip-field apply to the real storage: neither
 /// `model::Clip` nor `model::Timeline` carries transition fields/vec
@@ -2912,6 +2914,11 @@ pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) 
 /// into `transition_type`, `duration` clamped per-kind via
 /// [`clamp_duration_for`]: finite values land in the kind's own
 /// `[min, max]`, non-finite values fall back to the kind's default).
+/// `alignment` (T2423) is written via
+/// [`model::Transition::set_alignment`] — the same `params.alignment`
+/// write [`CutTransition::to_model`] does — so Start/End land in
+/// `params` and Center removes the key (absent is the web-canonical
+/// Center spelling, keeping empty `params` empty).
 ///
 /// Out-of-bounds entries are skipped and not counted: `clip_index`
 /// must have a following clip (the last clip, any larger index, and
@@ -2921,14 +2928,17 @@ pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) 
 /// Upsert, not replace-all (contrast [`apply_transitions_to_track`]):
 /// if a pair transition (no `edge`, `clipAId`/`clipBId` matching)
 /// already exists, the first such entry is updated in place — its
-/// `id`, `params` and `extra` are preserved — otherwise a new entry
+/// `id`, other `params` entries and `extra` are preserved, and its
+/// `params.alignment` is set from the quadruple (explicit panel
+/// state, seeded truthfully — T2423) — otherwise a new entry
 /// is pushed with the deterministic id `"transition-{clip_index}"`
 /// (the same shape [`TransitionsState::to_models`] writes) and empty
-/// `params`/`extra`. Every other entry — other cuts, unknown-kind
-/// entries, and explicit edge (`"in"`/`"out"`) transitions, which a
-/// pair entry outranks in [`transition_for_pair`] — is left
-/// untouched; only `track.transitions` is mutated, `track.clips` is
-/// only read (for ids, in stored order).
+/// `params`/`extra` (plus `params.alignment` for Start/End). Every
+/// other entry — other cuts, unknown-kind entries, and explicit edge
+/// (`"in"`/`"out"`) transitions, which a pair entry outranks in
+/// [`transition_for_pair`] — is left untouched; only
+/// `track.transitions` is mutated, `track.clips` is only read (for
+/// ids, in stored order).
 ///
 /// Duplicate entries for one cut are applied in slice order (last
 /// wins) and each counts toward the returned total. An empty `cuts`
@@ -2936,10 +2946,10 @@ pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) 
 /// replace-all, which would clear the track).
 pub fn apply_transition_cuts_to_track(
     track: &mut model::Track,
-    cuts: &[(usize, TransitionKind, f64)],
+    cuts: &[(usize, TransitionKind, f64, TransitionAlignment)],
 ) -> usize {
     let mut applied = 0;
-    for &(clip_index, kind, duration_sec) in cuts {
+    for &(clip_index, kind, duration_sec, alignment) in cuts {
         let Some(next_index) = clip_index.checked_add(1) else {
             continue;
         };
@@ -2964,17 +2974,24 @@ pub fn apply_transition_cuts_to_track(
                 let existing = &mut track.transitions[position];
                 existing.transition_type = kind.as_str().to_string();
                 existing.duration = duration;
+                // T2423: explicit alignment writes `params.alignment`
+                // (Center removes the key); other params preserved.
+                existing.set_alignment(alignment);
             }
-            None => track.transitions.push(model::Transition {
-                id: format!("transition-{clip_index}"),
-                clip_a_id,
-                clip_b_id: Some(clip_b_id),
-                edge: None,
-                transition_type: kind.as_str().to_string(),
-                duration,
-                params: BTreeMap::new(),
-                extra: BTreeMap::new(),
-            }),
+            None => {
+                let mut created = model::Transition {
+                    id: format!("transition-{clip_index}"),
+                    clip_a_id,
+                    clip_b_id: Some(clip_b_id),
+                    edge: None,
+                    transition_type: kind.as_str().to_string(),
+                    duration,
+                    params: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                };
+                created.set_alignment(alignment);
+                track.transitions.push(created);
+            }
         }
         applied += 1;
     }
@@ -2982,9 +2999,12 @@ pub fn apply_transition_cuts_to_track(
 }
 
 /// Read a track's indexed transition cuts back: one
-/// `(clip_index, kind, duration_sec)` per cut with a known-kind pair
-/// transition, in ascending cut-index order. Pure read — `track` is
-/// not mutated.
+/// `(clip_index, kind, duration_sec, alignment)` per cut with a
+/// known-kind pair transition, in ascending cut-index order. Pure
+/// read — `track` is not mutated. `alignment` is read from
+/// `params.alignment` via [`model::Transition::alignment`] (T2423;
+/// absent/unknown -> Center, the web default — the same read
+/// [`CutTransition::from_model`] does).
 ///
 /// This is the inverse of [`apply_transition_cuts_to_track`]: for
 /// each consecutive clip pair (in stored order) the first pair entry
@@ -3004,7 +3024,7 @@ pub fn apply_transition_cuts_to_track(
 /// reported clamped.
 pub fn transition_cuts_from_track(
     track: &model::Track,
-) -> Vec<(usize, TransitionKind, f64)> {
+) -> Vec<(usize, TransitionKind, f64, TransitionAlignment)> {
     let mut cuts = Vec::new();
     for (clip_index, pair) in track.clips.windows(2).enumerate() {
         if pair[0].id.is_empty() || pair[1].id.is_empty() {
@@ -3024,6 +3044,7 @@ pub fn transition_cuts_from_track(
                     clip_index,
                     kind,
                     clamp_duration_for(kind, transition.duration),
+                    transition.alignment(),
                 ))
             });
         if let Some(cut) = cut {
@@ -3043,7 +3064,7 @@ pub fn transition_cuts_from_track(
 /// [`apply_transition_cuts_to_track`] when a specific track is meant.
 pub fn apply_transition_cuts_to_timeline(
     timeline: &mut model::Timeline,
-    cuts: &[(usize, TransitionKind, f64)],
+    cuts: &[(usize, TransitionKind, f64, TransitionAlignment)],
 ) -> usize {
     match timeline.tracks.first_mut() {
         Some(track) => apply_transition_cuts_to_track(track, cuts),
@@ -3057,7 +3078,7 @@ pub fn apply_transition_cuts_to_timeline(
 /// no tracks. Pure read.
 pub fn transition_cuts_from_timeline(
     timeline: &model::Timeline,
-) -> Vec<(usize, TransitionKind, f64)> {
+) -> Vec<(usize, TransitionKind, f64, TransitionAlignment)> {
     match timeline.tracks.first() {
         Some(track) => transition_cuts_from_track(track),
         None => Vec::new(),
@@ -3085,7 +3106,8 @@ pub fn transition_cuts_from_timeline(
 /// This is the state-side counterpart of the T1307 bridge reads: feed
 /// it [`transition_cuts_from_track`]'s output converted to
 /// [`CutTransition`]s, or use [`seed_transitions_state_from_track_cuts`]
-/// to seed straight from those `(usize, TransitionKind, f64)` triples.
+/// to seed straight from those
+/// `(usize, TransitionKind, f64, TransitionAlignment)` quadruples.
 pub fn seed_transitions_state(cuts: &[(usize, CutTransition)]) -> TransitionsState {
     let mut state = TransitionsState::default();
     load_cuts_into_state(&mut state, cuts);
@@ -3116,15 +3138,18 @@ pub fn load_cuts_into_state(state: &mut TransitionsState, cuts: &[(usize, CutTra
 /// [`seed_transitions_state`] for the T1307 bridge's own cut shape
 /// (T1984): seed straight from [`transition_cuts_from_track`] /
 /// [`transition_cuts_from_timeline`] output,
-/// `&[(cut_index, kind, duration_sec)]`, with no caller-side
-/// conversion. Each triple becomes a [`CutTransition`] whose duration
-/// is normalised per-kind via [`clamp_duration_for`] (exactly the
-/// normalisation the bridge reads already apply), so a track written
-/// by [`apply_transition_cuts_to_track`] round-trips into the state
+/// `&[(cut_index, kind, duration_sec, alignment)]`, with no
+/// caller-side conversion. Each quadruple becomes a
+/// [`CutTransition`] whose duration is normalised per-kind via
+/// [`clamp_duration_for`] (exactly the normalisation the bridge
+/// reads already apply) and whose `alignment` is carried through
+/// (T2423 — seeded from the model's `params.alignment`, never reset
+/// to Center), so a track written by
+/// [`apply_transition_cuts_to_track`] round-trips into the state
 /// unchanged. Selection and duplicate handling match
 /// [`seed_transitions_state`]: first (smallest) key, or `0` when empty.
 pub fn seed_transitions_state_from_track_cuts(
-    cuts: &[(usize, TransitionKind, f64)],
+    cuts: &[(usize, TransitionKind, f64, TransitionAlignment)],
 ) -> TransitionsState {
     let mut state = TransitionsState::default();
     load_track_cuts_into_state(&mut state, cuts);
@@ -3133,27 +3158,26 @@ pub fn seed_transitions_state_from_track_cuts(
 
 /// [`load_cuts_into_state`] for the T1307 bridge's own cut shape
 /// (T1984): replace `state`'s cuts map from
-/// `&[(cut_index, kind, duration_sec)]` — e.g. the output of
-/// [`transition_cuts_from_track`] / [`transition_cuts_from_timeline`] —
-/// converting each triple with a per-kind [`clamp_duration_for`]
-/// normalisation (see [`seed_transitions_state_from_track_cuts`]).
+/// `&[(cut_index, kind, duration_sec, alignment)]` — e.g. the output
+/// of [`transition_cuts_from_track`] / [`transition_cuts_from_timeline`]
+/// — converting each quadruple with a per-kind [`clamp_duration_for`]
+/// normalisation and carrying `alignment` onto the seeded cut
+/// (T2423; see [`seed_transitions_state_from_track_cuts`]).
 /// Replace-all, selection-preservation (else first key, else `0`) and
 /// last-wins duplicates are exactly as in [`load_cuts_into_state`].
 pub fn load_track_cuts_into_state(
     state: &mut TransitionsState,
-    cuts: &[(usize, TransitionKind, f64)],
+    cuts: &[(usize, TransitionKind, f64, TransitionAlignment)],
 ) {
     let converted: Vec<(usize, CutTransition)> = cuts
         .iter()
-        .map(|&(index, kind, duration_sec)| {
+        .map(|&(index, kind, duration_sec, alignment)| {
             (
                 index,
                 CutTransition {
                     kind,
                     duration_sec: clamp_duration_for(kind, duration_sec),
-                    // The (index, kind, duration) triples carry no
-                    // alignment (T2413): seeded cuts read Center.
-                    alignment: TransitionAlignment::Center,
+                    alignment,
                 },
             )
         })
@@ -6148,13 +6172,15 @@ mod tests {
     fn apply_transition_cuts_to_track_roundtrips_via_from_track() {
         let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
         let cuts = vec![
-            (0, TransitionKind::Wipe, 0.75),
-            (1, TransitionKind::Crossfade, 1.0),
+            (0, TransitionKind::Wipe, 0.75, TransitionAlignment::Start),
+            (1, TransitionKind::Crossfade, 1.0, TransitionAlignment::Center),
         ];
         assert_eq!(apply_transition_cuts_to_track(&mut track, &cuts), 2);
 
         // Written as pair transitions on clips i / i + 1: wire kind,
-        // clamped duration, deterministic id, no edge.
+        // clamped duration, deterministic id, no edge. T2423:
+        // Start lands in `params.alignment`; Center leaves `params`
+        // empty (the pre-T2413 golden spelling).
         assert_eq!(track.transitions.len(), 2);
         assert_eq!(track.transitions[0].id, "transition-0");
         assert_eq!(track.transitions[0].clip_a_id, "a");
@@ -6166,6 +6192,17 @@ mod tests {
         assert_eq!(track.transitions[1].clip_b_id.as_deref(), Some("c"));
         assert_eq!(track.transitions[1].transition_type, "crossfade");
         assert_eq!(track.transitions[1].duration, 1.0);
+        assert_eq!(
+            track.transitions[0].params.get("alignment"),
+            Some(&serde_json::Value::String("start".to_string())),
+            "Start alignment persisted as params.alignment (T2423)"
+        );
+        assert_eq!(track.transitions[0].alignment(), TransitionAlignment::Start);
+        assert!(
+            track.transitions[1].params.is_empty(),
+            "Center roundtrip leaves params empty (golden preserved)"
+        );
+        assert_eq!(track.transitions[1].alignment(), TransitionAlignment::Center);
 
         assert_eq!(transition_cuts_from_track(&track), cuts);
     }
@@ -6179,17 +6216,17 @@ mod tests {
         let applied = apply_transition_cuts_to_track(
             &mut track,
             &[
-                (0, TransitionKind::Wipe, 0.5),
-                (1, TransitionKind::Zoom, 0.5),
-                (99, TransitionKind::Glitch, 0.5),
-                (usize::MAX, TransitionKind::Flash, 0.5),
+                (0, TransitionKind::Wipe, 0.5, TransitionAlignment::Center),
+                (1, TransitionKind::Zoom, 0.5, TransitionAlignment::Center),
+                (99, TransitionKind::Glitch, 0.5, TransitionAlignment::Center),
+                (usize::MAX, TransitionKind::Flash, 0.5, TransitionAlignment::Center),
             ],
         );
         assert_eq!(applied, 1);
         assert_eq!(track.transitions.len(), 1);
         assert_eq!(
             transition_cuts_from_track(&track),
-            vec![(0, TransitionKind::Wipe, 0.5)]
+            vec![(0, TransitionKind::Wipe, 0.5, TransitionAlignment::Center)]
         );
 
         // Single-clip and empty tracks have no cuts at all.
@@ -6197,7 +6234,7 @@ mod tests {
         assert_eq!(
             apply_transition_cuts_to_track(
                 &mut single,
-                &[(0, TransitionKind::Wipe, 0.5)]
+                &[(0, TransitionKind::Wipe, 0.5, TransitionAlignment::Center)]
             ),
             0
         );
@@ -6206,7 +6243,7 @@ mod tests {
         assert_eq!(
             apply_transition_cuts_to_track(
                 &mut no_clips,
-                &[(0, TransitionKind::Wipe, 0.5)]
+                &[(0, TransitionKind::Wipe, 0.5, TransitionAlignment::Center)]
             ),
             0
         );
@@ -6221,8 +6258,8 @@ mod tests {
             apply_transition_cuts_to_track(
                 &mut track,
                 &[
-                    (0, TransitionKind::Flash, 99.0),
-                    (1, TransitionKind::Flash, 0.0),
+                    (0, TransitionKind::Flash, 99.0, TransitionAlignment::Center),
+                    (1, TransitionKind::Flash, 0.0, TransitionAlignment::Center),
                 ],
             ),
             2
@@ -6232,7 +6269,10 @@ mod tests {
         assert_eq!(track.transitions[1].duration, 0.1, "clamped to Flash min");
         assert_eq!(
             transition_cuts_from_track(&track),
-            vec![(0, TransitionKind::Flash, 1.0), (1, TransitionKind::Flash, 0.1)]
+            vec![
+                (0, TransitionKind::Flash, 1.0, TransitionAlignment::Center),
+                (1, TransitionKind::Flash, 0.1, TransitionAlignment::Center),
+            ]
         );
 
         // Non-finite falls back to the kind's own default (0.3 for
@@ -6240,7 +6280,7 @@ mod tests {
         assert_eq!(
             apply_transition_cuts_to_track(
                 &mut track,
-                &[(0, TransitionKind::Flash, f64::NAN)]
+                &[(0, TransitionKind::Flash, f64::NAN, TransitionAlignment::Center)]
             ),
             1
         );
@@ -6264,12 +6304,15 @@ mod tests {
             ],
         );
 
-        // Upsert cut 0: kind/duration change in place; id, params and
-        // the unrelated edge entry survive (unlike T986 replace-all).
+        // Upsert cut 0: kind/duration change in place; id, other
+        // params and the unrelated edge entry survive (unlike T986
+        // replace-all). T2423: the quadruple's alignment is explicit
+        // panel state — Start writes `params.alignment` alongside the
+        // preserved `direction`, a later Center upsert removes it.
         assert_eq!(
             apply_transition_cuts_to_track(
                 &mut track,
-                &[(0, TransitionKind::Wipe, 0.75)],
+                &[(0, TransitionKind::Wipe, 0.75, TransitionAlignment::Start)],
             ),
             1
         );
@@ -6281,7 +6324,30 @@ mod tests {
             track.transitions[0].params.get("direction"),
             Some(&serde_json::Value::String("left".to_string()))
         );
+        assert_eq!(
+            track.transitions[0].params.get("alignment"),
+            Some(&serde_json::Value::String("start".to_string())),
+            "Start upsert writes params.alignment, preserving other params"
+        );
         assert_eq!(track.transitions[1].id, "edge-c");
+
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut track,
+                &[(0, TransitionKind::Wipe, 0.75, TransitionAlignment::Center)],
+            ),
+            1
+        );
+        assert_eq!(
+            track.transitions[0].alignment(),
+            TransitionAlignment::Center,
+            "Center upsert removes params.alignment"
+        );
+        assert_eq!(
+            track.transitions[0].params.get("direction"),
+            Some(&serde_json::Value::String("left".to_string())),
+            "other params still preserved after Center upsert"
+        );
 
         // Empty cuts change nothing (no replace-all clearing).
         assert_eq!(apply_transition_cuts_to_track(&mut track, &[]), 0);
@@ -6290,13 +6356,18 @@ mod tests {
 
     #[test]
     fn transition_cuts_from_track_skips_unknown_wire_and_edge_entries() {
+        // T2423: the known cut-0 entry carries `params.alignment`
+        // "end", which the read-back must surface (not reset Center);
+        // the cut-1 entry has no key and reads Center.
+        let mut good = model_transition("good", "a", Some("b"), None, "zoom", 0.5);
+        good.set_alignment(TransitionAlignment::End);
         let track = track_with_clip_ids(
             &["a", "b", "c"],
             vec![
                 // Unknown wire ("dissolve" is not a core type): skipped,
                 // not coerced, and not blocking the known entry below.
                 model_transition("bad", "a", Some("b"), None, "dissolve", 1.0),
-                model_transition("good", "a", Some("b"), None, "zoom", 0.5),
+                good,
                 model_transition("pair-bc", "b", Some("c"), None, "crossfade", 1.0),
                 // Edge entry: not a pair cut, ignored here.
                 model_transition("edge-c", "c", None, Some("out"), "wipe", 1.25),
@@ -6305,8 +6376,8 @@ mod tests {
         assert_eq!(
             transition_cuts_from_track(&track),
             vec![
-                (0, TransitionKind::Zoom, 0.5),
-                (1, TransitionKind::Crossfade, 1.0),
+                (0, TransitionKind::Zoom, 0.5, TransitionAlignment::End),
+                (1, TransitionKind::Crossfade, 1.0, TransitionAlignment::Center),
             ]
         );
     }
@@ -6318,7 +6389,7 @@ mod tests {
         assert_eq!(
             apply_transition_cuts_to_timeline(
                 &mut empty,
-                &[(0, TransitionKind::Wipe, 0.75)],
+                &[(0, TransitionKind::Wipe, 0.75, TransitionAlignment::Center)],
             ),
             0
         );
@@ -6333,7 +6404,7 @@ mod tests {
         assert_eq!(
             apply_transition_cuts_to_timeline(
                 &mut timeline,
-                &[(0, TransitionKind::Wipe, 0.75)],
+                &[(0, TransitionKind::Wipe, 0.75, TransitionAlignment::Center)],
             ),
             1
         );
@@ -6341,7 +6412,7 @@ mod tests {
         assert!(timeline.tracks[1].transitions.is_empty());
         assert_eq!(
             transition_cuts_from_timeline(&timeline),
-            vec![(0, TransitionKind::Wipe, 0.75)]
+            vec![(0, TransitionKind::Wipe, 0.75, TransitionAlignment::Center)]
         );
     }
 
@@ -6459,33 +6530,43 @@ mod tests {
     }
 
     #[test]
-    fn track_cut_seed_and_load_roundtrip_the_bridge_triples() {
-        // Write a track through the T1307 bridge, read its triples
-        // back, and seed straight from them: per-kind clamping from
-        // the bridge (Flash 99s -> its 1s max) survives seeding,
-        // which a plain CutTransition::new conversion would not.
+    fn track_cut_seed_and_load_roundtrip_the_bridge_quadruples() {
+        // Write a track through the T1307 bridge, read its
+        // quadruples back, and seed straight from them: per-kind
+        // clamping from the bridge (Flash 99s -> its 1s max) survives
+        // seeding, which a plain CutTransition::new conversion would
+        // not, and alignment survives too (T2423: Start on cut 0 is
+        // seeded as Start, not reset to Center).
         let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
         assert_eq!(
             apply_transition_cuts_to_track(
                 &mut track,
-                &[(0, TransitionKind::Wipe, 0.75), (1, TransitionKind::Flash, 99.0)],
+                &[
+                    (0, TransitionKind::Wipe, 0.75, TransitionAlignment::Start),
+                    (1, TransitionKind::Flash, 99.0, TransitionAlignment::Center),
+                ],
             ),
             2
         );
-        let triples = transition_cuts_from_track(&track);
+        let quadruples = transition_cuts_from_track(&track);
         assert_eq!(
-            triples,
+            quadruples,
             vec![
-                (0, TransitionKind::Wipe, 0.75),
-                (1, TransitionKind::Flash, 1.0),
+                (0, TransitionKind::Wipe, 0.75, TransitionAlignment::Start),
+                (1, TransitionKind::Flash, 1.0, TransitionAlignment::Center),
             ]
         );
 
-        let state = seed_transitions_state_from_track_cuts(&triples);
+        let state = seed_transitions_state_from_track_cuts(&quadruples);
         assert_eq!(state.len(), 2);
         assert_eq!(
             state.get(0),
-            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+            Some(CutTransition::new_with_alignment(
+                TransitionKind::Wipe,
+                0.75,
+                TransitionAlignment::Start,
+            )),
+            "seeded alignment is the model's Start, not Center (T2423)"
         );
         assert_eq!(
             state.get(1),
@@ -6508,7 +6589,10 @@ mod tests {
         loaded.selected_cut = 5;
         load_track_cuts_into_state(
             &mut loaded,
-            &[(1, TransitionKind::Flash, f64::NAN), (0, TransitionKind::Wipe, 0.75)],
+            &[
+                (1, TransitionKind::Flash, f64::NAN, TransitionAlignment::End),
+                (0, TransitionKind::Wipe, 0.75, TransitionAlignment::Center),
+            ],
         );
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.get(5), None, "replaced, not merged");
@@ -6517,9 +6601,9 @@ mod tests {
             Some(CutTransition {
                 kind: TransitionKind::Flash,
                 duration_sec: 0.3,
-                alignment: TransitionAlignment::Center,
+                alignment: TransitionAlignment::End,
             }),
-            "Flash default on non-finite input"
+            "Flash default on non-finite input; End alignment carried (T2423)"
         );
         assert_eq!(loaded.selected_cut, 0, "first key of the new map");
 
