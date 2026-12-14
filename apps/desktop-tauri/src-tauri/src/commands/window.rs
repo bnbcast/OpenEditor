@@ -103,7 +103,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
@@ -142,20 +142,22 @@ type PendingMap = Mutex<HashMap<String, oneshot::Sender<bool>>>;
 /// `ipcMain.on(lifecycleUnsavedReply)` filtered to the closing window's
 /// `webContents` (the Tauri reply commands authenticate via the injected
 /// calling `WebviewWindow` instead).
-static UNSAVED_PENDING: PendingMap = Mutex::new(HashMap::new());
+static UNSAVED_PENDING: LazyLock<PendingMap> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Awaits `lifecycle_flush_reply` for a window (Electron: `lifecycleFlushed`).
-static FLUSH_PENDING: PendingMap = Mutex::new(HashMap::new());
+static FLUSH_PENDING: LazyLock<PendingMap> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Windows that passed the guard and may close freely (Electron: the
 /// `forceClose` WeakSet). Keyed by label because Tauri has no per-window
 /// object identity to key a WeakSet on; entries are removed again in
 /// `finalize_close` before `destroy()`, so a later window reusing the label
 /// (e.g. a recreated `main`) is guarded normally.
-static FORCE_CLOSE_LABELS: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+static FORCE_CLOSE_LABELS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 /// Windows whose guard is currently running (Electron: the `handling`
 /// WeakSet), so duplicate close requests (impatient double-click) are ignored.
 /// `HandlingGuard` removes the entry on every exit path, including panics.
-static HANDLING_LABELS: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+static HANDLING_LABELS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 /// True once an app-wide quit has been requested (Electron: `quitting`, set
 /// via `markQuitting()` from `before-quit`). The integrator's
 /// `ExitRequested` handler consults it to let a confirmed quit proceed and
@@ -178,7 +180,7 @@ fn err_string<E: std::fmt::Display>(error: E) -> String {
 /// calling `api.prevent_close()`/`api.prevent_exit()`.
 #[allow(dead_code)]
 pub fn is_force_close(label: &str) -> bool {
-    lock(&FORCE_CLOSE_LABELS).contains(label)
+    lock(&*FORCE_CLOSE_LABELS).contains(label)
 }
 
 /// Mark an app-wide quit in progress. Call from the integrator's
@@ -208,7 +210,7 @@ struct HandlingGuard(String);
 
 impl Drop for HandlingGuard {
     fn drop(&mut self) {
-        lock(&HANDLING_LABELS).remove(&self.0);
+        lock(&*HANDLING_LABELS).remove(&self.0);
     }
 }
 
@@ -344,9 +346,9 @@ async fn show_could_not_save_dialog(app: AppHandle) {
 /// afresh.
 fn finalize_close(window: &WebviewWindow) {
     let label = window.label().to_string();
-    lock(&FORCE_CLOSE_LABELS).insert(label.clone());
+    lock(&*FORCE_CLOSE_LABELS).insert(label.clone());
     let _ = window.emit(EVENT_ABOUT_TO_QUIT, ());
-    lock(&FORCE_CLOSE_LABELS).remove(&label);
+    lock(&*FORCE_CLOSE_LABELS).remove(&label);
     // Flush debounced window-state BEFORE destroy (T284 gap 1): the
     // final-exit flush in `lib.rs` runs only after this destroy (on the
     // re-fired `ExitRequested`), when `main` no longer exists and
@@ -384,7 +386,7 @@ pub async fn handle_close_requested(window: WebviewWindow) {
         let _ = window.destroy();
         return;
     }
-    if !lock(&HANDLING_LABELS).insert(label.clone()) {
+    if !lock(&*HANDLING_LABELS).insert(label.clone()) {
         return; // guard already running for this window — ignore the duplicate
     }
     let _handling = HandlingGuard(label);
@@ -392,7 +394,7 @@ pub async fn handle_close_requested(window: WebviewWindow) {
     let dirty_reply = request_from_renderer(
         &window,
         EVENT_QUERY_UNSAVED,
-        &UNSAVED_PENDING,
+        &*UNSAVED_PENDING,
         UNSAVED_QUERY_TIMEOUT_MS,
     )
     .await;
@@ -413,7 +415,7 @@ pub async fn handle_close_requested(window: WebviewWindow) {
             let flush_reply = request_from_renderer(
                 &window,
                 EVENT_FLUSH_BEFORE_CLOSE,
-                &FLUSH_PENDING,
+                &*FLUSH_PENDING,
                 FLUSH_TIMEOUT_MS,
             )
             .await;
@@ -528,7 +530,7 @@ pub fn lifecycle_reply(
     dirty: bool,
 ) -> bool {
     let label = authoritative_label(&window, window_label.as_deref());
-    resolve_pending(&UNSAVED_PENDING, &label, dirty)
+    resolve_pending(&*UNSAVED_PENDING, &label, dirty)
 }
 
 /// Answer the `openreel:flush-before-close` question: `ok = true` only if
@@ -542,7 +544,7 @@ pub fn lifecycle_flush_reply(
     ok: bool,
 ) -> bool {
     let label = authoritative_label(&window, window_label.as_deref());
-    resolve_pending(&FLUSH_PENDING, &label, ok)
+    resolve_pending(&*FLUSH_PENDING, &label, ok)
 }
 
 /// The calling window's own label, with the JS-supplied label as a

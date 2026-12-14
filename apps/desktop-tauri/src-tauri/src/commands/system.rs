@@ -278,7 +278,11 @@ pub struct CloudFetchOptions {
 /// Arguments are accepted in both shapes the shim may send — flattened
 /// (`{ service, path, method?, headers?, body?, baseUrl? }`) or nested
 /// (`{ service, path, options: { … } }`) — and ignored either way.
-#[tauri::command]
+///
+/// Deliberately NOT a Tauri command: the invocable `cloud_fetch`
+/// is the functional `commands::cloud::cloud_fetch` (T401/E0428 —
+/// duplicate command name); this stub stays unregistered dead code.
+#[allow(dead_code)]
 pub fn cloud_fetch(
     service: String,
     path: String,

@@ -607,7 +607,7 @@ pub fn segment_spawn(
         let session_id = session_id.clone();
         Arc::new(move |text: &str| {
             let _ = app.emit(
-                format!("segment://{session_id}/{segment_index}/stderr"),
+                &format!("segment://{session_id}/{segment_index}/stderr"),
                 SegmentStderrPayload {
                     session_id: session_id.clone(),
                     segment_index,
@@ -650,7 +650,7 @@ pub fn segment_spawn(
             .unwrap_or(false)
             && !cancelled;
         let _ = waiter_app.emit(
-            format!(
+            &format!(
                 "segment://{}/{segment_index}/exit",
                 waiter_key.0
             ),

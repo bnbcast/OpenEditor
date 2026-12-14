@@ -545,7 +545,7 @@ fn validate_param(raw: &Value, index: usize, errors: &mut Vec<String>) -> Option
         errors.push(format!("{at}: {param_type} parameters cannot be keyframed"));
     }
     if let Some(keyframable) = obj.get("keyframable") {
-        if !keyframable.is_bool() {
+        if !matches!(keyframable, Value::Bool(_)) {
             errors.push(format!("{at}.keyframable must be a boolean"));
         }
     }
@@ -679,7 +679,7 @@ fn validate_manifest(raw: &Value) -> Result<ManifestInfo, Vec<String>> {
     }
 
     if let Some(time_driven) = obj.get("timeDriven") {
-        if !time_driven.is_bool() {
+        if !matches!(time_driven, Value::Bool(_)) {
             errors.push("timeDriven must be a boolean".to_string());
         }
     }

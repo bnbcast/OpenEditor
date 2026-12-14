@@ -431,7 +431,7 @@ fn build_url(base: &str, path: &str) -> Result<reqwest::Url, String> {
         .map_err(|e| format!("invalid cloud request URL: {e}"))?;
     if url.scheme() != base_url.scheme()
         || url.host_str() != base_url.host_str()
-        || url.port_or_known_port() != base_url.port_or_known_port()
+        || url.port_or_known_default() != base_url.port_or_known_default()
     {
         return Err("cloud path escapes the configured service origin".to_string());
     }

@@ -301,7 +301,7 @@ async fn collect_sidecar(
         .sidecar("ffmpeg")
         .map_err(|e| CollectFail::Spawn(e.to_string()))?;
     for arg in args {
-        cmd.arg(arg.as_str());
+        cmd = cmd.arg(arg.as_str());
     }
     let (mut rx, mut child) = cmd.spawn().map_err(|e| CollectFail::Spawn(e.to_string()))?;
 
@@ -437,7 +437,7 @@ impl ChildHandle {
     fn kill(self) -> Result<(), String> {
         match self {
             // `kill()` consumes (or &mut-borrows) the child and waits for it.
-            ChildHandle::Sidecar(mut child) => child.kill().map_err(|e| e.to_string()),
+            ChildHandle::Sidecar(child) => child.kill().map_err(|e| e.to_string()),
             ChildHandle::Std(child) => {
                 let mut guard = child.lock().map_err(|e| e.to_string())?;
                 guard.kill().map_err(|e| e.to_string())
@@ -489,7 +489,7 @@ fn spawn_sidecar_export(
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?;
     for arg in args {
-        cmd.arg(arg.as_str());
+        cmd = cmd.arg(arg.as_str());
     }
     let (mut rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
 
@@ -508,21 +508,21 @@ fn spawn_sidecar_export(
                 CommandEvent::Stdout(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
                     let _ = app.emit(
-                        format!("ffmpeg://{job_id}/stdout"),
+                        &format!("ffmpeg://{job_id}/stdout"),
                         line.trim_end_matches(&['\n', '\r'][..]).to_string(),
                     );
                 }
                 CommandEvent::Stderr(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
                     let _ = app.emit(
-                        format!("ffmpeg://{job_id}/stderr"),
+                        &format!("ffmpeg://{job_id}/stderr"),
                         line.trim_end_matches(&['\n', '\r'][..]).to_string(),
                     );
                 }
                 CommandEvent::Terminated(payload) => {
                     terminated = true;
                     remove_job(&jobs, &job_id);
-                    let _ = app.emit(format!("ffmpeg://{job_id}/exit"), payload.code);
+                    let _ = app.emit(&format!("ffmpeg://{job_id}/exit"), payload.code);
                     break;
                 }
                 _other => {}
@@ -530,7 +530,7 @@ fn spawn_sidecar_export(
         }
         if !terminated {
             remove_job(&jobs, &job_id);
-            let _ = app.emit(format!("ffmpeg://{job_id}/exit"), None::<i32>);
+            let _ = app.emit(&format!("ffmpeg://{job_id}/exit"), None::<i32>);
         }
     });
     Ok(())
@@ -588,7 +588,7 @@ fn spawn_std_export(
         }
         remove_job(&jobs_wait, &job_id_wait);
         let _ = app_wait.emit(
-            format!("ffmpeg://{job_id_wait}/exit"),
+            &format!("ffmpeg://{job_id_wait}/exit"),
             exited.unwrap_or(None),
         );
     });
@@ -611,7 +611,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let _ = app.emit(
-                        format!("ffmpeg://{job_id}/{kind}"),
+                        &format!("ffmpeg://{job_id}/{kind}"),
                         line.trim_end_matches(&['\n', '\r'][..]).to_string(),
                     );
                 }

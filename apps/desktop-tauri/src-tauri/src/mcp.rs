@@ -5,8 +5,8 @@
 //! mod mcp;
 //! // inside the single generate_handler![...] in lib.rs:
 //! tauri::generate_handler![mcp::mcp_ready, mcp::mcp_respond, mcp::mcp_get_status, mcp::mcp_rotate_token]
-//! // in setup():
-//! let (port, token) = mcp::start_mcp_server(app_handle);
+//! // in setup() (None = bind/local_addr failed, already logged; continue without MCP):
+//! let _ = mcp::start_mcp_server(app_handle);
 //! // on shutdown / before exit:
 //! mcp::stop_mcp_server();
 //! ```
@@ -259,26 +259,37 @@ fn remove_endpoint_file() {
 // ---------------------------------------------------------------------------
 
 /// Bind `127.0.0.1:0`, publish the endpoint file, and spawn the accept
-/// thread. Returns `(port, token)`; calling again while running returns the
-/// existing `(port, token)` (Electron `startMcpServer` early-return).
-/// Panics only if the loopback bind itself fails.
-pub fn start_mcp_server(app: AppHandle) -> (u16, String) {
+/// thread. Returns `Some((port, token))`; calling again while running
+/// returns the existing `(port, token)` (Electron `startMcpServer`
+/// early-return). Returns `None` if the loopback bind or the follow-up
+/// `local_addr` lookup fails (after logging via `eprintln!`); callers must
+/// continue without MCP rather than aborting app startup.
+pub fn start_mcp_server(app: AppHandle) -> Option<(u16, String)> {
     let _lifecycle = lock(lifecycle_lock());
     {
         let guard = lock(state());
         if let Some(running) = guard.as_ref() {
             if !running.shutdown.load(Ordering::SeqCst) {
-                return (running.port, lock(&running.token).clone());
+                return Some((running.port, lock(&running.token).clone()));
             }
         }
     }
 
     let token = generate_token();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("mcp: bind 127.0.0.1:0");
-    let port = listener
-        .local_addr()
-        .expect("mcp: local_addr after bind")
-        .port();
+    let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("mcp: cannot bind 127.0.0.1:0: {error}");
+            return None;
+        }
+    };
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(error) => {
+            eprintln!("mcp: cannot get local_addr after bind 127.0.0.1:0: {error}");
+            return None;
+        }
+    };
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let token_arc = Arc::new(Mutex::new(token.clone()));
@@ -308,7 +319,7 @@ pub fn start_mcp_server(app: AppHandle) -> (u16, String) {
         }
     }
 
-    (port, token)
+    Some((port, token))
 }
 
 /// Bounded shutdown (Electron `server.ts` `stopMcpServer` + hang fix):

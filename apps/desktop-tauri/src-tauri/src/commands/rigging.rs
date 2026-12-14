@@ -795,13 +795,28 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
             Ok(n) => n,
             Err(_) => break,
         };
-        pos = line_end + 2;
+        // `line_end` points at a found "\r\n", so +2 is in bounds in
+        // practice; checked_add keeps a crafted body from overflowing.
+        pos = match line_end.checked_add(2) {
+            Some(p) => p,
+            None => break,
+        };
         if size == 0 {
             break;
         }
-        let end = (pos + size).min(body.len());
+        // Like `services.rs`'s dechunk guard (`rest.len() < size`):
+        // a server-supplied chunk size near `usize::MAX` must not be
+        // added to `pos` unchecked. Validate against the remaining
+        // body first, then compute `end` with checked_add.
+        if pos > body.len() || size > body.len() - pos {
+            break;
+        }
+        let end = match pos.checked_add(size) {
+            Some(end) => end.min(body.len()),
+            None => break,
+        };
         out.extend_from_slice(&body[pos..end]);
-        pos = end + 2; // trailing CRLF
+        pos = end.saturating_add(2); // trailing CRLF
     }
     out
 }
@@ -1441,7 +1456,7 @@ fn rig_job_blocking(app: tauri::AppHandle, args: RigArgs) -> RigHumanoidModelRes
                     );
                 }
             };
-            let report: Value = match serde_json::from_str(&raw) {
+            let report: Value = match serde_json::from_str::<Value>(&raw) {
                 Ok(value) if value.is_object() => value,
                 Ok(_) => {
                     return rig_failure(

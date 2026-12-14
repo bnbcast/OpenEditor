@@ -152,13 +152,14 @@ pub fn electron_userdata_dir() -> Option<PathBuf> {
 /// Tauri ports already keep their equivalents of the Electron `userData`
 /// files (`language.json`, `openreel-keys.json`, `watch-folders.json`, ...).
 ///
-/// Panics if Tauri cannot resolve the platform data dir (no usable
+/// Returns `Err` if Tauri cannot resolve the platform data dir (no usable
 /// home/app-data location) — there is no sane fallback profile to offer the
-/// migration helpers instead.
-pub fn tauri_data_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .expect("Tauri app_data_dir unavailable: no platform app-data location")
+/// migration helpers instead. Callers propagate this via `?` rather than
+/// panicking.
+pub fn tauri_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|error| {
+        format!("Tauri app_data_dir unavailable: no platform app-data location: {error}")
+    })
 }
 
 /// Total size in bytes of every regular file under `root`, visiting at most
@@ -240,8 +241,8 @@ fn copy_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
 /// `MAX_WALK_ENTRIES` (200k) entries, so the number is a capped estimate for
 /// very large Chromium caches rather than an exact total.
 #[tauri::command]
-pub fn paths_info(app: AppHandle) -> Value {
-    let tauri_dir = tauri_data_dir(&app);
+pub fn paths_info(app: AppHandle) -> Result<Value, String> {
+    let tauri_dir = tauri_data_dir(&app)?;
     let electron_dir = electron_userdata_dir();
     let electron_exists = electron_dir
         .as_ref()
@@ -253,14 +254,14 @@ pub fn paths_info(app: AppHandle) -> Value {
         .map(|dir| dir_size_capped(dir))
         .unwrap_or(0);
 
-    json!({
+    Ok(json!({
         "tauriDataDir": tauri_dir.display().to_string(),
         "electronUserDataDir": electron_dir
             .as_ref()
             .map(|dir| dir.display().to_string()),
         "electronExists": electron_exists,
         "electronBytes": electron_bytes,
-    })
+    }))
 }
 
 /// Copy (never move) the whitelisted plain-data files from the Electron
@@ -293,7 +294,7 @@ pub fn paths_info(app: AppHandle) -> Value {
 /// failure to resolve/create the Tauri data dir itself is an `Err`.
 #[tauri::command]
 pub fn paths_migrate_from_electron(app: AppHandle) -> Result<Value, String> {
-    let tauri_dir = tauri_data_dir(&app);
+    let tauri_dir = tauri_data_dir(&app)?;
     let mut copied: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 

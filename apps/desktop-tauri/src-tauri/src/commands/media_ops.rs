@@ -1553,8 +1553,9 @@ pub async fn media_native_probe(
     app: AppHandle,
     path: String,
 ) -> Result<Option<NativeProbe>, String> {
+    let path_for_task = path.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<NativeProbe>, String> {
-        Ok(load_source(&app, &path).map(|s| s.probe))
+        Ok(load_source(&app, &path_for_task).map(|s| s.probe))
     })
     .await
     .map_err(|e| format!("media_native_probe task failed for {path}: {e}"))?
@@ -1573,6 +1574,7 @@ pub async fn media_native_frame(
 ) -> Result<Option<NativeFrameOut>, String> {
     let quality = quality.unwrap_or_else(|| "preview".to_string());
     let bit_depth = bit_depth.unwrap_or(8);
+    let path_for_task = path.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<NativeFrameOut>, String> {
         if !time.is_finite() {
             return Err("media_native_frame time must be finite".to_string());
@@ -1585,7 +1587,7 @@ pub async fn media_native_frame(
         if bit_depth != 8 && bit_depth != 16 {
             return Err(format!("unsupported native frame bitDepth {bit_depth} (expected 8 or 16)"));
         }
-        let Some(source) = load_source(&app, &path) else {
+        let Some(source) = load_source(&app, &path_for_task) else {
             return Ok(None);
         };
         let probe = &source.probe;
@@ -1597,7 +1599,7 @@ pub async fn media_native_frame(
         }
         // Electron keyPrefix: `<path>|<mtimeMs>|<width>|<quality>[|16]`.
         let prefix = format!(
-            "{path}|{}|{out_width}|{quality}{}",
+            "{path_for_task}|{}|{out_width}|{quality}{}",
             source.mtime_ms,
             if bit_depth == 16 { "|16" } else { "" }
         );
@@ -1613,7 +1615,7 @@ pub async fn media_native_frame(
         let ffmpeg = resolve_ffmpeg(&app);
         let frame_rate = probe.frame_rate;
         let first = decode_one_frame(
-            &ffmpeg, &path, &source, index, out_width, out_height, &quality, bit_depth,
+            &ffmpeg, &path_for_task, &source, index, out_width, out_height, &quality, bit_depth,
         );
         let (frame_index, rgba) = match first {
             Some(bytes) => (index, bytes),
@@ -1626,7 +1628,7 @@ pub async fn media_native_frame(
                 while high - low > 1 {
                     let mid = (low + high) / 2;
                     match decode_one_frame(
-                        &ffmpeg, &path, &source, mid, out_width, out_height, &quality, bit_depth,
+                        &ffmpeg, &path_for_task, &source, mid, out_width, out_height, &quality, bit_depth,
                     ) {
                         Some(bytes) => {
                             best = Some((mid, bytes));
@@ -1638,7 +1640,7 @@ pub async fn media_native_frame(
                 match best {
                     Some(pair) => pair,
                     None => match decode_one_frame(
-                        &ffmpeg, &path, &source, low, out_width, out_height, &quality, bit_depth,
+                        &ffmpeg, &path_for_task, &source, low, out_width, out_height, &quality, bit_depth,
                     ) {
                         Some(bytes) => (low, bytes),
                         None => return Ok(None),
@@ -1647,7 +1649,7 @@ pub async fn media_native_frame(
             }
         };
         if frame_index != index {
-            remember_last_frame(&path, frame_index);
+            remember_last_frame(&path_for_task, frame_index);
         }
         let frame = make_frame(out_width, out_height, frame_index, frame_rate, rgba, bit_depth);
         if let Ok(mut state) = native_decode_state().lock() {

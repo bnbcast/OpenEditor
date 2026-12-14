@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -53,6 +54,18 @@ public class IntakePlugin extends Plugin {
 
     /** consume-once launch batch; replaced (never appended) per intent. */
     private volatile List<IntakeFile> pendingFiles = new ArrayList<>();
+
+    /**
+     * Identity of the last intent already handed to ingest(), from either
+     * load() or handleOnNewIntent(). BridgeActivity delivers the launch
+     * intent twice (load(), then onNewIntent() with the same intent);
+     * without this guard each delivery copies the media again under fresh
+     * UUID names, so JS dedupe-by-path cannot recognise the duplicates and
+     * pendingFiles is overwritten by the second copy. Read/written only
+     * under synchronized(this) in ingest(), which makes the
+     * check-and-set atomic across the two delivery paths.
+     */
+    private volatile String lastIntentKey;
 
     private static class IntakeFile {
         final String path;
@@ -107,6 +120,20 @@ public class IntakePlugin extends Plugin {
         if (uris.isEmpty()) {
             return;
         }
+        // Check-and-set synchronously on the calling thread, before the
+        // copy is handed to the background thread, so a load() followed
+        // quickly by onNewIntent() for the same intent cannot both pass
+        // the guard while the first copy is still in flight.
+        String key = intentKey(intent, uris);
+        synchronized (this) {
+            if (key.equals(lastIntentKey)) {
+                Log.d(TAG, "Skipping duplicate intake intent (same as last processed intent)");
+                return;
+            }
+            // A different intent replaces the key, so that new intent is
+            // in turn ingested exactly once.
+            lastIntentKey = key;
+        }
         String intentType = intent.getType();
         new Thread(
                 () -> {
@@ -130,6 +157,27 @@ public class IntakePlugin extends Plugin {
                 },
                 "OpenEditorIntake")
                 .start();
+    }
+
+    /**
+     * Identity of an intent for double-delivery dedupe: action + data
+     * string + hash of the sorted stream Uri strings. Sorting makes the
+     * key independent of the order in which senders populated EXTRA_STREAM
+     * / ClipData; the collected Uris already cover the data Uri,
+     * EXTRA_STREAM and ClipData of every supported action.
+     */
+    private static String intentKey(Intent intent, List<Uri> uris) {
+        String action = intent == null ? null : intent.getAction();
+        String dataString = intent == null ? null : intent.getDataString();
+        List<String> sortedUriStrings = new ArrayList<>();
+        for (Uri uri : uris) {
+            sortedUriStrings.add(String.valueOf(uri));
+        }
+        Collections.sort(sortedUriStrings);
+        int streamUrisHash = sortedUriStrings.hashCode();
+        // The trailing sorted list keeps the key exact even if two
+        // different shares ever collide on streamUrisHash.
+        return action + "|" + dataString + "|" + streamUrisHash + "|" + sortedUriStrings;
     }
 
     private JSObject payload(List<IntakeFile> files) {

@@ -281,7 +281,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let _ = app.emit(
-                        format!("ffmpeg://{job_id}/{kind}"),
+                        &format!("ffmpeg://{job_id}/{kind}"),
                         line.trim_end_matches(&['\n', '\r'][..]).to_string(),
                     );
                 }
@@ -383,7 +383,7 @@ pub fn export_start_pipe(
         }
         remove_job(&jobs_wait, &job_id_wait);
         let _ = app_wait.emit(
-            format!("ffmpeg://{job_id_wait}/exit"),
+            &format!("ffmpeg://{job_id_wait}/exit"),
             exited.unwrap_or(None),
         );
     });

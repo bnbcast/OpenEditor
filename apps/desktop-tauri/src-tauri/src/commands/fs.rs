@@ -980,15 +980,21 @@ fn part_path(dest: &Path) -> PathBuf {
 }
 
 fn write_at(file: &File, bytes: &[u8], position: u64) -> io::Result<()> {
+    // Windows `FileExt` has no `write_at` (that is the Unix name); its
+    // positioned-write equivalent is `seek_write`. The named method
+    // mismatch is why the import below was unused and the call was E0599.
+    // `seek_write` moves the file cursor on Windows, unlike Unix
+    // `write_at`, but every write through this helper is at an absolute
+    // position under the writers lock, so no caller observes the cursor.
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        file.write_at(bytes, position)
+        return file.seek_write(bytes, position).map(|_| ());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.write_at(bytes, position)
+        return file.write_at(bytes, position).map(|_| ());
     }
     #[cfg(not(any(windows, unix)))]
     {

@@ -1925,7 +1925,7 @@ fn drive(app: &AppHandle, starts: Vec<StartJob>) {
 fn emit_update(app: &AppHandle, job: &ProxyJob) {
     let _ = app.emit(PROXY_EVENT_BRIDGE, ProxyQueueEvent::Update { job: job.clone() });
     let _ = app.emit(
-        format!("ingest://{}/{}/progress", job.kind, job.id),
+        &format!("ingest://{}/{}/progress", job.kind, job.id),
         IngestProgressEvent {
             id: job.id.clone(),
             project_key: job.project_key.clone(),
@@ -1953,7 +1953,7 @@ fn emit_terminal(app: &AppHandle, job: &ProxyJob) {
         "failed" => format!("ingest://{}/{}/error", job.kind, job.id),
         _ => return,
     };
-    let _ = app.emit(name, job.clone());
+    let _ = app.emit(&name, job.clone());
 }
 
 fn emit_pending(app: &AppHandle, events: &[PendingEvent]) {
@@ -3511,11 +3511,11 @@ mod tests {
         make("c/Clip1_proxy.mp4");
         make("c/Clip1_half_proxy.preview.mp4");
 
-        let names_of = |state: &ScanState| {
+        fn names_of<'a>(state: &'a ScanState) -> Vec<&'a str> {
             let mut names: Vec<&str> = state.found.iter().map(|(_, name, _)| name.as_str()).collect();
             names.sort_unstable();
             names
-        };
+        }
 
         // Media mode: stem match only; hidden folders skipped; the visited
         // count covers every regular file outside hidden folders.

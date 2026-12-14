@@ -1973,6 +1973,9 @@ mod tests {
         assert_eq!(json_int(Some(&json!(3))), Some(3));
         assert_eq!(json_int(Some(&json!(3.0))), Some(3));
         assert_eq!(json_int(Some(&json!(3.5))), None);
-        assert_eq!(json_int(Some(&serde_json::Number::from(7))), Some(7));
+        assert_eq!(
+            json_int(Some(&serde_json::Value::Number(serde_json::Number::from(7)))),
+            Some(7)
+        );
     }
 }

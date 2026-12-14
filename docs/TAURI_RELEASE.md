@@ -366,14 +366,23 @@ preload counterpart (not rows above): `assets.rs` (`asset_allow_*`,
 2), `paths.rs` (2), `ping` (1), and the extra commands inside `fs.rs`/
 `services.rs`/`plugins.rs` noted per row.
 
-### Ready-for-CI checklist (T100, 2026-12-14; updated T360)
+### Ready-for-CI checklist (T100, 2026-12-14; updated T380)
 
-CI state (T360): the first `.github/workflows/tauri-check.yml` run
-(run 1, `65f6e9f`) failed at the renderer `tsc --noEmit` step with
-**25 errors**; run 2 (`bdc31c4`) failed the same step with the
-**remaining 8 errors, all in `tauri-segment-backend.test.ts`** (Mock
-typing + `getSegmentOutputPath`) — fixes landing via **T321/T351/T234**.
-Neither run reached Cargo, so **Cargo compile/test is still unproven**.
+CI state (T380): `.github/workflows/tauri-check.yml` run 1 (`65f6e9f`)
+failed at the renderer `tsc --noEmit` step with **25 TS errors**;
+run 2 (`bdc31c4`) failed the same step with the **remaining 8 TS
+errors, all in `tauri-segment-backend.test.ts`** (Mock typing +
+`getSegmentOutputPath`) — fixes via **T321/T351/T234**; run 3
+(`126c15e`) failed the same step with **2 TS errors** (`shareHint`
+unused in the committed snapshot of `export-delivery.ts`, and stems
+**TS2559** in `stems-job-runner.ts`). Both run-3 errors are fixed in
+the follow-up commit **`7fe5e19`** (`shareHint` is now used/passed at
+`apps/web/src/native/export-delivery.ts:238`; the stems call now casts
+`fs as unknown as DesktopFsRename` at
+`apps/web/src/services/export-queue/stems-job-runner.ts:121`).
+**Run 4 (`7fe5e19`) was in progress at the time of writing** — it is
+the first run that could reach Cargo, so **Cargo compile/test is
+still unproven** until its result is known.
 
 Checked against current code:
 
@@ -402,31 +411,41 @@ Checked against current code:
   every one is defined (T90 wiring, T125 invoke-name audit; 0
   registered-but-undefined at the T100 recount). Re-run the grep before
   tagging in case a later wave drifts the count.
+- [x] **Renderer `tsc` errors, runs 1–3 — FIXES COMMITTED, run 4
+  pending.** Run 1's 25 errors and run 2's remaining 8 (segment test,
+  T321/T351/T234) led to run 3; run 3's 2 errors are fixed in
+  `7fe5e19` (`shareHint` used at `export-delivery.ts:238`, stems cast
+  at `stems-job-runner.ts:121`). Committed ≠ verified: run 4
+  (`7fe5e19`), in progress at writing, is the first run that can prove
+  the renderer step green — and the first that can reach Cargo.
 
-Pending, in order:
+Pending, in order — run 4 → Cargo errors triage → Cargo.lock commit →
+`tauri-desktop` dispatch → smoke + RAM:
 
-- [ ] **Segment-test fix commit (T321/T351/T234).** Fix the remaining
-  8 renderer `tsc` errors in
-  `apps/web/src/services/tauri-segment-backend.test.ts` (Mock typing +
-  `getSegmentOutputPath`) and commit the fix.
-- [ ] **Redispatch `tauri-check`.** Only after the segment-test fix
-  lands: the renderer `tsc` step must pass for the run to reach Cargo.
-- [ ] **Cargo errors triage — UNKNOWN/unproven until that rerun.** Both
-  CI runs so far failed before Cargo, so the first Cargo compile/test
-  has never passed. All 195 registered commands sit in code that has
-  never been compiled locally (Cargo absent by design); expect a
-  first-run error tail (imports, Tauri 2 API signatures,
-  `menu.rs`/`mcp.rs` wiring) and budget iterations against the
-  `tauri-cargo-logs` artifact.
+- [ ] **Run 4 (`7fe5e19`) — IN PROGRESS at the time of writing.** This
+  is the redispatch carrying the segment-test fixes (runs 1–2) and the
+  two run-3 fixes (`shareHint` used at `export-delivery.ts:238`; stems
+  cast at `stems-job-runner.ts:121`). Wait for its result: if the
+  renderer `tsc` step fails again, triage the new errors and redispatch
+  as run 5; only a `tsc`-green run reaches Cargo.
+- [ ] **Cargo errors triage — UNKNOWN/unproven until run 4 reaches
+  Cargo.** Runs 1–3 all failed at renderer `tsc` before Cargo (25 →
+  8 → 2 TS errors), so the first Cargo compile/test has never run.
+  All registered commands sit in code that has never been compiled
+  locally (Cargo absent by design); expect a first-run error tail
+  (imports, Tauri 2 API signatures, `menu.rs`/`mcp.rs` wiring) and
+  budget iterations against the `tauri-cargo-logs` artifact until
+  `cargo test`/`tauri-check` is green.
 - [ ] **Cargo.lock commit.** No committed `Cargo.lock` under
   `src-tauri/` and no staged ffmpeg sidecar locally (`binaries/` holds
   only `.gitkeep`; `icons/icon.ico` is now present). CI mitigates both
   (sidecar staging step; generated lockfile uploaded as artifact) —
-  commit the generated lock after the first green run before switching
-  to `--locked`.
-- [ ] **`tauri-desktop` dispatch.** After `tauri-check` is green,
-  dispatch `.github/workflows/tauri-desktop.yml` to build the exe /
-  NSIS + MSI bundles.
+  commit the generated lock after the first green (run 4+) run before
+  switching to `--locked`.
+- [ ] **`tauri-desktop` dispatch.** After `tauri-check` (run 4+) is
+  green and the lockfile is committed, dispatch
+  `.github/workflows/tauri-desktop.yml` to build the exe / NSIS + MSI
+  bundles.
 - [ ] **Exe smoke + RAM measure vs Electron baseline.** Smoke-launch
   the built exe (window opens, editor loads, an export exercises the
   ffmpeg sidecar), then run the

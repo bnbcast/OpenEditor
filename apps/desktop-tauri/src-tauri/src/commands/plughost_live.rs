@@ -536,7 +536,7 @@ fn fail_session(app: &tauri::AppHandle, sessions: &LiveSessions, session: &Arc<L
         *failed = Some(reason.clone());
     }
     let _ = app.emit(
-        format!("plughost://{}/status", session.session_id),
+        &format!("plughost://{}/status", session.session_id),
         LiveStatusEvent {
             state: "crashed".to_string(),
             reason: reason.clone(),
@@ -828,7 +828,7 @@ fn handle_block_reply(
         }
     }
     let _ = app.emit(
-        format!("plughost://{}/block", session.session_id),
+        &format!("plughost://{}/block", session.session_id),
         LiveBlockEvent {
             epoch,
             seq,
@@ -1146,7 +1146,7 @@ pub async fn plughost_live_open(
     sample_rate: Option<u32>,
     block_frames: Option<usize>,
     channels: Option<usize>,
-) -> PlughostLiveOpenResult {
+) -> Result<PlughostLiveOpenResult, String> {
     let sessions = Arc::clone(&sessions.sessions);
     let sid_for_fail = session_id.clone();
     let path_for_fail = plugin_path.clone().unwrap_or_default();
@@ -1158,13 +1158,13 @@ pub async fn plughost_live_open(
     })
     .await
     {
-        Ok(result) => result,
-        Err(e) => live_failure(
+        Ok(result) => Ok(result),
+        Err(e) => Ok(live_failure(
             "failed",
             format!("the live open task failed: {e}"),
             Some(sid_for_fail),
             &path_for_fail,
-        ),
+        )),
     }
 }
 

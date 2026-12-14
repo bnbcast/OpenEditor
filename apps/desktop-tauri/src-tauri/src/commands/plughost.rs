@@ -1412,7 +1412,7 @@ pub async fn plughost_render(
     sessions: tauri::State<'_, PlughostState>,
     request: PlughostRenderRequest,
     job_id: Option<String>,
-) -> PlughostRenderResult {
+) -> Result<PlughostRenderResult, String> {
     let render_id = resolve_render_id(job_id, request.job_id.as_deref());
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
@@ -1435,7 +1435,7 @@ pub async fn plughost_render(
             active.remove(&render_id);
         }
     }
-    result
+    Ok(result)
 }
 
 /// The registry key for a render: the caller's `jobId` when non-blank,
@@ -1514,9 +1514,9 @@ fn render_impl(
     // host-service `slot()`): wait for a permit before spawning the helper,
     // hold it until this render returns. The cheap early-outs above (no
     // helper, bad sample rate, empty or >16-channel input, missing
-    // plugin id/path) never take a slot. `acquire_blocking` is safe here:
+    // plugin id/path) never take a slot. `blocking_acquire` is safe here:
     // this body only runs on the blocking pool via `spawn_blocking`.
-    let _permit = match render_semaphore.acquire_blocking() {
+    let _permit = match render_semaphore.blocking_acquire() {
         Ok(permit) => permit,
         Err(_) => {
             return render_failure(

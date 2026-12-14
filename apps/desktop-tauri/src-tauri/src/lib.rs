@@ -105,7 +105,14 @@ pub fn run() {
             // MCP loopback server (mcp.rs): binds 127.0.0.1:0, writes the
             // endpoint file, spawns the accept thread. (Port/token are
             // discoverable via the endpoint file / `mcp_get_status`.)
-            let _ = mcp::start_mcp_server(handle.clone());
+            // On bind/local_addr failure `start_mcp_server` returns None
+            // (already logged); continue without MCP so the app still launches.
+            match mcp::start_mcp_server(handle.clone()) {
+                Some((_port, _token)) => {}
+                None => {
+                    eprintln!("[mcp] MCP server failed to start; continuing without MCP");
+                }
+            }
 
             // Watch-folder poller (media.rs): idempotent; watch_* commands
             // also start it lazily.
@@ -308,11 +315,14 @@ pub fn run() {
             commands::plughost::plughost_render,
             commands::plughost::plughost_ui_spawn,
             commands::plughost::plughost_ui_kill,
+            commands::plughost::plughost_unblock,
+            commands::plughost::plughost_cancel,
             // commands::plughost_live (realtime plugin-insert sessions)
             commands::plughost_live::plughost_live_open,
             commands::plughost_live::plughost_live_send,
             commands::plughost_live::plughost_live_close,
             commands::plughost_live::plughost_live_stats,
+            commands::plughost_live::plughost_live_set,
             // commands::plugins (installed effect-plugin folder store)
             commands::plugins::plugins_list,
             commands::plugins::plugins_put,
@@ -387,6 +397,7 @@ pub fn run() {
             // commands::windows_aux (linkedcomp-* / segment-* windows)
             commands::windows_aux::linkedcomp_open,
             commands::windows_aux::linkedcomp_close,
+            commands::windows_aux::linked_comp_post,
             commands::windows_aux::segment_worker_open,
             commands::windows_aux::aux_destroy_all,
             // menu (localized native-menu rebuild on locale change, menu.rs)

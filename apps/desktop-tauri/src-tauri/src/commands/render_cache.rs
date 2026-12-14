@@ -1220,10 +1220,8 @@ mod frame_store_tests {
         let torn = root.join("pA").join("f2.frm.123.tmp");
         std::fs::write(&torn, b"torn").expect("write torn temp");
 
-        let keys: Vec<&str> = sorted_list(&root, "pA")
-            .iter()
-            .map(|e| e.key.as_str())
-            .collect();
+        let entries = sorted_list(&root, "pA");
+        let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, vec!["f1"]);
         assert!(!torn.exists());
         let _ = std::fs::remove_dir_all(&root);

@@ -491,7 +491,7 @@ fn media_type_of_ext(ext: &str) -> Option<&'static str> {
 
 /// Electron `browse.ts` `HIDDEN`: dotfiles, `$…` (NTFS metadata) and the SVI folder.
 fn is_hidden_listing_name(name: &str) -> bool {
-    name.starts_with('.') || name.startsWith('$') || name == "System Volume Information"
+    name.starts_with('.') || name.starts_with('$') || name == "System Volume Information"
 }
 
 /// Electron `folder-scanner.ts` `isIgnoredName` (hidden, junk, unfinished-download names).
@@ -2088,21 +2088,56 @@ pub fn watch_set_enabled(app: AppHandle, enabled: bool) -> Result<WatchConfig, S
 
 /// Start the single background poll thread (idempotent). Safe to call from lib.rs
 /// `setup` or lazily from any `watch_*` command. The thread sleeps 2 s between polls
-/// and lives for the process lifetime.
+/// and lives for the process lifetime. A panic inside one poll is caught in the loop
+/// below so the thread survives it; `Builder::spawn` (not the panicking
+/// `thread::spawn`, which panics on OS thread-creation failure) lets a spawn
+/// failure be logged and retried on the next lazy start instead.
 pub fn start_watch_poller(app: AppHandle) {
     if WATCH_POLLER_STARTED.swap(true, AtomicOrdering::SeqCst) {
         return;
     }
-    std::thread::spawn(move || {
-        // (folderId, path) -> (size, mtimeMs, poll index first seen at that version)
-        let mut pending: HashMap<(String, String), (u64, u64, u64)> = HashMap::new();
-        let mut poll_index: u64 = 0;
-        loop {
-            std::thread::sleep(Duration::from_secs(WATCH_POLL_SECS));
-            poll_index += 1;
-            poll_watch_once(&app, &mut pending, poll_index);
-        }
-    });
+    // `thread::spawn` panics if the OS refuses the new thread; `Builder::spawn`
+    // returns that as `Err(..)` instead, so it can be logged here. The returned
+    // handle is dropped (thread detached), same as before.
+    let spawn_result = std::thread::Builder::new()
+        .name("watch-poller".to_string())
+        .spawn(move || {
+            // (folderId, path) -> (size, mtimeMs, poll index first seen at that version)
+            let mut pending: HashMap<(String, String), (u64, u64, u64)> = HashMap::new();
+            let mut poll_index: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(WATCH_POLL_SECS));
+                poll_index += 1;
+                // Catch a panic from one poll so it cannot kill the poller thread:
+                // log and continue with the next poll. `AssertUnwindSafe` is required
+                // because the closure borrows `pending`/`app` mutably; that is sound
+                // here because a panicking poll may leave `pending` partially updated
+                // (the next poll re-detects unsettled files) and the watch-store lock
+                // is poison-tolerant (`lock_watch_store` recovers via `into_inner`)
+                // over a ledger that is reloaded from disk every poll.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    poll_watch_once(&app, &mut pending, poll_index);
+                }));
+                if let Err(payload) = result {
+                    let message = if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    eprintln!(
+                        "[watch-poller] poll_watch_once panicked (poll {poll_index}): {message}; continuing"
+                    );
+                    continue;
+                }
+            }
+        });
+    if let Err(e) = spawn_result {
+        // Allow a later `watch_*` call to retry the lazy start.
+        WATCH_POLLER_STARTED.store(false, AtomicOrdering::SeqCst);
+        eprintln!("[watch-poller] failed to start poll thread: {e}");
+    }
 }
 
 fn poll_watch_once(
@@ -5724,7 +5759,7 @@ mod watch_remaining_tests {
         .expect("valid preset/output patch");
         let mut folder = test_folder("f2", "export");
         apply_watch_patch(&mut folder, &parsed);
-        let preset = folder.preset.expect("preset stored on folder");
+        let preset = folder.preset.clone().expect("preset stored on folder");
         assert_eq!(preset.width, Some(640));
         assert_eq!(preset.crf, Some(20));
         assert_eq!(folder.output.as_deref(), Some("rendered"));

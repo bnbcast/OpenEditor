@@ -1445,13 +1445,12 @@ pub async fn mcp_test_connection(app: AppHandle) -> Result<McpTestConnectionResu
     };
     Ok(
         match blocking(move || loopback_tools_count(probe_port, &probe_token)).await {
-            Ok(Ok(tool_count)) => McpTestConnectionResult {
+            Ok(tool_count) => McpTestConnectionResult {
                 ok: true,
                 message: None,
                 tool_count: Some(tool_count),
                 port,
             },
-            Ok(Err(message)) => failed(message),
             Err(message) => failed(message),
         },
     )
