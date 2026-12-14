@@ -2484,6 +2484,42 @@ pub(crate) struct MulticamPaneTarget {
     pub media_time_sec: f64,
 }
 
+/// Waveform-strip source for the preview tab (T2459, closing the
+/// T2452 deferral): `(media path, playhead sec, duration sec)` the
+/// central-preview strip paints its progress fraction over.
+/// Program keeps its T2291 timeline-timed source (the caller
+/// supplies the selected clip's media path at the canonical
+/// playhead/duration; `None` when no selected clip carries a
+/// path). Multicam takes the active angle's media path, media
+/// time, and media duration from the T2452
+/// [`MulticamPaneTarget`] — the same values the pane bridge
+/// writes, so strip and picture agree. Source paints no strip.
+/// A Multicam tab with no target (playhead outside the multicam
+/// clip, retimed, or unresolvable angle) yields `None` — no
+/// angle, no strip — rather than the Program tuple, whose
+/// timeline fraction would misplace the playhead on whole-media
+/// peaks. Pure. The returned path doubles as the strip's cache
+/// key: the caller must spawn on a path change and paint the
+/// retained peaks only while they belong to this path (see
+/// `spawn_waveform` / `waveform_for`).
+pub(crate) fn strip_source_for_tab(
+    tab: PreviewTab,
+    program: Option<(PathBuf, f64, f64)>,
+    multicam_target: Option<&MulticamPaneTarget>,
+) -> Option<(PathBuf, f64, f64)> {
+    match tab {
+        PreviewTab::Program => program,
+        PreviewTab::Multicam => multicam_target.map(|target| {
+            (
+                target.source.path.clone(),
+                target.media_time_sec,
+                target.source.duration_sec,
+            )
+        }),
+        PreviewTab::Source => None,
+    }
+}
+
 /// Parse an angle colour (`"#rrggbb"`, web `MulticamAngle.color`) for
 /// the header angle row (T2452); anything unparseable is grey. Pure.
 pub(crate) fn multicam_angle_color(color: &str) -> egui::Color32 {
@@ -2494,6 +2530,28 @@ pub(crate) fn multicam_angle_color(color: &str) -> egui::Color32 {
     match (channel(0..2), channel(2..4), channel(4..6)) {
         (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
         _ => egui::Color32::from_gray(170),
+    }
+}
+
+/// Multicam angle index for a number key (T2456): `Num1`-`Num9` map
+/// to the 0-based angle index `digit - 1`; every other key is
+/// `None`. egui 0.29 has no separate numpad key variants — its
+/// `Num*` keys are documented "from main row or numpad" and
+/// egui-winit collapses winit `Digit1`/`Numpad1` onto `Num1`, so
+/// numpad presses land here exactly like web's
+/// `/^(?:Digit|Numpad)([1-9])$/` handler in `MulticamMonitor`. Pure.
+pub(crate) fn multicam_angle_index_for_key(key: egui::Key) -> Option<usize> {
+    match key {
+        egui::Key::Num1 => Some(0),
+        egui::Key::Num2 => Some(1),
+        egui::Key::Num3 => Some(2),
+        egui::Key::Num4 => Some(3),
+        egui::Key::Num5 => Some(4),
+        egui::Key::Num6 => Some(5),
+        egui::Key::Num7 => Some(6),
+        egui::Key::Num8 => Some(7),
+        egui::Key::Num9 => Some(8),
+        _ => None,
     }
 }
 
@@ -6987,7 +7045,11 @@ impl NativeEditorApp {
     /// `apply_transition_cuts_to_track` on the typed track at
     /// `track` (the same mirror→typed index mapping the panel
     /// label uses), preserving unknown-kind/edge entries and
-    /// existing ids/other params. The panel has no remove-cut UI, so
+    /// existing ids/other params. T2457 (T2421 follow-up): each
+    /// changed cut's duration is clamped to its neighbours'
+    /// aligned handles before that upsert (see the inline note
+    /// below); unchanged cuts are never rewritten. The panel has
+    /// no remove-cut UI, so
     /// upsert-only is complete for its edits; stale pair entries
     /// for since-deleted clips are left untouched (they no longer
     /// match any consecutive pair). Apply precedes `mark_dirty()`
@@ -7019,6 +7081,98 @@ impl NativeEditorApp {
         if changed.is_empty() {
             return false;
         }
+        // T2457 (T2421 follow-up): clamp each *changed* cut's
+        // duration to its neighbours' aligned handles before the
+        // upsert — the span-knowing caller `TransitionsState`
+        // cannot be (see its `set_selected_alignment` doc). Cut
+        // `i` sits between clips `i`/`i + 1` in track order (the
+        // `sync_cut_count` / seed indexing in `transitions_window`,
+        // and `apply_transition_cuts_to_track`'s typed
+        // `clips[i]` / `clips[i + 1]`), with the cut at the
+        // previous clip's end (the T2329 span rule). Neighbour
+        // spans come from the painted mirror clips on this track
+        // — the same `timeline_clips` filter T2329 uses, seeded
+        // from the typed clips in `rebuild_from_project` —
+        // falling back to the typed track's clips when no mirror
+        // pair exists (headless/direct callers); a typed clip
+        // with no positive effective duration there counts as
+        // unknown, not as a zero handle.
+        // `transition_handles_aligned` then caps the duration
+        // per alignment (Start: the after handle, clip B's span
+        // from the cut; End: the before handle; Center: twice
+        // each side — `2 * min` for adjacent clips, the web
+        // `validateTransition` caps), and its
+        // `clamped_duration_sec` is the written duration. No
+        // neighbour spans reads as unbounded (the duration
+        // passes through), and non-finite/non-positive durations
+        // keep their existing per-kind handling in
+        // `apply_transition_cuts_to_track`. Silent on success:
+        // this fn sets `status_line` only on the
+        // no-typed-project failure below, never on a write, so
+        // a clamp adds no status text. Panel state is left as
+        // edited; only the written quadruple is clamped.
+        let mirror_spans: Vec<(f64, f64)> = match track.or(self.transitions_track) {
+            Some(track_idx) => self
+                .timeline_clips
+                .iter()
+                .filter(|clip| clip.track == track_idx)
+                .map(|clip| (f64::from(clip.start_sec), f64::from(clip.end_sec())))
+                .collect(),
+            None => Vec::new(),
+        };
+        let typed_spans: Vec<Option<(f64, f64)>> = track
+            .and_then(|track_idx| {
+                self.project_file
+                    .as_ref()
+                    .and_then(|f| f.project.timeline.tracks.get(track_idx))
+            })
+            .map(|typed_track| {
+                typed_track
+                    .clips
+                    .iter()
+                    .map(|clip| {
+                        (clip.effective_duration() > 0.0)
+                            .then_some((clip.start_time, clip.end_time()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let changed = changed
+            .into_iter()
+            .map(|(index, kind, duration_sec, alignment)| {
+                let next_index = index.checked_add(1);
+                let mirror_pair = match (
+                    mirror_spans.get(index),
+                    next_index.and_then(|next| mirror_spans.get(next)),
+                ) {
+                    (Some(prev), Some(next)) => Some((prev.1, Some(*prev), Some(*next))),
+                    _ => None,
+                };
+                let typed_pair = match (
+                    typed_spans.get(index).copied().flatten(),
+                    next_index.and_then(|next| typed_spans.get(next).copied().flatten()),
+                ) {
+                    (Some(prev), Some(next)) => Some((prev.1, Some(prev), Some(next))),
+                    _ => None,
+                };
+                let clamped_duration_sec = match (mirror_pair.or(typed_pair), duration_sec) {
+                    (Some((cut_time_sec, prev_span, next_span)), duration)
+                        if duration.is_finite() && duration > 0.0 =>
+                    {
+                        crate::transitions::transition_handles_aligned(
+                            cut_time_sec,
+                            duration,
+                            alignment,
+                            prev_span,
+                            next_span,
+                        )
+                        .clamped_duration_sec
+                    }
+                    _ => duration_sec,
+                };
+                (index, kind, clamped_duration_sec, alignment)
+            })
+            .collect();
         let has_project = self.project_file.is_some();
         let applied = {
             match self.project_file.as_mut().and_then(|f| {
@@ -14204,6 +14358,76 @@ impl NativeEditorApp {
         }
     }
 
+    /// Multicam number keys 1-9 (T2456, deferred from T2452; web
+    /// parity `MulticamMonitor` keydown): on the Multicam tab, a
+    /// plain `1`-`9` press switches the active angle of the clip
+    /// under the canonical playhead (falling back to the selected
+    /// multicam clip) to the source angle at that index — the same
+    /// clip/angle list the header angle row renders (same
+    /// playhead-then-selected resolution). Modifiers and OS repeats
+    /// never match (web rejects meta/ctrl/alt/shift/repeat); the
+    /// press is read-only, not consumed (the `poll_help_open_key`
+    /// pattern — no other native handler binds digits:
+    /// `app_shortcut_for` chords are command+letters only and
+    /// `transport::handle_shortcuts` has no digit branch). The
+    /// switch only fires when the digit names an existing angle
+    /// other than the active one. The playhead clip is made the
+    /// selection first (the angle row's documented slice limit,
+    /// since `switch_selected_clip_angle` acts on the selection);
+    /// a target with no mirror row switches nothing rather than
+    /// risk retargeting whichever clip happens to be selected.
+    /// Unlike the angle-row click, no pane-seek correction is
+    /// needed here: this poll runs in `update` before
+    /// `central_preview_ui`, whose Multicam bridge rewrites the
+    /// pane playhead to the new angle's media time later in this
+    /// same frame. Native has no live-cut recording yet, so the key
+    /// always switches, as web does when not recording. Polled
+    /// from `update()` after `handle_app_shortcuts`.
+    fn poll_multicam_angle_key(&mut self, ctx: &egui::Context) {
+        if !self.screen.is_editor() || self.preview_tab != PreviewTab::Multicam {
+            return;
+        }
+        // T2272 gate: digits stay ordinary text while a text edit
+        // has focus; non-text focus (button/slider/canvas) must not
+        // suppress the keys.
+        if shortcuts_help::focused_widget_is_text_edit(ctx) {
+            return;
+        }
+        let index = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => multicam_angle_index_for_key(*key),
+                _ => None,
+            })
+        });
+        let Some(index) = index else {
+            return;
+        };
+        let Some(row_clip) = self
+            .multicam_clip_under_playhead()
+            .or_else(|| self.multicam_selected_clip())
+        else {
+            return;
+        };
+        let Some(angle) = row_clip.source.angles.get(index) else {
+            return;
+        };
+        if angle.id == row_clip.angle.id {
+            return;
+        }
+        let Some(idx) = row_clip.mirror_idx else {
+            return;
+        };
+        self.selected_clip = Some(idx);
+        let angle_id = angle.id.clone();
+        self.switch_selected_clip_angle(&angle_id);
+    }
+
     /// Re-assert the timeline focus lock for the currently focused
     /// widget (T2276, audit P0 #3): with no `set_focus_lock_filter`
     /// anywhere in this crate, egui 0.29.1's `Focus::begin_pass`
@@ -15217,9 +15441,11 @@ impl NativeEditorApp {
     /// timeline selection in both tabs, and the stale check below
     /// re-loads with the source duration when a selection change left
     /// the loader's preserved timeline duration in place. Text/shape
-    /// overlays and the waveform strip are timeline-timed, so they
-    /// paint in Program only; scopes/LUT read the retained frame and
-    /// follow whatever the pane shows in either tab.
+    /// overlays are timeline-timed, so they paint in Program only;
+    /// the waveform strip follows its tab's source (Program:
+    /// timeline-timed, Multicam: the active angle's media time,
+    /// T2459 — see `strip_source_for_tab`); scopes/LUT read the
+    /// retained frame and follow whatever the pane shows in either tab.
     fn central_preview_ui(&mut self, ctx: &egui::Context) {
         let source_target = self.preview_source_target();
         let source_enabled = source_target.is_some();
@@ -15485,7 +15711,8 @@ impl NativeEditorApp {
             // the new angle's media time in this same frame, before
             // `preview.ui` paints (seam §4 risk 2; the preserving
             // loader inside the switch keeps the verbatim pane
-            // playhead until this write). Number keys 1-9 are deferred.
+            // playhead until this write). Number keys 1-9 switch the
+            // same clip from the `update` poll (T2456).
             if self.preview_tab == PreviewTab::Multicam {
                 let row_clip = self
                     .multicam_clip_under_playhead()
@@ -15667,15 +15894,59 @@ impl NativeEditorApp {
                 }
             }
 
-            // T2291: the waveform strip's progress is timeline-timed, so
-            // it paints in Program only (its reserve above is unchanged).
-            if self.preview_tab == PreviewTab::Program && !self.waveform_peaks.is_empty() {
-                let progress = if self.transport.duration_sec > 0.0 {
-                    (self.transport.playhead_sec / self.transport.duration_sec) as f32
-                } else {
-                    0.0
-                };
-                waveform::render_waveform(ui, &self.waveform_peaks, progress, 32.0);
+            // T2291/T2459: the waveform strip paints in Program
+            // (timeline-timed progress over the selected clip's
+            // whole-media peaks) and in Multicam (media-timed
+            // progress over the active angle's whole-media peaks,
+            // via the T2452 pane target) — never in Source. The
+            // retained peaks are single-slot (`waveform_peaks` /
+            // `waveform_for`), keyed by path: spawn once on a path
+            // change (the `waveform_for` check, not
+            // `spawn_waveform`'s own dedupe, is what prevents a
+            // decode respawn every frame when a decode lands
+            // empty) and paint only while the slot holds this
+            // source's path, so an angle switch or a
+            // Program<->Multicam crossing never paints the
+            // previous media's peaks under the new playhead. (The
+            // reserve above keys on `waveform_peaks` alone, so a
+            // just-spawned path keeps the 64pt reserve for one
+            // frame until the cleared slot shrinks it.)
+            let strip_program = self
+                .selected_clip
+                .and_then(|idx| self.clip_media.get(idx))
+                .and_then(|meta| meta.path.clone())
+                .map(|path| {
+                    (
+                        path,
+                        self.transport.playhead_sec,
+                        self.transport.duration_sec,
+                    )
+                });
+            let strip_multicam_target = if self.preview_tab == PreviewTab::Multicam {
+                self.multicam_pane_target()
+            } else {
+                None
+            };
+            if let Some((strip_path, strip_playhead_sec, strip_duration_sec)) =
+                strip_source_for_tab(
+                    self.preview_tab,
+                    strip_program,
+                    strip_multicam_target.as_ref(),
+                )
+            {
+                if self.waveform_for.as_deref() != Some(strip_path.as_path()) {
+                    self.spawn_waveform(strip_path.clone());
+                }
+                if self.waveform_for.as_deref() == Some(strip_path.as_path())
+                    && !self.waveform_peaks.is_empty()
+                {
+                    let progress = if strip_duration_sec > 0.0 {
+                        (strip_playhead_sec / strip_duration_sec) as f32
+                    } else {
+                        0.0
+                    };
+                    waveform::render_waveform(ui, &self.waveform_peaks, progress, 32.0);
+                }
             }
             if self.preview_tab == PreviewTab::Source {
                 // T2291: in Source the pane transport owns the times the
@@ -16172,6 +16443,11 @@ impl eframe::App for NativeEditorApp {
         self.handle_app_shortcuts(ctx);
         // T793/T1240: plain `?` opens shortcuts help (focus-gated).
         self.poll_help_open_key(ctx);
+        // T2456: plain 1-9 multicam angle keys (the poll gates
+        // screen/tab/text-focus itself). No chord conflict: the app
+        // chords above require a command modifier and bind letters
+        // only, never digits.
+        self.poll_multicam_angle_key(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -22059,6 +22335,125 @@ mod tests {
     }
 
     #[test]
+    fn transitions_writeback_clamps_changed_cut_duration_to_neighbour_handles() {
+        // T2457 (T2421 follow-up; mirror of the T2303/T2423
+        // write-back tests above): a changed cut is written with
+        // its duration clamped to the neighbours' aligned
+        // handles. Neighbours: clip A spans 0..4 (4s), clip B
+        // spans 4..4.75 (0.75s), cut at 4 — typed clips and their
+        // timeline mirrors agree, as `rebuild_from_project`
+        // seeds them. Crossfade's own range is 0.1..=2.0s, so
+        // the clamps below can only come from the handles.
+        fn clip_with_id(id: &str, start_time: f64, duration: f64) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip.start_time = start_time;
+            clip.duration = duration;
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips = vec![
+            clip_with_id("a", 0.0, 4.0),
+            clip_with_id("b", 4.0, 0.75),
+        ];
+        app.project_file = Some(file);
+        app.timeline_clips = vec![
+            timeline::TimelineClip::new(0, 0.0, 4.0, "a", egui::Color32::RED),
+            timeline::TimelineClip::new(0, 4.0, 0.75, "b", egui::Color32::GREEN),
+        ];
+        app.transitions_track = Some(0);
+        app.status_line = "keep me".to_string();
+
+        // Start: 2.0s reaches only into clip B (0.75s from the
+        // cut), so the written duration clamps to clip B's span.
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new_with_alignment(
+                crate::transitions::TransitionKind::Crossfade,
+                2.0,
+                crate::transitions::TransitionAlignment::Start,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "clamped Start write-back must dirty");
+        assert_eq!(
+            app.status_line, "keep me",
+            "successful writes set no status line, clamped or not (silent clamp)"
+        );
+        assert_eq!(
+            crate::transitions::transition_cuts_from_track(
+                &app.project_file.as_ref().expect("typed").project.timeline.tracks[0],
+            ),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Crossfade,
+                0.75,
+                crate::transitions::TransitionAlignment::Start,
+            )],
+            "Start duration > clip B clamped to clip B's duration on write-back"
+        );
+
+        // Center: the same panel 2.0s (alignment-only edit)
+        // spans both sides, capped at 2 * min(4.0, 0.75) = 1.5.
+        app.dirty = false;
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new_with_alignment(
+                crate::transitions::TransitionKind::Crossfade,
+                2.0,
+                crate::transitions::TransitionAlignment::Center,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "clamped Center write-back must dirty");
+        assert_eq!(
+            crate::transitions::transition_cuts_from_track(
+                &app.project_file.as_ref().expect("typed").project.timeline.tracks[0],
+            ),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Crossfade,
+                1.5,
+                crate::transitions::TransitionAlignment::Center,
+            )],
+            "Center duration > 2 * min neighbour clamped on write-back"
+        );
+
+        // Within limits: Center 1.0s <= 1.5s passes through.
+        app.dirty = false;
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Crossfade,
+                1.0,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "within-limits write-back must dirty");
+        assert_eq!(
+            crate::transitions::transition_cuts_from_track(
+                &app.project_file.as_ref().expect("typed").project.timeline.tracks[0],
+            ),
+            vec![(
+                0,
+                crate::transitions::TransitionKind::Crossfade,
+                1.0,
+                crate::transitions::TransitionAlignment::Center,
+            )],
+            "within-limits duration written unchanged"
+        );
+    }
+
+    #[test]
     fn rebuild_seeds_transitions_state_preserving_start_alignment() {
         // T2423 (mirror of the T2303 rebuild test above): a stored
         // Start alignment survives `rebuild_from_project` seeding
@@ -23502,6 +23897,258 @@ mod tests {
         let blank = NativeEditorApp::blank(settings::Settings::default());
         assert!(blank.multicam_clip_under_playhead().is_none());
         assert!(!blank.multicam_tab_enabled());
+    }
+
+    #[test]
+    fn strip_source_for_tab_table() {
+        // T2459: Program keeps the caller-supplied timeline tuple,
+        // Multicam takes (angle path, media_time, media duration)
+        // from the T2452 pane target, and Source / a targetless
+        // Multicam paint no strip. Fixture arithmetic mirrors
+        // `multicam_pane_target_follows_playhead_clip_at_media_time`:
+        // clip 2..6, cam1 span in 1.5, so canonical 3.5 is media
+        // 3.0 on cam1.mov (20 s).
+        let mut app = app_with_multicam_clip();
+        app.transport.playhead_sec = 3.5;
+        let target = app
+            .multicam_pane_target()
+            .expect("playhead inside the multicam clip");
+
+        let program = Some((PathBuf::from("selected.mov"), 7.0, 14.0));
+        assert_eq!(
+            strip_source_for_tab(PreviewTab::Program, program.clone(), Some(&target)),
+            program
+        );
+        assert_eq!(
+            strip_source_for_tab(PreviewTab::Program, None, Some(&target)),
+            None
+        );
+
+        let multicam = strip_source_for_tab(
+            PreviewTab::Multicam,
+            program.clone(),
+            Some(&target),
+        )
+        .expect("multicam target yields a strip source");
+        assert_eq!(multicam.0, PathBuf::from("cam1.mov"));
+        assert!(
+            (multicam.1 - 3.0).abs() < 1e-9,
+            "media time, not timeline 3.5: {}",
+            multicam.1
+        );
+        assert_eq!(multicam.2, 20.0);
+
+        // No target (playhead outside, retimed, unresolvable): no
+        // strip, never the Program tuple under a timeline fraction.
+        assert_eq!(
+            strip_source_for_tab(PreviewTab::Multicam, program.clone(), None),
+            None
+        );
+        assert_eq!(
+            strip_source_for_tab(PreviewTab::Source, program, Some(&target)),
+            None
+        );
+
+        // An angle switch changes the path under the same clip — the
+        // strip cache/spawn key must follow it (cam2, media 2.5).
+        app.selected_clip = Some(0);
+        assert!(app.switch_selected_clip_angle("a2"));
+        let target = app
+            .multicam_pane_target()
+            .expect("playhead still inside the switched clip");
+        let multicam =
+            strip_source_for_tab(PreviewTab::Multicam, None, Some(&target))
+                .expect("switched target yields a strip source");
+        assert_eq!(multicam.0, PathBuf::from("cam2.mov"));
+        assert!((multicam.1 - 2.5).abs() < 1e-9);
+        assert_eq!(multicam.2, 20.0);
+    }
+
+    #[test]
+    fn multicam_angle_index_for_key_table() {
+        // T2456 pure classifier: Num1..Num9 -> 0..8 (egui folds
+        // numpad digits onto the same Num* keys, so there is no
+        // separate numpad arm to list); Num0 and non-digits are None.
+        let table = [
+            (egui::Key::Num1, Some(0)),
+            (egui::Key::Num2, Some(1)),
+            (egui::Key::Num3, Some(2)),
+            (egui::Key::Num4, Some(3)),
+            (egui::Key::Num5, Some(4)),
+            (egui::Key::Num6, Some(5)),
+            (egui::Key::Num7, Some(6)),
+            (egui::Key::Num8, Some(7)),
+            (egui::Key::Num9, Some(8)),
+            (egui::Key::Num0, None),
+            (egui::Key::A, None),
+            (egui::Key::Space, None),
+            (egui::Key::F1, None),
+            (egui::Key::ArrowLeft, None),
+            (egui::Key::Equals, None),
+        ];
+        for (key, want) in table {
+            assert_eq!(multicam_angle_index_for_key(key), want, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn multicam_number_key_poll_switches_only_on_multicam_tab() {
+        // T2456 poll-level (mirrors the `app_shortcut_chords_...`
+        // release-then-press injection harness, handler inside
+        // `ctx.run`): plain Num2 on the Multicam tab switches the
+        // playhead clip to angle a2 — the fixture starts with no
+        // selection, so landing proves selection follows the switch
+        // like the angle row. Program/Source tabs, a same-angle
+        // digit, an out-of-range digit, a Ctrl+digit chord and an
+        // OS-repeat press never switch.
+        fn ready(tab: PreviewTab) -> NativeEditorApp {
+            let mut app = app_with_multicam_clip();
+            app.screen = welcome::AppScreen::Editor;
+            app.preview_tab = tab;
+            app.transport.playhead_sec = 3.5;
+            app.selected_clip = None;
+            app
+        }
+
+        fn clip_media_id(app: &NativeEditorApp) -> String {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks[0]
+                .clips[0]
+                .media_id
+                .clone()
+        }
+
+        fn clip_angle_id(app: &NativeEditorApp) -> String {
+            let file = app.project_file.as_ref().expect("typed project");
+            crate::multicam::clip_multicam_tag(
+                file.project.timeline.tracks[0].clips[0]
+                    .metadata
+                    .as_ref()
+                    .expect("tag retained"),
+            )
+            .expect("multicam tag")
+            .angle_id
+        }
+
+        fn press_number(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: egui::Modifiers,
+            repeat: bool,
+        ) {
+            let events = vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_multicam_angle_key(ctx),
+            );
+        }
+
+        let plain = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // Multicam tab + Num2: switches to a2, selection follows.
+        let ctx = egui::Context::default();
+        let mut app = ready(PreviewTab::Multicam);
+        assert_eq!(app.selected_clip, None, "harness: starts unselected");
+        press_number(&ctx, &mut app, egui::Key::Num2, plain, false);
+        assert_eq!(clip_media_id(&app), "media-cam2");
+        assert_eq!(clip_angle_id(&app), "a2");
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam2")
+        );
+        assert_eq!(app.selected_clip, Some(0), "selection follows the switch");
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov"))
+        );
+        assert!(app.dirty, "a landed switch is an edit");
+        assert_eq!(app.status_line, "Switched angle to Cam 2");
+
+        // Same-angle digit (Num1 = active a1): no switch, no dirty.
+        let ctx = egui::Context::default();
+        let mut app = ready(PreviewTab::Multicam);
+        press_number(&ctx, &mut app, egui::Key::Num1, plain, false);
+        assert_eq!(clip_media_id(&app), "media-cam1");
+        assert!(!app.dirty);
+
+        // Out-of-range digit (only two angles): no switch, no dirty.
+        let ctx = egui::Context::default();
+        let mut app = ready(PreviewTab::Multicam);
+        press_number(&ctx, &mut app, egui::Key::Num9, plain, false);
+        assert_eq!(clip_media_id(&app), "media-cam1");
+        assert!(!app.dirty);
+
+        // Ctrl+digit chord: modifiers never match (web parity).
+        let ctx = egui::Context::default();
+        let mut app = ready(PreviewTab::Multicam);
+        press_number(&ctx, &mut app, egui::Key::Num2, ctrl, false);
+        assert_eq!(clip_media_id(&app), "media-cam1");
+        assert!(!app.dirty);
+
+        // OS key-repeat: egui rewrites a press of a key that is
+        // still down to `repeat = true` in `begin_pass`, and the
+        // poll must ignore it (web rejects `event.repeat` too).
+        // The first Num2 press switches a1 -> a2 and leaves Num2
+        // down in this ctx; after a direct switch back to a1, a
+        // repeat Num2 press (no release in between) must not
+        // switch again.
+        let ctx = egui::Context::default();
+        let mut app = ready(PreviewTab::Multicam);
+        press_number(&ctx, &mut app, egui::Key::Num2, plain, false);
+        assert_eq!(clip_angle_id(&app), "a2");
+        assert!(app.switch_selected_clip_angle("a1"));
+        app.dirty = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Num2,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: plain,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.poll_multicam_angle_key(ctx),
+        );
+        assert_eq!(clip_media_id(&app), "media-cam1");
+        assert!(!app.dirty);
+
+        // Non-Multicam tabs: the tab gate blocks every digit.
+        for tab in [PreviewTab::Program, PreviewTab::Source] {
+            let ctx = egui::Context::default();
+            let mut app = ready(tab);
+            press_number(&ctx, &mut app, egui::Key::Num2, plain, false);
+            assert_eq!(clip_media_id(&app), "media-cam1", "{tab:?}");
+            assert!(!app.dirty, "{tab:?}");
+        }
     }
 
     #[test]
