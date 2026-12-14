@@ -5098,10 +5098,16 @@ impl MediaPool {
         // carries the context-menu pending removals/reveals (item
         // ids, both layouts) out of the closure, applied below via
         // [`Self::remove`] / [`reveal_media_path`].
-        let (pending_bin_assignments, pending_item_removals, pending_item_reveals): (
+        let (
+            pending_bin_assignments,
+            pending_item_removals,
+            pending_item_reveals,
+            pending_list_actions,
+        ): (
             Vec<(MediaId, Option<String>)>,
             Vec<MediaId>,
             Vec<MediaId>,
+            Vec<MediaPoolAction>,
         ) =
             egui::ScrollArea::vertical()
                 .show(ui, |ui| {
@@ -5115,6 +5121,12 @@ impl MediaPool {
                             // here, applied after the scroll area.
                             let mut pending_removals: Vec<MediaId> = Vec::new();
                             let mut pending_reveals: Vec<MediaId> = Vec::new();
+                            // List-local actions (context-menu Add +
+                            // row Add button): the outer `actions`
+                            // arrives in this closure as `&mut [..]`,
+                            // so collect here and extend after the
+                            // scroll area (grid-arm pattern).
+                            let mut list_actions: Vec<MediaPoolAction> = Vec::new();
                             for (item, status_label) in
                                 visible.iter().zip(&status_labels)
                             {
@@ -5225,17 +5237,17 @@ impl MediaPool {
                                             .clicked();
                                     });
                                 });
-                                if add_clicked { actions.push(MediaPoolAction::AddToTimeline(item_id)); }
+                                if add_clicked { list_actions.push(MediaPoolAction::AddToTimeline(item_id)); }
                                 // T2290: right-click menu on this row
                                 // (name-label response, above); Add
-                                // pushes onto the same outer `actions`
+                                // pushes onto the list-local actions
                                 // the button used, remove/reveal land
                                 // in the pendings returned below.
                                 if let Some(name_response) = &name_response {
                                     Self::render_item_context_menu(
                                         name_response,
                                         *item,
-                                        &mut *actions,
+                                        &mut list_actions,
                                         &mut pending_removals,
                                         &mut pending_reveals,
                                     );
@@ -5245,6 +5257,7 @@ impl MediaPool {
                                 pending_bin_assignments,
                                 pending_removals,
                                 pending_reveals,
+                                list_actions,
                             )
                         }
                         MediaPoolViewMode::GridLarge | MediaPoolViewMode::GridSmall => {
@@ -5334,11 +5347,12 @@ impl MediaPool {
                                     })
                                     .inner;
                             actions.extend(grid_actions);
-                            (Vec::new(), grid_removals, grid_reveals)
+                            (Vec::new(), grid_removals, grid_reveals, Vec::new())
                         }
                     }
                 })
                 .inner;
+        actions.extend(pending_list_actions);
         // Apply list-row assignment clicks now that the scroll
         // closure (and its borrowed `visible` refs) has returned.
         // Unknown items/bins are rejected by `assign_to_bin`
