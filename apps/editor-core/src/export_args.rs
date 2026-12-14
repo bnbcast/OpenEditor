@@ -22,7 +22,7 @@
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
 //!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage?,
-//!    captionBurnIn?, videoFilter? }`.
+//!    captionBurnIn?, videoFilter?, loudnorm? }`.
 //! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
@@ -84,6 +84,32 @@
 //! control character or `://` is rejected with an `Err` naming
 //! `ctx.captionSidecarPath` (an apostrophe cannot be represented safely
 //! in the filter argument).
+//!
+//! LOUDNORM (T1374): opt-in strict-bool `ctx.loudnorm` (absent/null/
+//! `false` = off, byte-identical baseline argv; any other type is an
+//! `Err` naming the key, like `captionBurnIn`). When `true` in a
+//! whole-file export with a mixdown WAV, the builder emits its only
+//! `-af` argument -- `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` --
+//! in the whole-file audio block immediately before `-c:a aac` (after
+//! the video encode args, before the container tail and `outputPath`),
+//! so the decoded WAV audio is filtered before the AAC encode. There
+//! was no pre-existing audio filter chain to compose with (the WAV was
+//! re-encoded with `-c:a aac` (+ `-b:a`) and no `-af`), so the emitted
+//! chain is exactly that one filter. This is a dynamic SINGLE-PASS
+//! approximation: the measured two-pass normalization (measure, then
+//! apply the measured values) remains runner-level work (T1230), not
+//! this argv builder -- `ctx.loudnorm` never claims measured results.
+//! Whole-file only: in segment mode it is rejected (`unsupported
+//! loudnorm in segment mode yet`), mirroring caption burn-in --
+//! segments are video-only (`-an`, no audio input even when
+//! `audioWavPath` is set; the session WAV is muxed at join), and
+//! normalizing per chunk would measure loudness piece by piece.
+//! `loudnorm=true` without a present/non-blank `audioWavPath` is
+//! likewise an `Err` naming both keys (there is no audio stream to
+//! filter; a dangling `-af` must not be emitted or silently dropped).
+//! Unlike burn-in/sidecar captions, mkv is allowed: `-af` is a
+//! container-agnostic output option and the audio is still AAC, so
+//! the matroska tail (`-f matroska`) is unaffected.
 //!
 //! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
 //! `audioWavPath`/`captionSidecarPath` here and the
@@ -189,6 +215,7 @@
 //! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-protocol_whitelist file,pipe -i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
 //! | `captionBurnIn` (opt-in strict bool; no Electron equivalent) | when `true` (whole-file MP4 only): sidecar NOT muxed (no `-i`/`-map`/`mov_text`/language metadata); the single `-vf` gains `,subtitles='<escaped sidecar path>'` LAST (after any `videoFilter`; no `force_style`) |
 //! | `audioCodecFor` mp4/mkv -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
+//! | `loudnorm` (opt-in strict bool; no Electron equivalent) | when `true` (whole-file mp4 or mkv, WAV required; segment mode rejected): `-af loudnorm=I=-16:TP=-1.5:LRA=11:linear=true` immediately before `-c:a aac` -- single-pass dynamic approximation; measured two-pass remains runner-level (T1230) |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`); mkv -> `-f matroska`, no `-movflags` | mp4 verbatim (muxer inferred from the .mp4 output path); mkv explicit muxer before `outputPath` (mirrors native `export.rs`), output extension not consulted |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
 //! | `outputPath` last | verbatim, last |
@@ -571,6 +598,13 @@ fn validated_video_filter(ctx: &Value) -> Option<String> {
     }
 }
 
+/// Single-pass dynamic loudnorm chain for opt-in `ctx.loudnorm`
+/// (T1374; see the module header's LOUDNORM section): the only `-af`
+/// value this builder emits, applied to the decoded mixdown WAV
+/// before the AAC encode. Measured two-pass normalization stays
+/// runner-level (T1230); this is the one-invocation approximation.
+const LOUDNORM_FILTER: &str = "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true";
+
 /// `subtitles='<escaped-path>'` filter fragment for caption burn-in
 /// (design §5.2): the sidecar path with `\` -> `/`, then `:` -> `\:`,
 /// wrapped in single quotes -- the shape probed against the bundled
@@ -879,6 +913,38 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     } else {
         None
     };
+    // Optional loudnorm (`ctx.loudnorm`, strict bool; see the module
+    // header's LOUDNORM section): absent/null/false keep the
+    // byte-identical baseline. When true it needs a whole-file audio
+    // stream to filter: segment mode carries no audio (the session
+    // WAV is muxed at join, and per-chunk normalization would measure
+    // each piece separately), so reject it there like burn-in; and a
+    // video-only export has no stream for `-af` to act on, so require
+    // the mixdown WAV instead of emitting a dangling filter. mkv is
+    // allowed (`-af` is container-agnostic; audio stays AAC).
+    let loudnorm: bool = match ctx.get("loudnorm") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("ctx.loudnorm must be a boolean when present".to_string()),
+    };
+    if loudnorm {
+        if segment.is_some() {
+            return Err(
+                "unsupported loudnorm in segment mode yet: export_build_args \
+                 builds video-only MPEG-TS segments (the mixdown WAV is muxed \
+                 at join, and per-chunk loudness normalization would measure \
+                 each piece separately); loudnorm is whole-file only"
+                    .to_string(),
+            );
+        }
+        if audio_wav_path.is_none() {
+            return Err(
+                "ctx.loudnorm requires ctx.audioWavPath (a non-blank mixdown \
+                 WAV): set loudnorm=false or pass the WAV to normalize"
+                    .to_string(),
+            );
+        }
+    }
     if segment.is_some() && caption_sidecar_path.is_some() {
         return Err(
             "unsupported captionSidecarPath in segment mode yet: export_build_args builds \
@@ -1098,6 +1164,15 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
         // be a no-op for ffmpeg, but emitting it only here keeps video-only
         // argv honest).
         if audio_wav_path.is_some() {
+            // T1374: the builder's only `-af` site. No pre-existing
+            // audio filter chain exists to comma-append to (the WAV
+            // was re-encoded bare), so the chain is exactly
+            // `LOUDNORM_FILTER`; loudnorm-without-WAV and segment mode
+            // were rejected above, so no other case reaches here.
+            if loudnorm {
+                args.push("-af".to_string());
+                args.push(LOUDNORM_FILTER.to_string());
+            }
             args.push("-c:a".to_string());
             args.push("aac".to_string());
             if let Some(kbps) = audio_bitrate_kbps {
@@ -2091,6 +2166,182 @@ mod tests {
         ctx["captionLanguage"] = json!(42);
         let err = build_args(&ctx).expect_err("non-string language must be rejected");
         assert!(err.contains("ctx.captionLanguage must be a string"), "{err}");
+    }
+
+    #[test]
+    fn loudnorm_absent_false_and_null_are_byte_identical_to_baseline() {
+        // Baseline = the default fixture argv with no `loudnorm` key
+        // (pinned by `valid_whole_file_argv_is_unchanged_golden`);
+        // `false`/null must reproduce it exactly -- no `-af` element.
+        let baseline = build_args(&base_ctx()).expect("default ctx builds");
+        assert!(!baseline.iter().any(|a| a == "-af"), "{}", baseline.join(" "));
+        for value in [json!(false), Value::Null] {
+            let mut ctx = base_ctx();
+            ctx["loudnorm"] = value.clone();
+            assert_eq!(
+                build_args(&ctx).expect("loudnorm off builds"),
+                baseline,
+                "loudnorm {value} must keep the baseline argv"
+            );
+        }
+    }
+
+    #[test]
+    fn loudnorm_true_whole_file_exact_argv_with_af_before_audio_codec() {
+        // Exact golden: the whole-file baseline argv with the single
+        // `-af loudnorm=...` pair inserted immediately before `-c:a`
+        // (the builder's only `-af` site; there was no prior audio
+        // filter chain to compose with).
+        let mut ctx = base_ctx();
+        ctx["loudnorm"] = json!(true);
+        let args = build_args(&ctx).expect("loudnorm ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        assert_eq!(args.iter().filter(|a| *a == "-af").count(), 1);
+    }
+
+    #[test]
+    fn loudnorm_mkv_whole_file_is_allowed() {
+        // `-af` is container-agnostic and the audio stays AAC, so mkv
+        // takes loudnorm (unlike the MP4-only caption shapes): the
+        // only tail difference is `-f matroska` for faststart.
+        let mut ctx = mkv_ctx();
+        ctx["loudnorm"] = json!(true);
+        let args = build_args(&ctx).expect("mkv + loudnorm builds");
+        assert!(
+            pair(&args, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"),
+            "{}",
+            args.join(" ")
+        );
+        assert!(pair(&args, "-f", "matroska"), "{}", args.join(" "));
+        assert!(pair(&args, "-c:a", "aac"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-movflags"), "{}", args.join(" "));
+        let af_at = args.iter().position(|a| a == "-af").expect("-af present");
+        assert_eq!(args[af_at + 2], "-c:a", "{}", args.join(" "));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mkv"));
+    }
+
+    #[test]
+    fn loudnorm_true_with_caption_mux_keeps_pinned_maps() {
+        // With pinned `-map` caption muxing the plain `-af` still
+        // applies to the single mapped output audio stream.
+        let mut ctx = base_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        ctx["captionLanguage"] = json!("eng");
+        ctx["loudnorm"] = json!(true);
+        let args = build_args(&ctx).expect("loudnorm + sidecar mux builds");
+        assert!(
+            pair(&args, "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"),
+            "{}",
+            args.join(" ")
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "-map 0:v:0 -map 1:a:0 -map 2:0 -c:s:0 mov_text -metadata:s:s:0 language=eng"
+            ),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn loudnorm_in_segment_mode_is_rejected_not_dropped() {
+        // Segments are video-only MPEG-TS pieces (the WAV is muxed at
+        // join), so per-segment normalization would measure loudness
+        // per chunk: reject rather than silently drop -- even though
+        // the fixture WAV is present (and ignored in segment mode).
+        let mut ctx = segment_ctx();
+        ctx["loudnorm"] = json!(true);
+        let err = build_args(&ctx).expect_err("segment + loudnorm must be rejected");
+        assert!(
+            err.contains("unsupported loudnorm in segment mode yet"),
+            "{err}"
+        );
+        assert!(err.contains("whole-file only"), "{err}");
+    }
+
+    #[test]
+    fn loudnorm_bad_type_is_rejected() {
+        for value in [json!("yes"), json!(1), json!({}), json!([])] {
+            let mut ctx = base_ctx();
+            ctx["loudnorm"] = value.clone();
+            let err = build_args(&ctx).expect_err("non-bool loudnorm must be rejected");
+            assert!(
+                err.contains("ctx.loudnorm must be a boolean"),
+                "loudnorm={value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn loudnorm_true_without_audio_wav_is_rejected() {
+        // No audio stream to filter: a dangling `-af` (or a silently
+        // dropped request) would be dishonest, so name both keys.
+        for wav in [Value::Null, json!(""), json!("   ")] {
+            let mut ctx = base_ctx();
+            ctx["audioWavPath"] = wav.clone();
+            ctx["loudnorm"] = json!(true);
+            let err = build_args(&ctx).expect_err("loudnorm without WAV must be rejected");
+            assert!(err.contains("ctx.loudnorm"), "wav={wav}: {err}");
+            assert!(err.contains("ctx.audioWavPath"), "wav={wav}: {err}");
+        }
     }
 
     #[test]

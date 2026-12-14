@@ -3399,7 +3399,7 @@ mod tests {
         let blank = blank_text_slot();
         let mut blank_only = *spec("builtin-countdown");
         blank_only.placeholder_count = 1; // 1 slot - 1 text slot = 0 media
-        blank_only.text_slots = &[blank];
+        blank_only.text_slots = Box::leak(vec![blank].into_boxed_slice());
         assert_eq!(template_clip_count(&blank_only), 0);
 
         // Copy slots outnumbering the editable count saturate media at 0.
@@ -3588,7 +3588,7 @@ mod tests {
         let blank = blank_text_slot();
         let mut blank_only = *spec("builtin-countdown");
         blank_only.placeholder_count = 1;
-        blank_only.text_slots = &[blank];
+        blank_only.text_slots = Box::leak(vec![blank].into_boxed_slice());
         assert_eq!(template_clip_count(&blank_only), 0);
         let error = apply_template_to_project(&blank_only, &mut project)
             .expect_err("blank-only template must be rejected");

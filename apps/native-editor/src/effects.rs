@@ -1411,7 +1411,7 @@ mod tests {
         let bright = state(10.0, 0.0, 0.0, 0.0);
         let blur = state(0.0, 0.0, 0.0, 3.0);
         let forward = [bright.clone(), blur.clone()];
-        let swapped = [blur, bright.clone()];
+        let swapped = [blur.clone(), bright.clone()];
         // Premise: the chains themselves differ by order...
         assert_ne!(ffmpeg_filter_chain(&forward), ffmpeg_filter_chain(&swapped));
         // ...so the chain-hashed fingerprints differ.

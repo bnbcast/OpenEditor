@@ -464,7 +464,7 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
 /// stored dialog state -- because the caller owns the queue (in
 /// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
 /// location too; [`ExportDialogState`] deliberately stays exactly the
-/// settings, dialog-only burn-in toggle, and run-result fields
+/// settings, dialog-only burn-in/loudnorm toggles, and run-result fields
 /// documented on it.
 pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
     save_queue_to_path(queue, path)
@@ -664,8 +664,8 @@ where
 // ---------------------------------------------------------------------------
 
 /// State for the export dialog window: the settings being edited, the
-/// dialog-only caption burn-in toggle, plus the progress/result of the
-/// last (or in-flight) export.
+/// dialog-only caption burn-in and loudness-normalize toggles, plus the
+/// progress/result of the last (or in-flight) export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -688,6 +688,19 @@ pub struct ExportDialogState {
     /// this dialog only records the user's choice, whose ASS sidecar +
     /// libass requirements are checked at export time.
     pub burn_in_captions: bool,
+    /// Loudness-normalize toggle edited by the window's
+    /// "Loudness normalize (single-pass)" checkbox (default `false`;
+    /// [`Self::reset`] clears it).
+    ///
+    /// Dialog-state only, by design: this is deliberately *not* a field
+    /// of [`ExportSettings`] and is *not* written by
+    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
+    /// so persisted settings/queue snapshots are unchanged. Threading
+    /// this flag into the queue runner's ctx is the integrator's runner
+    /// step, not this dialog's: editor-core already accepts a strict-bool
+    /// `loudnorm` ctx key (T1374), so the integrator sets that ctx key
+    /// when this toggle is on; this dialog only records the choice.
+    pub loudnorm: bool,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -705,6 +718,7 @@ impl ExportDialogState {
         Self {
             settings,
             burn_in_captions: false,
+            loudnorm: false,
             started: false,
             progress: None,
             result: None,
@@ -719,7 +733,10 @@ impl ExportDialogState {
     /// `burn_in_captions` is likewise deliberately *not* included: it
     /// is dialog-state only (not an [`ExportSettings`] field), and
     /// threading it into the queue runner's ctx (`with_caption_burn_in`,
-    /// T1314) is the integrator's runner step.
+    /// T1314) is the integrator's runner step. `loudnorm` is likewise
+    /// deliberately *not* included, for the same reason; threading it
+    /// into the runner's ctx (the strict-bool `loudnorm` key, T1374) is
+    /// likewise the integrator's runner step.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -727,9 +744,9 @@ impl ExportDialogState {
     /// Restore settings previously produced by
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
-    /// `self.settings` is replaced: `burn_in_captions` and
+    /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`, and
     /// `started`/`progress`/`result` are left untouched (restoring
-    /// neither starts nor clears an export, nor toggles burn-in), and
+    /// neither starts nor clears an export, nor toggles burn-in/loudnorm), and
     /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
@@ -743,7 +760,7 @@ impl ExportDialogState {
     ///
     /// There is deliberately no stored `queue_path` field to consult:
     /// [`ExportDialogState`] is exactly the settings, dialog-only
-    /// burn-in toggle, and run-state fields documented above, the
+    /// burn-in/loudnorm toggles, and run-state fields documented above, the
     /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
     /// settings-driven path should call
@@ -2279,6 +2296,4 @@ mod tests {
             EXPORT_QUEUE_SNAPSHOT_ENV_VAR,
             "OPENREEL_EXPORT_QUEUE_PATH",
             "public default reads this variable on every call"
-        );
-    }
-}
+        )

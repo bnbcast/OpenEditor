@@ -1293,6 +1293,331 @@ pub fn preview_overlay_for(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Persistence bridge: TextClip <-> model::TextClip
+// ---------------------------------------------------------------------------
+//
+// Mirrors the shapes bridge (shapes.rs §Persistence bridge): pure per-clip
+// mappers plus Project.text_clips helpers. Everything the native view
+// cannot represent (whole transform, font family/weight/style, vertical
+// align, line height, letter spacing, shadow, decoration, fill/strokes/
+// background_box/shader, animation, keyframes, effects, blend, emphasis,
+// behind_subject, metadata, text3d, scroll, runs, extras) is dropped on
+// import and — on a matched apply — carried over from the existing model
+// clip verbatim; fresh clips get the web defaults (DEFAULT_TEXT_STYLE /
+// DEFAULT_TEXT_TRANSFORM in core text/types.ts). Text colours quantise to
+// #rrggbb (alpha dropped, read back as 1.0). "justify" imports as Center.
+// The per-channel quantiser is the existing `channel_to_u8` above (same
+// rule the shapes copy uses), so it is not redefined here.
+
+/// RGB as a core `#rrggbb` hex colour (alpha has no model counterpart here).
+fn rgba_to_hex_color(rgba: [f32; 4]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel_to_u8(rgba[0]),
+        channel_to_u8(rgba[1]),
+        channel_to_u8(rgba[2])
+    )
+}
+
+/// Parse `#rrggbb` / `rrggbb` into linear RGBA with alpha 1. Six-digit
+/// only; the `is_ascii` guard keeps multibyte input from panicking on
+/// byte slices (copied from shapes.rs, where the app-side copy lacked it).
+fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok().map(|v| v as f32 / 255.0);
+    Some([
+        channel(&hex[0..2])?,
+        channel(&hex[2..4])?,
+        channel(&hex[4..6])?,
+        1.0,
+    ])
+}
+
+/// Core `DEFAULT_TEXT_TRANSFORM` (centred, unit scale). NOTE: for text,
+/// `scale` is a glyph-scale multiplier (identity = 1,1) — unlike the
+/// shapes bridge, where scale encodes the rect size. Do not reuse
+/// `rect_frac_from_transform` semantics here.
+fn default_text_transform() -> model::Transform {
+    model::Transform {
+        position: model::Point { x: 0.5, y: 0.5 },
+        scale: model::Point { x: 1.0, y: 1.0 },
+        rotation: 0.0,
+        anchor: model::Point { x: 0.5, y: 0.5 },
+        opacity: 1.0,
+        border_radius: None,
+        fit_mode: None,
+        rotate_3d: None,
+        perspective: None,
+        transform_style: None,
+        crop: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+impl TextClip {
+    /// Convert to a project-file [`model::TextClip`] on track `track_id`.
+    /// Method form of [`text_clip_to_model`]; pure — `self` is sanitised
+    /// on a copy via [`TextClip::new`], never mutated.
+    pub fn to_model(&self, track_id: &str) -> model::TextClip {
+        text_clip_to_model(self, track_id)
+    }
+
+    /// Native preview clip from a project-file [`model::TextClip`].
+    /// Method form of [`model_to_text_clip`]; pure, sanitised on import.
+    pub fn from_model(clip: &model::TextClip) -> Self {
+        model_to_text_clip(clip)
+    }
+}
+
+/// Convert a native [`TextClip`] to a project-file [`model::TextClip`]
+/// (`Project.text_clips` entry) on track `track_id`. Pure. Mapping per
+/// the module's bridge table: view-owned fields fresh (id, sanitised
+/// times, top-level `text`, font size, colours, align, single stroke);
+/// everything else takes the web defaults (`None`/empty) — matched-clip
+/// preservation lives in [`apply_text_clips_to_project`], not here.
+pub fn text_clip_to_model(clip: &TextClip, track_id: &str) -> model::TextClip {
+    let clean = TextClip::new(
+        clip.id.clone(),
+        clip.start_time,
+        clip.duration,
+        clip.style.clone(),
+    );
+    let outline = clean.style.sanitized_outline_width_px();
+    model::TextClip {
+        id: clean.id,
+        track_id: track_id.to_string(),
+        start_time: clean.start_time,
+        duration: clean.duration,
+        text: clean.style.text.clone(),
+        style: model::TextStyle {
+            font_family: "Inter".to_string(),
+            font_size: f64::from(sanitize_font_size_px(clean.style.font_size_px)),
+            font_weight: serde_json::json!("bold"),
+            font_style: "normal".to_string(),
+            color: rgba_to_hex_color(clean.style.color),
+            background_color: clean.style.bg.map(rgba_to_hex_color),
+            stroke_color: (outline > 0.0).then(|| rgba_to_hex_color(clean.style.outline_color)),
+            stroke_width: (outline > 0.0).then(|| f64::from(outline)),
+            shadow_color: None,
+            shadow_blur: None,
+            shadow_offset_x: None,
+            shadow_offset_y: None,
+            text_align: match clean.style.align {
+                TextAlign::Left => "left".to_string(),
+                TextAlign::Center => "center".to_string(),
+                TextAlign::Right => "right".to_string(),
+            },
+            vertical_align: "middle".to_string(),
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            text_decoration: None,
+            fill: None,
+            strokes: None,
+            background_box: None,
+            shader: None,
+            extra: BTreeMap::new(),
+        },
+        transform: default_text_transform(),
+        animation: None,
+        keyframes: Vec::new(),
+        effects: None,
+        blend_mode: None,
+        blend_opacity: None,
+        emphasis_animation: None,
+        behind_subject: None,
+        metadata: None,
+        text3d: None,
+        scroll: None,
+        runs: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Convert a project-file [`model::TextClip`] back to the native preview
+/// clip. Pure; sanitised on import via [`TextClip::new`] plus the seeded
+/// outline pair. Dropped (no view counterpart; preserved on matched
+/// apply): `track_id`, whole `transform`, font family/weight/style,
+/// shadow fields, vertical align, line height, letter spacing,
+/// decoration, fill/strokes/background_box/shader, web `animation`,
+/// keyframes, effects, blend fields, emphasis, behind_subject, metadata,
+/// text3d, scroll, runs, extras. `"justify"` imports as
+/// [`TextAlign::Center`] (the view has no Justify variant).
+pub fn model_to_text_clip(clip: &model::TextClip) -> TextClip {
+    let mut style = TextClipStyle::default();
+    style.text = clip.text.clone();
+    if clip.style.font_size.is_finite() && clip.style.font_size > 0.0 {
+        style.font_size_px = clip.style.font_size as f32;
+    }
+    if let Some(color) = parse_hex_color(&clip.style.color) {
+        style.color = color;
+    }
+    if let Some(bg) = clip
+        .style
+        .background_color
+        .as_deref()
+        .and_then(parse_hex_color)
+    {
+        style.bg = Some(bg);
+    }
+    style.align = match clip.style.text_align.as_str() {
+        "left" => TextAlign::Left,
+        "right" => TextAlign::Right,
+        _ => TextAlign::Center,
+    };
+    if let Some(width) = clip.style.stroke_width {
+        style.outline_width_px = sanitize_outline_width_px(width as f32);
+    }
+    if let Some(color) = clip
+        .style
+        .stroke_color
+        .as_deref()
+        .and_then(parse_hex_color)
+    {
+        style.outline_color = color;
+    }
+    TextClip::new(clip.id.clone(), clip.start_time, clip.duration, style)
+}
+
+/// Preview clips for a slice of model text clips, in slice order. Pure.
+pub fn text_clips_from_model(clips: &[model::TextClip]) -> Vec<TextClip> {
+    clips.iter().map(model_to_text_clip).collect()
+}
+
+/// Snapshot `project.text_clips` as native preview clips, in vec order.
+/// `None` (and `Some(vec![])`) snapshots to empty. Pure.
+pub fn text_clips_snapshot_from_project(project: &model::Project) -> Vec<TextClip> {
+    text_clips_from_model(project.text_clips.as_deref().unwrap_or(&[]))
+}
+
+/// Append `clip` to `project.text_clips` (initialising the vec when
+/// `None`) as `text_clip_to_model(clip, track_id)`; returns the new
+/// index. No id uniqueness check and no empty-id minting — the caller
+/// owns ids ([`next_text_clip_id`]); a duplicate (or empty) id simply
+/// appends. Minting for empty ids happens only on the
+/// [`apply_text_clips_to_project`] append path.
+pub fn add_text_to_project(
+    project: &mut model::Project,
+    clip: &TextClip,
+    track_id: &str,
+) -> usize {
+    let model_clip = text_clip_to_model(clip, track_id);
+    let clips = project.text_clips.get_or_insert_default();
+    clips.push(model_clip);
+    clips.len() - 1
+}
+
+/// Remove the first `project.text_clips` entry with this id; `false`
+/// (no mutation) when absent/`None`. Leaves `Some(vec![])` after the
+/// last removal.
+pub fn remove_text_from_project(project: &mut model::Project, id: &str) -> bool {
+    let Some(clips) = project.text_clips.as_mut() else {
+        return false;
+    };
+    let Some(index) = clips.iter().position(|clip| clip.id == id) else {
+        return false;
+    };
+    clips.remove(index);
+    true
+}
+
+/// Write `clips` into `project.text_clips` immediately, one at a time,
+/// returning how many were written. Preferred write-back (over any
+/// replace-all sync): never deletes a model clip. Matched clips (first
+/// id match, non-empty id) update in place; model-only fields carry
+/// over from the matched clip — including its `track_id` and whole
+/// `transform` — except `runs`, which is dropped when the text changed
+/// (stale runs would override the edit in web rich-text rendering).
+/// Unmatched model clips survive untouched; empty input is a no-op.
+/// New clips (no match) append on `track_id`; an empty-id new clip
+/// first gets an id minted by [`next_text_clip_id`] over the project's
+/// current clips (so repeated empty-id clips in one call mint distinct
+/// ids, as each append lands in the project before the next mint).
+pub fn apply_text_clips_to_project(
+    project: &mut model::Project,
+    clips: &[TextClip],
+    track_id: &str,
+) -> usize {
+    let mut written = 0;
+    for clip in clips {
+        let matched_index = if clip.id.is_empty() {
+            None
+        } else {
+            project
+                .text_clips
+                .as_ref()
+                .and_then(|cs| cs.iter().position(|c| c.id == clip.id))
+        };
+        match matched_index {
+            Some(index) => {
+                let existing = project
+                    .text_clips
+                    .as_ref()
+                    .expect("matched index implies text_clips is Some")[index]
+                    .clone();
+                let mut fresh = text_clip_to_model(clip, track_id);
+                // Model-only fields: carry over from the matched clip.
+                fresh.track_id = existing.track_id;
+                fresh.transform = existing.transform;
+                fresh.animation = existing.animation;
+                fresh.keyframes = existing.keyframes;
+                fresh.effects = existing.effects;
+                fresh.blend_mode = existing.blend_mode;
+                fresh.blend_opacity = existing.blend_opacity;
+                fresh.emphasis_animation = existing.emphasis_animation;
+                fresh.behind_subject = existing.behind_subject;
+                fresh.metadata = existing.metadata;
+                fresh.text3d = existing.text3d;
+                fresh.scroll = existing.scroll;
+                fresh.extra = existing.extra;
+                fresh.runs = if fresh.text == existing.text {
+                    existing.runs
+                } else {
+                    None
+                };
+                fresh.style.font_family = existing.style.font_family;
+                fresh.style.font_weight = existing.style.font_weight;
+                fresh.style.font_style = existing.style.font_style;
+                fresh.style.shadow_color = existing.style.shadow_color;
+                fresh.style.shadow_blur = existing.style.shadow_blur;
+                fresh.style.shadow_offset_x = existing.style.shadow_offset_x;
+                fresh.style.shadow_offset_y = existing.style.shadow_offset_y;
+                fresh.style.vertical_align = existing.style.vertical_align;
+                fresh.style.line_height = existing.style.line_height;
+                fresh.style.letter_spacing = existing.style.letter_spacing;
+                fresh.style.text_decoration = existing.style.text_decoration;
+                fresh.style.fill = existing.style.fill;
+                fresh.style.strokes = existing.style.strokes;
+                fresh.style.background_box = existing.style.background_box;
+                fresh.style.shader = existing.style.shader;
+                fresh.style.extra = existing.style.extra;
+                project
+                    .text_clips
+                    .as_mut()
+                    .expect("matched index implies text_clips is Some")[index] = fresh;
+            }
+            None => {
+                if clip.id.is_empty() {
+                    // Apply-add path only: mint against the project's
+                    // current clips (already-appended clips from this
+                    // call are included, so mints stay distinct).
+                    let existing = text_clips_snapshot_from_project(project);
+                    let mut minted = clip.clone();
+                    minted.id = next_text_clip_id(&existing);
+                    add_text_to_project(project, &minted, track_id);
+                } else {
+                    add_text_to_project(project, clip, track_id);
+                }
+            }
+        }
+        written += 1;
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2494,5 +2819,465 @@ mod tests {
                 render_preview_overlay_styled(ui.painter(), preview(), &clips, f64::NAN);
             });
         });
+    }
+
+    // -- persistence bridge: TextClip <-> model::TextClip (TEXTCLIP-PERSIST) -
+
+    /// Minimal `Project` (no `Default` impl): only the serde-required
+    /// fields; `text_clips` starts as `None` (mirrors the shapes helper).
+    fn bridge_test_project() -> model::Project {
+        serde_json::from_value(serde_json::json!({
+            "id": "p1",
+            "name": "Text Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {
+                "width": 1920,
+                "height": 1080,
+                "frameRate": 30.0,
+                "sampleRate": 48000,
+                "channels": 2,
+            },
+            "mediaLibrary": {},
+            "timeline": {},
+        }))
+        .expect("minimal project JSON")
+    }
+
+    /// A w5-like model clip carrying sentinel values in every field the
+    /// native view cannot represent, so a round-trip test can prove the
+    /// matched apply preserves them all.
+    fn sentinel_model_clip() -> model::TextClip {
+        let view = TextClip::new(
+            "text-1",
+            1.0,
+            5.0,
+            TextClipStyle {
+                text: "Compat title".to_string(),
+                font_size_px: 64.0,
+                color: [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0],
+                align: TextAlign::Left,
+                bg: Some([0.0, 0.0, 0.0, 1.0]),
+                outline_width_px: 2.0,
+                outline_color: [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0],
+                ..TextClipStyle::default()
+            },
+        );
+        let mut m = text_clip_to_model(&view, "track-video");
+        // Style fields with no view counterpart.
+        m.style.font_family = "Lora".to_string();
+        m.style.font_weight = serde_json::json!(700);
+        m.style.font_style = "italic".to_string();
+        m.style.shadow_color = Some("#000000".to_string());
+        m.style.shadow_blur = Some(4.0);
+        m.style.shadow_offset_x = Some(1.0);
+        m.style.shadow_offset_y = Some(2.0);
+        m.style.vertical_align = "top".to_string();
+        m.style.line_height = 1.5;
+        m.style.letter_spacing = 0.1;
+        m.style.text_decoration = Some("underline".to_string());
+        m.style.fill = Some(serde_json::json!({"type": "gradient", "sentinel": "fill"}));
+        m.style.strokes = Some(serde_json::json!([{"sentinel": "strokes"}]));
+        m.style.background_box = Some(serde_json::json!({"sentinel": "background_box"}));
+        m.style.shader = Some(serde_json::json!({"sentinel": "shader"}));
+        m.style
+            .extra
+            .insert("style_sentinel".to_string(), serde_json::json!("keep-style"));
+        // Whole transform (position/rotation/opacity not editable in P0).
+        m.transform.position = model::Point { x: 0.5, y: 0.8 };
+        m.transform.scale = model::Point { x: 1.2, y: 1.2 };
+        m.transform.rotation = 15.0;
+        m.transform.opacity = 0.4;
+        m.transform
+            .extra
+            .insert("transform_sentinel".to_string(), serde_json::json!("keep-transform"));
+        // Clip-level model-only fields.
+        m.animation = Some(serde_json::json!({"preset": "fade", "sentinel": "animation"}));
+        m.keyframes = vec![model::Keyframe {
+            id: "k1".to_string(),
+            time: 0.5,
+            property: "opacity".to_string(),
+            value: serde_json::json!(0.5),
+            easing: "linear".to_string(),
+            bezier_handles: None,
+            roving: None,
+            interpolation_in: None,
+            interpolation_out: None,
+            spatial_mode: None,
+            spatial_in: None,
+            spatial_out: None,
+            extra: BTreeMap::new(),
+        }];
+        m.effects = Some(vec![model::Effect {
+            id: "e1".to_string(),
+            effect_type: "brightness".to_string(),
+            params: BTreeMap::new(),
+            enabled: true,
+            metadata: Some(serde_json::json!({"sentinel": "effect"})),
+            extra: BTreeMap::new(),
+        }]);
+        m.blend_mode = Some("multiply".to_string());
+        m.blend_opacity = Some(0.7);
+        m.emphasis_animation = Some(serde_json::json!({"sentinel": "emphasis"}));
+        m.behind_subject = Some(true);
+        m.metadata = Some(serde_json::json!({"sentinel": "metadata"}));
+        m.text3d = Some(serde_json::json!({"sentinel": "text3d"}));
+        m.scroll = Some(serde_json::json!({"sentinel": "scroll"}));
+        m.runs = Some(serde_json::json!([{"text": "Compat title", "sentinel": "runs"}]));
+        m.extra
+            .insert("clip_sentinel".to_string(), serde_json::json!("keep-clip"));
+        m
+    }
+
+    #[test]
+    fn bridge_to_model_default_clip_matches_web_defaults() {
+        let view = TextClip::new("text-1", 1.0, 5.0, TextClipStyle::default());
+        let m = view.to_model("track-text");
+        // Free-fn and method forms agree.
+        assert_eq!(m, text_clip_to_model(&view, "track-text"));
+        assert_eq!(m.id, "text-1");
+        assert_eq!(m.track_id, "track-text");
+        assert_eq!(m.start_time, 1.0);
+        assert_eq!(m.duration, 5.0);
+        assert_eq!(m.text, "New Title", "top-level text, not style.text");
+        assert_eq!(m.style.font_family, "Inter");
+        assert_eq!(m.style.font_weight, serde_json::json!("bold"));
+        assert_eq!(m.style.font_style, "normal");
+        assert_eq!(m.style.font_size, 48.0);
+        assert_eq!(m.style.color, "#ffffff");
+        assert_eq!(m.style.background_color, None);
+        assert_eq!(m.style.stroke_color, None, "native default outline is off");
+        assert_eq!(m.style.stroke_width, None);
+        assert_eq!(m.style.text_align, "center");
+        assert_eq!(m.style.vertical_align, "middle");
+        assert_eq!(m.style.line_height, 1.2);
+        assert_eq!(m.style.letter_spacing, 0.0);
+        assert_eq!(m.style.shadow_color, None);
+        assert_eq!(m.style.shadow_blur, None);
+        assert_eq!(m.style.shadow_offset_x, None);
+        assert_eq!(m.style.shadow_offset_y, None);
+        assert_eq!(m.style.text_decoration, None);
+        assert_eq!(m.style.fill, None);
+        assert_eq!(m.style.strokes, None);
+        assert_eq!(m.style.background_box, None);
+        assert_eq!(m.style.shader, None);
+        assert!(m.style.extra.is_empty());
+        assert_eq!(m.transform.position, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(m.transform.scale, model::Point { x: 1.0, y: 1.0 });
+        assert_eq!(m.transform.rotation, 0.0);
+        assert_eq!(m.transform.anchor, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(m.transform.opacity, 1.0);
+        assert_eq!(m.transform.border_radius, None);
+        assert_eq!(m.transform.fit_mode, None);
+        assert_eq!(m.transform.rotate_3d, None);
+        assert_eq!(m.transform.perspective, None);
+        assert_eq!(m.transform.transform_style, None);
+        assert_eq!(m.transform.crop, None);
+        assert!(m.transform.extra.is_empty());
+        assert_eq!(m.animation, None);
+        assert!(m.keyframes.is_empty());
+        assert_eq!(m.effects, None);
+        assert_eq!(m.blend_mode, None);
+        assert_eq!(m.blend_opacity, None);
+        assert_eq!(m.emphasis_animation, None);
+        assert_eq!(m.behind_subject, None);
+        assert_eq!(m.metadata, None);
+        assert_eq!(m.text3d, None);
+        assert_eq!(m.scroll, None);
+        assert_eq!(m.runs, None);
+        assert!(m.extra.is_empty());
+    }
+
+    #[test]
+    fn bridge_roundtrip_model_view_model_preserves_sentinel_extra_and_transform() {
+        let model = sentinel_model_clip();
+        let view = TextClip::from_model(&model);
+        // Free-fn and method forms agree.
+        assert_eq!(view, model_to_text_clip(&model));
+        // View-owned fields seeded (incl. the single outline pair).
+        assert_eq!(view.id, "text-1");
+        assert_eq!(view.start_time, 1.0);
+        assert_eq!(view.duration, 5.0);
+        assert_eq!(view.style.text, "Compat title");
+        assert_eq!(view.style.font_size_px, 64.0);
+        assert_eq!(view.style.color, [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0]);
+        assert_eq!(view.style.bg, Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(view.style.align, TextAlign::Left);
+        assert_eq!(view.style.outline_width_px, 2.0);
+        assert_eq!(
+            view.style.outline_color,
+            [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0]
+        );
+
+        // `to_model` alone stamps the fresh defaults — sentinel
+        // preservation is the matched apply's job, not the mapper's.
+        let direct = view.to_model("track-other");
+        assert_eq!(direct.transform.position, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(direct.style.font_family, "Inter");
+        assert_eq!(direct.runs, None);
+
+        // Edit view-owned fields only (text unchanged, so runs survive).
+        let mut edited = view.clone();
+        edited.start_time = 3.0;
+        edited.duration = 4.0;
+        edited.style.font_size_px = 32.0;
+
+        let mut project = bridge_test_project();
+        project.text_clips = Some(vec![model.clone()]);
+        let written = apply_text_clips_to_project(&mut project, &[edited], "track-other");
+        assert_eq!(written, 1);
+        let clips = project.text_clips.as_ref().expect("text_clips present");
+        assert_eq!(clips.len(), 1, "matched clip updates in place, no append");
+        let out = &clips[0];
+        // View-owned fields fresh; track_id preserved from the model clip
+        // despite the different caller-supplied argument.
+        assert_eq!(out.id, "text-1");
+        assert_eq!(out.track_id, "track-video");
+        assert_eq!(out.start_time, 3.0);
+        assert_eq!(out.duration, 4.0);
+        assert_eq!(out.text, "Compat title");
+        assert_eq!(out.style.font_size, 32.0);
+        assert_eq!(out.style.color, "#111827");
+        assert_eq!(out.style.background_color, Some("#000000".to_string()));
+        assert_eq!(out.style.stroke_color, Some("#111827".to_string()));
+        assert_eq!(out.style.stroke_width, Some(2.0));
+        assert_eq!(out.style.text_align, "left");
+        // Every sentinel preserved verbatim (whole transform + extras).
+        assert_eq!(out.transform, model.transform);
+        assert_eq!(out.transform.position.y, 0.8);
+        assert_eq!(out.extra, model.extra);
+        assert_eq!(out.style.extra, model.style.extra);
+        assert_eq!(out.style.font_family, "Lora");
+        assert_eq!(out.style.font_weight, serde_json::json!(700));
+        assert_eq!(out.style.font_style, "italic");
+        assert_eq!(out.style.shadow_color, model.style.shadow_color);
+        assert_eq!(out.style.shadow_blur, model.style.shadow_blur);
+        assert_eq!(out.style.shadow_offset_x, model.style.shadow_offset_x);
+        assert_eq!(out.style.shadow_offset_y, model.style.shadow_offset_y);
+        assert_eq!(out.style.vertical_align, "top");
+        assert_eq!(out.style.line_height, 1.5);
+        assert_eq!(out.style.letter_spacing, 0.1);
+        assert_eq!(out.style.text_decoration, model.style.text_decoration);
+        assert_eq!(out.style.fill, model.style.fill);
+        assert_eq!(out.style.strokes, model.style.strokes);
+        assert_eq!(out.style.background_box, model.style.background_box);
+        assert_eq!(out.style.shader, model.style.shader);
+        assert_eq!(out.animation, model.animation);
+        assert_eq!(out.keyframes, model.keyframes);
+        assert_eq!(out.effects, model.effects);
+        assert_eq!(out.blend_mode, model.blend_mode);
+        assert_eq!(out.blend_opacity, model.blend_opacity);
+        assert_eq!(out.emphasis_animation, model.emphasis_animation);
+        assert_eq!(out.behind_subject, model.behind_subject);
+        assert_eq!(out.metadata, model.metadata);
+        assert_eq!(out.text3d, model.text3d);
+        assert_eq!(out.scroll, model.scroll);
+        assert_eq!(out.runs, model.runs, "text unchanged: runs preserved");
+    }
+
+    #[test]
+    fn bridge_apply_text_change_drops_runs_but_keeps_other_sentinels() {
+        let model = sentinel_model_clip();
+        let mut project = bridge_test_project();
+        project.text_clips = Some(vec![model.clone()]);
+        let mut edited = model_to_text_clip(&model);
+        edited.style.text = "Edited title".to_string();
+        assert_eq!(
+            apply_text_clips_to_project(&mut project, &[edited], "track-other"),
+            1
+        );
+        let out = &project.text_clips.as_ref().expect("present")[0];
+        assert_eq!(out.text, "Edited title");
+        assert_eq!(out.runs, None, "stale runs dropped when the text changed");
+        assert_eq!(out.transform, model.transform);
+        assert_eq!(out.extra, model.extra);
+        assert_eq!(out.style.font_family, "Lora");
+        assert_eq!(out.track_id, "track-video");
+    }
+
+    #[test]
+    fn bridge_apply_appends_new_mints_empty_ids_and_preserves_unmatched() {
+        let sentinel = sentinel_model_clip(); // id "text-1"
+        let mut other = sentinel.clone();
+        other.id = "other-1".to_string();
+        other.text = "Unmatched".to_string();
+        let mut project = bridge_test_project();
+        project.text_clips = Some(vec![sentinel.clone(), other.clone()]);
+
+        let fresh = TextClip::new(
+            "text-9",
+            10.0,
+            2.0,
+            TextClipStyle {
+                text: "Fresh".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let empty1 = TextClip::new(
+            "",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Empty one".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let empty2 = TextClip::new(
+            "",
+            6.0,
+            5.0,
+            TextClipStyle {
+                text: "Empty two".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let written =
+            apply_text_clips_to_project(&mut project, &[fresh, empty1, empty2], "track-text");
+        assert_eq!(written, 3);
+        let clips = project.text_clips.as_ref().expect("present");
+        assert_eq!(clips.len(), 5);
+        // Unmatched model clips survive untouched, in place.
+        assert_eq!(clips[0], sentinel);
+        assert_eq!(clips[1], other);
+        // Explicit new id appends verbatim on the caller-supplied track.
+        assert_eq!(clips[2].id, "text-9");
+        assert_eq!(clips[2].track_id, "track-text");
+        assert_eq!(clips[2].text, "Fresh");
+        assert_eq!(clips[2].transform.position, model::Point { x: 0.5, y: 0.5 });
+        // Empty ids are minted on the apply-add path only: smallest
+        // unused "text-N" over the project ("text-2", then "text-3" once
+        // the first mint has landed in the project).
+        assert_eq!(clips[3].id, "text-2");
+        assert_eq!(clips[3].text, "Empty one");
+        assert_eq!(clips[3].track_id, "track-text");
+        assert_eq!(clips[4].id, "text-3");
+        assert_eq!(clips[4].text, "Empty two");
+
+        // `add_text_to_project` itself does not mint: an empty id
+        // appends verbatim there (the caller owns ids on that path).
+        let mut project2 = bridge_test_project();
+        let bare = TextClip::new("", 0.0, 5.0, TextClipStyle::default());
+        assert_eq!(add_text_to_project(&mut project2, &bare, "track-text"), 0);
+        assert_eq!(project2.text_clips.as_ref().expect("present")[0].id, "");
+    }
+
+    #[test]
+    fn bridge_apply_empty_is_noop_and_never_clears() {
+        // `None` project: stays `None` (not turned into `Some(vec![])`).
+        let mut project = bridge_test_project();
+        assert!(project.text_clips.is_none());
+        assert_eq!(apply_text_clips_to_project(&mut project, &[], "track-text"), 0);
+        assert!(project.text_clips.is_none());
+
+        // Populated project: untouched.
+        let model = sentinel_model_clip();
+        project.text_clips = Some(vec![model.clone()]);
+        assert_eq!(apply_text_clips_to_project(&mut project, &[], "track-text"), 0);
+        assert_eq!(project.text_clips, Some(vec![model]));
+    }
+
+    #[test]
+    fn bridge_add_text_to_project_initializes_none_and_appends() {
+        let mut project = bridge_test_project();
+        assert!(project.text_clips.is_none());
+        let first = clip("text-1", 0.0, 5.0);
+        assert_eq!(add_text_to_project(&mut project, &first, "track-text"), 0);
+        let clips = project.text_clips.as_ref().expect("created");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].track_id, "track-text");
+        assert_eq!(clips[0].text, "New Title");
+        let second = clip("text-2", 5.0, 5.0);
+        assert_eq!(add_text_to_project(&mut project, &second, "track-text"), 1);
+        assert_eq!(project.text_clips.as_ref().expect("present").len(), 2);
+    }
+
+    #[test]
+    fn bridge_remove_text_from_project_removes_first_match_only() {
+        // `None` project: false, stays `None`.
+        let mut project = bridge_test_project();
+        assert!(!remove_text_from_project(&mut project, "dup"));
+        assert!(project.text_clips.is_none());
+
+        let first = TextClip::new(
+            "dup",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "First".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let second = TextClip::new(
+            "dup",
+            5.0,
+            5.0,
+            TextClipStyle {
+                text: "Second".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        add_text_to_project(&mut project, &first, "track-text");
+        add_text_to_project(&mut project, &second, "track-text");
+
+        // Missing id: false, no mutation.
+        assert!(!remove_text_from_project(&mut project, "nope"));
+        assert_eq!(project.text_clips.as_ref().expect("present").len(), 2);
+
+        // Duplicate ids: only the first match is removed.
+        assert!(remove_text_from_project(&mut project, "dup"));
+        let clips = project.text_clips.as_ref().expect("present");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].text, "Second");
+
+        // Last removal leaves `Some(vec![])`, and a further remove is a
+        // no-op false (still `Some`, not back to `None`).
+        assert!(remove_text_from_project(&mut project, "dup"));
+        assert_eq!(project.text_clips, Some(Vec::new()));
+        assert!(!remove_text_from_project(&mut project, "dup"));
+        assert_eq!(project.text_clips, Some(Vec::new()));
+    }
+
+    #[test]
+    fn bridge_snapshot_legacy_none_and_some_empty_are_empty_and_order_preserved() {
+        // Legacy `None` (no `textClips` key) and `Some(vec![])` both
+        // snapshot to empty.
+        let mut project = bridge_test_project();
+        assert!(text_clips_snapshot_from_project(&project).is_empty());
+        project.text_clips = Some(Vec::new());
+        assert!(text_clips_snapshot_from_project(&project).is_empty());
+
+        let sentinel = sentinel_model_clip();
+        let second = text_clip_to_model(&clip("text-2", 7.0, 3.0), "track-video");
+        project.text_clips = Some(vec![sentinel.clone(), second]);
+        let snapshot = text_clips_snapshot_from_project(&project);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(
+            snapshot.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["text-1", "text-2"],
+            "vec order preserved"
+        );
+        assert_eq!(snapshot[0], model_to_text_clip(&sentinel));
+        assert_eq!(snapshot[1].start_time, 7.0);
+        assert_eq!(snapshot[1].duration, 3.0);
+        assert_eq!(snapshot[1].style.text, "New Title");
+        assert_eq!(snapshot, text_clips_from_model(project.text_clips.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn bridge_from_model_justify_imports_as_center_and_writes_center() {
+        // Documented lossy edge (design §5.3): the view has no Justify
+        // variant, so "justify" imports as Center and a matched apply
+        // writes "center" back. Pinned so a future fix is deliberate.
+        let mut model = text_clip_to_model(&clip("text-1", 0.0, 5.0), "track-video");
+        model.style.text_align = "justify".to_string();
+        let view = model_to_text_clip(&model);
+        assert_eq!(view.style.align, TextAlign::Center);
+        let mut project = bridge_test_project();
+        project.text_clips = Some(vec![model]);
+        assert_eq!(apply_text_clips_to_project(&mut project, &[view], "track-x"), 1);
+        assert_eq!(
+            project.text_clips.as_ref().expect("present")[0].style.text_align,
+            "center"
+        );
     }
 }

@@ -4,10 +4,13 @@
 //! The security invariant of this module: [`AiSettings`] has **no raw
 //! API-key field** — only [`AiSettings::api_key_set`], whether a key is
 //! configured. The raw key typed into the panel lives only in the
-//! transient [`AiSettingsPanelState::api_key_input`] buffer while the
-//! panel is being edited; submitting it ("Set API key") copies nothing
-//! into [`AiSettings`], sets the flag, and clears the buffer in the
-//! same call. Nothing here persists, logs, or displays the raw key.
+//! transient [`AiSettingsPanelState::api_key_buffer`] buffer while the
+//! panel is being edited; submitting it ("Set API key") hands it to
+//! the OS keychain via `crate::ai_keychain::store_ai_key` (T1362),
+//! copies nothing into [`AiSettings`], refreshes the flag from the
+//! store, and clears the buffer in the same call — on failure too,
+//! so the raw key is retained nowhere beyond the attempt. Nothing
+//! here persists the raw key to disk, logs it, or displays it.
 //!
 //! Defaults mirror the web AI connection store
 //! (`apps/web/src/stores/ai-connection-store.ts` and
@@ -34,10 +37,14 @@
 //! list has anything).
 //!
 //! `remember` is only recorded here. This module writes nothing to
-//! disk and has no keychain access: when real persistence is wired up,
-//! the key hand-off to the OS keychain must happen at submit time in
-//! [`AiSettingsPanelState::set_api_key_from_input`], before the buffer
-//! is cleared — the raw key must never be written to settings JSON.
+//! disk: the only persistence of the key itself is the OS keychain
+//! (`crate::ai_keychain`, T1300), reached at submit time in
+//! [`AiSettingsPanelState::set_api_key_from_input`] and at forget time
+//! in [`AiSettingsPanelState::clear_api_key`] — both fail-closed (a
+//! store/delete error surfaces in
+//! [`AiSettingsPanelState::keychain_error`] and leaves
+//! `api_key_set` unchanged; it never falls back to plaintext). The
+//! raw key must never be written to settings JSON.
 //!
 //! The connection test is a stub: this crate has no HTTP client, so
 //! [`AiSettings::test_connection`] never claims a provider was
@@ -53,9 +60,21 @@
 //! ai_settings::show_ai_settings_panel(ctx, &mut self.ai_settings, &mut self.ai_panel);
 //! // or, inside an existing panel/container:
 //! ai_settings::show_ai_settings(ui, &mut self.ai_settings, &mut self.ai_panel);
+//! // at startup, sync the flag from the keychain (T1300/T1362):
+//! crate::ai_keychain::refresh_api_key_set(
+//!     &mut self.ai_settings,
+//!     &crate::ai_keychain::OsAiKeychain::default(),
+//! );
+//! // at send time, fetch the key fresh for the backend:
+//! let backend = crate::ai_http::HttpAiBackend::from_settings(
+//!     &self.ai_settings,
+//!     crate::ai_keychain::ai_key_for_backend(&crate::ai_keychain::OsAiKeychain::default()),
+//! );
 //! ```
 
 use egui::{Context, RichText, Ui};
+
+use crate::ai_keychain::{KeychainStore, OsAiKeychain};
 
 /// Default provider id, mirroring the web AI connection store
 /// (`provider: "openai"`).
@@ -76,6 +95,15 @@ pub const MASKED_API_KEY_DISPLAY: &str = "••••••••";
 
 /// Display shown when no API key is set.
 pub const API_KEY_NOT_SET_DISPLAY: &str = "Not set";
+
+/// Panel status line when [`AiSettings::api_key_set`] is true: a key
+/// is saved in the OS keychain (T1300/T1362). Fixed text, never
+/// derived from key material.
+pub const API_KEY_SAVED_IN_KEYCHAIN_STATUS: &str = "API key saved in keychain";
+
+/// Panel status line when [`AiSettings::api_key_set`] is false: no
+/// key is saved in the OS keychain. Fixed text.
+pub const NO_API_KEY_SAVED_STATUS: &str = "No API key saved";
 
 /// Connection-test message when no API key is set: honest about both
 /// the missing key and the not-wired stub; nothing is sent.
@@ -206,6 +234,18 @@ pub fn masked_api_key_display(api_key_set: bool) -> &'static str {
         MASKED_API_KEY_DISPLAY
     } else {
         API_KEY_NOT_SET_DISPLAY
+    }
+}
+
+/// Panel status line for the keychain flag: [`API_KEY_SAVED_IN_KEYCHAIN_STATUS`]
+/// when `api_key_set` is true, [`NO_API_KEY_SAVED_STATUS`] otherwise.
+/// Takes only the boolean flag, never key material, so its output is
+/// fixed strings that cannot leak a key.
+pub fn api_key_keychain_status(api_key_set: bool) -> &'static str {
+    if api_key_set {
+        API_KEY_SAVED_IN_KEYCHAIN_STATUS
+    } else {
+        NO_API_KEY_SAVED_STATUS
     }
 }
 
@@ -583,24 +623,92 @@ pub fn validation_summary(settings: &AiSettings) -> String {
 // Transient panel state (the only place a raw key may briefly exist)
 // ---------------------------------------------------------------------------
 
+/// Apply the outcome of a "Set API key" store attempt (T1362).
+///
+/// The typed `buffer` is cleared on **every** outcome (`mem::take`),
+/// so raw key material is retained nowhere beyond the attempt —
+/// even when `res` is `Err`. On `Ok(())` the flag is re-synced from
+/// the store via `crate::ai_keychain::refresh_api_key_set(settings,
+/// store)` (the T1300 source of truth, never a hand-set `true`) and
+/// `None` is returned. On `Err(message)` the returned `Some(message)`
+/// is the error to surface (the caller stores it in
+/// [`AiSettingsPanelState::keychain_error`]) and `settings` is left
+/// completely untouched — in particular `api_key_set` is **not**
+/// refreshed, so a previously-set flag stays set after a failed
+/// overwrite and a never-set flag stays unset.
+///
+/// Factored out of the panel so the outcome handling is testable
+/// with a fake store without rendering egui.
+pub fn apply_set_key_result(
+    buffer: &mut String,
+    settings: &mut AiSettings,
+    res: Result<(), String>,
+    store: &dyn KeychainStore,
+) -> Option<String> {
+    let _ = std::mem::take(buffer);
+    match res {
+        Ok(()) => {
+            crate::ai_keychain::refresh_api_key_set(settings, store);
+            None
+        }
+        Err(message) => Some(message),
+    }
+}
+
+/// Apply the outcome of a "Forget API key" delete attempt (T1362).
+///
+/// On `Ok(())` the flag is re-synced from the store via
+/// `crate::ai_keychain::refresh_api_key_set(settings, store)` and
+/// `None` is returned. On `Err(message)` the returned
+/// `Some(message)` is the error to surface and `settings` is left
+/// completely untouched: `api_key_set` stays as it was (still true
+/// when a key was saved), because the entry may still exist in the
+/// keychain — claiming "forgotten" while it survives would be a
+/// lie a later `load_ai_key` exposes (see `crate::ai_keychain`).
+pub fn apply_clear_key_result(
+    settings: &mut AiSettings,
+    res: Result<(), String>,
+    store: &dyn KeychainStore,
+) -> Option<String> {
+    match res {
+        Ok(()) => {
+            crate::ai_keychain::refresh_api_key_set(settings, store);
+            None
+        }
+        Err(message) => Some(message),
+    }
+}
+
 /// Ephemeral state for the AI settings panel.
 ///
-/// `api_key_input` is the password field's typing buffer. It is the
+/// `api_key_buffer` is the password field's typing buffer. It is the
 /// *only* field in this module that ever holds raw key material, and
 /// only while the user is typing: [`Self::set_api_key_from_input`]
-/// and [`Self::clear_api_key`] both clear it, and it is never copied
-/// into [`AiSettings`]. It must never be serialized or logged; the
-/// integrator should drop/reset it when the panel closes.
+/// takes and clears it on every outcome, [`Self::clear_api_key`]
+/// clears it too, and it is never copied into [`AiSettings`]. It
+/// must never be serialized or logged; the integrator should
+/// drop/reset it when the panel closes.
+///
+/// `keychain_error` is the last keychain store/delete failure to
+/// display (rendered in light red, the T1076 validation pattern).
+/// Per the `crate::ai_keychain::KeychainStore` contract these
+/// messages are value-free — formatted from the underlying store
+/// error, never interpolating key material.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AiSettingsPanelState {
-    /// Transient password-field contents; cleared on submit/clear.
-    pub api_key_input: String,
+    /// Transient password-field contents; cleared on submit/forget,
+    /// whatever the keychain outcome.
+    pub api_key_buffer: String,
+    /// Last keychain failure message to show the user, if any.
+    /// Cleared on the next successful set/forget.
+    pub keychain_error: Option<String>,
     /// Last connection-test stub message, if the test was run.
     pub test_result: Option<String>,
 }
 
 impl AiSettingsPanelState {
-    /// Empty transient state: no typed key, no test result.
+    /// Empty transient state: no typed key, no keychain error, no
+    /// test result.
     pub fn new() -> Self {
         Self::default()
     }
@@ -608,32 +716,56 @@ impl AiSettingsPanelState {
     /// Whether the password field currently holds a non-blank key
     /// that "Set API key" would accept.
     pub fn has_typed_key(&self) -> bool {
-        !self.api_key_input.trim().is_empty()
+        !self.api_key_buffer.trim().is_empty()
     }
 
-    /// Submit the typed key: a non-blank buffer sets
-    /// `settings.api_key_set`; the buffer is cleared either way, so
-    /// the raw key persists nowhere beyond this call (and is never
-    /// copied into `settings`). A blank buffer leaves the flag
-    /// untouched. Returns whether a key was accepted.
+    /// Submit the typed key to the keychain (T1362): the buffer is
+    /// taken with `mem::take`, so it is cleared on **every**
+    /// outcome — blank, stored, or rejected/failed. A non-blank
+    /// buffer is handed to
+    /// `crate::ai_keychain::store_ai_key(store, &input)`; on `Ok`
+    /// [`apply_set_key_result`] refreshes `settings.api_key_set`
+    /// from the store and `keychain_error` is cleared; on `Err`
+    /// the error message is stored in `keychain_error` and the flag
+    /// is left unchanged. A blank buffer never reaches the store,
+    /// leaves the flag and `keychain_error` untouched, and returns
+    /// `false`. The raw key is never copied into `settings`.
     ///
-    /// Real key storage (keychain) is not wired yet; when it lands,
-    /// the hand-off belongs here, before the buffer is cleared.
-    pub fn set_api_key_from_input(&mut self, settings: &mut AiSettings) -> bool {
-        let accepted = self.has_typed_key();
-        self.api_key_input.clear();
-        if accepted {
-            settings.api_key_set = true;
+    /// Returns whether the key was stored.
+    pub fn set_api_key_from_input(
+        &mut self,
+        settings: &mut AiSettings,
+        store: &dyn KeychainStore,
+    ) -> bool {
+        let input = std::mem::take(&mut self.api_key_buffer);
+        if input.trim().is_empty() {
+            return false;
         }
-        accepted
+        let res = crate::ai_keychain::store_ai_key(store, &input);
+        self.keychain_error =
+            apply_set_key_result(&mut self.api_key_buffer, settings, res, store);
+        self.keychain_error.is_none()
     }
 
-    /// Forget the key: clears the flag, any typed-but-unsubmitted
-    /// buffer, and any stale connection-test result.
-    pub fn clear_api_key(&mut self, settings: &mut AiSettings) {
-        settings.api_key_set = false;
-        self.api_key_input.clear();
+    /// Forget the saved key (T1362): any typed-but-unsubmitted
+    /// buffer and any stale connection-test result are cleared,
+    /// then `crate::ai_keychain::clear_ai_key(store)` runs. On `Ok`
+    /// [`apply_clear_key_result`] refreshes `settings.api_key_set`
+    /// from the store (now `false`) and `keychain_error` is cleared.
+    /// On `Err` the message is stored in `keychain_error` and the
+    /// flag stays as it was (`true` when a key was saved), since
+    /// the entry may still exist. Returns whether the forget
+    /// succeeded.
+    pub fn clear_api_key(
+        &mut self,
+        settings: &mut AiSettings,
+        store: &dyn KeychainStore,
+    ) -> bool {
+        self.api_key_buffer.clear();
         self.test_result = None;
+        let res = crate::ai_keychain::clear_ai_key(store);
+        self.keychain_error = apply_clear_key_result(settings, res, store);
+        self.keychain_error.is_none()
     }
 
     /// Run the connection-test stub for `settings`, store its message
@@ -650,11 +782,15 @@ impl AiSettingsPanelState {
 // ---------------------------------------------------------------------------
 
 /// Render the AI settings fields into `ui`: provider, model and base
-/// URL text fields, the masked API-key status plus a password field
-/// for entering a new key (typed text stays in `state`'s transient
-/// buffer and is cleared on submit — only the set flag reaches
-/// `settings`), a "Remember on this device" checkbox, and the
-/// connection-test button with its (stub) result.
+/// URL text fields, the keychain API-key status line
+/// ([`api_key_keychain_status`]) plus a password field for entering
+/// a new key (typed text stays in `state`'s transient buffer and is
+/// cleared on submit; "Set API key" stores it in the OS keychain
+/// via an [`OsAiKeychain`] and only the refreshed set flag reaches
+/// `settings`, while "Forget API key" deletes it there — either
+/// outcome's keychain failure is shown in light red from
+/// `state.keychain_error`), a "Remember on this device" checkbox,
+/// and the connection-test button with its (stub) result.
 ///
 /// Under the connection fields (provider/model/base URL), the live
 /// validation from [`validate_settings`] / [`settings_warnings`] is
@@ -723,12 +859,15 @@ pub fn show_ai_settings(
     }
 
     ui.separator();
-    ui.label(format!("API key: {}", settings.api_key_display()));
+    // Keychain status (T1362): mirrors `settings.api_key_set`, which
+    // the submit/forget actions below keep synced from the store.
+    // Fixed strings only — never derived from key material.
+    ui.label(api_key_keychain_status(settings.api_key_set));
     ui.horizontal(|ui| {
         ui.label("API key");
         // Password-masked: egui renders bullets, never the raw text.
         ui.add(
-            egui::TextEdit::singleline(&mut state.api_key_input)
+            egui::TextEdit::singleline(&mut state.api_key_buffer)
                 .password(true)
                 .desired_width(field_width)
                 .hint_text("Enter API key"),
@@ -742,19 +881,29 @@ pub fn show_ai_settings(
             set_requested = true;
         }
         if ui
-            .add_enabled(settings.api_key_set, egui::Button::new("Clear API key"))
+            .add_enabled(settings.api_key_set, egui::Button::new("Forget API key"))
             .clicked()
         {
             clear_requested = true;
         }
     });
+    // Keychain failure (T1362), in the T1076 validation pattern:
+    // light red, display-only. The message is value-free by the
+    // `KeychainStore` contract.
+    if let Some(error) = &state.keychain_error {
+        ui.colored_label(egui::Color32::LIGHT_RED, error.as_str());
+    }
     ui.label(
-        "The key is masked and never stored in these settings — only whether one is set.",
+        "The key is masked while typing and stored only in your system keychain — \
+         these settings record only whether one is saved.",
     );
 
     ui.separator();
     ui.checkbox(&mut settings.remember, "Remember on this device");
-    ui.label("Remembering is not wired yet; the raw key is never saved here.");
+    ui.label(
+        "Remember is only recorded here; the raw key goes to the system keychain, \
+         never into these settings.",
+    );
 
     ui.separator();
     // Honest stub labelling (same "not wired" wording as
@@ -772,12 +921,17 @@ pub fn show_ai_settings(
 
     // Apply actions after the widgets that produced them, so borrows
     // never overlap. Submitting a key clears the transient buffer in
-    // the same frame (see `set_api_key_from_input`).
+    // the same frame, whatever the keychain outcome (see
+    // `set_api_key_from_input`). The store is constructed only for
+    // an actual click — construction is inert either way (T1300:
+    // `OsAiKeychain::default()` never touches the OS).
     if set_requested {
-        state.set_api_key_from_input(settings);
+        let store = OsAiKeychain::default();
+        state.set_api_key_from_input(settings, &store);
     }
     if clear_requested {
-        state.clear_api_key(settings);
+        let store = OsAiKeychain::default();
+        state.clear_api_key(settings, &store);
     }
     if test_requested {
         state.run_connection_test(settings);
@@ -809,6 +963,73 @@ mod tests {
 
     const SECRET: &str = "sk-test-secret-do-not-retain";
 
+    /// Fixed, value-free failure string for the local fake (mirrors
+    /// the `ai_keychain` test fake: the message names the keychain,
+    /// never any stored or attempted value).
+    const FAKE_FAILURE: &str = "system keychain unavailable: simulated test failure";
+
+    #[derive(Default)]
+    struct FakeState {
+        values: std::collections::HashMap<String, String>,
+        fail_set: bool,
+        fail_get: bool,
+        fail_delete: bool,
+        // Only `set` is counted: it backs the assertion that a blank
+        // submit never reaches the store.
+        set_calls: usize,
+    }
+
+    /// Local in-memory [`crate::ai_keychain::KeychainStore`] fake for
+    /// the T1362 panel tests (the `ai_keychain` module's own fake is
+    /// private to its tests). Absent lookups collapse to `Ok(None)` /
+    /// `Ok(())`, mirroring the real store's `NoEntry` handling.
+    struct FakeKeychainStore {
+        state: std::cell::RefCell<FakeState>,
+    }
+
+    impl FakeKeychainStore {
+        fn new() -> Self {
+            Self {
+                state: std::cell::RefCell::new(FakeState::default()),
+            }
+        }
+
+        fn set_calls(&self) -> usize {
+            self.state.borrow().set_calls
+        }
+    }
+
+    impl crate::ai_keychain::KeychainStore for FakeKeychainStore {
+        fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+            let mut state = self.state.borrow_mut();
+            state.set_calls += 1;
+            if state.fail_set {
+                return Err(FAKE_FAILURE.to_string());
+            }
+            state
+                .values
+                .insert(account.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            let state = self.state.borrow();
+            if state.fail_get {
+                return Err(FAKE_FAILURE.to_string());
+            }
+            Ok(state.values.get(account).cloned())
+        }
+
+        fn delete(&self, account: &str) -> Result<(), String> {
+            let mut state = self.state.borrow_mut();
+            if state.fail_delete {
+                return Err(FAKE_FAILURE.to_string());
+            }
+            state.values.remove(account);
+            Ok(())
+        }
+    }
+
     // -- defaults ---------------------------------------------------------
 
     #[test]
@@ -830,7 +1051,8 @@ mod tests {
     fn panel_state_defaults_to_empty_transient_buffers() {
         let state = AiSettingsPanelState::default();
         assert_eq!(state, AiSettingsPanelState::new());
-        assert_eq!(state.api_key_input, "");
+        assert_eq!(state.api_key_buffer, "");
+        assert_eq!(state.keychain_error, None);
         assert_eq!(state.test_result, None);
         assert!(!state.has_typed_key());
     }
@@ -858,13 +1080,22 @@ mod tests {
         // The helper takes only the flag, so a "set" display is the
         // same fixed bullets whatever key was submitted — and the
         // settings' Debug output (no raw-key field exists) is clean.
+        // The submitted key lives in the (fake) keychain now, not in
+        // settings, and the buffer is cleared.
+        let fake = FakeKeychainStore::new();
         let mut settings = AiSettings::default();
         let mut state = AiSettingsPanelState::new();
-        state.api_key_input = SECRET.to_string();
-        assert!(state.set_api_key_from_input(&mut settings));
+        state.api_key_buffer = SECRET.to_string();
+        assert!(state.set_api_key_from_input(&mut settings, &fake));
+        assert_eq!(
+            crate::ai_keychain::load_ai_key(&fake),
+            Ok(Some(SECRET.to_string())),
+            "the key must reach the store (fake keychain)"
+        );
 
         assert_eq!(settings.api_key_display(), "••••••••");
         assert!(!format!("{settings:?}").contains(SECRET));
+        assert!(!format!("{state:?}").contains(SECRET));
         assert!(
             !settings.api_key_display().contains(SECRET),
             "display must be fixed bullets, not derived from a key"
@@ -874,15 +1105,23 @@ mod tests {
     // -- key submit / clear (transient buffer hygiene) ----------------------
 
     #[test]
-    fn submitting_a_key_sets_only_the_flag_and_clears_the_buffer() {
+    fn submitting_a_key_stores_it_sets_only_the_flag_and_clears_the_buffer() {
+        let fake = FakeKeychainStore::new();
         let mut settings = AiSettings::default();
         let mut state = AiSettingsPanelState::new();
-        state.api_key_input = SECRET.to_string();
+        // Surrounding whitespace is trimmed by `store_ai_key`.
+        state.api_key_buffer = format!("  {SECRET}  ");
 
-        assert!(state.set_api_key_from_input(&mut settings));
+        assert!(state.set_api_key_from_input(&mut settings, &fake));
 
         assert!(settings.api_key_set);
-        assert_eq!(state.api_key_input, "", "raw key must not be retained");
+        assert_eq!(
+            crate::ai_keychain::load_ai_key(&fake),
+            Ok(Some(SECRET.to_string())),
+            "the trimmed key must be stored in the keychain"
+        );
+        assert_eq!(state.keychain_error, None);
+        assert_eq!(state.api_key_buffer, "", "raw key must not be retained");
         assert!(!state.has_typed_key());
         // Nothing else about the connection changed.
         assert_eq!(settings.provider, DEFAULT_PROVIDER);
@@ -892,40 +1131,194 @@ mod tests {
     }
 
     #[test]
-    fn submitting_a_blank_key_is_rejected_and_clears_whitespace() {
+    fn submitting_a_blank_key_is_rejected_never_reaches_the_store_and_clears() {
         for blank in ["", "   ", "\t\n"] {
+            let fake = FakeKeychainStore::new();
             // Blank submit on an unset key: stays unset.
             let mut settings = AiSettings::default();
             let mut state = AiSettingsPanelState::new();
-            state.api_key_input = blank.to_string();
+            state.api_key_buffer = blank.to_string();
             assert!(!state.has_typed_key());
-            assert!(!state.set_api_key_from_input(&mut settings));
+            assert!(!state.set_api_key_from_input(&mut settings, &fake));
             assert!(!settings.api_key_set);
-            assert_eq!(state.api_key_input, "");
+            assert_eq!(state.api_key_buffer, "");
+            assert_eq!(state.keychain_error, None);
 
             // Blank submit must not clear an already-set key either.
             settings.api_key_set = true;
-            state.api_key_input = blank.to_string();
-            assert!(!state.set_api_key_from_input(&mut settings));
+            state.api_key_buffer = blank.to_string();
+            assert!(!state.set_api_key_from_input(&mut settings, &fake));
             assert!(settings.api_key_set, "blank submit leaves the flag alone");
-            assert_eq!(state.api_key_input, "");
+            assert_eq!(state.api_key_buffer, "");
+            assert_eq!(fake.set_calls(), 0, "blank submit must not reach the store");
+            assert_eq!(crate::ai_keychain::load_ai_key(&fake), Ok(None));
         }
     }
 
     #[test]
-    fn clear_api_key_forgets_flag_buffer_and_test_result() {
+    fn failed_set_clears_buffer_surfaces_value_free_error_and_keeps_flag() {
+        for preset in [false, true] {
+            let fake = FakeKeychainStore::new();
+            fake.state.borrow_mut().fail_set = true;
+            let mut settings = AiSettings::default();
+            settings.api_key_set = preset;
+            let mut state = AiSettingsPanelState::new();
+            state.api_key_buffer = SECRET.to_string();
+
+            assert!(!state.set_api_key_from_input(&mut settings, &fake));
+
+            assert_eq!(
+                settings.api_key_set, preset,
+                "a failed store must leave the flag unchanged"
+            );
+            assert_eq!(
+                state.api_key_buffer, "",
+                "the buffer is cleared on failure too"
+            );
+            let error = state.keychain_error.expect("failure must surface an error");
+            assert!(error.contains("system keychain"), "error: {error}");
+            assert!(!error.contains(SECRET), "error must never echo key material");
+            assert_eq!(crate::ai_keychain::load_ai_key(&fake), Ok(None));
+        }
+    }
+
+    #[test]
+    fn clear_api_key_forgets_flag_buffer_test_result_and_error() {
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
         let mut settings = AiSettings::default();
         settings.api_key_set = true;
         let mut state = AiSettingsPanelState::new();
-        state.api_key_input = SECRET.to_string();
+        state.api_key_buffer = SECRET.to_string();
+        state.keychain_error = Some(FAKE_FAILURE.to_string());
         state.test_result = Some(NOT_WIRED_MESSAGE.to_string());
 
-        state.clear_api_key(&mut settings);
+        assert!(state.clear_api_key(&mut settings, &fake));
 
         assert!(!settings.api_key_set);
         assert_eq!(settings.api_key_display(), API_KEY_NOT_SET_DISPLAY);
-        assert_eq!(state.api_key_input, "");
+        assert_eq!(state.api_key_buffer, "");
+        assert_eq!(state.keychain_error, None, "successful forget clears the error");
         assert_eq!(state.test_result, None);
+        assert_eq!(crate::ai_keychain::load_ai_key(&fake), Ok(None));
+    }
+
+    #[test]
+    fn failed_forget_keeps_flag_and_key_but_surfaces_value_free_error() {
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        fake.state.borrow_mut().fail_delete = true;
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        let mut state = AiSettingsPanelState::new();
+        state.api_key_buffer = SECRET.to_string();
+        state.test_result = Some(NOT_WIRED_MESSAGE.to_string());
+
+        assert!(!state.clear_api_key(&mut settings, &fake));
+
+        // The entry may still exist, so the flag must stay true.
+        assert!(settings.api_key_set, "failed forget leaves the flag set");
+        assert_eq!(state.api_key_buffer, "", "typed buffer is still cleared");
+        assert_eq!(state.test_result, None);
+        let error = state.keychain_error.expect("failure must surface an error");
+        assert!(error.contains("system keychain"), "error: {error}");
+        assert!(!error.contains(SECRET), "error must never echo key material");
+        assert_eq!(
+            crate::ai_keychain::load_ai_key(&fake),
+            Ok(Some(SECRET.to_string())),
+            "a failed forget must not drop the stored key"
+        );
+    }
+
+    // -- keychain result helpers + status line (T1362) ------------------------
+
+    #[test]
+    fn keychain_status_line_is_fixed_text_keyed_only_on_the_flag() {
+        assert_eq!(API_KEY_SAVED_IN_KEYCHAIN_STATUS, "API key saved in keychain");
+        assert_eq!(NO_API_KEY_SAVED_STATUS, "No API key saved");
+        assert_eq!(
+            api_key_keychain_status(true),
+            API_KEY_SAVED_IN_KEYCHAIN_STATUS
+        );
+        assert_eq!(
+            api_key_keychain_status(false),
+            NO_API_KEY_SAVED_STATUS
+        );
+    }
+
+    #[test]
+    fn apply_set_key_result_ok_clears_buffer_refreshes_flag_returns_no_error() {
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        let mut settings = AiSettings::default();
+        assert!(!settings.api_key_set);
+        let mut buffer = SECRET.to_string();
+
+        let error = apply_set_key_result(&mut buffer, &mut settings, Ok(()), &fake);
+
+        assert_eq!(error, None);
+        assert_eq!(buffer, "", "buffer cleared on success");
+        assert!(settings.api_key_set, "Ok refreshes the flag from the store");
+    }
+
+    #[test]
+    fn apply_set_key_result_err_clears_buffer_keeps_flag_returns_error() {
+        let fake = FakeKeychainStore::new();
+        for preset in [false, true] {
+            let mut settings = AiSettings::default();
+            settings.api_key_set = preset;
+            let mut buffer = SECRET.to_string();
+
+            let error = apply_set_key_result(
+                &mut buffer,
+                &mut settings,
+                Err(FAKE_FAILURE.to_string()),
+                &fake,
+            );
+
+            assert_eq!(error.as_deref(), Some(FAKE_FAILURE));
+            assert!(!error.expect("err path").contains(SECRET));
+            assert_eq!(buffer, "", "buffer cleared on every outcome");
+            assert_eq!(
+                settings.api_key_set, preset,
+                "Err must not refresh/change the flag"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_clear_key_result_ok_refreshes_flag_returns_no_error() {
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+
+        let res = crate::ai_keychain::clear_ai_key(&fake);
+        let error = apply_clear_key_result(&mut settings, res, &fake);
+
+        assert_eq!(error, None);
+        assert!(!settings.api_key_set, "Ok refreshes the flag from the store");
+    }
+
+    #[test]
+    fn apply_clear_key_result_err_keeps_flag_returns_error() {
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        fake.state.borrow_mut().fail_delete = true;
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+
+        let res = crate::ai_keychain::clear_ai_key(&fake);
+        assert!(res.is_err());
+        let error = apply_clear_key_result(&mut settings, res, &fake);
+
+        assert_eq!(error.as_deref(), Some(FAKE_FAILURE));
+        assert!(settings.api_key_set, "Err leaves the flag unchanged (still set)");
+        fake.state.borrow_mut().fail_delete = false;
+        assert_eq!(
+            crate::ai_keychain::load_ai_key(&fake),
+            Ok(Some(SECRET.to_string()))
+        );
     }
 
     // -- connection test stub ------------------------------------------------
@@ -1022,6 +1415,38 @@ mod tests {
         assert!(!changed, "rendering validation must not change settings");
         assert_eq!(settings, settings_before);
         assert_eq!(state, state_before);
+    }
+
+    #[test]
+    fn rendering_keychain_error_and_typed_buffer_changes_nothing_without_clicks() {
+        // The T1362 status/error labels are display-only, and a typed
+        // buffer is retained while typing: rendering alone (no button
+        // click) must touch neither settings nor state, and in
+        // particular must not store, forget, or clear anything.
+        let ctx = Context::default();
+        let mut settings = AiSettings::default();
+        settings.api_key_set = true;
+        let mut state = AiSettingsPanelState::new();
+        state.api_key_buffer = SECRET.to_string();
+        state.keychain_error = Some(FAKE_FAILURE.to_string());
+        let settings_before = settings.clone();
+        let state_before = state.clone();
+
+        let mut changed = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = show_ai_settings(ui, &mut settings, &mut state);
+            });
+        });
+
+        assert!(!changed, "rendering alone must not change settings");
+        assert_eq!(settings, settings_before);
+        assert_eq!(
+            state, state_before,
+            "no click: buffer/error untouched, nothing stored or forgotten"
+        );
+        assert_eq!(api_key_keychain_status(settings.api_key_set),
+                   "API key saved in keychain");
     }
 
     // -- provider presets -------------------------------------------------------

@@ -1,7 +1,7 @@
 //! Parallel segment-export backend (Tauri port of the Electron
 //! `main/sidecar/segment-session.ts` + `main/ipc/segment-export.ts` slice).
 //!
-//! Commands (register all four in the single `generate_handler![...]` in
+//! Commands (register all three in the single `generate_handler![...]` in
 //! `src/lib.rs`, declare `pub mod segments;` in `commands/mod.rs`, and call
 //! `.manage(commands::segments::SegmentState::default())` on the builder):
 //!
@@ -19,14 +19,7 @@
 //!   pass path-safe ids (Electron uses UUIDs).
 //! - `segment_cancel(state, session_id)` -> `SegmentCancelResult`: marks the
 //!   session cancelled and kills every tracked child of that session
-//!   (segments and a running join), mirroring `SegmentSession.cancel()`.
-//! - `segment_join(state, session_id, inputs, output, kind)` ->
-//!   `SegmentJoinResult`: writes a concat-demuxer list file for `inputs` and
-//!   runs one ffmpeg stream-copy join (`-f concat -safe 0`, `-map 0:v:0`,
-//!   `-c:v copy`, `+faststart` for mp4/mov). Long-running, hence `async`;
-//!   the join child is tracked under a sentinel index so `segment_cancel`
-//!   can kill it too (Electron's `session.active`), and the list file is
-//!   removed afterwards.
+//!   (segment encodes), mirroring `SegmentSession.cancel()`.
 //!
 //! Eligibility parity (what `segment_plan_check` does and does not port):
 //! ported, in Electron order: `parallelSegments == "off"`, `segmentWindow`
@@ -53,9 +46,8 @@
 //!   separately rendered audio WAV in the same final pass, with chapters,
 //!   an `hvc1` tag for HEVC, `-video_track_timescale` and clamped audio
 //!   bitrate via `buildAssembleArgs`. ProRes segments use the concat
-//!   demuxer. Here `segment_join` always uses the concat demuxer, is
-//!   video-only (`-map 0:v:0`, inputs are assumed to be the video-only
-//!   segment files), and carries no audio/chapters/tag/timescale args.
+//!   demuxer. No join command is provided in this module; joining lives
+//!   in `export_segments`.
 //! - MXF OP-Atom (one file per essence track: `<name>_V01.mxf`,
 //!   `<name>_A01.mxf`, ...) is unsupported beyond being blocked:
 //!   `broadcast` and non-mp4/mov `format` checks reject it in
@@ -87,7 +79,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -96,9 +87,6 @@ use tauri::{Emitter, State};
 /// Electron keeps the last 4096 characters of stderr for error messages
 /// (`tail = (tail + text).slice(-4096)` in segment-session.ts).
 const STDERR_TAIL_BYTES: usize = 4096;
-/// Map key for a running join child, so `segment_cancel(session_id)` can
-/// kill it alongside segment encodes (Electron tracks it as `session.active`).
-const JOIN_SEGMENT_INDEX: u32 = u32::MAX;
 
 type ChildArc = Arc<Mutex<Child>>;
 type SegmentKey = (String, u32);
@@ -678,10 +666,10 @@ pub fn segment_spawn(
     })
 }
 
-/// Kill every tracked ffmpeg child of `session_id` (segment encodes and a
-/// running join), after marking the session cancelled so late exits and a
-/// racing `segment_join` report "Export cancelled" (Electron
-/// `SegmentSession.cancel()` sets the flag before `kill("SIGKILL")`).
+/// Kill every tracked ffmpeg child of `session_id` (segment encodes),
+/// after marking the session cancelled so late exits report
+/// "Export cancelled" (Electron `SegmentSession.cancel()` sets the flag
+/// before `kill("SIGKILL")`).
 /// Idempotent: an unknown or already-finished session kills 0 children.
 #[tauri::command]
 pub fn segment_cancel(
@@ -696,7 +684,7 @@ pub fn segment_cancel(
 }
 
 /// Mark `session_id` cancelled and kill every tracked child of it (segment
-/// encodes and a running `segment_join`), returning how many were sent kill
+/// encodes), returning how many were sent kill
 /// signals. The `segment_cancel` command body, extracted so
 /// `export_segments` teardown (its `fail`/`cancel`, which Electron runs via
 /// `cancelSegmentJobs`) can reach the same children without holding this
@@ -731,229 +719,3 @@ pub(crate) fn cancel_session_children(state: &SegmentState, session_id: &str) ->
     killed
 }
 
-// ---------------------------------------------------------------------------
-// segment_join
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentJoinResult {
-    pub session_id: String,
-    pub output: String,
-    /// Normalised join kind actually used ("mp4" or "mov").
-    pub kind: String,
-    pub input_count: usize,
-    pub code: i32,
-    pub stderr_tail: String,
-}
-
-/// Concat-demuxer list content, ported from `concatListFor`
-/// (smart-export.ts): single quotes escaped as `'\''`, one `file '...'`
-/// line per input, trailing newline. Inputs should be absolute paths
-/// (the demuxer runs with `-safe 0`).
-fn concat_list_for(files: &[String]) -> String {
-    let mut list = String::new();
-    for file in files {
-        list.push_str(&format!("file '{}'\n", file.replace('\'', "'\\''")));
-    }
-    list
-}
-
-/// Temp path for a join's concat list file, unique per process lifetime
-/// run (pid + atomic counter; the session id is sanitised for filenames).
-fn join_list_path(session_id: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let sanitised: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    std::env::temp_dir().join(format!(
-        "openreel-segment-join-{sanitised}-{}-{n}.txt",
-        std::process::id()
-    ))
-}
-
-/// Stream-copy join of segment files through the ffmpeg concat demuxer.
-///
-/// `kind` is `"mp4"` (default when empty) or `"mov"` (`"prores"` is also
-/// accepted and treated as `mov`); both add `+faststart` and let ffmpeg
-/// infer the output muxer from `output`'s extension. Inputs are assumed
-/// to be same-codec video-only segment files (Electron's segment encodes
-/// carry no audio — the WAV is muxed separately there; see module docs).
-/// The join child is tracked in `State` under a sentinel index so
-/// `segment_cancel` can kill it; on cancellation the command fails with
-/// "Export cancelled". The concat list file is deleted afterwards.
-#[tauri::command]
-pub async fn segment_join(
-    state: State<'_, SegmentState>,
-    session_id: String,
-    inputs: Vec<String>,
-    output: String,
-    kind: String,
-) -> Result<SegmentJoinResult, String> {
-    if session_id.trim().is_empty() {
-        return Err("segment_join: session_id is empty".to_string());
-    }
-    if inputs.is_empty() {
-        return Err("segment_join needs at least one input segment".to_string());
-    }
-    if output.trim().is_empty() {
-        return Err("segment_join: output is empty".to_string());
-    }
-    let kind_norm = kind.trim().to_ascii_lowercase();
-    let kind_norm = if kind_norm.is_empty() {
-        "mp4".to_string()
-    } else {
-        kind_norm
-    };
-    let join_kind = match kind_norm.as_str() {
-        "mp4" => "mp4",
-        "mov" | "prores" => "mov",
-        other => {
-            return Err(format!(
-                "unsupported segment join kind \"{other}\" (expected \"mp4\" or \"mov\")"
-            ))
-        }
-    };
-    if is_cancelled(&state.inner, &session_id) {
-        return Err("Export cancelled".to_string());
-    }
-
-    ensure_parent_dir(&output);
-    let list_path = join_list_path(&session_id);
-    std::fs::write(&list_path, concat_list_for(&inputs)).map_err(|e| {
-        format!(
-            "failed to write concat list {}: {e}",
-            list_path.display()
-        )
-    })?;
-
-    let result = run_join(
-        state.inner.clone(),
-        &session_id,
-        &list_path,
-        &output,
-        join_kind,
-        inputs.len(),
-    )
-    .await;
-    let _ = std::fs::remove_file(&list_path);
-    result
-}
-
-/// Run the concat-demuxer copy join and wait for it, polling `try_wait`
-/// (with the child registered in `State`) so `segment_cancel` can kill it.
-async fn run_join(
-    inner: Arc<SegmentInner>,
-    session_id: &str,
-    list_path: &Path,
-    output: &str,
-    kind: &str,
-    input_count: usize,
-) -> Result<SegmentJoinResult, String> {
-    // Ported from `buildAssembleArgs` (smart-export.ts), video-only slice:
-    // `-y -f concat -safe 0 -i <list> -map 0:v:0 -c:v copy`, then the
-    // mp4/mov faststart + stderr progress Electron passes at the join.
-    let ffmpeg = resolve_ffmpeg_path();
-    let args: Vec<String> = vec![
-        "-y".to_string(),
-        "-f".to_string(),
-        "concat".to_string(),
-        "-safe".to_string(),
-        "0".to_string(),
-        "-i".to_string(),
-        list_path.to_string_lossy().into_owned(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-c:v".to_string(),
-        "copy".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        "-progress".to_string(),
-        "pipe:2".to_string(),
-        output.to_string(),
-    ];
-    let child = Command::new(&ffmpeg)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", ffmpeg.display()))?;
-
-    let key: SegmentKey = (session_id.to_string(), JOIN_SEGMENT_INDEX);
-    let child_arc: ChildArc = Arc::new(Mutex::new(child));
-    if !register_child(&inner, &key, &child_arc) {
-        let mut raced = lock(&child_arc);
-        let _ = raced.kill();
-        return Err(format!(
-            "a join for session {session_id} is already running"
-        ));
-    }
-
-    let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let stderr = {
-        let mut guard = lock(&child_arc);
-        guard.stderr.take()
-    };
-    let reader = spawn_stderr_reader(stderr, tail.clone(), None);
-
-    let status: Option<std::process::ExitStatus> = loop {
-        let polled = {
-            let mut guard = lock(&child_arc);
-            guard.try_wait()
-        };
-        match polled {
-            Ok(Some(exited)) => break Some(exited),
-            Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
-            Err(_) => break None,
-        }
-    };
-    if let Some(reader) = reader {
-        let _ = reader.join();
-    }
-    remove_child(&inner, &key, &child_arc);
-
-    let stderr_tail = lock(&tail).clone();
-    if is_cancelled(&inner, session_id) {
-        return Err("Export cancelled".to_string());
-    }
-    match status {
-        Some(exited) if exited.success() => Ok(SegmentJoinResult {
-            session_id: session_id.to_string(),
-            output: output.to_string(),
-            kind: kind.to_string(),
-            input_count,
-            code: exited.code().unwrap_or(0),
-            stderr_tail,
-        }),
-        Some(exited) => {
-            let detail = stderr_tail.trim();
-            Err(match exited.code() {
-                Some(code) if !detail.is_empty() => {
-                    format!("ffmpeg exited with code {code}: {detail}")
-                }
-                Some(code) => format!("ffmpeg exited with code {code}"),
-                None if !detail.is_empty() => {
-                    format!("ffmpeg exited without a code: {detail}")
-                }
-                None => "ffmpeg exited without a code".to_string(),
-            })
-        }
-        None => {
-            let detail = stderr_tail.trim();
-            if detail.is_empty() {
-                Err("failed to wait for ffmpeg join".to_string())
-            } else {
-                Err(format!("failed to wait for ffmpeg join: {detail}"))
-            }
-        }
-    }
-}

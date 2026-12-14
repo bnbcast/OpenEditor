@@ -760,6 +760,11 @@ pub struct NativeEditorApp {
     /// default cache directory.
     render_cache_state: crate::render_cache_panel::RenderCachePanelState,
     render_cache_open: bool,
+    /// Templates gallery state (T1265): category pill for the
+    /// View-menu Templates window (`templates_window`); not tied to
+    /// the loaded project, so `rebuild_from_project` keeps it.
+    templates_state: crate::templates::TemplatesState,
+    templates_open: bool,
     /// Shape clips painted over the preview (T723), derived from the
     /// typed project's `shape_clips` in `rebuild_from_project`.
     shape_overlay_clips: Vec<crate::shapes::ShapeOverlayClip>,
@@ -840,6 +845,8 @@ impl NativeEditorApp {
             render_cache_state:
                 crate::render_cache_panel::RenderCachePanelState::with_default_dir(),
             render_cache_open: false,
+            templates_state: crate::templates::TemplatesState::default(),
+            templates_open: false,
             shape_overlay_clips: Vec::new(),
         }
     }
@@ -1157,6 +1164,9 @@ impl NativeEditorApp {
                     }
                     if ui.button(self.i18n.t("Render Cache", &[])).clicked() {
                         self.render_cache_open = true;
+                    }
+                    if ui.button(self.i18n.t("Templates", &[])).clicked() {
+                        self.templates_open = true;
                     }
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
@@ -1640,6 +1650,60 @@ impl NativeEditorApp {
                 );
             });
         self.render_cache_open = open;
+    }
+
+    /// Templates window (T1265): toggled window (View menu) hosting
+    /// `show_templates_gallery` over `templates_state`. Choosing a
+    /// template applies it append-only to the typed project via
+    /// [`Self::apply_template_by_id`].
+    fn templates_window(&mut self, ctx: &egui::Context) {
+        if !self.templates_open {
+            return;
+        }
+        let mut open = self.templates_open;
+        let mut action = crate::templates::TemplatesAction::None;
+        egui::Window::new(self.i18n.t("Templates", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                action = crate::templates::show_templates_gallery(ui, &mut self.templates_state);
+            });
+        self.templates_open = open;
+        if let crate::templates::TemplatesAction::UseTemplate(id) = action {
+            self.apply_template_by_id(id);
+        }
+    }
+
+    /// Apply builtin template `id` to the typed project (T1265):
+    /// append-only via
+    /// [`crate::templates::apply_template_to_project`], then rebuild
+    /// the mirrors from the updated project. The rebuild clears
+    /// `dirty` (mirrors now match the model), so `mark_dirty` runs
+    /// after it — the new-project precedent. With no typed project
+    /// loaded, or for an unknown/rejected template, only the status
+    /// line changes; nothing is mutated.
+    fn apply_template_by_id(&mut self, id: &str) {
+        let applied = match self.project_file.as_mut() {
+            Some(f) => match crate::templates::template_by_id(id) {
+                Some(template) => {
+                    crate::templates::apply_template_to_project(template, &mut f.project)
+                }
+                None => Err(format!("unknown template id: {id}")),
+            },
+            None => Err("no project loaded — open or create a project first".to_string()),
+        };
+        match applied {
+            Ok(added) => {
+                let name = crate::templates::template_by_id(id)
+                    .map(|template| template.name)
+                    .unwrap_or(id);
+                self.rebuild_from_project();
+                self.mark_dirty();
+                self.status_line = format!("Applied template \"{name}\" ({added} clips added)");
+            }
+            Err(error) => {
+                self.status_line = format!("Template apply failed: {error}");
+            }
+        }
     }
 
     // -- export (T709) ---------------------------------------------------
@@ -2510,6 +2574,70 @@ impl NativeEditorApp {
                 if let Some(mc) = track.clips.iter_mut().find(|c| c.id == cid) {
                     mc.start_time = clip.start_sec as f64;
                     mc.duration = clip.duration_sec as f64;
+                    // Keyframe write-back (T1248): the bridge panel edits
+                    // bare mirror secs, not panel views, so
+                    // `apply_panel_views_to_clip` (view/id merge) has no
+                    // valid input here. Instead diff the mirror secs
+                    // against the model-derived union and replay only
+                    // the difference through the synchronized lane
+                    // writes: removed times drop every lane key at that
+                    // time, added times seed every existing lane at its
+                    // interpolated value. Untouched keys (ids, easing,
+                    // handles, non-numeric values) are never rewritten,
+                    // and an unchanged mirror is a no-op. Two limits,
+                    // both deliberate: a model id shared by several
+                    // mirror clips (split/duplicate/freeze clones) is
+                    // skipped — its bare secs are rebased pieces, not
+                    // edits to the one model clip — and an added time
+                    // on a lane-less clip inserts nothing (no lane to
+                    // seed; inventing a property would fabricate data).
+                    let shared_model_id = self
+                        .clip_media
+                        .iter()
+                        .filter(|meta| meta.model_clip_id.as_deref() == Some(cid))
+                        .count()
+                        > 1;
+                    if !shared_model_id {
+                        let baseline_secs =
+                            crate::keyframes::derived_keyframe_secs_from_model(&mc.keyframes);
+                        let has_near = |secs: &[f32], sec: f32| {
+                            secs.iter().any(|&stored| {
+                                stored.is_finite()
+                                    && (stored - sec).abs()
+                                        <= crate::keyframes::KEYFRAME_SECS_EPS
+                            })
+                        };
+                        for &sec in &baseline_secs {
+                            if !has_near(&clip.keyframe_secs, sec) {
+                                crate::keyframes::remove_keyframe_time_synchronized(
+                                    mc,
+                                    f64::from(sec),
+                                );
+                            }
+                        }
+                        let seed_lanes = crate::keyframes::lane_properties(&mc.keyframes);
+                        if !seed_lanes.is_empty() {
+                            let interpolation = self.keyframes_panel.interpolation;
+                            for &sec in &clip.keyframe_secs {
+                                if !sec.is_finite()
+                                    || sec < 0.0
+                                    || has_near(&baseline_secs, sec)
+                                {
+                                    continue;
+                                }
+                                let mut mint = |property: &str, at_sec: f64| {
+                                    format!("{cid}-keyframe-{property}-{at_sec}")
+                                };
+                                crate::keyframes::add_keyframe_time_synchronized(
+                                    mc,
+                                    f64::from(sec),
+                                    &seed_lanes,
+                                    interpolation,
+                                    &mut mint,
+                                );
+                            }
+                        }
+                    }
                     found = true;
                 }
             }
@@ -3089,6 +3217,7 @@ impl NativeEditorApp {
         self.collab_window(ctx);
         self.share_window(ctx);
         self.render_cache_window(ctx);
+        self.templates_window(ctx);
 
         // Bottom: timeline.
         self.timeline.selected = self.selected_clip;
@@ -3950,6 +4079,11 @@ mod tests {
             app.render_cache_state.limit_bytes,
             crate::render_cache_panel::DEFAULT_LIMIT_BYTES
         );
+        assert!(!app.templates_open);
+        assert_eq!(
+            app.templates_state,
+            crate::templates::TemplatesState::default()
+        );
         assert!(app.shape_overlay_clips.is_empty());
     }
 
@@ -4070,6 +4204,266 @@ mod tests {
             (app.mixer_state.master_gain_db - (-6.020_6)).abs() < 1e-3,
             "master gain synced from timeline volume 0.5, got {}",
             app.mixer_state.master_gain_db
+        );
+    }
+
+    /// One `model::Keyframe` literal for the keyframe tests below.
+    fn test_keyframe(id: &str, time: f64, property: &str, value: f64) -> model::Keyframe {
+        model::Keyframe {
+            id: id.to_string(),
+            time,
+            property: property.to_string(),
+            value: serde_json::json!(value),
+            easing: "linear".to_string(),
+            bezier_handles: None,
+            roving: None,
+            interpolation_in: None,
+            interpolation_out: None,
+            spatial_mode: None,
+            spatial_in: None,
+            spatial_out: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Blank app whose typed project has one track clip (`clip-kf`,
+    /// 0..4s) carrying `keyframes`.
+    fn app_with_keyframed_clip(keyframes: Vec<model::Keyframe>) -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut clip = model_clip_for_pool(
+            "clip-kf".to_string(),
+            "media-1".to_string(),
+            track_id,
+            "KF".to_string(),
+            0.0,
+            4.0,
+        );
+        clip.keyframes = keyframes;
+        file.project.timeline.tracks[0].clips.push(clip);
+        app.project_file = Some(file);
+        app
+    }
+
+    #[test]
+    fn rebuild_seeds_mirror_keyframe_secs_from_model_lanes() {
+        let mut app = app_with_keyframed_clip(vec![
+            test_keyframe("op1", 1.5, "opacity", 0.9),
+            test_keyframe("vo1", 0.5, "volume", 0.6),
+            // Same time on another lane: the union dedupes it.
+            test_keyframe("px1", 1.5, "position.x", 3.0),
+        ]);
+        app.rebuild_from_project();
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(
+            app.timeline_clips[0].keyframe_secs,
+            vec![0.5, 1.5],
+            "sorted deduped union of model lane times seeds the mirror"
+        );
+    }
+
+    #[test]
+    fn sync_typed_writes_mirror_keyframe_edits_back_to_model_lanes() {
+        let op0 = test_keyframe("op0", 0.0, "opacity", 0.0);
+        let op2 = test_keyframe("op2", 2.0, "opacity", 1.0);
+        let mut app = app_with_keyframed_clip(vec![
+            op0.clone(),
+            test_keyframe("op1", 1.0, "opacity", 0.5),
+            test_keyframe("vo1", 1.0, "volume", 0.6),
+            op2.clone(),
+        ]);
+        app.rebuild_from_project();
+        assert_eq!(app.timeline_clips[0].keyframe_secs, vec![0.0, 1.0, 2.0]);
+
+        // Panel-style bare-secs edit: delete 1.0, add 1.5.
+        app.timeline_clips[0].keyframe_secs = vec![0.0, 1.5, 2.0];
+        app.sync_typed_from_mirror();
+
+        let model_clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(
+            crate::keyframes::derived_keyframe_secs_from_model(&model_clip.keyframes),
+            vec![0.0, 1.5, 2.0],
+            "model lanes now derive the edited mirror secs"
+        );
+        assert!(
+            model_clip.keyframes.iter().all(|key| key.time != 1.0),
+            "deleted time removes every lane key at that time"
+        );
+        assert!(
+            model_clip.keyframes.contains(&op0),
+            "untouched key preserved verbatim"
+        );
+        assert!(
+            model_clip.keyframes.contains(&op2),
+            "untouched key preserved verbatim"
+        );
+        let seeded = model_clip
+            .keyframes
+            .iter()
+            .find(|key| key.property == "opacity" && key.time == 1.5)
+            .expect("added time seeds the existing opacity lane");
+        assert_eq!(
+            seeded.value,
+            serde_json::json!(0.75),
+            "seed lies on the existing 0->1 linear segment"
+        );
+        assert!(
+            seeded.id.starts_with("clip-kf-keyframe-opacity-"),
+            "minted id names clip/property/time: {}",
+            seeded.id
+        );
+    }
+
+    #[test]
+    fn sync_typed_skips_keyframe_writeback_for_shared_model_id() {
+        // Split/duplicate/freeze clones share one model_clip_id; their
+        // rebased bare secs must not be replayed as edits to the one
+        // model clip (here the second clone's empty secs would
+        // otherwise delete the lane).
+        let mut app = app_with_keyframed_clip(vec![test_keyframe("op1", 1.0, "opacity", 0.5)]);
+        let media = |secs: Vec<f32>| {
+            app.timeline_clips.push(
+                timeline::TimelineClip::new(0, 0.0, 4.0, "KF", egui::Color32::RED)
+                    .with_keyframes(secs),
+            );
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: Some("clip-kf".to_string()),
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        };
+        media(vec![1.0]);
+        media(Vec::new());
+        app.sync_typed_from_mirror();
+        let model_clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        assert_eq!(
+            crate::keyframes::derived_keyframe_secs_from_model(&model_clip.keyframes),
+            vec![1.0],
+            "shared model id: lanes left untouched"
+        );
+    }
+
+    #[test]
+    fn rebuild_snapshots_shape_overlays_via_shapes_mapper() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let mut overlay = crate::shapes::ShapeOverlayClip::default();
+        overlay.id = "shape-1".to_string();
+        let mut shape = crate::shapes::overlay_clip_to_model(&overlay, "track-1");
+        // Legacy panel defaults: unit scale centred on the frame.
+        shape.transform.position = model::Point { x: 0.5, y: 0.5 };
+        shape.transform.scale = model::Point { x: 1.0, y: 1.0 };
+        shape.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+        file.project.shape_clips = Some(vec![shape]);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.shape_overlay_clips.len(), 1);
+        assert_eq!(app.shape_overlay_clips[0].id, "shape-1");
+        assert_eq!(
+            app.shape_overlay_clips[0].rect_frac,
+            [0.0, 0.0, 1.0, 1.0],
+            "legacy unit-scale clip snapshots full-frame (T1211 pin)"
+        );
+    }
+
+    #[test]
+    fn voiceover_window_closed_keeps_last_probed_backend_flag() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.voiceover_open);
+        app.voiceover.backend_wired = true; // sentinel: last probed value
+        app.voiceover_window(&egui::Context::default());
+        assert!(
+            app.voiceover.backend_wired,
+            "closed window must not re-probe or overwrite the cached flag"
+        );
+    }
+
+    #[test]
+    fn apply_template_by_id_appends_rebuilds_and_stays_dirty() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // No typed project: honest failure, nothing mutates.
+        app.apply_template_by_id("builtin-slideshow");
+        assert!(
+            app.status_line.contains("Template apply failed"),
+            "{}",
+            app.status_line
+        );
+        assert!(!app.dirty);
+
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let tracks_before = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks
+            .len();
+        app.apply_template_by_id("builtin-slideshow");
+        assert!(app.dirty, "rebuild clears dirty, apply re-dirties after it");
+        assert!(
+            app.status_line.contains("Photo Slideshow"),
+            "{}",
+            app.status_line
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.tracks.len(), tracks_before + 1);
+        assert_eq!(
+            file.project
+                .timeline
+                .tracks
+                .last()
+                .expect("template track")
+                .clips
+                .len(),
+            5,
+            "slideshow appends five placeholder clips on one new track"
+        );
+        // Mirrors rebuilt: 5 placeholders + 1 caption text mirror.
+        assert_eq!(app.timeline_clips.len(), 6);
+
+        // Unknown id: status explains, project untouched.
+        let tracks_after = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks
+            .len();
+        app.apply_template_by_id("builtin-nope-stale");
+        assert!(
+            app.status_line.contains("Template apply failed"),
+            "{}",
+            app.status_line
+        );
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .timeline
+                .tracks
+                .len(),
+            tracks_after
         );
     }
 

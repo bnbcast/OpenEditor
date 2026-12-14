@@ -1033,10 +1033,11 @@ mod tests {
             Vec::<String>::new()
         );
         // Every junk shape is skipped: banners and legends (not
-        // flags-like), `---` separators and all-dot flags (no
-        // A/V/S/T/C/N letter), direction tokens (`>` is not a flags
-        // char), over-long / lowercase / digit-bearing flags tokens,
-        // and single-token lines.
+        // flags-like), `---` separators (no A/V/S/T/C/N letter and
+        // not all dots), two-field all-dot lines (`... name` alone:
+        // the T1343 all-dots arm needs >= 3 fields), direction
+        // tokens (`>` is not a flags char), over-long / lowercase /
+        // digit-bearing flags tokens, and single-token lines.
         let junk = "Filters:\n\
                     ffmpeg version 6.1.1\n\
                     --- separator legend junk\n\
@@ -1053,6 +1054,59 @@ mod tests {
         assert_eq!(
             parse_filter_names(" TSC drawtext\n .SC loudnorm"),
             vec!["drawtext".to_string(), "loudnorm".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_filter_names_accepts_all_dot_flags_on_three_field_lines() {
+        // T1343: real `ffmpeg -filters` builds can list burn-in
+        // filters with all-dot flags (`... subtitles V->V ...`),
+        // which the T1277 letter-only rule missed. Golden lines:
+        let dot_output = " ... subtitles V->V      Burn-in subtitles from ASS\n\
+                           ... ass V->V             Render ASS subtitles into the video.\n";
+        let names = parse_filter_names(dot_output);
+        assert_eq!(names, vec!["subtitles".to_string(), "ass".to_string()]);
+        // has_filter true via the dot-flags lines alone (T1304 caveat).
+        assert!(has_filter(&names, "subtitles"));
+        assert!(has_filter(&names, "ass"));
+
+        // Any all-dots length <= 5 qualifies (the real format is
+        // 3-char, but `..` two-dot and 1-/5-dot are covered by the
+        // same arm), provided the line has >= 3 fields (exactly 3
+        // suffices).
+        assert_eq!(
+            parse_filter_names(" .. subtitles V->V\n . ass V->V\n ..... drawtext V->V"),
+            vec![
+                "subtitles".to_string(),
+                "ass".to_string(),
+                "drawtext".to_string()
+            ]
+        );
+        // Two-field all-dot lines stay skipped (the >= 3 floor), and
+        // six dots exceed the flags-like length cap.
+        assert_eq!(
+            parse_filter_names(" ... noflagsfilter"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_filter_names(" .. noflagsfilter"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_filter_names(" ...... toolongdotfilter V->V description"),
+            Vec::<String>::new()
+        );
+        // Non-dot, letter-less flags (`---`) stay skipped even with
+        // >= 3 fields.
+        assert_eq!(
+            parse_filter_names(" --- dashfilter V->V description"),
+            Vec::<String>::new()
+        );
+
+        // Letter-flags behavior is preserved, including 2-field lines.
+        assert_eq!(
+            parse_filter_names(" TSC subtitles\n T.. afade"),
+            vec!["subtitles".to_string(), "afade".to_string()]
         );
     }
 

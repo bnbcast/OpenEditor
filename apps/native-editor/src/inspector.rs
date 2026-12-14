@@ -2813,6 +2813,10 @@ mod tests {
         apply_start_edit(&mut clip, -5.0);
         assert_eq!(clip.start_sec, 0.0);
         assert_eq!(clip.duration_sec, 4.0);
+        // Reset to the 2.0 + 4.0 (end 6.0) clip for the routed case:
+        // the preserved end is captured from the current fields.
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0);
         clip.preserve_end = true;
         apply_start_edit(&mut clip, -5.0);
         assert_eq!(clip.start_sec, 0.0);
@@ -3473,7 +3477,7 @@ mod tests {
         clip.start_time = 0.0;
         clip.duration = 0.0; // sanitizes to the 0.1 floor, like the view below
         clip.transform.scale = crate::model::Point { x: 4.0, y: 0.05 };
-        clip.transform.rotation = MAX_ROTATION_DEGREES;
+        clip.transform.rotation = MAX_ROTATION_DEGREES as f64;
         clip.transform.opacity = 1.0;
         clip.blend_opacity = None;
         clip.volume = 0.0;

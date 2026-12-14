@@ -20,6 +20,8 @@
 //! meter: the peak magnitude at the playhead's bucket. [`render_meter`]
 //! paints that level as a horizontal bar with green/yellow/red zones
 //! (zone rects computed purely by [`meter_rects`]).
+//! [`paint_waveform_overview`] paints [`overview_columns`] as a mirrored
+//! minimap with a stroked viewport overlay (see its docs for geometry).
 //!
 //! Computed peaks can be cached in a JSON sidecar next to the media
 //! file ([`peaks_cache_path`], [`PeaksCache`]) so a later session can
@@ -408,6 +410,190 @@ pub fn overview_columns_for_width(peaks: &[f32], width_px: f32) -> Vec<OverviewC
     let columns = width_px.max(0.0).ceil() as usize;
     let columns = columns.min(MAX_OVERVIEW_COLUMNS);
     overview_columns(peaks, columns)
+}
+
+/// Minimap column color for the full mirrored `max` span of a column
+/// (see [`paint_waveform_overview`]): reuses [`UNPLAYED_COLOR`], the
+/// not-yet-played bar color, so the overview matches the main waveform
+/// palette.
+pub const OVERVIEW_MAX_COLOR: egui::Color32 = UNPLAYED_COLOR;
+
+/// Minimap column color for the inner mirrored `min` span of a column
+/// (see [`paint_waveform_overview`]): a darker slate than
+/// [`OVERVIEW_MAX_COLOR`], so the guaranteed minimum magnitude reads as
+/// a darker core inside the lighter peak reach.
+pub const OVERVIEW_MIN_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4b, 0x55, 0x63);
+
+/// Minimap viewport overlay color (see [`paint_waveform_overview`]):
+/// reuses [`PLAYED_COLOR`], the already-played bar color, so the
+/// visible-range outline stands out from the grey/dark column spans.
+pub const OVERVIEW_VIEWPORT_COLOR: egui::Color32 = PLAYED_COLOR;
+
+/// Stroke width (points) of the minimap viewport overlay drawn by
+/// [`paint_waveform_overview`].
+pub const OVERVIEW_VIEWPORT_STROKE_WIDTH: f32 = 1.0;
+
+/// Pure viewport geometry behind [`paint_waveform_overview`]: the
+/// `(x0, x1)` horizontal offsets of the visible-range overlay,
+/// measured from the left edge of a box `size.x` wide (`size.y` is
+/// ignored), as fractions of that width scaled back to points:
+/// `x0 = size.x * lo`, `x1 = size.x * hi`.
+///
+/// Sanitizing: a non-finite or non-positive `size.x` yields `(0.0,
+/// 0.0)`. Each of `view_start01` / `view_end01` is clamped to
+/// `0.0..=1.0` via `clamp01` (`NaN` counts as `0.0`, `+inf` as `1.0`,
+/// `-inf` as `0.0`), and the clamped pair is swapped when reversed, so
+/// the result always satisfies `0.0 <= x0 <= x1 <= size.x` for a valid
+/// width — including a degenerate `(x, x)` when the clamped range is
+/// empty, which the painter then skips.
+pub(crate) fn overview_viewport_rect(
+    size: egui::Vec2,
+    view_start01: f32,
+    view_end01: f32,
+) -> (f32, f32) {
+    let width = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    if width <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let start = clamp01(view_start01);
+    let end = clamp01(view_end01);
+    let (lo, hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    (width * lo, width * hi)
+}
+
+/// Paints a waveform minimap/overview of `peaks` into exactly `size`
+/// points of `ui`, with the visible-range overlay
+/// `[view_start01, view_end01]` stroked on top.
+///
+/// Layout follows [`render_waveform`]: the exact (sanitized) `size` is
+/// allocated up front with
+/// `ui.allocate_exact_size(size, egui::Sense::hover())`. A
+/// non-finite or non-positive component of `size` sanitizes to `0`:
+/// the zero size is still allocated and nothing is painted, so the
+/// surrounding layout does not collapse or panic.
+///
+/// Columns: one column per pixel across the width — the column count
+/// is `ceil(width)` capped at [`MAX_OVERVIEW_COLUMNS`], computed with
+/// [`overview_columns`] over `peaks`, so empty `peaks` still yields a
+/// full row of zero columns.
+///
+/// Geometry (mirrored magnitudes): peaks are unsigned magnitudes in
+/// `0.0..=1.0` (sanitized by `overview_columns`), with no sign to
+/// preserve, so each column is drawn symmetrically about the
+/// horizontal center line (`center_y = rect.center().y`, spanning the
+/// full width, painted first in [`OVERVIEW_MIN_COLOR`] so silent
+/// columns still sit on the axis). For column `i` at
+/// `x = rect.left() + (i + 0.5) * rect.width() / columns`, with
+/// `half = rect.height() / 2`:
+///
+/// - the `max` span is a vertical `line_segment` from
+///   `(x, center_y - max * half)` to `(x, center_y + max * half)` in
+///   [`OVERVIEW_MAX_COLOR`] — the mirrored peak reach;
+/// - the `min` span is then drawn on top as a vertical
+///   `line_segment` from `(x, center_y - min * half)` to
+///   `(x, center_y + min * half)` in the darker
+///   [`OVERVIEW_MIN_COLOR`]. Since `min <= max`, this inner segment
+///   is a subset of the `max` span: a darker core of guaranteed
+///   magnitude inside the lighter reach (when `min == max` it
+///   coincides with the `max` span; when `min == 0` it is a point on
+///   the center line and is skipped).
+///
+/// Viewport overlay: `overview_viewport_rect` maps the clamped,
+/// order-swapped view range to `(x0, x1)` offsets, and the rect from
+/// `(rect.left() + x0, rect.top())` to `(rect.left() + x1,
+/// rect.bottom())` is stroked last with [`OVERVIEW_VIEWPORT_COLOR`]
+/// via `rect_stroke` (skipped when the clamped range is empty).
+pub fn paint_waveform_overview(
+    ui: &mut egui::Ui,
+    peaks: &[f32],
+    size: egui::Vec2,
+    view_start01: f32,
+    view_end01: f32,
+) -> egui::Response {
+    let width = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let height = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    let sanitized_size = egui::vec2(width, height);
+    let (rect, response) =
+        ui.allocate_exact_size(sanitized_size, egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return response;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    let center_y = rect.center().y;
+    let half_height = rect.height() * 0.5;
+
+    // Horizontal center axis the mirrored columns hang from.
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), center_y),
+            egui::pos2(rect.right(), center_y),
+        ],
+        egui::Stroke::new(1.0, OVERVIEW_MIN_COLOR),
+    );
+
+    // One overview column per pixel across the width, capped exactly
+    // as in `overview_columns_for_width`.
+    let column_count = (width.ceil() as usize).min(MAX_OVERVIEW_COLUMNS);
+    if column_count > 0 {
+        let columns = overview_columns(peaks, column_count);
+        let slot_width = rect.width() / column_count as f32;
+        for (i, column) in columns.iter().enumerate() {
+            let x = rect.left() + (i as f32 + 0.5) * slot_width;
+            // `overview_columns` already guarantees
+            // `0.0 <= min <= max <= 1.0`; clamp01/min/max keep the
+            // spans ordered even so.
+            let lo = clamp01(column.min).min(clamp01(column.max));
+            let hi = clamp01(column.min).max(clamp01(column.max));
+            painter.line_segment(
+                [
+                    egui::pos2(x, center_y - hi * half_height),
+                    egui::pos2(x, center_y + hi * half_height),
+                ],
+                egui::Stroke::new(1.0, OVERVIEW_MAX_COLOR),
+            );
+            if lo > 0.0 {
+                painter.line_segment(
+                    [
+                        egui::pos2(x, center_y - lo * half_height),
+                        egui::pos2(x, center_y + lo * half_height),
+                    ],
+                    egui::Stroke::new(1.0, OVERVIEW_MIN_COLOR),
+                );
+            }
+        }
+    }
+
+    // Visible-range overlay, painted last so it stays on top.
+    let (view_x0, view_x1) = overview_viewport_rect(sanitized_size, view_start01, view_end01);
+    if view_x1 > view_x0 {
+        let viewport_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + view_x0, rect.top()),
+            egui::pos2(rect.left() + view_x1, rect.bottom()),
+        );
+        painter.rect_stroke(
+            viewport_rect,
+            egui::Rounding::ZERO,
+            egui::Stroke::new(OVERVIEW_VIEWPORT_STROKE_WIDTH, OVERVIEW_VIEWPORT_COLOR),
+        );
+    }
+    response
 }
 
 /// Current on-disk version of a [`PeaksCache`] sidecar. Bump when the
@@ -1567,6 +1753,127 @@ mod tests {
         assert_eq!(overview_columns_for_width(&peaks, f32::MAX).len(), 4096);
         // ...while just under the cap is not truncated.
         assert_eq!(overview_columns_for_width(&peaks, 4000.0).len(), 4000);
+    }
+
+    #[test]
+    fn overview_viewport_rect_clamps_swaps_and_sanitizes() {
+        // (size, view_start01, view_end01, expected (x0, x1) offsets).
+        let cases: &[(egui::Vec2, f32, f32, (f32, f32))] = &[
+            // Full range and a plain sub-range of a 200-wide box.
+            (egui::vec2(200.0, 40.0), 0.0, 1.0, (0.0, 200.0)),
+            (egui::vec2(200.0, 40.0), 0.25, 0.75, (50.0, 150.0)),
+            // Reversed range swaps.
+            (egui::vec2(200.0, 40.0), 0.75, 0.25, (50.0, 150.0)),
+            // Out-of-range ends clamp to the box edges.
+            (egui::vec2(200.0, 40.0), -0.5, 2.0, (0.0, 200.0)),
+            (egui::vec2(200.0, 40.0), 1.5, -1.0, (0.0, 200.0)),
+            (egui::vec2(200.0, 40.0), 1.5, 0.5, (100.0, 200.0)),
+            (egui::vec2(200.0, 40.0), 0.5, -0.25, (0.0, 100.0)),
+            // Non-finite ends follow clamp01: NaN -> 0.0, +inf -> 1.0,
+            // -inf -> 0.0, then swap if that reverses the range.
+            (egui::vec2(200.0, 40.0), f32::NAN, 0.5, (0.0, 100.0)),
+            (egui::vec2(200.0, 40.0), f32::INFINITY, 0.25, (50.0, 200.0)),
+            (egui::vec2(200.0, 40.0), 0.5, f32::NEG_INFINITY, (0.0, 100.0)),
+            (egui::vec2(200.0, 40.0), f32::NAN, f32::NAN, (0.0, 0.0)),
+            // An empty (point) range stays a point; the painter skips it.
+            (egui::vec2(200.0, 40.0), 0.5, 0.5, (100.0, 100.0)),
+            (egui::vec2(200.0, 40.0), 0.0, 0.0, (0.0, 0.0)),
+            (egui::vec2(200.0, 40.0), 1.0, 1.0, (200.0, 200.0)),
+            // Fractional widths scale exactly; size.y is irrelevant.
+            (egui::vec2(101.0, 7.0), 0.5, 1.0, (50.5, 101.0)),
+            (egui::vec2(200.0, 0.0), 0.25, 0.75, (50.0, 150.0)),
+            // Degenerate widths collapse to (0.0, 0.0) for any range.
+            (egui::vec2(0.0, 40.0), 0.0, 1.0, (0.0, 0.0)),
+            (egui::vec2(-10.0, 40.0), 0.25, 0.75, (0.0, 0.0)),
+            (egui::vec2(f32::NAN, 40.0), 0.0, 1.0, (0.0, 0.0)),
+            (egui::vec2(f32::INFINITY, 40.0), 0.0, 1.0, (0.0, 0.0)),
+            (egui::vec2(f32::NEG_INFINITY, 40.0), 0.25, 0.75, (0.0, 0.0)),
+        ];
+        for &(size, start, end, expected) in cases {
+            let got = overview_viewport_rect(size, start, end);
+            assert_close(got.0, expected.0);
+            assert_close(got.1, expected.1);
+            assert!(
+                got.0 <= got.1,
+                "size={size:?} view=({start}, {end}) must not reverse: {got:?}"
+            );
+            if size.x.is_finite() && size.x > 0.0 {
+                assert!(
+                    got.0 >= 0.0 && got.1 <= size.x,
+                    "size={size:?} view=({start}, {end}) must stay in box: {got:?}"
+                );
+            }
+        }
+        // Palette reuse: the viewport color is the distinct played
+        // teal, the max span is the unplayed grey, the min core darker.
+        assert_eq!(OVERVIEW_VIEWPORT_COLOR, PLAYED_COLOR);
+        assert_eq!(OVERVIEW_MAX_COLOR, UNPLAYED_COLOR);
+        assert_ne!(OVERVIEW_VIEWPORT_COLOR, OVERVIEW_MAX_COLOR);
+        assert_ne!(OVERVIEW_MIN_COLOR, OVERVIEW_MAX_COLOR);
+        assert_eq!(OVERVIEW_VIEWPORT_STROKE_WIDTH, 1.0);
+    }
+
+    #[test]
+    fn paint_waveform_overview_smoke_headless() {
+        // Headless egui harness (same pattern as the speed-curve smoke
+        // test): painting must not panic for any degenerate input, a
+        // valid call allocates exactly the requested size, and a
+        // degenerate size allocates zero.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_waveform_overview(
+                    ui,
+                    &[0.0, 0.5, 1.0, 0.25],
+                    egui::vec2(200.0, 48.0),
+                    0.25,
+                    0.75,
+                );
+                // Empty peaks: zero columns, center line + viewport only.
+                paint_waveform_overview(ui, &[], egui::vec2(200.0, 48.0), 0.0, 1.0);
+                // Sanitized peaks and a non-finite view range.
+                paint_waveform_overview(
+                    ui,
+                    &[f32::NAN, f32::INFINITY, 2.0, -0.5],
+                    egui::vec2(120.0, 32.0),
+                    f32::NAN,
+                    f32::INFINITY,
+                );
+                // Reversed and empty view ranges.
+                paint_waveform_overview(ui, &[0.5], egui::vec2(200.0, 48.0), 0.75, 0.25);
+                paint_waveform_overview(ui, &[0.5], egui::vec2(200.0, 48.0), 0.5, 0.5);
+                // Degenerate sizes allocate zero and paint nothing.
+                let degenerate =
+                    paint_waveform_overview(ui, &[0.5], egui::vec2(0.0, 0.0), 0.0, 1.0);
+                assert_close(degenerate.rect.width(), 0.0);
+                assert_close(degenerate.rect.height(), 0.0);
+                paint_waveform_overview(ui, &[0.5], egui::vec2(-10.0, 48.0), 0.0, 1.0);
+                paint_waveform_overview(
+                    ui,
+                    &[0.5],
+                    egui::vec2(f32::NAN, f32::INFINITY),
+                    0.0,
+                    1.0,
+                );
+                paint_waveform_overview(
+                    ui,
+                    &[0.5],
+                    egui::vec2(200.0, f32::NEG_INFINITY),
+                    0.0,
+                    1.0,
+                );
+                // A valid call allocates exactly the requested size.
+                let response = paint_waveform_overview(
+                    ui,
+                    &[0.25, 0.75],
+                    egui::vec2(160.0, 40.0),
+                    0.0,
+                    1.0,
+                );
+                assert_close(response.rect.width(), 160.0);
+                assert_close(response.rect.height(), 40.0);
+            });
+        });
     }
 
     #[test]

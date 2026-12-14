@@ -364,7 +364,6 @@ pub fn run() {
             commands::segments::segment_plan_check,
             commands::segments::segment_spawn,
             commands::segments::segment_cancel,
-            commands::segments::segment_join,
             // commands::services (keychain / language / fonts / samples / ...)
             commands::services::keychain_get_all,
             commands::services::keychain_get,

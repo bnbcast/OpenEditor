@@ -1279,6 +1279,19 @@ pub struct MediaPool {
     /// uses `MediaPool::new()`), so adding this field breaks no
     /// struct literal anywhere.
     work_generation: u64,
+    /// Panel list organization (T1360): the [`MediaSort`] the panel's
+    /// sort selector writes and [`Self::visible_items`] applies.
+    /// Defaults to [`MediaSort::NameAsc`] via `Default` (like
+    /// `work_generation`, private: pools are built via [`Self::new`] /
+    /// `Default`, so adding this field breaks no struct literal).
+    /// Changing it never reorders [`Self::items`]; it only changes
+    /// the order [`Self::visible_items`] (and thus the panel) shows.
+    sort: MediaSort,
+    /// Panel search text (T1360): the query the panel's search box
+    /// edits and [`Self::visible_items`] filters by (see
+    /// [`filter_media_items`]). Blank (empty or whitespace-only)
+    /// shows every item. Defaults to empty via `Default`.
+    filter_query: String,
 }
 
 /// Sort order for [`MediaPool::sorted_items`].
@@ -1415,6 +1428,29 @@ pub fn filter_media_items<'a>(items: &'a [MediaItem], query: &str) -> Vec<&'a Me
         .collect()
 }
 
+impl MediaSort {
+    /// Every [`MediaSort`] variant, in declaration order, for building
+    /// a sort selector (the panel's combo box iterates this list).
+    pub const ALL: [Self; 5] = [
+        Self::NameAsc,
+        Self::NameDesc,
+        Self::DurationAsc,
+        Self::DurationDesc,
+        Self::KindThenName,
+    ];
+
+    /// Human-readable label for a sort selector entry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "Name A-Z",
+            Self::NameDesc => "Name Z-A",
+            Self::DurationAsc => "Duration ascending",
+            Self::DurationDesc => "Duration descending",
+            Self::KindThenName => "Kind, then name",
+        }
+    }
+}
+
 impl MediaPool {
     pub fn new() -> Self {
         Self::default()
@@ -1523,6 +1559,69 @@ impl MediaPool {
             }
         }
         sorted
+    }
+
+    /// Current panel sort order (T1360; see [`Self::visible_items`]).
+    /// [`MediaSort::NameAsc`] on a fresh pool.
+    pub fn media_sort(&self) -> MediaSort {
+        self.sort
+    }
+
+    /// Set the panel sort order applied by [`Self::visible_items`]
+    /// (the panel's sort selector writes this). Does not reorder
+    /// [`Self::items`].
+    pub fn set_media_sort(&mut self, sort: MediaSort) {
+        self.sort = sort;
+    }
+
+    /// Current panel search query (T1360; see [`Self::visible_items`]).
+    /// Empty on a fresh pool.
+    pub fn filter_query(&self) -> &str {
+        &self.filter_query
+    }
+
+    /// Set the panel search query applied by [`Self::visible_items`]
+    /// (the panel's search box edits this). Stored verbatim;
+    /// blank/whitespace-only queries match every item (see
+    /// [`filter_media_items`]).
+    pub fn set_filter_query(&mut self, query: impl Into<String>) {
+        self.filter_query = query.into();
+    }
+
+    /// Borrowed view of the pooled items the panel should show
+    /// (T1360): the pool's items filtered by the `filter_query`
+    /// state (see [`filter_media_items`]) and ordered by the `sort`
+    /// without mutating the pool's own insertion order.
+    ///
+    /// Legacy-default rule (integrates the pre-existing
+    /// [`PoolSort`]/[`Self::sorted_items`] semantics, which stay
+    /// distinct from [`MediaSort`]'s -- see the sort/filter helper
+    /// notes above): with a blank query and
+    /// [`MediaSort::NameAsc`] (the fresh-pool defaults) this returns
+    /// exactly `sorted_items(PoolSort::Name)` -- same
+    /// case-insensitive name order, same [`MediaId`] tie-break. In
+    /// every other case the filtered refs are ordered by running
+    /// [`sort_media_items`] on a clone, so the order is exactly
+    /// [`MediaSort`]'s (stable, no id tie-break, `None`/non-finite
+    /// durations as `0.0`) and the pool order is untouched.
+    pub fn visible_items(&self) -> Vec<&MediaItem> {
+        if self.filter_query.trim().is_empty() && self.sort == MediaSort::NameAsc {
+            return self.sorted_items(PoolSort::Name);
+        }
+        let filtered = filter_media_items(&self.items, &self.filter_query);
+        // `sort_media_items` sorts owned items in place, so sort a
+        // clone to learn the [`MediaSort`] order, then hand back the
+        // pool's own refs in that order (ids are unique in the pool:
+        // `add_path`/`add_paths` dedupe by id).
+        let mut cloned: Vec<MediaItem> =
+            filtered.iter().map(|item| (*item).clone()).collect();
+        sort_media_items(&mut cloned, self.sort);
+        let by_id: std::collections::HashMap<MediaId, &MediaItem> =
+            filtered.into_iter().map(|item| (item.id, item)).collect();
+        cloned
+            .iter()
+            .filter_map(|item| by_id.get(&item.id).copied())
+            .collect()
     }
 
     /// Add one path, returning its id. Re-adding an already pooled path
@@ -1804,13 +1903,16 @@ impl MediaPool {
     }
 
     /// Render the media pool panel into `ui`: an "Import media" button
-    /// (backed by the injected `pick_files` dialog closure), then one
-    /// row per item (kind, name, "Proxy" badge when a proxy is present,
-    /// duration/probing state, thumbnail placeholder) with an
-    /// "Add to timeline" button. Requests probes for unprobed items
-    /// and polls results before drawing. Returns
-    /// the actions clicked this frame (usually empty or one
-    /// [`MediaPoolAction::AddToTimeline`]).
+    /// (backed by the injected `pick_files` dialog closure), a search
+    /// box and a sort selector bound to the pool's `filter_query` /
+    /// `sort` state (T1360), then one row per *visible* item (see
+    /// [`Self::visible_items`]: filtered by the query, ordered by the
+    /// sort, legacy [`PoolSort::Name`] order at the defaults) -- kind,
+    /// name, "Proxy" badge when a proxy is present, duration/probing
+    /// state, thumbnail placeholder -- with an "Add to timeline"
+    /// button. Requests probes for unprobed items and polls results
+    /// before drawing. Returns the actions clicked this frame
+    /// (usually empty or one [`MediaPoolAction::AddToTimeline`]).
     pub fn show_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1824,22 +1926,47 @@ impl MediaPool {
         if ui.button("Import media").clicked() {
             self.import_via_dialog(pick_files);
         }
+        // T1360 list organization controls, bound directly to the
+        // pool's `sort`/`filter_query` state (see [`Self::visible_items`]).
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter_query)
+                    .hint_text("Filter by name"),
+            );
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Sort")
+                .selected_text(self.sort.label())
+                .show_ui(ui, |ui| {
+                    for sort in MediaSort::ALL {
+                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                    }
+                });
+        });
         ui.separator();
         if self.items.is_empty() {
             ui.label("No media imported yet.");
             return actions;
         }
 
+        let visible = self.visible_items();
+        if visible.is_empty() {
+            // The pool is non-empty (checked above), so the query
+            // filtered everything out.
+            ui.label("No media matches the filter.");
+            return actions;
+        }
+
         // Precompute rows' probe-status labels (duration / probing… /
         // probe failed / unknown duration) before borrowing items for
         // the scroll area; see [`probe_status_label_for`].
-        let status_labels: Vec<String> = self
-            .items
+        let status_labels: Vec<String> = visible
             .iter()
             .map(|item| probe_status_label_for(self, item))
             .collect();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (item, status_label) in self.items.iter().zip(&status_labels) {
+            for (item, status_label) in visible.into_iter().zip(&status_labels) {
                 ui.horizontal(|ui| {
                     if item.thumb.is_some() {
                         // Thumbnail painting lands with generation;
@@ -3738,5 +3865,208 @@ mod tests {
             vec!["Beach Clip.mp4", "Audio Theme", "photo.png"]
         );
         assert!(filter_media_items(&[], "clip").is_empty());
+    }
+
+    // -- visible_items / panel list state (T1360) ----------------------
+
+    fn visible_item_names<'a>(pool: &'a MediaPool) -> Vec<&'a str> {
+        pool.visible_items()
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect()
+    }
+
+    fn set_pool_duration(pool: &mut MediaPool, id: MediaId, duration_sec: Option<f64>) {
+        if let Some(item) = pool.items.iter_mut().find(|item| item.id == id) {
+            item.duration_sec = duration_sec;
+        }
+    }
+
+    #[test]
+    fn visible_items_state_defaults_are_name_asc_and_blank_query() {
+        let pool = MediaPool::new();
+        assert_eq!(pool.sort, MediaSort::NameAsc);
+        assert_eq!(pool.media_sort(), MediaSort::NameAsc);
+        assert_eq!(pool.filter_query.as_str(), "");
+        assert_eq!(pool.filter_query(), "");
+        assert_eq!(MediaPool::default().media_sort(), MediaSort::NameAsc);
+        assert_eq!(MediaPool::default().filter_query(), "");
+        assert_eq!(MediaSort::default(), MediaSort::NameAsc);
+        assert!(pool.visible_items().is_empty());
+
+        // The selector list covers every variant exactly once, each
+        // with a distinct non-empty label.
+        assert_eq!(
+            MediaSort::ALL,
+            [
+                MediaSort::NameAsc,
+                MediaSort::NameDesc,
+                MediaSort::DurationAsc,
+                MediaSort::DurationDesc,
+                MediaSort::KindThenName,
+            ]
+        );
+        let mut labels: Vec<&str> = MediaSort::ALL.iter().map(|sort| sort.label()).collect();
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MediaSort::ALL.len());
+    }
+
+    #[test]
+    fn visible_items_default_preserves_legacy_sorted_items_order() {
+        // T1360 legacy-default rule: blank query + `NameAsc` (the
+        // fresh-pool state) returns exactly
+        // `sorted_items(PoolSort::Name)`, `PoolSort` semantics intact.
+        let mut pool = MediaPool::new();
+        let banana = pool.add_path("/media/banana.mp4");
+        let apple = pool.add_path("/media/Apple.mp4");
+        let cherry = pool.add_path("/media/cherry.mp3");
+        // Durations that would order differently prove the legacy
+        // name order (not a duration order) is what shows by default.
+        set_pool_duration(&mut pool, banana, Some(30.0));
+        set_pool_duration(&mut pool, apple, Some(10.0));
+        set_pool_duration(&mut pool, cherry, Some(20.0));
+
+        let legacy_ids: Vec<MediaId> = pool
+            .sorted_items(PoolSort::Name)
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        let visible_ids: Vec<MediaId> = pool
+            .visible_items()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(visible_ids, legacy_ids);
+        assert_eq!(
+            visible_item_names(&pool),
+            vec!["Apple.mp4", "banana.mp4", "cherry.mp3"]
+        );
+
+        // A whitespace-only query is still blank: legacy order again.
+        pool.set_filter_query("   ");
+        assert_eq!(pool.filter_query(), "   ");
+        let visible_ids: Vec<MediaId> = pool
+            .visible_items()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(visible_ids, legacy_ids);
+
+        // Showing items never reorders the pool itself.
+        let insertion: Vec<&str> = pool.items().iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(insertion, vec!["banana.mp4", "Apple.mp4", "cherry.mp3"]);
+    }
+
+    #[test]
+    fn visible_items_query_filter_applies_filter_media_items() {
+        let mut pool = MediaPool::new();
+        // Insertion order is the reverse of `NameAsc` so the filtered
+        // path's sort (not insertion order) is what is asserted.
+        pool.add_path("/media/Beach Sunset.mp4");
+        pool.add_path("/media/Beach Clip.mp4");
+        let song = pool.add_path("/media/song.mp3");
+        // Renamed away from its file name: the path-file-name match
+        // below only works through `filter_media_items`.
+        assert!(pool.rename_item(song, "Audio Theme"));
+
+        pool.set_filter_query("  BEACH ");
+        assert_eq!(
+            visible_item_names(&pool),
+            vec!["Beach Clip.mp4", "Beach Sunset.mp4"]
+        );
+
+        pool.set_filter_query("SONG.MP");
+        assert_eq!(visible_item_names(&pool), vec!["Audio Theme"]);
+
+        pool.set_filter_query("zzz-nope");
+        assert!(pool.visible_items().is_empty());
+
+        // Clearing the query returns to the legacy default order.
+        pool.set_filter_query("");
+        let legacy_ids: Vec<MediaId> = pool
+            .sorted_items(PoolSort::Name)
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        let visible_ids: Vec<MediaId> = pool
+            .visible_items()
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(visible_ids, legacy_ids);
+    }
+
+    #[test]
+    fn visible_items_duration_sort_and_query_combo() {
+        let mut pool = MediaPool::new();
+        let long = pool.add_path("/media/beach-long.mp4");
+        let short = pool.add_path("/media/beach-short.mp4");
+        pool.add_path("/media/other.mp4");
+        let mid = pool.add_path("/media/beach-mid.mp4");
+        set_pool_duration(&mut pool, long, Some(30.0));
+        set_pool_duration(&mut pool, short, Some(10.0));
+        set_pool_duration(&mut pool, mid, Some(20.0));
+
+        // `MediaSort` duration semantics (unlike legacy `PoolSort`):
+        // unprobed `None` normalizes to `0.0`, so it leads ascending
+        // and trails descending.
+        pool.set_media_sort(MediaSort::DurationAsc);
+        assert_eq!(pool.media_sort(), MediaSort::DurationAsc);
+        assert_eq!(
+            visible_item_names(&pool),
+            vec![
+                "other.mp4",
+                "beach-short.mp4",
+                "beach-mid.mp4",
+                "beach-long.mp4",
+            ]
+        );
+
+        pool.set_media_sort(MediaSort::DurationDesc);
+        assert_eq!(
+            visible_item_names(&pool),
+            vec![
+                "beach-long.mp4",
+                "beach-mid.mp4",
+                "beach-short.mp4",
+                "other.mp4",
+            ]
+        );
+
+        // Query + duration combined: only the beach subset, shortest
+        // first -- the unprobed non-match no longer appears.
+        pool.set_media_sort(MediaSort::DurationAsc);
+        pool.set_filter_query("beach");
+        assert_eq!(
+            visible_item_names(&pool),
+            vec!["beach-short.mp4", "beach-mid.mp4", "beach-long.mp4"]
+        );
+
+        // A name sort through the filtered path, for completeness.
+        pool.set_filter_query("");
+        pool.set_media_sort(MediaSort::NameDesc);
+        assert_eq!(
+            visible_item_names(&pool),
+            vec![
+                "other.mp4",
+                "beach-short.mp4",
+                "beach-mid.mp4",
+                "beach-long.mp4",
+            ]
+        );
+
+        // No visible ordering ever mutates pool insertion order.
+        let insertion: Vec<&str> = pool.items().iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            insertion,
+            vec![
+                "beach-long.mp4",
+                "beach-short.mp4",
+                "other.mp4",
+                "beach-mid.mp4",
+            ]
+        );
     }
 }

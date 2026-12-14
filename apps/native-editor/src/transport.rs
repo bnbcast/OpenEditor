@@ -2736,10 +2736,7 @@ mod tests {
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
         assert_eq!(transport.rate, -8.0, "bottom ladder rung");
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
-        assert_eq!(
-            transport.rate, -MAX_LADDER_SHUTTLE_RATE,
-            "clamped at bottom rung"
-        );
+        assert_eq!(transport.rate, -MAX_LADDER_SHUTTLE_RATE, "clamped at bottom rung");
         assert!(transport.playing);
 
         // L walks back up gradually through zero (no opposite-
@@ -2761,6 +2758,76 @@ mod tests {
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
         assert_eq!(transport.rate, -1.0, "post-K J steps 0 -> -1");
         assert!(transport.playing);
+    }
+
+    #[test]
+    fn shuttle_key_for_plain_jkl_only_t1319() {
+        use egui::Modifiers;
+
+        // Plain J/K/L dispatch to the ladder keys.
+        assert_eq!(shuttle_key_for(Key::J, Modifiers::NONE), Some(ShuttleKey::Reverse));
+        assert_eq!(shuttle_key_for(Key::K, Modifiers::NONE), Some(ShuttleKey::Pause));
+        assert_eq!(shuttle_key_for(Key::L, Modifiers::NONE), Some(ShuttleKey::Forward));
+
+        // Shift disqualifies all three: Shift+L is handle_shortcuts'
+        // loop toggle (unchanged by T1319), Shift+J/Shift+K are no-ops.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        for key in [Key::J, Key::K, Key::L] {
+            assert_eq!(shuttle_key_for(key, shift), None, "Shift+{key:?}");
+        }
+
+        // Any Alt/Ctrl/Cmd/MacCmd disqualifies, alone or with Shift.
+        let disqualified = [
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                command: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                mac_cmd: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                shift: true,
+                alt: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                shift: true,
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+        ];
+        for modifiers in disqualified {
+            for key in [Key::J, Key::K, Key::L] {
+                assert_eq!(shuttle_key_for(key, modifiers), None, "{key:?} + modifiers");
+            }
+        }
+
+        // Non-shuttle keys never dispatch, plain or Shift.
+        for key in [
+            Key::Space,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Home,
+            Key::End,
+            Key::Equals,
+            Key::Minus,
+            Key::A,
+        ] {
+            assert_eq!(shuttle_key_for(key, Modifiers::NONE), None, "{key:?}");
+            assert_eq!(shuttle_key_for(key, shift), None, "Shift+{key:?}");
+        }
     }
 
     #[test]
@@ -3513,7 +3580,8 @@ mod tests {
         );
         assert!(handled, "L must still shuttle with a button focused");
         assert!(transport.playing);
-        assert_eq!(transport.rate, 1.0, "first L press is tier 1");
+        // T1319: ladder from default stored 1.0 -> 2.0 (was tier-1 1.0).
+        assert_eq!(transport.rate, 2.0, "T1319: first L steps 1.0 -> 2.0");
         let zoom_before = view.px_per_sec;
         let _ = ctx.run(
             RawInput {

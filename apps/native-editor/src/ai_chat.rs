@@ -2724,6 +2724,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn serve_once_worker(response: String) -> (u16, thread::JoinHandle<String>) {
+        use std::io::BufReader;
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
         let port = listener.local_addr().expect("listener port").port();
         let handle = thread::spawn(move || {

@@ -17,9 +17,17 @@
 //! verify the result with [`crate::export::check_output_file`], then feed
 //! the mixdown WAV to the export as its `wav_path`
 //! ([`crate::export::build_ffmpeg_args`]).
+//!
+//! Typed-model extraction (Phase 1b): [`mixdown_clips_from_project`] /
+//! [`mixdown_clips_from_project_with_skipped`] snapshot a
+//! [`model::Project`] into [`MixdownClip`]s with the web export's
+//! audibility and gain rules (see their docs), ready for
+//! [`build_timeline_mixdown_args`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use crate::model;
 
 /// Sample rate of the mixdown WAV, in Hz.
 pub const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;

@@ -1958,6 +1958,10 @@ impl PreviewPane {
     ///   pausing), the grab trackers are aligned to the playhead so
     ///   the paused still-grab does not replace the kept frame; after
     ///   a jump they stay stale and the grab fires at the new time.
+    ///   The alignment is honest (T1301): it stamps the current
+    ///   effects fingerprint only when the stopped pump's vf
+    ///   fingerprint matches it, and clears the trackers (grab fires
+    ///   under the current chain) on a mismatch.
     /// - Playing with a pump and a seek/step jump: stop + restart at
     ///   the new playhead (also re-arms a suppressed/dead pump), clearing
     ///   any pacing-held frame for the old position (T760).

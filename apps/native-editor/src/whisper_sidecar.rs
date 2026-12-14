@@ -6,9 +6,10 @@
 //!
 //! How a run works (see [`WhisperSidecarBackend::transcribe`]):
 //! 1. Resolve + validate the model (`TranscribeRequest::model_path` first,
-//!    then the backend's own `model_path`; a configured-but-missing model
-//!    is [`TranscribeError::ModelMissing`] and never falls through —
-//!    research §4).
+//!    then the backend's own `model_path`, then the
+//!    `$OPENREEL_WHISPER_MODEL`/bundled discovery rungs; a
+//!    configured-but-missing model is [`TranscribeError::ModelMissing`]
+//!    and never falls through — research §4; see Resolution below).
 //! 2. Validate the WAV exists ([`TranscribeError::AudioMissing`]). This
 //!    backend consumes a WAV the caller already extracted (16 kHz mono per
 //!    research §1.3/§2); ffmpeg extraction is a separate pipeline step.
@@ -52,6 +53,21 @@
 //! them use [`WhisperSidecarBackend::transcribe_with_words`], which
 //! returns [`SegmentWithWords`].
 //!
+//! Resolution (WHISPER-STAGING-DESIGN §1.3/§4, T1347): the program is
+//! `$OPENREEL_WHISPER_CLI` > backend-explicit `program` > bundled
+//! `<exe_dir>/resources/<whisper-cli[.exe]>` > flat
+//! `<exe_dir>/<whisper-cli[.exe]>` > bare `"whisper-cli"` on `PATH`,
+//! where `<exe_dir>` is the parent of `std::env::current_exe()` (never
+//! the working directory). The model is request `model_path` > backend
+//! `model_path` > `$OPENREEL_WHISPER_MODEL` (only when it is an existing
+//! file) > bundled `<exe_dir>/resources/models/ggml-tiny.bin` (then the
+//! `models/` and flat beside-exe layouts). Supporting both the
+//! `resources/` zip tree (§3.3 Option 1) and flat beside-exe co-location
+//! (Option 2) means either distribution shape works, regardless of the
+//! pending T1249 Decision #1. A configured-but-missing request/backend
+//! model, a non-blank env program, and an explicit backend program are
+//! honored verbatim and never fall through to a later rung.
+//!
 //! Honest limits: there is **no timeout and no cancellation** in v1 —
 //! `transcribe()` blocks until the child exits (gap G1: the trait has no
 //! cancel token, research §7). Callers must run it off the UI thread.
@@ -70,6 +86,14 @@ use crate::transcript::{TranscribeError, TranscribeRequest, TranscriptSegment, T
 /// Environment variable consulted by [`resolve_program`].
 pub const WHISPER_CLI_ENV_VAR: &str = "OPENREEL_WHISPER_CLI";
 
+/// Environment variable consulted for the model when neither the request
+/// nor the backend names one (see `resolve_model_with`).
+pub const WHISPER_MODEL_ENV_VAR: &str = "OPENREEL_WHISPER_MODEL";
+
+/// Bundled model file name staged by `native-desktop` under
+/// `resources/models/` (WHISPER-STAGING-DESIGN §2/§3.2).
+const BUNDLED_MODEL_FILE: &str = "ggml-tiny.bin";
+
 /// Exact `Failed` message for a spawn `NotFound` (see the module docs).
 const WHISPER_CLI_NOT_FOUND_MESSAGE: &str = "whisper-cli not found; set OPENREEL_WHISPER_CLI";
 
@@ -77,27 +101,145 @@ const WHISPER_CLI_NOT_FOUND_MESSAGE: &str = "whisper-cli not found; set OPENREEL
 /// (combined with the pid, per the `project_io` temp-naming pattern).
 static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Resolve the `whisper-cli` program to spawn: `$OPENREEL_WHISPER_CLI`
-/// when set and non-blank, else the bare name `"whisper-cli"` (found on
-/// `PATH` by the OS). Unicode values are trimmed; a non-Unicode value is
-/// passed through verbatim when non-empty (mirrors the `var_os`-based
-/// resolver in `export.rs`).
-pub fn resolve_program() -> PathBuf {
-    resolve_program_from(|key| std::env::var_os(key))
+/// Sidecar binary file name beside the app: `whisper-cli.exe` on Windows,
+/// bare `whisper-cli` elsewhere (WHISPER-STAGING-DESIGN §3.6/§4.2).
+fn sidecar_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    }
 }
 
-fn resolve_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> PathBuf {
-    if let Some(value) = get(WHISPER_CLI_ENV_VAR) {
-        if let Some(text) = value.to_str() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        } else if !value.is_empty() {
-            return PathBuf::from(value);
+/// Directory containing the running executable, if discoverable. Every
+/// bundled (`resources/...`) candidate is relative to this base — the
+/// staging layouts (design §3.3) place the sidecar tree beside the app
+/// exe, never relative to the working directory.
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
+/// Bundled program candidates under `exe_dir`, in resolution order:
+/// `resources/` tree first (zip bundle, design §3.3 Option 1), then flat
+/// beside-exe (Option 2 / manual co-location). Supporting both shapes
+/// means either distribution layout works regardless of Decision #1.
+fn bundled_program_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    let name = sidecar_exe_name();
+    vec![exe_dir.join("resources").join(name), exe_dir.join(name)]
+}
+
+/// Bundled model candidates under `exe_dir`, in resolution order:
+/// `resources/models/ggml-tiny.bin` (zip bundle), then
+/// `models/ggml-tiny.bin` (manual layout), then flat `ggml-tiny.bin`
+/// beside the exe (Option 2 flat co-location).
+fn bundled_model_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        exe_dir.join("resources").join("models").join(BUNDLED_MODEL_FILE),
+        exe_dir.join("models").join(BUNDLED_MODEL_FILE),
+        exe_dir.join(BUNDLED_MODEL_FILE),
+    ]
+}
+
+fn bundled_program_candidates_for_current_exe() -> Vec<PathBuf> {
+    current_exe_dir()
+        .map(|dir| bundled_program_candidates(&dir))
+        .unwrap_or_default()
+}
+
+fn bundled_model_candidates_for_current_exe() -> Vec<PathBuf> {
+    current_exe_dir()
+        .map(|dir| bundled_model_candidates(&dir))
+        .unwrap_or_default()
+}
+
+/// Normalize one env-var value to a path: a Unicode value is trimmed and
+/// a blank one wins nothing; a non-Unicode value passes through verbatim
+/// when non-empty (mirrors the `var_os`-based resolver in `export.rs`).
+fn env_path_value(value: Option<OsString>) -> Option<PathBuf> {
+    let value = value?;
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    } else if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+/// Pure program resolver (design §4.2), factored so tests inject the env
+/// value, the bundled candidates, and existence — no env mutation and no
+/// filesystem probing. Order: non-blank env value verbatim (never falls
+/// through, even when unspawnable) > non-empty `explicit` backend program
+/// verbatim (a bare `"whisper-cli"` keeps its `PATH` intent and is never
+/// overridden by a bundled file) > first existing candidate > bare
+/// `"whisper-cli"` (found on `PATH` by the OS).
+fn resolve_program_with(
+    explicit: Option<&Path>,
+    env_val: Option<OsString>,
+    candidates: &[PathBuf],
+    path_exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(program) = env_path_value(env_val) {
+        return program;
+    }
+    if let Some(program) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return program.to_path_buf();
+    }
+    for candidate in candidates {
+        if path_exists(candidate) {
+            return candidate.clone();
         }
     }
     PathBuf::from("whisper-cli")
+}
+
+/// Pure model resolver (design §4.2), factored like
+/// [`resolve_program_with`]. Order: a non-empty `configured` path (the
+/// request-or-backend winner, selected by the caller) verbatim — the
+/// caller gates it with `is_file`, so a configured-but-missing model is
+/// `ModelMissing` and never falls through — else the env value when it
+/// is an existing file, else the first existing bundled candidate, else
+/// `None`.
+fn resolve_model_with(
+    configured: Option<&Path>,
+    env_val: Option<OsString>,
+    candidates: &[PathBuf],
+    path_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(model) = configured.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(model.to_path_buf());
+    }
+    if let Some(model) = env_path_value(env_val) {
+        if path_exists(&model) {
+            return Some(model);
+        }
+    }
+    candidates
+        .iter()
+        .find(|candidate| path_exists(candidate.as_path()))
+        .cloned()
+}
+
+/// Resolve the `whisper-cli` program with no backend-explicit value:
+/// `$OPENREEL_WHISPER_CLI` when set and non-blank, else the first
+/// existing beside-exe candidate (`resources/<name>`, then flat
+/// `<name>`; see [`bundled_program_candidates`]), else the bare name
+/// `"whisper-cli"` (found on `PATH` by the OS).
+pub fn resolve_program() -> PathBuf {
+    resolve_program_with(
+        None,
+        std::env::var_os(WHISPER_CLI_ENV_VAR),
+        &bundled_program_candidates_for_current_exe(),
+        |path| path.is_file(),
+    )
 }
 
 /// Unique temp *output prefix* for one run: `openreel-whisper-<pid>-<n>`
@@ -118,11 +260,14 @@ fn json_path_for_prefix(prefix: &Path) -> PathBuf {
 }
 
 /// Whisper sidecar backend: spawns [`Self::program`] (default:
-/// [`resolve_program`]) with [`Self::model_path`] as the fallback model
-/// when a request does not name one.
+/// [`resolve_program`]; `$OPENREEL_WHISPER_CLI` still wins over it at
+/// spawn time — see `effective_program`) with [`Self::model_path`] as
+/// the fallback model when a request does not name one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhisperSidecarBackend {
-    /// `whisper-cli` program (path or bare `PATH` name).
+    /// `whisper-cli` program (path or bare `PATH` name). A non-empty
+    /// value is backend-explicit: honored verbatim (second rung, after
+    /// the env var) and never overridden by a bundled candidate.
     pub program: PathBuf,
     /// Fallback ggml model file; requests override it via
     /// `TranscribeRequest::model_path`.
@@ -137,7 +282,11 @@ pub struct WhisperSidecarBackend {
 
 impl WhisperSidecarBackend {
     /// Backend with the resolved default program (see
-    /// [`resolve_program`]) and no fallback model.
+    /// [`resolve_program`]) and no fallback model. The resolution is
+    /// captured at construction (design §4.2 pinning caveat): a
+    /// long-lived backend built before a bundled file appears will not
+    /// re-probe beside-exe candidates — the transcript panel constructs
+    /// a fresh backend per Transcribe click, so users are unaffected.
     pub fn new() -> Self {
         Self {
             program: resolve_program(),
@@ -172,25 +321,36 @@ impl WhisperSidecarBackend {
         self
     }
 
-    /// Effective program to spawn: `self.program`, or the resolved
-    /// default when a struct literal left it empty.
+    /// Effective program to spawn, in design §4.2 order:
+    /// `$OPENREEL_WHISPER_CLI` (re-read here, so it beats a
+    /// backend-explicit `program`) > `self.program` verbatim (an empty
+    /// field, e.g. from a struct literal, counts as no explicit value)
+    /// > bundled beside-exe candidates > bare `"whisper-cli"`. No other
+    /// re-resolution happens: an explicit bare `"whisper-cli"` keeps its
+    /// `PATH` intent instead of being silently overridden by a bundled
+    /// file that appeared after construction.
     fn effective_program(&self) -> PathBuf {
-        if self.program.as_os_str().is_empty() {
-            resolve_program()
-        } else {
-            self.program.clone()
-        }
+        resolve_program_with(
+            Some(self.program.as_path()),
+            std::env::var_os(WHISPER_CLI_ENV_VAR),
+            &bundled_program_candidates_for_current_exe(),
+            |path| path.is_file(),
+        )
     }
 
     /// Resolve the model for `req` (already sanitized by the caller):
-    /// the request's `model_path` first, else this backend's. The winner
-    /// must be an existing file; a configured-but-missing path is
-    /// `ModelMissing` naming it and never falls through (research §4).
+    /// the request's `model_path` first, else this backend's, else
+    /// `$OPENREEL_WHISPER_MODEL` / the bundled ggml-tiny candidates —
+    /// the last two rungs are reached only when nothing is configured
+    /// and only when the file exists (see `resolve_model_with`). A
+    /// configured winner must be an existing file; a
+    /// configured-but-missing path is `ModelMissing` naming it and never
+    /// falls through to the env/bundled rungs (research §4).
     fn resolve_model(
         &self,
         req: &TranscribeRequest,
     ) -> Result<PathBuf, TranscribeError> {
-        let candidate = req
+        let configured = req
             .model_path
             .as_ref()
             .filter(|path| !path.trim().is_empty())
@@ -201,10 +361,17 @@ impl WhisperSidecarBackend {
                     .filter(|path| !path.as_os_str().is_empty())
                     .cloned()
             });
+        let candidate = resolve_model_with(
+            configured.as_deref(),
+            std::env::var_os(WHISPER_MODEL_ENV_VAR),
+            &bundled_model_candidates_for_current_exe(),
+            |path| path.is_file(),
+        );
         let Some(model) = candidate else {
             return Err(TranscribeError::ModelMissing(
                 "no Whisper model configured: set model_path on the request or the \
-                 backend (expected a ggml Whisper model file)"
+                 backend, set OPENREEL_WHISPER_MODEL, or place ggml-tiny.bin in \
+                 resources/models/ beside the app (expected a ggml Whisper model file)"
                     .to_string(),
             ));
         };
@@ -751,17 +918,171 @@ mod tests {
 
     #[test]
     fn resolve_program_prefers_non_blank_env_value() {
-        let custom = resolve_program_from(|_| Some(OsString::from("  /opt/whisper-cli  ")));
+        // Pure-resolver form (T1347): the env value is injected, so no
+        // test mutates the process environment (matching this file's
+        // existing no-env-mutation pattern).
+        let candidates = bundled_program_candidates(Path::new("exe-dir"));
+        // Env wins verbatim (trimmed) over explicit and bundled alike.
+        let custom = resolve_program_with(
+            Some(Path::new("explicit-cli")),
+            Some(OsString::from("  /opt/whisper-cli  ")),
+            &candidates,
+            |_| true,
+        );
         assert_eq!(custom, PathBuf::from("/opt/whisper-cli"));
 
-        let blank = resolve_program_from(|_| Some(OsString::from("   ")));
-        assert_eq!(blank, PathBuf::from("whisper-cli"));
+        // Blank/empty/unset env falls through to the explicit program,
+        // and with no explicit program and no existing candidate, to
+        // the bare `PATH` name.
+        for env_val in [
+            Some(OsString::from("   ")),
+            Some(OsString::from("")),
+            None,
+        ] {
+            assert_eq!(
+                resolve_program_with(
+                    Some(Path::new("explicit-cli")),
+                    env_val.clone(),
+                    &candidates,
+                    |_| true,
+                ),
+                PathBuf::from("explicit-cli")
+            );
+            assert_eq!(
+                resolve_program_with(None, env_val, &candidates, |_| false),
+                PathBuf::from("whisper-cli")
+            );
+        }
+    }
 
-        let empty = resolve_program_from(|_| Some(OsString::from("")));
-        assert_eq!(empty, PathBuf::from("whisper-cli"));
+    #[test]
+    fn resolve_program_order_explicit_then_resources_then_flat_then_path() {
+        let candidates = bundled_program_candidates(Path::new("exe-dir"));
+        // Explicit beats existing bundled files — even a bare name,
+        // which keeps its `PATH` intent.
+        assert_eq!(
+            resolve_program_with(
+                Some(Path::new("whisper-cli")),
+                None,
+                &candidates,
+                |_| true,
+            ),
+            PathBuf::from("whisper-cli")
+        );
+        // An empty explicit counts as no explicit value.
+        assert_eq!(
+            resolve_program_with(Some(Path::new("")), None, &candidates, |_| true),
+            candidates[0]
+        );
+        // Bundled `resources/` beats flat beside-exe; flat wins when
+        // only it exists.
+        assert_eq!(
+            resolve_program_with(None, None, &candidates, |path| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.as_path() == path)
+                    && path != candidates[0].as_path()
+            }),
+            candidates[1]
+        );
+        // Nothing exists anywhere -> bare `PATH` name.
+        assert_eq!(
+            resolve_program_with(None, None, &candidates, |_| false),
+            PathBuf::from("whisper-cli")
+        );
+    }
 
-        let unset = resolve_program_from(|_| None);
-        assert_eq!(unset, PathBuf::from("whisper-cli"));
+    #[test]
+    fn bundled_candidates_follow_design_layouts_beside_exe_dir() {
+        let dir = Path::new("exe-dir");
+        assert_eq!(
+            bundled_program_candidates(dir),
+            vec![
+                dir.join("resources").join(sidecar_exe_name()),
+                dir.join(sidecar_exe_name()),
+            ]
+        );
+        assert_eq!(
+            bundled_model_candidates(dir),
+            vec![
+                dir.join("resources").join("models").join("ggml-tiny.bin"),
+                dir.join("models").join("ggml-tiny.bin"),
+                dir.join("ggml-tiny.bin"),
+            ]
+        );
+        assert_eq!(WHISPER_CLI_ENV_VAR, "OPENREEL_WHISPER_CLI");
+        assert_eq!(WHISPER_MODEL_ENV_VAR, "OPENREEL_WHISPER_MODEL");
+    }
+
+    #[test]
+    fn resolve_model_order_configured_then_env_then_bundled() {
+        let candidates = bundled_model_candidates(Path::new("exe-dir"));
+        // Configured (request/backend winner) beats env and bundled...
+        assert_eq!(
+            resolve_model_with(
+                Some(Path::new("configured.bin")),
+                Some(OsString::from("env.bin")),
+                &candidates,
+                |_| true,
+            ),
+            Some(PathBuf::from("configured.bin"))
+        );
+        // ...and is returned verbatim even when it does not exist (the
+        // caller then raises `ModelMissing`), never falling through.
+        assert_eq!(
+            resolve_model_with(
+                Some(Path::new("missing.bin")),
+                Some(OsString::from("env.bin")),
+                &candidates,
+                |_| false,
+            ),
+            Some(PathBuf::from("missing.bin"))
+        );
+        // An empty configured path counts as nothing configured.
+        assert_eq!(
+            resolve_model_with(Some(Path::new("")), None, &candidates, |_| true),
+            Some(candidates[0].clone())
+        );
+        // Env (trimmed, existing file) beats bundled when nothing is
+        // configured.
+        assert_eq!(
+            resolve_model_with(
+                None,
+                Some(OsString::from("  env.bin ")),
+                &candidates,
+                |_| true,
+            ),
+            Some(PathBuf::from("env.bin"))
+        );
+        // Env naming a non-file falls through to bundled `resources/`.
+        assert_eq!(
+            resolve_model_with(
+                None,
+                Some(OsString::from("env-missing.bin")),
+                &candidates,
+                |path| {
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate.as_path() == path)
+                },
+            ),
+            Some(candidates[0].clone())
+        );
+        // Blank env + only the flat candidate exists -> flat beside-exe.
+        assert_eq!(
+            resolve_model_with(
+                None,
+                Some(OsString::from("   ")),
+                &candidates,
+                |path| path == candidates[2].as_path(),
+            ),
+            Some(candidates[2].clone())
+        );
+        // Nothing anywhere -> `None` (the caller raises `ModelMissing`).
+        assert_eq!(
+            resolve_model_with(None, None, &candidates, |_| false),
+            None
+        );
     }
 
     #[test]
@@ -1077,6 +1398,19 @@ mod tests {
         let error = backend.transcribe(&req).unwrap_err();
         assert!(matches!(error, TranscribeError::ModelMissing(_)));
         let _ = fs::remove_file(&model);
+    }
+
+    #[test]
+    fn configured_but_missing_backend_model_does_not_fall_through() {
+        // A backend-configured model that does not exist is
+        // `ModelMissing` naming it — the env/bundled discovery rungs
+        // are not tried (design §4.2 contract notes, research §4).
+        let missing = missing_wav_path();
+        let backend = WhisperSidecarBackend::new().with_model(missing.clone());
+        let req = TranscribeRequest::new(missing_wav_path().display().to_string(), None, None);
+        let error = backend.transcribe(&req).unwrap_err();
+        assert!(matches!(error, TranscribeError::ModelMissing(_)));
+        assert!(error.message().contains(&missing.display().to_string()));
     }
 
     #[test]

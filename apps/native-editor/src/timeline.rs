@@ -93,12 +93,17 @@
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
 //!   via the hover response. Markers past the painted timeline end
 //!   are skipped.
-//! - Viewport culling (painting only, PERF-AUDIT-T742 §1): ticks,
-//!   markers and clips outside the visible time range
-//!   ([`visible_time_range`]) are not formed/painted each frame;
-//!   edge-touching items still paint (inclusive bounds, see
-//!   [`intersects_viewport`]). Hit-testing for selection/drag/trim
-//!   still covers every clip, and the playhead still paints
+//! - Viewport culling (painting since PERF-AUDIT-T742 §1, clip
+//!   interaction since T1210/INTERACTION-CULL-DESIGN Option A):
+//!   ticks, markers and clips outside the visible time range
+//!   ([`visible_time_range`]) are not formed/painted each frame, and
+//!   fully-offscreen clips are not given a `ui.interact`/
+//!   `context_menu` either ([`clip_interaction_needed`]) — except a
+//!   clip being dragged, the selected clip while its context menu
+//!   is open, or the egui-focused clip (decision D1(ii); see the
+//!   predicate's docs for the focus cascades). Edge-touching items
+//!   still paint/interact (inclusive bounds, see
+//!   [`intersects_viewport`]), and the playhead still paints
 //!   (clipped by the painter when off-screen).
 //! - Clips are painted per track row (`clip.track`, rows derived from
 //!   the slice, at least one row). Clicking selects (white outline);
@@ -3325,6 +3330,72 @@ pub fn intersects_viewport(start_sec: f32, end_sec: f32, view: (f32, f32)) -> bo
     start <= view_end && end >= view_start
 }
 
+/// Whether a clip must be given an interaction widget
+/// (`ui.interact` + `Response::context_menu`) this frame: T1210,
+/// INTERACTION-CULL-DESIGN Option A (§4) — the interaction
+/// counterpart of the painting cull ([`intersects_viewport`]).
+/// `start_sec..end_sec` is the clip interval *as it would be
+/// interacted this frame* (the drag/trim preview when dragging
+/// this clip, else the clip's own range; the caller passes the
+/// preview-aware pair) and `view` is the hoisted
+/// [`visible_time_range`] shared with painting, so bounds stay
+/// inclusive on both sides exactly as for paint.
+///
+/// Fully-offscreen clips need no widget: egui clips their hit rect
+/// to the viewport, so they could never be hovered/clicked/dragged
+/// anyway. Three exemptions still create the widget offscreen:
+///
+/// - *Dragged* (`is_dragged`, mandatory): `dragged()`/
+///   `drag_stopped()` are read off the `Response`, so skipping the
+///   dragged clip would stick the drag forever. Exempt by identity
+///   (callers test `index == drag.clip_index`, freshly each
+///   iteration), never by geometry.
+/// - *Selected with its context menu open* (`is_selected &&
+///   has_open_context_menu`): `Response::context_menu` must be
+///   called every frame to keep an open menu painted/alive, and
+///   the menu owner is the selected clip in the common path (the
+///   secondary click selects before opening). The caller resolves
+///   `has_open_context_menu` by owner id, without creating the
+///   widget; a menu whose owner is no longer selected (selection
+///   cycled away while it was open) is not exempted and vanishes
+///   until scroll-back — its root persists in egui memory.
+/// - *Focused* (`is_focused`): design decision D1, left open by
+///   INTERACTION-CULL-DESIGN §3A (accept focus loss vs exempt);
+///   T1210 chooses exemption (ii), detected by the caller via
+///   `ctx.memory(|m| m.focused())` against the clip widget id.
+///   Without it egui's end-of-pass dead-man's switch clears focus
+///   on the first pass a focused clip is not created, cascading
+///   into the T1039 editing-key gate (`any_timeline_widget_focused`
+///   loses its source while the pointer is off-canvas), Space/
+///   Enter activation and Tab/AccessKit focus identity (selection
+///   itself is app state and would survive). With it those keep
+///   working for an offscreen focused clip, at the price of one
+///   invisible interact/AccessKit node and an invisible Tab stop
+///   retained — but a culled clip still cannot *gain* focus while
+///   offscreen. Transferring focus to the canvas instead (D1(iii))
+///   was rejected: canvas-focused changes transport's key
+///   consumption (T962).
+///
+/// Fail-open is inherited from [`intersects_viewport`]: an invalid
+/// zoom/non-finite origin makes `visible_time_range` return
+/// `(0.0, +INFINITY)`, which intersects every interval, so nothing
+/// is culled. Linked-group members are not exempted — focus and
+/// context menus only ever attach to the primary clip. Pure.
+pub(crate) fn clip_interaction_needed(
+    start_sec: f32,
+    end_sec: f32,
+    view: (f32, f32),
+    is_dragged: bool,
+    is_selected: bool,
+    has_open_context_menu: bool,
+    is_focused: bool,
+) -> bool {
+    is_dragged
+        || is_focused
+        || (is_selected && has_open_context_menu)
+        || intersects_viewport(start_sec, end_sec, view)
+}
+
 /// First ruler tick at or after `view_start_sec` on a `step_sec`
 /// grid anchored at time zero: `ceil(view_start_sec / step_sec) *
 /// step_sec`, so the tick loops in [`timeline_ui_readonly`] can
@@ -3967,6 +4038,47 @@ pub fn timeline_ui_readonly(
             Pos2::new(origin_x, canvas.min.y),
             Vec2::new(timeline_width, RULER_HEIGHT),
         );
+        // Visible time range, hoisted before the interaction pass
+        // (T1210, INTERACTION-CULL-DESIGN Option A §4.1; formerly
+        // computed in the paint pass): same `ui`, same screen
+        // coordinates as `canvas`/`ruler_rect`, and nothing between
+        // here and painting mutates the scroll offset, so the
+        // interaction cull and the paint cull share this one range.
+        // Invalid zoom/non-finite origin fails open to
+        // `(0.0, +INFINITY)` via `visible_time_range` (no culling).
+        let ruler_view_rect = ui.clip_rect().intersect(ruler_rect);
+        let (view_start_sec, view_end_sec) = visible_time_range(
+            origin_x,
+            px_per_sec,
+            ruler_view_rect.min.x,
+            ruler_view_rect.max.x,
+        );
+        let view_time_range = (view_start_sec, view_end_sec);
+        // Singleton exemption lookups for the interaction cull,
+        // read once per frame (at most one focused widget and one
+        // context-menu root exist): the focused widget id, compared
+        // per clip against `Id::new(("timeline.clip", index))`
+        // (decision D1(ii) — see `clip_interaction_needed`), and
+        // the open context menu's owner id. The owner check loads
+        // egui 0.29's `BarState` under its context-menu bar id
+        // (`__egui::context_menu`, `CONTEXT_MENU_ID_STR` in egui's
+        // `menu.rs`, `pub(crate)` there) and reads the root id
+        // through the `BarState -> MenuRootManager ->
+        // Option<MenuRoot>` deref chain, without creating the
+        // owner's widget. If a future egui renames that id the
+        // lookup fails closed (no exemption): an open menu whose
+        // owner is scrolled offscreen stops painting until
+        // scroll-back, when its persisted root reappears — no
+        // stuck state. A clip that *gains* focus this pass was
+        // necessarily created this pass (visible or exempt), so
+        // hoisting the focused id here cannot lose it.
+        let focused_widget_id = ui.ctx().memory(|m| m.focused());
+        let context_menu_bar_state =
+            egui::menu::BarState::load(ui.ctx(), Id::new("__egui::context_menu"));
+        let context_menu_owner_id = match &**context_menu_bar_state {
+            Some(root) => Some(root.id),
+            None => None,
+        };
         let track_rect = |track: usize| {
             Rect::from_min_size(
                 Pos2::new(
@@ -4035,6 +4147,31 @@ pub fn timeline_ui_readonly(
                 }
                 _ => (clip.start_sec, clip.duration_sec),
             };
+            // Interaction cull (T1210, Option A §4.3): a clip whose
+            // preview interval lies fully outside the hoisted view
+            // range gets no hover probe, `ui.interact` or
+            // `context_menu` this frame — egui clipped its hit rect
+            // to empty anyway, so nothing pointer-driven changes.
+            // Exemptions are evaluated fresh every iteration (the
+            // drag latches mid-loop on `drag_started`, and selection
+            // can change on an earlier clip's click): this clip is
+            // dragged, is selected with its context menu open
+            // (owner check above), or holds egui focus (D1(ii)).
+            // `paint_ranges[index]` then stays `None`, exactly as
+            // for a clip with no drag activity, and the paint pass
+            // applies its own cull to the fallback range.
+            let clip_id = Id::new(("timeline.clip", index));
+            if !clip_interaction_needed(
+                rect_start,
+                rect_start + rect_duration,
+                view_time_range,
+                state.dragging_clip() == Some(index),
+                state.selected == Some(index),
+                context_menu_owner_id == Some(clip_id),
+                focused_widget_id == Some(clip_id),
+            ) {
+                continue;
+            }
             let clip_rect = clip_pixel_rect(rect_start, rect_duration, clip);
             // Edge grab zones are judged on the rect painted this frame;
             // once a trim drag starts its mode is latched in `ClipDrag`,
@@ -4054,11 +4191,7 @@ pub fn timeline_ui_readonly(
             if active_trim || hovered_edge.is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
-            let response = ui.interact(
-                clip_rect,
-                Id::new(("timeline.clip", index)),
-                Sense::click_and_drag(),
-            );
+            let response = ui.interact(clip_rect, clip_id, Sense::click_and_drag());
             if response.has_focus() {
                 any_timeline_widget_focused = true;
             }
@@ -4529,22 +4662,14 @@ pub fn timeline_ui_readonly(
         );
 
         // Visible time range for painting culling
-        // (PERF-AUDIT-T742 §1): the scroll viewport -- `ui.clip_rect()`
-        // inside the `ScrollArea`, in the same screen coordinates as
-        // `canvas`/`ruler_rect` (there is no scroll-offset field on
-        // `TimelineState`; egui's `ScrollArea` shifts the content
-        // instead) -- intersected with the ruler strip. Painting
-        // only: the interaction pass above already hit-tested every
-        // clip and recorded `paint_ranges`, and those are untouched
-        // by the skips below. Bounds are inclusive on both sides.
-        let ruler_view_rect = ui.clip_rect().intersect(ruler_rect);
-        let (view_start_sec, view_end_sec) = visible_time_range(
-            origin_x,
-            px_per_sec,
-            ruler_view_rect.min.x,
-            ruler_view_rect.max.x,
-        );
-        let view_time_range = (view_start_sec, view_end_sec);
+        // (PERF-AUDIT-T742 §1): computed once before the interaction
+        // pass (T1210, Option A §4.1 — see the hoist site above)
+        // and shared with the interaction cull, which now skips
+        // fully-offscreen clips instead of hit-testing every clip.
+        // This paint pass consumes `view_time_range` (and its
+        // `view_start_sec`/`view_end_sec` parts) unchanged; the
+        // recorded `paint_ranges` are untouched by the skips
+        // below. Bounds are inclusive on both sides.
 
         // Ruler ticks + timecode labels. Culling point (ticks): each
         // loop starts at the first tick at/after the view start
@@ -4663,9 +4788,13 @@ pub fn timeline_ui_readonly(
             // painted-range interval (the drag/trim preview range
             // when present, else the clip's own) lies fully outside
             // the visible time range; edge-touching clips paint.
-            // This runs after the interaction pass, so selection,
-            // drag and trim hit-testing above still cover every
-            // clip (including this one) exactly as before.
+            // This test is still needed after the T1210 interaction
+            // cull: exempt-but-offscreen clips (dragged preview,
+            // selected with open menu, focused) were interacted
+            // above but must not paint offscreen, exactly as
+            // before. Non-exempt offscreen clips reach here with
+            // `paint_ranges[index] == None` and cull on their own
+            // range.
             if !intersects_viewport(start_sec, start_sec + duration_sec, view_time_range) {
                 continue;
             }
@@ -5201,6 +5330,109 @@ mod tests {
         assert!(intersects_viewport(f32::NAN, 15.0, (10.0, 20.0)));
         assert!(intersects_viewport(15.0, 12.0, (10.0, 20.0)));
         assert!(!intersects_viewport(25.0, 22.0, (10.0, 20.0)));
+    }
+
+    // -- interaction culling (T1210, INTERACTION-CULL-DESIGN Option A) ----
+
+    #[test]
+    fn clip_interaction_needed_skips_offscreen_and_keeps_visible() {
+        let view = (10.0, 20.0);
+        let needed = |start, end| clip_interaction_needed(start, end, view, false, false, false, false);
+        // Visible / edge-touching intervals interact with no exemptions
+        // (inclusive bounds, exactly like the paint cull).
+        assert!(needed(12.0, 18.0));
+        assert!(needed(0.0, 10.0));
+        assert!(needed(20.0, 30.0));
+        assert!(needed(10.0, 10.0));
+        // Fully offscreen on either side: culled, no widget created.
+        assert!(!needed(0.0, 5.0));
+        assert!(!needed(0.0, 9.999));
+        assert!(!needed(25.0, 30.0));
+        assert!(!needed(20.001, 30.0));
+        assert!(!needed(9.0, 9.0));
+    }
+
+    #[test]
+    fn clip_interaction_needed_drag_exemption_keeps_offscreen_clip() {
+        let view = (10.0, 20.0);
+        // Mandatory exemption: the dragged clip must keep being
+        // created offscreen, or `dragged()`/`drag_stopped()` are
+        // never read and the drag sticks. (Identity — index ==
+        // drag index — is the caller's test; here it is the bool.)
+        assert!(clip_interaction_needed(
+            100.0, 110.0, view, true, false, false, false
+        ));
+        assert!(clip_interaction_needed(
+            0.0, 5.0, view, true, false, false, false
+        ));
+    }
+
+    #[test]
+    fn clip_interaction_needed_selected_only_with_open_menu() {
+        let view = (10.0, 20.0);
+        // Selected + context-menu owner is this clip: kept, so the
+        // open menu stays alive when its clip is scrolled offscreen.
+        assert!(clip_interaction_needed(
+            100.0, 110.0, view, false, true, true, false
+        ));
+        // Selected alone or menu-owner alone: culled. The latter is
+        // the accepted residual where selection cycled away from
+        // the menu owner while the menu was open (design R2).
+        assert!(!clip_interaction_needed(
+            100.0, 110.0, view, false, true, false, false
+        ));
+        assert!(!clip_interaction_needed(
+            100.0, 110.0, view, false, false, true, false
+        ));
+        assert!(!clip_interaction_needed(
+            100.0, 110.0, view, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn clip_interaction_needed_focused_exemption_keeps_offscreen_clip() {
+        let view = (10.0, 20.0);
+        // D1(ii): an egui-focused offscreen clip keeps its widget,
+        // so focus (and the T1039 editing-key gate sourced from
+        // it) is not cleared by egui's dead-man's switch.
+        assert!(clip_interaction_needed(
+            100.0, 110.0, view, false, false, false, true
+        ));
+        // Focused + selected (but no open menu) is kept via the
+        // focus exemption alone.
+        assert!(clip_interaction_needed(
+            100.0, 110.0, view, false, true, false, true
+        ));
+    }
+
+    #[test]
+    fn clip_interaction_needed_fail_open_on_invalid_zoom() {
+        // Invalid zoom / non-finite origin: `visible_time_range`
+        // fails open to the full range, so nothing is culled even
+        // with no exemptions.
+        for bad_zoom in [0.0, -80.0, f32::NAN, f32::INFINITY] {
+            let view = visible_time_range(100.0, bad_zoom, 500.0, 1300.0);
+            assert!(
+                clip_interaction_needed(1000.0, 2000.0, view, false, false, false, false),
+                "bad zoom {bad_zoom} must not cull"
+            );
+        }
+        for bad_origin in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let view = visible_time_range(bad_origin, 80.0, 500.0, 1300.0);
+            assert!(clip_interaction_needed(
+                1000.0, 2000.0, view, false, false, false, false
+            ));
+        }
+        // The full-range view directly likewise never culls.
+        assert!(clip_interaction_needed(
+            1000.0,
+            2000.0,
+            (0.0, f32::INFINITY),
+            false,
+            false,
+            false,
+            false
+        ));
     }
 
     // -- duration / tracks / model ----------------------------------------

@@ -8,13 +8,10 @@
 //! segment-session.ts`). Rendering/encoding are NOT here: video segments
 //! are encoded through the frame pipe / `export_*` transport (T15
 //! `segment_spawn`). The final join IS here (`export_segments_join`,
-//! T76): T15's `segment_join` helpers (`concat_list_for`,
-//! `resolve_ffmpeg_path`, `run_join`) are private to `commands/
-//! segments.rs` and its join is video-only (`-map 0:v:0`, no audio input,
-//! tracked in `SegmentState` which this module does not hold), so this
-//! module duplicates a minimal std-ffmpeg concat join locally instead of
-//! calling across. A successful join settles the session, destroys its
-//! worker windows and removes the scratch dir (see Semantics).
+//! T76): this module implements a minimal std-ffmpeg concat join
+//! locally (audio-aware, unlike a video-only `-map 0:v:0` pass). A
+//! successful join settles the session, destroys its worker windows
+//! and removes the scratch dir (see Semantics).
 //!
 //! ## Shim alignment (verified against `apps/web/src/desktop/tauri-bridge.ts`)
 //!
@@ -459,8 +456,8 @@ struct ExportSegmentsErrorEvent {
 }
 
 /// Result of `export_segments_join` (T76). `output_path` is canonical;
-/// `output`/`path` alias it for T15-`segment_join` / draft-contract
-/// callers (mirrors `audio_finish` returning both path spellings).
+/// `output`/`path` alias it for draft-contract callers (mirrors
+/// `audio_finish` returning both path spellings).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSegmentsJoinResult {

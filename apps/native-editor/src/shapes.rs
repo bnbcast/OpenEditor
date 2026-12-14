@@ -857,6 +857,143 @@ pub fn move_shape_down(clips: &mut Vec<ShapeOverlayClip>, index: usize) -> bool 
     true
 }
 
+/// One z-order button operation, as rendered by
+/// [`render_shape_zorder_controls`]: `Forward`/`Back` are the
+/// one-step [`move_shape_up`]/[`move_shape_down`] ops (toward the
+/// front/end and back/start of the vec respectively).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZOrderOp {
+    /// Move the selected clip to the front (end of the vec):
+    /// [`bring_to_front`], button label `"Bring to front"`.
+    BringToFront,
+    /// Move the selected clip to the back (index 0):
+    /// [`send_to_back`], button label `"Send to back"`.
+    SendToBack,
+    /// Move the selected clip one step toward the front:
+    /// [`move_shape_up`], button label `"Forward"`.
+    Forward,
+    /// Move the selected clip one step toward the back:
+    /// [`move_shape_down`], button label `"Back"`.
+    Back,
+}
+
+impl ZOrderOp {
+    /// Every z-order op, in button-row order.
+    pub const ALL: [Self; 4] =
+        [Self::BringToFront, Self::SendToBack, Self::Forward, Self::Back];
+
+    /// Button label: `"Bring to front"`, `"Send to back"`,
+    /// `"Forward"` or `"Back"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BringToFront => "Bring to front",
+            Self::SendToBack => "Send to back",
+            Self::Forward => "Forward",
+            Self::Back => "Back",
+        }
+    }
+}
+
+/// The index `clips[idx]` occupies after `op` succeeds on a vec of
+/// length `len`: front is `len - 1`, back is `0`, `Forward` is
+/// `idx + 1` clamped to `len - 1`, and `Back` is `idx - 1` clamped
+/// to `0` (so an op already at its destination maps to `idx` itself,
+/// matching the existing ops' `true` no-op convention). Pure.
+///
+/// `None` when `len == 0` or `idx >= len` — the cases where the
+/// existing ops return `false` — so callers compute a follow-up
+/// selection with this only on a `true` result and otherwise leave
+/// the selection unchanged. [`render_shape_zorder_controls`] is
+/// that caller; the table in the tests pins this mapping against
+/// the actual destinations of the four ops.
+pub fn zorder_new_index(op: ZOrderOp, len: usize, idx: usize) -> Option<usize> {
+    if len == 0 || idx >= len {
+        return None;
+    }
+    Some(match op {
+        ZOrderOp::BringToFront => len - 1,
+        ZOrderOp::SendToBack => 0,
+        ZOrderOp::Forward => (idx + 1).min(len - 1),
+        ZOrderOp::Back => idx.saturating_sub(1),
+    })
+}
+
+/// Render the per-selected-shape z-order buttons row
+/// (`"Bring to front"`, `"Send to back"`, `"Forward"`, `"Back"`)
+/// over the caller-owned `clips` and `selected` index.
+///
+/// The buttons are enabled only when `selected` is `Some(idx)` with
+/// `idx < clips.len()` (via `ui.add_enabled`, mirroring the other
+/// panels). A clicked button applies the matching existing op
+/// ([`bring_to_front`]/[`send_to_back`]/[`move_shape_up`]/
+/// [`move_shape_down`]) to the selected clip, and — only when that
+/// op returns `true` — the selection follows the moved shape to
+/// [`zorder_new_index`]`(op, clips.len(), idx)`; on `false` (or no
+/// valid selection / no click) `selected` is left unchanged.
+///
+/// There is no shapes list in this panel to select from, so
+/// `selected` stays caller-owned; the caption states the paint
+/// order the ops act on: [`render_shape_overlay`] paints the
+/// visible clips in slice order, later clips over earlier ones, so
+/// the front is the last entry (the top layer).
+pub fn render_shape_zorder_controls(
+    ui: &mut Ui,
+    clips: &mut Vec<ShapeOverlayClip>,
+    selected: &mut Option<usize>,
+) {
+    // Snapshot the valid selection before the row: the buttons are
+    // enabled only for `Some(idx)` with `idx` in range.
+    let selected_idx = (*selected).filter(|idx| *idx < clips.len());
+
+    ui.label("Front = last in list (top layer, painted on top)");
+    let mut clicked: Option<ZOrderOp> = None;
+    ui.horizontal_wrapped(|ui| {
+        for op in ZOrderOp::ALL {
+            if ui
+                .add_enabled(selected_idx.is_some(), Button::new(op.label()))
+                .clicked()
+                && clicked.is_none()
+            {
+                clicked = Some(op);
+            }
+        }
+    });
+
+    if let (Some(op), Some(idx)) = (clicked, selected_idx) {
+        let moved = match op {
+            ZOrderOp::BringToFront => bring_to_front(clips, idx),
+            ZOrderOp::SendToBack => send_to_back(clips, idx),
+            ZOrderOp::Forward => move_shape_up(clips, idx),
+            ZOrderOp::Back => move_shape_down(clips, idx),
+        };
+        // Selection follows the moved shape, computed only on `true`.
+        if moved {
+            if let Some(new_idx) = zorder_new_index(op, clips.len(), idx) {
+                *selected = Some(new_idx);
+            }
+        }
+    }
+}
+
+/// [`render_shapes_panel`] followed by
+/// [`render_shape_zorder_controls`]: the insert catalog plus the
+/// per-selected-shape z-order row. Returns the catalog's
+/// [`ShapesAction`] unchanged; `clips`/`selected` are mutated in
+/// place only by the z-order row. The stateless
+/// [`render_shapes_panel`] signature is unchanged for existing
+/// callers.
+pub fn render_shapes_panel_with_zorder(
+    ui: &mut Ui,
+    clips: &mut Vec<ShapeOverlayClip>,
+    selected: &mut Option<usize>,
+) -> ShapesAction {
+    let action = render_shapes_panel(ui);
+    ui.add_space(8.0);
+    ui.separator();
+    render_shape_zorder_controls(ui, clips, selected);
+    action
+}
+
 // ---------------------------------------------------------------------------
 // Persistence bridge: ShapeOverlayClip <-> model::ShapeClip
 // ---------------------------------------------------------------------------
@@ -2640,6 +2777,131 @@ mod tests {
         assert!(!move_shape_up(&mut clips, 1));
         assert!(!move_shape_down(&mut clips, 1));
         assert_eq!(clips, before);
+    }
+
+    // --- z-order panel mapping (T1306) ---------------------------------------
+
+    #[test]
+    fn zorder_op_labels_match_button_row() {
+        assert_eq!(
+            ZOrderOp::ALL.map(|op| op.label()),
+            ["Bring to front", "Send to back", "Forward", "Back"]
+        );
+    }
+
+    #[test]
+    fn zorder_new_index_table_len_four_with_clamps() {
+        use ZOrderOp::{Back, BringToFront, Forward, SendToBack};
+        // (op, idx, expected) for len == 4: front = 3, back = 0, the
+        // one-step ops clamp at both ends (the existing ops' `true`
+        // no-op destinations).
+        let cases = [
+            (BringToFront, 0, Some(3)),
+            (BringToFront, 1, Some(3)),
+            (BringToFront, 2, Some(3)),
+            (BringToFront, 3, Some(3)),
+            (SendToBack, 0, Some(0)),
+            (SendToBack, 1, Some(0)),
+            (SendToBack, 2, Some(0)),
+            (SendToBack, 3, Some(0)),
+            (Forward, 0, Some(1)),
+            (Forward, 1, Some(2)),
+            (Forward, 2, Some(3)),
+            (Forward, 3, Some(3)),
+            (Back, 0, Some(0)),
+            (Back, 1, Some(0)),
+            (Back, 2, Some(1)),
+            (Back, 3, Some(2)),
+        ];
+        for (op, idx, expected) in cases {
+            assert_eq!(zorder_new_index(op, 4, idx), expected, "{op:?} idx {idx}");
+        }
+    }
+
+    #[test]
+    fn zorder_new_index_rejects_empty_and_oob_and_maps_single_clip() {
+        for op in ZOrderOp::ALL {
+            assert_eq!(zorder_new_index(op, 0, 0), None, "{op:?} empty");
+            assert_eq!(zorder_new_index(op, 4, 4), None, "{op:?} idx == len");
+            assert_eq!(zorder_new_index(op, 4, usize::MAX), None, "{op:?} huge");
+            assert_eq!(zorder_new_index(op, 1, 0), Some(0), "{op:?} single clip");
+            assert_eq!(zorder_new_index(op, 1, 1), None, "{op:?} single OOB");
+        }
+    }
+
+    #[test]
+    fn zorder_new_index_matches_actual_op_destination() {
+        // Tie the pure mapping to the ops it follows: after the op
+        // succeeds, the moved clip sits at `zorder_new_index(..)`.
+        for op in ZOrderOp::ALL {
+            for idx in 0..4 {
+                let mut clips = abcd_clips();
+                let moved_id = clips[idx].id.clone();
+                let moved = match op {
+                    ZOrderOp::BringToFront => bring_to_front(&mut clips, idx),
+                    ZOrderOp::SendToBack => send_to_back(&mut clips, idx),
+                    ZOrderOp::Forward => move_shape_up(&mut clips, idx),
+                    ZOrderOp::Back => move_shape_down(&mut clips, idx),
+                };
+                assert!(moved, "{op:?} idx {idx}");
+                assert_eq!(clips.len(), 4, "ops reorder, never resize");
+                let new_idx =
+                    zorder_new_index(op, clips.len(), idx).expect("valid idx maps");
+                assert_eq!(clips[new_idx].id, moved_id, "{op:?} from {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn zorder_controls_render_without_click_leave_state_unchanged() {
+        // Headless smoke (same harness as `overlay_paint_smoke`):
+        // with no pointer input nothing is clicked, so a valid, a
+        // missing and an out-of-range selection (the latter two
+        // render the row disabled) and an empty clip list all leave
+        // `clips` and the selection untouched. Click behaviour is
+        // covered by the `zorder_new_index` tables above, which the
+        // render row calls only on a `true` op result.
+        let mut clips = abcd_clips();
+        let before = clips.clone();
+        let ctx = egui::Context::default();
+
+        let mut selected = Some(1);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_zorder_controls(ui, &mut clips, &mut selected);
+                let _ = render_shapes_panel_with_zorder(ui, &mut clips, &mut selected);
+            });
+        });
+        assert_eq!(selected, Some(1));
+        assert_eq!(clips, before);
+
+        let mut selected: Option<usize> = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_zorder_controls(ui, &mut clips, &mut selected);
+            });
+        });
+        assert_eq!(selected, None);
+        assert_eq!(clips, before);
+
+        let mut selected = Some(usize::MAX);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_zorder_controls(ui, &mut clips, &mut selected);
+            });
+        });
+        assert_eq!(selected, Some(usize::MAX));
+        assert_eq!(clips, before);
+
+        let mut empty: Vec<ShapeOverlayClip> = Vec::new();
+        let mut selected = Some(0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_zorder_controls(ui, &mut empty, &mut selected);
+            });
+        });
+        assert!(empty.is_empty());
+        assert_eq!(selected, Some(0));
     }
 
     // --- project-level helpers (T987) ----------------------------------------

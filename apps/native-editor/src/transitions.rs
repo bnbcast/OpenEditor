@@ -46,6 +46,16 @@
 //! output), reusing the [`build_xfade_args`] mapping
 //! ([`xfade_transition_name`]) and rejecting unmapped kinds by name.
 //!
+//! Track identity label (T1371, T1248 interim honesty):
+//! [`TransitionsState::track_name`] optionally names the track whose
+//! cuts the panel is editing; [`track_label`] formats it as
+//! `"Track: {name}"` (`""` when unset/blank) and
+//! [`render_transitions_panel`] shows it at the panel top only when
+//! non-empty. The state still holds one global cuts map — the label
+//! makes that scope visible instead of silently implying every track;
+//! the app integrator sets `track_name` per selected track (see
+//! [`render_transitions_panel`]).
+//!
 //! Track persistence write-back (T986): [`apply_transitions_to_track`] /
 //! [`sync_track_transitions`] replace a `model::Track`'s `transitions`
 //! from a `&[CutTransition]` (clip ids taken from `track.clips` in
@@ -1616,15 +1626,27 @@ pub fn transition_for_pair(
 
 /// Per-cut transition state for one track: a transition per cut index
 /// (cut `i` is between clips `i` and `i + 1`), the cut currently
-/// selected in the panel, and the kind-picker search text (T1074).
+/// selected in the panel, the kind-picker search text (T1074), and —
+/// optionally — the name of the track those cuts belong to (T1371).
 /// In-memory panel state only — persist via [`Self::to_models`]; the
-/// search text is panel-only and never written to a model.
+/// search text and track name are panel-only and never written to a
+/// model. The cuts map itself is still global to this state (one map
+/// edited for whichever track the caller points the panel at); the
+/// track name only makes that scope visible — see [`track_label`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TransitionsState {
     /// Transition per cut index, 0-based.
     pub cuts: BTreeMap<usize, CutTransition>,
     /// Cut index the panel is editing.
     pub selected_cut: usize,
+    /// Name of the track whose cuts this state edits (T1371), as set
+    /// by the app integrator per selected track (e.g. `"V2"` or a
+    /// `"Track {i}"` fallback for an unnamed/indexed track).
+    /// `render_transitions_panel` shows `"Track: {name}"` via
+    /// [`track_label`] only when this is a non-blank `Some`; `None`
+    /// (the default) renders no track label, exactly as before this
+    /// field existed.
+    pub track_name: Option<String>,
     /// Kind-picker search text (T1074): edited by the search box in
     /// [`render_transitions_panel`] and applied with
     /// [`filter_transition_kinds`] (see [`Self::filtered_kinds`]). Stored
@@ -2101,8 +2123,35 @@ pub fn transition_cuts_from_timeline(
     }
 }
 
-/// Render the transitions panel into `ui`: cut selector (prev/next buttons
-/// plus an index slider), a kind-search box (T1074, bound to
+/// The panel-top track label for `state` (T1371, T1248 interim
+/// honesty): `"Track: {name}"` when
+/// [`TransitionsState::track_name`] is a non-blank `Some(name)` (the
+/// name is trimmed), or `""` when it is `None` (the default) or blank
+/// — so [`render_transitions_panel`] can render a label only when
+/// there is a track identity to show, and a default state renders
+/// nothing extra. Pure: reads `state`, mutates nothing.
+///
+/// The integrator sets `track_name` per selected track before
+/// rendering (this helper does not look the track up — the state
+/// carries no track identity of its own, so there is nothing to look
+/// up from):
+///
+/// ```ignore
+/// self.transitions_state.track_name = track.map(|i| format!("Track {i}"));
+/// // or, when the track has a real name: Some(track.name.clone())
+/// ```
+pub fn track_label(state: &TransitionsState) -> String {
+    match state.track_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => format!("Track: {name}"),
+        _ => String::new(),
+    }
+}
+
+/// Render the transitions panel into `ui`: a `"Track: {name}"` label
+/// at the top when [`track_label`] is non-empty (T1371 — set
+/// [`TransitionsState::track_name`] per selected track; `None`/blank
+/// renders no label), then the cut selector (prev/next buttons plus
+/// an index slider), a kind-search box (T1074, bound to
 /// [`TransitionsState::query`]) filtering a grid of kind buttons, a
 /// duration slider (`0.1..=2.0`s), and an "Apply to all cuts" button
 /// copying the selected cut's kind+duration everywhere.
@@ -2113,6 +2162,10 @@ pub fn transition_cuts_from_timeline(
 /// is shown. Mutates `state` in place; no project wiring.
 pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_count: usize) {
     ui.heading("Transitions");
+    let label = track_label(state);
+    if !label.is_empty() {
+        ui.label(label);
+    }
     ui.separator();
 
     if cut_count == 0 {

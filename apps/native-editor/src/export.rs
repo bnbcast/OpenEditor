@@ -54,6 +54,18 @@
 //! path only when the probe passes (editor-core T1264), degrading to
 //! the existing mux/omission behaviour otherwise.
 //!
+//! Phase-1 stabilization pure builders (STABILIZATION-AUDIT §6; no
+//! runner in this change): [`VidstabSettings`] carries the inspector
+//! `smoothness` (`0..=1`) and derives the vidstabdetect/transform
+//! parameters by the audit §5 web-gen-2 mapping;
+//! [`build_vidstabdetect_args`] builds pass 1 (detect into a `.trf`
+//! file), [`vidstabtransform_filter`] is the reusable pass-2 filter
+//! fragment, [`build_vidstabtransform_args`] builds the standalone
+//! transform pre-pass encode to an intermediate file, and
+//! [`filters_offer_vidstab`] is the pure `-filters` probe a future
+//! runner gates both passes on. Nothing spawns them yet (the
+//! two-pass runner is Phase-1b follow-up work).
+//!
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
@@ -768,6 +780,58 @@ pub fn build_ffmpeg_args_with_effects(
     Ok(args)
 }
 
+/// Shared core of [`escape_subtitles_filter_path`] and the vidstab
+/// builders: validate `path` for embedding in an ffmpeg filter
+/// argument and return the UNQUOTED escaped value -- `\` -> `/`
+/// first, then every `:` -> `\:` (the drive colon in `C:/...` would
+/// otherwise split filter options). `subject` prefixes every error
+/// message (`"caption burn-in path"` / `"vidstab transforms path"`)
+/// so each caller keeps its named-error wording.
+///
+/// Rejected with a named `Err`, never a guessed filtergraph: an
+/// empty path, a non-UTF-8 path, and any path containing `'`, a
+/// control character (incl. CR/LF/NUL/tab), or the substring `://`
+/// (which would let the filter open a remote protocol instead of
+/// the local file). Callers add their own wrapping: the subtitles
+/// path wraps the result in single quotes, while vidstabdetect's
+/// unquoted `result=` value uses it as-is.
+fn escape_filter_path_value(path: &Path, subject: &str) -> Result<String, String> {
+    let raw = path.to_str().ok_or_else(|| {
+        format!(
+            "{subject} {} cannot be represented in a filter argument: path must be \
+             valid UTF-8 to be represented in the filter argument",
+            path.display()
+        )
+    })?;
+    if raw.is_empty() {
+        return Err(format!("{subject} must not be empty"));
+    }
+    if raw.contains('\'') {
+        return Err(format!(
+            "{subject} {raw:?} cannot be represented in a filter argument: paths \
+             containing a single quote (') cannot be represented safely in the \
+             filter argument"
+        ));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "{subject} {raw:?} cannot be represented in a filter argument: paths \
+             containing a control character cannot be represented safely in the \
+             filter argument"
+        ));
+    }
+    if raw.contains("://") {
+        return Err(format!(
+            "{subject} {raw:?} cannot be represented in a filter argument: paths \
+             containing '://' cannot be represented safely in the filter \
+             argument (a remote protocol must never be opened by the filter)"
+        ));
+    }
+    // Order matters: forward slashes first, then escape the colon --
+    // reversing them would turn the inserted `\:` backslash into `/`.
+    Ok(raw.replace('\\', "/").replace(':', "\\:"))
+}
+
 /// Escape one caption sidecar `path` for embedding in an ffmpeg
 /// `subtitles` filter argument (CAPTION-BURNIN-DESIGN §5.2, the rule
 /// probed against the bundled win32-x64 ffmpeg):
@@ -791,41 +855,10 @@ pub fn build_ffmpeg_args_with_effects(
 /// would let the filter open a remote protocol instead of the local
 /// sidecar file).
 pub fn escape_subtitles_filter_path(path: &Path) -> Result<String, String> {
-    let raw = path.to_str().ok_or_else(|| {
-        format!(
-            "caption burn-in path {} cannot be used for burn-in: path must be \
-             valid UTF-8 to be represented in the subtitles filter argument",
-            path.display()
-        )
-    })?;
-    if raw.is_empty() {
-        return Err("caption burn-in path must not be empty".to_string());
-    }
-    if raw.contains('\'') {
-        return Err(format!(
-            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
-             containing a single quote (') cannot be represented safely in \
-             the subtitles filter argument"
-        ));
-    }
-    if raw.chars().any(|c| c.is_control()) {
-        return Err(format!(
-            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
-             containing a control character cannot be represented safely in \
-             the subtitles filter argument"
-        ));
-    }
-    if raw.contains("://") {
-        return Err(format!(
-            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
-             containing '://' cannot be represented safely in the subtitles \
-             filter argument (a remote protocol must never be opened by the \
-             burn-in filter)"
-        ));
-    }
-    // Order matters: forward slashes first, then escape the colon --
-    // reversing them would turn the inserted `\:` backslash into `/`.
-    let escaped = raw.replace('\\', "/").replace(':', "\\:");
+    // Shared validation/escaping with the vidstab builders
+    // (`escape_filter_path_value`); subtitles additionally wraps the
+    // value in single quotes (step 3 in the docs above).
+    let escaped = escape_filter_path_value(path, "caption burn-in path")?;
     Ok(format!("'{escaped}'"))
 }
 
@@ -899,6 +932,390 @@ pub fn build_ffmpeg_args_with_caption_burnin(
 pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
     let names = editor_core::ffmpeg::parse_filter_names(filters_output);
     editor_core::ffmpeg::has_filter(&names, "subtitles")
+}
+
+/// Clamp one inspector `smoothness` value into `0.0..=1.0`, mirroring
+/// the inspector's `clamp_smoothness`: non-finite input falls back to
+/// the neutral `0.5` midpoint.
+fn clamp_vidstab_smoothness(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+/// Settings for the two-pass ffmpeg vidstab stabilization builders
+/// ([`build_vidstabdetect_args`] / [`build_vidstabtransform_args`]).
+///
+/// `smoothness` carries the inspector semantics (`0.0..=1.0`, default
+/// `0.5`): the derived vidstabdetect/transform parameters come from
+/// the STABILIZATION-AUDIT §5 mapping, which mirrors the web gen-2
+/// (`vidstab-engine.ts`) formulas with legacy `strength =
+/// smoothness * 100`:
+///
+/// - `shakiness = clamp(round(strength / 10), 1, 10)`,
+/// - `accuracy = clamp(round(strength / 100 * 15), 3, 15)`, then
+///   `max(accuracy, shakiness)` (ffmpeg requires
+///   `accuracy >= shakiness`),
+/// - `smoothing = max(1, round(strength / 100 * 30))`.
+///
+/// This is the audit's DIRECT mapping, not its inverse: higher
+/// smoothness yields a higher `shakiness` detection parameter (at
+/// the `0.5` default: shakiness 5, accuracy 8, smoothing 15). The
+/// derived values are computed by [`VidstabSettings::shakiness`] /
+/// [`VidstabSettings::accuracy`] / [`VidstabSettings::smoothing`]
+/// from a sanitized copy, so builders never emit out-of-range
+/// options even when a caller built the struct by literal and never
+/// called [`VidstabSettings::sanitize`].
+///
+/// The remaining fields are vidstabtransform options, defaulting to
+/// the values the Phase-1 builders emit: `zoom` (ffmpeg
+/// `-100..=100`, default `0`; the web auto-crop value is `-1`),
+/// `crop_black` (`true` -> `crop=black`, `false` -> `crop=keep`;
+/// the ffmpeg default is `keep`, the builders' pinned choice is
+/// `black`), and `maxshift` (ffmpeg `-1..=500`, default `-1`, the
+/// ffmpeg "unlimited" sentinel). Native has no `cropMode` field
+/// today (STABILIZATION-AUDIT §5), so no zoom is derived from
+/// smoothness.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VidstabSettings {
+    /// Inspector smoothness in `0.0..=1.0` (sanitized by
+    /// [`VidstabSettings::sanitize`]; non-finite falls back to `0.5`).
+    pub smoothness: f64,
+    /// vidstabtransform `zoom` percentage (sanitized to `-100..=100`;
+    /// non-finite falls back to `0.0`).
+    pub zoom: f32,
+    /// vidstabtransform crop mode: `true` -> `crop=black`,
+    /// `false` -> `crop=keep`.
+    pub crop_black: bool,
+    /// vidstabtransform `maxshift` in pixels (sanitized to
+    /// `-1..=500`; `-1` is ffmpeg's unlimited sentinel and default).
+    pub maxshift: i32,
+}
+
+impl Default for VidstabSettings {
+    fn default() -> Self {
+        Self {
+            smoothness: 0.5,
+            zoom: 0.0,
+            crop_black: true,
+            maxshift: -1,
+        }
+    }
+}
+
+impl VidstabSettings {
+    /// Settings with the defaults above and the given `smoothness`,
+    /// sanitized (see [`VidstabSettings::sanitize`]).
+    pub fn new(smoothness: f64) -> Self {
+        let mut settings = Self {
+            smoothness,
+            ..Self::default()
+        };
+        settings.sanitize();
+        settings
+    }
+
+    /// Clamp every field into its ffmpeg/inspector range in place:
+    /// `smoothness` to `0.0..=1.0` (non-finite -> `0.5`, mirroring
+    /// the inspector clamp), `zoom` to `-100.0..=100.0` (non-finite
+    /// -> `0.0`) and `maxshift` to `-1..=500`. `crop_black` is a
+    /// bool and needs no clamp.
+    pub fn sanitize(&mut self) {
+        self.smoothness = clamp_vidstab_smoothness(self.smoothness);
+        self.zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(-100.0, 100.0)
+        } else {
+            0.0
+        };
+        self.maxshift = self.maxshift.clamp(-1, 500);
+    }
+
+    /// vidstabdetect `shakiness` (`1..=10`) derived from a sanitized
+    /// copy of `smoothness` by the audit §5 mapping (see the struct
+    /// docs).
+    pub fn shakiness(&self) -> u32 {
+        (clamp_vidstab_smoothness(self.smoothness) * 10.0)
+            .round()
+            .clamp(1.0, 10.0) as u32
+    }
+
+    /// vidstabdetect `accuracy` (`3..=15`, and `>= shakiness` as
+    /// ffmpeg requires) derived from a sanitized copy of
+    /// `smoothness` by the audit §5 mapping.
+    pub fn accuracy(&self) -> u32 {
+        let accuracy = (clamp_vidstab_smoothness(self.smoothness) * 15.0)
+            .round()
+            .clamp(3.0, 15.0) as u32;
+        accuracy.max(self.shakiness())
+    }
+
+    /// vidstabtransform `smoothing` (`>= 1`; the audit/web mapping
+    /// yields `1..=30`) derived from a sanitized copy of
+    /// `smoothness`.
+    pub fn smoothing(&self) -> u32 {
+        (clamp_vidstab_smoothness(self.smoothness) * 30.0)
+            .round()
+            .max(1.0) as u32
+    }
+}
+
+/// Build the ffmpeg argv (without the program name) for vidstab
+/// pass 1 (`vidstabdetect`): decode `input` through the detect
+/// filter so it writes the transforms file `trf`, discarding the
+/// decoded frames (`-f null -`). Pure builder for the Phase-1b
+/// runner (STABILIZATION-AUDIT §6; no runner in this change --
+/// nothing spawns it yet).
+///
+/// Exact shape (`smoothness = 0.5`):
+///
+/// ```text
+/// -y -protocol_whitelist file -i <input> -an
+///    -vf vidstabdetect=result=<trf>:shakiness=5:accuracy=8
+///    -f null -
+/// ```
+///
+/// Notes:
+///
+/// - `-protocol_whitelist file` (T850 pattern, as in
+///   [`build_mixdown_args`]) precedes the single `-i`: `input` is a
+///   regular file and no stdin pipe carries media here, so `file`
+///   alone is the tighter correct whitelist. `input` is copied
+///   verbatim as one `OsString` argv element.
+/// - `-an` (web gen-2 pattern, STABILIZATION-AUDIT §5) drops audio:
+///   detection is video-only and the null output discards frames.
+/// - `shakiness`/`accuracy` derive from `settings.smoothness` by
+///   the audit §5 mapping (see [`VidstabSettings`]), sanitized on a
+///   copy, so out-of-range settings never reach the argv.
+/// - `trf` is embedded in the filter argument UNQUOTED
+///   (`result=<value>`), escaped by `escape_filter_path_value`
+///   (forward slashes, every `:` -> `\:` so a Windows drive colon
+///   cannot split filter options; e.g. `C\:/tmp/...`). The Phase-1b
+///   runner should prefer the audit §5 arrangement (bare
+///   `transforms.trf` name with `current_dir` set to its temp dir)
+///   for the paths it actually runs.
+///
+/// Returns an **empty** `Vec` when `input` is empty or `trf` cannot
+/// be represented in the filter argument (empty, non-UTF-8, `'`,
+/// control character, or `://` -- see `escape_filter_path_value`):
+/// this infallible signature has no error channel, so the empty
+/// argv is the documented "nothing to run" sentinel (mirroring
+/// [`build_mixdown_args`]) -- a future caller must check
+/// `is_empty()` and must not spawn it. Pure: no filesystem, process,
+/// or environment access.
+pub fn build_vidstabdetect_args(
+    input: &Path,
+    trf: &Path,
+    settings: &VidstabSettings,
+) -> Vec<OsString> {
+    if input.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(result_value) = escape_filter_path_value(trf, "vidstab transforms path") else {
+        return Vec::new();
+    };
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
+    push(&mut args, "-y");
+    // T850/F1: file inputs only, before this `-i`.
+    push_pair(&mut args, "-protocol_whitelist", "file");
+    push_pair(&mut args, "-i", input.as_os_str().to_os_string());
+    push(&mut args, "-an");
+    push_pair(
+        &mut args,
+        "-vf",
+        format!(
+            "vidstabdetect=result={result_value}:shakiness={}:accuracy={}",
+            settings.shakiness(),
+            settings.accuracy()
+        ),
+    );
+    push_pair(&mut args, "-f", "null");
+    push(&mut args, "-");
+    args
+}
+
+/// Build the pass-2 `vidstabtransform` filter fragment for `-vf` /
+/// grab chains (STABILIZATION-AUDIT §5-6): the reusable fragment a
+/// caller appends once a `.trf` from [`build_vidstabdetect_args`]
+/// exists.
+///
+/// Exact shape (`smoothness = 0.5`, default zoom/crop/maxshift):
+/// `vidstabtransform=input='<trf>':interpol=bicubic:smoothing=15:zoom=0:crop=black:maxshift=-1`
+///
+/// `trf` is embedded single-quoted (the subtitles quoting rule):
+/// `escape_filter_path_value` forward-slashes and colon-escapes it
+/// (`C:` -> `C\:`), then it is wrapped in `'`, so spaces and commas
+/// inside the quotes need no further escaping. `interpol=bicubic`
+/// and the `smoothing` derivation follow the web gen-2 / audit §5
+/// mapping; `zoom`/`crop`/`maxshift` come from a sanitized copy of
+/// `settings` (see [`VidstabSettings`]).
+///
+/// Returns an **empty** `String` when `trf` cannot be represented
+/// in the filter argument (empty, non-UTF-8, `'`, control
+/// character, or `://`): this infallible signature has no error
+/// channel, so the empty string is the documented "nothing to
+/// insert" sentinel (mirroring [`build_mixdown_args`]) -- a caller
+/// must check `is_empty()` and must not build a filtergraph from
+/// it. Pure: no filesystem, process, or environment access.
+pub fn vidstabtransform_filter(trf: &Path, settings: &VidstabSettings) -> String {
+    let Ok(value) = escape_filter_path_value(trf, "vidstab transforms path") else {
+        return String::new();
+    };
+    let mut sanitized = *settings;
+    sanitized.sanitize();
+    let crop = if sanitized.crop_black {
+        "black"
+    } else {
+        "keep"
+    };
+    format!(
+        "vidstabtransform=input='{value}':interpol=bicubic:smoothing={}:zoom={}:crop={crop}:maxshift={}",
+        sanitized.smoothing(),
+        format_frame_rate(f64::from(sanitized.zoom)),
+        sanitized.maxshift
+    )
+}
+
+/// Build the ffmpeg argv (without the program name) for the
+/// standalone vidstab pass-2 pre-pass encode: decode `input`,
+/// apply [`vidstabtransform_filter`] for `trf`, and encode the
+/// stabilized intermediate file `output`. Pure builder for the
+/// Phase-1b runner (STABILIZATION-AUDIT §6 option A seam (a); no
+/// runner in this change -- nothing spawns it yet).
+///
+/// Exact shape (`smoothness = 0.5`, MP4 output):
+///
+/// ```text
+/// -y -protocol_whitelist file -i <input>
+///    -vf scale=out_color_matrix=bt709:out_range=tv,vidstabtransform=input='<trf>':interpol=bicubic:smoothing=15:zoom=0:crop=black:maxshift=-1
+///    -map 0:v:0 -map 0:a?
+///    -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv
+///    -c:v libx264 -threads 0 -b:v 5000k -preset fast -pix_fmt yuv420p
+///    -c:a aac -b:a 192k -movflags +faststart <output>
+/// ```
+///
+/// Notes:
+///
+/// - Codec/container defaults mirror [`build_ffmpeg_args`]'s
+///   `ExportSettings::default()` values (there is no
+///   [`ExportSettings`] parameter here): the SDR BT.709 colour
+///   pipeline (`scale=` segment first, exactly as the effects
+///   builder appends its chain), `libx264` / `-threads 0` /
+///   `-b:v 5000k` / `-preset fast` / `yuv420p`, AAC audio at the
+///   clamped default bitrate, and MP4 `+faststart`. No
+///   `-progress`/`-nostats` pair is emitted, matching the sibling
+///   pure builders ([`build_mixdown_args`] /
+///   [`build_concat_export_args`]).
+/// - `-map 0:v:0 -map 0:a?` pins the first video stream through
+///   the `-vf` chain and carries source audio only when present
+///   (the `?` makes a video-only source valid), so the
+///   intermediate keeps its soundtrack without inventing one.
+/// - Container mirrors [`build_concat_export_args`]'s
+///   extension-keyed rule: a `.mkv` output (ASCII
+///   case-insensitive) emits `-f matroska` and no `-movflags`;
+///   any other output is the inferred-MP4 case.
+/// - Paths are copied verbatim as single `OsString` argv elements
+///   except `trf`, which is embedded (quoted) in the filter
+///   argument by [`vidstabtransform_filter`]; `output` is last.
+///
+/// Returns an **empty** `Vec` when `input` or `output` is empty,
+/// or `trf` cannot be represented in the filter argument (see
+/// [`vidstabtransform_filter`]): the documented "nothing to run"
+/// sentinel (mirroring [`build_mixdown_args`]) -- a future caller
+/// must check `is_empty()` and must not spawn it. Pure: no
+/// filesystem, process, or environment access.
+pub fn build_vidstabtransform_args(
+    input: &Path,
+    trf: &Path,
+    output: &Path,
+    settings: &VidstabSettings,
+) -> Vec<OsString> {
+    if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let filter = vidstabtransform_filter(trf, settings);
+    if filter.is_empty() {
+        return Vec::new();
+    }
+    // Codec defaults mirror `build_ffmpeg_args` over
+    // `ExportSettings::default()` (5000 kbps video, 192 kbps
+    // audio); there is no ExportSettings parameter on this builder.
+    let defaults = ExportSettings::default();
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
+    push(&mut args, "-y");
+    // T850/F1: file inputs only, before this `-i`.
+    push_pair(&mut args, "-protocol_whitelist", "file");
+    push_pair(&mut args, "-i", input.as_os_str().to_os_string());
+    // Same pinned `scale=` segment `build_ffmpeg_args` starts its
+    // `-vf` with; the transform chain appends after it inside the
+    // single `-vf` element, exactly like the effects builder.
+    push_pair(
+        &mut args,
+        "-vf",
+        format!("scale=out_color_matrix=bt709:out_range=tv,{filter}"),
+    );
+    push_pair(&mut args, "-map", "0:v:0");
+    push_pair(&mut args, "-map", "0:a?");
+    // SDR colour pipeline, verbatim from `build_ffmpeg_args`.
+    push_pair(&mut args, "-colorspace", "bt709");
+    push_pair(&mut args, "-color_primaries", "bt709");
+    push_pair(&mut args, "-color_trc", "bt709");
+    push_pair(&mut args, "-color_range", "tv");
+    // Software encode defaults, mirroring `build_ffmpeg_args`.
+    push_pair(&mut args, "-c:v", "libx264");
+    push_pair(&mut args, "-threads", "0");
+    push_pair(
+        &mut args,
+        "-b:v",
+        format!("{}k", defaults.video_bitrate_kbps),
+    );
+    push_pair(&mut args, "-preset", "fast");
+    push_pair(&mut args, "-pix_fmt", "yuv420p");
+    push_pair(&mut args, "-c:a", "aac");
+    push_pair(
+        &mut args,
+        "-b:a",
+        format!("{}k", clamp_audio_bitrate_kbps(defaults.audio_bitrate_kbps)),
+    );
+    // Container (T972 mirror, keyed on the output extension here,
+    // as in `build_concat_export_args`): MKV forces the matroska
+    // muxer and takes no MP4-only faststart; any other output is
+    // the MP4 case (inferred muxer + faststart).
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        push_pair(&mut args, "-f", "matroska");
+    } else {
+        push_pair(&mut args, "-movflags", "+faststart");
+    }
+    push(&mut args, output.as_os_str().to_os_string());
+    args
+}
+
+/// Whether an `ffmpeg -filters` listing (`filters_output`, the
+/// stdout of `<program> -hide_banner -filters`) contains BOTH
+/// filter names the two-pass vidstab feature needs
+/// (`vidstabdetect` and `vidstabtransform`).
+///
+/// Pure predicate for the Phase-1b runner's capability probe
+/// (STABILIZATION-AUDIT §5 constraint 5): a caller probes once and
+/// runs neither pass unless this returns `true` -- a build listing
+/// only one of the pair cannot run the two-pass feature, so either
+/// alone returns `false`. Delegates to editor-core's parser
+/// (`editor_core::ffmpeg::parse_filter_names` + `has_filter`,
+/// T1277, including the T1343 all-dot (`...`) flags arm) -- exact,
+/// case-sensitive name matching, so a description merely mentioning
+/// "vidstabdetect", case variants, and empty/garbage output all
+/// return `false`. No parsing logic lives here.
+pub fn filters_offer_vidstab(filters_output: &str) -> bool {
+    let names = editor_core::ffmpeg::parse_filter_names(filters_output);
+    editor_core::ffmpeg::has_filter(&names, "vidstabdetect")
+        && editor_core::ffmpeg::has_filter(&names, "vidstabtransform")
 }
 
 /// Build the exact `-filter_complex` graph that concatenates `inputs`

@@ -11,7 +11,7 @@
 //! only the three edited fields on a clone of an existing marker, and
 //! by [`apply_markers_to_project`] at slice/project level: match by id
 //! (first wins), clone-existing-then-overwrite for matched markers,
-//! empty/unknown ids mint fresh ids (see [`mint_marker_id`]), and
+//! empty/unknown ids mint fresh ids (see [`crate::project_io::fresh_id`]), and
 //! wholesale replacement in panel order — model markers absent from
 //! the panel list are deleted. [`markers_snapshot_from_project`] is
 //! the inverse snapshot (model order, ids carried, no sorting).
@@ -62,8 +62,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::Ui;
 use serde::{Deserialize, Serialize};
@@ -304,30 +302,6 @@ pub fn views_from_model(markers: &[model::Marker]) -> Vec<MarkerView> {
     markers.iter().map(MarkerView::from_model).collect()
 }
 
-static MARKER_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Mint a fresh marker id: `"marker-<pid>-<nanos>-<counter>"`, unique
-/// within the process without a uuid dependency.
-///
-/// Deviation / usage note: `MARKERS-APPLY-DESIGN` §4.1 assumed
-/// `crate::project_io::fresh_id` would be widened to `pub(crate)`. It is
-/// currently a private `fn` in `project_io.rs` (read-only for this
-/// task, which is confined to `markers.rs`), so this replicates its
-/// exact scheme (`"{prefix}-<pid>-<nanos>-<counter>"`) locally with
-/// the `"marker"` prefix. Integrator follow-up: widen
-/// `project_io::fresh_id` to `pub(crate)`, replace this body with
-/// `crate::project_io::fresh_id("marker")`, and drop
-/// `MARKER_ID_COUNTER`. Callers must still guard against collisions
-/// with existing ids (see [`apply_markers_to_project`]).
-pub(crate) fn mint_marker_id() -> String {
-    let counter = MARKER_ID_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!("marker-{}-{nanos}-{counter}", std::process::id())
-}
-
 /// Snapshot of `project.timeline.markers` as panel views, in model
 /// (slice) order — the inverse of [`apply_markers_to_project`]. Ids are
 /// carried; no sorting happens here (cf.
@@ -351,7 +325,8 @@ pub fn markers_snapshot_from_project(project: &model::Project) -> Vec<MarkerView
 ///   occurrence. Legacy model markers with `id == ""` are never
 ///   matched (empty view id means "new") and are dropped.
 /// - a view with an empty or unknown `id` is a new marker: a fresh id
-///   is minted via [`mint_marker_id`] (a supplied-but-unknown id is
+///   is minted via [`crate::project_io::fresh_id`] with the `"marker"`
+///   prefix (collision-guarded below; a supplied-but-unknown id is
 ///   not trusted/preserved) and the marker is built fresh with all
 ///   optional fields empty. Duplicate unmatched ids each mint a
 ///   distinct fresh id (count preserved).
@@ -389,9 +364,9 @@ pub fn apply_markers_to_project(project: &mut model::Project, markers: &[MarkerV
             Some(_) => continue, // duplicate view id: first wins
             None => {
                 // New: empty id, or unknown/stale id — always mint.
-                let mut id = mint_marker_id();
+                let mut id = crate::project_io::fresh_id("marker");
                 while by_id.contains_key(id.as_str()) || consumed.contains(&id) {
-                    id = mint_marker_id();
+                    id = crate::project_io::fresh_id("marker");
                 }
                 consumed.insert(id.clone());
                 result.push(view.to_model_with_id(id));

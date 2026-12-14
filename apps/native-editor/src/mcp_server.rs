@@ -120,10 +120,20 @@
 //!   whatever names/descriptions the app has registered in
 //!   [`NativeMcpState::tools`] (default: `get_app_state`,
 //!   `get_timeline_state`, `get_selected_clip`, `seek`,
-//!   `get_project_info`, `get_playback_state`, `list_pending_actions`),
-//!   with the same permissive generic `inputSchema` as desktop-tauri's
-//!   static listing. Entries carry MCP `annotations` hints (see
-//!   [`NativeToolAnnotations`]); still no `_meta`.
+//!   `get_project_info`, `get_playback_state`, `list_pending_actions`,
+//!   `select_clip`, `list_clips`, `get_clip`), each with its own
+//!   `inputSchema` ([`NativeToolInfo::input_schema`]): `seek` requires
+//!   numeric `time_sec`, `select_clip` requires string `label` and
+//!   `get_clip` requires integer `index`; the remaining tools keep the
+//!   permissive `{type: object, properties: {}}` schema (plus
+//!   `additionalProperties: true`, as before). Entries carry MCP
+//!   `annotations` hints (see [`NativeToolAnnotations`]); still no
+//!   `_meta`. `select_clip` queues a [`PendingAction::SelectClip`] like
+//!   `seek` queues a seek (honest `applied: false`); `list_clips` /
+//!   `get_clip` read the [`NativeMcpState::clips`] mirror, which is
+//!   empty until the app fills it in `update_mcp` (deferred app wiring,
+//!   see the wiring note above — an empty mirror lists empty and every
+//!   `get_clip` index is then an unknown-index `-32602` error).
 //! - No token rotation, status query, or stop function (desktop-tauri
 //!   `mcp_rotate_token` / `mcp_get_status` / `stop_mcp_server`): the token
 //!   and listener live for the process; calling `start_native_mcp` twice
@@ -150,6 +160,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 /// JSON-RPC path clients POST to (Electron `MCP_PROTOCOL_PATH`).
@@ -212,11 +223,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `idempotentHint` / `openWorldHint` — spellings mirror the in-repo
 /// `McpToolAnnotations` interface in `packages/agent/src/mcp-tools.ts`.
 /// All hints are advisory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct NativeToolAnnotations {
+    #[serde(rename = "readOnlyHint")]
     pub read_only_hint: bool,
+    #[serde(rename = "destructiveHint")]
     pub destructive_hint: bool,
+    #[serde(rename = "idempotentHint")]
     pub idempotent_hint: bool,
+    #[serde(rename = "openWorldHint")]
     pub open_world_hint: bool,
 }
 
@@ -249,12 +264,87 @@ impl NativeToolAnnotations {
     };
 }
 
+/// Permissive `inputSchema` for tools with no declared parameters (all
+/// read-only reporters and tools registered without a specific schema):
+/// an object taking no described properties, with additional properties
+/// allowed — the pre-per-tool-schema generic shape desktop-tauri's
+/// static listing used for every tool.
+pub fn permissive_input_schema() -> Value {
+    json!({"type": "object", "properties": {}, "additionalProperties": true})
+}
+
+/// `seek` input schema: required numeric `time_sec` (seconds). The
+/// long-standing `positionSec` key (and the other aliases
+/// [`seek_requested_sec`] accepts) remains accepted host-side and is
+/// listed as a property; `additionalProperties` stays permissive for
+/// those aliases.
+fn seek_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "time_sec": {
+                "type": "number",
+                "description": "Target playhead position in seconds; clamped to [0, durationSec] when a duration is known.",
+            },
+            "positionSec": {
+                "type": "number",
+                "description": "Alias for time_sec, also accepted.",
+            },
+        },
+        "required": ["time_sec"],
+        "additionalProperties": true,
+    })
+}
+
+/// `select_clip` input schema: required string `label` (a clip label,
+/// non-empty after trimming).
+fn select_clip_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "label": {
+                "type": "string",
+                "description": "Label of the clip to select; must be non-empty after trimming.",
+            },
+        },
+        "required": ["label"],
+        "additionalProperties": true,
+    })
+}
+
+/// `get_clip` input schema: required integer `index` (zero-based
+/// position in the [`NativeMcpState::clips`] mirror, as listed by
+/// `list_clips`).
+fn get_clip_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based index of the clip in the mirrored clip list (see list_clips).",
+            },
+        },
+        "required": ["index"],
+        "additionalProperties": true,
+    })
+}
+
 /// One entry in the `tools/list` registry served by this host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `input_schema` is serialized as `inputSchema` by [`tools_list_value`]
+/// (and by the `Serialize` derive): each tool carries its own schema
+/// instead of the former single generic one. Tools built with
+/// [`NativeToolInfo::new`] / [`NativeToolInfo::new_with_annotations`]
+/// default to [`permissive_input_schema`]; declare a specific schema
+/// with [`NativeToolInfo::with_input_schema`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NativeToolInfo {
     pub name: String,
     pub description: String,
     pub annotations: NativeToolAnnotations,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
 }
 
 impl NativeToolInfo {
@@ -263,6 +353,7 @@ impl NativeToolInfo {
             name: name.into(),
             description: description.into(),
             annotations: NativeToolAnnotations::UNKNOWN,
+            input_schema: permissive_input_schema(),
         }
     }
 
@@ -275,15 +366,24 @@ impl NativeToolInfo {
             name: name.into(),
             description: description.into(),
             annotations,
+            input_schema: permissive_input_schema(),
         }
+    }
+
+    /// Attach a per-tool `inputSchema` (see [`permissive_input_schema`]
+    /// for the default applied by the other constructors).
+    pub fn with_input_schema(mut self, input_schema: Value) -> Self {
+        self.input_schema = input_schema;
+        self
     }
 }
 
 /// Tool names/descriptions registered by default: the tools this minimal
 /// host actually implements in-process. Later waves replace/extend this
 /// with the full editor tool registry. Each entry also declares its MCP
-/// `annotations` (see [`NativeToolAnnotations`]); `seek` is the only
-/// non-read-only default tool.
+/// `annotations` (see [`NativeToolAnnotations`]) and its per-tool
+/// `inputSchema` (see [`NativeToolInfo::input_schema`]); `seek` and
+/// `select_clip` are the non-read-only default tools.
 pub fn default_tools() -> Vec<NativeToolInfo> {
     vec![
         NativeToolInfo::new_with_annotations(
@@ -311,12 +411,14 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
         NativeToolInfo::new_with_annotations(
             "seek",
             "Queue a seek of the native editor playhead: pass \
-             positionSec (seconds). The target is clamped to \
-             [0, durationSec] when a duration is known, queued for the \
-             editor to apply, and reported as targetSec with queued \
-             true (applied is false until the editor drains it).",
+             time_sec (seconds; positionSec is also accepted as an \
+             alias). The target is clamped to [0, durationSec] when a \
+             duration is known, queued for the editor to apply, and \
+             reported as targetSec with queued true (applied is false \
+             until the editor drains it).",
             NativeToolAnnotations::IDEMPOTENT,
-        ),
+        )
+        .with_input_schema(seek_input_schema()),
         NativeToolInfo::new_with_annotations(
             "get_project_info",
             "Report the current project from the native editor snapshot: \
@@ -340,14 +442,41 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
              drains and applies them app-side.",
             NativeToolAnnotations::READ_ONLY,
         ),
+        NativeToolInfo::new_with_annotations(
+            "select_clip",
+            "Queue selection of the timeline clip carrying the given \
+             label: pass label (a non-empty string, trimmed before \
+             queueing). The request is queued for the editor to apply \
+             (first matching clip) and reported as label with queued \
+             true (applied is false until the editor drains it).",
+            NativeToolAnnotations::IDEMPOTENT,
+        )
+        .with_input_schema(select_clip_input_schema()),
+        NativeToolInfo::new_with_annotations(
+            "list_clips",
+            "List the clips mirrored in the native editor snapshot \
+             (count and clips: index, label, startSec and durationSec \
+             per clip). Read-only; the list is empty until the app \
+             mirrors its timeline clips into the snapshot.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
+        NativeToolInfo::new_with_annotations(
+            "get_clip",
+            "Report one mirrored clip by its zero-based index (see \
+             list_clips): index, label, startSec and durationSec. \
+             Read-only; a missing or unknown index is an invalid-params \
+             error.",
+            NativeToolAnnotations::READ_ONLY,
+        )
+        .with_input_schema(get_clip_input_schema()),
     ]
 }
 
 /// A mutation requested over MCP, queued in [`NativeMcpState::pending`]
 /// for the app to drain and apply (see the module docs). `Seek` is
 /// produced by the `seek` tool via [`NativeMcpState::queue_seek`];
-/// `SelectClip` is queued via [`NativeMcpState::queue_select_clip`] and
-/// has no tool yet (reserved for a future selection tool).
+/// `SelectClip` is produced by the `select_clip` tool via
+/// [`NativeMcpState::queue_select_clip`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum PendingAction {
     /// Move the editor playhead to `position_sec` (already clamped).
@@ -360,6 +489,20 @@ pub enum PendingAction {
 /// queuing onto a full queue evicts the oldest action (drop-oldest), so
 /// the most recent requests survive a stalled or absent app drain.
 pub const MAX_PENDING_ACTIONS: usize = 64;
+
+/// One clip in the [`NativeMcpState::clips`] mirror served by
+/// `list_clips` / `get_clip`: the clip's label and its timeline
+/// position/duration in seconds, addressed by zero-based `index`
+/// (the clip's position in the mirrored list). Deliberately a small
+/// projection of the app's timeline clips — no track/media identity —
+/// for a first index-addressed cut.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpClipInfo {
+    pub label: String,
+    pub index: usize,
+    pub start_sec: f64,
+    pub duration_sec: f64,
+}
 
 /// Snapshot of app state the MCP host reads (per request, under the lock)
 /// and the app writes (under the same lock) as it runs. All fields are
@@ -376,6 +519,12 @@ pub struct NativeMcpState {
     /// Label of the currently selected clip (`None` = nothing selected);
     /// `get_selected_clip` reports it.
     pub selected_clip_label: Option<String>,
+    /// Mirrored timeline clips (`list_clips` / `get_clip` read it; empty
+    /// by default). The app is to fill it per frame from its timeline
+    /// clips in `update_mcp` (deferred app wiring — until then the
+    /// honest pre-wiring state is an empty list). Each entry's `index`
+    /// is its zero-based position in this vec.
+    pub clips: Vec<McpClipInfo>,
     /// FIFO queue of MCP mutation requests awaiting the app drain
     /// ([`NativeMcpState::take_pending_actions`]); capped at
     /// [`MAX_PENDING_ACTIONS`], oldest dropped first. Lives inside the
@@ -396,6 +545,7 @@ impl NativeMcpState {
             playhead_sec: 0.0,
             duration_sec: 0.0,
             selected_clip_label: None,
+            clips: Vec::new(),
             pending: VecDeque::new(),
             tools: default_tools(),
         }
@@ -405,11 +555,13 @@ impl NativeMcpState {
     /// registry. Registration alone does not implement the tool: only the
     /// default tools (`get_app_state`, `get_timeline_state`,
     /// `get_selected_clip`, `seek`, `get_project_info`,
-    /// `get_playback_state`, `list_pending_actions`) have handlers in
-    /// this minimal host. Re-registering an existing name updates only
-    /// its description (its annotations are kept); a newly registered
-    /// tool gets the conservative [`NativeToolAnnotations::UNKNOWN`]
-    /// annotations until declared otherwise.
+    /// `get_playback_state`, `list_pending_actions`, `select_clip`,
+    /// `list_clips`, `get_clip`) have handlers in this minimal host.
+    /// Re-registering an existing name updates only its description (its
+    /// annotations and input schema are kept); a newly registered tool
+    /// gets the conservative [`NativeToolAnnotations::UNKNOWN`]
+    /// annotations and the [`permissive_input_schema`] until declared
+    /// otherwise.
     pub fn register_tool(&mut self, name: impl Into<String>, description: impl Into<String>) {
         let name = name.into();
         let description = description.into();
@@ -488,6 +640,7 @@ impl Default for NativeMcpState {
             playhead_sec: 0.0,
             duration_sec: 0.0,
             selected_clip_label: None,
+            clips: Vec::new(),
             pending: VecDeque::new(),
             tools: default_tools(),
         }
@@ -1195,9 +1348,11 @@ fn handle_rpc_message(
                     This minimal native host also implements get_timeline_state, \
                     get_selected_clip, get_project_info, get_playback_state, \
                     list_pending_actions (read-only peek at queued actions; \
-                    draining is app-side) and seek (queues the clamped target for \
-                    the editor to apply; applied:false, queued:true). The full tool registry \
-                    arrives in later waves.",
+                    draining is app-side), seek (queues the clamped target for \
+                    the editor to apply; applied:false, queued:true), select_clip \
+                    (queues a clip selection by label; applied:false, queued:true), \
+                    and list_clips / get_clip (read the mirrored clip list by index). \
+                    The full tool registry arrives in later waves.",
             }),
         )),
         "notifications/initialized" | "notifications/cancelled" => None,
@@ -1284,6 +1439,32 @@ fn handle_rpc_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            // `get_clip` index failures are protocol-level invalid
+            // params (`-32602`, mirroring `resources/read` unknown-uri
+            // and the missing-tool-name error above), not tool errors:
+            // the index names something that does not exist in the
+            // mirrored clip list. The `call_tool` arm keeps a defensive
+            // tool-error fallback for direct dispatch.
+            if name == "get_clip" {
+                match clip_index_arg(&arguments) {
+                    None => {
+                        let message = if arguments.get("index").is_none() {
+                            "Invalid params: missing clip index".to_string()
+                        } else {
+                            "Invalid params: invalid clip index".to_string()
+                        };
+                        return Some(rpc_error(&id, -32602, &message));
+                    }
+                    Some(index) if state.clips.get(index).is_none() => {
+                        return Some(rpc_error(
+                            &id,
+                            -32602,
+                            &format!("Invalid params: unknown clip index: {index}"),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
             Some(rpc_reply(
                 &id,
                 call_tool(state, name, &arguments, pending_sink),
@@ -1302,11 +1483,15 @@ fn handle_rpc_message(
 
 /// `tools/list` registry serialization: one `{name, description,
 /// inputSchema, annotations}` object per registered tool, in registry
-/// order. The schema is the permissive generic desktop-tauri uses for
-/// its static listing; real per-tool schemas arrive with the tool
-/// registry. `name`/`description`/`inputSchema` are unchanged by the
-/// annotations addition; the `annotations` object carries the four
+/// order. `inputSchema` is the tool's own
+/// [`NativeToolInfo::input_schema`] (serialized under that camel-case
+/// name, matching the `Serialize` rename): specific schemas for
+/// `seek` / `select_clip` / `get_clip`, the permissive
+/// `{type: object, properties: {}, additionalProperties: true}` for
+/// the rest. The `annotations` object carries the four
 /// MCP 2025-11-25 hints from the tool's [`NativeToolAnnotations`].
+/// Clients ignoring the now per-tool `inputSchema` values are
+/// unaffected (the field was always present).
 pub fn tools_list_value(tools: &[NativeToolInfo]) -> Value {
     Value::Array(
         tools
@@ -1315,7 +1500,7 @@ pub fn tools_list_value(tools: &[NativeToolInfo]) -> Value {
                 json!({
                     "name": tool.name,
                     "description": tool.description,
-                    "inputSchema": {"type": "object", "additionalProperties": true},
+                    "inputSchema": tool.input_schema,
                     "annotations": {
                         "readOnlyHint": tool.annotations.read_only_hint,
                         "destructiveHint": tool.annotations.destructive_hint,
@@ -1367,6 +1552,36 @@ pub fn selected_clip_snapshot(state: &NativeMcpState) -> Value {
         "selected": state.selected_clip_label.is_some(),
         "selectedClipLabel": state.selected_clip_label,
     })
+}
+
+/// One mirrored clip as a JSON object (`index` / `label` / `startSec` /
+/// `durationSec`), shared by `list_clips` and `get_clip`.
+pub fn clip_value(clip: &McpClipInfo) -> Value {
+    json!({
+        "index": clip.index,
+        "label": clip.label,
+        "startSec": clip.start_sec,
+        "durationSec": clip.duration_sec,
+    })
+}
+
+/// `list_clips` snapshot object: `count` plus every mirrored clip in
+/// [`NativeMcpState::clips`] order (each `index` is its zero-based
+/// position in that list). Empty mirror (the pre-app-wiring state)
+/// lists as `count: 0` with no clips — reported honestly rather than
+/// synthesizing clips the app has not mirrored.
+pub fn clips_snapshot(state: &NativeMcpState) -> Value {
+    json!({
+        "count": state.clips.len(),
+        "clips": state.clips.iter().map(clip_value).collect::<Vec<_>>(),
+    })
+}
+
+/// `get_clip` snapshot object for the clip at zero-based `index` in
+/// the mirror, or `None` when no clip carries that index (the caller
+/// turns that into the unknown-index invalid-params error).
+pub fn clip_snapshot(state: &NativeMcpState, index: usize) -> Option<Value> {
+    state.clips.get(index).map(clip_value)
 }
 
 /// `get_project_info` snapshot object: the open project's name (`null`
@@ -1474,16 +1689,18 @@ fn make_tool_ok(structured: Value) -> Value {
 }
 
 /// Numeric seek target (seconds) from `tools/call` arguments. The
-/// canonical key is `positionSec`; a few obvious aliases are accepted so
-/// clients using `timeSec`/`seekSec`/etc. still work, as the generic
-/// `tools/list` inputSchema promises no specific shape. Non-numeric or
-/// non-finite values are ignored (and yield `None` if nothing parses).
+/// `seek` inputSchema declares required numeric `time_sec`; the
+/// long-standing canonical key `positionSec` and a few other obvious
+/// aliases are also accepted so existing clients keep working.
+/// Non-numeric or non-finite values are ignored (and yield `None` if
+/// nothing parses).
 fn seek_requested_sec(arguments: &Value) -> Option<f64> {
     [
         "positionSec",
         "seekSec",
         "targetSec",
         "timeSec",
+        "time_sec",
         "playheadSec",
         "position",
         "time",
@@ -1497,6 +1714,15 @@ fn seek_requested_sec(arguments: &Value) -> Option<f64> {
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite())
     })
+}
+
+/// Zero-based clip `index` from `get_clip` arguments: a non-negative
+/// JSON integer that fits `usize`. Missing, negative, fractional or
+/// non-numeric values yield `None` (the protocol layer reports those
+/// as `-32602` invalid params; see the `tools/call` arm).
+fn clip_index_arg(arguments: &Value) -> Option<usize> {
+    let raw = arguments.get("index").and_then(Value::as_u64)?;
+    usize::try_from(raw).ok()
 }
 
 /// Clamp a requested seek target into the timeline: always `>= 0`, and

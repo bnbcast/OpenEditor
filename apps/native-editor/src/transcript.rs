@@ -1075,7 +1075,7 @@ pub fn fuzzy_phrase_match(
 /// query/cue normalization and the sanitized-equality speaker prefilter
 /// of T840/T982, within-cue consecutive windows, non-overlapping
 /// left-to-right enumeration (decision D3: every occurrence, not just
-/// the best per cue) — compares tokens with [`token_match_score`]'s
+/// the best per cue) — compares tokens with the shared per-token
 /// fuzzy rule plugged into the token-comparison step, recording the
 /// summed distance as each match's `score`.
 ///
@@ -3019,7 +3019,8 @@ pub fn render_transcript_panel(
         // checkbox. It binds `fuzzy` directly, bypassing `set_fuzzy`; a
         // changed value invalidates the match cursor/cache like the
         // TextEdit change above.
-        ui.checkbox(&mut state.fuzzy, "Fuzzy")
+        let _ = ui
+            .checkbox(&mut state.fuzzy, "Fuzzy")
             .on_hover_text("Match words with small spelling differences");
         if state.fuzzy != fuzzy_before {
             state.invalidate_search_matches();
@@ -3678,6 +3679,374 @@ mod tests {
                 "query {query:?} yields no tokens"
             );
         }
+    }
+
+    // -- fuzzy search (T1302, FUZZY-SEARCH-DESIGN.md T1118 §6) -----------------
+
+    fn toks(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|token| token.to_string()).collect()
+    }
+
+    fn tms(cue_index: usize, start: usize, end: usize, score: usize) -> TranscriptMatch {
+        TranscriptMatch::with_score(cue_index, start..end, score)
+    }
+
+    #[test]
+    fn fuzzy_edit_distance_table() {
+        // §6.1 vectors.
+        let cases: &[(&str, &str, usize)] = &[
+            ("", "", 0),
+            ("abc", "", 3),
+            ("", "abc", 3),
+            ("abc", "abc", 0),
+            ("kitten", "sitting", 3),
+            ("transcrpt", "transcript", 1),
+            ("flaw", "lawn", 2),
+            // Char-based proof: a byte-based DP would give 2 here.
+            ("café", "cafe", 1),
+            ("abcdef", "uvwxyz", 6),
+            ("aaa", "aa", 1),
+        ];
+        for &(a, b, expected) in cases {
+            assert_eq!(edit_distance(a, b), expected, "edit_distance({a:?}, {b:?})");
+            assert_eq!(edit_distance(b, a), expected, "reversed ({b:?}, {a:?})");
+        }
+    }
+
+    #[test]
+    fn fuzzy_token_budget_follows_d1_char_rule() {
+        // §3.2/D1: empty -> 0, 1..=4 chars -> 1, >=5 chars -> 2.
+        assert_eq!(fuzzy_token_budget(""), 0);
+        assert_eq!(fuzzy_token_budget("a"), 1);
+        assert_eq!(fuzzy_token_budget("abcd"), 1);
+        assert_eq!(fuzzy_token_budget("abcde"), 2);
+        assert_eq!(fuzzy_token_budget("transcript"), 2);
+        // Char counts, not bytes: "café" is 4 chars (5 bytes) -> 1.
+        assert_eq!(fuzzy_token_budget("café"), 1);
+        assert_eq!(fuzzy_token_budget("ééééé"), 2);
+    }
+
+    #[test]
+    fn fuzzy_token_match_vectors() {
+        // §6.2 vectors († rows encode the D1 budget and differ from web).
+        let cases: &[(&str, &[&str], Option<(std::ops::Range<usize>, usize)>)] = &[
+            ("transcrpt", &["the", "transcript", "editor"], Some((1..2, 1))),
+            ("transcript", &["the", "transcript", "editor"], Some((1..2, 0))),
+            ("tran", &["transcript"], Some((0..1, 0))),
+            ("word", &["ward", "work", "wore"], Some((0..1, 1))),
+            ("wrld", &["world"], Some((0..1, 1))),
+            ("time", &["tame"], Some((0..1, 1))),
+            ("book", &["back"], None),
+            ("cat", &["bat"], Some((0..1, 1))),
+            ("tho", &["the"], Some((0..1, 1))),
+            ("teh", &["the"], None),
+            ("editr", &["editor"], Some((0..1, 1))),
+            ("world", &["ourld"], Some((0..1, 2))),
+            ("transcript", &["trenscrpt"], Some((0..1, 2))),
+            ("hello", &["hallo"], Some((0..1, 1))),
+            ("zzz", &["the"], None),
+            ("transcrpt", &[], None),
+            ("", &["the"], None),
+        ];
+        for (query, cue_tokens, expected) in cases {
+            assert_eq!(
+                fuzzy_token_match(query, &toks(cue_tokens)),
+                *expected,
+                "query {query:?} over {cue_tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_phrase_match_vectors() {
+        // §6.3 vectors.
+        let cases: &[(&[&str], &[&str], Option<(std::ops::Range<usize>, usize)>)] = &[
+            (
+                &["transcrpt", "editr"],
+                &["the", "transcript", "editor", "show"],
+                Some((1..3, 2)),
+            ),
+            (
+                &["transcrpt", "editr"],
+                &["transcript", "show", "editor"],
+                None,
+            ),
+            (&["hello", "wrld"], &["hello", "world"], Some((0..2, 1))),
+            (&["hello", "world"], &["hello", "world"], Some((0..2, 0))),
+            (&["transcrpt", "zzzzzz"], &["transcript", "editor"], None),
+            (&["cat", "dog"], &["bat", "dog", "cat", "bog"], Some((0..2, 1))),
+            (&[], &["the"], None),
+            (&["a", "b", "c"], &["a", "b"], None),
+        ];
+        for (query, cue_tokens, expected) in cases {
+            assert_eq!(
+                fuzzy_phrase_match(&toks(query), &toks(cue_tokens)),
+                *expected,
+                "query {query:?} over {cue_tokens:?}"
+            );
+        }
+        // Single-token input defers to fuzzy_token_match scoring:
+        // substring counts as score 0 (§4).
+        assert_eq!(
+            fuzzy_phrase_match(&toks(&["tran"]), &toks(&["transcript"])),
+            Some((0..1, 0))
+        );
+    }
+
+    #[test]
+    fn fuzzy_search_enumerates_every_occurrence_and_is_superset_of_exact() {
+        // D3: occurrence-complete enumeration, not best-per-cue.
+        let cues = vec![TranscriptCueView::new(
+            "r",
+            0.0,
+            3.0,
+            "transcript editor transcript",
+            None,
+            vec![
+                view_word("transcript", 0.0, 1.0),
+                view_word("editor", 1.0, 2.0),
+                view_word("transcript", 2.0, 3.0),
+            ],
+        )];
+        let typo_hits = vec![tms(0, 0, 1, 1), tms(0, 2, 3, 1)];
+        assert_eq!(
+            search_transcript_words_fuzzy_filtered(&cues, "transcrpt", None, true),
+            typo_hits
+        );
+        assert_eq!(
+            search_transcript_words_fuzzy(&cues, "transcrpt", None),
+            typo_hits
+        );
+        // Exact entry points find nothing for the typo (regression lock).
+        assert!(search_transcript_words(&cues, "transcrpt").is_empty());
+        assert!(search_transcript_words_filtered(&cues, "transcrpt", None).is_empty());
+
+        // Monotonic superset at occurrence level for exact queries:
+        // every exact range reappears under fuzzy-on, at score 0.
+        for query in ["transcript", "transcript editor", "editor"] {
+            let exact = search_transcript_words_filtered(&cues, query, None);
+            let fuzzy = search_transcript_words_fuzzy_filtered(&cues, query, None, true);
+            assert!(!exact.is_empty(), "query {query:?}");
+            for hit in &exact {
+                assert!(
+                    fuzzy.iter().any(|fuzzy_hit| {
+                        fuzzy_hit.cue_index == hit.cue_index
+                            && fuzzy_hit.word_range == hit.word_range
+                            && fuzzy_hit.score == 0
+                    }),
+                    "query {query:?}: exact hit {hit:?} missing from fuzzy {fuzzy:?}"
+                );
+            }
+        }
+
+        // Fuzzy phrase over the text-token fallback, scores summed.
+        let phrase_cues = vec![TranscriptCueView::new(
+            "p",
+            0.0,
+            4.0,
+            "the transcript editor show",
+            None,
+            vec![],
+        )];
+        assert_eq!(
+            search_transcript_words_fuzzy(&phrase_cues, "transcrpt editr", None),
+            vec![tms(0, 1, 3, 2)]
+        );
+    }
+
+    #[test]
+    fn fuzzy_search_is_within_cue_and_non_overlapping() {
+        // Panel-level §6.3 rows: a phrase split across cues never matches,
+        // and a hit advances past its window.
+        let split = vec![
+            TranscriptCueView::new("a", 0.0, 2.0, "hello transcript", None, vec![]),
+            TranscriptCueView::new("b", 2.0, 4.0, "editor show", None, vec![]),
+        ];
+        assert!(
+            search_transcript_words_fuzzy(&split, "transcrpt editr", None).is_empty()
+        );
+
+        let triples = vec![TranscriptCueView::new(
+            "t",
+            0.0,
+            3.0,
+            "aa aa aa",
+            None,
+            vec![
+                view_word("aa", 0.0, 1.0),
+                view_word("aa", 1.0, 2.0),
+                view_word("aa", 2.0, 3.0),
+            ],
+        )];
+        assert_eq!(
+            search_transcript_words_fuzzy(&triples, "aa aa", None),
+            vec![tm(0, 0, 2)]
+        );
+    }
+
+    #[test]
+    fn fuzzy_guardrails_query_token_cap_falls_back_to_exact() {
+        assert_eq!(MAX_FUZZY_QUERY_TOKENS, 8);
+        // 9 query tokens, each 1 edit from the cue's tokens: over the cap
+        // fuzzy is disabled entirely, so the typo query finds nothing —
+        // but the exact 9-token query still matches with fuzzy on or off.
+        let cue_text = "baaaa cbbbb dcccc edddd feeee gffff hgggg ihhhh jiiii";
+        let cues = vec![TranscriptCueView::new("c", 0.0, 9.0, cue_text, None, vec![])];
+        let typo_query = "aaaaa bbbbb ccccc ddddd eeeee fffff ggggg hhhhh iiiii";
+        assert!(
+            search_transcript_words_fuzzy_filtered(&cues, typo_query, None, true).is_empty()
+        );
+        assert_eq!(
+            search_transcript_words_fuzzy_filtered(&cues, cue_text, None, true),
+            vec![tm(0, 0, 9)]
+        );
+        assert_eq!(
+            search_transcript_words_fuzzy_filtered(&cues, cue_text, None, false),
+            vec![tm(0, 0, 9)]
+        );
+    }
+
+    #[test]
+    fn fuzzy_guardrail_cue_cap_keeps_exact_hits() {
+        assert_eq!(MAX_FUZZY_CUES_SCANNED, 10_000);
+        // §6.4 cue-cap row: the fuzzy-only hit sits in cue index 10,000
+        // (the 10001st cue), past the cap; the exact hit there is found.
+        let mut cues: Vec<TranscriptCueView> = (0..10_000)
+            .map(|index| {
+                TranscriptCueView::new(
+                    format!("filler-{index}"),
+                    index as f64,
+                    index as f64 + 1.0,
+                    "filler",
+                    None,
+                    vec![],
+                )
+            })
+            .collect();
+        cues.push(TranscriptCueView::new(
+            "last",
+            10_000.0,
+            10_001.0,
+            "transcript",
+            None,
+            vec![],
+        ));
+        assert_eq!(cues.len(), 10_001);
+        assert!(
+            search_transcript_words_fuzzy_filtered(&cues, "transcrpt", None, true).is_empty()
+        );
+        assert_eq!(
+            search_transcript_words_fuzzy_filtered(&cues, "transcript", None, true),
+            vec![tm(10_000, 0, 1)]
+        );
+        assert_eq!(
+            search_transcript_words_fuzzy_filtered(&cues, "transcript", None, false),
+            vec![tm(10_000, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn fuzzy_guardrail_long_tokens_never_fuzzy_match() {
+        assert_eq!(MAX_FUZZY_TOKEN_CHARS, 64);
+        // §6.4 long-token row: a 65-char token 1 edit away does not
+        // fuzzy-match, but exact/substring hits are unaffected.
+        let query = "a".repeat(65);
+        let variant = format!("b{}", "a".repeat(64));
+        assert_eq!(fuzzy_token_match(&query, &toks(&[&variant])), None);
+        assert_eq!(
+            fuzzy_token_match(&query, &toks(&[&query])),
+            Some((0..1, 0))
+        );
+
+        let typo_cue = vec![TranscriptCueView::new("t", 0.0, 1.0, variant.as_str(), None, vec![])];
+        assert!(search_transcript_words_fuzzy(&typo_cue, &query, None).is_empty());
+        let exact_cue = vec![TranscriptCueView::new("e", 0.0, 1.0, query.as_str(), None, vec![])];
+        assert_eq!(
+            search_transcript_words_fuzzy(&exact_cue, &query, None),
+            vec![tm(0, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn fuzzy_panel_toggle_speaker_gate_and_cache_invalidation() {
+        // §6.4 rows: default off, fuzzy on, speaker gate, toggle
+        // invalidation, direct assignment, empty/punctuation query.
+        let cues = vec![
+            TranscriptCueView::new(
+                "bob",
+                0.0,
+                1.0,
+                "transcript",
+                Some("Bob".to_string()),
+                vec![view_word("transcript", 0.0, 1.0)],
+            ),
+            TranscriptCueView::new(
+                "ann",
+                1.0,
+                2.0,
+                "transcript",
+                Some("Ann".to_string()),
+                vec![view_word("transcript", 1.0, 2.0)],
+            ),
+        ];
+        let mut state = TranscriptPanelState::new(cues);
+        assert!(!state.fuzzy);
+        assert!(!TranscriptPanelState::default().fuzzy);
+
+        // Fuzzy off (default): the typo query has no matches.
+        state.set_search_text("transcrpt");
+        assert!(state.search_matches().is_empty());
+
+        // Fuzzy on: both occurrences, score 1, cues visible via the union.
+        state.set_fuzzy(true);
+        assert!(state.fuzzy);
+        assert_eq!(
+            state.search_matches(),
+            vec![tms(0, 0, 1, 1), tms(1, 0, 1, 1)]
+        );
+        assert_eq!(state.visible_cue_indices(), vec![0, 1]);
+
+        // Speaker gate: `speaker:Bob` + typo finds only Bob's cue.
+        state.set_search_text("speaker:Bob transcrpt");
+        assert_eq!(state.search_matches(), vec![tms(0, 0, 1, 1)]);
+        assert_eq!(
+            search_transcript_words_fuzzy(&state.cues, "transcrpt", Some("Bob")),
+            vec![tms(0, 0, 1, 1)]
+        );
+
+        // Toggle invalidation: stepping onto a fuzzy hit, then
+        // `set_fuzzy(false)`, drops cursor and cache.
+        state.set_search_text("transcrpt");
+        assert_eq!(state.next_match(), Some(tms(0, 0, 1, 1)));
+        assert_eq!(state.match_cursor, Some(0));
+        assert!(state.cached_matches_fuzzy);
+        assert_eq!(state.cached_matches_query, "transcrpt");
+        state.set_fuzzy(false);
+        assert_eq!(state.match_cursor, None);
+        assert_eq!(state.current_match(), None);
+        assert!(state.cached_matches.is_empty());
+        assert!(!state.cached_matches_fuzzy);
+        assert!(state.search_matches().is_empty());
+
+        // Direct assignment (no setter): dispatch follows the field, and
+        // the cache key (query + fuzzy) resets a stale cursor on refresh.
+        state.fuzzy = true;
+        assert_eq!(
+            state.search_matches(),
+            vec![tms(0, 0, 1, 1), tms(1, 0, 1, 1)]
+        );
+        state.set_fuzzy(false);
+        state.set_search_text("transcript");
+        assert_eq!(state.next_match(), Some(tm(0, 0, 1)));
+        assert!(!state.cached_matches_fuzzy);
+        state.fuzzy = true;
+        assert_eq!(state.next_match(), Some(tms(0, 0, 1, 0)));
+        assert_eq!(state.match_cursor, Some(0));
+        assert!(state.cached_matches_fuzzy);
+
+        // Empty/punctuation query with fuzzy on: no tokens, no matches.
+        state.set_search_text(" !!! ");
+        assert!(state.search_matches().is_empty());
     }
 
     #[test]
@@ -5112,7 +5481,7 @@ mod tests {
             vec![Some("clip1"), Some("clip2"), Some("clip3")]
         );
         assert!(hits.iter().all(|hit| hit.cue_index == 1 && hit.cue_id == "c2"));
-        assert!(hits.iter().all(|hit| hit.word_range == 0..2));
+        assert!(hits.iter().all(|hit| hit.word_range == (0..2)));
         assert!(hits.iter().all(|hit| hit.speaker.as_deref() == Some("Bob")));
         assert_eq!(
             hits.iter()

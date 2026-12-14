@@ -1981,4 +1981,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn settings_window_smoke_renders_new_groups_without_input() {
+        // T1202 logical smoke (existing egui harness pattern, cf.
+        // about.rs/crop.rs): one headless frame with no input must
+        // render every group (Export/Voiceover/Window, including
+        // the DragValues, the format combo, the checkbox, and the
+        // display-only labels) and leave settings untouched —
+        // changed == false, so app.rs's wrapper would not save.
+        // Includes a stored "mov" export_format, which the combo
+        // displays as the current selection even though it is not
+        // an offered option (export_format_options is mp4/mkv only).
+        let ctx = egui::Context::default();
+        let mut settings = Settings {
+            export_format: "mov".to_string(),
+            last_export_dir: Some("/tmp/exports".to_string()),
+            last_open_dir: Some("/tmp/projects".to_string()),
+            voiceover_device: Some("USB Mic".to_string()),
+            ..Settings::default()
+        };
+        let before = settings.clone();
+        let mut open = true;
+        let mut changed = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            changed = render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                key.to_owned()
+            });
+        });
+        assert!(open, "rendering without a close click keeps window open");
+        assert!(!changed, "no input events must not change settings");
+        assert_eq!(settings, before);
+        assert_eq!(settings.export_format, "mov");
+    }
 }

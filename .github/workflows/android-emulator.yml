@@ -125,6 +125,13 @@ jobs:
           ls -lh apk
           # SHA256SUMS.txt lists bare filenames (generated inside android-artifacts/
           # in android.yml) covering both .apk and .aab, so verify from inside apk/.
+          # TODO(bundletool/AAB): the .aab downloaded above is never used by
+          # this workflow (only the .apk is installed in the emulator). It is
+          # kept for now because SHA256SUMS.txt covers both .apk and .aab, so
+          # dropping the .aab download alone would make `sha256sum -c` below
+          # fail on the missing .aab entry. Removing it cleanly requires
+          # filtering SHA256SUMS.txt to the .apk entry here, or verifying the
+          # bundle with bundletool instead.
           (cd apk && sha256sum -c SHA256SUMS.txt)
 
       - name: Enable KVM
@@ -139,6 +146,8 @@ jobs:
       # so variables/state persist within a single bash process.
       - name: Write emulator test script
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           cat > emulator-test.sh <<'EOS'
           set -euo pipefail
@@ -152,6 +161,34 @@ jobs:
           PID=$(adb shell pidof video.openeditor.android || true)
           echo "app pid: ${PID:-none}"
           test -n "$PID"
+          # versionCode floor assert (scheme A' in android.yml:
+          # MAJOR*1000000 + MINOR*1000 + PATCH*10 + (run_attempt-1)).
+          # The run_attempt that built this APK in android.yml is unknown
+          # here, but (run_attempt-1) >= 0, so the exact code is at least
+          # the base below (e.g. android-v2.0.3 -> >= 2000030; this also
+          # subsumes the >= 2000000 floor for 2.x tags). grep in the
+          # pipelines below is guarded with || true / an if condition so
+          # pipefail does not abort before the clearer parse error.
+          if ! printf '%s' "$TAG" | grep -Eq '^android-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag input '$TAG' is not android-vX.Y.Z; cannot compute expected versionCode base" >&2
+            exit 1
+          fi
+          VC_VERSION="${TAG#android-v}"
+          IFS='.' read -r VC_MAJOR VC_MINOR VC_PATCH <<< "$VC_VERSION"
+          # 10# forces base-10 (leading-zero components are not octal).
+          VC_BASE=$((10#$VC_MAJOR * 1000000 + 10#$VC_MINOR * 1000 + 10#$VC_PATCH * 10))
+          VC_DUMPSYS=$(adb shell dumpsys package video.openeditor.android | grep -m1 versionCode || true)
+          echo "dumpsys versionCode line: ${VC_DUMPSYS:-<none>}"
+          VC_ACTUAL=$(printf '%s' "$VC_DUMPSYS" | sed -n 's/.*versionCode=\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
+          if [ -z "$VC_ACTUAL" ]; then
+            echo "::error::could not parse versionCode from 'dumpsys package video.openeditor.android' output for tag $TAG" >&2
+            exit 1
+          fi
+          echo "versionCode actual=$VC_ACTUAL expected_base=$VC_BASE (tag $TAG; scheme A' actual >= base)"
+          if [ "$VC_ACTUAL" -lt "$VC_BASE" ]; then
+            echo "::error::versionCode $VC_ACTUAL is below expected base $VC_BASE for tag $TAG" >&2
+            exit 1
+          fi
           adb shell dumpsys window windows | grep -i -m2 -E "mCurrentFocus|mFocusedApp" || true
           adb exec-out screencap -p > launch.png
           echo "Offline launch phase: enabling airplane mode, then cold-starting the app"
@@ -406,8 +443,9 @@ jobs:
           echo "Sheet closed by BACK, app still running (pid $PID)"
           # BACK #2 on the bare editor: per useAndroidBackButton this should
           # force-save and navigate to recents (#/recent). Screenshot + dump
-          # are the evidence; the pid is logged only (the process may stay
-          # alive on recents, so neither death nor survival is asserted).
+          # are the evidence; the pid is asserted non-empty below (same
+          # pidof assert as the launch check: the app process must survive
+          # BACK on recents rather than exiting).
           echo "BACK phase: BACK on editor should save + navigate to recents"
           adb shell input keyevent 4
           sleep 5
@@ -417,12 +455,18 @@ jobs:
             grep -o 'text="[^"]*[Rr]ecent[^"]*"' window_dump_after_back2.xml | head -n 5 || true
           fi
           PID=$(adb shell pidof video.openeditor.android || true)
-          echo "app pid after second BACK: ${PID:-none} (logged only; process may stay on recents)"
+          echo "app pid after second BACK: ${PID:-none}"
+          test -n "$PID"
           test -s after-back2.png
           adb logcat -d -t 300 > logcat.txt || true
           ls -lh launch.png offline-launch.png editor-after-new-project.png export-sheet.png after-back.png after-back2.png logcat.txt offline-logcat.txt
           ls -lh window_dump*.xml 2>/dev/null || true
           EOS
+          # Bake the dispatch tag into the head of emulator-test.sh: the
+          # emulator runner executes that file in a fresh shell, so the
+          # step env above is not relied on inside the script.
+          { printf 'TAG=%q\n' "$TAG"; cat emulator-test.sh; } > emulator-test.sh.tmp
+          mv emulator-test.sh.tmp emulator-test.sh
 
       - name: Install and launch in emulator
         uses: reactivecircus/android-emulator-runner@v2
