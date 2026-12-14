@@ -621,10 +621,10 @@ pub fn render_voiceover_panel(
 
     // Buttons, enabled per state; collect clicks first so applying one
     // cannot change another button's enabled state within the frame.
-    let record_clicked;
-    let stop_clicked;
-    let cancel_clicked;
-    let reset_clicked;
+    let mut record_clicked = false;
+    let mut stop_clicked = false;
+    let mut cancel_clicked = false;
+    let mut reset_clicked = false;
     ui.horizontal(|ui| {
         record_clicked = ui
             .add_enabled(!recording, Button::new("Record"))
@@ -638,10 +638,13 @@ pub fn render_voiceover_panel(
             .clicked();
     });
 
+    // Snapshot the take destination/elapsed before mutating `state`.
+    let take_path = state.output_path.clone();
+    let elapsed_sec = state.state.recording_elapsed_sec();
     if stop_clicked {
-        match (&state.output_path, state.state.recording_elapsed_sec()) {
+        match (take_path, elapsed_sec) {
             (Some(path), Some(elapsed_sec)) if !path.as_os_str().is_empty() => {
-                state.stop(path.clone(), elapsed_sec);
+                state.stop(path, elapsed_sec);
             }
             _ => state.fail(CAPTURE_NOT_WIRED_ERROR),
         }

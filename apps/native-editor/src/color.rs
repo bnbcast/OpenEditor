@@ -4,8 +4,10 @@
 //! Source of truth (web / core): `FILTER_PRESETS` and
 //! `FILTER_CATEGORIES` in `packages/core/src/video/filter-presets.ts` —
 //! the five categories (`cinematic`, `vintage`, `mood`, `color`,
-//! `stylized`) and all 30 presets, in web order, with their web ids,
-//! names and descriptions kept verbatim in [`LOOK_PRESETS`].
+//! `stylized`) and all 30 presets, grouped by category in
+//! [`LOOK_PRESETS`] (web order within each category; the web list
+//! interleaves later additions), with their web ids, names and
+//! descriptions kept verbatim.
 //! (`packages/core/src/color/looks.ts` is the separate saved-user-looks
 //! library; the built-in looks shipped with the editor are the filter
 //! presets above.)
@@ -207,9 +209,10 @@ impl LookPreset {
 }
 
 /// The built-in look presets: all 30 `FILTER_PRESETS` entries from
-/// `packages/core/src/video/filter-presets.ts`, in web order, mapped to
-/// `EffectState` slider units (web `vignette`/`grain`/`sharpen`/`hue`
-/// effects dropped — see the module docs).
+/// `packages/core/src/video/filter-presets.ts`, grouped by category
+/// (web order within each category), mapped to `EffectState` slider
+/// units (web `vignette`/`grain`/`sharpen`/`hue` effects dropped — see
+/// the module docs).
 pub const LOOK_PRESETS: &[LookPreset] = &[
     // --- cinematic -------------------------------------------------------
     LookPreset {
@@ -606,6 +609,13 @@ pub fn render_color_panel(ui: &mut Ui, state: &mut EffectState) {
     ui.heading("Color Grading");
     ui.separator();
 
+    // The currently applied preset (for button highlighting), resolved
+    // before the grids so no borrow of `state` is held across them.
+    let active_id: Option<&'static str> = LOOK_PRESETS
+        .iter()
+        .find(|preset| preset.matches_state(state))
+        .map(|preset| preset.id);
+
     let mut clicked: Option<&'static LookPreset> = None;
     for category in LookCategory::ALL.iter().copied() {
         let presets = presets_by_category(category);
@@ -614,13 +624,20 @@ pub fn render_color_panel(ui: &mut Ui, state: &mut EffectState) {
             category.label(),
             count_for_category(category)
         ));
-        Grid::new(format!("look_presets_{}", category.as_str()))
+        let grid_id = match category {
+            LookCategory::Cinematic => "look_presets_cinematic",
+            LookCategory::Vintage => "look_presets_vintage",
+            LookCategory::Mood => "look_presets_mood",
+            LookCategory::Color => "look_presets_color",
+            LookCategory::Stylized => "look_presets_stylized",
+        };
+        Grid::new(grid_id)
             .num_columns(PRESETS_PER_ROW)
             .spacing([6.0, 6.0])
             .show(ui, |ui| {
                 for (index, preset) in presets.iter().enumerate() {
                     if ui
-                        .selectable_label(preset.matches_state(state), preset.name)
+                        .selectable_label(active_id == Some(preset.id), preset.name)
                         .on_hover_text(preset.description)
                         .clicked()
                         && clicked.is_none()
@@ -669,7 +686,8 @@ mod tests {
     #[test]
     fn preset_list_matches_web_filter_presets_count_names_and_order() {
         // (id, name, category) from FILTER_PRESETS in
-        // packages/core/src/video/filter-presets.ts, in web order.
+        // packages/core/src/video/filter-presets.ts, grouped by
+        // category (web order within each category).
         let expected: [(&str, &str, LookCategory); 30] = [
             ("cinematic-teal-orange", "Teal & Orange", LookCategory::Cinematic),
             ("cinematic-noir", "Film Noir", LookCategory::Cinematic),
@@ -826,7 +844,10 @@ mod tests {
         // Film Noir: web eq saturation=0, contrast=1.4, brightness=-0.05.
         let mut state = dirty_state();
         apply_preset(&mut state, preset("cinematic-noir"));
-        assert_eq!((state.brightness, state.contrast, state.saturation), (-5.0, 40.0, -100.0));
+        assert_eq!(
+            (state.brightness, state.contrast, state.saturation),
+            (-5.0, 40.0, -100.0)
+        );
 
         // Free-fn and method forms agree, and match to_effect_state().
         let mut via_method = dirty_state();
@@ -849,7 +870,10 @@ mod tests {
 
         // Dreamscape carries the strongest blur in the list.
         assert!(apply_preset_by_id(&mut state, "stylized-dreamscape"));
-        assert_eq!((state.brightness, state.contrast, state.saturation, state.blur_px), (18.0, -10.0, 15.0, 2.5));
+        assert_eq!(
+            (state.brightness, state.contrast, state.saturation, state.blur_px),
+            (18.0, -10.0, 15.0, 2.5)
+        );
 
         // Applying replaces wholesale: a blur-less preset clears the blur.
         assert!(apply_preset_by_id(&mut state, "color-vibrant"));
@@ -873,8 +897,14 @@ mod tests {
             ("cinematic-teal-orange", "eq=contrast=1.15:saturation=1.1"),
             ("cinematic-noir", "eq=brightness=-0.05:contrast=1.4:saturation=0"),
             ("vintage-vhs", "eq=contrast=1.15:saturation=0.8,gblur=sigma=0.5"),
-            ("stylized-soft-glow", "eq=brightness=0.15:contrast=0.85:saturation=0.9,gblur=sigma=1.5"),
-            ("stylized-dreamscape", "eq=brightness=0.18:contrast=0.9:saturation=1.15,gblur=sigma=2.5"),
+            (
+                "stylized-soft-glow",
+                "eq=brightness=0.15:contrast=0.85:saturation=0.9,gblur=sigma=1.5",
+            ),
+            (
+                "stylized-dreamscape",
+                "eq=brightness=0.18:contrast=0.9:saturation=1.15,gblur=sigma=2.5",
+            ),
         ];
         for (id, expected_filter) in cases {
             let state = preset(id).to_effect_state();

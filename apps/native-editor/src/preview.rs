@@ -19,7 +19,9 @@
 //! full `width * height * 4` bytes on stdout (extra bytes truncated), and
 //! surface a collapsed ffmpeg-stderr tail on failure. Deliberate minimal
 //! divergences: seek directly by time (`-ss` before `-i`) instead of by
-//! frame index, a plain `scale=<probe w>:<probe h>` filter (no rotation or
+//! frame index, a plain `scale=<probe w>:<probe h>` filter, optionally
+//! preceded by a `crop=...` filter built from [`crate::crop::CropRect`]
+//! (see [`crop_filter_string`]; no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Playback is a
 //! slideshow paced by ffmpeg spawns, not a decode stream.
@@ -53,6 +55,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::Duration;
+
+use crate::crop::CropRect;
 
 // ---------------------------------------------------------------------------
 // Transport state
@@ -245,10 +249,49 @@ pub fn ffmpeg_path() -> PathBuf {
     PathBuf::from("ffmpeg")
 }
 
+/// ffmpeg `crop` filter for `crop`, or `None` when there is nothing to
+/// crop (no rect, or a full-frame/identity rect after sanitising).
+/// Pure. The expression keeps ffmpeg's `iw`/`ih` (input size) symbols so
+/// it resolves against the decoded frame, whatever size was probed:
+/// `crop=iw*(1-l-r):ih*(1-t-b):iw*l:ih*t` for per-edge shaves
+/// `l`/`t`/`r`/`b`, taken from the sanitised rect
+/// ([`CropRect::sanitized`]) — so non-finite edges fall back to `0.0` and
+/// over-full edge pairs are scaled back to leave a visible sliver instead
+/// of producing a non-positive crop size.
+pub fn crop_filter_string(crop: Option<&CropRect>) -> Option<String> {
+    let crop = crop?.sanitized();
+    if crop == CropRect::default() {
+        return None;
+    }
+    Some(format!(
+        "crop=iw*(1-{left}-{right}):ih*(1-{top}-{bottom}):iw*{left}:ih*{top}",
+        left = crop.left,
+        right = crop.right,
+        top = crop.top,
+        bottom = crop.bottom,
+    ))
+}
+
 /// argv for a one-frame raw-RGBA grab at `time_sec` (negative/non-finite
 /// times clamp to 0). Input seeking (`-ss` before `-i`) keeps the spawn
 /// fast; ffmpeg decodes-and-discards to the requested time.
-pub fn build_frame_args(path: &Path, time_sec: f64, width: u32, height: u32) -> Vec<String> {
+///
+/// When `crop` yields a filter (see [`crop_filter_string`]), it is
+/// inserted in the `-vf` chain immediately before `scale=...`, so it
+/// operates on the decoded (input-sized) frame and the cropped region
+/// is then scaled to `width`x`height`. A `None`/full-frame crop leaves
+/// the chain as a plain `scale=...`.
+pub fn build_frame_args(
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+) -> Vec<String> {
+    let vf = match crop_filter_string(crop) {
+        Some(filter) => format!("{filter},scale={width}:{height}"),
+        None => format!("scale={width}:{height}"),
+    };
     vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -264,7 +307,7 @@ pub fn build_frame_args(path: &Path, time_sec: f64, width: u32, height: u32) -> 
         "-sn".to_string(),
         "-dn".to_string(),
         "-vf".to_string(),
-        format!("scale={width}:{height}"),
+        vf,
         "-pix_fmt".to_string(),
         "rgba".to_string(),
         "-frames:v".to_string(),
@@ -352,12 +395,26 @@ pub fn grab_frame_rgba_with(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
+    grab_frame_rgba_with_crop(ffmpeg, path, time_sec, width, height, None)
+}
+
+/// Like [`grab_frame_rgba_with`], but applying `crop` (see
+/// [`crop_filter_string`]) to the decoded frame before it is scaled to
+/// `width`x`height`. Blocking: call on a worker thread.
+pub fn grab_frame_rgba_with_crop(
+    ffmpeg: &Path,
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+) -> Result<Vec<u8>, String> {
     let expected = expected_rgba_bytes(width, height)
         .ok_or_else(|| format!("invalid frame dimensions {width}x{height}"))?;
     if !time_sec.is_finite() {
         return Err(format!("frame time must be finite, got {time_sec}"));
     }
-    let args = build_frame_args(path, time_sec, width, height);
+    let args = build_frame_args(path, time_sec, width, height, crop);
     let output = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
@@ -402,7 +459,19 @@ pub fn grab_frame(
     width: u32,
     height: u32,
 ) -> Result<ColorImage, String> {
-    let rgba = grab_frame_rgba_with(&ffmpeg_path(), path, time_sec, width, height)?;
+    grab_frame_with_crop(path, time_sec, width, height, None)
+}
+
+/// Like [`grab_frame`], but applying `crop` (see [`crop_filter_string`])
+/// to the decoded frame before it is scaled to `width`x`height`.
+pub fn grab_frame_with_crop(
+    path: &Path,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    crop: Option<&CropRect>,
+) -> Result<ColorImage, String> {
+    let rgba = grab_frame_rgba_with_crop(&ffmpeg_path(), path, time_sec, width, height, crop)?;
     rgba_to_color_image(&rgba, width, height)
 }
 
@@ -898,7 +967,7 @@ mod tests {
 
     #[test]
     fn frame_args_seek_and_rawvideo_pipe() {
-        let args = build_frame_args(Path::new("in.mov"), 1.5, 1280, 720);
+        let args = build_frame_args(Path::new("in.mov"), 1.5, 1280, 720, None);
         let j = args.join(" ");
         assert!(j.contains("-ss 1.500000 -i in.mov"), "{j}");
         assert!(j.contains("-map 0:v:0 -an -sn -dn"), "{j}");
@@ -912,9 +981,101 @@ mod tests {
     #[test]
     fn frame_args_clamp_bad_times_to_zero() {
         for t in [-5.0, f64::NAN, f64::INFINITY] {
-            let args = build_frame_args(Path::new("in.mov"), t, 640, 360);
+            let args = build_frame_args(Path::new("in.mov"), t, 640, 360, None);
             assert!(args.join(" ").contains("-ss 0.000000"), "{t}");
         }
+    }
+
+    // --- crop filter (T604) -------------------------------------------------
+
+    #[test]
+    fn crop_filter_string_full_frame_is_none() {
+        assert_eq!(crop_filter_string(None), None);
+        assert_eq!(crop_filter_string(Some(&CropRect::default())), None);
+        let zero = CropRect {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        assert_eq!(crop_filter_string(Some(&zero)), None);
+    }
+
+    #[test]
+    fn crop_filter_string_uses_input_size_expression() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        assert_eq!(
+            crop_filter_string(Some(&crop)).as_deref(),
+            Some("crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2")
+        );
+    }
+
+    #[test]
+    fn crop_filter_string_keeps_zero_edges_and_sanitizes() {
+        let left_only = CropRect::new(0.25, 0.0, 0.0, 0.0);
+        assert_eq!(
+            crop_filter_string(Some(&left_only)).as_deref(),
+            Some("crop=iw*(1-0.25-0):ih*(1-0-0):iw*0.25:ih*0")
+        );
+        // Sanitising: non-finite / negative edges collapse to identity.
+        let bad = CropRect {
+            left: f32::NAN,
+            top: -1.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        assert_eq!(crop_filter_string(Some(&bad)), None);
+        // ... and an over-range edge clamps to the 0.9 maximum.
+        let clamped = CropRect::new(2.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            crop_filter_string(Some(&clamped)).as_deref(),
+            Some("crop=iw*(1-0.9-0):ih*(1-0-0):iw*0.9:ih*0")
+        );
+    }
+
+    #[test]
+    fn frame_args_insert_crop_before_scale() {
+        let crop = CropRect::new(0.1, 0.2, 0.3, 0.05);
+        let args = build_frame_args(Path::new("in.mov"), 1.5, 1280, 720, Some(&crop));
+        let j = args.join(" ");
+        assert!(
+            j.contains(
+                "-vf crop=iw*(1-0.1-0.3):ih*(1-0.2-0.05):iw*0.1:ih*0.2,scale=1280:720 \
+                 -pix_fmt rgba"
+            ),
+            "{j}"
+        );
+        let vf = args.iter().position(|a| a == "-vf").unwrap();
+        let chain = &args[vf + 1];
+        assert!(
+            chain.find("crop=").unwrap() < chain.find("scale=").unwrap(),
+            "{chain}"
+        );
+    }
+
+    #[test]
+    fn frame_args_full_frame_crop_omits_crop_filter() {
+        let full = CropRect::default();
+        for crop in [None, Some(&full)] {
+            let args = build_frame_args(Path::new("in.mov"), 0.0, 640, 360, crop);
+            let vf = args.iter().position(|a| a == "-vf").unwrap();
+            assert_eq!(args[vf + 1], "scale=640:360", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn grab_with_crop_missing_ffmpeg_is_an_error_not_a_panic() {
+        let crop = CropRect::new(0.1, 0.1, 0.1, 0.1);
+        let err = grab_frame_rgba_with_crop(
+            Path::new("openreel-no-such-ffmpeg-binary-xyz"),
+            Path::new("in.mov"),
+            0.0,
+            4,
+            4,
+            Some(&crop),
+        )
+        .expect_err("spawn must fail");
+        assert!(err.contains("could not run ffmpeg"), "{err}");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Timeline widget prototype (T501, editing tools T524, waveform
-//! strips T535): ruler with ticks/timecodes, track rows of coloured
+//! strips T535, keyframe diamonds T602): ruler with ticks/timecodes,
+//! track rows of coloured
 //! clips, a playhead, click-to-seek, click-to-select, horizontal
 //! drag-to-move with simple snapping, edge-drag trim, and
 //! split/delete/duplicate editing, inside a horizontal
@@ -11,11 +12,16 @@
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
-//! [`duplicate_selected`],
+//! [`duplicate_selected`], [`linked_indices`],
 //! [`ripple_delete_at`], [`ripple_delete_selected`],
-//! [`format_timecode`], [`choose_tick_step_sec`],
-//! [`peaks_for_clip_range`], [`peak_bar_rects`]) that are unit-tested
-//! without a `Context`.
+//! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
+//! [`find_clips`]/[`FindState`],
+//! [`format_timecode`], [`choose_tick_step_sec`], [`marker_x`],
+//! [`marker_x_positions`], [`marker_hover_text`],
+//! [`peaks_for_clip_range`], [`peak_bar_rects`],
+//! [`keyframe_diamond_points`],
+//! [`TimelineClip::effective_end`]/[`TimelineClip::speed_badge`])
+//! that are unit-tested without a `Context`.
 //!
 //! # Coordination with the T498 scaffold
 //!
@@ -55,7 +61,10 @@
 //! cannot be applied to a slice: use [`timeline_ui_vec`], which takes
 //! `&mut Vec<TimelineClip>`, applies moves/trims live, and applies any
 //! requested split/delete/duplicate through the pure helpers, reporting
-//! the affected index in the outcome. The slice/readonly variants still
+//! the affected index in the outcome. Linked selection (T615): clips
+//! sharing a non-empty [`TimelineClip::group_id`] select together when
+//! [`TimelineState::linked_selection`] is on (the default) — see
+//! [`linked_indices`]. The slice/readonly variants still
 //! detect the editing keys and report them as
 //! `delete_requested`/`duplicate_requested`/`split_requested` for the
 //! caller to apply with [`delete_selected`]/[`duplicate_selected`]/
@@ -67,6 +76,11 @@
 //!   (`px_per_sec >= 10`), major ticks + `MM:SS`/`HH:MM:SS` labels at an
 //!   adaptive step ([`choose_tick_step_sec`]) so labels stay readable
 //!   when zoomed out. Clicking or dragging on the ruler seeks.
+//!   Markers (T601) in [`TimelineState::markers`] paint as diamonds
+//!   on the ruler at their times ([`marker_x`]); hovering a
+//!   diamond's ruler column shows its label ([`marker_hover_text`])
+//!   via the hover response. Markers past the painted timeline end
+//!   are skipped.
 //! - Clips are painted per track row (`clip.track`, rows derived from
 //!   the slice, at least one row). Clicking selects (white outline);
 //!   dragging the body moves horizontally only (no track change, no
@@ -77,16 +91,42 @@
 //!   selection, `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits
 //!   at the playhead, each only while the timeline canvas is hovered or
 //!   focused and no text field wants keyboard input.
+//! - Linked selection (T615): when [`TimelineState::linked_selection`]
+//!   is on (the default), every clip sharing the selected clip's
+//!   non-empty `group_id` (see [`TimelineClip::with_group_id`]) is
+//!   highlighted alongside it, across tracks ([`linked_indices`]).
+//!   Drags/trims and the delete/duplicate keys still act on the single
+//!   primary selected clip; callers wanting multi-clip edits apply
+//!   [`TimelineState::linked_indices`] themselves.
 //! - A clip with `peaks: Some(..)` (see `TimelineClip::peaks`) also
 //!   paints a waveform strip: dark mini-bars of the precomputed peaks
 //!   stretched across the clip rect, on top of the clip fill and under
 //!   the label/selection outline. This is an approximation — peaks are
 //!   computed once for the whole clip, so trims/scrolling do not crop
 //!   them (see [`peaks_for_clip_range`]).
-//! - Snapping is intentionally simple: while dragging, the clip's start
-//!   edge snaps to time 0, to the playhead, or to the end of the
+//! - A clip with a non-empty `keyframe_secs` (see
+//!   `TimelineClip::with_keyframes`) also paints a small diamond per
+//!   keyframe along the bottom edge of the clip rect (T602, see
+//!   [`keyframe_diamond_points`]), on top of the fill/waveform/outline.
+//!   Times are clip-local seconds (`0.0` = clip start); non-finite or
+//!   out-of-range times paint nothing, and during a trim preview the
+//!   diamonds stretch with the painted rect like the peaks above.
+//! - A clip whose `speed_rate` is not `1.0` (see
+//!   [`TimelineClip::with_speed_rate`]) paints a `×2.0`-style badge
+//!   after its label ([`TimelineClip::display_label`]); the rate is
+//!   clamped to `0.1..=4.0` by `crate::speed::clamp_rate`.
+//!   [`TimelineClip::effective_end`] is the rate-aware end-time math
+//!   (`start + duration / rate`, as in `crate::speed`), used by
+//!   [`effective_duration_sec`] for the total length; painting and
+//!   trim/split duration math still use the raw `duration_sec` span
+//!   (prototype limitation, as with peaks above).
+//! - Snapping is intentionally simple: while dragging (and
+//!   [`TimelineState::snap_enabled`] is on, the default), the clip's
+//!   start edge snaps to time 0, to the playhead, or to the end of the
 //!   timeline, and its end edge snaps to the playhead, within
-//!   [`SNAP_THRESHOLD_PX`] worth of seconds ([`snap_start_sec`]).
+//!   [`SNAP_THRESHOLD_PX`] worth of seconds ([`snap_start_sec`]). With
+//!   snapping disabled the drag passes a zero threshold, so only
+//!   clamping applies.
 //! - Horizontal scrolling is the [`egui::ScrollArea`]; there is no
 //!   vertical scrolling and no follow-playhead behaviour. Content width
 //!   is `effective_duration * px_per_sec`, but at least the viewport
@@ -98,6 +138,10 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui,
     Vec2,
 };
+
+use std::collections::BTreeMap;
+
+use crate::mixer::TrackMixerState;
 
 /// Default zoom: pixels per second of timeline time.
 pub const DEFAULT_PX_PER_SEC: f32 = 80.0;
@@ -119,12 +163,30 @@ pub const TRIM_EDGE_PX: f32 = 6.0;
 /// shorter than this keep their current duration as the floor, so a
 /// trim never shrinks them further (see [`trim_left_start_sec`]).
 pub const MIN_CLIP_DURATION_SEC: f32 = 0.1;
+/// Width of the left track-header gutter, in points. The gutter holds
+/// one header per track row (name + M/S/Lock/Eye mini buttons, see
+/// [`track_header_button_rect`]); the ruler/track area to its right
+/// starts at time zero. Inside the horizontal scroll area, so it
+/// scrolls with the content like everything else in this prototype.
+/// The ruler's left strip above the gutter is the header corner.
+pub const TRACK_HEADER_WIDTH: f32 = 176.0;
+/// Height of one track-header mini button (M/S/Lock/Eye), in points.
+pub const TRACK_HEADER_BUTTON_HEIGHT: f32 = 18.0;
+/// Horizontal padding at both edges of a track header, in points.
+const TRACK_HEADER_PADDING_PX: f32 = 6.0;
+/// Gap between adjacent track-header mini buttons, in points.
+const TRACK_HEADER_BUTTON_GAP_PX: f32 = 4.0;
+/// Padding below the track-header mini-button row, in points.
+const TRACK_HEADER_BUTTON_BOTTOM_PAD_PX: f32 = 4.0;
 
 /// Hard cap on painted ruler ticks, so a huge duration at high zoom
 /// cannot turn into an unbounded loop.
 const MAX_TICKS: usize = 10_000;
 /// Minimum on-screen spacing targeted between labelled ruler ticks.
 const MIN_LABEL_SPACING_PX: f32 = 48.0;
+/// Tolerance for treating a sanitized `speed_rate` as normal (`1.0`)
+/// speed in [`TimelineClip::speed_badge`].
+const SPEED_RATE_EPSILON: f32 = 1e-6;
 
 // ---------------------------------------------------------------------------
 // Clip model
@@ -135,8 +197,12 @@ const MIN_LABEL_SPACING_PX: f32 = 48.0;
 /// Times are `f32` seconds (see the module docs for the `f64` transport
 /// boundary). [`TimelineClip::new`] sanitizes: a non-finite or negative
 /// `start_sec` becomes `0.0`, a non-finite or negative `duration_sec`
-/// becomes `0.0`, and `peaks` starts as `None` (attach peaks with
-/// [`TimelineClip::with_peaks`]).
+/// becomes `0.0`, and `peaks`/`group_id` start as `None` (attach peaks
+/// with [`TimelineClip::with_peaks`], a link group with
+/// [`TimelineClip::with_group_id`]); `keyframe_secs` starts empty
+/// (attach keyframe times with [`TimelineClip::with_keyframes`]);
+/// `speed_rate` starts at `1.0`
+/// (normal speed — attach a rate with [`TimelineClip::with_speed_rate`]).
 ///
 /// This is a UI-side value type: it derives neither `Serialize` nor
 /// `Deserialize` (unlike the project model in `model.rs`), so the
@@ -164,6 +230,41 @@ pub struct TimelineClip {
     /// (non-finite values paint as silence), so out-of-range input is
     /// stored verbatim but never overflows the clip rect.
     pub peaks: Option<Vec<f32>>,
+    /// Keyframe times for this clip, in **clip-local** seconds
+    /// (`0.0` is the clip's first instant, `duration_sec` its end —
+    /// the time base of `crate::keyframes` views and of model
+    /// keyframes once the caller has subtracted the clip start at
+    /// the panel boundary). Empty (the [`TimelineClip::new`]
+    /// default, attach times with [`TimelineClip::with_keyframes`])
+    /// paints a plain clip; each finite time in
+    /// `0.0..=duration_sec` paints one small diamond along the
+    /// bottom edge of the clip rect (see
+    /// [`keyframe_diamond_points`]). Times are stored verbatim
+    /// (unsorted, duplicates kept); non-finite or out-of-range
+    /// times are stored as-is but paint nothing.
+    pub keyframe_secs: Vec<f32>,
+    /// Link-group id for linked selection (T615): clips sharing the
+    /// same non-empty `group_id` select together across tracks when
+    /// [`TimelineState::linked_selection`] is on (see
+    /// [`linked_indices`]). `None` (the [`TimelineClip::new`] default)
+    /// means ungrouped — ungrouped clips never link to each other, and
+    /// an empty id (only reachable by direct assignment; the
+    /// [`TimelineClip::with_group_id`] builder stores it as `None`)
+    /// likewise selects only itself.
+    pub group_id: Option<String>,
+    /// Playback rate multiplier (`1.0` = normal speed; above `1.0`
+    /// plays faster, below plays slower). The
+    /// [`TimelineClip::new`] default is `1.0`; set it with the
+    /// [`TimelineClip::with_speed_rate`] builder, which clamps via
+    /// [`sanitize_speed_rate`] (reusing `crate::speed::clamp_rate`:
+    /// `0.1..=4.0`, non-finite falls back to `1.0`). A rate assigned
+    /// directly to this pub field is clamped on the fly by the
+    /// getters ([`TimelineClip::sanitized_speed_rate`],
+    /// [`TimelineClip::effective_end`], [`TimelineClip::speed_badge`]),
+    /// never mutating the clip. Rates other than `1.0` paint a
+    /// `×2.0`-style badge after the label (see
+    /// [`TimelineClip::display_label`]).
+    pub speed_rate: f32,
 }
 
 impl TimelineClip {
@@ -181,6 +282,9 @@ impl TimelineClip {
             label: label.into(),
             color,
             peaks: None,
+            keyframe_secs: Vec::new(),
+            group_id: None,
+            speed_rate: 1.0,
         }
     }
 
@@ -197,14 +301,129 @@ impl TimelineClip {
         self
     }
 
-    /// End time on the timeline (`start_sec + duration_sec`).
+    /// Attach keyframe times (see the `keyframe_secs` field:
+    /// clip-local seconds) and return the clip, for chaining off
+    /// [`Self::new`]:
+    /// `TimelineClip::new(..).with_keyframes(vec![0.0, 1.5])`.
+    /// The signature of [`Self::new`] is unchanged, so existing
+    /// callers keep compiling and simply get `keyframe_secs: vec![]`
+    /// (no diamonds painted). Times are stored verbatim — unsorted,
+    /// duplicates and out-of-range values included; painting (see
+    /// [`keyframe_diamond_points`]) skips anything non-finite or
+    /// outside `0.0..=duration_sec`.
+    pub fn with_keyframes(mut self, keyframe_secs: Vec<f32>) -> Self {
+        self.keyframe_secs = keyframe_secs;
+        self
+    }
+
+    /// Alias for [`Self::with_keyframes`], named after the field:
+    /// `TimelineClip::new(..).with_keyframe_secs(vec![0.0, 1.5])`.
+    pub fn with_keyframe_secs(self, keyframe_secs: Vec<f32>) -> Self {
+        self.with_keyframes(keyframe_secs)
+    }
+
+    /// Attach a link-group id (see the `group_id` field) and return the
+    /// clip, for chaining off [`Self::new`]:
+    /// `TimelineClip::new(..).with_group_id("av-1")`. The signature of
+    /// [`Self::new`] is unchanged, so existing callers simply get
+    /// `group_id: None`. An empty id stores `None` (ungrouped) so `""`
+    /// can never link clips together; any other id is stored verbatim.
+    pub fn with_group_id(mut self, group_id: impl Into<String>) -> Self {
+        let group_id = group_id.into();
+        self.group_id = if group_id.is_empty() {
+            None
+        } else {
+            Some(group_id)
+        };
+        self
+    }
+
+    /// Set the playback rate (see the `speed_rate` field) and return
+    /// the clip, for chaining off [`Self::new`]:
+    /// `TimelineClip::new(..).with_speed_rate(2.0)`. The signature of
+    /// [`Self::new`] is unchanged, so existing callers simply get
+    /// `speed_rate: 1.0` (normal speed, no badge). The rate is clamped
+    /// via [`sanitize_speed_rate`] (reusing
+    /// `crate::speed::clamp_rate`: `0.1..=4.0`, non-finite -> `1.0`).
+    pub fn with_speed_rate(mut self, speed_rate: f32) -> Self {
+        self.speed_rate = sanitize_speed_rate(speed_rate);
+        self
+    }
+
+    /// End time on the timeline (`start_sec + duration_sec`), ignoring
+    /// [`Self::speed_rate`] (see [`Self::effective_end`] for the
+    /// rate-aware end).
     pub fn end_sec(&self) -> f32 {
         self.start_sec + self.duration_sec
+    }
+
+    /// Rate-aware end time on the timeline:
+    /// `start_sec + duration_sec / clamped_rate`, using the same
+    /// source/rate math as `crate::speed::effective_duration` (the
+    /// rate is clamped on the fly via [`sanitize_speed_rate`], so an
+    /// unsanitised `speed_rate` of `100.0` behaves as `4.0×`).
+    /// E.g. a 4s clip starting at 2s ends at 4s at `2.0×` and at 10s
+    /// at `0.5×`. At `1.0×` (including a non-finite rate) this equals
+    /// [`Self::end_sec`]. A negative/non-finite start or duration
+    /// counts as `0.0` (as in [`sanitize_non_negative`]).
+    ///
+    /// Prototype limitation: painting and trim/split math still work
+    /// in the raw `duration_sec` span; this helper (and
+    /// [`effective_duration_sec`], which uses it for the total
+    /// length) is the rate-aware math for callers laying sped clips
+    /// out by their timeline occupancy.
+    pub fn effective_end(&self) -> f32 {
+        let start_sec = sanitize_non_negative(self.start_sec) as f64;
+        let duration_sec = sanitize_non_negative(self.duration_sec) as f64;
+        let rate = self.sanitized_speed_rate() as f64;
+        (start_sec + crate::speed::effective_duration(duration_sec, rate)) as f32
     }
 
     /// Whether `sec` lies in `[start_sec, end_sec)`.
     pub fn contains_sec(&self, sec: f32) -> bool {
         sec >= self.start_sec && sec < self.end_sec()
+    }
+
+    /// The clip's [`Self::speed_rate`] clamped into `0.1..=4.0`
+    /// (non-finite -> `1.0`) via [`sanitize_speed_rate`], without
+    /// mutating the clip — so a rate written straight into the pub
+    /// field still reads back safely.
+    pub fn sanitized_speed_rate(&self) -> f32 {
+        sanitize_speed_rate(self.speed_rate)
+    }
+
+    /// Speed badge text for this clip: `Some("×2.0")` at `2.0×`,
+    /// `Some("×0.5")` at `0.5×`, and `None` at normal (`1.0`) speed
+    /// (within [`SPEED_RATE_EPSILON`], including a non-finite rate).
+    /// The rate is formatted to two decimals with trailing zeros
+    /// trimmed (keeping at least one decimal), so presets read
+    /// verbatim: `0.25` -> `"×0.25"`, `1.5` -> `"×1.5"`, `4.0` ->
+    /// `"×4.0"`.
+    pub fn speed_badge(&self) -> Option<String> {
+        let rate = self.sanitized_speed_rate();
+        if (rate - 1.0).abs() <= SPEED_RATE_EPSILON {
+            return None;
+        }
+        let formatted = format!("{rate:.2}");
+        let trimmed = formatted.trim_end_matches('0');
+        let trimmed = if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_string()
+        };
+        Some(format!("×{trimmed}"))
+    }
+
+    /// Label as painted on the timeline: the `label` plus the
+    /// [`Self::speed_badge`] when the clip plays at a non-normal rate
+    /// (`"Intro ×2.0"`), the bare badge when the label is empty
+    /// (`"×2.0"`), and the plain label otherwise.
+    pub fn display_label(&self) -> String {
+        match self.speed_badge() {
+            Some(badge) if self.label.is_empty() => badge,
+            Some(badge) => format!("{} {badge}", self.label),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -261,8 +480,55 @@ pub struct TimelineState {
     /// [`effective_duration_sec`]; when positive it also clamps seeking
     /// and dragging.
     pub duration_sec: f32,
+    /// Whether clip drags snap to nearby targets (see
+    /// [`snap_start_sec`]). Defaults to `true`; when `false`, drags
+    /// use a zero snap threshold (see
+    /// [`TimelineState::snap_threshold_sec`]) so clips move freely,
+    /// subject only to clamping. There is no built-in toolbar/header
+    /// in [`timeline_ui_readonly`] to flip this — a caller that wants
+    /// a toggle sets it in its own panel chrome, like the zoom slider
+    /// described above.
+    pub snap_enabled: bool,
+    /// Timeline markers painted on the ruler as diamonds at their
+    /// [`crate::markers::MarkerView::time_sec`] (see [`marker_x`]),
+    /// with the label shown on hover. Empty by default (nothing
+    /// painted); the caller owns the list (e.g. mirroring
+    /// `markers::MarkersPanelState::markers`, converted from
+    /// `f64` model times at this boundary) and may set/replace it
+    /// between frames. Marker times are sanitized when painted
+    /// (non-finite/negative read as `0.0`; past the painted timeline
+    /// end are skipped), so no invariant is required of the caller.
+    pub markers: Vec<crate::markers::MarkerView>,
     /// Selected clip as an index into the clips slice, if any.
     pub selected: Option<usize>,
+    /// Linked selection (T615): when `true` (the default), selecting a
+    /// clip also selects every clip sharing its non-empty
+    /// [`TimelineClip::group_id`] (see [`TimelineState::linked_indices`]
+    /// and the free [`linked_indices`] helper). When `false`, selection
+    /// is always the single [`Self::selected`] clip.
+    pub linked_selection: bool,
+    /// Per-track mixer state for the track headers (T616): one
+    /// [`TrackMixerState`] per track row, indexed by track. This is
+    /// the timeline-side owner of the headers' M/S buttons — the
+    /// caller mirrors it into `mixer::MixerState` (or the project
+    /// model) when it needs fader gains. Sized by
+    /// [`Self::ensure_track_headers`] (called every frame from
+    /// [`timeline_ui_readonly`]); grows with default entries and
+    /// never shrinks, so a temporarily empty track keeps its toggles.
+    pub track_mixer: Vec<TrackMixerState>,
+    /// Per-track lock flags for the headers' Lock buttons, keyed by
+    /// track index (model `Track.locked`). A missing entry (or
+    /// `false`) means unlocked. State only: locking does not yet gate
+    /// clip drags/edits on the track (see the module docs).
+    pub track_locked: BTreeMap<usize, bool>,
+    /// Per-track hidden flags for the headers' Eye buttons, keyed by
+    /// track index (model `Track.hidden`): `true` means the track is
+    /// hidden (eye off), so clips on it paint dimmed. A missing entry
+    /// (or `false`) means visible.
+    pub track_hidden: BTreeMap<usize, bool>,
+    /// Custom per-track header names, keyed by track index. Missing
+    /// or empty entries fall back to [`default_track_name`].
+    pub track_names: BTreeMap<usize, String>,
     /// Active clip drag, if the pointer is currently dragging one.
     drag: Option<ClipDrag>,
 }
@@ -273,7 +539,14 @@ impl Default for TimelineState {
             px_per_sec: DEFAULT_PX_PER_SEC,
             playhead_sec: 0.0,
             duration_sec: 0.0,
+            snap_enabled: true,
+            markers: Vec::new(),
             selected: None,
+            linked_selection: true,
+            track_mixer: Vec::new(),
+            track_locked: BTreeMap::new(),
+            track_hidden: BTreeMap::new(),
+            track_names: BTreeMap::new(),
             drag: None,
         }
     }
@@ -304,9 +577,38 @@ impl TimelineState {
         self.drag.map(|drag| drag.clip_index)
     }
 
+    /// Indices selected together with [`Self::selected`] (T615): when
+    /// [`Self::linked_selection`] is on, delegates to the free
+    /// [`linked_indices`] helper (every clip sharing the selected
+    /// clip's non-empty `group_id`, in slice order); when it is off,
+    /// just the selected clip itself. Empty when nothing is selected
+    /// or the selection is stale (past the end of `clips`).
+    pub fn linked_indices(&self, clips: &[TimelineClip]) -> Vec<usize> {
+        if !self.linked_selection {
+            return match self.selected {
+                Some(index) if index < clips.len() => vec![index],
+                _ => Vec::new(),
+            };
+        }
+        linked_indices(clips, self.selected)
+    }
+
     fn sanitized_px_per_sec(&mut self) -> f32 {
         self.px_per_sec = sanitize_px_per_sec(self.px_per_sec);
         self.px_per_sec
+    }
+
+    /// Snap threshold in seconds for a drag at zoom `px_per_sec`:
+    /// [`SNAP_THRESHOLD_PX`] worth of seconds while
+    /// [`snap_enabled`](Self::snap_enabled) is on, and `0.0` -- which
+    /// disables snapping in [`snap_start_sec`] (clamping still
+    /// applies) -- when it is off or `px_per_sec` is invalid.
+    pub fn snap_threshold_sec(&self, px_per_sec: f32) -> f32 {
+        if !self.snap_enabled || !px_per_sec_is_valid(px_per_sec) {
+            0.0
+        } else {
+            SNAP_THRESHOLD_PX / px_per_sec
+        }
     }
 }
 
@@ -372,6 +674,121 @@ pub struct TimelineOutcome {
     /// `split_clip + 1`). `None` also when the playhead was not
     /// strictly inside any clip and the split was a no-op.
     pub split_clip: Option<usize>,
+    /// A clip context-menu `Freeze` item was chosen (T617). Like
+    /// `delete_requested`/`duplicate_requested` it acts on the selected
+    /// clip (the widget selects the right-clicked clip), so there is no
+    /// separate target index. [`timeline_ui_vec`] has already applied it
+    /// via [`freeze_frame_at`] (see `frozen_clip`); slice/readonly
+    /// callers apply it themselves with the chosen time/hold.
+    pub freeze_requested: bool,
+    /// Index of the held copy inserted by an applied freeze this frame
+    /// ([`timeline_ui_vec`] only; `None` for slice/readonly variants and
+    /// when the freeze was a no-op, e.g. a zero-duration clip).
+    pub frozen_clip: Option<usize>,
+    /// A clip context-menu `Properties` item was chosen (T617). This
+    /// widget only reports the request (see `properties_clip` for the
+    /// right-clicked clip); opening a properties/inspector panel is the
+    /// caller's job, in every variant.
+    pub properties_requested: bool,
+    /// Right-clicked clip index targeted by a `Properties` request this
+    /// frame (`Some` only when `properties_requested`); unlike the
+    /// editing actions it is carried explicitly because no edit is
+    /// applied here for the caller to key off.
+    pub properties_clip: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// Clip context menu (T617; pure mapping, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Held-copy duration a context-menu `Freeze` inserts when
+/// [`timeline_ui_vec`] applies it, in seconds.
+pub const CLIP_CONTEXT_FREEZE_HOLD_SEC: f32 = 1.0;
+
+/// One item of a clip's right-click context menu, in menu order (see
+/// [`ClipContextAction::ALL`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipContextAction {
+    /// Split at the playhead (the existing `split_requested` edit; the
+    /// clip that splits is the one strictly containing the playhead,
+    /// which need not be the right-clicked clip).
+    SplitAtPlayhead,
+    /// Delete the right-clicked (selected) clip.
+    Delete,
+    /// Duplicate the right-clicked (selected) clip.
+    Duplicate,
+    /// Freeze a frame of the right-clicked (selected) clip.
+    Freeze,
+    /// Show properties of the right-clicked clip (reported only).
+    Properties,
+}
+
+impl ClipContextAction {
+    /// Every menu item, in the order the context menu presents them.
+    pub const ALL: [Self; 5] = [
+        Self::SplitAtPlayhead,
+        Self::Delete,
+        Self::Duplicate,
+        Self::Freeze,
+        Self::Properties,
+    ];
+
+    /// Menu button text for this item.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SplitAtPlayhead => "Split at playhead",
+            Self::Delete => "Delete",
+            Self::Duplicate => "Duplicate",
+            Self::Freeze => "Freeze",
+            Self::Properties => "Properties",
+        }
+    }
+}
+
+/// Pure mapping from a chosen context-menu item to the
+/// [`TimelineOutcome`] request flags: `SplitAtPlayhead`/`Delete`/
+/// `Duplicate` reuse the editing-key fields (`split_requested`/
+/// `delete_requested`/`duplicate_requested`), `Freeze` sets
+/// `freeze_requested`, and `Properties` sets `properties_requested`
+/// plus `properties_clip = Some(clip_index)`. Other outcome fields are
+/// left untouched, so flags already set this frame survive.
+///
+/// `clip_index` is the right-clicked clip. Delete/duplicate/freeze act
+/// on `TimelineState::selected`, and the widget selects the
+/// right-clicked clip on secondary click before the menu can be used,
+/// so those actions need no separate target here (split ignores the
+/// index entirely: it splits at the playhead).
+pub fn apply_clip_context_action(
+    action: ClipContextAction,
+    clip_index: usize,
+    outcome: &mut TimelineOutcome,
+) {
+    match action {
+        ClipContextAction::SplitAtPlayhead => outcome.split_requested = true,
+        ClipContextAction::Delete => outcome.delete_requested = true,
+        ClipContextAction::Duplicate => outcome.duplicate_requested = true,
+        ClipContextAction::Freeze => outcome.freeze_requested = true,
+        ClipContextAction::Properties => {
+            outcome.properties_requested = true;
+            outcome.properties_clip = Some(clip_index);
+        }
+    }
+}
+
+/// Time at which a context-menu `Freeze` of `clip` acts for a given
+/// playhead: the (sanitized) playhead clamped into
+/// `[clip.start_sec, clip.end_sec]`, so a playhead inside the clip
+/// freezes mid-clip and one outside freezes at the nearer edge (the
+/// edge cases [`freeze_frame_at`] already handles without producing
+/// zero-duration pieces). A non-finite playhead reads as the clip
+/// start. Pure.
+pub fn clip_context_freeze_at_sec(clip: &TimelineClip, playhead_sec: f32) -> f32 {
+    let start_sec = sanitize_non_negative(clip.start_sec);
+    let end_sec = sanitize_non_negative(clip.end_sec()).max(start_sec);
+    if !playhead_sec.is_finite() {
+        return start_sec;
+    }
+    sanitize_non_negative(playhead_sec).clamp(start_sec, end_sec)
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +818,13 @@ pub fn sanitize_px_per_sec(px_per_sec: f32) -> f32 {
     } else {
         DEFAULT_PX_PER_SEC
     }
+}
+
+/// Clamp a playback rate for storage on a [`TimelineClip`]: reuses
+/// `crate::speed::clamp_rate` (`0.1..=4.0`, non-finite falls back to
+/// `1.0`) via an exact `f32` -> `f64` -> `f32` round trip.
+pub fn sanitize_speed_rate(speed_rate: f32) -> f32 {
+    crate::speed::clamp_rate(speed_rate as f64) as f32
 }
 
 /// Screen x for timeline time `sec`: `origin_x + sec * px_per_sec`.
@@ -475,7 +899,9 @@ pub fn moved_start_sec(
 /// and end edge), and the timeline end (end edge) when a positive
 /// `timeline_duration_sec` is known. The nearest target within
 /// `threshold_sec` wins; a non-positive/non-finite threshold disables
-/// snapping (clamping still applies).
+/// snapping (clamping still applies) -- pass `0.0`, as
+/// [`TimelineState::snap_threshold_sec`] does when
+/// [`TimelineState::snap_enabled`] is off, to move without snapping.
 pub fn snap_start_sec(
     desired_start: f32,
     clip_duration_sec: f32,
@@ -690,6 +1116,31 @@ fn index_strictly_containing(clips: &[TimelineClip], playhead_sec: f32) -> Optio
     })
 }
 
+/// Keyframe times (clip-local seconds, see
+/// [`TimelineClip::keyframe_secs`]) strictly before `cut_local_sec`,
+/// in stored order. Non-finite and negative times are dropped (they
+/// paint nothing anyway).
+fn keyframe_secs_before(keyframe_secs: &[f32], cut_local_sec: f32) -> Vec<f32> {
+    keyframe_secs
+        .iter()
+        .copied()
+        .filter(|sec| sec.is_finite() && *sec >= 0.0 && *sec < cut_local_sec)
+        .collect()
+}
+
+/// Keyframe times (clip-local seconds) at or after `cut_local_sec`,
+/// rebased to the piece starting at the cut by subtracting it: a
+/// keyframe exactly at the cut becomes `0.0` of the right-hand
+/// piece. Non-finite and negative times are dropped.
+fn keyframe_secs_from(keyframe_secs: &[f32], cut_local_sec: f32) -> Vec<f32> {
+    keyframe_secs
+        .iter()
+        .copied()
+        .filter(|sec| sec.is_finite() && *sec >= cut_local_sec)
+        .map(|sec| sec - cut_local_sec)
+        .collect()
+}
+
 /// Split the first clip that strictly contains `playhead_sec` into two
 /// same-track clips at the playhead: the original keeps its index,
 /// start, track, colour, label and peaks with a shortened duration, and
@@ -721,9 +1172,11 @@ pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bo
         original.color,
     );
     // `new` defaults peaks to None; the right piece keeps the original
-    // clip's peaks verbatim (`None` stays `None`). The left piece keeps
+    // clip's peaks verbatim (`None` stays `None`) and its group_id, so
+    // both pieces stay linked to the same group. The left piece keeps
     // its peaks untouched in `clips[index]`.
     right_piece.peaks = original.peaks.clone();
+    right_piece.group_id = original.group_id.clone();
     clips[index].duration_sec = playhead - start_sec;
     clips.insert(index + 1, right_piece);
     true
@@ -797,8 +1250,10 @@ pub fn freeze_frame_at(
         original.color,
     );
     // `new` defaults peaks to None; the held copy keeps the original
-    // clip's peaks verbatim (`None` stays `None`), as in a split.
+    // clip's peaks verbatim (`None` stays `None`) and its group_id, as
+    // in a split.
     freeze.peaks = original.peaks.clone();
+    freeze.group_id = original.group_id.clone();
 
     if at_sec == end_sec {
         // End edge: no right piece to split off; the freeze simply
@@ -827,6 +1282,190 @@ pub fn freeze_frame_at(
     clips[clip_idx].duration_sec = at_sec - start_sec;
     clips.insert(clip_idx + 1, freeze);
     clips.insert(clip_idx + 2, right_piece);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Model freeze-frame (T605): the T555 freeze op mapped to `model::Clip`
+// ---------------------------------------------------------------------------
+
+use crate::model;
+
+/// Freeze-frame `clips[clip_idx]` at timeline time `at_sec` on the
+/// *project model* (`model::Clip`, `f64` seconds), mirroring
+/// [`freeze_frame_at`] (T555) on the view-local `TimelineClip` slice:
+/// split the clip at `at_sec`, insert a held copy lasting `hold_sec`,
+/// and shift only the remainder later by `hold_sec` (no ripple of
+/// later clips, no collision check — as with T555). Returns `true` if
+/// a freeze was inserted. On `false` the slice is unchanged.
+///
+/// TS semantics this maps onto (`packages/core/src/video/speed-engine.ts`,
+/// `apps/web/.../SpeedRampSection.tsx`): a freeze is a
+/// `FreezeFrame { id, clipId, sourceTime, startTime, duration }` entry
+/// whose times are *clip-local* — the UI creates one with
+/// `sourceTime == startTime == playhead - clip.startTime`, and playback
+/// compares `playbackTime == time - clip.startTime` against
+/// `[startTime, startTime + duration)`, returning `sourceTime` inside
+/// the window (callers add `clip.inPoint` for the absolute source
+/// time). This converter keeps the T555 split/insert shape for the
+/// model slice, so the held copy becomes its own clip: it carries a
+/// single `FreezeFrame` with `clip_id == freeze_clip_id` and clip-local
+/// `source_time == start_time == 0.0` (its held frame is its first
+/// frame), `duration == hold_sec`, and `in_point == out_point ==` the
+/// source frame at `at_sec` (zero source span pins the frame). Its
+/// `speed_keyframes` are cleared (a ramp belongs to the original
+/// clip's timeline); its other fields are the original's verbatim.
+///
+/// The left piece keeps the original id/start and is cut at `at_sec`;
+/// the remainder (new id `remainder_clip_id`, only used in the middle
+/// case) resumes at `at_sec + hold_sec` with its duration preserved.
+/// Source points are linear in the clip's timeline offset (as in TS
+/// `createClipFragment`): forward clips map `in_point..out_point`
+/// forwards, reversed clips (`reversed` or negative `speed`) map them
+/// backwards, and piece `in_point`/`out_point` are the min/max of the
+/// mapped endpoints. Pre-existing `freeze_frames`/`speed_keyframes`
+/// on the original are retained verbatim on the left/remainder pieces
+/// (TS fragments likewise retain nonlinear records; remapping them
+/// onto the shifted remainder is separate integration work, as is any
+/// keyframe/automation remapping — all other fields are cloned).
+///
+/// At the edges no zero-duration piece is produced, as in T555:
+/// `at_sec == start_time` inserts the freeze at `clip_idx` and shifts
+/// the intact original later by `hold_sec`; `at_sec == end` leaves the
+/// original unchanged and appends the freeze after it.
+///
+/// New ids are caller-supplied (this stays pure/deterministic; TS
+/// mints `freeze-<Date.now>-<random>` ids inline). No-ops (return
+/// `false`) when: any new id that would be used is empty, `freeze_clip_id`
+/// / `remainder_clip_id` (middle case) collide with an existing clip id
+/// or each other, `freeze_frame_id` collides with an existing freeze
+/// frame id in the slice, `clip_idx` is out of range, the clip's
+/// `start_time` is non-finite/negative or its `duration` is
+/// non-finite/`<= 0.0` (or `in_point`/`out_point` non-finite),
+/// `at_sec` is non-finite or outside `[start_time, end]`, or
+/// `hold_sec` is non-finite/`<= 0.0`, or the shifted resume time
+/// overflows to non-finite.
+pub fn freeze_frame_at_model(
+    clips: &mut Vec<model::Clip>,
+    clip_idx: usize,
+    at_sec: f64,
+    hold_sec: f64,
+    freeze_clip_id: &str,
+    remainder_clip_id: &str,
+    freeze_frame_id: &str,
+) -> bool {
+    if !at_sec.is_finite() || !hold_sec.is_finite() || hold_sec <= 0.0 {
+        return false;
+    }
+    if freeze_clip_id.is_empty() || freeze_frame_id.is_empty() {
+        return false;
+    }
+    let Some(original) = clips.get(clip_idx).cloned() else {
+        return false;
+    };
+    let start_sec = original.start_time;
+    let duration_sec = original.duration;
+    if !start_sec.is_finite()
+        || start_sec < 0.0
+        || !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !original.in_point.is_finite()
+        || !original.out_point.is_finite()
+    {
+        return false;
+    }
+    let end_sec = start_sec + duration_sec;
+    if !end_sec.is_finite() || at_sec < start_sec || at_sec > end_sec {
+        return false;
+    }
+    let resume_sec = at_sec + hold_sec;
+    if !resume_sec.is_finite() {
+        return false;
+    }
+    let middle = at_sec > start_sec && at_sec < end_sec;
+    if middle && remainder_clip_id.is_empty() {
+        return false;
+    }
+    if middle && remainder_clip_id == freeze_clip_id {
+        return false;
+    }
+    if clips
+        .iter()
+        .any(|clip| clip.id == freeze_clip_id || (middle && clip.id == remainder_clip_id))
+    {
+        return false;
+    }
+    if clips.iter().any(|clip| {
+        clip.freeze_frames
+            .as_ref()
+            .is_some_and(|frames| frames.iter().any(|frame| frame.id == freeze_frame_id))
+    }) {
+        return false;
+    }
+
+    // Source frame at a clip-local timeline offset, forward or
+    // reversed (a zero/degenerate source span holds `in_point`).
+    let reversed =
+        original.reversed.unwrap_or(false) || original.speed.is_some_and(|speed| speed < 0.0);
+    let source_span = original.out_point - original.in_point;
+    let source_at = |offset_sec: f64| -> f64 {
+        if source_span <= 0.0 {
+            original.in_point
+        } else {
+            let fraction = offset_sec / duration_sec;
+            if reversed {
+                original.out_point - source_span * fraction
+            } else {
+                original.in_point + source_span * fraction
+            }
+        }
+    };
+    let bounds = |a: f64, b: f64| (a.min(b), a.max(b));
+
+    let held_source = source_at(at_sec - start_sec);
+    let mut freeze = original.clone();
+    freeze.id = freeze_clip_id.to_owned();
+    freeze.start_time = at_sec;
+    freeze.duration = hold_sec;
+    freeze.in_point = held_source;
+    freeze.out_point = held_source;
+    freeze.speed_keyframes = None;
+    freeze.freeze_frames = Some(vec![model::FreezeFrame {
+        id: freeze_frame_id.to_owned(),
+        clip_id: freeze_clip_id.to_owned(),
+        source_time: 0.0,
+        start_time: 0.0,
+        duration: hold_sec,
+        extra: std::collections::BTreeMap::new(),
+    }]);
+
+    if at_sec == end_sec {
+        clips.insert(clip_idx + 1, freeze);
+        return true;
+    }
+    if at_sec == start_sec {
+        clips[clip_idx].start_time = start_sec + hold_sec;
+        clips.insert(clip_idx, freeze);
+        return true;
+    }
+
+    // Middle: left piece cut at `at_sec`, freeze, then the remainder
+    // shifted out by the hold (T555 shape).
+    let offset_sec = at_sec - start_sec;
+    let (left_in, left_out) = bounds(source_at(0.0), source_at(offset_sec));
+    let (right_in, right_out) = bounds(source_at(offset_sec), source_at(duration_sec));
+    let mut remainder = original.clone();
+    remainder.id = remainder_clip_id.to_owned();
+    remainder.start_time = resume_sec;
+    remainder.duration = end_sec - at_sec;
+    remainder.in_point = right_in;
+    remainder.out_point = right_out;
+
+    clips[clip_idx].duration = offset_sec;
+    clips[clip_idx].in_point = left_in;
+    clips[clip_idx].out_point = left_out;
+    clips.insert(clip_idx + 1, freeze);
+    clips.insert(clip_idx + 2, remainder);
     true
 }
 
@@ -926,7 +1565,10 @@ pub fn ripple_delete_at(clips: &mut Vec<TimelineClip>, track: usize, idx: usize)
 /// dragging the removed clip, shifted to keep pointing at the same
 /// clip otherwise, and — when that clip itself ripples left — its
 /// drag anchors shift by the same amount.
-pub fn ripple_delete_selected(state: &mut TimelineState, clips: &mut Vec<TimelineClip>) -> bool {
+pub fn ripple_delete_selected(
+    state: &mut TimelineState,
+    clips: &mut Vec<TimelineClip>,
+) -> bool {
     let Some(index) = state.selected else {
         return false;
     };
@@ -984,14 +1626,498 @@ pub fn duplicate_selected(
         derived_copy_label(&original.label),
         original.color,
     );
-    // `new` defaults peaks to None; the copy keeps the original's peaks
-    // verbatim (`None` stays `None`).
+    // `new` defaults peaks/group_id to None; the copy keeps the
+    // original's peaks and group verbatim (`None` stays `None`), so a
+    // duplicated clip stays linked to its group.
     copy.peaks = original.peaks.clone();
+    copy.group_id = original.group_id.clone();
     let new_index = index + 1;
     clips.insert(new_index, copy);
     adjust_drag_after_insert(state, new_index);
     state.selected = Some(new_index);
     Some(new_index)
+}
+
+// ---------------------------------------------------------------------------
+// Linked selection (T615, pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Indices of the clips linked to `selected` (T615), in slice order:
+/// `selected` itself plus every clip sharing its non-empty
+/// [`TimelineClip::group_id`], across tracks (the usual linked
+/// audio/video pair sits on different tracks). This is the
+/// unconditional group expansion — it does not consult
+/// [`TimelineState::linked_selection`]; use
+/// [`TimelineState::linked_indices`] for the flag-gated version, or
+/// gate on the flag at the call site.
+///
+/// An ungrouped selected clip (`group_id: None`, or an empty id set by
+/// direct assignment) links to nothing else — in particular two
+/// ungrouped clips never link to each other — so the result is just
+/// `vec![selected]`. No selection, a stale selection past the end of
+/// `clips`, or an empty slice yields an empty vec.
+pub fn linked_indices(clips: &[TimelineClip], selected: Option<usize>) -> Vec<usize> {
+    let Some(index) = selected else {
+        return Vec::new();
+    };
+    let Some(selected_clip) = clips.get(index) else {
+        return Vec::new();
+    };
+    let group_id = selected_clip
+        .group_id
+        .as_deref()
+        .filter(|group_id| !group_id.is_empty());
+    match group_id {
+        None => vec![index],
+        Some(group_id) => clips
+            .iter()
+            .enumerate()
+            .filter_map(|(clip_index, clip)| {
+                (clip.group_id.as_deref() == Some(group_id)).then_some(clip_index)
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Advanced edit ops: roll / slide / slip (pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Adjacency tolerance (seconds) for the roll/slide neighbour lookup:
+/// a neighbour counts as touching when its touching edge is within this
+/// distance of the subject clip's edge. Matches the web core's
+/// `ADJACENT = 1e-4` in `packages/core/src/editing/timeline-trim-tools.ts`
+/// (and `trim-monitor.ts`).
+const ADJACENT_EDIT_TOLERANCE_SEC: f32 = 1e-4;
+
+/// Index of the nearest preceding clip on the same track as
+/// `clips[clip_index]` (the largest same-track end at or before the
+/// subject's start), if any. Mirrors
+/// [`previous_same_track_end_sec`], but returns the index so callers can
+/// mutate the neighbour; ties keep the first clip in slice order.
+fn previous_same_track_clip_index(clips: &[TimelineClip], clip_index: usize) -> Option<usize> {
+    let target = clips.get(clip_index)?;
+    let start_sec = sanitize_non_negative(target.start_sec);
+    let mut best: Option<(usize, f32)> = None;
+    for (index, clip) in clips.iter().enumerate() {
+        if index == clip_index || clip.track != target.track {
+            continue;
+        }
+        let end_sec = sanitize_non_negative(clip.end_sec());
+        if end_sec <= start_sec && best.is_none_or(|(_, current)| end_sec > current) {
+            best = Some((index, end_sec));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Index of the nearest following clip on the same track as
+/// `clips[clip_index]` (the smallest same-track start at or after the
+/// subject's end), if any. Mirrors [`next_same_track_start_sec`], but
+/// returns the index so callers can mutate the neighbour; ties keep the
+/// first clip in slice order.
+fn next_same_track_clip_index(clips: &[TimelineClip], clip_index: usize) -> Option<usize> {
+    let target = clips.get(clip_index)?;
+    let end_sec = sanitize_non_negative(target.end_sec());
+    let mut best: Option<(usize, f32)> = None;
+    for (index, clip) in clips.iter().enumerate() {
+        if index == clip_index || clip.track != target.track {
+            continue;
+        }
+        let start_sec = sanitize_non_negative(clip.start_sec);
+        if start_sec >= end_sec && best.is_none_or(|(_, current)| start_sec < current) {
+            best = Some((index, start_sec));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Roll the shared edge between `clips[left_index]` and the next clip on
+/// the same track by `delta_sec` (positive moves the cut later in time):
+/// the left clip's duration grows by the applied delta and the right
+/// clip's start moves by it while its duration shrinks, so the right
+/// clip's end (and everything after it) stays put. Returns the applied
+/// delta after clamping, or `None` when there is no such edit — `left_index`
+/// out of range, no following same-track clip, or the following clip's
+/// start is not within `ADJACENT_EDIT_TOLERANCE_SEC` of the left clip's
+/// end (a gap or overlap there is no shared edge to roll). A non-finite
+/// `delta_sec` on a valid pair applies `0.0` and changes nothing.
+///
+/// The applied delta is clamped so neither clip shrinks below its trim
+/// floor (`trim_min_duration_sec`: [`MIN_CLIP_DURATION_SEC`], or the
+/// clip's own duration when already shorter, matching the web core's
+/// one-frame/`min(frame, duration)` floor). Lengths are sanitized on
+/// read, peaks/labels/colours are untouched, and slice order does not
+/// matter (the right clip is found temporally, not by index).
+///
+/// Versus the web tools (`prepareTrimToolEdit` in
+/// `packages/core/src/editing/timeline-trim-tools.ts`, dispatched by
+/// `prepareTimelineToolEdit` in `timeline-tool-edit.ts`): the web roll
+/// is addressed by either side of the cut (`edge: "right"` on the left
+/// clip or `edge: "left"` on the right clip) and throws when the cut has
+/// no adjacent neighbour, where this helper is indexed by the left clip
+/// only (the web `edge: "right"` case) and returns `None` instead. The
+/// web planner additionally frame-snaps the delta
+/// (`round(delta / frame) * frame`, frame = 1/fps) and clamps it by
+/// both clips' source handles (source limit/trim floor, divided by the
+/// playback rate, reversed- and generated-aware); a [`TimelineClip`]
+/// has no fps, speed, source in/out or media, so this helper applies the
+/// delta as-is in timeline seconds and clamps only by duration. Linked
+/// clips, captions, transitions and sync-locked tracks, which the web
+/// planner moves atomically, are likewise the caller's concern here.
+pub fn roll_edit(
+    clips: &mut [TimelineClip],
+    left_index: usize,
+    delta_sec: f32,
+) -> Option<f32> {
+    let right_index = next_same_track_clip_index(clips, left_index)?;
+    let (left_duration_sec, left_min_sec, left_end_sec) = {
+        let left = &clips[left_index];
+        (
+            sanitize_non_negative(left.duration_sec),
+            trim_min_duration_sec(left),
+            sanitize_non_negative(left.end_sec()),
+        )
+    };
+    let (right_start_sec, right_duration_sec, right_min_sec) = {
+        let right = &clips[right_index];
+        (
+            sanitize_non_negative(right.start_sec),
+            sanitize_non_negative(right.duration_sec),
+            trim_min_duration_sec(right),
+        )
+    };
+    if (right_start_sec - left_end_sec).abs() > ADJACENT_EDIT_TOLERANCE_SEC {
+        return None;
+    }
+    if !delta_sec.is_finite() {
+        return Some(0.0);
+    }
+    // +delta lengthens the left clip, -delta lengthens the right one;
+    // each side's floor bounds the delta in that direction (>= 0 slack).
+    let applied = delta_sec.clamp(
+        -(left_duration_sec - left_min_sec),
+        right_duration_sec - right_min_sec,
+    );
+    clips[left_index].duration_sec = left_duration_sec + applied;
+    clips[right_index].start_sec = right_start_sec + applied;
+    clips[right_index].duration_sec = right_duration_sec - applied;
+    Some(applied)
+}
+
+/// Slide `clips[clip_index]` by `delta_sec` (positive moves it later),
+/// keeping its duration and resizing both neighbours to fill: the
+/// previous same-track clip grows/shrinks at its right edge, the
+/// following one at its left edge, so the three clips stay contiguous
+/// and the outer ends (previous start, following end) do not move.
+/// Returns the applied delta after clamping, or `None` when slide is
+/// not available — `clip_index` out of range, or no preceding/following
+/// same-track clip touching the subject within
+/// `ADJACENT_EDIT_TOLERANCE_SEC`. A non-finite `delta_sec` with both
+/// neighbours present applies `0.0` and changes nothing.
+///
+/// The applied delta is clamped so neither neighbour shrinks below its
+/// trim floor (`trim_min_duration_sec`); the slid clip's own duration
+/// never changes, so it imposes no clamp. Other clips, tracks, labels,
+/// colours and peaks are untouched, and slice order does not matter
+/// (neighbours are found temporally, not by index).
+///
+/// Versus the web tools (`prepareTrimToolEdit` in
+/// `packages/core/src/editing/timeline-trim-tools.ts`): the geometry is
+/// the same (primary start += delta, previous right edge += delta,
+/// following left edge += delta, primary source window unchanged), and
+/// the web planner likewise requires an adjacent clip on *both* sides
+/// — but it throws, where this helper returns `None`. The web planner
+/// also frame-snaps the delta and clamps it by the neighbours' source
+/// handles (rate/reversed/generated-aware); a [`TimelineClip`] carries
+/// none of that (no fps, speed, source in/out or media), so this helper
+/// applies the delta as-is in timeline seconds and clamps only by the
+/// neighbours' durations. Linked clips, captions, transitions and
+/// sync-locked tracks are the caller's concern here, as for
+/// [`roll_edit`].
+pub fn slide_clip(
+    clips: &mut [TimelineClip],
+    clip_index: usize,
+    delta_sec: f32,
+) -> Option<f32> {
+    let previous_index = previous_same_track_clip_index(clips, clip_index)?;
+    let next_index = next_same_track_clip_index(clips, clip_index)?;
+    let (clip_start_sec, clip_end_sec) = {
+        let clip = &clips[clip_index];
+        (
+            sanitize_non_negative(clip.start_sec),
+            sanitize_non_negative(clip.end_sec()),
+        )
+    };
+    let (previous_duration_sec, previous_min_sec, previous_end_sec) = {
+        let previous = &clips[previous_index];
+        (
+            sanitize_non_negative(previous.duration_sec),
+            trim_min_duration_sec(previous),
+            sanitize_non_negative(previous.end_sec()),
+        )
+    };
+    let (next_start_sec, next_duration_sec, next_min_sec) = {
+        let next = &clips[next_index];
+        (
+            sanitize_non_negative(next.start_sec),
+            sanitize_non_negative(next.duration_sec),
+            trim_min_duration_sec(next),
+        )
+    };
+    if (clip_start_sec - previous_end_sec).abs() > ADJACENT_EDIT_TOLERANCE_SEC
+        || (next_start_sec - clip_end_sec).abs() > ADJACENT_EDIT_TOLERANCE_SEC
+    {
+        return None;
+    }
+    if !delta_sec.is_finite() {
+        return Some(0.0);
+    }
+    // +delta lengthens the previous clip, -delta lengthens the next one.
+    let applied = delta_sec.clamp(
+        -(previous_duration_sec - previous_min_sec),
+        next_duration_sec - next_min_sec,
+    );
+    clips[previous_index].duration_sec = previous_duration_sec + applied;
+    clips[clip_index].start_sec = clip_start_sec + applied;
+    clips[next_index].start_sec = next_start_sec + applied;
+    clips[next_index].duration_sec = next_duration_sec - applied;
+    Some(applied)
+}
+
+/// The result of a slip: how far the clip's source window has moved
+/// from its base in/out points, in seconds (positive slips the window
+/// later in the source). This is a return value only — a
+/// [`TimelineClip`] has no source in/out points and no offset field, so
+/// nothing here moves a clip on the timeline or mutates one; the caller
+/// stores the offset and applies it to the project clip's source bounds
+/// (e.g. `inPoint + offset`, `outPoint + offset`) at its own boundary.
+///
+/// [`SlipState::new`] sanitizes: a non-finite offset becomes `0.0`;
+/// negative offsets are kept (slipping earlier than the base window).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SlipState {
+    /// Source-window shift relative to the clip's base in/out points,
+    /// in seconds.
+    pub offset_sec: f32,
+}
+
+impl SlipState {
+    pub fn new(offset_sec: f32) -> Self {
+        Self {
+            offset_sec: if offset_sec.is_finite() {
+                offset_sec
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Finite offset for math (a struct-literal `NaN`/`inf` reads as 0).
+    fn finite_offset_sec(&self) -> f32 {
+        if self.offset_sec.is_finite() {
+            self.offset_sec
+        } else {
+            0.0
+        }
+    }
+
+    /// Source in-point after slipping a clip whose base in-point is
+    /// `base_in_sec`: `base + offset`. The base is sanitized like
+    /// elsewhere (`>= 0`); the result is *not* clamped — staying inside
+    /// the source is the headroom contract of [`slip_clip`], so a
+    /// negative result signals an inconsistent base/headroom pair.
+    pub fn source_in_sec(&self, base_in_sec: f32) -> f32 {
+        sanitize_non_negative(base_in_sec) + self.finite_offset_sec()
+    }
+
+    /// Source out-point after slipping (see [`Self::source_in_sec`]).
+    pub fn source_out_sec(&self, base_out_sec: f32) -> f32 {
+        sanitize_non_negative(base_out_sec) + self.finite_offset_sec()
+    }
+}
+
+/// One slip headroom for [`slip_clip`]: `+inf` stays unbounded, finite
+/// values clamp at `>= 0`, negative/non-finite values are `0.0` (no
+/// room to slip that way).
+fn sanitize_slip_headroom_sec(value: f32) -> f32 {
+    if value.is_infinite() && value > 0.0 {
+        value
+    } else {
+        sanitize_non_negative(value)
+    }
+}
+
+/// Slip by `delta_sec`: return the new [`SlipState`] with the offset
+/// moved by `delta_sec` (positive slips the source window later),
+/// clamped to `[-headroom_before_sec, headroom_after_sec]`. The clip's
+/// timeline position and duration are untouched by construction — this
+/// helper is a pure offset computation and mutates nothing. A
+/// non-finite `delta_sec` returns the (sanitized) current offset
+/// unchanged, unclamped; with a finite delta the result is always
+/// clamped into the headroom range, even if `current` lay outside it.
+///
+/// The headrooms are the room the *base* source window has to move:
+/// `headroom_before_sec` is how far its in-point may decrease and
+/// `headroom_after_sec` how far its out-point may increase, in timeline
+/// seconds. Pass `f32::INFINITY` for a side with no known bound.
+///
+/// Versus the web tools (the slip branch of `prepareBaseToolEdit` in
+/// `packages/core/src/editing/timeline-tool-edit.ts`, also reached via
+/// `timeline-tool-nudge.ts`): the web slip shifts `inPoint`/`outPoint`
+/// by `delta * speed`, bounds the delta by
+/// `[-(inPoint - trimFloor) / speed, (sourceLimit - outPoint) / speed]`,
+/// frame-snaps it, and rejects image/motion clips. This model assumes
+/// speed 1 (a [`TimelineClip`] has no speed, source bounds or media
+/// kind): the caller passes the already rate-divided headrooms above,
+/// no frame snapping is applied, and there is no clip to reject — the
+/// returned offset is meant to be added to both base source points
+/// (see [`SlipState::source_in_sec`]) by whoever owns them.
+pub fn slip_clip(
+    current: SlipState,
+    delta_sec: f32,
+    headroom_before_sec: f32,
+    headroom_after_sec: f32,
+) -> SlipState {
+    let current_offset_sec = current.finite_offset_sec();
+    if !delta_sec.is_finite() {
+        return SlipState::new(current_offset_sec);
+    }
+    let before = sanitize_slip_headroom_sec(headroom_before_sec);
+    let after = sanitize_slip_headroom_sec(headroom_after_sec);
+    SlipState::new((current_offset_sec + delta_sec).clamp(-before, after))
+}
+
+// ---------------------------------------------------------------------------
+// Find (panel-less search + next/prev cycling, pure state)
+// ---------------------------------------------------------------------------
+
+/// Indices (in slice order) of clips whose `label` contains `query` as a
+/// case-insensitive substring. The query is trimmed and lower-cased
+/// (Unicode-aware, as in `crate::transcript`) and each label is
+/// lower-cased before comparing, so `"INTRO"`, `"intro"` and
+/// `"  Intro "` all match a clip labelled `"Intro cut"`. Pure: the
+/// clips are only read, never mutated, reordered or sorted by
+/// time/track — slice order is the order returned (and the order
+/// [`FindState`] cycling walks).
+///
+/// An empty or whitespace-only query matches nothing (an empty needle
+/// would otherwise trivially match every label, including empty ones),
+/// as does a query no label contains; an empty clip slice yields an
+/// empty vec. This is the panel-less search core: there is no text
+/// field, button or keyboard shortcut here — the caller owns any find
+/// UI and drives [`FindState`] to cycle through the indices returned.
+pub fn find_clips(clips: &[TimelineClip], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip.label.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Pure find/cycle state for [`find_clips`]: the current query plus
+/// which match is current. Panel-less by design — no widget, focus or
+/// keyboard handling lives here; the caller owns the find UI (text
+/// field, next/prev buttons or shortcuts) and applies the clip index
+/// returned by [`Self::next_match`]/[`Self::prev_match`] (e.g. as the
+/// timeline selection, or a seek to that clip's `start_sec`) itself.
+/// Nothing here mutates the clips, the selection or the playhead.
+///
+/// `current_match` is the ordinal position of the current match within
+/// [`find_clips`] (slice order), *not* a clip index — resolve it with
+/// [`Self::current_clip_index`]. `None` means no match has been
+/// selected yet (the state after [`Self::new`]/[`Self::set_query`], or
+/// after a cycle call found no matches); the next
+/// [`Self::next_match`] then selects the first match and
+/// [`Self::prev_match`] the last. A stale ordinal (set by hand, or left
+/// over after the clips/query changed) is treated like `None` by the
+/// cycling methods and resolves to `None` in
+/// [`Self::current_clip_index`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FindState {
+    /// Search text, stored verbatim; trimming/case-folding happens at
+    /// match time in [`find_clips`].
+    pub query: String,
+    /// Ordinal position of the current match within
+    /// `find_clips(clips, &query)` (see the type docs), if any.
+    pub current_match: Option<usize>,
+}
+
+impl FindState {
+    /// New state for `query` with no match selected yet.
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            current_match: None,
+        }
+    }
+
+    /// Replace the query and clear the current match: a new search
+    /// starts unpositioned, so the next [`Self::next_match`] selects
+    /// the first match of the new query.
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.current_match = None;
+    }
+
+    /// All matches for the current query: [`find_clips`] over `clips`.
+    pub fn matches(&self, clips: &[TimelineClip]) -> Vec<usize> {
+        find_clips(clips, &self.query)
+    }
+
+    /// Clip index of the current match: resolves [`Self::current_match`]
+    /// against [`Self::matches`]. Pure (never mutates): `None` when no
+    /// match is selected or the stored ordinal is stale/out of range.
+    pub fn current_clip_index(&self, clips: &[TimelineClip]) -> Option<usize> {
+        let matches = self.matches(clips);
+        self.current_match
+            .and_then(|index| matches.get(index).copied())
+    }
+
+    /// Advance to the next match (wrapping from the last back to the
+    /// first) and return its clip index. From no/stale current match
+    /// this selects the first match. With no matches, clears
+    /// `current_match` and returns `None`. Mutates only this state —
+    /// `clips` is read-only and no selection/playhead is touched.
+    pub fn next_match(&mut self, clips: &[TimelineClip]) -> Option<usize> {
+        let matches = self.matches(clips);
+        if matches.is_empty() {
+            self.current_match = None;
+            return None;
+        }
+        let next = match self.current_match {
+            Some(index) if index < matches.len() => (index + 1) % matches.len(),
+            _ => 0,
+        };
+        self.current_match = Some(next);
+        Some(matches[next])
+    }
+
+    /// Step to the previous match (wrapping from the first back to the
+    /// last) and return its clip index. From no/stale current match
+    /// this selects the last match. With no matches, clears
+    /// `current_match` and returns `None`. Mutates only this state
+    /// (see [`Self::next_match`]).
+    pub fn prev_match(&mut self, clips: &[TimelineClip]) -> Option<usize> {
+        let matches = self.matches(clips);
+        if matches.is_empty() {
+            self.current_match = None;
+            return None;
+        }
+        let previous = match self.current_match {
+            Some(index) if index < matches.len() => {
+                (index + matches.len() - 1) % matches.len()
+            }
+            _ => matches.len() - 1,
+        };
+        self.current_match = Some(previous);
+        Some(matches[previous])
+    }
 }
 
 /// Format seconds as `MM:SS`, or `HH:MM:SS` at/after one hour.
@@ -1022,6 +2148,125 @@ pub fn choose_tick_step_sec(px_per_sec: f32) -> f32 {
         }
     }
     STEPS[STEPS.len() - 1]
+}
+
+// ---------------------------------------------------------------------------
+// Timeline markers on the ruler (T601; pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Half-width/height of the diamond painted for a marker on the ruler,
+/// in points.
+pub const MARKER_DIAMOND_HALF_SIZE_PX: f32 = 5.0;
+/// Half-width of a marker's hover hit rect on the ruler, in points
+/// (slightly wider than the painted diamond so the label tooltip is
+/// easy to trigger; see [`marker_hit_rect`]).
+pub const MARKER_HIT_HALF_WIDTH_PX: f32 = 6.0;
+/// Fill used for a marker whose `color` string is not a `#rrggbb`
+/// hex value: the web/markers-panel default marker colour
+/// (`#3b82f6`, `crate::markers::DEFAULT_MARKER_COLOR`).
+pub const DEFAULT_MARKER_PAINT_COLOR: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
+
+/// A marker's time in seconds for timeline math: its
+/// [`crate::markers::MarkerView::time_sec`] (`f64`, the model/panel
+/// convention) sanitized to `f32` — non-finite or negative times
+/// read as `0.0`, huge finite times saturate at `f32::MAX` (painting
+/// skips markers past the painted timeline end, so the saturated
+/// value never reaches the painter). Pure.
+pub fn marker_time_sec(marker: &crate::markers::MarkerView) -> f32 {
+    let time_sec = marker.time_sec;
+    if !time_sec.is_finite() || time_sec <= 0.0 {
+        0.0
+    } else if time_sec >= f32::MAX as f64 {
+        f32::MAX
+    } else {
+        time_sec as f32
+    }
+}
+
+/// Screen x of a marker's diamond centre on the ruler:
+/// `origin_x + marker_time_sec(marker) * px_per_sec` (via
+/// [`x_at_sec`], so an invalid `px_per_sec` yields `origin_x` and a
+/// sanitized `0.0` time lands on the origin). Pure.
+pub fn marker_x(marker: &crate::markers::MarkerView, origin_x: f32, px_per_sec: f32) -> f32 {
+    x_at_sec(marker_time_sec(marker), origin_x, px_per_sec)
+}
+
+/// Screen x of every marker's diamond centre, in slice order (one
+/// position per marker, unsanitized/unsorted input included — see
+/// [`marker_x`]). Pure.
+pub fn marker_x_positions(
+    markers: &[crate::markers::MarkerView],
+    origin_x: f32,
+    px_per_sec: f32,
+) -> Vec<f32> {
+    markers
+        .iter()
+        .map(|marker| marker_x(marker, origin_x, px_per_sec))
+        .collect()
+}
+
+/// Diamond corners (top, right, bottom, left) for a marker centred
+/// at `(center_x, center_y)` with the given half-size (see
+/// [`MARKER_DIAMOND_HALF_SIZE_PX`]), ready for
+/// `Shape::convex_polygon`. Pure.
+pub fn marker_diamond_points(center_x: f32, center_y: f32, half_size_px: f32) -> [Pos2; 4] {
+    [
+        Pos2::new(center_x, center_y - half_size_px),
+        Pos2::new(center_x + half_size_px, center_y),
+        Pos2::new(center_x, center_y + half_size_px),
+        Pos2::new(center_x - half_size_px, center_y),
+    ]
+}
+
+/// Hover hit rect for a marker at screen `x` on the ruler: spans the
+/// full ruler height and [`MARKER_HIT_HALF_WIDTH_PX`] to either side
+/// of `x`, so hovering anywhere on the ruler column shows the
+/// marker's label (see [`marker_hover_text`]) without giving the
+/// marker a click/drag sense of its own (ruler seeking still works).
+/// Pure.
+pub fn marker_hit_rect(x: f32, ruler_rect: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(x - MARKER_HIT_HALF_WIDTH_PX, ruler_rect.min.y),
+        Pos2::new(x + MARKER_HIT_HALF_WIDTH_PX, ruler_rect.max.y),
+    )
+}
+
+/// Paint colour for a marker: its `color` parsed as `#rrggbb` /
+/// `rrggbb` hex (the web `MARKER_COLORS` format, same rule as
+/// `app::parse_hex_color`), falling back to
+/// [`DEFAULT_MARKER_PAINT_COLOR`] for empty/unparseable values.
+/// Pure.
+pub fn marker_paint_color(marker: &crate::markers::MarkerView) -> Color32 {
+    parse_marker_hex_color(&marker.color).unwrap_or(DEFAULT_MARKER_PAINT_COLOR)
+}
+
+/// Parse `#rrggbb` / `rrggbb` into a [`Color32`]; `None` for any
+/// other shape. Mirrors `app::parse_hex_color` (kept local so this
+/// module stays standalone). Pure.
+fn parse_marker_hex_color(text: &str) -> Option<Color32> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok()?;
+    Some(Color32::from_rgb(
+        channel(&hex[0..2])?,
+        channel(&hex[2..4])?,
+        channel(&hex[4..6])?,
+    ))
+}
+
+/// Tooltip text for hovering a marker on the ruler: its label plus
+/// its (sanitized) timecode, `"Intro (01:05)"`; a blank label shows
+/// just the timecode. Pure.
+pub fn marker_hover_text(marker: &crate::markers::MarkerView) -> String {
+    let timecode = format_timecode(marker_time_sec(marker));
+    let label = marker.label.trim();
+    if label.is_empty() {
+        timecode
+    } else {
+        format!("{label} ({timecode})")
+    }
 }
 
 /// Timeline length to paint/use: the largest of the declared duration,
@@ -1120,7 +2365,7 @@ pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
         };
         let mut bar_height = amplitude * inner.height();
         if amplitude > 0.0 && bar_height < 1.0 {
-            bar_height = 1.0.min(inner.height());
+            bar_height = 1.0f32.min(inner.height());
         }
         if bar_height <= 0.0 {
             continue;
@@ -1219,6 +2464,27 @@ pub fn timeline_ui_vec(
             outcome.split_clip = split_index;
         }
     }
+    if outcome.freeze_requested {
+        // Context-menu Freeze (T617): freeze the selected clip at the
+        // playhead clamped into it, holding for
+        // [`CLIP_CONTEXT_FREEZE_HOLD_SEC`]. `freeze_frame_at` inserts the
+        // held copy at the clip index for a start-edge freeze and right
+        // after it otherwise, so name it the same way up front and only
+        // report it when the freeze actually applied.
+        if let Some(clip_index) = state.selected {
+            if let Some(clip) = clips.get(clip_index).cloned() {
+                let at_sec = clip_context_freeze_at_sec(&clip, state.playhead_sec);
+                let frozen_index = if at_sec == sanitize_non_negative(clip.start_sec) {
+                    clip_index
+                } else {
+                    clip_index + 1
+                };
+                if freeze_frame_at(clips, clip_index, at_sec, CLIP_CONTEXT_FREEZE_HOLD_SEC) {
+                    outcome.frozen_clip = Some(frozen_index);
+                }
+            }
+        }
+    }
 
     outcome.selected = state.selected;
     outcome.selection_changed = outcome.selected != previous_selection;
@@ -1305,7 +2571,8 @@ pub fn timeline_ui_readonly(
             ui.input(|input| input.pointer.interact_pos())
                 .map(|pos| sec_at_x(pos.x, origin_x, px_per_sec))
         };
-        let snap_threshold_sec = SNAP_THRESHOLD_PX / px_per_sec;
+        // Zero when snapping is disabled, so `snap_start_sec` only clamps.
+        let snap_threshold_sec = state.snap_threshold_sec(px_per_sec);
 
         // ---- interaction: clips (select + drag move / edge trim) ----
         // Painted ranges for this frame, after interaction. A drag
@@ -1601,6 +2868,43 @@ pub fn timeline_ui_readonly(
             }
         }
 
+        // Markers (T601): a diamond (with a stem to the ruler
+        // baseline) at each `state.markers` entry whose sanitized
+        // time lies within the painted timeline, in the marker's own
+        // colour; hovering the diamond's ruler column shows its
+        // label via the hover response's tooltip. The hit rect is
+        // hover-sense only, so ruler click/drag seeking underneath
+        // is unaffected.
+        let marker_center_y = ruler_rect.max.y - MARKER_DIAMOND_HALF_SIZE_PX - 2.0;
+        for (index, marker) in state.markers.iter().enumerate() {
+            if marker_time_sec(marker) > content_duration {
+                continue;
+            }
+            let x = marker_x(marker, origin_x, px_per_sec);
+            if !x.is_finite() || x < ruler_rect.min.x || x > ruler_rect.max.x {
+                continue;
+            }
+            let fill = marker_paint_color(marker);
+            painter.line_segment(
+                [
+                    Pos2::new(x, marker_center_y),
+                    Pos2::new(x, ruler_rect.max.y),
+                ],
+                Stroke::new(1.0, fill),
+            );
+            painter.add(Shape::convex_polygon(
+                marker_diamond_points(x, marker_center_y, MARKER_DIAMOND_HALF_SIZE_PX).to_vec(),
+                fill,
+                Stroke::new(1.0, Color32::from_black_alpha(120)),
+            ));
+            let response = ui.interact(
+                marker_hit_rect(x, ruler_rect),
+                Id::new(("timeline.marker", index)),
+                Sense::hover(),
+            );
+            response.on_hover_text(marker_hover_text(marker));
+        }
+
         // Clips.
         for (index, clip) in clips.iter().enumerate() {
             let (start_sec, duration_sec) =
@@ -1838,6 +3142,64 @@ mod tests {
         approx(snap_start_sec(10.05, 3.0, 10.0, 20.0, f32::NAN), 10.05);
     }
 
+    #[test]
+    fn snap_enabled_defaults_on_and_disabled_zeroes_threshold() {
+        let mut state = TimelineState::default();
+        assert!(state.snap_enabled);
+        // Enabled at the default zoom: SNAP_THRESHOLD_PX worth of
+        // seconds (8px / 80px/s = 0.1s), so a drag to 10.05 snaps to
+        // the playhead at 10.0.
+        approx(
+            state.snap_threshold_sec(DEFAULT_PX_PER_SEC),
+            SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC,
+        );
+        approx(
+            snap_start_sec(
+                10.05,
+                3.0,
+                10.0,
+                20.0,
+                state.snap_threshold_sec(DEFAULT_PX_PER_SEC),
+            ),
+            10.0,
+        );
+        // An invalid zoom also yields a zero (disabled) threshold.
+        approx(state.snap_threshold_sec(0.0), 0.0);
+        approx(state.snap_threshold_sec(f32::NAN), 0.0);
+
+        // Disabled: threshold is 0, so the same drag is left unsnapped
+        // while clamping to the timeline bounds still applies.
+        state.snap_enabled = false;
+        approx(state.snap_threshold_sec(DEFAULT_PX_PER_SEC), 0.0);
+        approx(
+            snap_start_sec(
+                10.05,
+                3.0,
+                10.0,
+                20.0,
+                state.snap_threshold_sec(DEFAULT_PX_PER_SEC),
+            ),
+            10.05,
+        );
+        approx(
+            snap_start_sec(
+                25.0,
+                3.0,
+                10.0,
+                20.0,
+                state.snap_threshold_sec(DEFAULT_PX_PER_SEC),
+            ),
+            17.0,
+        );
+        // Re-enabling restores the threshold (and the default via new()).
+        state.snap_enabled = true;
+        approx(
+            state.snap_threshold_sec(DEFAULT_PX_PER_SEC),
+            SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC,
+        );
+        assert!(TimelineState::new().snap_enabled);
+    }
+
     // -- ruler formatting / steps -----------------------------------------
 
     #[test]
@@ -1921,6 +3283,7 @@ mod tests {
         approx(state.px_per_sec, DEFAULT_PX_PER_SEC);
         approx(state.playhead_sec, 0.0);
         approx(state.duration_sec, 0.0);
+        assert!(state.snap_enabled);
         assert_eq!(state.selected, None);
         assert!(!state.is_dragging());
         assert_eq!(state.dragging_clip(), None);
@@ -2053,6 +3416,379 @@ mod tests {
         let mut empty: Vec<TimelineClip> = Vec::new();
         assert!(!split_at_playhead(&mut empty, 1.0));
         assert!(empty.is_empty());
+    }
+
+    // -- editing: freeze-frame (T555) -----------------------------------------
+
+    #[test]
+    fn freeze_frame_at_middle_splits_and_inserts_held_copy() {
+        let color = Color32::from_rgb(10, 20, 30);
+        let peaks = vec![0.2, 0.8];
+        let mut clips = vec![
+            // Also covers t=4, but is not the targeted clip: untouched.
+            clip(0, 0.0, 10.0),
+            TimelineClip::new(1, 2.0, 4.0, "Intro", color).with_peaks(peaks.clone()),
+        ];
+        assert!(freeze_frame_at(&mut clips, 1, 4.0, 1.5));
+        assert_eq!(clips.len(), 4);
+        // The overlapping non-target clip is unchanged.
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 10.0);
+        // Left piece keeps index/start/track/colour/label/peaks, cut at 4.
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[1].track, 1);
+        assert_eq!(clips[1].label, "Intro");
+        assert_eq!(clips[1].color, color);
+        assert_eq!(clips[1].peaks, Some(peaks.clone()));
+        // Held copy: starts at the freeze point, lasts the hold, keeps
+        // track/colour/peaks, and carries the "(freeze)" label.
+        approx(clips[2].start_sec, 4.0);
+        approx(clips[2].duration_sec, 1.5);
+        assert_eq!(clips[2].track, 1);
+        assert_eq!(clips[2].label, "Intro (freeze)");
+        assert_eq!(clips[2].color, color);
+        assert_eq!(clips[2].peaks, Some(peaks.clone()));
+        // Remainder resumes right after the hold, duration preserved,
+        // derived split label; the clip's end moved out by the hold.
+        approx(clips[3].start_sec, 5.5);
+        approx(clips[3].duration_sec, 2.0);
+        assert_eq!(clips[3].track, 1);
+        assert_eq!(clips[3].label, "Intro (2)");
+        assert_eq!(clips[3].color, color);
+        assert_eq!(clips[3].peaks, Some(peaks));
+        approx(clips[1].end_sec(), clips[2].start_sec);
+        approx(clips[2].end_sec(), clips[3].start_sec);
+        approx(clips[3].end_sec(), 7.5);
+    }
+
+    #[test]
+    fn freeze_frame_at_edges_inserts_without_zero_duration_pieces() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // At the clip start: freeze first, then the intact clip shifted
+        // later by the hold.
+        let mut at_start = vec![TimelineClip::new(0, 2.0, 4.0, "Intro", color)];
+        assert!(freeze_frame_at(&mut at_start, 0, 2.0, 1.0));
+        assert_eq!(at_start.len(), 2);
+        approx(at_start[0].start_sec, 2.0);
+        approx(at_start[0].duration_sec, 1.0);
+        assert_eq!(at_start[0].label, "Intro (freeze)");
+        approx(at_start[1].start_sec, 3.0);
+        approx(at_start[1].duration_sec, 4.0);
+        assert_eq!(at_start[1].label, "Intro");
+        approx(at_start[1].end_sec(), 7.0);
+
+        // At the clip end: clip intact, freeze extends it by the hold.
+        let mut at_end = vec![TimelineClip::new(0, 2.0, 4.0, "Intro", color)];
+        assert!(freeze_frame_at(&mut at_end, 0, 6.0, 2.0));
+        assert_eq!(at_end.len(), 2);
+        approx(at_end[0].start_sec, 2.0);
+        approx(at_end[0].duration_sec, 4.0);
+        assert_eq!(at_end[0].label, "Intro");
+        approx(at_end[1].start_sec, 6.0);
+        approx(at_end[1].duration_sec, 2.0);
+        assert_eq!(at_end[1].label, "Intro (freeze)");
+        approx(at_end[1].end_sec(), 8.0);
+
+        // No zero-duration pieces at either edge.
+        assert!(at_start.iter().all(|clip| clip.duration_sec > 0.0));
+        assert!(at_end.iter().all(|clip| clip.duration_sec > 0.0));
+    }
+
+    #[test]
+    fn freeze_frame_at_is_noop_for_invalid_index_time_or_hold() {
+        let base = vec![clip(0, 2.0, 4.0), clip(0, 8.0, 2.0)];
+        // (clip_idx, at_sec, hold_sec)
+        let noop_cases: [(usize, f32, f32); 10] = [
+            (99, 4.0, 1.0),
+            (0, 1.9, 1.0),
+            (0, 6.1, 1.0),
+            (0, -1.0, 1.0),
+            (0, f32::NAN, 1.0),
+            (0, f32::INFINITY, 1.0),
+            (0, 4.0, 0.0),
+            (0, 4.0, -1.0),
+            (0, 4.0, f32::NAN),
+            (0, 4.0, f32::INFINITY),
+        ];
+        for (clip_idx, at_sec, hold_sec) in noop_cases {
+            let mut clips = base.clone();
+            assert!(
+                !freeze_frame_at(&mut clips, clip_idx, at_sec, hold_sec),
+                "idx {clip_idx} at {at_sec} hold {hold_sec}"
+            );
+            assert_eq!(clips, base, "idx {clip_idx} at {at_sec} hold {hold_sec}");
+        }
+
+        // Empty list and a zero-duration clip (no frame to hold) no-op.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!freeze_frame_at(&mut empty, 0, 0.0, 1.0));
+        assert!(empty.is_empty());
+        let mut zero = vec![clip(0, 2.0, 0.0)];
+        let zero_before = zero.clone();
+        assert!(!freeze_frame_at(&mut zero, 0, 2.0, 1.0));
+        assert_eq!(zero, zero_before);
+    }
+
+    // -- editing: freeze-frame on the project model (T605) --------------------
+
+    fn approx64(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn model_clip(
+        id: &str,
+        start_time: f64,
+        duration: f64,
+        in_point: f64,
+        out_point: f64,
+    ) -> crate::model::Clip {
+        use std::collections::BTreeMap;
+        crate::model::Clip {
+            id: id.to_owned(),
+            media_id: "media-1".to_owned(),
+            track_id: "track-1".to_owned(),
+            start_time,
+            duration,
+            in_point,
+            out_point,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: crate::model::Transform {
+                position: crate::model::Point { x: 0.5, y: 0.5 },
+                scale: crate::model::Point { x: 1.0, y: 1.0 },
+                rotation: 0.0,
+                anchor: crate::model::Point { x: 0.5, y: 0.5 },
+                opacity: 1.0,
+                border_radius: None,
+                fit_mode: None,
+                rotate_3d: None,
+                perspective: None,
+                transform_style: None,
+                crop: None,
+                extra: BTreeMap::new(),
+            },
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: Some("red".to_owned()),
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn freeze_frame_at_model_middle_splits_and_inserts_held_clip() {
+        use std::collections::BTreeMap;
+        // A pre-existing freeze entry is retained verbatim on both
+        // playing pieces, and replaced on the held copy.
+        let existing = crate::model::FreezeFrame {
+            id: "ff-existing".to_owned(),
+            clip_id: "clip-a".to_owned(),
+            source_time: 0.5,
+            start_time: 0.5,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        };
+        let mut target = model_clip("clip-a", 2.0, 4.0, 10.0, 14.0);
+        target.freeze_frames = Some(vec![existing.clone()]);
+        let mut clips = vec![model_clip("clip-other", 0.0, 10.0, 0.0, 10.0), target];
+        assert!(freeze_frame_at_model(
+            &mut clips, 1, 4.0, 1.5, "clip-freeze", "clip-right", "ff-new"
+        ));
+        assert_eq!(clips.len(), 4);
+        // Non-target clip untouched.
+        assert_eq!(clips[0], model_clip("clip-other", 0.0, 10.0, 0.0, 10.0));
+        // Left piece keeps id/start/label, cut at t=4 (source 10..12).
+        assert_eq!(clips[1].id, "clip-a");
+        approx64(clips[1].start_time, 2.0);
+        approx64(clips[1].duration, 2.0);
+        approx64(clips[1].in_point, 10.0);
+        approx64(clips[1].out_point, 12.0);
+        assert_eq!(clips[1].label.as_deref(), Some("red"));
+        assert_eq!(clips[1].freeze_frames, Some(vec![existing.clone()]));
+        // Held copy: zero source span at the frozen frame (source 12),
+        // single clip-local freeze entry per TS semantics.
+        assert_eq!(clips[2].id, "clip-freeze");
+        assert_eq!(clips[2].media_id, "media-1");
+        assert_eq!(clips[2].track_id, "track-1");
+        approx64(clips[2].start_time, 4.0);
+        approx64(clips[2].duration, 1.5);
+        approx64(clips[2].in_point, 12.0);
+        approx64(clips[2].out_point, 12.0);
+        assert_eq!(clips[2].speed_keyframes, None);
+        let held = clips[2].freeze_frames.as_ref().expect("freeze entry");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, "ff-new");
+        assert_eq!(held[0].clip_id, "clip-freeze");
+        approx64(held[0].source_time, 0.0);
+        approx64(held[0].start_time, 0.0);
+        approx64(held[0].duration, 1.5);
+        // Remainder resumes after the hold, source 12..14 preserved.
+        assert_eq!(clips[3].id, "clip-right");
+        approx64(clips[3].start_time, 5.5);
+        approx64(clips[3].duration, 2.0);
+        approx64(clips[3].in_point, 12.0);
+        approx64(clips[3].out_point, 14.0);
+        assert_eq!(clips[3].freeze_frames, Some(vec![existing]));
+        approx64(clips[1].start_time + clips[1].duration, clips[2].start_time);
+        approx64(clips[2].start_time + clips[2].duration, clips[3].start_time);
+        approx64(clips[3].start_time + clips[3].duration, 7.5);
+    }
+
+    #[test]
+    fn freeze_frame_at_model_reversed_maps_source_backwards() {
+        let mut target = model_clip("clip-a", 0.0, 4.0, 10.0, 18.0);
+        target.reversed = Some(true);
+        target.speed = Some(-2.0);
+        let mut clips = vec![target];
+        assert!(freeze_frame_at_model(
+            &mut clips, 0, 2.0, 1.0, "clip-freeze", "clip-right", "ff-1"
+        ));
+        assert_eq!(clips.len(), 3);
+        // Halfway through a reversed clip the source frame is the
+        // midpoint (18 - 8 * 0.5 = 14); pieces are min/max bounds.
+        approx64(clips[0].in_point, 14.0);
+        approx64(clips[0].out_point, 18.0);
+        approx64(clips[1].in_point, 14.0);
+        approx64(clips[1].out_point, 14.0);
+        approx64(clips[2].in_point, 10.0);
+        approx64(clips[2].out_point, 14.0);
+        approx64(clips[2].start_time, 3.0);
+        approx64(clips[2].duration, 2.0);
+    }
+
+    #[test]
+    fn freeze_frame_at_model_edges_inserts_without_zero_duration_pieces() {
+        // At the clip start: freeze first (holding the in frame), then
+        // the intact clip shifted later by the hold.
+        let mut at_start = vec![model_clip("clip-a", 2.0, 4.0, 10.0, 14.0)];
+        assert!(freeze_frame_at_model(
+            &mut at_start, 0, 2.0, 1.0, "clip-freeze", "clip-right", "ff-1"
+        ));
+        assert_eq!(at_start.len(), 2);
+        assert_eq!(at_start[0].id, "clip-freeze");
+        approx64(at_start[0].start_time, 2.0);
+        approx64(at_start[0].duration, 1.0);
+        approx64(at_start[0].in_point, 10.0);
+        approx64(at_start[0].out_point, 10.0);
+        assert_eq!(at_start[1].id, "clip-a");
+        approx64(at_start[1].start_time, 3.0);
+        approx64(at_start[1].duration, 4.0);
+        approx64(at_start[1].in_point, 10.0);
+        approx64(at_start[1].out_point, 14.0);
+        assert_eq!(at_start[1].freeze_frames, None);
+
+        // At the clip end: clip intact, freeze extends it by the hold
+        // (holding the out frame).
+        let mut at_end = vec![model_clip("clip-a", 2.0, 4.0, 10.0, 14.0)];
+        assert!(freeze_frame_at_model(
+            &mut at_end, 0, 6.0, 2.0, "clip-freeze", "clip-right", "ff-1"
+        ));
+        assert_eq!(at_end.len(), 2);
+        assert_eq!(at_end[0].id, "clip-a");
+        approx64(at_end[0].duration, 4.0);
+        assert_eq!(at_end[1].id, "clip-freeze");
+        approx64(at_end[1].start_time, 6.0);
+        approx64(at_end[1].duration, 2.0);
+        approx64(at_end[1].in_point, 14.0);
+        approx64(at_end[1].out_point, 14.0);
+
+        assert!(at_start.iter().all(|clip| clip.duration > 0.0));
+        assert!(at_end.iter().all(|clip| clip.duration > 0.0));
+    }
+
+    #[test]
+    fn freeze_frame_at_model_is_noop_for_invalid_inputs() {
+        use std::collections::BTreeMap;
+        let mut target = model_clip("clip-a", 2.0, 4.0, 10.0, 14.0);
+        target.freeze_frames = Some(vec![crate::model::FreezeFrame {
+            id: "ff-existing".to_owned(),
+            clip_id: "clip-a".to_owned(),
+            source_time: 0.5,
+            start_time: 0.5,
+            duration: 1.0,
+            extra: BTreeMap::new(),
+        }]);
+        let base = vec![target, model_clip("clip-b", 8.0, 2.0, 0.0, 2.0)];
+        // (clip_idx, at_sec, hold_sec, freeze_clip_id, remainder_clip_id, freeze_frame_id)
+        let noop_cases: [(usize, f64, f64, &str, &str, &str); 13] = [
+            (99, 4.0, 1.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, 1.9, 1.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, 6.1, 1.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, f64::NAN, 1.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, 4.0, 0.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, 4.0, -1.0, "clip-freeze", "clip-right", "ff-new"),
+            (0, 4.0, f64::NAN, "clip-freeze", "clip-right", "ff-new"),
+            (0, 4.0, f64::INFINITY, "clip-freeze", "clip-right", "ff-new"),
+            (0, 4.0, 1.0, "", "clip-right", "ff-new"),
+            (0, 4.0, 1.0, "clip-freeze", "", "ff-new"),
+            (0, 4.0, 1.0, "clip-freeze", "clip-right", ""),
+            (0, 4.0, 1.0, "clip-b", "clip-right", "ff-new"),
+            (0, 4.0, 1.0, "clip-freeze", "clip-freeze", "ff-new"),
+        ];
+        for (idx, at, hold, freeze_id, remainder_id, frame_id) in noop_cases {
+            let mut clips = base.clone();
+            assert!(
+                !freeze_frame_at_model(
+                    &mut clips, idx, at, hold, freeze_id, remainder_id, frame_id
+                ),
+                "idx {idx} at {at} hold {hold} ids {freeze_id}/{remainder_id}/{frame_id}"
+            );
+            assert_eq!(clips, base, "idx {idx} at {at} hold {hold}");
+        }
+        // Duplicate freeze-frame id already on the slice.
+        let mut clips = base.clone();
+        assert!(!freeze_frame_at_model(
+            &mut clips, 0, 4.0, 1.0, "clip-freeze", "clip-right", "ff-existing"
+        ));
+        assert_eq!(clips, base);
+
+        // Empty list, zero-duration clip, and negative start no-op.
+        let mut empty: Vec<crate::model::Clip> = Vec::new();
+        assert!(!freeze_frame_at_model(
+            &mut empty, 0, 0.0, 1.0, "clip-freeze", "clip-right", "ff-new"
+        ));
+        assert!(empty.is_empty());
+        let mut zero = vec![model_clip("clip-z", 2.0, 0.0, 10.0, 10.0)];
+        let zero_before = zero.clone();
+        assert!(!freeze_frame_at_model(
+            &mut zero, 0, 2.0, 1.0, "clip-freeze", "clip-right", "ff-new"
+        ));
+        assert_eq!(zero, zero_before);
+        let mut negative = vec![model_clip("clip-n", -1.0, 4.0, 0.0, 4.0)];
+        let negative_before = negative.clone();
+        assert!(!freeze_frame_at_model(
+            &mut negative, 0, 0.0, 1.0, "clip-freeze", "clip-right", "ff-new"
+        ));
+        assert_eq!(negative, negative_before);
     }
 
     // -- editing: delete ------------------------------------------------------
@@ -2264,6 +4000,372 @@ mod tests {
         assert_eq!(state.selected, None);
     }
 
+    // -- editing: roll / slide / slip (T557) ------------------------------
+
+    #[test]
+    fn roll_edit_moves_the_shared_edge_both_ways() {
+        // Left clip 0..4, right clip 4..7 on track 0.
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 3.0)];
+        let applied = roll_edit(&mut clips, 0, 1.5).unwrap();
+        approx(applied, 1.5);
+        // Left grows by the delta; right starts later and shrinks, its
+        // end (7) and the left start (0) stay put.
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 5.5);
+        approx(clips[1].start_sec, 5.5);
+        approx(clips[1].duration_sec, 1.5);
+        approx(clips[1].end_sec(), 7.0);
+
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 3.0)];
+        let applied = roll_edit(&mut clips, 0, -1.0).unwrap();
+        approx(applied, -1.0);
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 4.0);
+        approx(clips[1].end_sec(), 7.0);
+    }
+
+    #[test]
+    fn roll_edit_clamps_to_minimum_durations() {
+        // Rolling right is bounded by the right clip's floor:
+        // applied = 3 - 0.1 = 2.9.
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 3.0)];
+        let applied = roll_edit(&mut clips, 0, 100.0).unwrap();
+        approx(applied, 2.9);
+        approx(clips[0].duration_sec, 6.9);
+        approx(clips[1].start_sec, 6.9);
+        approx(clips[1].duration_sec, MIN_CLIP_DURATION_SEC);
+
+        // Rolling left is bounded by the left clip's floor:
+        // applied = -(4 - 0.1) = -3.9.
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 3.0)];
+        let applied = roll_edit(&mut clips, 0, -100.0).unwrap();
+        approx(applied, -3.9);
+        approx(clips[0].duration_sec, MIN_CLIP_DURATION_SEC);
+        approx(clips[1].start_sec, 0.1);
+        approx(clips[1].duration_sec, 6.9);
+
+        // A clip already shorter than the minimum keeps its duration as
+        // the floor (trim_min_duration_sec), so it cannot shrink at all.
+        let mut clips = vec![clip(0, 0.0, 0.05), clip(0, 0.05, 2.0)];
+        let applied = roll_edit(&mut clips, 0, -1.0).unwrap();
+        approx(applied, 0.0);
+        approx(clips[0].duration_sec, 0.05);
+        approx(clips[1].start_sec, 0.05);
+        approx(clips[1].duration_sec, 2.0);
+    }
+
+    #[test]
+    fn roll_edit_requires_an_adjacent_same_track_neighbour() {
+        // A gap at the cut is not a shared edge.
+        let mut gapped = vec![clip(0, 0.0, 2.0), clip(0, 3.0, 2.0)];
+        let before = gapped.clone();
+        assert_eq!(roll_edit(&mut gapped, 0, 1.0), None);
+        assert_eq!(gapped, before);
+
+        // A touching clip on another track does not count.
+        let mut cross_track = vec![clip(0, 0.0, 2.0), clip(1, 2.0, 2.0)];
+        assert_eq!(roll_edit(&mut cross_track, 0, 1.0), None);
+
+        // No following clip, bad index and empty slice.
+        let mut lone = vec![clip(0, 0.0, 2.0)];
+        assert_eq!(roll_edit(&mut lone, 0, 1.0), None);
+        assert_eq!(roll_edit(&mut lone, 9, 1.0), None);
+        assert_eq!(roll_edit(&mut [], 0, 1.0), None);
+
+        // Non-finite delta on a valid pair applies nothing.
+        let mut clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 3.0)];
+        let before = clips.clone();
+        approx(roll_edit(&mut clips, 0, f32::NAN).unwrap(), 0.0);
+        approx(roll_edit(&mut clips, 0, f32::INFINITY).unwrap(), 0.0);
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn roll_edit_finds_the_right_clip_temporally_not_by_index() {
+        // Right clip first in the slice: left_index still addresses the
+        // temporal left clip, and the temporal right one moves.
+        let mut clips = vec![clip(0, 4.0, 3.0), clip(0, 0.0, 4.0)];
+        let applied = roll_edit(&mut clips, 1, 1.0).unwrap();
+        approx(applied, 1.0);
+        approx(clips[1].duration_sec, 5.0);
+        approx(clips[0].start_sec, 5.0);
+        approx(clips[0].duration_sec, 2.0);
+
+        // Within the 1e-4 adjacency tolerance counts as touching; a
+        // wider gap does not.
+        let mut near = vec![clip(0, 0.0, 2.0), clip(0, 2.000_05, 2.0)];
+        approx(roll_edit(&mut near, 0, 0.5).unwrap(), 0.5);
+        approx(near[0].duration_sec, 2.5);
+        approx(near[1].start_sec, 2.500_05);
+        let mut far = vec![clip(0, 0.0, 2.0), clip(0, 2.001, 2.0)];
+        assert_eq!(roll_edit(&mut far, 0, 0.5), None);
+    }
+
+    #[test]
+    fn slide_clip_moves_the_clip_and_resizes_both_neighbours() {
+        // Previous 0..2, subject 2..5, next 5..9 on track 0.
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        let applied = slide_clip(&mut clips, 1, 1.0).unwrap();
+        approx(applied, 1.0);
+        // Previous grows to fill, subject moves (duration unchanged),
+        // next starts later and shrinks; outer ends (0 and 9) stay put.
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 6.0);
+        approx(clips[2].duration_sec, 3.0);
+        approx(clips[2].end_sec(), 9.0);
+
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        let applied = slide_clip(&mut clips, 1, -0.5).unwrap();
+        approx(applied, -0.5);
+        approx(clips[0].duration_sec, 1.5);
+        approx(clips[1].start_sec, 1.5);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 4.5);
+        approx(clips[2].duration_sec, 4.5);
+        approx(clips[2].end_sec(), 9.0);
+    }
+
+    #[test]
+    fn slide_clip_clamps_to_neighbour_minimum_durations() {
+        // Sliding right is bounded by the following clip's floor:
+        // applied = 4 - 0.1 = 3.9.
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        let applied = slide_clip(&mut clips, 1, 100.0).unwrap();
+        approx(applied, 3.9);
+        approx(clips[0].duration_sec, 5.9);
+        approx(clips[1].start_sec, 5.9);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 8.9);
+        approx(clips[2].duration_sec, MIN_CLIP_DURATION_SEC);
+
+        // Sliding left is bounded by the previous clip's floor:
+        // applied = -(2 - 0.1) = -1.9.
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        let applied = slide_clip(&mut clips, 1, -100.0).unwrap();
+        approx(applied, -1.9);
+        approx(clips[0].duration_sec, MIN_CLIP_DURATION_SEC);
+        approx(clips[1].start_sec, 0.1);
+        approx(clips[1].duration_sec, 3.0);
+        approx(clips[2].start_sec, 3.1);
+        approx(clips[2].duration_sec, 5.9);
+    }
+
+    #[test]
+    fn slide_clip_requires_adjacent_neighbours_on_both_sides() {
+        let base = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        // First clip has no previous neighbour, last has no next one.
+        let mut clips = base.clone();
+        assert_eq!(slide_clip(&mut clips, 0, 1.0), None);
+        assert_eq!(slide_clip(&mut clips, 2, 1.0), None);
+        assert_eq!(slide_clip(&mut clips, 9, 1.0), None);
+        assert_eq!(clips, base);
+
+        // A gap on either side breaks the slide.
+        let mut gap_after = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 3.0), clip(0, 6.0, 4.0)];
+        let before = gap_after.clone();
+        assert_eq!(slide_clip(&mut gap_after, 1, 1.0), None);
+        assert_eq!(gap_after, before);
+        let mut gap_before = vec![clip(0, 0.0, 1.0), clip(0, 2.0, 3.0), clip(0, 5.0, 4.0)];
+        assert_eq!(slide_clip(&mut gap_before, 1, 1.0), None);
+
+        // Non-finite delta with both neighbours present applies nothing.
+        let mut clips = base.clone();
+        approx(slide_clip(&mut clips, 1, f32::NAN).unwrap(), 0.0);
+        assert_eq!(clips, base);
+    }
+
+    #[test]
+    fn slip_clip_returns_an_offset_without_moving_any_clip() {
+        // Slip is a pure offset computation: the clip it conceptually
+        // applies to is not passed in and cannot move.
+        let subject = clip(0, 2.0, 3.0);
+        let slipped = slip_clip(SlipState::default(), 2.0, 5.0, 5.0);
+        approx(slipped.offset_sec, 2.0);
+        approx(subject.start_sec, 2.0);
+        approx(subject.duration_sec, 3.0);
+        // The offset applies equally to both base source points.
+        approx(slipped.source_in_sec(10.0), 12.0);
+        approx(slipped.source_out_sec(13.0), 15.0);
+
+        // Slipping back earlier than the base window.
+        let slipped = slip_clip(slipped, -3.0, 5.0, 5.0);
+        approx(slipped.offset_sec, -1.0);
+        approx(slipped.source_in_sec(10.0), 9.0);
+        approx(slipped.source_out_sec(13.0), 12.0);
+    }
+
+    #[test]
+    fn slip_clip_clamps_to_the_headrooms() {
+        // Offset is clamped to [-before, after] of the base window.
+        let state = SlipState::new(2.0);
+        approx(slip_clip(state, 100.0, 5.0, 3.0).offset_sec, 3.0);
+        approx(slip_clip(state, -100.0, 5.0, 3.0).offset_sec, -5.0);
+        // ...even when the current offset already lies outside it.
+        approx(slip_clip(SlipState::new(10.0), 0.0, 5.0, 3.0).offset_sec, 3.0);
+        // Infinite headroom is unbounded; invalid headrooms are zero room.
+        approx(
+            slip_clip(state, 1000.0, f32::INFINITY, f32::INFINITY).offset_sec,
+            1002.0,
+        );
+        approx(
+            slip_clip(SlipState::default(), 1.0, f32::NAN, -1.0).offset_sec,
+            0.0,
+        );
+        // Non-finite delta leaves the sanitized current offset unchanged
+        // (unclamped), and a struct-literal NaN offset reads as zero.
+        approx(slip_clip(SlipState::new(10.0), f32::NAN, 5.0, 3.0).offset_sec, 10.0);
+        approx(
+            slip_clip(SlipState { offset_sec: f32::NAN }, 1.0, 5.0, 5.0).offset_sec,
+            1.0,
+        );
+
+        // SlipState::new sanitizes non-finite offsets but keeps negatives;
+        // source helpers sanitize a negative/non-finite base to 0.
+        approx(SlipState::new(f32::NAN).offset_sec, 0.0);
+        approx(SlipState::new(f32::INFINITY).offset_sec, 0.0);
+        approx(SlipState::new(-1.5).offset_sec, -1.5);
+        approx(SlipState::new(2.0).source_in_sec(-5.0), 2.0);
+        approx(SlipState::new(2.0).source_out_sec(f32::NAN), 2.0);
+    }
+
+    // -- find (T624) ----------------------------------------------------------
+
+    fn labelled_clip(label: &str) -> TimelineClip {
+        TimelineClip::new(0, 0.0, 1.0, label, Color32::from_rgb(80, 140, 220))
+    }
+
+    #[test]
+    fn find_clips_matches_label_case_insensitively_by_substring() {
+        let clips = vec![
+            labelled_clip("Intro"),
+            labelled_clip("B-roll"),
+            labelled_clip("INTRO CUT"),
+            labelled_clip("outro"),
+            labelled_clip(""),
+        ];
+        // Case-insensitive on both sides, substring (not just prefix),
+        // indices in slice order; empty labels never match a real query.
+        assert_eq!(find_clips(&clips, "intro"), vec![0, 2]);
+        assert_eq!(find_clips(&clips, "INTRO"), vec![0, 2]);
+        assert_eq!(find_clips(&clips, "IntRo Cu"), vec![2]);
+        assert_eq!(find_clips(&clips, "tro"), vec![0, 2, 3]);
+        // Surrounding whitespace in the query is ignored.
+        assert_eq!(find_clips(&clips, "  b-Roll\t"), vec![1]);
+        // Unicode case folding (`to_lowercase`), not ASCII-only.
+        let accented = vec![labelled_clip("Café"), labelled_clip("CAFE")];
+        assert_eq!(find_clips(&accented, "CAFÉ"), vec![0]);
+        // Slice order wins over time order: results are not re-sorted.
+        let color = Color32::from_rgb(10, 20, 30);
+        let out_of_order = vec![
+            TimelineClip::new(0, 30.0, 1.0, "hit later", color),
+            TimelineClip::new(0, 0.0, 1.0, "hit sooner", color),
+        ];
+        assert_eq!(find_clips(&out_of_order, "hit"), vec![0, 1]);
+    }
+
+    #[test]
+    fn find_clips_empty_query_and_no_match_yield_no_indices() {
+        let clips = vec![labelled_clip("Intro"), labelled_clip("")];
+        assert!(find_clips(&clips, "").is_empty());
+        assert!(find_clips(&clips, "   \t ").is_empty());
+        assert!(find_clips(&clips, "missing").is_empty());
+        assert!(find_clips(&[], "intro").is_empty());
+    }
+
+    #[test]
+    fn find_state_next_and_prev_cycle_through_matches_and_wrap() {
+        let clips = vec![
+            labelled_clip("Intro"),
+            labelled_clip("B-roll"),
+            labelled_clip("Intro alt"),
+            labelled_clip("Outro"),
+            labelled_clip("intro final"),
+        ];
+        let mut state = FindState::new("INTRO");
+        assert_eq!(state.query, "INTRO");
+        assert_eq!(state.current_match, None);
+        assert_eq!(state.current_clip_index(&clips), None);
+        assert_eq!(state.matches(&clips), vec![0, 2, 4]);
+
+        // Next from no current match selects the first match, then
+        // walks forward and wraps from the last back to the first.
+        // `current_match` is the ordinal in the match list, and the
+        // returned value is the clip index to select/highlight.
+        assert_eq!(state.next_match(&clips), Some(0));
+        assert_eq!(state.current_match, Some(0));
+        assert_eq!(state.next_match(&clips), Some(2));
+        assert_eq!(state.current_match, Some(1));
+        assert_eq!(state.next_match(&clips), Some(4));
+        assert_eq!(state.current_clip_index(&clips), Some(4));
+        assert_eq!(state.next_match(&clips), Some(0));
+
+        // Prev wraps the other way (first -> last).
+        assert_eq!(state.prev_match(&clips), Some(4));
+        assert_eq!(state.prev_match(&clips), Some(2));
+        assert_eq!(state.current_match, Some(1));
+
+        // Prev from no current match selects the last match.
+        let mut fresh = FindState::default();
+        fresh.set_query("intro");
+        assert_eq!(fresh.prev_match(&clips), Some(4));
+        assert_eq!(fresh.current_match, Some(2));
+
+        // A single match stays put under both next and prev.
+        let mut single = FindState::new("b-roll");
+        assert_eq!(single.next_match(&clips), Some(1));
+        assert_eq!(single.next_match(&clips), Some(1));
+        assert_eq!(single.prev_match(&clips), Some(1));
+        assert_eq!(single.current_match, Some(0));
+    }
+
+    #[test]
+    fn find_state_no_matches_stale_current_and_query_reset() {
+        let clips = vec![labelled_clip("Intro"), labelled_clip("B-roll")];
+
+        // No matches: cycling returns None and clears the position.
+        let mut state = FindState {
+            query: "missing".to_string(),
+            current_match: Some(0),
+        };
+        assert_eq!(state.next_match(&clips), None);
+        assert_eq!(state.current_match, None);
+        assert_eq!(state.prev_match(&clips), None);
+        assert_eq!(state.current_clip_index(&clips), None);
+        // Empty query and empty clip list behave the same.
+        let mut empty_query = FindState::new("");
+        assert_eq!(empty_query.next_match(&clips), None);
+        assert_eq!(empty_query.prev_match(&[]), None);
+        assert_eq!(empty_query.current_match, None);
+
+        // A stale ordinal (past the end of the match list) resolves to
+        // None read-only, and cycling treats it as "no current match":
+        // next selects the first match, prev the last (here the only).
+        let mut stale = FindState {
+            query: "intro".to_string(),
+            current_match: Some(9),
+        };
+        assert_eq!(stale.current_clip_index(&clips), None);
+        assert_eq!(stale.next_match(&clips), Some(0));
+        assert_eq!(stale.current_match, Some(0));
+        let mut stale = FindState {
+            query: "intro".to_string(),
+            current_match: Some(9),
+        };
+        assert_eq!(stale.prev_match(&clips), Some(0));
+
+        // Changing the query resets the position for the new search.
+        let mut state = FindState::new("intro");
+        assert_eq!(state.next_match(&clips), Some(0));
+        state.set_query("b-roll");
+        assert_eq!(state.query, "b-roll");
+        assert_eq!(state.current_match, None);
+        assert_eq!(state.next_match(&clips), Some(1));
+    }
+
     #[test]
     fn paint_helpers_pick_readable_colours() {
         assert_eq!(lighten(Color32::BLACK, 0.0), Color32::BLACK);
@@ -2389,5 +4491,116 @@ mod tests {
         assert!(split_at_playhead(&mut plain, 1.0));
         assert_eq!(plain[0].peaks, None);
         assert_eq!(plain[1].peaks, None);
+    }
+
+    // -- ruler markers (T601) ---------------------------------------------
+
+    fn marker(time_sec: f64, label: &str, color: &str) -> crate::markers::MarkerView {
+        crate::markers::MarkerView::new(time_sec, label, color)
+    }
+
+    #[test]
+    fn state_defaults_to_no_markers_and_holds_caller_supplied_ones() {
+        let mut state = TimelineState::default();
+        assert!(state.markers.is_empty(), "nothing painted by default");
+        state.markers = vec![marker(2.5, "Intro", "#ef4444")];
+        assert_eq!(state.markers.len(), 1);
+        assert_eq!(state.markers[0].label, "Intro");
+        approx(marker_time_sec(&state.markers[0]), 2.5);
+    }
+
+    #[test]
+    fn marker_time_sec_sanitizes_f64_times() {
+        approx(marker_time_sec(&marker(2.5, "x", "")), 2.5);
+        approx(marker_time_sec(&marker(0.0, "x", "")), 0.0);
+        approx(marker_time_sec(&marker(-3.0, "x", "")), 0.0);
+        approx(marker_time_sec(&marker(f64::NAN, "x", "")), 0.0);
+        approx(marker_time_sec(&marker(f64::INFINITY, "x", "")), 0.0);
+        approx(marker_time_sec(&marker(f64::NEG_INFINITY, "x", "")), 0.0);
+        // Huge finite times saturate instead of wrapping to a small x.
+        approx(marker_time_sec(&marker(1e300, "x", "")), f32::MAX);
+    }
+
+    #[test]
+    fn marker_x_positions_map_marker_times_onto_the_ruler() {
+        let markers = vec![
+            marker(0.0, "start", ""),
+            marker(2.5, "mid", ""),
+            marker(10.0, "end", ""),
+        ];
+        assert_eq!(
+            marker_x_positions(&markers, 100.0, 80.0),
+            vec![100.0, 300.0, 900.0]
+        );
+        // Slice order is preserved (painting does not sort markers).
+        let unsorted = vec![marker(10.0, "b", ""), marker(0.0, "a", "")];
+        assert_eq!(marker_x_positions(&unsorted, 100.0, 80.0), vec![900.0, 100.0]);
+        // Singular helper agrees with the plural positions.
+        approx(marker_x(&markers[1], 100.0, 80.0), 300.0);
+        // No markers: no positions. Invalid zoom: everything at origin.
+        assert!(marker_x_positions(&[], 100.0, 80.0).is_empty());
+        assert_eq!(marker_x_positions(&markers, 100.0, 0.0), vec![100.0, 100.0, 100.0]);
+        // Negative/non-finite marker times sanitize onto the origin.
+        let broken = vec![marker(-1.0, "x", ""), marker(f64::NAN, "y", "")];
+        assert_eq!(marker_x_positions(&broken, 100.0, 80.0), vec![100.0, 100.0]);
+    }
+
+    #[test]
+    fn marker_diamond_points_are_the_cardinal_corners() {
+        let points = marker_diamond_points(100.0, 20.0, MARKER_DIAMOND_HALF_SIZE_PX);
+        assert_eq!(points[0], Pos2::new(100.0, 15.0), "top");
+        assert_eq!(points[1], Pos2::new(105.0, 20.0), "right");
+        assert_eq!(points[2], Pos2::new(100.0, 25.0), "bottom");
+        assert_eq!(points[3], Pos2::new(95.0, 20.0), "left");
+        // A zero half-size collapses every corner onto the centre.
+        assert!(marker_diamond_points(7.0, 9.0, 0.0).iter().all(|p| *p == Pos2::new(7.0, 9.0)));
+    }
+
+    #[test]
+    fn marker_hit_rect_spans_the_ruler_at_the_hit_width() {
+        let ruler = Rect::from_min_max(Pos2::new(100.0, 0.0), Pos2::new(500.0, RULER_HEIGHT));
+        let hit = marker_hit_rect(300.0, ruler);
+        approx(hit.min.x, 300.0 - MARKER_HIT_HALF_WIDTH_PX);
+        approx(hit.max.x, 300.0 + MARKER_HIT_HALF_WIDTH_PX);
+        approx(hit.min.y, ruler.min.y);
+        approx(hit.max.y, ruler.max.y);
+        assert!(hit.contains(Pos2::new(300.0, 14.0)), "diamond centre column");
+    }
+
+    #[test]
+    fn marker_paint_color_parses_hex_and_falls_back_to_the_default() {
+        assert_eq!(
+            marker_paint_color(&marker(0.0, "x", "#ef4444")),
+            Color32::from_rgb(239, 68, 68)
+        );
+        assert_eq!(
+            marker_paint_color(&marker(0.0, "x", "00ff00")),
+            Color32::from_rgb(0, 255, 0)
+        );
+        assert_eq!(
+            marker_paint_color(&marker(0.0, "x", "  #FF8000  ")),
+            Color32::from_rgb(255, 128, 0)
+        );
+        // The fallback is the markers-panel default colour (#3b82f6).
+        assert_eq!(DEFAULT_MARKER_PAINT_COLOR, Color32::from_rgb(0x3b, 0x82, 0xf6));
+        for bad in ["", "red", "#fff", "#gggggg", "#12345", "#1234567"] {
+            assert_eq!(
+                marker_paint_color(&marker(0.0, "x", bad)),
+                DEFAULT_MARKER_PAINT_COLOR,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn marker_hover_text_shows_label_and_sanitized_timecode() {
+        assert_eq!(marker_hover_text(&marker(65.0, "Intro", "")), "Intro (01:05)");
+        // Fractional seconds truncate like the ruler labels.
+        assert_eq!(marker_hover_text(&marker(65.9, "Intro", "")), "Intro (01:05)");
+        // Blank labels show just the timecode; bad times read as 00:00.
+        assert_eq!(marker_hover_text(&marker(65.0, "", "")), "01:05");
+        assert_eq!(marker_hover_text(&marker(65.0, "  ", "")), "01:05");
+        assert_eq!(marker_hover_text(&marker(-1.0, "Intro", "")), "Intro (00:00)");
+        assert_eq!(marker_hover_text(&marker(f64::NAN, "Intro", "")), "Intro (00:00)");
     }
 }

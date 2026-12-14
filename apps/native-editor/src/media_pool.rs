@@ -175,6 +175,11 @@ pub fn media_id_for_path(path: &Path) -> MediaId {
 pub struct MediaItem {
     pub id: MediaId,
     pub path: PathBuf,
+    /// Low-resolution proxy rendition of `path`, when one has been
+    /// generated/attached; `None` until then. Additive: constructors
+    /// default it to `None`, and [`effective_source_path`] falls back
+    /// to `path` while it is absent.
+    pub proxy_path: Option<PathBuf>,
     pub name: String,
     pub kind: MediaKind,
     /// Container duration in seconds, filled in by the probe thread;
@@ -190,6 +195,7 @@ impl fmt::Debug for MediaItem {
         f.debug_struct("MediaItem")
             .field("id", &self.id)
             .field("path", &self.path)
+            .field("proxy_path", &self.proxy_path)
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("duration_sec", &self.duration_sec)
@@ -204,6 +210,7 @@ impl PartialEq for MediaItem {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.path == other.path
+            && self.proxy_path == other.proxy_path
             && self.name == other.name
             && self.kind == other.kind
             && self.duration_sec == other.duration_sec
@@ -216,6 +223,7 @@ impl Clone for MediaItem {
         Self {
             id: self.id,
             path: self.path.clone(),
+            proxy_path: self.proxy_path.clone(),
             name: self.name.clone(),
             kind: self.kind,
             duration_sec: self.duration_sec,
@@ -236,6 +244,7 @@ impl MediaItem {
         Self {
             id: media_id_for_path(&path),
             path: path.clone(),
+            proxy_path: None,
             name,
             kind: classify_path(&path),
             duration_sec: None,
@@ -246,6 +255,17 @@ impl MediaItem {
     /// Alias for [`Self::new`].
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self::new(path)
+    }
+}
+
+/// Effective source path for `item`: its proxy path when `use_proxy`
+/// is set and a proxy is present (`item.proxy_path.is_some()`),
+/// otherwise the original `item.path`. Pure: no filesystem access,
+/// and the no-proxy case always falls back to the original path.
+pub fn effective_source_path<'a>(item: &'a MediaItem, use_proxy: bool) -> &'a Path {
+    match (use_proxy, item.proxy_path.as_deref()) {
+        (true, Some(proxy_path)) => proxy_path,
+        _ => &item.path,
     }
 }
 
@@ -580,9 +600,10 @@ impl MediaPool {
 
     /// Render the media pool panel into `ui`: an "Import media" button
     /// (backed by the injected `pick_files` dialog closure), then one
-    /// row per item (kind, name, duration/probing state, thumbnail
-    /// placeholder) with an "Add to timeline" button. Requests probes
-    /// for unprobed items and polls results before drawing. Returns
+    /// row per item (kind, name, "Proxy" badge when a proxy is present,
+    /// duration/probing state, thumbnail placeholder) with an
+    /// "Add to timeline" button. Requests probes for unprobed items
+    /// and polls results before drawing. Returns
     /// the actions clicked this frame (usually empty or one
     /// [`MediaPoolAction::AddToTimeline`]).
     pub fn show_panel(
@@ -615,6 +636,9 @@ impl MediaPool {
                     }
                     ui.label(format!("[{}]", item.kind.label()));
                     ui.label(&item.name);
+                    if item.proxy_path.is_some() {
+                        ui.label("Proxy");
+                    }
                     match item.duration_sec {
                         Some(duration_sec) => {
                             ui.label(format_duration(duration_sec));
@@ -831,10 +855,55 @@ mod tests {
         let item = MediaItem::new("/media/My Clip.MP4");
         assert_eq!(item.id, media_id_for_path(Path::new("/media/My Clip.MP4")));
         assert_eq!(item.path, PathBuf::from("/media/My Clip.MP4"));
+        assert_eq!(item.proxy_path, None);
         assert_eq!(item.name, "My Clip.MP4");
         assert_eq!(item.kind, MediaKind::Video);
         assert_eq!(item.duration_sec, None);
         assert!(item.thumb.is_none());
+    }
+
+    #[test]
+    fn effective_source_path_prefers_proxy_only_when_requested_and_present() {
+        // No proxy: both modes fall back to the original path.
+        let item = MediaItem::new("/media/clip.mp4");
+        assert_eq!(item.proxy_path, None);
+        assert_eq!(effective_source_path(&item, false), Path::new("/media/clip.mp4"));
+        assert_eq!(effective_source_path(&item, true), Path::new("/media/clip.mp4"));
+
+        // Proxy present: used only when `use_proxy` is set.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        item.proxy_path = Some(PathBuf::from("/media/proxies/clip.proxy.mp4"));
+        assert_eq!(effective_source_path(&item, false), Path::new("/media/clip.mp4"));
+        assert_eq!(
+            effective_source_path(&item, true),
+            Path::new("/media/proxies/clip.proxy.mp4")
+        );
+        // The returned path borrows from the item (no copy/allocation).
+        assert!(std::ptr::eq(
+            effective_source_path(&item, true),
+            item.proxy_path.as_deref().expect("proxy present")
+        ));
+        assert!(std::ptr::eq(effective_source_path(&item, false), item.path.as_path()));
+    }
+
+    #[test]
+    fn media_item_proxy_path_clone_and_partial_eq() {
+        let mut item = MediaItem::new("/media/clip.mp4");
+        assert_eq!(item.clone(), item);
+
+        item.proxy_path = Some(PathBuf::from("/media/proxies/clip.proxy.mp4"));
+        let cloned = item.clone();
+        assert_eq!(cloned, item);
+        assert_eq!(
+            cloned.proxy_path,
+            Some(PathBuf::from("/media/proxies/clip.proxy.mp4"))
+        );
+
+        // A differing proxy path breaks equality even when every other
+        // field matches.
+        let other = MediaItem::new("/media/clip.mp4");
+        assert_ne!(other, item);
+        assert_ne!(format!("{:?}", item), format!("{:?}", other));
     }
 
     #[test]

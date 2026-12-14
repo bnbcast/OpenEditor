@@ -29,3 +29,26 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 egui = "0.29"
 eframe = { version = "0.29", features = ["wgpu"] }
+
+# Release ship profile (native-desktop.yml builds `cargo build --release`):
+# strip drops symbols -- the biggest size win and slightly faster
+# load/page-in, at the cost of symbolication in shipped crashes; thin
+# (not fat) LTO gives cross-crate egui/wgpu dead-code elimination and
+# inlining for size/runtime perf with far less link time/memory than
+# fat LTO; codegen-units=1 maximises intra-crate optimisation at the
+# cost of serialised, slower release codegen -- accepted because it is
+# release-only (dev builds untouched, 60-min CI job). Net startup
+# effect is neutral-to-slightly-better from the smaller binary; the
+# wins are download size, page-in, and render perf, not cold start.
+# panic="unwind" is Cargo's default, kept explicitly (not "abort"):
+# worker threads rely on unwind -- scoped-thread join() -> Err and
+# poisoned-Mutex recovery in export.rs/export_queue.rs; abort would
+# kill the whole process on a thread panic instead. There is no
+# [workspace] root, so this profile does NOT propagate to the
+# standalone editor-core crate (gated via its own --manifest-path
+# build); editor-core would need its own [profile.release] to match.
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

@@ -7,6 +7,12 @@
 //! (the `generate_handler!` list stays byte-identical), and a native/egui
 //! shell can call the same functions directly from worker threads.
 
+/// Pure audio layout/channel parsers (`parse_audio_stream_line`, `channel_count`).
+pub mod audio_probe;
+
+/// Pure one-shot decode argv builder (`build_decode_args`, `DecodeSpec`).
+pub mod decode_args;
+
 /// Default-path ffmpeg argv builder (pure `Value -> Vec<String>`).
 pub mod export_args;
 

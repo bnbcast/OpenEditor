@@ -8,10 +8,15 @@
 #![forbid(unsafe_code)]
 
 pub mod about;
+pub mod ai_chat;
+pub mod ai_settings;
 pub mod app;
+pub mod audio_rack;
 pub mod autosave;
 pub mod captions;
 pub mod color;
+pub mod crash;
+pub mod crop;
 pub mod effects;
 pub mod export;
 pub mod export_dialog;
@@ -19,22 +24,28 @@ pub mod export_queue;
 pub mod fonts;
 pub mod i18n;
 pub mod inspector;
+pub mod keyframes;
+pub mod markers;
 pub mod mcp_server;
 pub mod media_pool;
 pub mod mixer;
 pub mod model;
 pub mod preview;
 pub mod project_io;
+pub mod render_cache_panel;
 pub mod settings;
+pub mod shapes;
 pub mod share;
 pub mod shortcuts_help;
 pub mod speed;
 pub mod templates;
 pub mod text_clip;
 pub mod timeline;
+pub mod transcript;
 pub mod transitions;
 pub mod transport;
 pub mod undo;
+pub mod voiceover;
 pub mod waveform;
 pub mod welcome;
 

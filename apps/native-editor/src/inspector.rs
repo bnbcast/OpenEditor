@@ -40,6 +40,16 @@ pub const MAX_ROTATION_DEGREES: f32 = 180.0;
 pub const MIN_VOLUME: f32 = 0.0;
 /// Maximum clip volume (linear gain).
 pub const MAX_VOLUME: f32 = 1.0;
+/// Minimum stabilization smoothness.
+pub const MIN_SMOOTHNESS: f32 = 0.0;
+/// Maximum stabilization smoothness.
+pub const MAX_SMOOTHNESS: f32 = 1.0;
+/// Default stabilization smoothness (midpoint of `0..=1`).
+pub const DEFAULT_SMOOTHNESS: f32 = 0.5;
+/// Honest availability note shown in the stabilization section: the native
+/// build has no stabilization analysis yet, so toggling or adjusting the
+/// settings below stores view state only and runs no processing.
+pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in native build yet";
 
 /// Clamp a scale percentage into `10..=400`.
 ///
@@ -99,6 +109,17 @@ pub fn clamp_volume(value: f32) -> f32 {
     }
 }
 
+/// Clamp stabilization smoothness into `0..=1`.
+///
+/// Non-finite input falls back to the neutral [`DEFAULT_SMOOTHNESS`].
+pub fn clamp_smoothness(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_SMOOTHNESS, MAX_SMOOTHNESS)
+    } else {
+        DEFAULT_SMOOTHNESS
+    }
+}
+
 /// Kind of clip shown in the inspector; gates the kind-specific controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipKind {
@@ -112,6 +133,11 @@ impl ClipKind {
     /// Whether this kind carries audible content (shows the volume slider).
     pub fn is_audio(self) -> bool {
         matches!(self, Self::Audio)
+    }
+
+    /// Whether this kind is motion video (shows the stabilization section).
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Video)
     }
 
     /// Whether this kind carries editable text content.
@@ -164,6 +190,49 @@ impl From<model::TrackType> for ClipKind {
     }
 }
 
+/// Stabilization settings for a clip, as shown in the inspector.
+///
+/// View state only: the native build has no stabilization analysis yet
+/// (see [`STABILIZATION_UNAVAILABLE_NOTE`]), so mutating this struct runs
+/// no analysis or rendering processing. `model::Clip::stabilization` is
+/// still an untyped `Option<Value>` ("not yet ported" in `model.rs`), so
+/// this state is not read from or written to the model clip — see
+/// [`ClipPropsView::from_model_clip_with_context`] and
+/// [`ClipPropsView::apply_to_model_clip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StabilizationState {
+    /// Whether stabilization is enabled (preference only; no analysis runs).
+    pub enabled: bool,
+    /// Smoothing amount, clamped to `0..=1` by [`sanitize`](Self::sanitize).
+    pub smoothness: f32,
+}
+
+impl StabilizationState {
+    /// Create a state, clamping `smoothness` into `0..=1`.
+    pub fn new(enabled: bool, smoothness: f32) -> Self {
+        let mut state = Self { enabled, smoothness };
+        state.sanitize();
+        state
+    }
+
+    /// Clamp `smoothness` into `0..=1` in place.
+    ///
+    /// Non-finite input falls back to [`DEFAULT_SMOOTHNESS`]; `enabled` is
+    /// left untouched.
+    pub fn sanitize(&mut self) {
+        self.smoothness = clamp_smoothness(self.smoothness);
+    }
+}
+
+impl Default for StabilizationState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            smoothness: DEFAULT_SMOOTHNESS,
+        }
+    }
+}
+
 /// Editable properties of the selected clip, as shown in the inspector.
 ///
 /// Standalone view struct for the inspector widgets; bind it to the
@@ -192,6 +261,9 @@ pub struct ClipPropsView {
     pub volume: f32,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
+    /// Stabilization settings; only meaningful for video clips. View-only
+    /// (see [`StabilizationState`]): no analysis runs in the native build.
+    pub stabilization: StabilizationState,
 }
 
 /// Alias matching the shorthand name used for the inspector's bound struct.
@@ -210,6 +282,7 @@ impl ClipPropsView {
             opacity: 1.0,
             volume: 1.0,
             text_content: String::new(),
+            stabilization: StabilizationState::default(),
         }
     }
 
@@ -227,6 +300,7 @@ impl ClipPropsView {
         self.rotation_degrees = clamp_rotation_degrees(self.rotation_degrees);
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
+        self.stabilization.sanitize();
     }
 
     /// Build a view from a model clip.
@@ -249,7 +323,9 @@ impl ClipPropsView {
     /// `transform.opacity * (blend_opacity / 100)` — `blend_opacity` is
     /// on TS's `0..100` scale, absent/non-finite counts as a factor of
     /// `1.0`, and the factor is clamped to `0..=1` — and `volume` from
-    /// `clip.volume`. Bounded fields are clamped by
+    /// `clip.volume`. `stabilization` starts from its neutral default
+    /// because `model::Clip::stabilization` is not yet ported (see
+    /// [`StabilizationState`]). Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -288,6 +364,11 @@ impl ClipPropsView {
             opacity: opacity as f32,
             volume: clip.volume as f32,
             text_content: String::new(),
+            // `model::Clip::stabilization` is an untyped `Option<Value>`
+            // that is not yet ported, so the view starts from the neutral
+            // default instead of guessing a mapping (see
+            // `StabilizationState`).
+            stabilization: StabilizationState::default(),
         };
         view.sanitize();
         view
@@ -317,9 +398,13 @@ impl ClipPropsView {
     ///
     /// `name`, `kind`, and `text_content` have no [`model::Clip`] field
     /// to write to (name/kind come from the media/track context, text
-    /// lives on [`model::TextClip`]), so they are view-only here; all
-    /// other model fields (identity, timing, effects, anchor, ...)
-    /// are left untouched.
+    /// lives on [`model::TextClip`]), so they are view-only here.
+    /// `stabilization` is likewise view-only for now:
+    /// `model::Clip::stabilization` is an untyped `Option<Value>` that
+    /// is not yet ported, so it is preserved untouched rather than
+    /// guessed at (and no analysis runs — see
+    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). All other model fields
+    /// (identity, timing, effects, anchor, ...) are left untouched.
     pub fn apply_to_model_clip(&self, clip: &mut model::Clip) {
         let position_x = if self.position_x.is_finite() {
             self.position_x
@@ -356,6 +441,39 @@ impl Default for ClipPropsView {
     fn default() -> Self {
         Self::new(ClipKind::Video, String::new())
     }
+}
+
+/// Render the stabilization section into an existing `ui`.
+///
+/// Shows the `enabled` toggle and the `smoothness` slider (in `0..=1`,
+/// displayed as a percentage, inert while disabled) bound to
+/// `stabilization`, which is sanitized first. This is honest placeholder
+/// state only: the native build has no stabilization analysis yet, so the
+/// section always shows [`STABILIZATION_UNAVAILABLE_NOTE`] and editing the
+/// controls runs no analysis or processing — there is deliberately no
+/// "Analyse" button, progress, or applied-result affordance here.
+pub fn render_stabilization_section(
+    ui: &mut egui::Ui,
+    stabilization: &mut StabilizationState,
+) {
+    stabilization.sanitize();
+
+    let _ = egui::CollapsingHeader::new("Stabilization")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.checkbox(&mut stabilization.enabled, "Enabled");
+            ui.add_enabled(
+                stabilization.enabled,
+                Slider::new(
+                    &mut stabilization.smoothness,
+                    MIN_SMOOTHNESS..=MAX_SMOOTHNESS,
+                )
+                .text("Smoothness")
+                .clamp_to_range(true)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+            ui.label(STABILIZATION_UNAVAILABLE_NOTE);
+        });
 }
 
 /// Render the inspector contents into an existing `ui`.
@@ -448,6 +566,13 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 ui.end_row();
                             });
                     });
+                ui.add_space(8.0);
+            }
+
+            // Stabilization (video clips only; placeholder state — no
+            // analysis runs in the native build yet, see the section).
+            if clip.kind.is_video() {
+                render_stabilization_section(ui, &mut clip.stabilization);
                 ui.add_space(8.0);
             }
 
@@ -566,6 +691,117 @@ mod tests {
         assert_eq!(clamp_volume(1.5), 1.0);
         assert_eq!(clamp_volume(0.25), 0.25);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn smoothness_clamp_within_zero_to_one() {
+        assert_eq!(clamp_smoothness(-0.1), MIN_SMOOTHNESS);
+        assert_eq!(clamp_smoothness(1.1), MAX_SMOOTHNESS);
+        assert_eq!(clamp_smoothness(MIN_SMOOTHNESS), 0.0);
+        assert_eq!(clamp_smoothness(0.5), 0.5);
+        assert_eq!(clamp_smoothness(MAX_SMOOTHNESS), 1.0);
+    }
+
+    #[test]
+    fn smoothness_clamp_non_finite_falls_back_to_default() {
+        assert_eq!(clamp_smoothness(f32::NAN), DEFAULT_SMOOTHNESS);
+        assert_eq!(clamp_smoothness(f32::INFINITY), DEFAULT_SMOOTHNESS);
+        assert_eq!(clamp_smoothness(f32::NEG_INFINITY), DEFAULT_SMOOTHNESS);
+    }
+
+    #[test]
+    fn stabilization_defaults_are_disabled_and_neutral() {
+        let state = StabilizationState::default();
+        assert!(!state.enabled);
+        assert_eq!(state.smoothness, DEFAULT_SMOOTHNESS);
+        assert_eq!(DEFAULT_SMOOTHNESS, 0.5);
+
+        // The clip view carries the same neutral default.
+        let clip = ClipPropsView::default();
+        assert_eq!(clip.stabilization, StabilizationState::default());
+    }
+
+    #[test]
+    fn stabilization_sanitize_clamps_smoothness_and_keeps_enabled() {
+        let mut high = StabilizationState {
+            enabled: true,
+            smoothness: 2.0,
+        };
+        high.sanitize();
+        assert_eq!(high.smoothness, MAX_SMOOTHNESS);
+        assert!(high.enabled);
+
+        let mut low = StabilizationState {
+            enabled: false,
+            smoothness: -1.0,
+        };
+        low.sanitize();
+        assert_eq!(low.smoothness, MIN_SMOOTHNESS);
+        assert!(!low.enabled);
+
+        let mut non_finite = StabilizationState::new(true, f32::NAN);
+        assert_eq!(non_finite.smoothness, DEFAULT_SMOOTHNESS);
+        assert!(non_finite.enabled);
+        non_finite.smoothness = f32::INFINITY;
+        non_finite.sanitize();
+        assert_eq!(non_finite.smoothness, DEFAULT_SMOOTHNESS);
+
+        // The constructor sanitizes too.
+        assert_eq!(StabilizationState::new(false, 9.0).smoothness, MAX_SMOOTHNESS);
+        assert_eq!(
+            StabilizationState::new(false, -9.0).smoothness,
+            MIN_SMOOTHNESS
+        );
+    }
+
+    #[test]
+    fn stabilization_unavailable_note_is_honest() {
+        // Exact wording shown by the render section: no analysis is
+        // claimed or faked in the native build.
+        assert_eq!(
+            STABILIZATION_UNAVAILABLE_NOTE,
+            "Analysis not available in native build yet"
+        );
+    }
+
+    #[test]
+    fn stabilization_is_video_only() {
+        assert!(ClipKind::Video.is_video());
+        assert!(!ClipKind::Audio.is_video());
+        assert!(!ClipKind::Image.is_video());
+        assert!(!ClipKind::Text.is_video());
+    }
+
+    #[test]
+    fn clip_sanitize_clamps_stabilization_smoothness() {
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.stabilization.enabled = true;
+        clip.stabilization.smoothness = 7.5;
+
+        clip.sanitize();
+
+        assert_eq!(clip.stabilization.smoothness, MAX_SMOOTHNESS);
+        assert!(clip.stabilization.enabled);
+    }
+
+    #[test]
+    fn model_adapter_leaves_stabilization_unported_and_untouched() {
+        let mut clip = sample_model_clip();
+        // An existing (unported) model value must survive a round trip
+        // through the view untouched: the view does not guess a mapping.
+        clip.stabilization = Some(serde_json::json!({"enabled": true, "strength": 0.7}));
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.stabilization, StabilizationState::default());
+
+        view.stabilization.enabled = true;
+        view.stabilization.smoothness = 0.9;
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": true, "strength": 0.7}))
+        );
     }
 
     #[test]

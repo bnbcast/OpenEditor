@@ -35,6 +35,10 @@
 //! `preview::TransportState`. New cues span [`DEFAULT_CUE_DURATION_SEC`]
 //! (3s) from the playhead, with the end clamped to the next cue's start so
 //! the new cue never overlaps it (see [`clamped_end_sec`]).
+//!
+//! Pure export builders ([`build_srt`] / [`build_vtt`]) render a cue slice
+//! as SRT (`HH:MM:SS,mmm`) / WebVTT (`HH:MM:SS.mmm`) documents; saving
+//! the returned string to a file is the caller's job.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -307,6 +311,150 @@ pub fn delete_cue(
         Some(cues.remove(index))
     } else {
         None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export: pure SRT / WebVTT string builders
+// ---------------------------------------------------------------------------
+
+/// Split `sec` into `(hours, minutes, seconds, milliseconds)` from the total
+/// millisecond count, rounded to the nearest millisecond so carries (e.g.
+/// 59.9999s -> 60.000s) land in the next unit. Non-finite/negative input
+/// sanitizes to zero (see `sanitize_sec`). Pure.
+fn split_timestamp(sec: f64) -> (u64, u64, u64, u64) {
+    let total_ms = (sanitize_sec(sec) * 1000.0).round() as u64;
+    (
+        total_ms / 3_600_000,
+        (total_ms / 60_000) % 60,
+        (total_ms / 1_000) % 60,
+        total_ms % 1_000,
+    )
+}
+
+/// SRT timestamp `HH:MM:SS,mmm` for `sec` (hours may exceed 99). Pure;
+/// mirrors `formatSrtTime` in `caption-formats.ts` / `transcript.rs`.
+pub fn format_srt_timestamp(sec: f64) -> String {
+    let (h, m, s, ms) = split_timestamp(sec);
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+/// WebVTT timestamp `HH:MM:SS.mmm` for `sec` (hours always present, as in
+/// `formatVttTime` in `caption-formats.ts` / `transcript.rs`). Pure.
+pub fn format_vtt_timestamp(sec: f64) -> String {
+    let (h, m, s, ms) = split_timestamp(sec);
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Cue payload cleanup shared by both exporters: drop blank
+/// (whitespace-only) lines, so a paragraph break inside a cue cannot
+/// terminate the SRT/VTT block early. Pure.
+fn collapse_blank_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Escape `&`, `<`, `>` for WebVTT payload text (in that order). Pure.
+fn escape_vtt_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Cues eligible for export, sorted by (sanitized) start then end:
+/// non-blank text and sanitized end strictly after sanitized start.
+/// Mirrors `select()` in `caption-formats.ts` / `transcript.rs`. Pure.
+fn exportable_cues(cues: &[CaptionCueView]) -> Vec<&CaptionCueView> {
+    let mut selected: Vec<&CaptionCueView> = cues
+        .iter()
+        .filter(|cue| {
+            !cue.text.trim().is_empty()
+                && sanitize_sec(cue.end_sec) > sanitize_sec(cue.start_sec)
+        })
+        .collect();
+    selected.sort_by(|a, b| {
+        sanitize_sec(a.start_sec)
+            .partial_cmp(&sanitize_sec(b.start_sec))
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                sanitize_sec(a.end_sec)
+                    .partial_cmp(&sanitize_sec(b.end_sec))
+                    .unwrap_or(Ordering::Equal)
+            })
+    });
+    selected
+}
+
+/// Build an SRT document from `cues`: blocks numbered from 1, each
+/// `<n>\nHH:MM:SS,mmm --> HH:MM:SS,mmm\n<text>`, blocks separated by a
+/// blank line, with a trailing newline after the last block. A cue with a
+/// non-blank speaker prefixes its body with `Speaker: ` (SRT has no
+/// standard speaker field). Returns an empty string when no cue is
+/// selectable. Pure; writes no files.
+pub fn build_srt(cues: &[CaptionCueView]) -> String {
+    let blocks: Vec<String> = exportable_cues(cues)
+        .iter()
+        .enumerate()
+        .map(|(index, cue)| {
+            let body = collapse_blank_lines(&cue.text);
+            let body = match &cue.speaker {
+                Some(speaker) if !speaker.trim().is_empty() => {
+                    format!("{speaker}: {body}")
+                }
+                _ => body,
+            };
+            format!(
+                "{}\n{} --> {}\n{}",
+                index + 1,
+                format_srt_timestamp(cue.start_sec),
+                format_srt_timestamp(cue.end_sec),
+                body
+            )
+        })
+        .collect();
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", blocks.join("\n\n"))
+    }
+}
+
+/// Build a WebVTT document from `cues`: a `WEBVTT` header line, a blank
+/// line, then cues numbered from 1 as
+/// `<n>\nHH:MM:SS.mmm --> HH:MM:SS.mmm\n<payload>`, blocks separated by a
+/// blank line, with a trailing newline after the last block. A cue with a
+/// non-blank speaker wraps its (escaped, `-->`-neutralized) payload in a
+/// `<v Speaker>` voice tag. With no selectable cues the result is exactly
+/// the header (`"WEBVTT\n\n"`). Pure; writes no files.
+pub fn build_vtt(cues: &[CaptionCueView]) -> String {
+    let blocks: Vec<String> = exportable_cues(cues)
+        .iter()
+        .enumerate()
+        .map(|(index, cue)| {
+            let body = collapse_blank_lines(&cue.text).replace("-->", "->");
+            let body = escape_vtt_text(&body);
+            let payload = match &cue.speaker {
+                Some(speaker) if !speaker.trim().is_empty() => {
+                    let name = escape_vtt_text(&speaker.replace('\r', " ").replace('\n', " "));
+                    format!("<v {name}>{body}</v>")
+                }
+                _ => body,
+            };
+            format!(
+                "{}\n{} --> {}\n{}",
+                index + 1,
+                format_vtt_timestamp(cue.start_sec),
+                format_vtt_timestamp(cue.end_sec),
+                payload
+            )
+        })
+        .collect();
+    if blocks.is_empty() {
+        "WEBVTT\n\n".to_string()
+    } else {
+        format!("WEBVTT\n\n{}\n", blocks.join("\n\n"))
     }
 }
 
@@ -808,5 +956,84 @@ mod tests {
         let c = cue(65.5, 68.0, "hi");
         assert_eq!(c.timecode_range(), "01:05.5 – 01:08.0");
         assert_eq!(timecode_range(&c), c.timecode_range());
+    }
+
+    // -- SRT / VTT export -----------------------------------------------------
+
+    #[test]
+    fn export_timestamps_format_hours_minutes_and_milliseconds() {
+        assert_eq!(format_srt_timestamp(0.0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(1.5), "00:00:01,500");
+        assert_eq!(format_srt_timestamp(65.25), "00:01:05,250");
+        assert_eq!(format_srt_timestamp(3661.25), "01:01:01,250");
+        // Rounding to the nearest millisecond carries into the next unit.
+        assert_eq!(format_srt_timestamp(59.9999), "00:01:00,000");
+        assert_eq!(format_srt_timestamp(3599.9999), "01:00:00,000");
+        // Bad inputs sanitize to zero.
+        assert_eq!(format_srt_timestamp(-2.0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(f64::NAN), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(f64::INFINITY), "00:00:00,000");
+
+        assert_eq!(format_vtt_timestamp(0.0), "00:00:00.000");
+        assert_eq!(format_vtt_timestamp(65.5), "00:01:05.500");
+        assert_eq!(format_vtt_timestamp(3661.25), "01:01:01.250");
+        assert_eq!(format_vtt_timestamp(-1.0), "00:00:00.000");
+    }
+
+    #[test]
+    fn build_srt_multi_cue_sorts_numbers_and_formats_timestamps() {
+        let cues = vec![cue(2.0, 4.0, "Second"), cue(0.5, 1.5, "First")];
+        assert_eq!(
+            build_srt(&cues),
+            "1\n00:00:00,500 --> 00:00:01,500\nFirst\n\n\
+             2\n00:00:02,000 --> 00:00:04,000\nSecond\n"
+        );
+    }
+
+    #[test]
+    fn build_vtt_multi_cue_sorts_numbers_and_formats_timestamps() {
+        let cues = vec![cue(3.0, 4.25, "Second"), cue(0.0, 1.5, "First")];
+        assert_eq!(
+            build_vtt(&cues),
+            "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.500\nFirst\n\n\
+             2\n00:00:03.000 --> 00:00:04.250\nSecond\n"
+        );
+    }
+
+    #[test]
+    fn build_srt_and_vtt_prefix_speaker() {
+        let cues = vec![
+            CaptionCueView::new(0.0, 1.0, "hello", Some("Ada".to_string())),
+            CaptionCueView::new(1.5, 2.5, "hi", Some("  ".to_string())),
+            cue(3.0, 4.0, "anon"),
+        ];
+        assert_eq!(
+            build_srt(&cues),
+            "1\n00:00:00,000 --> 00:00:01,000\nAda: hello\n\n\
+             2\n00:00:01,500 --> 00:00:02,500\nhi\n\n\
+             3\n00:00:03,000 --> 00:00:04,000\nanon\n"
+        );
+        assert_eq!(
+            build_vtt(&cues),
+            "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n<v Ada>hello</v>\n\n\
+             2\n00:00:01.500 --> 00:00:02.500\nhi\n\n\
+             3\n00:00:03.000 --> 00:00:04.000\nanon\n"
+        );
+    }
+
+    #[test]
+    fn build_srt_and_vtt_handle_empty_and_unselectable_cues() {
+        assert_eq!(build_srt(&[]), "");
+        assert_eq!(build_vtt(&[]), "WEBVTT\n\n");
+
+        // Blank-text and non-positive-duration cues are dropped; if none
+        // remain the outputs are the same empty documents as above.
+        let cues = vec![
+            cue(0.0, 1.0, "   "),
+            cue(2.0, 2.0, "nope"),
+            cue(3.0, 1.0, "backwards"),
+        ];
+        assert_eq!(build_srt(&cues), "");
+        assert_eq!(build_vtt(&cues), "WEBVTT\n\n");
     }
 }

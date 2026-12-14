@@ -33,13 +33,24 @@
 //!   fn); timeline drags are recorded on release.
 //! - MCP: [`mcp_server::NativeMcpState`] started in [`NativeEditorApp::new`]
 //!   and refreshed each frame (route / project name / playhead).
+//! - Unsaved changes (T619): the `dirty` flag is set by timeline /
+//!   inspector edits (move / trim / delete outcomes, inspector sync-back
+//!   changes, add clip, undo / redo) and cleared by a successful save or
+//!   a fresh project load. The window title carries a `*` suffix while
+//!   dirty ([`window_title`], sent via `ViewportCommand::Title`). A close
+//!   request (OS close button or File > Quit) goes through the pure
+//!   [`close_guard`] machine: clean -> allow, dirty -> prompt with a
+//!   Save / Discard / Cancel dialog ([`close_resolution`]).
 //!
 //! egui 0.29 API notes (verified against sibling modules in this crate,
 //! which target 0.29): panels/`menu::bar`/`allocate_ui`/
 //! `available_rect_before_wrap`/`ViewportCommand::Close` are used only in
 //! their long-standing forms; no 0.30-only `Rounding` renames are used
 //! here (the previous scaffold header claimed 0.30 — `Cargo.toml` pins
-//! egui/eframe 0.29).
+//! egui/eframe 0.29). For T619, 0.29 has no `ViewportEvent::CloseRequested`:
+//! the OS close request arrives as [`egui::ViewportEvent::Close`] (via
+//! `ViewportInfo::close_requested`) and is vetoed with
+//! [`egui::ViewportCommand::CancelClose`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,8 +64,8 @@ use serde_json::Value;
 
 use crate::preview::PreviewPane;
 use crate::{
-    i18n, inspector, mcp_server, media_pool, model, project_io, settings, text_clip, timeline,
-    transport, undo, waveform, welcome,
+    about, i18n, inspector, mcp_server, media_pool, model, project_io, settings, shortcuts_help,
+    text_clip, timeline, transport, undo, waveform, welcome,
 };
 
 // ---------------------------------------------------------------------------
@@ -170,6 +181,72 @@ fn apply_timeline_move(clips: &mut Vec<timeline::TimelineClip>, clip_id: &str, s
                 0.0
             };
         }
+    }
+}
+
+/// What the app may do when a close is requested (T619).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseGuard {
+    /// No unsaved changes: let the close proceed.
+    Allow,
+    /// Unsaved changes: veto the close and ask Save / Discard / Cancel.
+    Prompt,
+}
+
+/// Pure close decision: a clean project closes immediately, a dirty one
+/// prompts first.
+fn close_guard(dirty: bool) -> CloseGuard {
+    if dirty {
+        CloseGuard::Prompt
+    } else {
+        CloseGuard::Allow
+    }
+}
+
+/// The user's answer in the unsaved-changes dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Whether closing proceeds after the unsaved-changes dialog is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseResolution {
+    Close,
+    StayOpen,
+}
+
+/// Pure dialog resolution: `Save` only closes when the save actually
+/// succeeded (`saved` — a cancelled save dialog or failed write keeps the
+/// dialog up); `Discard` always closes; `Cancel` never closes.
+fn close_resolution(choice: CloseChoice, saved: bool) -> CloseResolution {
+    match choice {
+        CloseChoice::Save => {
+            if saved {
+                CloseResolution::Close
+            } else {
+                CloseResolution::StayOpen
+            }
+        }
+        CloseChoice::Discard => CloseResolution::Close,
+        CloseChoice::Cancel => CloseResolution::StayOpen,
+    }
+}
+
+/// Window title for the root viewport (T619): the project name (when one
+/// is known) in front of the app name, with a trailing `*` suffix while
+/// the project has unsaved changes.
+fn window_title(project_name: Option<&str>, dirty: bool) -> String {
+    let base = match project_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name} — OpenEditor Native"),
+        None => "OpenEditor Native".to_string(),
+    };
+    if dirty {
+        format!("{base} *")
+    } else {
+        base
     }
 }
 
@@ -471,6 +548,8 @@ pub struct NativeEditorApp {
     /// Selection the current `inspector_props` were built from.
     inspector_synced_to: Option<usize>,
     settings_open: bool,
+    about_open: bool,
+    shortcuts_open: bool,
     status_line: String,
     /// Native text clips (overlay + inspector text sync). Not yet
     /// persisted to the typed model on save (see `save_project`).
@@ -484,6 +563,16 @@ pub struct NativeEditorApp {
     waveform_for: Option<PathBuf>,
     mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
     last_theme_applied: Option<bool>,
+    /// Unsaved-changes flag (T619): set by timeline / inspector edits,
+    /// cleared by a successful save or a fresh project load. Drives the
+    /// `*` window-title suffix and the close guard ([`close_guard`]).
+    dirty: bool,
+    /// Whether the Save / Discard / Cancel unsaved-changes dialog (T619)
+    /// is currently showing.
+    close_prompt_open: bool,
+    /// Last title sent via `ViewportCommand::Title`, so [`Self::sync_window_title`]
+    /// does not resend the same title every frame.
+    last_window_title: Option<String>,
 }
 
 impl NativeEditorApp {
@@ -508,6 +597,8 @@ impl NativeEditorApp {
             inspector_props: None,
             inspector_synced_to: None,
             settings_open: false,
+            about_open: false,
+            shortcuts_open: false,
             status_line: "Welcome".to_string(),
             text_clips: Vec::new(),
             undo_stack: undo::CommandStack::new(),
@@ -517,6 +608,9 @@ impl NativeEditorApp {
             waveform_for: None,
             mcp_state: None,
             last_theme_applied: None,
+            dirty: false,
+            close_prompt_open: false,
+            last_window_title: None,
         }
     }
 
@@ -668,9 +762,15 @@ impl NativeEditorApp {
                     }
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
+                    if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
+                        self.shortcuts_open = true;
+                    }
+                    if ui.button(self.i18n.t("Settings", &[])).clicked() {
+                        self.settings_open = true;
+                    }
+                    ui.separator();
                     if ui.button(self.i18n.t("About OpenEditor", &[])).clicked() {
-                        self.status_line =
-                            format!("OpenEditor Native {} (egui)", env!("CARGO_PKG_VERSION"));
+                        self.about_open = true;
                     }
                 });
                 // Escape hatch from the welcome screen when a project is
@@ -707,6 +807,19 @@ impl NativeEditorApp {
             }
             let _ = self.settings.save();
         }
+    }
+
+    fn help_windows(&mut self, ctx: &egui::Context) {
+        about::render_about_window(ctx, &mut self.about_open);
+        // Clone the translator so the closure does not borrow `self`
+        // while `self.shortcuts_open` is borrowed mutably (mirrors
+        // `settings_window`).
+        let translator = self.i18n.clone();
+        shortcuts_help::render_shortcuts_help_with(
+            ctx,
+            &mut self.shortcuts_open,
+            &|key: &str| translator.t(key, &[]),
+        );
     }
 
     // -- welcome / project lifecycle -----------------------------------
@@ -1325,7 +1438,7 @@ impl NativeEditorApp {
 
         // Canonical tick (shuttle rate / looping honoured here; the
         // preview pane's own tick is disabled by the bridge below).
-        let dt = ctx.input(|i| i.predicted_dt).as_secs_f64();
+        let dt = ctx.input(|i| i.predicted_dt) as f64;
         self.transport.tick(dt);
 
         self.reconcile_inspector();
@@ -1539,12 +1652,14 @@ impl eframe::App for NativeEditorApp {
             welcome::AppScreen::Welcome => {
                 self.menu_bar(ctx);
                 self.settings_window(ctx);
+                self.help_windows(ctx);
                 let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
                 self.handle_welcome_action(action);
             }
             welcome::AppScreen::Editor => {
                 self.menu_bar(ctx);
                 self.settings_window(ctx);
+                self.help_windows(ctx);
                 self.editor_ui(ctx);
             }
         }

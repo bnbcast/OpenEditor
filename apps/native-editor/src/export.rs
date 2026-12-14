@@ -121,6 +121,76 @@ impl ExportSettings {
     }
 }
 
+/// One-click export presets, smallest to largest.
+///
+/// The dimension / frame-rate / video-bitrate mapping is the
+/// `VIDEO_QUALITY_PRESETS` table in `packages/core/src/export/types.ts`
+/// (the quality tiers behind the web export dialog; its `"1080p"` entry
+/// also matches the dialog's Custom-tab default bitrate of 15000 kbps):
+/// `"720p"` -> [`ExportPreset::Smallest720p`],
+/// `"1080p"` -> [`ExportPreset::Recommended1080p`], and
+/// `"4k"` -> [`ExportPreset::Ultra4K`] (the 30 fps / 50000 kbps 4K tier,
+/// not the `"4k-high"` or 60 fps variants). That table carries no audio
+/// settings, so the presets inherit the 192 kbps AAC bitrate and MP4
+/// format from [`ExportSettings`] defaults (the `DEFAULT_VIDEO_SETTINGS`
+/// mirror documented there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportPreset {
+    /// 1280x720, 30 fps, 8000 kbps video -- the smallest file of the three.
+    Smallest720p,
+    /// 1920x1080, 30 fps, 15000 kbps video. Also the [`Default`] preset.
+    #[default]
+    Recommended1080p,
+    /// 3840x2160, 30 fps, 50000 kbps video.
+    Ultra4K,
+}
+
+impl ExportPreset {
+    /// Every preset, in [`export_presets`] order (smallest to largest).
+    pub const ALL: [Self; 3] = [Self::Smallest720p, Self::Recommended1080p, Self::Ultra4K];
+
+    /// Short UI label for the preset.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportPreset::Smallest720p => "Smallest (720p)",
+            ExportPreset::Recommended1080p => "Recommended (1080p)",
+            ExportPreset::Ultra4K => "Ultra (4K)",
+        }
+    }
+
+    /// [`ExportSettings`] for this preset with the given output path: the
+    /// preset's width/height/fps/video bitrate over the defaults (see the
+    /// enum docs for the source table), so the audio bitrate and format
+    /// stay at the defaults for every preset.
+    pub fn settings(self, output_path: impl Into<PathBuf>) -> ExportSettings {
+        let mut settings = ExportSettings::new(output_path);
+        let (width, height, fps, video_bitrate_kbps) = match self {
+            ExportPreset::Smallest720p => (1280, 720, 30.0, 8000),
+            ExportPreset::Recommended1080p => (1920, 1080, 30.0, 15000),
+            ExportPreset::Ultra4K => (3840, 2160, 30.0, 50000),
+        };
+        settings.width = width;
+        settings.height = height;
+        settings.fps = fps;
+        settings.video_bitrate_kbps = video_bitrate_kbps;
+        settings
+    }
+}
+
+impl From<ExportPreset> for ExportSettings {
+    // `ExportPreset::settings` with the default output path
+    // (`ExportSettings::default`'s `"output.mp4"`).
+    fn from(preset: ExportPreset) -> Self {
+        preset.settings(PathBuf::from("output.mp4"))
+    }
+}
+
+/// All export presets, smallest to largest: the list a preset picker
+/// offers (720p, then 1080p, then 4K), matching [`ExportPreset::ALL`].
+pub fn export_presets() -> [ExportPreset; 3] {
+    ExportPreset::ALL
+}
+
 /// Where the video frames come from.
 ///
 /// - [`VideoInputSpec::Pipe`]: raw RGBA frames on ffmpeg's stdin
@@ -910,6 +980,105 @@ mod tests {
         assert_eq!(s.audio_bitrate_kbps, 192);
         assert_eq!(s.format, ExportFormat::Mp4);
         assert_eq!(ExportFormat::Mp4.extension(), "mp4");
+    }
+
+    #[test]
+    fn preset_settings_match_web_video_quality_presets() {
+        // `VIDEO_QUALITY_PRESETS` in packages/core/src/export/types.ts:
+        // "720p" / "1080p" / "4k", all 30 fps. The table has no audio, so
+        // every preset keeps the DEFAULT_VIDEO_SETTINGS audio bitrate
+        // (192 kbps) and MP4 format, and takes the caller's output path.
+        let cases = [
+            (ExportPreset::Smallest720p, "small.mp4", 1280, 720, 8000),
+            (
+                ExportPreset::Recommended1080p,
+                "recommended.mp4",
+                1920,
+                1080,
+                15000,
+            ),
+            (ExportPreset::Ultra4K, "ultra.mp4", 3840, 2160, 50000),
+        ];
+        for (preset, output, width, height, video_bitrate_kbps) in cases {
+            let s = preset.settings(output);
+            assert_eq!(s.output_path, PathBuf::from(output), "{preset:?}");
+            assert_eq!(s.width, width, "{preset:?}");
+            assert_eq!(s.height, height, "{preset:?}");
+            assert_eq!(s.fps, 30.0, "{preset:?}");
+            assert_eq!(s.video_bitrate_kbps, video_bitrate_kbps, "{preset:?}");
+            assert_eq!(s.audio_bitrate_kbps, 192, "{preset:?}");
+            assert_eq!(s.format, ExportFormat::Mp4, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn presets_list_is_smallest_to_largest_and_default_is_recommended() {
+        let presets = export_presets();
+        assert_eq!(
+            presets,
+            [
+                ExportPreset::Smallest720p,
+                ExportPreset::Recommended1080p,
+                ExportPreset::Ultra4K,
+            ]
+        );
+        assert_eq!(presets, ExportPreset::ALL);
+        assert_eq!(ExportPreset::default(), ExportPreset::Recommended1080p);
+        assert_eq!(
+            presets.map(|preset| preset.label()),
+            ["Smallest (720p)", "Recommended (1080p)", "Ultra (4K)"]
+        );
+
+        // Dims and video bitrate grow monotonically Smallest -> Ultra, so
+        // the tier names stay honest as the list is iterated in order.
+        let settings: Vec<ExportSettings> = presets
+            .iter()
+            .map(|preset| preset.settings("out.mp4"))
+            .collect();
+        for pair in settings.windows(2) {
+            assert!(pair[0].width < pair[1].width, "{:?}", pair[0]);
+            assert!(pair[0].height < pair[1].height, "{:?}", pair[0]);
+            assert!(
+                pair[0].video_bitrate_kbps < pair[1].video_bitrate_kbps,
+                "{:?}",
+                pair[0]
+            );
+        }
+    }
+
+    #[test]
+    fn preset_settings_produce_valid_ffmpeg_args_and_from_uses_default_path() {
+        for preset in export_presets() {
+            let s = preset.settings("preset out.mp4");
+            let args = build_ffmpeg_args(&s, &VideoInputSpec::Pipe, None)
+                .expect("preset settings must build");
+            let a = str_args(&args);
+            assert!(
+                pair(
+                    &a,
+                    "-s",
+                    &format!("{}x{}", s.width, s.height),
+                ),
+                "{preset:?}: {}",
+                a.join(" ")
+            );
+            assert!(pair(&a, "-r", "30"), "{preset:?}: {}", a.join(" "));
+            assert!(
+                pair(&a, "-b:v", &format!("{}k", s.video_bitrate_kbps)),
+                "{preset:?}: {}",
+                a.join(" ")
+            );
+            assert_eq!(a.last().map(String::as_str), Some("preset out.mp4"));
+        }
+
+        // `From` is `settings` at the default output path, for each preset.
+        for preset in export_presets() {
+            assert_eq!(
+                ExportSettings::from(preset),
+                preset.settings("output.mp4"),
+                "{preset:?}"
+            );
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use openreel_native_editor::app::{run_native, run_native_with_app, NativeEditorA
 use std::env;
 
 fn main() -> eframe::Result<()> {
+    openreel_native_editor::crash::install_crash_hook();
     let mut args = env::args().skip(1);
     if let Some(path) = args.next() {
         let parse = |slot: Option<String>| slot.and_then(|s| s.parse::<f64>().ok());

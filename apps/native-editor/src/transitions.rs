@@ -1,6 +1,8 @@
 //! Transitions panel prototype (T537): per-cut transition kind/duration
-//! state, an egui panel for editing it, and pure conversion to
-//! [`crate::model::Transition`].
+//! state, an egui panel for editing it, pure conversion to
+//! [`crate::model::Transition`], and a pure ffmpeg `xfade` filter-arg
+//! builder ([`build_xfade_args`], T606) for the subset of kinds with a
+//! direct `xfade` equivalent.
 //!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
@@ -450,6 +452,96 @@ pub fn to_model(
     clip_b_id: Option<&str>,
 ) -> model::Transition {
     cut.to_model(id, clip_a_id, clip_b_id)
+}
+
+/// ffmpeg `xfade` transition names for the subset of [`TransitionKind`]s
+/// with a direct `xfade` equivalent, in core `TRANSITION_TYPES` order.
+///
+/// [`CutTransition`] carries no per-kind params, so direction-dependent
+/// kinds use the web defaults from
+/// `packages/core/src/video/transition-default-params.ts` (`wipe` and
+/// `slide` default to `direction: "left"`), hence `wipeleft`/`slideleft`.
+/// `crossfade` maps to ffmpeg's `fade` (its plain crossfade) while
+/// `filmDissolve` maps to `dissolve`.
+///
+/// Deliberately absent (unsupported, see [`xfade_transition_name`]): every
+/// other kind — including `push` (no `xfade` name preserves the web
+/// slide-vs-push distinction), `additiveDissolve` (`dissolve` is not
+/// additive blending), `morphCut`, `glitch`, and the mask/iris/checker
+/// families, which have no direct `xfade` equivalent.
+pub const XFADE_TRANSITIONS: [(TransitionKind, &'static str); 10] = [
+    (TransitionKind::Crossfade, "fade"),
+    (TransitionKind::DipToBlack, "fadeblack"),
+    (TransitionKind::DipToWhite, "fadewhite"),
+    (TransitionKind::Wipe, "wipeleft"),
+    (TransitionKind::Slide, "slideleft"),
+    (TransitionKind::Zoom, "zoomin"),
+    (TransitionKind::CircleReveal, "circleopen"),
+    (TransitionKind::RadialWipe, "radial"),
+    (TransitionKind::Pixelate, "pixelize"),
+    (TransitionKind::FilmDissolve, "dissolve"),
+];
+
+/// The ffmpeg `xfade` transition name for `kind`, from
+/// [`XFADE_TRANSITIONS`], or `None` when the kind has no direct `xfade`
+/// equivalent (see the table docs for the unsupported rationale). Pure.
+pub fn xfade_transition_name(kind: TransitionKind) -> Option<&'static str> {
+    XFADE_TRANSITIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == kind)
+        .map(|(_, name)| *name)
+}
+
+/// Format a finite, non-negative seconds value for an ffmpeg filter
+/// argument: fixed 6-decimal precision with trailing zeros (and a bare
+/// trailing `.`) trimmed, so `1.0` renders as `"1"` and `0.0`/`-0.0` as
+/// `"0"`.
+fn format_xfade_sec(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" {
+        text = "0".to_string();
+    }
+    text
+}
+
+/// Build the ffmpeg `xfade` filter argument for a cut transition at
+/// `offset_sec`, e.g. `"xfade=transition=fade:duration=1:offset=4.5"`.
+///
+/// Returns a one-element `Vec` — the single argv/filter element a caller
+/// splices between its own input labels inside a `-filter_complex`
+/// graph (e.g. `[a][b]<arg>[out]`). This helper invents no stream
+/// labels: chaining, padding and label naming stay with the caller, who
+/// owns the graph.
+///
+/// Pure: `cut_transition` is sanitised on a copy, never mutated (its
+/// duration is clamped via [`clamp_duration_sec`]). Returns `None` when
+/// the kind has no direct `xfade` equivalent (see [`XFADE_TRANSITIONS`])
+/// or when `offset_sec` is negative or non-finite — an invalid offset
+/// is a caller bug, not something to silently clamp to 0.
+pub fn build_xfade_args(
+    cut_transition: &CutTransition,
+    offset_sec: f64,
+) -> Option<Vec<String>> {
+    let transition = xfade_transition_name(cut_transition.kind)?;
+    if !offset_sec.is_finite() || offset_sec < 0.0 {
+        return None;
+    }
+    let mut clean = *cut_transition;
+    clean.sanitize();
+    Some(vec![format!(
+        "xfade=transition={transition}:duration={}:offset={}",
+        format_xfade_sec(clean.duration_sec),
+        format_xfade_sec(offset_sec)
+    )])
 }
 
 /// Per-cut transition state for one track: a transition per cut index
@@ -1064,5 +1156,168 @@ mod tests {
         // Fewer than two clips: no pairs to join.
         assert!(state.to_models(&["only"]).is_empty());
         assert!(state.to_models(&[]).is_empty());
+    }
+
+    // --- ffmpeg xfade args (T606) -------------------------------------------
+
+    /// The supported subset and its ffmpeg `xfade` names — the mapping
+    /// table [`build_xfade_args`] must honour exactly.
+    const XFADE_EXPECTED: [(TransitionKind, &str); 10] = [
+        (TransitionKind::Crossfade, "fade"),
+        (TransitionKind::DipToBlack, "fadeblack"),
+        (TransitionKind::DipToWhite, "fadewhite"),
+        (TransitionKind::Wipe, "wipeleft"),
+        (TransitionKind::Slide, "slideleft"),
+        (TransitionKind::Zoom, "zoomin"),
+        (TransitionKind::CircleReveal, "circleopen"),
+        (TransitionKind::RadialWipe, "radial"),
+        (TransitionKind::Pixelate, "pixelize"),
+        (TransitionKind::FilmDissolve, "dissolve"),
+    ];
+
+    #[test]
+    fn xfade_mapping_table_covers_exactly_the_supported_subset() {
+        assert_eq!(XFADE_TRANSITIONS.len(), XFADE_EXPECTED.len());
+        assert_eq!(XFADE_TRANSITIONS.as_slice(), XFADE_EXPECTED.as_slice());
+
+        // Names are unique, ffmpeg-shaped (lowercase, no spaces/colons,
+        // so they can sit verbatim after `transition=`), and each kind
+        // appears at most once.
+        use std::collections::{BTreeSet, HashSet};
+        let names: BTreeSet<&str> = XFADE_TRANSITIONS.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names.len(), XFADE_TRANSITIONS.len(), "xfade names unique");
+        // TransitionKind is Hash but not Ord, so it cannot go in a BTreeSet.
+        let kinds: HashSet<TransitionKind> =
+            XFADE_TRANSITIONS.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds.len(), XFADE_TRANSITIONS.len(), "kinds unique");
+        for (_, name) in XFADE_TRANSITIONS {
+            assert!(!name.is_empty());
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase()),
+                "ffmpeg xfade name {name:?}"
+            );
+        }
+
+        // Direct lookup agrees with the table.
+        for (kind, name) in XFADE_EXPECTED {
+            assert_eq!(xfade_transition_name(kind), Some(name), "{kind:?}");
+        }
+
+        // Every other kind is unsupported: build_xfade_args/docs claim
+        // only this subset, so the remaining 36 kinds must all be None.
+        for kind in TransitionKind::ALL.iter().copied() {
+            if !XFADE_EXPECTED.iter().any(|(supported, _)| *supported == kind) {
+                assert_eq!(xfade_transition_name(kind), None, "{kind:?} unsupported");
+                assert_eq!(
+                    build_xfade_args(&CutTransition::new(kind, 1.0), 0.0),
+                    None,
+                    "{kind:?} unsupported"
+                );
+            }
+        }
+        // Spot-check the documented deliberate exclusions.
+        assert_eq!(xfade_transition_name(TransitionKind::Push), None);
+        assert_eq!(xfade_transition_name(TransitionKind::AdditiveDissolve), None);
+        assert_eq!(xfade_transition_name(TransitionKind::MorphCut), None);
+        assert_eq!(xfade_transition_name(TransitionKind::Glitch), None);
+    }
+
+    #[test]
+    fn build_xfade_args_formats_the_mapping_table() {
+        for (kind, name) in XFADE_EXPECTED {
+            let cut = CutTransition::new(kind, 0.75);
+            assert_eq!(
+                build_xfade_args(&cut, 12.25),
+                Some(vec![format!(
+                    "xfade=transition={name}:duration=0.75:offset=12.25"
+                )]),
+                "{kind:?}"
+            );
+        }
+
+        // The headline cases from the spec.
+        assert_eq!(
+            build_xfade_args(&CutTransition::default(), 4.5),
+            Some(vec!["xfade=transition=fade:duration=1:offset=4.5".to_string()])
+        );
+        assert_eq!(
+            build_xfade_args(&CutTransition::new(TransitionKind::Wipe, 1.0), 0.0),
+            Some(vec!["xfade=transition=wipeleft:duration=1:offset=0".to_string()])
+        );
+        assert_eq!(
+            build_xfade_args(&CutTransition::new(TransitionKind::FilmDissolve, 2.0), 3.0),
+            Some(vec!["xfade=transition=dissolve:duration=2:offset=3".to_string()])
+        );
+    }
+
+    #[test]
+    fn build_xfade_args_clamps_duration_without_mutating() {
+        // Raw, unsanitised duration (straight field write): clamped on
+        // the copy that reaches the filter string, input untouched.
+        let cut = CutTransition {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 99.0,
+        };
+        assert_eq!(
+            build_xfade_args(&cut, 1.0),
+            Some(vec!["xfade=transition=fade:duration=2:offset=1".to_string()])
+        );
+        assert_eq!(cut.duration_sec, 99.0, "pure: input untouched");
+
+        let low = CutTransition {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 0.0,
+        };
+        assert_eq!(
+            build_xfade_args(&low, 1.0),
+            Some(vec!["xfade=transition=fade:duration=0.1:offset=1".to_string()])
+        );
+
+        // Non-finite duration falls back to the 1s default, like
+        // clamp_duration_sec everywhere else in this module.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cut = CutTransition {
+                kind: TransitionKind::Wipe,
+                duration_sec: bad,
+            };
+            assert_eq!(
+                build_xfade_args(&cut, 1.0),
+                Some(vec!["xfade=transition=wipeleft:duration=1:offset=1".to_string()]),
+                "{bad}"
+            );
+            assert!(cut.duration_sec.is_nan() || cut.duration_sec.is_infinite());
+        }
+    }
+
+    #[test]
+    fn build_xfade_args_rejects_invalid_offset_and_unsupported_kind() {
+        let cut = CutTransition::new(TransitionKind::Crossfade, 1.0);
+        for bad in [-1.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(build_xfade_args(&cut, bad), None, "offset {bad}");
+        }
+        // -0.0 is a valid zero offset and renders as `0`, not `-0`.
+        assert_eq!(
+            build_xfade_args(&cut, -0.0),
+            Some(vec!["xfade=transition=fade:duration=1:offset=0".to_string()])
+        );
+        // Unsupported kind stays None even at a valid offset/duration.
+        assert_eq!(
+            build_xfade_args(&CutTransition::new(TransitionKind::Glitch, 1.0), 2.0),
+            None
+        );
+    }
+
+    #[test]
+    fn build_xfade_args_emits_one_label_free_filter_element() {
+        let args = build_xfade_args(&CutTransition::new(TransitionKind::Slide, 0.5), 7.25)
+            .expect("slide is supported");
+        assert_eq!(args.len(), 1, "single filter element for the caller's graph");
+        let arg = &args[0];
+        assert!(arg.starts_with("xfade=transition="), "{arg}");
+        // No invented stream labels, flag names or whitespace: the
+        // caller places this between its own `[inA][inB]`/`[out]` labels.
+        assert!(!arg.contains('[') && !arg.contains(']'), "{arg}");
+        assert!(!arg.contains(|c: char| c.is_whitespace()), "{arg}");
+        assert!(!arg.starts_with('-'), "{arg}");
     }
 }

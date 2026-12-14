@@ -14,6 +14,8 @@
 //! let _ = mcp_server::start_native_mcp(std::sync::Arc::clone(&mcp_state));
 //! // the app keeps the snapshot fresh by locking and assigning fields, e.g.
 //! // `state.route = "editor".into(); state.playhead_sec = 12.5;`
+//! // `state.duration_sec = 60.0;`
+//! // `state.selected_clip_label = Some("Intro".into());`
 //! ```
 //!
 //! Transport contract (mirrors desktop-tauri `mcp.rs` / Electron
@@ -33,12 +35,18 @@
 //! `notifications/cancelled` (202 empty), `ping`, `tools/list`,
 //! `tools/call`; anything else is `-32601` (unknown notifications are
 //! dropped with 202). Batch arrays are handled sequentially, as in
-//! desktop-tauri. `tools/call` is served in-process: only `get_app_state`
-//! is implemented, returning the [`NativeMcpState`] snapshot as both text
-//! content and `structuredContent`. Registered-but-unimplemented names
-//! return an `UNSUPPORTED` tool error; unregistered names a `NOT_FOUND`
-//! tool error (tool failures are MCP tool results, not JSON-RPC errors,
-//! matching the desktop bridge's `thrownToToolResult` convention).
+//! desktop-tauri. `tools/call` is served in-process from the
+//! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`
+//! and `get_selected_clip` are read-only reports, and `seek` is read-only
+//! too — it validates/clamps its target against the snapshot and reports
+//! it (`applied: false`) without moving the editor playhead, since this
+//! host has no bridge into the app and the app re-mirrors its transport
+//! playhead into the snapshot every frame. Results are returned as both
+//! text content and `structuredContent`. Registered-but-unimplemented
+//! names return an `UNSUPPORTED` tool error; unregistered names a
+//! `NOT_FOUND` tool error (tool failures are MCP tool results, not
+//! JSON-RPC errors, matching the desktop bridge's `thrownToToolResult`
+//! convention).
 //!
 //! Token caveat: the bearer token is 32 bytes hex-encoded (64 lowercase
 //! hex chars) derived from a non-cryptographic xorshift64* hash of the
@@ -52,12 +60,14 @@
 //! Gaps vs desktop-tauri `mcp.rs` (intentional, tracked for follow-up):
 //! - No renderer bridge: desktop-tauri forwards every `tools/call` to the
 //!   webview (`mcp://tool-call` + `mcp_respond`, 120 s wait, readiness
-//!   queue); this host answers `get_app_state` directly and has no other
-//!   tool handlers yet. The 499-tool registry arrives in later waves;
-//!   `tools/list` here serves whatever names/descriptions the app has
-//!   registered in [`NativeMcpState::tools`] (default: just
-//!   `get_app_state`), with the same permissive generic `inputSchema` as
-//!   desktop-tauri's static listing. No `annotations` / `_meta`.
+//!   queue); this host answers the default tools directly from the
+//!   [`NativeMcpState`] snapshot and has no other tool handlers yet. The
+//!   499-tool registry arrives in later waves; `tools/list` here serves
+//!   whatever names/descriptions the app has registered in
+//!   [`NativeMcpState::tools`] (default: `get_app_state`,
+//!   `get_timeline_state`, `get_selected_clip`, `seek`), with the same
+//!   permissive generic `inputSchema` as desktop-tauri's static listing.
+//!   No `annotations` / `_meta`.
 //! - No token rotation, status query, or stop function (desktop-tauri
 //!   `mcp_rotate_token` / `mcp_get_status` / `stop_mcp_server`): the token
 //!   and listener live for the process; calling `start_native_mcp` twice
@@ -128,16 +138,39 @@ impl NativeToolInfo {
     }
 }
 
-/// Tool names/descriptions registered by default: the one tool this
-/// minimal host actually implements. Later waves replace/extend this with
-/// the full editor tool registry.
+/// Tool names/descriptions registered by default: the tools this minimal
+/// host actually implements in-process. Later waves replace/extend this
+/// with the full editor tool registry.
 pub fn default_tools() -> Vec<NativeToolInfo> {
-    vec![NativeToolInfo::new(
-        "get_app_state",
-        "Report what the native editor is doing right now, without needing \
-         its window: appVersion, route, projectOpen/projectName and \
-         playheadSec. Read-only; works with no project open.",
-    )]
+    vec![
+        NativeToolInfo::new(
+            "get_app_state",
+            "Report what the native editor is doing right now, without needing \
+             its window: appVersion, route, projectOpen/projectName, \
+             playheadSec, durationSec and selectedClipLabel. Read-only; \
+             works with no project open.",
+        ),
+        NativeToolInfo::new(
+            "get_timeline_state",
+            "Report the timeline position from the native editor snapshot: \
+             playheadSec and durationSec. Read-only; durationSec is 0 when \
+             no timeline duration has been reported.",
+        ),
+        NativeToolInfo::new(
+            "get_selected_clip",
+            "Report the currently selected clip from the native editor \
+             snapshot: selected (bool) and selectedClipLabel (null when \
+             nothing is selected). Read-only.",
+        ),
+        NativeToolInfo::new(
+            "seek",
+            "Compute a seek target for the native editor playhead: pass \
+             positionSec (seconds). The target is clamped to \
+             [0, durationSec] when a duration is known and reported as \
+             targetSec. Read-only in this host: it does not move the \
+             editor playhead (applied is false).",
+        ),
+    ]
 }
 
 /// Snapshot of app state the MCP host reads (per request, under the lock)
@@ -149,6 +182,12 @@ pub struct NativeMcpState {
     pub route: String,
     pub project_name: Option<String>,
     pub playhead_sec: f64,
+    /// Timeline duration in seconds (`0.0` = unknown/not reported);
+    /// `get_timeline_state` reports it and `seek` clamps against it.
+    pub duration_sec: f64,
+    /// Label of the currently selected clip (`None` = nothing selected);
+    /// `get_selected_clip` reports it.
+    pub selected_clip_label: Option<String>,
     /// Registry served by `tools/list` (`name` + `description` per tool).
     pub tools: Vec<NativeToolInfo>,
 }
@@ -160,13 +199,16 @@ impl NativeMcpState {
             route: route.into(),
             project_name: None,
             playhead_sec: 0.0,
+            duration_sec: 0.0,
+            selected_clip_label: None,
             tools: default_tools(),
         }
     }
 
     /// Register (or update the description of) a tool in the `tools/list`
-    /// registry. Registration alone does not implement the tool: only
-    /// `get_app_state` has a handler in this minimal host.
+    /// registry. Registration alone does not implement the tool: only the
+    /// default tools (`get_app_state`, `get_timeline_state`,
+    /// `get_selected_clip`, `seek`) have handlers in this minimal host.
     pub fn register_tool(&mut self, name: impl Into<String>, description: impl Into<String>) {
         let name = name.into();
         let description = description.into();
@@ -185,6 +227,8 @@ impl Default for NativeMcpState {
             route: "welcome".to_string(),
             project_name: None,
             playhead_sec: 0.0,
+            duration_sec: 0.0,
+            selected_clip_label: None,
             tools: default_tools(),
         }
     }
@@ -619,8 +663,10 @@ fn handle_rpc_message(message: &Value, state: &NativeMcpState) -> Option<Value> 
                 },
                 "instructions": "OpenEditor native is a desktop video editor you can drive \
                     over MCP. Start with get_app_state (app, route, project and playhead). \
-                    This minimal native host currently implements get_app_state only; the \
-                    full tool registry arrives in later waves.",
+                    This minimal native host also implements get_timeline_state, \
+                    get_selected_clip and a read-only seek (reports the clamped \
+                    target; it does not move the playhead). The full tool registry \
+                    arrives in later waves.",
             }),
         )),
         "notifications/initialized" | "notifications/cancelled" => None,
@@ -636,7 +682,11 @@ fn handle_rpc_message(message: &Value, state: &NativeMcpState) -> Option<Value> 
                 return Some(rpc_error(&id, -32602, "Invalid params: missing tool name"));
             }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            Some(rpc_reply(&id, call_tool(state, name)))
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Some(rpc_reply(&id, call_tool(state, name, &arguments)))
         }
         _ => {
             if is_notification {
@@ -678,11 +728,79 @@ pub fn app_state_snapshot(state: &NativeMcpState) -> Value {
         "projectOpen": state.project_name.is_some(),
         "projectName": state.project_name,
         "playheadSec": state.playhead_sec,
+        "durationSec": state.duration_sec,
+        "selectedClipLabel": state.selected_clip_label,
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         "toolCount": state.tools.len(),
         "tools": state.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
     })
+}
+
+/// `get_timeline_state` snapshot object: the playhead/duration pair the
+/// app mirrors into [`NativeMcpState`] (`durationSec` is `0.0` until the
+/// app reports a timeline duration).
+pub fn timeline_state_snapshot(state: &NativeMcpState) -> Value {
+    json!({
+        "playheadSec": state.playhead_sec,
+        "durationSec": state.duration_sec,
+    })
+}
+
+/// `get_selected_clip` snapshot object: whether anything is selected and,
+/// when it is, its label (`selectedClipLabel` is `null` otherwise).
+pub fn selected_clip_snapshot(state: &NativeMcpState) -> Value {
+    json!({
+        "selected": state.selected_clip_label.is_some(),
+        "selectedClipLabel": state.selected_clip_label,
+    })
+}
+
+/// Successful MCP tool result: the structured payload as both text
+/// content and `structuredContent`, like the desktop bridge.
+fn make_tool_ok(structured: Value) -> Value {
+    let text = serde_json::to_string_pretty(&structured).unwrap_or_else(|_| structured.to_string());
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "isError": false,
+        "structuredContent": structured,
+    })
+}
+
+/// Numeric seek target (seconds) from `tools/call` arguments. The
+/// canonical key is `positionSec`; a few obvious aliases are accepted so
+/// clients using `timeSec`/`seekSec`/etc. still work, as the generic
+/// `tools/list` inputSchema promises no specific shape. Non-numeric or
+/// non-finite values are ignored (and yield `None` if nothing parses).
+fn seek_requested_sec(arguments: &Value) -> Option<f64> {
+    [
+        "positionSec",
+        "seekSec",
+        "targetSec",
+        "timeSec",
+        "playheadSec",
+        "position",
+        "time",
+        "seconds",
+    ]
+    .iter()
+    .find_map(|key| {
+        arguments
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    })
+}
+
+/// Clamp a requested seek target into the timeline: always `>= 0`, and
+/// `<= duration_sec` when the app has reported a positive duration.
+fn clamp_seek_target(state: &NativeMcpState, requested_sec: f64) -> f64 {
+    let upper = if state.duration_sec.is_finite() && state.duration_sec > 0.0 {
+        state.duration_sec
+    } else {
+        f64::INFINITY
+    };
+    requested_sec.clamp(0.0, upper)
 }
 
 fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
@@ -693,32 +811,49 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
     })
 }
 
-/// In-process `tools/call` dispatch. Only `get_app_state` is implemented;
-/// other registered names are `UNSUPPORTED`, unregistered names
-/// `NOT_FOUND` — both as MCP tool results (`isError`), never JSON-RPC
-/// protocol errors, matching the desktop bridge convention.
-fn call_tool(state: &NativeMcpState, name: &str) -> Value {
-    if name == "get_app_state" {
-        let snapshot = app_state_snapshot(state);
-        let text = serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| snapshot.to_string());
-        return json!({
-            "content": [{"type": "text", "text": text}],
-            "isError": false,
-            "structuredContent": snapshot,
-        });
-    }
-    if state.tools.iter().any(|tool| tool.name == name) {
-        return make_tool_error(
+/// In-process `tools/call` dispatch over the state snapshot. The default
+/// tools are implemented read-only: `get_app_state`, `get_timeline_state`
+/// and `get_selected_clip` report snapshot fields, and `seek` validates
+/// and clamps its `positionSec` argument against them without moving the
+/// editor playhead (`applied: false`; this host is fed a snapshot clone
+/// and the app re-mirrors its transport playhead every frame). Other
+/// registered names are `UNSUPPORTED`, unregistered names `NOT_FOUND` —
+/// both as MCP tool results (`isError`), never JSON-RPC protocol errors,
+/// matching the desktop bridge convention.
+fn call_tool(state: &NativeMcpState, name: &str, arguments: &Value) -> Value {
+    match name {
+        "get_app_state" => make_tool_ok(app_state_snapshot(state)),
+        "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
+        "get_selected_clip" => make_tool_ok(selected_clip_snapshot(state)),
+        "seek" => match seek_requested_sec(arguments) {
+            Some(requested_sec) => {
+                let target_sec = clamp_seek_target(state, requested_sec);
+                make_tool_ok(json!({
+                    "playheadSec": state.playhead_sec,
+                    "durationSec": state.duration_sec,
+                    "requestedSec": requested_sec,
+                    "targetSec": target_sec,
+                    "clamped": target_sec != requested_sec,
+                    "applied": false,
+                }))
+            }
+            None => make_tool_error(
+                "INVALID_ARGUMENT",
+                "Tool `seek` requires a numeric positionSec argument (seconds)",
+                "Pass {\"positionSec\": <seconds>} clamped to [0, durationSec]; see get_timeline_state for the current playhead/duration.",
+            ),
+        },
+        _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host only implements get_app_state; the full tool registry arrives in later waves.",
-        );
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip and seek only; the full tool registry arrives in later waves.",
+        ),
+        _ => make_tool_error(
+            "NOT_FOUND",
+            &format!("Unknown tool: {name}"),
+            "Call tools/list to see the tools this host implements, then retry.",
+        ),
     }
-    make_tool_error(
-        "NOT_FOUND",
-        &format!("Unknown tool: {name}"),
-        "Call tools/list to see the tools this host implements, then retry.",
-    )
 }
 
 #[cfg(test)]
@@ -731,6 +866,8 @@ mod tests {
             route: "editor".to_string(),
             project_name: Some("Demo".to_string()),
             playhead_sec: 12.5,
+            duration_sec: 30.0,
+            selected_clip_label: Some("Intro clip".to_string()),
             tools: vec![
                 NativeToolInfo::new("get_app_state", "Report app state"),
                 NativeToolInfo::new("future_tool", "Not implemented yet"),
@@ -785,23 +922,34 @@ mod tests {
     }
 
     #[test]
-    fn default_state_registers_get_app_state() {
+    fn default_state_registers_default_tools() {
         let state = NativeMcpState::default();
-        assert_eq!(state.tools.len(), 1);
-        assert_eq!(state.tools[0].name, "get_app_state");
+        let names: Vec<&str> = state.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_app_state",
+                "get_timeline_state",
+                "get_selected_clip",
+                "seek"
+            ]
+        );
         assert_eq!(state.route, "welcome");
         assert_eq!(state.project_name, None);
+        assert_eq!(state.playhead_sec, 0.0);
+        assert_eq!(state.duration_sec, 0.0);
+        assert_eq!(state.selected_clip_label, None);
     }
 
     #[test]
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 1);
+        assert_eq!(state.tools.len(), 4);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 2);
-        assert_eq!(state.tools[1].name, "other_tool");
+        assert_eq!(state.tools.len(), 5);
+        assert_eq!(state.tools[4].name, "other_tool");
     }
 
     #[test]
@@ -871,6 +1019,8 @@ mod tests {
         assert_eq!(structured["projectOpen"], json!(true));
         assert_eq!(structured["projectName"], json!("Demo"));
         assert_eq!(structured["playheadSec"], json!(12.5));
+        assert_eq!(structured["durationSec"], json!(30.0));
+        assert_eq!(structured["selectedClipLabel"], json!("Intro clip"));
 
         let text = result["content"][0]["text"].as_str().expect("text content");
         assert!(text.contains("\"appVersion\": \"2.0.2\""), "text: {text}");

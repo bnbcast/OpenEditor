@@ -52,6 +52,7 @@ docs/*
 !docs/TAURI_RELEASE.md
 apps/web/dist-e2e/
 apps/desktop-tauri/src-tauri/target/
+apps/editor-core/target/
 apps/desktop-tauri/src-tauri/binaries/ffmpeg*
 !apps/desktop-tauri/src-tauri/binaries/.gitkeep
 .shims/

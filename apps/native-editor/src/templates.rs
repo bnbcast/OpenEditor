@@ -48,8 +48,22 @@
 //!     // apply builtin template `id` to the project
 //! }
 //! ```
+//!
+//! Applying a template is currently a pure stub (see [`apply_template`]):
+//! it consumes a base [`model::ProjectFile`], sets the project settings
+//! width/height from the template's aspect (the web template `settings`
+//! dimensions, via the welcome-screen `NewProjectSpec` presets), sets the
+//! timeline duration from the template, and replaces the clips on the
+//! first video track with `placeholder_count` placeholder clips (each
+//! labelled from the template description, backed by a placeholder media
+//! item). Everything else in the base file is preserved.
+
+use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+
+use crate::model;
+use crate::welcome::{NewProjectSpec, ProjectFormat};
 
 /// Number of diagonal bands painted per thumbnail gradient.
 const GRADIENT_STEPS: usize = 24;
@@ -193,6 +207,69 @@ impl TemplateSpec {
 
     pub fn to_color32(&self) -> Color32 {
         Color32::from_rgb(self.to_color[0], self.to_color[1], self.to_color[2])
+    }
+
+    /// Welcome-screen format (aspect) of this template, mirroring the
+    /// web template's `settings.width`/`settings.height` in
+    /// `template-engine.ts`: landscape templates are 1920x1080
+    /// (16:9), vertical ones 1080x1920 (9:16), and the quote card is
+    /// 1080x1080 (1:1). Those are exactly the `ProjectFormat` presets.
+    ///
+    /// The nine built-ins are matched by id; for any other spec the
+    /// aspect is inferred from its `square`/`vertical` tags, id and
+    /// description, then from a TikTok category, defaulting to
+    /// landscape.
+    pub fn project_format(&self) -> ProjectFormat {
+        match self.id {
+            "builtin-youtube-intro" | "builtin-lower-third" | "builtin-slideshow" => {
+                ProjectFormat::Horizontal
+            }
+            "builtin-tiktok-promo" | "builtin-instagram-reel" | "builtin-youtube-shorts"
+            | "builtin-product-promo" | "builtin-countdown" => ProjectFormat::Vertical,
+            "builtin-quote-card" => ProjectFormat::Square,
+            _ => self.inferred_project_format(),
+        }
+    }
+
+    /// Aspect-ratio label derived from [`Self::project_format`], e.g.
+    /// `"9:16"`.
+    pub fn aspect_label(&self) -> &'static str {
+        self.project_format().aspect_label()
+    }
+
+    /// `(width, height)` in pixels for [`apply_template`]: the
+    /// `NewProjectSpec` preset for [`Self::project_format`].
+    pub fn dimensions(&self) -> (i64, i64) {
+        let dims: NewProjectSpec = self.project_format().spec();
+        (i64::from(dims.width), i64::from(dims.height))
+    }
+
+    /// Aspect inference for specs that are not one of the nine
+    /// built-ins (see [`Self::project_format`]).
+    fn inferred_project_format(&self) -> ProjectFormat {
+        let has_marker = |marker: &str| {
+            self.tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(marker))
+                || self.description.to_ascii_lowercase().contains(marker)
+                || self.id.to_ascii_lowercase().contains(marker)
+        };
+        if has_marker("square") {
+            ProjectFormat::Square
+        } else if has_marker("vertical")
+            || self.source_category == "tiktok"
+            || self.category == TemplateCategory::TikTok
+        {
+            ProjectFormat::Vertical
+        } else {
+            ProjectFormat::Horizontal
+        }
+    }
+
+    /// Method form of [`apply_template`]: apply this template to
+    /// `base_project_file` and return the new project file.
+    pub fn apply_template(&self, base_project_file: model::ProjectFile) -> model::ProjectFile {
+        crate::templates::apply_template(self, base_project_file)
     }
 }
 
@@ -403,6 +480,249 @@ pub fn filtered_templates(filter: TemplateCategory) -> Vec<&'static TemplateSpec
         .iter()
         .filter(|template| filter.matches(template.category))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Applying a template (pure stub)
+// ---------------------------------------------------------------------------
+
+/// Placeholder label for the `index`-th (0-based) placeholder of
+/// `spec`: the template description plus a 1-based placeholder number,
+/// e.g. `"30-second slideshow with 5 image slots (placeholder 1)"`.
+/// A spec with an empty description falls back to its name.
+fn placeholder_name(spec: &TemplateSpec, index: usize) -> String {
+    let base = if spec.description.trim().is_empty() {
+        spec.name
+    } else {
+        spec.description
+    };
+    format!("{base} (placeholder {})", index + 1)
+}
+
+/// Identity transform for a placeholder clip (centred, unscaled,
+/// fully opaque), mirroring the app shell's default clip transform.
+fn placeholder_transform() -> model::Transform {
+    model::Transform {
+        position: model::Point { x: 0.5, y: 0.5 },
+        scale: model::Point { x: 1.0, y: 1.0 },
+        rotation: 0.0,
+        anchor: model::Point { x: 0.5, y: 0.5 },
+        opacity: 1.0,
+        border_radius: None,
+        fit_mode: None,
+        rotate_3d: None,
+        perspective: None,
+        transform_style: None,
+        crop: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Apply `spec` to `base_project_file` and return the resulting
+/// project file. This is a stub for real template instantiation: it
+/// performs no I/O, reads no clock and generates no random ids, so
+/// the result is a pure, deterministic function of its inputs (in
+/// particular, applying the same template twice is idempotent).
+///
+/// What it does:
+///
+/// * sets `project.settings.width`/`height` from the template aspect
+///   (see [`TemplateSpec::dimensions`]); the frame rate, sample rate,
+///   channels and every other setting are preserved from the base;
+/// * sets `project.timeline.duration` to `spec.duration_secs`;
+/// * replaces the clips on the first video track (creating one,
+///   `"Video 1"`, when the base has none) with `spec.placeholder_count`
+///   placeholder clips that tile the timeline back to back from 0,
+///   each `spec.duration_secs / spec.placeholder_count` long (none
+///   when the count is 0). Each clip is labelled from the template
+///   description (see `placeholder_name`) and references a new
+///   placeholder video media item of the same name in the media
+///   library (`isPlaceholder = true`, sized to the template
+///   dimensions); media items from an earlier application of the same
+///   template are replaced rather than duplicated.
+///
+/// Everything else — project identity and timestamps, the media
+/// library's other items, other tracks (and any later video tracks),
+/// subtitles, markers and unknown/extra fields — is preserved
+/// verbatim from the base. Per-sequence settings/timelines and the
+/// web templates' real clips, effects and placeholders are not
+/// touched; the app shell owns filling the placeholders in.
+pub fn apply_template(
+    spec: &TemplateSpec,
+    mut base_project_file: model::ProjectFile,
+) -> model::ProjectFile {
+    let (width, height) = spec.dimensions();
+    base_project_file.project.settings.width = width;
+    base_project_file.project.settings.height = height;
+    let frame_rate = base_project_file.project.settings.frame_rate;
+    let sample_rate = base_project_file.project.settings.sample_rate;
+    let channels = base_project_file.project.settings.channels;
+
+    let total_duration = f64::from(spec.duration_secs);
+    base_project_file.project.timeline.duration = total_duration;
+    let clip_duration = if spec.placeholder_count > 0 {
+        total_duration / spec.placeholder_count as f64
+    } else {
+        0.0
+    };
+
+    // The first video track carries the placeholders; create an empty
+    // one when the base project has none.
+    let video_index = match base_project_file
+        .project
+        .timeline
+        .tracks
+        .iter()
+        .position(|track| track.track_type == model::TrackType::Video)
+    {
+        Some(index) => index,
+        None => {
+            base_project_file.project.timeline.tracks.push(model::Track {
+                id: "track-video-1".to_string(),
+                track_type: model::TrackType::Video,
+                mode: Some("standard".to_string()),
+                role: None,
+                name: "Video 1".to_string(),
+                clips: Vec::new(),
+                transitions: Vec::new(),
+                locked: false,
+                hidden: false,
+                muted: false,
+                solo: false,
+                sync_lock: None,
+                solo_safe: None,
+                group_id: None,
+                audio_rack: None,
+                plugin_rack: None,
+                output: None,
+                automation: None,
+                automation_mode: None,
+                sends: None,
+                surround_pan: None,
+                extra: BTreeMap::new(),
+            });
+            base_project_file.project.timeline.tracks.len() - 1
+        }
+    };
+    let track_id = base_project_file.project.timeline.tracks[video_index].id.clone();
+
+    let mut clips = Vec::with_capacity(spec.placeholder_count);
+    let mut media_items = Vec::with_capacity(spec.placeholder_count);
+    for index in 0..spec.placeholder_count {
+        let number = index + 1;
+        let name = placeholder_name(spec, index);
+        let media_id = format!("{}-placeholder-media-{number}", spec.id);
+        let start_time = clip_duration * index as f64;
+        clips.push(model::Clip {
+            id: format!("{}-placeholder-{number}", spec.id),
+            media_id: media_id.clone(),
+            track_id: track_id.clone(),
+            start_time,
+            duration: clip_duration,
+            in_point: 0.0,
+            out_point: clip_duration,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: placeholder_transform(),
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: Some(name.clone()),
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: BTreeMap::new(),
+        });
+        media_items.push(model::MediaItem {
+            id: media_id,
+            name,
+            media_type: model::MediaType::Video,
+            file_handle: None,
+            blob: None,
+            metadata: model::MediaMetadata {
+                duration: clip_duration,
+                width,
+                height,
+                frame_rate,
+                sample_rate,
+                channels,
+                ..Default::default()
+            },
+            thumbnail_url: None,
+            waveform_data: None,
+            channel_preset: None,
+            channel_layout: None,
+            filmstrip_thumbnails: None,
+            is_placeholder: Some(true),
+            original_url: None,
+            native_source: None,
+            source_file: None,
+            copied_from: None,
+            is_pending: None,
+            kieai_error: None,
+            kieai_task_id: None,
+            markers: None,
+            color_interpretation: None,
+            interpretation: None,
+            vr_properties: None,
+            thumbnail_pixel_aspect: None,
+            raw: None,
+            bin_id: None,
+            label: None,
+            comment: None,
+            description: if spec.description.trim().is_empty() {
+                None
+            } else {
+                Some(spec.description.to_string())
+            },
+            scene: None,
+            shot: None,
+            take: None,
+            good_take: None,
+            keywords: None,
+            log_comment: None,
+            reel: None,
+            xmp_source: None,
+            imported_at: None,
+            subclip: None,
+            proxy: None,
+            extra: BTreeMap::new(),
+        });
+    }
+
+    // Replace (never duplicate) this template's placeholder media
+    // items from an earlier application; keep everything else.
+    base_project_file
+        .project
+        .media_library
+        .items
+        .retain(|item| !media_items.iter().any(|media| media.id == item.id));
+    base_project_file.project.media_library.items.extend(media_items);
+
+    base_project_file.project.timeline.tracks[video_index].clips = clips;
+    base_project_file
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,5 +1395,376 @@ mod tests {
             spec(use_template.template_id().expect("id")).name,
             "Quote Card"
         );
+    }
+
+    // -- apply_template (pure stub) -------------------------------------------
+
+    fn track(id: &str, track_type: model::TrackType, name: &str) -> model::Track {
+        model::Track {
+            id: id.to_string(),
+            track_type,
+            mode: Some("standard".to_string()),
+            role: None,
+            name: name.to_string(),
+            clips: Vec::new(),
+            transitions: Vec::new(),
+            locked: false,
+            hidden: false,
+            muted: false,
+            solo: false,
+            sync_lock: None,
+            solo_safe: None,
+            group_id: None,
+            audio_rack: None,
+            plugin_rack: None,
+            output: None,
+            automation: None,
+            automation_mode: None,
+            sends: None,
+            surround_pan: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Base file with deliberately non-template settings (640x480 at
+    /// 24 fps, mono 44.1 kHz) and a 999s timeline, so tests can tell
+    /// exactly what `apply_template` overwrites and what it preserves.
+    fn base_project_file() -> model::ProjectFile {
+        model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: model::Project {
+                id: "base-project".to_string(),
+                name: "Base Project".to_string(),
+                created_at: 111,
+                modified_at: 222,
+                settings: model::ProjectSettings {
+                    width: 640,
+                    height: 480,
+                    frame_rate: 24.0,
+                    sample_rate: 44_100,
+                    channels: 1,
+                    channel_layout: None,
+                    working_color_space: None,
+                    sequence_color_space: None,
+                    color_management: None,
+                    aces_output: None,
+                    ocio: None,
+                    graphics_white_nits: None,
+                    start_timecode: None,
+                    pixel_aspect_ratio: None,
+                    field_order: None,
+                    vr: None,
+                    extra: BTreeMap::new(),
+                },
+                media_library: model::MediaLibrary {
+                    items: Vec::new(),
+                    ingest_preset: None,
+                    desktop_ingest: None,
+                    extra: BTreeMap::new(),
+                },
+                timeline: model::Timeline {
+                    tracks: vec![
+                        track("video-1", model::TrackType::Video, "Video 1"),
+                        track("audio-1", model::TrackType::Audio, "Audio 1"),
+                    ],
+                    subtitles: Vec::new(),
+                    duration: 999.0,
+                    markers: Vec::new(),
+                    beat_markers: None,
+                    beat_analysis: None,
+                    background_fill_mode: None,
+                    layout_background_color: None,
+                    master_audio_rack: None,
+                    master_plugin_rack: None,
+                    audio_buses: None,
+                    mixer_snapshots: None,
+                    extra: BTreeMap::new(),
+                },
+                text_clips: None,
+                shape_clips: None,
+                svg_clips: None,
+                sticker_clips: None,
+                sequences: None,
+                active_sequence_id: None,
+                open_sequence_ids: None,
+                compound_clips: None,
+                nested_instances: None,
+                motion_compositions: None,
+                motion_instances: None,
+                generated_shaders: None,
+                graphic_instances: None,
+                bins: None,
+                smart_bins: None,
+                capabilities: None,
+                minimum_reader_version: None,
+                extra: BTreeMap::new(),
+            },
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn video_track(file: &model::ProjectFile) -> &model::Track {
+        file.project
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| track.track_type == model::TrackType::Video)
+            .expect("a video track")
+    }
+
+    #[test]
+    fn apply_template_sets_dimensions_from_template_aspect() {
+        // (id, width, height, aspect label) from the web templates'
+        // `settings` in template-engine.ts.
+        let expected = [
+            ("builtin-youtube-intro", 1920, 1080, "16:9"),
+            ("builtin-tiktok-promo", 1080, 1920, "9:16"),
+            ("builtin-lower-third", 1920, 1080, "16:9"),
+            ("builtin-slideshow", 1920, 1080, "16:9"),
+            ("builtin-instagram-reel", 1080, 1920, "9:16"),
+            ("builtin-youtube-shorts", 1080, 1920, "9:16"),
+            ("builtin-quote-card", 1080, 1080, "1:1"),
+            ("builtin-product-promo", 1080, 1920, "9:16"),
+            ("builtin-countdown", 1080, 1920, "9:16"),
+        ];
+        assert_eq!(expected.len(), BUILTIN_TEMPLATES.len());
+        for (id, width, height, aspect) in expected {
+            let template = spec(id);
+            assert_eq!(template.dimensions(), (width, height), "{id}");
+            assert_eq!(template.aspect_label(), aspect, "{id}");
+
+            let applied = apply_template(template, base_project_file());
+            assert_eq!(applied.project.settings.width, width, "{id}");
+            assert_eq!(applied.project.settings.height, height, "{id}");
+        }
+    }
+
+    #[test]
+    fn apply_template_infers_aspect_for_custom_specs() {
+        let mut custom = *spec("builtin-quote-card");
+        custom.id = "custom-vertical";
+        custom.category = TemplateCategory::General;
+        custom.source_category = "custom";
+        custom.tags = &["custom"];
+        custom.description = "A vertical thing";
+        assert_eq!(custom.project_format(), ProjectFormat::Vertical);
+        assert_eq!(custom.dimensions(), (1080, 1920));
+
+        custom.tags = &["square"];
+        custom.description = "A thing";
+        assert_eq!(custom.project_format(), ProjectFormat::Square);
+
+        custom.tags = &["custom"];
+        custom.source_category = "tiktok";
+        custom.description = "A thing";
+        assert_eq!(custom.project_format(), ProjectFormat::Vertical);
+
+        custom.source_category = "custom";
+        custom.description = "A plain thing";
+        assert_eq!(custom.project_format(), ProjectFormat::Horizontal);
+    }
+
+    #[test]
+    fn apply_template_creates_placeholder_clips_on_the_video_track() {
+        let template = spec("builtin-slideshow");
+        let applied = apply_template(template, base_project_file());
+        let video = video_track(&applied);
+
+        assert_eq!(video.id, "video-1");
+        assert_eq!(video.clips.len(), template.placeholder_count);
+        assert_eq!(applied.project.timeline.duration, 30.0);
+
+        for (index, clip) in video.clips.iter().enumerate() {
+            // Clips tile the 30s timeline back to back, 5s each.
+            assert_eq!(clip.track_id, video.id, "clip {index}");
+            assert_eq!(clip.start_time, 5.0 * index as f64, "clip {index}");
+            assert_eq!(clip.duration, 5.0, "clip {index}");
+            assert_eq!(clip.in_point, 0.0, "clip {index}");
+            assert_eq!(clip.out_point, 5.0, "clip {index}");
+            // Names come from the template description.
+            let expected_label =
+                format!("{} (placeholder {})", template.description, index + 1);
+            assert_eq!(clip.label.as_deref(), Some(expected_label.as_str()), "clip {index}");
+            // Each clip references a placeholder media item of the
+            // same name, sized to the template.
+            let media = applied
+                .project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == clip.media_id)
+                .expect("placeholder media item");
+            assert_eq!(media.name, clip.label.as_deref().expect("label"));
+            assert_eq!(media.media_type, model::MediaType::Video);
+            assert_eq!(media.is_placeholder, Some(true));
+            assert_eq!((media.metadata.width, media.metadata.height), (1920, 1080));
+            assert_eq!(media.metadata.duration, 5.0);
+        }
+
+        // No other track gained clips.
+        for track in &applied.project.timeline.tracks {
+            if track.track_type != model::TrackType::Video {
+                assert!(track.clips.is_empty(), "{}", track.id);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_template_duration_comes_from_the_spec() {
+        let template = spec("builtin-lower-third");
+        let applied = apply_template(template, base_project_file());
+        assert_eq!(applied.project.timeline.duration, 5.0);
+        let clips = &video_track(&applied).clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(
+            clips
+                .iter()
+                .map(|clip| (clip.start_time, clip.duration))
+                .collect::<Vec<_>>(),
+            [(0.0, 2.5), (2.5, 2.5)]
+        );
+
+        let template = spec("builtin-youtube-shorts");
+        let applied = apply_template(template, base_project_file());
+        assert_eq!(applied.project.timeline.duration, 60.0);
+        assert_eq!(video_track(&applied).clips.len(), 2);
+        assert_eq!(video_track(&applied).clips[0].duration, 30.0);
+    }
+
+    #[test]
+    fn apply_template_preserves_the_rest_of_the_base_file() {
+        let base = base_project_file();
+        let audio_before = base.project.timeline.tracks[1].clone();
+        let applied = apply_template(spec("builtin-tiktok-promo"), base);
+
+        // Settings other than width/height survive untouched.
+        assert_eq!(applied.project.settings.frame_rate, 24.0);
+        assert_eq!(applied.project.settings.sample_rate, 44_100);
+        assert_eq!(applied.project.settings.channels, 1);
+
+        // Project identity, envelope and other tracks are preserved.
+        assert_eq!(applied.version, model::SCHEMA_VERSION);
+        assert_eq!(applied.project.id, "base-project");
+        assert_eq!(applied.project.name, "Base Project");
+        assert_eq!(applied.project.created_at, 111);
+        assert_eq!(applied.project.modified_at, 222);
+        assert_eq!(applied.project.timeline.tracks[1], audio_before);
+    }
+
+    #[test]
+    fn apply_template_replaces_existing_video_clips() {
+        let first = apply_template(spec("builtin-slideshow"), base_project_file());
+        assert_eq!(video_track(&first).clips.len(), 6);
+
+        let second_template = spec("builtin-countdown");
+        let second = apply_template(second_template, first);
+        let clips = &video_track(&second).clips;
+        assert_eq!(clips.len(), second_template.placeholder_count);
+        for clip in clips {
+            assert!(clip.id.starts_with("builtin-countdown-placeholder-"));
+            assert_eq!(
+                clip.label.as_deref().map(|label| label.contains(second_template.description)),
+                Some(true)
+            );
+        }
+        assert_eq!(second.project.timeline.duration, 10.0);
+    }
+
+    #[test]
+    fn apply_template_is_pure_deterministic_and_idempotent() {
+        let template = spec("builtin-instagram-reel");
+        let base = base_project_file();
+
+        let via_fn = apply_template(template, base.clone());
+        let via_method = template.apply_template(base.clone());
+        assert_eq!(via_fn, via_method);
+
+        // Same inputs, same outputs; re-applying to the result is a
+        // no-op (same clips, no duplicated placeholder media items).
+        let reapplied = apply_template(template, via_fn.clone());
+        assert_eq!(reapplied, via_fn);
+        assert_eq!(
+            reapplied.project.media_library.items.len(),
+            template.placeholder_count
+        );
+
+        // The base file itself was consumed, not mutated in place:
+        // it still describes the un-applied project.
+        assert_eq!(base.project.settings.width, 640);
+        assert!(video_track(&base).clips.is_empty());
+    }
+
+    #[test]
+    fn apply_template_handles_zero_placeholders_and_zero_duration() {
+        let mut no_placeholders = *spec("builtin-countdown");
+        no_placeholders.placeholder_count = 0;
+        let applied = apply_template(&no_placeholders, base_project_file());
+        assert_eq!(applied.project.settings.width, 1080);
+        assert_eq!(applied.project.timeline.duration, 10.0);
+        assert!(video_track(&applied).clips.is_empty());
+        assert!(applied.project.media_library.items.is_empty());
+
+        let mut zero_duration = *spec("builtin-youtube-intro");
+        zero_duration.duration_secs = 0;
+        zero_duration.placeholder_count = 2;
+        let applied = apply_template(&zero_duration, base_project_file());
+        assert_eq!(applied.project.timeline.duration, 0.0);
+        let clips = &video_track(&applied).clips;
+        assert_eq!(clips.len(), 2);
+        assert!(clips
+            .iter()
+            .all(|clip| clip.duration == 0.0 && clip.start_time == 0.0 && clip.out_point == 0.0));
+    }
+
+    #[test]
+    fn apply_template_creates_a_video_track_when_the_base_has_none() {
+        let mut base = base_project_file();
+        base.project
+            .timeline
+            .tracks
+            .retain(|track| track.track_type != model::TrackType::Video);
+
+        let applied = apply_template(spec("builtin-tiktok-promo"), base);
+        let videos: Vec<&model::Track> = applied
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .filter(|track| track.track_type == model::TrackType::Video)
+            .collect();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].clips.len(), 1);
+        assert_eq!(videos[0].clips[0].track_id, videos[0].id);
+        // The audio track is still there.
+        assert!(applied
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .any(|track| track.track_type == model::TrackType::Audio));
+    }
+
+    #[test]
+    fn apply_template_uses_only_the_first_video_track() {
+        let mut base = base_project_file();
+        base.project
+            .timeline
+            .tracks
+            .push(track("video-2", model::TrackType::Video, "Video 2"));
+
+        let applied = apply_template(spec("builtin-youtube-intro"), base);
+        let videos: Vec<&model::Track> = applied
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .filter(|track| track.track_type == model::TrackType::Video)
+            .collect();
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].clips.len(), 1);
+        assert_eq!(videos[0].clips[0].track_id, "video-1");
+        assert!(videos[1].clips.is_empty());
     }
 }

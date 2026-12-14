@@ -62,7 +62,7 @@ fn percent_encode_path_segment(input: &str) -> String {
 /// Sanitize a project id for use as a single URL path segment.
 ///
 /// Surrounding whitespace and `/` characters are stripped, then the id
-/// is percent-encoded (see [`percent_encode_path_segment`]), so spaces,
+/// is percent-encoded, so spaces,
 /// `/`, `\`, `?`, `#`, `%`, `+`, `&`, `=` and non-ASCII text can never
 /// split the segment, start a query/fragment, or be re-interpreted as
 /// already-encoded escapes. An id that is exactly `.` or `..` has its
@@ -191,7 +191,12 @@ impl ShareState {
     /// a read-only text field (selectable for manual copying), and a
     /// Copy button that copies it via the egui context and sets
     /// [`Self::copied`]. Generating a fresh link clears `copied`.
-    pub fn show_panel_with(&mut self, ui: &mut Ui, project_id: &str, generate: &dyn Fn(&str) -> String) {
+    pub fn show_panel_with(
+        &mut self,
+        ui: &mut Ui,
+        project_id: &str,
+        generate: &dyn Fn(&str) -> String,
+    ) {
         ui.label("Share this project");
 
         if ui.button("Generate link").clicked() {
