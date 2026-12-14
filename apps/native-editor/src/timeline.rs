@@ -11,7 +11,9 @@
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
 //! [`zoom_at_cursor`]/[`zoom_at_cursor_clamped`] (T1830 cursor-anchored
 //! zoom; wheel wiring is a documented follow-up on [`zoom_at_cursor`]),
-//! [`zoom_to_fit_px_per_sec`] (T2105 zoom-to-fit px/sec helper),
+//! [`zoom_to_fit_px_per_sec`] (T2105 zoom-to-fit px/sec helper) /
+//! [`apply_zoom_to_fit`] (T2156 stateful apply: stores the fit zoom
+//! and resets the scroll to the start),
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
 //! [`drag_preview_track`] (T2019 drag-preview track resolution),
@@ -2499,6 +2501,54 @@ pub fn zoom_to_fit_px_per_sec(
         return f64::from(DEFAULT_PX_PER_SEC);
     }
     f64::from(sanitize_px_per_sec((available_px / duration_sec) as f32))
+}
+
+/// Apply zoom-to-fit to `state` (T2156): store the zoom from
+/// [`zoom_to_fit_px_per_sec`] in [`TimelineState::px_per_sec`] and
+/// reset the horizontal scroll to the start, returning the new
+/// stored zoom as `f64` (`f64::from(state.px_per_sec)` after the
+/// store).
+///
+/// The stored zoom is
+/// `sanitize_px_per_sec(zoom_to_fit_px_per_sec(duration_sec,
+/// viewport_width_px, padding_px) as f32)`: the pure helper already
+/// sanitizes (and falls back to [`DEFAULT_PX_PER_SEC`] on invalid
+/// input), and the re-sanitize on the `f32` store keeps the stored
+/// invariant explicit — so this helper inherits the pure helper's
+/// clamping to [`MIN_PX_PER_SEC`]..=[`MAX_PX_PER_SEC`] and its
+/// default-zoom fallback (including when `padding_px` consumes the
+/// whole viewport).
+///
+/// Scroll reset (T1814/T944 pending-scroll plumbing): sets
+/// [`TimelineState::scroll_x_px`] to `0.0` *and* queues a pending
+/// `0.0` via [`TimelineState::request_scroll_x`] (i.e.
+/// [`TimelineState::pending_scroll_x_px`] becomes `Some(0.0)`,
+/// overwriting any unconsumed earlier request). Both halves are
+/// needed: `request_scroll_x` alone does not change `scroll_x_px`
+/// (see its docs), so the direct assignment makes the reset read
+/// back immediately, while the pending request is what the widget
+/// applies via `scroll_offset` at the next frame to move egui's
+/// persisted offset. The reset happens on every call, including
+/// the invalid-input fallback path.
+///
+/// Only `px_per_sec` and the two scroll fields are touched: the
+/// `duration_sec` argument is used for the fit math only and is
+/// not stored into [`TimelineState::duration_sec`], and the
+/// playhead, selection (including the T2119 primary/anchor
+/// [`TimelineState::selected`]), tool and track state are left
+/// unchanged.
+pub fn apply_zoom_to_fit(
+    state: &mut TimelineState,
+    duration_sec: f64,
+    viewport_width_px: f64,
+    padding_px: f64,
+) -> f64 {
+    state.px_per_sec = sanitize_px_per_sec(
+        zoom_to_fit_px_per_sec(duration_sec, viewport_width_px, padding_px) as f32,
+    );
+    state.scroll_x_px = 0.0;
+    state.request_scroll_x(0.0);
+    f64::from(state.px_per_sec)
 }
 
 /// Whether `px_per_sec` is usable for time<->pixel conversion.
@@ -7208,6 +7258,109 @@ mod tests {
                 default,
                 "padding {padding}"
             );
+        }
+    }
+
+    #[test]
+    fn apply_zoom_to_fit_stores_fit_zoom_and_resets_scroll() {
+        let mut state = TimelineState::default();
+        state.px_per_sec = 12.0;
+        state.duration_sec = 42.0;
+        state.playhead_sec = 3.5;
+        state.select_clip_only(2);
+        state.scroll_x_px = 345.0;
+        state.request_scroll_x(999.0);
+        assert_eq!(state.pending_scroll_x_px, Some(999.0));
+
+        // (1_000 - 200) / 10 = 80 px/sec.
+        let got = apply_zoom_to_fit(&mut state, 10.0, 1_000.0, 200.0);
+        assert_eq!(got, 80.0);
+        assert_eq!(state.px_per_sec, 80.0);
+        assert_eq!(got, f64::from(state.px_per_sec));
+        assert_eq!(got, zoom_to_fit_px_per_sec(10.0, 1_000.0, 200.0));
+        // Scroll reset: captured offset zeroed immediately and a
+        // pending 0.0 queued for the next widget frame (overwriting
+        // the unconsumed 999.0 request).
+        assert_eq!(state.scroll_x_px, 0.0);
+        assert_eq!(state.pending_scroll_x_px, Some(0.0));
+        // Nothing else is touched: the fit duration argument is not
+        // stored, and playhead/selection (T2119 anchor) are kept.
+        assert_eq!(state.duration_sec, 42.0);
+        assert_eq!(state.playhead_sec, 3.5);
+        assert_eq!(selection_anchor(&state), Some(2));
+        assert_eq!(state.selection_set.selected_sorted(), vec![2]);
+        assert_eq!(state.take_pending_scroll_x(), Some(0.0));
+        assert_eq!(state.pending_scroll_x_px, None);
+
+        // Re-dirty the scroll and apply again without padding:
+        // 1_000 / 4 = 250 px/sec, scroll reset again.
+        state.scroll_x_px = 123.0;
+        state.request_scroll_x(456.0);
+        let got = apply_zoom_to_fit(&mut state, 4.0, 1_000.0, 0.0);
+        assert_eq!(got, 250.0);
+        assert_eq!(state.px_per_sec, 250.0);
+        assert_eq!(state.scroll_x_px, 0.0);
+        assert_eq!(state.pending_scroll_x_px, Some(0.0));
+
+        // Non-terminating ratio routes through the stored f32 zoom.
+        let got = apply_zoom_to_fit(&mut state, 3.0, 1_000.0, 0.0);
+        assert_eq!(got, f64::from(state.px_per_sec));
+        assert!(
+            (got - 1_000.0 / 3.0).abs() < 1e-4,
+            "expected ~333.33, got {got}"
+        );
+    }
+
+    #[test]
+    fn apply_zoom_to_fit_clamps_and_falls_back_like_zoom_to_fit_px_per_sec() {
+        let mut state = TimelineState::default();
+
+        // Clamped to the stored zoom range.
+        assert_eq!(
+            apply_zoom_to_fit(&mut state, 100_000.0, 1_000.0, 0.0),
+            f64::from(MIN_PX_PER_SEC)
+        );
+        assert_eq!(state.px_per_sec, MIN_PX_PER_SEC);
+        assert_eq!(
+            apply_zoom_to_fit(&mut state, 0.001, 1_000.0, 0.0),
+            f64::from(MAX_PX_PER_SEC)
+        );
+        assert_eq!(state.px_per_sec, MAX_PX_PER_SEC);
+
+        // Invalid input (including padding consuming the whole
+        // viewport) falls back to the default zoom, and the scroll
+        // is still reset on every call.
+        let default = f64::from(DEFAULT_PX_PER_SEC);
+        for (duration_sec, viewport_width_px, padding_px) in [
+            (0.0, 1_000.0, 0.0),
+            (-1.0, 1_000.0, 0.0),
+            (f64::NAN, 1_000.0, 0.0),
+            (f64::INFINITY, 1_000.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (10.0, f64::NAN, 0.0),
+            (10.0, f64::INFINITY, 0.0),
+            (10.0, 1_000.0, -1.0),
+            (10.0, 1_000.0, f64::NAN),
+            (10.0, 1_000.0, f64::INFINITY),
+            (10.0, 1_000.0, 1_000.0),
+            (10.0, 1_000.0, 1_100.0),
+        ] {
+            state.px_per_sec = 12.0;
+            state.scroll_x_px = 77.0;
+            state.request_scroll_x(88.0);
+            let got = apply_zoom_to_fit(
+                &mut state,
+                duration_sec,
+                viewport_width_px,
+                padding_px,
+            );
+            assert_eq!(
+                got, default,
+                "duration {duration_sec} viewport {viewport_width_px} padding {padding_px}"
+            );
+            assert_eq!(state.px_per_sec, DEFAULT_PX_PER_SEC);
+            assert_eq!(state.scroll_x_px, 0.0);
+            assert_eq!(state.pending_scroll_x_px, Some(0.0));
         }
     }
 

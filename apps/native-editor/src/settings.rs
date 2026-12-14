@@ -1933,9 +1933,9 @@ pub const SETTINGS_TAB_TEMP_ID_STR: &str = "openeditor.settings.tab";
 /// Clamp a settings tab index to `< SETTINGS_TABS.len()`
 /// (`0..=SETTINGS_TABS.len() - 1`; `saturating_sub` keeps `0` even
 /// if the tab list were ever empty). Shared by
-/// [`settings_current_tab`] and [`set_settings_current_tab`] so a
-/// stored or supplied out-of-range index can never index past
-/// [`SETTINGS_TABS`].
+/// [`settings_current_tab`], [`set_settings_current_tab`], and
+/// [`settings_current_tab_title`] so a stored or supplied
+/// out-of-range index can never index past [`SETTINGS_TABS`].
 fn clamp_settings_tab_index(index: usize) -> usize {
     index.min(SETTINGS_TABS.len().saturating_sub(1))
 }
@@ -1976,6 +1976,33 @@ pub fn set_settings_current_tab(ctx: &egui::Context, index: usize) {
 /// does not revert, clear, or save any setting.
 pub fn reset_settings_current_tab(ctx: &egui::Context) {
     set_settings_current_tab(ctx, 0);
+}
+
+/// Title of the settings tab at `index` in [`SETTINGS_TABS`]
+/// (T2168), or `None` when `index` is out of range
+/// (`index >= SETTINGS_TABS.len()`). Unlike
+/// [`settings_current_tab_title`], this accessor does not clamp:
+/// callers that need the current tab's title always get `Some`
+/// from that helper, while this one lets other callers tell an
+/// invalid index apart from a valid tab.
+pub fn settings_tab_title_at(index: usize) -> Option<&'static str> {
+    SETTINGS_TABS.get(index).copied()
+}
+
+/// Title of the currently selected settings tab (T2168): the
+/// [`SETTINGS_TABS`] entry at [`settings_current_tab`]'s index.
+/// That index is already clamped to `< SETTINGS_TABS.len()` (and
+/// re-clamped here via `clamp_settings_tab_index`, idempotently),
+/// so the lookup normally yields `Some`; the documented fallback
+/// is `"General"` (tab `0`, the [`tab_for_group_title`] default)
+/// if the clamped index somehow has no entry — e.g. if
+/// [`SETTINGS_TABS`] were ever empty. Note an out-of-range stored
+/// index clamps to the *last* tab (`"System"`), not to this
+/// fallback: the fallback only covers the no-entry case, so this
+/// helper always returns a `&'static str` title.
+pub fn settings_current_tab_title(ctx: &egui::Context) -> &'static str {
+    let index = clamp_settings_tab_index(settings_current_tab(ctx));
+    settings_tab_title_at(index).unwrap_or("General")
 }
 
 /// Show the settings window (always visible while this is called; no
@@ -4204,6 +4231,67 @@ mod tests {
             data.insert_temp(egui::Id::new("openeditor.settings.tab"), 999usize);
         });
         assert_eq!(settings_current_tab(&ctx), last);
+    }
+
+    #[test]
+    fn settings_tab_title_at_and_current_tab_title() {
+        // T2168: `settings_tab_title_at` is the unclamped accessor
+        // (`SETTINGS_TABS.get(index).copied()`): every valid index
+        // yields its tab title, and any out-of-range index —
+        // including the first past the end and `usize::MAX` —
+        // yields `None` rather than clamping to a neighbour.
+        for (index, name) in SETTINGS_TABS.iter().enumerate() {
+            assert_eq!(settings_tab_title_at(index), Some(*name), "index: {index}");
+            assert_eq!(settings_tab_title_at(index).unwrap(), *name, "index: {index}");
+        }
+        assert_eq!(settings_tab_title_at(0), Some("General"));
+        assert_eq!(settings_tab_title_at(SETTINGS_TABS.len() - 1), Some("System"));
+        assert_eq!(settings_tab_title_at(SETTINGS_TABS.len()), None);
+        assert_eq!(settings_tab_title_at(999), None);
+        assert_eq!(settings_tab_title_at(usize::MAX), None);
+
+        // `settings_current_tab_title` always returns a title: a
+        // fresh context defaults to tab 0 ("General", the
+        // documented fallback / `tab_for_group_title` default),
+        // and each selected tab round-trips through both
+        // accessors.
+        let ctx = egui::Context::default();
+        assert_eq!(settings_current_tab(&ctx), 0);
+        assert_eq!(settings_current_tab_title(&ctx), "General");
+        assert_eq!(
+            settings_current_tab_title(&ctx),
+            settings_tab_title_at(settings_current_tab(&ctx)).unwrap()
+        );
+        for (index, name) in SETTINGS_TABS.iter().enumerate() {
+            set_settings_current_tab(&ctx, index);
+            assert_eq!(settings_current_tab(&ctx), index, "index: {index}");
+            assert_eq!(settings_current_tab_title(&ctx), *name, "index: {index}");
+        }
+
+        // Out-of-range selection clamps to the last tab
+        // ("System") instead of hitting the "General" fallback:
+        // the fallback only applies when the clamped index has
+        // no entry at all.
+        set_settings_current_tab(&ctx, 999);
+        assert_eq!(settings_current_tab(&ctx), SETTINGS_TABS.len() - 1);
+        assert_eq!(settings_current_tab_title(&ctx), "System");
+        set_settings_current_tab(&ctx, usize::MAX);
+        assert_eq!(settings_current_tab_title(&ctx), "System");
+
+        // The getter clamps too: a raw out-of-range temp value
+        // written directly (bypassing the setter) still yields
+        // the last tab's title, never a panic or the fallback.
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("openeditor.settings.tab"), 999usize);
+        });
+        assert_eq!(settings_current_tab_title(&ctx), "System");
+
+        // T2117 reset returns the title to the default as well.
+        set_settings_current_tab(&ctx, 3);
+        assert_eq!(settings_current_tab_title(&ctx), "AI");
+        reset_settings_current_tab(&ctx);
+        assert_eq!(settings_current_tab(&ctx), 0);
+        assert_eq!(settings_current_tab_title(&ctx), "General");
     }
 
     #[test]

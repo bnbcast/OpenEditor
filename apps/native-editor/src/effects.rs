@@ -2229,7 +2229,12 @@ pub fn animation_filter_chain(
 /// Sliders are greyed out while disabled, but the preset row stays
 /// clickable (applying a preset re-enables the state). Mutates `state`
 /// in place (state only, no side effects); values are sanitized before
-/// and after the widgets run.
+/// and after the widgets run. Returns `()` deliberately (T2155): the
+/// app shell snapshot-compares its `EffectState` around this call —
+/// and around the color window sharing the same state — to detect
+/// edits for per-clip write-back back through
+/// [`model_effects_from_state`] (see `write_back_effects_if_changed`
+/// in `app.rs`), so no `bool`-changed signature is needed here.
 pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
     state.sanitize();
 

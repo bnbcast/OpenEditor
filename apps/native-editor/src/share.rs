@@ -957,6 +957,19 @@ pub fn expiry_label(state: &ShareState, now_unix: i64) -> String {
     format!("Expires in {}", format_expiry_remaining(remaining))
 }
 
+/// Panel summary label for `state` at `now_unix` (T2165): the
+/// [`ShareRole::label`] of [`ShareState::role`] joined to
+/// [`expiry_label`] (`state`, `now_unix`) with `" · "` (space,
+/// U+00B7 middle dot, space) -- e.g. `"Viewer · No expiry"`,
+/// `"Editor · Expired"`, or `"Editor · Expires in 3h 12m"`. This is a
+/// plain composition of the two existing labels: no expiry logic is
+/// reimplemented and `state` is never mutated, so every
+/// [`expiry_label`] state (no expiry / expired / today / relative)
+/// carries through verbatim after the role prefix.
+pub fn share_state_summary_label(state: &ShareState, now_unix: i64) -> String {
+    format!("{} · {}", state.role.label(), expiry_label(state, now_unix))
+}
+
 /// Format Unix epoch seconds as a UTC `YYYY-MM-DD` calendar date
 /// (T784; no chrono dependency).
 ///
@@ -3611,6 +3624,89 @@ mod tests {
         // Extreme span saturates instead of overflowing.
         state.set_expires_at_unix(Some(i64::MAX));
         assert!(expiry_label(&state, i64::MIN).starts_with("Expires in "));
+    }
+
+    #[test]
+    fn share_state_summary_label_roles_and_expiry_combos() {
+        // T2165: "{role_label} · {expiry}" -- role via
+        // ShareRole::label, expiry via expiry_label (T1689), joined
+        // with " · ". `role`/`expires_at_unix` are pub fields, so
+        // fixtures assign them directly on a default state (the
+        // ShareState::default() pattern of the record_history tests).
+        let cases: &[(ShareRole, Option<i64>, i64, &str)] = &[
+            // No expiry: the expiry label (and summary) is
+            // now-independent.
+            (ShareRole::Viewer, None, 1_700_000_000, "Viewer · No expiry"),
+            (ShareRole::Editor, None, 1_700_000_000, "Editor · No expiry"),
+            (ShareRole::Viewer, None, i64::MIN, "Viewer · No expiry"),
+            // Expired: at the expiry instant and after it.
+            (
+                ShareRole::Viewer,
+                Some(1_700_000_000),
+                1_700_000_000,
+                "Viewer · Expired",
+            ),
+            (
+                ShareRole::Editor,
+                Some(1_699_999_999),
+                1_700_000_000,
+                "Editor · Expired",
+            ),
+            // Expires today: future expiry on the same UTC day as now
+            // (1_700_000_000 == 2023-11-14 22:13:20 UTC).
+            (
+                ShareRole::Viewer,
+                Some(1_700_000_000),
+                1_699_999_999,
+                "Viewer · Expires today",
+            ),
+            (
+                ShareRole::Editor,
+                Some(1_700_000_000 + 3_600),
+                1_700_000_000,
+                "Editor · Expires today",
+            ),
+            // Expires in ...: future expiry past UTC midnight, and
+            // the far-future day form.
+            (
+                ShareRole::Viewer,
+                Some(1_700_000_000 + 3 * 3_600 + 12 * 60),
+                1_700_000_000,
+                "Viewer · Expires in 3h 12m",
+            ),
+            (
+                ShareRole::Editor,
+                Some(90_000),
+                0,
+                "Editor · Expires in 1d 1h",
+            ),
+        ];
+        for &(role, expires_at_unix, now_unix, expected) in cases {
+            let mut state = ShareState::default();
+            state.role = role;
+            state.expires_at_unix = expires_at_unix;
+            let before = state.clone();
+            assert_eq!(
+                share_state_summary_label(&state, now_unix),
+                expected,
+                "role={role:?} expires_at_unix={expires_at_unix:?} now_unix={now_unix}"
+            );
+            // The composition agrees with the two labels it joins,
+            // and computing it never mutates state.
+            assert_eq!(
+                share_state_summary_label(&state, now_unix),
+                format!("{} · {}", role.label(), expiry_label(&state, now_unix))
+            );
+            assert_eq!(state, before);
+        }
+
+        // The default role is Viewer, so a default state with no
+        // expiry set summarizes as the Viewer/no-expiry form.
+        assert_eq!(ShareState::default().role, ShareRole::Viewer);
+        assert_eq!(
+            share_state_summary_label(&ShareState::default(), 1_700_000_000),
+            "Viewer · No expiry"
+        );
     }
 
     #[test]

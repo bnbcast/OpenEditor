@@ -104,8 +104,12 @@
 //! [`INSPECTOR_SECTION_TITLES`] lists, verbatim and in render order,
 //! the section titles [`render_inspector`] renders, and
 //! [`inspector_section_tab`] / [`inspector_section_count`] map a
-//! title to its index / count those titles. No tab UI is rendered
-//! yet — the inspector is still the single scroll column in
+//! title to its index / count those titles. [`inspector_sections_for_tab`]
+//! / [`inspector_tab_count`] (T2157) are the inverse pure mapping: each
+//! tab names exactly one section (tab index == section index), so a
+//! future tab UI navigates/scrolls to that section rather than filtering
+//! to a grouped subset — no tab grouping is invented here. No tab UI is
+//! rendered yet — the inspector is still the single scroll column in
 //! [`render_inspector`]; drawing tabs from this data is a follow-up.
 //!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
@@ -2778,6 +2782,63 @@ pub fn inspector_section_tab(title: &str) -> usize {
 /// [`INSPECTOR_SECTION_TITLES`] (T2106): its `len()`, exposed so tab
 /// UI / callers need not spell out the slice length.
 pub fn inspector_section_count() -> usize {
+    INSPECTOR_SECTION_TITLES.len()
+}
+
+/// Section titles for a tab index (T2157): the single-element slice
+/// `&[INSPECTOR_SECTION_TITLES[tab]]` for `tab < inspector_tab_count()`,
+/// and the empty slice for any out-of-bounds `tab`.
+///
+/// This is the inverse of [`inspector_section_tab`] (T2106) for listed
+/// titles: tab index == section index, so for every title in
+/// [`INSPECTOR_SECTION_TITLES`],
+/// `inspector_sections_for_tab(inspector_section_tab(title)) == [title]`
+/// and `inspector_section_tab(inspector_sections_for_tab(tab)[0]) == tab`.
+///
+/// Single-section tab semantics (honest naming): a tab here is a
+/// navigation target naming exactly one section — e.g. a future tab UI
+/// would select tab `tab` to scroll to
+/// `INSPECTOR_SECTION_TITLES[tab]` (via the section anchor helpers
+/// [`inspector_section_slug`] / [`inspector_section_id`]) — not a
+/// filter that groups several sections under one tab. No grouping of
+/// titles per tab is invented by this mapping; grouping (if ever
+/// wanted) is a separate design decision for that future UI.
+///
+/// This fn does not decide which sections are *rendered* for a given
+/// clip: that gating stays in [`render_inspector`] (Timing for every
+/// kind, Transform for visual kinds, Linked / Nested sequence when the
+/// view carries those snapshots, Stabilization for video, Audio and
+/// Audio effects for audio-carrying kinds, Text for text clips). A
+/// tab's title may therefore name a section the current clip does not
+/// render; a future tab UI must reconcile that itself (e.g. disable
+/// the tab or make the scroll a no-op), exactly as it must supply the
+/// tab UI and scrolling itself — this is pure data only, and no tab
+/// UI is rendered yet.
+///
+/// Out-of-bounds tabs (`tab >= inspector_tab_count()`, including
+/// `usize::MAX`) yield an empty slice rather than falling back to the
+/// first tab: contrast [`inspector_section_tab`], whose unknown-title
+/// fallback is `0`. The bounds check runs before any `tab + 1` slice
+/// arithmetic, so no out-of-bounds value can overflow or panic.
+pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
+    if tab < INSPECTOR_SECTION_TITLES.len() {
+        &INSPECTOR_SECTION_TITLES[tab..tab + 1]
+    } else {
+        &[]
+    }
+}
+
+/// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
+/// `8` — one tab per section title, so tab index == section index (see
+/// [`inspector_sections_for_tab`]).
+///
+/// Equal to [`inspector_section_count`]() by construction (both read
+/// the same const's `len()`, so they cannot drift apart); this name is
+/// kept for tab-UI callers that think in tabs rather than section
+/// titles. For a future tab bar: valid tab indices are
+/// `0..inspector_tab_count()`, and [`inspector_sections_for_tab`] maps
+/// each valid index to its single section title.
+pub fn inspector_tab_count() -> usize {
     INSPECTOR_SECTION_TITLES.len()
 }
 
@@ -6903,6 +6964,56 @@ mod tests {
         // standalone section `render_inspector` never calls).
         for unknown in ["", "timing", " Timing", "Timing ", "Nope", "Speed", "Inspector"] {
             assert_eq!(inspector_section_tab(unknown), 0, "unknown = {unknown:?}");
+        }
+    }
+
+    #[test]
+    fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
+        // Tab count (T2157): one tab per section title, both counts
+        // read the same const so they agree by construction.
+        assert_eq!(inspector_tab_count(), 8);
+        assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
+        assert_eq!(inspector_tab_count(), inspector_section_count());
+
+        // Every tab maps to exactly its one section title (tab index
+        // == section index, T2106): single-element slice, and the
+        // inverse round-trip through `inspector_section_tab`.
+        let expected_titles = [
+            "Timing",
+            "Transform",
+            "Linked",
+            "Nested sequence",
+            "Stabilization",
+            "Audio",
+            "Audio effects",
+            "Text",
+        ];
+        assert_eq!(expected_titles.len(), inspector_tab_count());
+        for (tab, expected) in expected_titles.iter().enumerate() {
+            let sections = inspector_sections_for_tab(tab);
+            assert_eq!(sections.len(), 1, "tab = {tab}");
+            assert_eq!(sections[0], *expected, "tab = {tab}");
+            assert_eq!(sections[0], INSPECTOR_SECTION_TITLES[tab], "tab = {tab}");
+            assert_eq!(
+                sections,
+                &INSPECTOR_SECTION_TITLES[tab..tab + 1],
+                "tab = {tab}"
+            );
+            assert_eq!(inspector_section_tab(sections[0]), tab, "tab = {tab}");
+            assert_eq!(
+                inspector_sections_for_tab(inspector_section_tab(expected)),
+                sections,
+                "tab = {tab}"
+            );
+        }
+
+        // Out-of-bounds tabs (including `usize::MAX`, which must not
+        // overflow any `tab + 1` arithmetic) yield an empty slice —
+        // no fallback to the first tab, no panic.
+        for tab in [8, 9, 100, usize::MAX] {
+            let sections = inspector_sections_for_tab(tab);
+            assert!(sections.is_empty(), "tab = {tab}");
+            assert_eq!(sections.len(), 0, "tab = {tab}");
         }
     }
 

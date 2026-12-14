@@ -1076,6 +1076,42 @@ pub fn undo_redo_state_label(stack: &CommandStack) -> String {
     stack.undo_redo_state_label()
 }
 
+/// Whether `stack`'s combined history contains an entry labelled
+/// `label`. Searches [`CommandStack::history_labels`] (applied entries
+/// oldest-to-newest, then the redoable entries in re-apply order), so
+/// undone-but-redoable entries count too. The query is trimmed of
+/// surrounding whitespace and compared exactly (case-sensitively)
+/// against each stored label verbatim. A blank (empty or
+/// whitespace-only) query always returns `false`, even if a stored
+/// label would be blank. Pure: the stack is only read.
+pub fn stack_contains_label(stack: &CommandStack, label: &str) -> bool {
+    let label = label.trim();
+    if label.is_empty() {
+        return false;
+    }
+    stack
+        .history_labels()
+        .iter()
+        .any(|entry| entry.as_str() == label)
+}
+
+/// Number of entries in `stack`'s combined history labelled `label`
+/// (see [`stack_contains_label`] for the search and matching rules);
+/// `0` when no entry matches, including for a blank (empty or
+/// whitespace-only) query. Duplicate labels each count. Pure: the
+/// stack is only read.
+pub fn stack_label_count(stack: &CommandStack, label: &str) -> usize {
+    let label = label.trim();
+    if label.is_empty() {
+        return 0;
+    }
+    stack
+        .history_labels()
+        .iter()
+        .filter(|entry| entry.as_str() == label)
+        .count()
+}
+
 /// Minimal clip type used by [`MoveClipCommand`] in this crate until the
 /// real timeline clip type lands natively. `start` is in seconds.
 #[derive(Debug, Clone, PartialEq)]
@@ -3021,6 +3057,48 @@ mod tests {
         assert_eq!(stack.current_history_label(), Some("d".to_string()));
         assert_eq!(stack.redo_branch_labels(), Vec::<String>::new());
         assert_eq!(stack.history_labels(), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn stack_contains_label_and_stack_label_count_execute_duplicates() {
+        let log = new_log();
+        let mut stack = CommandStack::new();
+
+        // Empty history: nothing matches, blank queries included.
+        assert!(!stack_contains_label(&stack, "trim"));
+        assert_eq!(stack_label_count(&stack, "trim"), 0);
+        assert!(!stack_contains_label(&stack, ""));
+        assert!(!stack_contains_label(&stack, "   "));
+        assert_eq!(stack_label_count(&stack, "   "), 0);
+
+        // Duplicate labels via execute: each occurrence counts.
+        stack.execute(recording("trim", &log));
+        stack.execute(recording("move", &log));
+        stack.execute(recording("trim", &log));
+        assert!(stack_contains_label(&stack, "trim"));
+        assert_eq!(stack_label_count(&stack, "trim"), 2);
+        assert!(stack_contains_label(&stack, "move"));
+        assert_eq!(stack_label_count(&stack, "move"), 1);
+        assert!(!stack_contains_label(&stack, "split"));
+        assert_eq!(stack_label_count(&stack, "split"), 0);
+
+        // The query is trimmed before matching exactly.
+        assert!(stack_contains_label(&stack, "  trim  "));
+        assert_eq!(stack_label_count(&stack, "\ttrim\n"), 2);
+        assert!(!stack_contains_label(&stack, "TRIM"));
+        assert_eq!(stack_label_count(&stack, "TRIM"), 0);
+
+        // Blank queries never match.
+        assert!(!stack_contains_label(&stack, ""));
+        assert!(!stack_contains_label(&stack, "  "));
+        assert_eq!(stack_label_count(&stack, ""), 0);
+        assert_eq!(stack_label_count(&stack, "  "), 0);
+
+        // Undoing the second "trim" moves it to the redo branch, which
+        // history_labels still includes: both occurrences still count.
+        assert!(stack.undo());
+        assert!(stack_contains_label(&stack, "trim"));
+        assert_eq!(stack_label_count(&stack, "trim"), 2);
     }
 
     #[test]

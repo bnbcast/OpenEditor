@@ -68,7 +68,9 @@
 //!   (one shared `EffectState`), AI chat, collaboration presence, share,
 //!   and the render-cache panel. Panel edits are in-memory state except
 //!   the mixer, which writes back to the typed tracks when it changes
-//!   them; shapes from the typed project overlay the preview (T723)
+//!   them, and the effects/color panels, whose shared `effect_state`
+//!   writes back to the selected typed clip on change (T2155);
+//!   shapes from the typed project overlay the preview (T723)
 //!   and persist via the shapes panel + save write-back (T1211).
 //!   Text clips and shapes are applied to the typed model immediately
 //!   on edit (T1261 / T1211 bridges); transcription runs on a worker
@@ -599,6 +601,37 @@ pub(crate) fn export_tail_retry_step(
 /// variant's in that case. Pure; no I/O.
 pub(crate) fn export_grab_uses_effects(effects: &[crate::effects::EffectState]) -> bool {
     crate::effects::ffmpeg_filter_chain(effects).is_some()
+}
+
+/// Canonical model-effect equality for effects write-back (T2155):
+/// same length, `effect_type`, `enabled` and params, ignoring `id`
+/// (both sides here are `model_effects_from_state` outputs, whose
+/// ids are empty before reminting and whose `metadata`/`extra` are
+/// empty). Numeric params compare with a `1e-6` absolute tolerance
+/// so a state -> model -> state round-trip (the panel state seeded
+/// from the stored effects, then re-exploded) cannot spuriously
+/// read as a change and re-dirty / remint ids every frame;
+/// non-numeric params fall back to exact equality. Pure; no I/O.
+fn model_effects_equal_ignoring_ids(
+    a: &[model::Effect],
+    b: &[model::Effect],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.effect_type == y.effect_type
+            && x.enabled == y.enabled
+            && x.params.len() == y.params.len()
+            && x.params.iter().all(|(key, x_value)| {
+                y.params.get(key).is_some_and(|y_value| {
+                    match (x_value.as_f64(), y_value.as_f64()) {
+                        (Some(xn), Some(yn)) => (xn - yn).abs() <= 1e-6,
+                        _ => x_value == y_value,
+                    }
+                })
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,9 +1755,11 @@ pub struct NativeEditorApp {
     /// Shared effects/color state (T757): the effects sliders and the
     /// color preset grids edit the same `EffectState`. T2098: seeded
     /// per selected clip in `reconcile_inspector` (the previously
-    /// global-shared panel state is now a per-clip view; panel edits
-    /// are in-memory and clobbered on clip switch — write-back is the
-    /// follow-up documented at the seed site).
+    /// global-shared panel state is now a per-clip view). T2155:
+    /// panel edits write back to the selected typed clip via
+    /// `write_back_effects_if_changed` (snapshot-gated in `update`);
+    /// edits with no resolved typed clip stay in-memory and are
+    /// clobbered by the next clip-switch seed.
     effect_state: crate::effects::EffectState,
     /// White-balance panel state (T1280): Kelvin/tint sliders edited
     /// beside `effect_state` in the color window; daylight-neutral by
@@ -3534,9 +3569,10 @@ impl NativeEditorApp {
     /// `render_effects_panel` over the shared `effect_state` (the
     /// color window edits the same state). `effect_state` is seeded
     /// per selected clip by `reconcile_inspector` (T2098) and consumed
-    /// by the preview/export paths; panel edits are not written back
-    /// to the model clip yet — `render_effects_panel` returns `()`
-    /// (no changed signal), see the seed-site follow-up there.
+    /// by the preview/export paths. `render_effects_panel` returns
+    /// `()` (no changed signal), so per-clip write-back is the
+    /// `update()` snapshot-compare around this window and
+    /// `color_window` (T2155, `write_back_effects_if_changed`).
     fn effects_window(&mut self, ctx: &egui::Context) {
         if !self.effects_open {
             return;
@@ -3635,6 +3671,114 @@ impl NativeEditorApp {
                 crate::color::render_lut_picker_section(ui, &mut self.lut_picker);
             });
         self.color_open = open;
+    }
+
+    /// Typed model clip id for the selected mirror clip (T2155):
+    /// the same identity resolution the T2098 effects seed in
+    /// `reconcile_inspector` uses — selected mirror index ->
+    /// `clip_media[idx].model_clip_id` — bounds-checked against
+    /// `timeline_clips` exactly as the seed's early return (which
+    /// owns clearing an out-of-range selection; this `&self` helper
+    /// just yields `None`). Text clips (`text_id`, no track clip)
+    /// and unlinked mirrors yield `None`.
+    fn selected_model_clip_id(&self) -> Option<String> {
+        let idx = self.selected_clip?;
+        if idx >= self.timeline_clips.len() {
+            return None;
+        }
+        self.clip_media
+            .get(idx)
+            .and_then(|meta| meta.model_clip_id.clone())
+    }
+
+    /// Per-clip effects write-back (T2155): persist the shared
+    /// effects/color panel state (`effect_state`) into the selected
+    /// typed clip's `model::Clip::effects`, returning whether a
+    /// write landed.
+    ///
+    /// Change detection is two-layered, because
+    /// `effects::render_effects_panel` and the color renderers
+    /// sharing `effect_state`
+    /// (`color::render_color_panel_with_scopes_and_dimensions`) all
+    /// return `()` — no changed signal (verified in
+    /// effects.rs/color.rs; their signatures are deliberately
+    /// untouched, so the color window needs no second hook):
+    /// `update()` snapshot-compares `effect_state` (`Clone` +
+    /// `PartialEq`, effects.rs) before and after both windows and
+    /// calls this only on a panel diff, and this helper then
+    /// compares the canonical `model_effects_from_state` output for
+    /// the panel state against the canonical output for the clip's
+    /// currently stored state (`effect_state_for_clip`, the T2098
+    /// seed source, compared ignoring ids via
+    /// `model_effects_equal_ignoring_ids`) so a representation-only
+    /// difference (grayscale vs saturation `-100`, or a
+    /// fully-neutral `enabled` toggle, which the model cannot
+    /// represent) never writes or dirties. On a real difference the
+    /// clip's `effects` are replaced wholesale with
+    /// `model_effects_from_state(&[self.effect_state.clone()])`,
+    /// every empty id reminted via `project_io::fresh_id("effect")`
+    /// (the `fresh_model_effect` contract — never persist an empty
+    /// id), and only then `mark_dirty` (the T1248 §0.2
+    /// autosave-snapshot ordering: the snapshot must already
+    /// contain the edit).
+    ///
+    /// Identity resolution mirrors the T2098 seed exactly
+    /// (`selected_model_clip_id`, then the same track-then-clip
+    /// `id` find over `project_file` the seed's
+    /// `effect_state_for_clip` uses). `false` — nothing written,
+    /// no dirty — when there is no selection, no `model_clip_id`,
+    /// no typed project, or no matching track clip. Honest limits:
+    /// the wholesale replace drops stored effect kinds
+    /// `EffectState` cannot represent (e.g. `"sepia"`) once a known
+    /// field is edited, matching the seed's clobber semantics in
+    /// reverse; unknown kinds alone (no panel edit of a known
+    /// field) compare equal above and are preserved.
+    pub(crate) fn write_back_effects_if_changed(&mut self) -> bool {
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            return false;
+        };
+        let existing_state = match self.project_file.as_ref() {
+            Some(file) => {
+                crate::effects::effect_state_for_clip(file, &clip_id)
+                    .unwrap_or_default()
+            }
+            None => return false,
+        };
+        let mut fresh = crate::effects::model_effects_from_state(
+            std::slice::from_ref(&self.effect_state),
+        );
+        let canonical_existing = crate::effects::model_effects_from_state(
+            std::slice::from_ref(&existing_state),
+        );
+        if model_effects_equal_ignoring_ids(&fresh, &canonical_existing) {
+            return false;
+        }
+        for effect in &mut fresh {
+            if effect.id.is_empty() {
+                effect.id = project_io::fresh_id("effect");
+            }
+        }
+        let Some(file) = self.project_file.as_mut() else {
+            return false;
+        };
+        let mut written = false;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    clip.effects = std::mem::take(&mut fresh);
+                    written = true;
+                    break;
+                }
+            }
+            if written {
+                break;
+            }
+        }
+        if !written {
+            return false;
+        }
+        self.mark_dirty();
+        true
     }
 
     /// AI chat panel (T757 + T1209/T1300/T1490): toggled window
@@ -4334,6 +4478,13 @@ impl NativeEditorApp {
         let source_dimensions =
             probed_clip_source_dimensions(&self.clip_media, self.media_pool.items());
         self.export_dialog.set_source_dimensions(source_dimensions);
+        // T1820 named-preset refresh on open (T2153 wiring): re-read
+        // the on-disk preset names exactly once here, like the
+        // source-dimension hints above — the presets section in the
+        // dialog `ui()` deliberately never touches the filesystem on
+        // a render frame, so without this the picker would show
+        // stale (or, first open, no) names.
+        self.export_dialog.refresh_presets();
         self.export_open = true;
     }
 
@@ -5208,17 +5359,65 @@ impl NativeEditorApp {
     /// runner flag (kills ffmpeg at its next poll) and the queue
     /// state. The terminal sync happens in [`Self::poll_export_job`].
     fn cancel_export_job(&mut self) {
-        let (Some(job_id), Some(runner)) = (self.export_job_id, self.export_runner.as_ref())
-        else {
+        let Some(job_id) = self.export_job_id else {
             return;
         };
-        if crate::export_queue::cancel_export(&self.export_queue, job_id, runner) {
+        self.cancel_export_by_id(job_id);
+    }
+
+    /// Cancel one queue job by id (T2153: the export-queue section's
+    /// per-row Cancel, on top of the in-flight [`Self::cancel_export_job`]
+    /// path above). When `job_id` is the in-flight job and its runner
+    /// is tracked, this is exactly the shared
+    /// [`crate::export_queue::cancel_export`] both-halves cancel
+    /// (runner flag first, then the queue state flip) with the
+    /// existing `"Cancelling export…"` status; for any other
+    /// (`Queued`) job there is no runner to signal, so only the
+    /// queue state flips and the status names the job
+    /// (`"Cancelled export {id}"`, `ExportJobId`'s `Display` prints
+    /// its inner `u64`). Either way a successful transition persists
+    /// the snapshot now (T1765 save-on-change;
+    /// `poll_export_job` persists again at the join) and the return
+    /// value reports whether the job transitioned. Unknown / already
+    /// terminal ids are a no-op (`false`, status untouched) — unlike
+    /// a bare `cancel_export_job()` call, this never cancels a
+    /// *different* job than the one named.
+    fn cancel_export_by_id(&mut self, job_id: crate::export_queue::ExportJobId) -> bool {
+        let in_flight = self.export_job_id == Some(job_id);
+        let cancelled = if in_flight {
+            match self.export_runner.as_ref() {
+                Some(runner) => {
+                    crate::export_queue::cancel_export(&self.export_queue, job_id, runner)
+                }
+                // In-flight id tracked without a runner (defensive):
+                // nothing to signal, the queue flip is the whole job.
+                None => {
+                    let mut queue = self
+                        .export_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.cancel(job_id)
+                }
+            }
+        } else {
+            let mut queue = self
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.cancel(job_id)
+        };
+        if cancelled {
             // T1765 save-on-change: the cancel flipped the job to
             // `Cancelled` under the lock; persist that transition
             // now (`poll_export_job` persists again at the join).
             self.persist_export_queue();
-            self.status_line = "Cancelling export…".to_string();
+            self.status_line = if in_flight {
+                "Cancelling export…".to_string()
+            } else {
+                format!("Cancelled export {job_id}")
+            };
         }
+        cancelled
     }
 
     /// Queue snapshot path to load from / save to (T1765): the seeded
@@ -5625,6 +5824,17 @@ impl NativeEditorApp {
     /// (before the open check, so progress/status keep moving with
     /// the window closed); closing the window does not cancel the
     /// export — reopening shows the mirrored progress/result.
+    ///
+    /// Extra hosts (T2153): directly under the dialog settings the
+    /// window shows the one-line
+    /// [`crate::export_dialog::export_settings_summary`] of the
+    /// current settings (the dialog `ui()` itself never renders it),
+    /// and below the running-Cancel row it embeds
+    /// [`crate::export_dialog::render_queue_section`] over the shared
+    /// queue — the queue is locked only for that render, its
+    /// per-row Cancel merely records the id, and the cancel is
+    /// applied after the lock (and the window closure) is released
+    /// via [`Self::cancel_export_by_id`].
     fn export_window(&mut self, ctx: &egui::Context) {
         self.poll_export_job(ctx);
         if !self.export_open {
@@ -5637,11 +5847,24 @@ impl NativeEditorApp {
         let mut open = self.export_open;
         let mut export_clicked = false;
         let mut cancel_clicked = false;
+        // T2069 queue-section cancel request (T2153): recorded by the
+        // section's callback inside the window closure, applied
+        // after it via `cancel_export_by_id` (never while the queue
+        // lock taken for the render is held).
+        let mut queue_cancel_id: Option<crate::export_queue::ExportJobId> = None;
         egui::Window::new(title)
             .id(egui::Id::new("openeditor.export"))
             .open(&mut open)
             .show(ctx, |ui| {
                 export_clicked = self.export_dialog.ui(ui, total_frames);
+                // S60/T2153: visible one-line summary of the current
+                // settings. The dialog `ui()` above edits the fields
+                // but never renders `export_settings_summary`, so the
+                // host shows it here (read-only; a headless pass
+                // mutates nothing).
+                ui.label(crate::export_dialog::export_settings_summary(
+                    &self.export_dialog.settings,
+                ));
                 // Spec §9 P0-scope label (static text): eligible
                 // typed projects now export through the native
                 // queue runner (T1535/T1561), so the former
@@ -5655,8 +5878,31 @@ impl NativeEditorApp {
                 if running && ui.button(cancel_label.as_str()).clicked() {
                     cancel_clicked = true;
                 }
+                // Export queue section (T2069, T2153 wiring): the
+                // dialog state's `ui()` borrow above has ended, so
+                // this disjoint `export_queue` field can be locked
+                // for the render inside the same window closure. The
+                // callback only records the clicked id; the lock is
+                // released at the end of this scope, before any
+                // cancel mutates the queue below.
+                {
+                    let queue = self
+                        .export_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    crate::export_dialog::render_queue_section(ui, &queue, &mut |id| {
+                        queue_cancel_id = Some(id);
+                    });
+                }
             });
         self.export_open = open;
+        if let Some(id) = queue_cancel_id {
+            // Applies the persist + status-line handling (and, for
+            // the in-flight job, the runner-flag half) in
+            // `cancel_export_by_id`.
+            self.cancel_export_by_id(id);
+            self.poll_export_job(ctx);
+        }
         if cancel_clicked {
             self.cancel_export_job();
             self.poll_export_job(ctx);
@@ -7633,7 +7879,7 @@ impl NativeEditorApp {
                             .cloned()
                     })
                 });
-            // T2098 per-clip effects seeding (read-only): seed the
+            // T2098 per-clip effects seeding: seed the
             // shared effects/color panel state from THIS clip's stored
             // model effects, resolved by the mirror's `model_clip_id`
             // (`meta`, as above; the resolved typed clip's id when
@@ -7648,29 +7894,18 @@ impl NativeEditorApp {
             // Same-identity reconciles never reach here, so same-clip
             // panel edits survive them (the T1817 gate above).
             //
-            // Write-back verdict (T2098): SKIPPED — no clean signal.
-            // `effects::render_effects_panel(ui, &mut EffectState)`
-            // returns `()` (effects.rs), this app's `effects_window`
-            // returns `()`, and the color window mutates the same
-            // `effect_state` through equally `()`-returning color
-            // renderers, so there is no change signal to hook cheaply
-            // (a snapshot-diff/poll here would be per-frame write-back
-            // reminting ids every slider tick and fighting panel
-            // edits/undo — deliberately not invented). Exact
-            // follow-up: (1) effects.rs/color.rs: make
-            // `render_effects_panel` (and the color renderers sharing
-            // `effect_state`) return `bool` changed (egui
-            // `Response::changed` / before-after inside the panel,
-            // post-sanitize); (2) app.rs: thread it out of
-            // `effects_window`/`color_window` and, on changed, write
-            // `effects::model_effects_from_state(&[self.effect_state.clone()])`
-            // into the selected typed clip's `effects` field
-            // (`model::Clip::effects: Vec<model::Effect>`), reminting
-            // every empty id it emits via
-            // `crate::project_io::fresh_id("effect")` (the
-            // `fresh_model_effect` contract), then `mark_dirty`.
-            // Until then panel edits are preview/export-only in-memory
-            // state and are clobbered by the next clip-switch seed.
+            // Write-back (T2155, landed): `render_effects_panel`
+            // and the color renderers return `()` (no changed
+            // signal), so `update()` snapshot-compares
+            // `effect_state` around `effects_window` +
+            // `color_window` and, on a diff, calls
+            // `write_back_effects_if_changed`, which resolves this
+            // same selected clip (mirror index -> `model_clip_id`
+            // -> typed track clip) and replaces its `effects` with
+            // `model_effects_from_state(&[effect_state])` (empty ids
+            // reminted via `project_io::fresh_id("effect")`), then
+            // `mark_dirty`. Edits with no resolved typed clip stay
+            // in-memory and are clobbered by the next seed (here).
             let seeded_effect_state = model_clip
                 .as_ref()
                 .map(|c| c.id.clone())
@@ -8348,8 +8583,21 @@ impl NativeEditorApp {
         self.transcript_window(ctx);
         self.markers_window(ctx);
         self.transitions_window(ctx);
+        // T2155 per-clip effects write-back: both windows below
+        // mutate the shared `effect_state` through `()`-returning
+        // renderers (no changed signal), so snapshot the small
+        // `Clone` state before them and diff after — one clone per
+        // frame. On a diff, persist to the selected typed clip
+        // (canonical-compare + dirty inside the helper); identity
+        // resolves here, before the timeline below can change the
+        // selection, so an edit always lands on the clip it was
+        // made on.
+        let effect_state_before = self.effect_state.clone();
         self.effects_window(ctx);
         self.color_window(ctx);
+        if effect_state_before != self.effect_state {
+            self.write_back_effects_if_changed();
+        }
         self.ai_chat_window(ctx);
         self.collab_window(ctx);
         self.share_window(ctx);
@@ -9778,7 +10026,7 @@ mod tests {
         assert_eq!(app.effect_state, state_a, "clip A effects seeded");
         assert!(!app.dirty, "effects seeding alone must not dirty");
         // Same identity: reconcile must not clobber same-clip panel
-        // edits (in-memory until the write-back follow-up lands).
+        // edits (write-back to the model is T2155's helper, below).
         app.effect_state.brightness = 21.0;
         app.reconcile_inspector();
         assert_eq!(
@@ -9819,6 +10067,161 @@ mod tests {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         app.reconcile_inspector();
         assert_eq!(app.effect_state, crate::effects::EffectState::default());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn effects_write_back_persists_panel_edit_to_model_clip() {
+        // T2155: mutating the shared panel state and running the
+        // write-back helper persists it into the selected typed
+        // clip's `effects` (fresh ids, dirty), leaves other clips
+        // untouched, and is idempotent (a second run remints
+        // nothing and writes nothing).
+        let (mut app, state_a, state_b) = app_with_effects_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, state_a, "clip A seeded");
+        assert!(!app.dirty);
+
+        app.effect_state.brightness = 33.0;
+        assert!(app.write_back_effects_if_changed());
+        assert!(app.dirty, "write-back must dirty");
+
+        let ids_before = {
+            let file = app.project_file.as_ref().expect("typed project");
+            let clip_a = file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "clip-fx-a")
+                .expect("clip A present");
+            // state_a with brightness edited to 33: brightness,
+            // contrast, saturation and blur are all non-neutral,
+            // so the bridge explodes it into four model effects.
+            assert_eq!(clip_a.effects.len(), 4);
+            assert!(
+                clip_a
+                    .effects
+                    .iter()
+                    .all(|effect| effect.id.starts_with("effect-")),
+                "empty bridge ids reminted on write-back"
+            );
+            let brightness = clip_a
+                .effects
+                .iter()
+                .find(|effect| effect.effect_type == "brightness")
+                .expect("brightness effect written back");
+            assert_eq!(
+                brightness.params.get("value").and_then(|v| v.as_f64()),
+                Some(33.0)
+            );
+            let mut expected_a = state_a.clone();
+            expected_a.brightness = 33.0;
+            assert_eq!(
+                crate::effects::effect_state_for_clip(file, "clip-fx-a"),
+                Some(expected_a)
+            );
+            assert_eq!(
+                crate::effects::effect_state_for_clip(file, "clip-fx-b"),
+                Some(state_b.clone()),
+                "clip B untouched by clip A write-back"
+            );
+            clip_a
+                .effects
+                .iter()
+                .map(|effect| effect.id.clone())
+                .collect::<Vec<String>>()
+        };
+
+        // Idempotent: canonical equality on the second run means
+        // no write, no dirty churn, and no id reminting.
+        assert!(!app.write_back_effects_if_changed());
+        let ids_after = {
+            let file = app.project_file.as_ref().expect("typed project");
+            file.project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "clip-fx-a")
+                .expect("clip A present")
+                .effects
+                .iter()
+                .map(|effect| effect.id.clone())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(ids_before, ids_after, "second run must not remint ids");
+    }
+
+    #[test]
+    fn effects_write_back_no_change_is_false_and_clean() {
+        // T2155: with the panel state exactly as seeded, write-back
+        // is a no-op (false, clean, model untouched) — including
+        // the fully-neutral clip with only its unrepresentable
+        // `enabled` flag flipped.
+        let (mut app, state_a, _state_b) = app_with_effects_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.effect_state, state_a);
+        assert!(!app.write_back_effects_if_changed());
+        assert!(!app.dirty, "no-change write-back must not dirty");
+
+        // Clip C seeds the neutral default; disabling a fully
+        // neutral state emits no model effects, so it compares
+        // equal and stays a no-op.
+        app.selected_clip = Some(2);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.effect_state,
+            crate::effects::EffectState::default()
+        );
+        app.effect_state.enabled = false;
+        assert!(!app.write_back_effects_if_changed());
+        assert!(!app.dirty);
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_c = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-fx-c")
+            .expect("clip C present");
+        assert!(clip_c.effects.is_empty());
+    }
+
+    #[test]
+    fn effects_write_back_without_resolved_clip_is_false() {
+        // T2155: no selection (or a selection whose mirror has no
+        // `model_clip_id`) -> false, no dirty, the model keeps its
+        // stored effects, and the in-memory panel edit is left
+        // untouched (a later clip-switch seed clobbers it, per
+        // T2098 semantics).
+        let (mut app, state_a, _state_b) = app_with_effects_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        app.effect_state.brightness = 44.0;
+
+        app.selected_clip = None;
+        assert!(!app.write_back_effects_if_changed());
+        assert!(!app.dirty);
+        assert_eq!(app.effect_state.brightness, 44.0);
+        assert_eq!(
+            crate::effects::effect_state_for_clip(
+                app.project_file.as_ref().expect("typed project"),
+                "clip-fx-a",
+            ),
+            Some(state_a)
+        );
+
+        app.selected_clip = Some(0);
+        app.clip_media[0].model_clip_id = None;
+        assert!(!app.write_back_effects_if_changed());
         assert!(!app.dirty);
     }
 
@@ -9962,6 +10365,28 @@ mod tests {
         assert!(
             app.export_dialog.source_dimensions.is_empty(),
             "unprobed sources must not surface stale/fake hint dimensions"
+        );
+    }
+
+    #[test]
+    fn open_export_dialog_refreshes_preset_names_on_open() {
+        // T2153/T1820: opening re-reads the named-preset list from
+        // the presets file (`refresh_presets` in
+        // `open_export_dialog`). The real per-user file may or may
+        // not exist on this machine (a missing file lists empty),
+        // so only the replacement of a stale sentinel is asserted —
+        // never the actual on-disk contents.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.export_dialog.preset_names = vec!["t2153-stale-preset-sentinel".to_string()];
+        app.open_export_dialog();
+        assert!(app.export_open);
+        assert!(
+            !app.export_dialog
+                .preset_names
+                .iter()
+                .any(|name| name == "t2153-stale-preset-sentinel"),
+            "open must replace stale preset names with the on-disk list: {:?}",
+            app.export_dialog.preset_names
         );
     }
 
@@ -11561,6 +11986,117 @@ mod tests {
         );
         assert!(app.history_open, "headless render must not close the window");
         assert!(!app.dirty, "rendering history alone must not dirty");
+    }
+
+    #[test]
+    fn export_window_renders_empty_queue_headless() {
+        // T2153/T2069: the export window (dialog `ui()` + settings
+        // summary + queue section) renders headless over an empty
+        // queue — the section shows its "Queue empty" state — with
+        // no panic, no close, and no queue mutation.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.open_export_dialog();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.export_window(ctx),
+        );
+        assert!(app.export_open, "headless render must not close the window");
+        let queue = app
+            .export_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(queue.is_empty(), "no-click render must not mutate the queue");
+    }
+
+    #[test]
+    fn export_window_headless_render_leaves_queued_job_and_cancel_by_id_cancels_it() {
+        // T2153/T2069 app side: a queued job enqueued on the blank
+        // app's shared queue survives a no-click headless export
+        // window render untouched (the section's Cancel callback
+        // never fires), and applying that recorded id through
+        // `cancel_export_by_id` — the exact post-window path a
+        // section click takes — flips it to `Cancelled`, persists,
+        // and names it on the status line.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Keep the cancel's persist off the real snapshot path
+        // (the T1765 test pattern).
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2153-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+
+        let job_id = {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.enqueue(
+                crate::export::ExportSettings::new("t2153-queued.mp4"),
+                "t2153-queued.mp4",
+            )
+        };
+        assert_eq!(job_id.0, 1, "first job on a fresh queue");
+        app.open_export_dialog();
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.export_window(ctx),
+        );
+        assert!(app.export_open, "headless render must not close the window");
+        let state_after_render = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "render must not add/remove jobs");
+            queue.get(job_id).map(|job| job.state.clone())
+        };
+        assert!(
+            matches!(state_after_render, Some(crate::export_queue::JobState::Queued)),
+            "no-click render leaves the job Queued, got {state_after_render:?}"
+        );
+
+        assert!(app.cancel_export_by_id(job_id), "queued job cancels");
+        assert_eq!(app.status_line, format!("Cancelled export {job_id}"));
+        let state_after_cancel = {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.get(job_id).map(|job| job.state.clone())
+        };
+        assert!(
+            matches!(
+                state_after_cancel,
+                Some(crate::export_queue::JobState::Cancelled)
+            ),
+            "cancel flips the job to Cancelled, got {state_after_cancel:?}"
+        );
+        // A repeat cancel of the now-terminal job is a no-op and
+        // leaves the status line alone.
+        assert!(!app.cancel_export_by_id(job_id));
+        assert_eq!(app.status_line, format!("Cancelled export {job_id}"));
+        let _ = std::fs::remove_dir_all(&queue_dir);
     }
 
     #[test]

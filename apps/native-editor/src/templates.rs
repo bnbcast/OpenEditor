@@ -847,6 +847,22 @@ pub fn template_has_placeholder(spec: &TemplateSpec, placeholder_id: &str) -> bo
         .any(|slot| slot.placeholder_id == placeholder_id)
 }
 
+/// `(placeholder_id, default_text)` pairs for `spec`'s text/copy
+/// slots, in slot order: each slot's
+/// [`TemplateTextSlot::placeholder_id`] paired with its
+/// [`TemplateTextSlot::default_text`] in `spec.text_slots` order.
+/// Media placeholder slots have no ids or default copy on the spec,
+/// so e.g. the slideshow (6 placeholders) yields only its caption
+/// pair, and a spec with `text_slots: &[]` yields an empty vec.
+pub fn template_placeholder_defaults(
+    spec: &TemplateSpec,
+) -> Vec<(&'static str, &'static str)> {
+    spec.text_slots
+        .iter()
+        .map(|slot| (slot.placeholder_id, slot.default_text))
+        .collect()
+}
+
 /// Monogram for a template name, mirroring the web `TemplateThumb`
 /// `initialsFor`: the first letters of the first two `[A-Za-z0-9]+`
 /// words of the name, uppercased; a single word contributes one letter,
@@ -3823,6 +3839,54 @@ mod tests {
         assert_eq!(template_placeholder_ids(&empty), Vec::<&'static str>::new());
         assert!(!template_has_placeholder(&empty, "caption"));
         assert!(!template_has_placeholder(&empty, ""));
+    }
+
+    #[test]
+    fn template_placeholder_defaults_match_builtin_slideshow_caption() {
+        // Derive the expected caption pair from the catalog spec
+        // itself, so this stays correct if the authored copy changes.
+        let slideshow = spec("builtin-slideshow");
+        let caption = slideshow
+            .text_slots
+            .iter()
+            .find(|slot| slot.placeholder_id == "caption")
+            .expect("slideshow has a caption text slot");
+        assert_eq!(
+            template_placeholder_defaults(slideshow),
+            vec![(caption.placeholder_id, caption.default_text)]
+        );
+
+        // Every built-in: pairs are exactly its text slots' ids and
+        // default texts, in slot order.
+        for template in BUILTIN_TEMPLATES {
+            let expected: Vec<(&'static str, &'static str)> = template
+                .text_slots
+                .iter()
+                .map(|slot| (slot.placeholder_id, slot.default_text))
+                .collect();
+            assert_eq!(
+                template_placeholder_defaults(template),
+                expected,
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                template_placeholder_defaults(template).len(),
+                template_text_slot_count(template),
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_placeholder_defaults_empty_custom_spec_is_empty() {
+        let mut empty = *spec("builtin-lower-third");
+        empty.text_slots = &[];
+        assert_eq!(
+            template_placeholder_defaults(&empty),
+            Vec::<(&'static str, &'static str)>::new()
+        );
     }
 
     #[test]

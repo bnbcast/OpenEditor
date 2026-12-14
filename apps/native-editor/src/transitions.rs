@@ -3229,6 +3229,24 @@ pub fn track_label(state: &TransitionsState) -> String {
     }
 }
 
+/// Window/panel title for the transition at `state.selected_cut`
+/// (T2161): `"Transition: {kind} ({duration:.1}s)"` (e.g.
+/// `"Transition: Dip to Black (1.5s)"`) when a transition is stored
+/// at the selected cut, or exactly `"No transition selected"` — the
+/// weak label [`render_transition_section`] shows in that case
+/// (T1835) — when none is stored (empty state, or a dangling
+/// selection pointing at an unstored cut). Pure read: goes through
+/// [`TransitionsState::get`], so it never inserts the synthesised
+/// default [`TransitionsState::selected`] would return, and mutates
+/// nothing.
+pub fn selected_transition_title(state: &TransitionsState) -> String {
+    if let Some(cut) = state.get(state.selected_cut) {
+        format!("Transition: {} ({:.1}s)", cut.kind.label(), cut.duration_sec)
+    } else {
+        "No transition selected".to_string()
+    }
+}
+
 /// Render the transitions panel into `ui`: a `"Track: {name}"` label
 /// at the top when [`track_label`] is non-empty (T1371 — set
 /// [`TransitionsState::track_name`] per selected track; `None`/blank
@@ -3651,6 +3669,61 @@ mod tests {
 
         state.track_name = None;
         assert_eq!(track_label(&state), "");
+    }
+
+    // --- selected transition title (T2161) ----------------------------------
+
+    #[test]
+    fn selected_transition_title_formats_stored_selected_cut() {
+        let mut state = TransitionsState::new();
+        state.set_cut(2, CutTransition::new(TransitionKind::DipToBlack, 1.5));
+        state.selected_cut = 2;
+        assert_eq!(
+            selected_transition_title(&state),
+            "Transition: Dip to Black (1.5s)"
+        );
+        // Pure read: formatting inserts nothing into the cuts map.
+        assert_eq!(state.len(), 1, "selected_transition_title must not mutate state");
+        assert_eq!(state.selected_cut, 2);
+
+        // The title follows the selection, not the first stored cut.
+        state.set_cut(0, CutTransition::new(TransitionKind::Wipe, 0.5));
+        assert_eq!(
+            selected_transition_title(&state),
+            "Transition: Dip to Black (1.5s)"
+        );
+        state.selected_cut = 0;
+        assert_eq!(selected_transition_title(&state), "Transition: Wipe (0.5s)");
+    }
+
+    #[test]
+    fn selected_transition_title_empty_state_shows_no_transition_selected() {
+        for state in [TransitionsState::new(), TransitionsState::default()] {
+            assert_eq!(
+                selected_transition_title(&state),
+                "No transition selected"
+            );
+            assert!(
+                state.is_empty(),
+                "selected_transition_title must not mutate state"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_transition_title_dangling_selection_shows_no_transition_selected() {
+        // A cut is stored, but the selection points at an unstored one:
+        // mirror the T1835 weak label rather than presenting the
+        // synthesised default from `selected()` as if selected.
+        let mut state = TransitionsState::new();
+        state.set_cut(2, CutTransition::new(TransitionKind::Crossfade, 1.0));
+        state.selected_cut = 5;
+        assert_eq!(
+            selected_transition_title(&state),
+            "No transition selected"
+        );
+        assert_eq!(state.len(), 1, "selected_transition_title must not mutate state");
+        assert_eq!(state.selected_cut, 5);
     }
 
     #[test]

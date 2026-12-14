@@ -1925,6 +1925,57 @@ pub fn any_clip_overlapping(
 }
 
 // ---------------------------------------------------------------------------
+// T2171: clips touching a time at either edge (pure query)
+// ---------------------------------------------------------------------------
+//
+// [`clips_overlapping_range`] above deliberately excludes clips that
+// merely touch a range edge, so a caller looking for the clips whose
+// head or tail meets a given time (a cut point where neighbours join)
+// had to open-code that loop. [`clips_touching_at_time`] is the
+// complementary edge query.
+
+/// Tolerance, in seconds, for [`clips_touching_at_time`]: a sanitized
+/// clip edge counts as touching `time_sec` when it is within this
+/// distance of it (inclusive — see that function's docs).
+pub const TOUCHING_AT_TIME_EPS_SEC: f64 = 1e-4;
+
+/// Indices into `clips` (in slice order, not temporal order, and
+/// across **all** tracks — this query takes no track) of every clip
+/// whose sanitized start **or** sanitized end touches `time_sec`:
+/// the edge from [`edit_clip_span_sec`] is within
+/// [`TOUCHING_AT_TIME_EPS_SEC`] (`1e-4`s) of `time_sec`, inclusive
+/// (`abs(edge - time_sec) <= TOUCHING_AT_TIME_EPS_SEC`). Stored
+/// spans sanitize via that helper, so a non-finite or negative
+/// stored start/duration counts as `0.0` for the matching.
+///
+/// Interior containment does not count: a clip strictly containing
+/// `time_sec` with both edges further than the tolerance away is
+/// excluded, as is a clip whose nearer edge is outside the
+/// tolerance. A clip whose start and end both match (e.g. a
+/// zero-duration clip, or a time within tolerance of both edges of
+/// a very short clip) is still reported only once.
+///
+/// A non-finite `time_sec` (`NaN`/±∞) matches nothing and returns
+/// an empty vec. A finite `time_sec` is used as given — it is not
+/// clamped — so a negative time can only match a sanitized edge at
+/// `0.0` that lies within the tolerance.
+pub fn clips_touching_at_time(clips: &[TimelineClip], time_sec: f64) -> Vec<usize> {
+    if !time_sec.is_finite() {
+        return Vec::new();
+    }
+    let mut indices = Vec::new();
+    for (index, clip) in clips.iter().enumerate() {
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        if (start_sec - time_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC
+            || (end_sec - time_sec).abs() <= TOUCHING_AT_TIME_EPS_SEC
+        {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+// ---------------------------------------------------------------------------
 // T2071: duplicate clips at an offset (on `Vec<TimelineClip>`)
 // ---------------------------------------------------------------------------
 //
@@ -4776,6 +4827,106 @@ mod tests {
         approx(clips[1].duration_sec, -1.0);
         assert!(clips[2].duration_sec.is_infinite());
         approx(clips[3].start_sec, -5.0);
+    }
+
+    // --- T2171: clips touching a time at either edge ---------------------------
+
+    #[test]
+    fn clips_touching_at_time_matches_start_and_end_on_all_tracks() {
+        // Slice order is deliberately not temporal order, and the
+        // query has no track filter.
+        let clips = vec![
+            labelled_clip(0, 0.0, 2.0, "ends-at-2"),   // 0..2
+            labelled_clip(1, 2.0, 3.0, "starts-at-2"), // track 1, 2..5
+            labelled_clip(0, 0.0, 10.0, "contains"),   // 0..10 (interior)
+            labelled_clip(0, 3.0, 1.0, "after"),       // 3..4
+            labelled_clip(0, 0.0, 1.0, "before"),      // 0..1
+        ];
+        // Exactly on the join: the clip ending at 2.0 and the
+        // (other-track) clip starting at 2.0, in slice order. The
+        // containing clip does not count — only edges touch.
+        assert_eq!(clips_touching_at_time(&clips, 2.0), vec![0, 1]);
+        // A lone end edge each.
+        assert_eq!(clips_touching_at_time(&clips, 5.0), vec![1]);
+        assert_eq!(clips_touching_at_time(&clips, 1.0), vec![4]);
+        // 0.0 is the start of "ends-at-2", "contains" and "before".
+        assert_eq!(clips_touching_at_time(&clips, 0.0), vec![0, 2, 4]);
+        // Inside a clip but touching no edge, and past every clip.
+        assert_eq!(clips_touching_at_time(&clips, 7.5), Vec::<usize>::new());
+        assert_eq!(clips_touching_at_time(&clips, 100.0), Vec::<usize>::new());
+        // Empty slice.
+        let empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(clips_touching_at_time(&empty, 2.0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn clips_touching_at_time_eps_boundary_is_inclusive() {
+        let clips = vec![
+            labelled_clip(0, 0.0, 2.0, "left"),  // 0..2
+            labelled_clip(0, 2.0, 2.0, "right"), // 2..4
+            labelled_clip(0, 5.0, 1.0, "far"),   // 5..6
+        ];
+        // Within half the tolerance of the shared 2.0 edge, on
+        // either side: both neighbours still touch.
+        assert_eq!(clips_touching_at_time(&clips, 2.0 + 5e-5), vec![0, 1]);
+        assert_eq!(clips_touching_at_time(&clips, 2.0 - 5e-5), vec![0, 1]);
+        // Twice the tolerance away: neither edge touches.
+        assert_eq!(
+            clips_touching_at_time(&clips, 2.0 + 2e-4),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            clips_touching_at_time(&clips, 2.0 - 2e-4),
+            Vec::<usize>::new()
+        );
+        // Exactly one tolerance from an edge counts (inclusive):
+        // the start edge at 0.0, hit at exactly
+        // `TOUCHING_AT_TIME_EPS_SEC`, and a hair past a start edge.
+        assert_eq!(
+            clips_touching_at_time(&clips, TOUCHING_AT_TIME_EPS_SEC),
+            vec![0]
+        );
+        assert_eq!(
+            clips_touching_at_time(&clips, 5.0 - TOUCHING_AT_TIME_EPS_SEC),
+            vec![2]
+        );
+        assert_eq!(
+            clips_touching_at_time(&clips, 2.0 * TOUCHING_AT_TIME_EPS_SEC),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn clips_touching_at_time_nonfinite_empty_and_sanitizes_spans() {
+        // Stored spans sanitize via edit_clip_span_sec: a NaN
+        // start counts from 0.0 (0..3), a negative or infinite
+        // duration counts as 0.0 (empty span at its start, 3..3).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 3.0, "nan-start"),
+            labelled_clip(0, 3.0, 1.0, "neg-duration"),
+            labelled_clip(0, 3.0, 1.0, "inf-duration"),
+        ];
+        clips[0].start_sec = f32::NAN;
+        clips[1].duration_sec = -1.0;
+        clips[2].duration_sec = f32::INFINITY;
+        // At 3.0: "nan-start" ends there and both empty spans sit
+        // there — each index reported once, even though the empty
+        // clips match on both edges.
+        assert_eq!(clips_touching_at_time(&clips, 3.0), vec![0, 1, 2]);
+        // At 0.0 only the sanitized start of "nan-start" touches.
+        assert_eq!(clips_touching_at_time(&clips, 0.0), vec![0]);
+        // Non-finite times match nothing.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                clips_touching_at_time(&clips, bad),
+                Vec::<usize>::new(),
+                "time {bad}"
+            );
+        }
+        // The query is pure: stored values are carried verbatim.
+        assert!(clips[0].start_sec.is_nan());
+        approx(clips[1].duration_sec, -1.0);
+        assert!(clips[2].duration_sec.is_infinite());
     }
 
     // --- T2071: duplicate clips at an offset ----------------------------------

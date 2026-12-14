@@ -85,8 +85,10 @@
 //! File IO wrappers ([`cues_from_srt_file`] / [`cues_from_vtt_file`] /
 //! [`cues_from_ass_file`] / [`write_srt_file`] / [`write_vtt_file`] /
 //! [`write_ass_file`] / [`write_txt_file`], plus the extension-dispatching
-//! [`write_cues_file`] / [`cues_from_file`]) are the thin path-based
-//! counterparts of those builders/parsers: reads delegate to
+//! [`write_cues_file`] / [`cues_from_file`] and the typed-format
+//! [`write_cues_file_with_format`], dispatching on [`CaptionFileFormat`]
+//! as parsed from an extension by [`caption_format_from_extension`]) are
+//! the thin path-based counterparts of those builders/parsers: reads delegate to
 //! [`parse_srt`] / [`parse_vtt`] / [`parse_ass`], writes create missing
 //! parent directories and write [`to_srt`] / [`to_vtt`] /
 //! [`build_ass`] output, and every IO or parse failure names the path.
@@ -106,6 +108,9 @@
 //! [`write_cues_file`] accepts `.txt` (delegating to [`write_txt_file`]),
 //! while [`cues_from_file`] rejects `.txt` alongside unknown/missing
 //! extensions rather than inventing cues from it.
+//! [`write_cues_file_with_format`] takes the format explicitly instead
+//! of from the path, so it writes in that format whatever extension
+//! (if any) `path` carries.
 //!
 //! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
 //! [`nudge_cue_times`]) retime cues in place without touching text or
@@ -2651,7 +2656,7 @@ pub fn write_txt_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String
 /// Extension of `path` as written, for the dispatchers below: the
 /// [`Path::extension`] converted lossily to a string (non-UTF-8 bytes
 /// become replacement characters), or the empty string when `path` has
-/// no extension. Matching in the dispatchers lowercases it; the
+/// no extension. Matching in the dispatchers is case-insensitive; the
 /// unsupported-extension errors report this original form.
 fn caption_file_extension(path: &Path) -> String {
     path.extension()
@@ -2659,10 +2664,52 @@ fn caption_file_extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Caption file format, as written by [`write_cues_file_with_format`]
+/// and as parsed from a file extension by
+/// [`caption_format_from_extension`] (which [`write_cues_file`] uses
+/// to dispatch). TXT is a write format only: there is deliberately no
+/// TXT reader (see [`write_txt_file`]), so [`cues_from_file`] rejects
+/// `.txt` even though this enum parses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionFileFormat {
+    /// SubRip (`srt`), written by [`write_srt_file`].
+    Srt,
+    /// WebVTT (`vtt`), written by [`write_vtt_file`].
+    Vtt,
+    /// SubStation Alpha (`ass`), written by [`write_ass_file`].
+    Ass,
+    /// Plain text (`txt`), written by [`write_txt_file`].
+    Txt,
+}
+
+/// Parse a caption file extension into its [`CaptionFileFormat`]:
+/// `srt` / `vtt` / `ass` / `txt`, matched ASCII case-insensitively
+/// (`"SRT"`, `"VtT"`, ... all match), with a single leading `.`
+/// optional (`"srt"` and `".srt"` both parse). Everything else —
+/// the empty string, a bare `"."`, an unknown extension, a doubled
+/// leading dot — yields `None`. Pure.
+pub fn caption_format_from_extension(ext: &str) -> Option<CaptionFileFormat> {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    if ext.eq_ignore_ascii_case("srt") {
+        Some(CaptionFileFormat::Srt)
+    } else if ext.eq_ignore_ascii_case("vtt") {
+        Some(CaptionFileFormat::Vtt)
+    } else if ext.eq_ignore_ascii_case("ass") {
+        Some(CaptionFileFormat::Ass)
+    } else if ext.eq_ignore_ascii_case("txt") {
+        Some(CaptionFileFormat::Txt)
+    } else {
+        None
+    }
+}
+
 /// Write `cues` to `path`, dispatching on its extension
 /// (case-insensitive): `.srt` delegates to [`write_srt_file`], `.vtt` to
 /// [`write_vtt_file`], `.ass` to [`write_ass_file`], and `.txt` to
-/// [`write_txt_file`]. Everything else about the write — creating
+/// [`write_txt_file`]. The extension is resolved through
+/// [`caption_format_from_extension`] and the write itself through
+/// [`write_cues_file_with_format`], so the two spellings of a format
+/// cannot drift apart. Everything else about the write — creating
 /// missing parent directories, cue selection/sorting and speaker
 /// handling inherited from each builder, and failures naming `path` —
 /// is exactly the delegated writer's; this dispatcher only picks it.
@@ -2677,12 +2724,35 @@ fn caption_file_extension(path: &Path) -> String {
 /// is touched.
 pub fn write_cues_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
     let ext = caption_file_extension(path);
-    match ext.to_ascii_lowercase().as_str() {
-        "srt" => write_srt_file(path, cues),
-        "vtt" => write_vtt_file(path, cues),
-        "ass" => write_ass_file(path, cues),
-        "txt" => write_txt_file(path, cues),
-        _ => Err(format!("unsupported caption file extension: {}", ext)),
+    match caption_format_from_extension(&ext) {
+        Some(format) => write_cues_file_with_format(path, cues, format),
+        None => Err(format!("unsupported caption file extension: {}", ext)),
+    }
+}
+
+/// Write `cues` to `path` in the explicitly given `format`, delegating
+/// to the matching per-format writer: [`CaptionFileFormat::Srt`] to
+/// [`write_srt_file`], [`CaptionFileFormat::Vtt`] to
+/// [`write_vtt_file`], [`CaptionFileFormat::Ass`] to
+/// [`write_ass_file`], and [`CaptionFileFormat::Txt`] to
+/// [`write_txt_file`]. Unlike [`write_cues_file`], the format comes
+/// from `format`, not from `path`: the path's extension (known,
+/// unknown, or missing) is ignored, so this never returns the
+/// extension dispatcher's unsupported-extension error. Everything
+/// else — creating missing parent directories, cue selection/sorting
+/// and speaker handling inherited from each builder, and failures
+/// naming `path` — is exactly the delegated writer's. Choosing `path`
+/// (file dialogs) is an app follow-up; no panel state is touched.
+pub fn write_cues_file_with_format(
+    path: &Path,
+    cues: &[CaptionCueView],
+    format: CaptionFileFormat,
+) -> Result<(), String> {
+    match format {
+        CaptionFileFormat::Srt => write_srt_file(path, cues),
+        CaptionFileFormat::Vtt => write_vtt_file(path, cues),
+        CaptionFileFormat::Ass => write_ass_file(path, cues),
+        CaptionFileFormat::Txt => write_txt_file(path, cues),
     }
 }
 
@@ -6109,6 +6179,114 @@ mod tests {
         assert_eq!(
             cues_from_file(&txt_path).unwrap_err(),
             "unsupported caption file extension: txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_format_from_extension_table_case_insensitive_dot_optional() {
+        for (ext, expected) in [
+            ("srt", CaptionFileFormat::Srt),
+            (".srt", CaptionFileFormat::Srt),
+            ("SRT", CaptionFileFormat::Srt),
+            (".SRT", CaptionFileFormat::Srt),
+            ("sRt", CaptionFileFormat::Srt),
+            ("vtt", CaptionFileFormat::Vtt),
+            (".vtt", CaptionFileFormat::Vtt),
+            ("VTT", CaptionFileFormat::Vtt),
+            (".VtT", CaptionFileFormat::Vtt),
+            ("ass", CaptionFileFormat::Ass),
+            (".ass", CaptionFileFormat::Ass),
+            ("ASS", CaptionFileFormat::Ass),
+            (".Ass", CaptionFileFormat::Ass),
+            ("txt", CaptionFileFormat::Txt),
+            (".txt", CaptionFileFormat::Txt),
+            ("TXT", CaptionFileFormat::Txt),
+            (".TxT", CaptionFileFormat::Txt),
+        ] {
+            assert_eq!(
+                caption_format_from_extension(ext),
+                Some(expected),
+                "{ext:?}"
+            );
+        }
+
+        for ext in [
+            "", ".", "xyz", ".xyz", "..srt", "srt.", "sr", "srtx", ".srtx", "assx",
+        ] {
+            assert_eq!(caption_format_from_extension(ext), None, "{ext:?}");
+        }
+    }
+
+    #[test]
+    fn write_cues_file_with_format_dispatch_equivalence() {
+        let dir = caption_files_temp_dir("dispatch-format");
+        let cues = caption_files_sample_cues();
+        let txt_expected = "[00:00:00] Ada: Hello world\n[00:00:02] No speaker\n";
+
+        for (format, dispatched_name, explicit_name, expected) in [
+            (
+                CaptionFileFormat::Srt,
+                "captions.srt",
+                "explicit-srt.ignored",
+                to_srt(&cues),
+            ),
+            (
+                CaptionFileFormat::Vtt,
+                "captions.vtt",
+                "explicit-vtt.ignored",
+                to_vtt(&cues),
+            ),
+            (
+                CaptionFileFormat::Ass,
+                "captions.ass",
+                "explicit-ass.ignored",
+                build_ass(&cues),
+            ),
+            (
+                CaptionFileFormat::Txt,
+                "captions.txt",
+                "explicit-txt.ignored",
+                txt_expected.to_string(),
+            ),
+        ] {
+            // The extension parser agrees with the dispatched filename.
+            let dispatched_ext = dispatched_name.rsplit('.').next().unwrap();
+            assert_eq!(
+                caption_format_from_extension(dispatched_ext),
+                Some(format),
+                "{format:?}"
+            );
+
+            // Extension dispatch and the typed-format dispatch write
+            // byte-identical content for the same format.
+            let dispatched = dir.join(dispatched_name);
+            write_cues_file(&dispatched, &cues).expect("extension-dispatch write");
+            let dispatched_content =
+                std::fs::read_to_string(&dispatched).expect("read extension-dispatch file");
+            assert_eq!(dispatched_content, expected, "{format:?} via extension");
+
+            // The explicit format ignores the path extension: `.ignored`
+            // is unknown to `write_cues_file`, yet the typed dispatch
+            // writes exactly the same bytes.
+            let explicit = dir.join(explicit_name);
+            write_cues_file_with_format(&explicit, &cues, format)
+                .expect("typed-format write");
+            assert_eq!(
+                std::fs::read_to_string(&explicit).expect("read typed-format file"),
+                dispatched_content,
+                "{format:?} via explicit format"
+            );
+        }
+
+        // Parent-directory creation is inherited from the delegated writers.
+        let nested = dir.join("nested").join("deeper").join("captions.ignored");
+        write_cues_file_with_format(&nested, &cues, CaptionFileFormat::Srt)
+            .expect("typed-format write into new parent dirs");
+        assert_eq!(
+            std::fs::read_to_string(&nested).expect("read nested typed-format file"),
+            to_srt(&cues)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -122,7 +122,9 @@
 //! Message ops (additive, pure state transitions): editing the last
 //! user turn ([`edit_last_user_message`]) or regenerating its reply
 //! ([`regenerate_last_reply`]) truncates the conversation at that
-//! turn, and [`clear_conversation`] reuses [`ChatState::new_chat`] to
+//! turn; [`truncate_chat_from`] is the generic keep-prefix-by-index
+//! form (messages only, returns the removed count); and
+//! [`clear_conversation`] reuses [`ChatState::new_chat`] to
 //! start over while keeping the connection settings. Neither edit
 //! nor regenerate calls a backend: the caller pairs them with
 //! [`run_reply`] to stream the fresh reply (documented per op).
@@ -969,6 +971,35 @@ pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
 /// implementation to drift from `new_chat`.
 pub fn clear_conversation(state: &mut ChatState) {
     state.new_chat();
+}
+
+/// Drop every message from `index` onward, keeping
+/// `messages[..min(index, len)]`, and return how many messages were
+/// removed (additive, T2166). `index == 0` clears the whole
+/// conversation; `index >= len` (including `usize::MAX`) is a no-op
+/// returning `0`, so a stale cursor can never panic.
+///
+/// This is the generic index-based counterpart of the role-specific
+/// truncations in [`edit_last_user_message`] and
+/// [`regenerate_last_reply`], neither of which exposes a plain
+/// keep-prefix-by-index operation.
+///
+/// Tool cards die with their messages: cards live on the messages
+/// themselves (see the module docs), so truncating a message also
+/// drops the [`ToolCallCard`] it carries — there is no separate card
+/// store to clean up.
+///
+/// Only `messages` is mutated: `draft`, `ai_error`, and every other
+/// field of `state` are left untouched (unlike `new_chat` /
+/// `clear_conversation`, nothing is cleared; unlike
+/// `edit_last_user_message` / `regenerate_last_reply`, `ai_error`
+/// is not cleared either). Pure state transition: no backend call
+/// and no I/O.
+pub fn truncate_chat_from(state: &mut ChatState, index: usize) -> usize {
+    let keep = index.min(state.messages.len());
+    let removed = state.messages.len() - keep;
+    state.messages.truncate(keep);
+    removed
 }
 
 /// The most recent message, if any. Free-function form of
@@ -3717,6 +3748,126 @@ mod tests {
             assert!(!regenerate_last_reply(&mut state));
             assert_eq!(state, before, "no-user regenerate must change nothing");
         }
+    }
+
+    #[test]
+    fn truncate_chat_from_keeps_prefix_returns_removed_and_touches_messages_only() {
+        let mut state = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+            ChatMsg::user("u2"),
+            ChatMsg::assistant("a2"),
+        ]);
+        state.provider = "sentinel-provider".to_string();
+        state.model = "sentinel-model".to_string();
+        state.draft = "keep draft".to_string();
+        state.ai_error = Some("keep error".to_string());
+        state.editing_last_user = true;
+        state.send_requested = true;
+
+        assert_eq!(truncate_chat_from(&mut state, 3), 2);
+
+        // Exactly the prefix before `index` survives, in order.
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("u1"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::error("e1"),
+            ]
+        );
+        // Messages only: every other field is untouched (notably
+        // `draft` and `ai_error`, which `new_chat` would clear and
+        // edit/regenerate would clear respectively).
+        assert_eq!(state.draft, "keep draft");
+        assert_eq!(state.ai_error, Some("keep error".to_string()));
+        assert!(state.editing_last_user);
+        assert!(state.send_requested);
+        assert_eq!(state.provider, "sentinel-provider");
+        assert_eq!(state.model, "sentinel-model");
+        assert!(state.api_key_set);
+    }
+
+    #[test]
+    fn truncate_chat_from_at_or_beyond_len_removes_nothing() {
+        for index in [3usize, 4, usize::MAX] {
+            let mut state = state_with(vec![
+                ChatMsg::user("u1"),
+                ChatMsg::assistant("a1"),
+                ChatMsg::error("e1"),
+            ]);
+            state.draft = "keep draft".to_string();
+            state.ai_error = Some("keep error".to_string());
+            let before = state.clone();
+
+            assert_eq!(
+                truncate_chat_from(&mut state, index),
+                0,
+                "index {index} >= len must remove nothing"
+            );
+            assert_eq!(state, before, "index {index} must change nothing");
+        }
+
+        // Empty conversation: any index (including 0) removes nothing.
+        let mut empty = state_with(vec![]);
+        empty.ai_error = Some("keep error".to_string());
+        let before = empty.clone();
+        assert_eq!(truncate_chat_from(&mut empty, 0), 0);
+        assert_eq!(truncate_chat_from(&mut empty, usize::MAX), 0);
+        assert_eq!(empty, before);
+    }
+
+    #[test]
+    fn truncate_chat_from_zero_clears_all_messages_but_nothing_else() {
+        let mut state = state_with(vec![
+            ChatMsg::user("u1"),
+            ChatMsg::assistant("a1"),
+            ChatMsg::error("e1"),
+        ]);
+        state.draft = "keep draft".to_string();
+        state.ai_error = Some("keep error".to_string());
+
+        assert_eq!(truncate_chat_from(&mut state, 0), 3);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.draft, "keep draft");
+        assert_eq!(state.ai_error, Some("keep error".to_string()));
+    }
+
+    #[test]
+    fn truncate_chat_from_drops_tool_cards_with_removed_messages() {
+        let mut state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            ChatMsg::user("and resize it"),
+            ChatMsg::assistant("Resizing.").with_tool_card(ToolCallCard::new(
+                "resize_frame",
+                "",
+                ToolCallStatus::Running,
+            )),
+        ]);
+        assert_eq!(chat_tool_call_count(&state), 2);
+        assert_eq!(last_tool_call_index(&state), Some(3));
+
+        // Truncating at the second user turn drops the tail card
+        // with its message; the surviving prefix card still counts.
+        assert_eq!(truncate_chat_from(&mut state, 2), 2);
+        assert_eq!(chat_tool_call_count(&state), 1);
+        assert_eq!(last_tool_call_index(&state), Some(1));
+        assert_eq!(
+            last_tool_call(&state).unwrap().name,
+            "apply_vertical_crop"
+        );
+
+        // Truncating before the remaining card drops it too.
+        assert_eq!(truncate_chat_from(&mut state, 1), 1);
+        assert_eq!(chat_tool_call_count(&state), 0);
+        assert_eq!(last_tool_call(&state), None);
+        assert_eq!(last_tool_call_index(&state), None);
     }
 
     #[test]

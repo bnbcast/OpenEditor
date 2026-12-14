@@ -1016,6 +1016,93 @@ pub fn count_search_matches(cues: &[TranscriptCueView], query: &str) -> usize {
     search_match_cue_indices(cues, query).len()
 }
 
+/// Byte ranges of the case-insensitive substring matches of `query` in
+/// `text` (T2159), for highlighting: each `(start, end)` is a half-open
+/// byte range into the **original** `text` (always on char boundaries,
+/// so `&text[start..end]` is the matched slice in its original casing),
+/// in left-to-right order. Pure.
+///
+/// This is the span-returning counterpart of the legacy boolean matcher
+/// ([`text_matches_normalized`]): the query is normalized with
+/// [`normalize_search_query`] (trimmed, then Unicode-lower-cased as a
+/// whole) and a blank query (empty or whitespace-only, i.e. "no
+/// filter") yields no spans, as does empty `text` or a query longer
+/// than the text. There is no tokenization/punctuation stripping and
+/// no `speaker:` parsing — `query` is plain search text (split a raw
+/// panel query with [`parse_speaker_query`] first if needed), and
+/// interior whitespace of the trimmed query is part of the needle,
+/// exactly like [`cue_matches_search`].
+///
+/// Method (char-based, documented approximation): byte offsets of a
+/// Unicode-lower-cased copy do not line up with the original when
+/// lower-casing changes a char's length, so the scan runs on chars,
+/// not bytes. Each original char is lower-cased on its own
+/// (`char::to_lowercase`, which may expand one char into several,
+/// e.g. `'İ'` -> `"i\u{307}"`), building a lowered char vec plus, for
+/// every lowered char, the index of the original char it came from.
+/// A match is a run of lowered chars equal to the normalized query's
+/// chars; its char-index range in the original is then converted to
+/// bytes via `char_indices` on `text` (start = first char's byte,
+/// end = byte just after the last char). For ASCII (and whenever
+/// lower-casing preserves each char's count) the ranges are exact.
+/// When a match starts or ends inside the expansion of a single
+/// original char, it snaps outward to that whole char, so ranges stay
+/// valid char boundaries at the cost of possibly including a whole
+/// char that was only partly matched in lowered space. One further
+/// divergence from the whole-string `to_lowercase` used by
+/// [`text_matches_normalized`]: per-char lowering of the text does
+/// not reproduce context-sensitive mappings (e.g. Greek final sigma),
+/// so matches that hinge on those may differ from the boolean path.
+///
+/// Matches are **non-overlapping, left-to-right**: after a hit the
+/// scan resumes just past it (in lowered-char space), so `"aa"` in
+/// `"aaa"` yields `[(0, 2)]` and in `"aaaa"` yields `[(0, 2), (2, 4)]`.
+pub fn search_highlight_spans(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let normalized_query = normalize_search_query(query);
+    if normalized_query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let query_chars: Vec<char> = normalized_query.chars().collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+    // Original chars with their byte offsets (for the final
+    // char-index -> byte-range conversion), and the text lower-cased
+    // char-by-char with a map from each lowered char back to the
+    // index of the original char it was lowered from.
+    let orig_chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut lowered_chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut lowered_to_orig: Vec<usize> = Vec::with_capacity(text.len());
+    for (orig_index, (_, ch)) in orig_chars.iter().enumerate() {
+        for lowered in ch.to_lowercase() {
+            lowered_chars.push(lowered);
+            lowered_to_orig.push(orig_index);
+        }
+    }
+    if query_chars.len() > lowered_chars.len() {
+        return Vec::new();
+    }
+    // Char-based scan, non-overlapping left-to-right: on a hit, jump
+    // past the matched lowered chars; otherwise advance one char.
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    while start + query_chars.len() <= lowered_chars.len() {
+        if lowered_chars[start..start + query_chars.len()] == query_chars[..] {
+            let orig_start = lowered_to_orig[start];
+            let orig_last = lowered_to_orig[start + query_chars.len() - 1];
+            let byte_start = orig_chars[orig_start].0;
+            let byte_end = orig_chars
+                .get(orig_last + 1)
+                .map_or(text.len(), |(byte, _)| *byte);
+            spans.push((byte_start, byte_end));
+            start += query_chars.len();
+        } else {
+            start += 1;
+        }
+    }
+    spans
+}
+
 /// One phrase-accurate search hit from [`search_transcript_words`]:
 /// `cue_index` indexes the searched cue slice, and `word_range`
 /// (`start..end`, end exclusive) indexes that cue's word tokens — its
@@ -5235,6 +5322,82 @@ mod tests {
                 search_match_cue_indices(&cues, query).len()
             );
         }
+    }
+
+    #[test]
+    fn search_highlight_spans_ascii_byte_ranges() {
+        // Exact half-open byte ranges into the original text, in order,
+        // with the original casing preserved when sliced.
+        let text = "Hello hello HELLO";
+        let spans = search_highlight_spans(text, "hello");
+        assert_eq!(spans, vec![(0, 5), (6, 11), (12, 17)]);
+        let slices: Vec<&str> = spans.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert_eq!(slices, vec!["Hello", "hello", "HELLO"]);
+        // Trimmed + case-insensitive (via `normalize_search_query`).
+        assert_eq!(
+            search_highlight_spans(text, "  HeLLo\t"),
+            vec![(0, 5), (6, 11), (12, 17)]
+        );
+        // Interior substring, not just whole words.
+        assert_eq!(search_highlight_spans("Hello", "ell"), vec![(1, 4)]);
+        assert_eq!(&"Hello"[1..4], "ell");
+    }
+
+    #[test]
+    fn search_highlight_spans_blank_no_match_and_edges() {
+        for query in ["", "   ", "\t\n"] {
+            assert_eq!(
+                search_highlight_spans("hello", query),
+                Vec::<(usize, usize)>::new()
+            );
+        }
+        assert_eq!(
+            search_highlight_spans("", "hello"),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            search_highlight_spans("hello", "zzz"),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            search_highlight_spans("hi", "hello"),
+            Vec::<(usize, usize)>::new()
+        );
+        // Interior spacing is part of the needle (legacy substring rule).
+        assert_eq!(
+            search_highlight_spans("hello world", "hello  world"),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(search_highlight_spans("hello world", "o w"), vec![(4, 7)]);
+    }
+
+    #[test]
+    fn search_highlight_spans_non_overlapping_left_to_right() {
+        assert_eq!(search_highlight_spans("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        // The would-be overlapping hit at offset 1 is skipped.
+        assert_eq!(search_highlight_spans("aaa", "aa"), vec![(0, 2)]);
+        assert_eq!(search_highlight_spans("ababab", "abab"), vec![(0, 4)]);
+        assert_eq!(search_highlight_spans("aaa", "a"), vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn search_highlight_spans_unicode_byte_ranges() {
+        // `é`/`É` are 2 bytes each: ranges are byte (not char) offsets
+        // into the original, and slicing yields the original casing.
+        let text = "Café CAFÉ";
+        let spans = search_highlight_spans(text, "café");
+        assert_eq!(spans, vec![(0, 5), (6, 11)]);
+        let slices: Vec<&str> = spans.iter().map(|&(a, b)| &text[a..b]).collect();
+        assert_eq!(slices, vec!["Café", "CAFÉ"]);
+        assert_eq!(search_highlight_spans(text, "FÉ"), vec![(2, 5), (8, 11)]);
+        // Lower-case expansion: 'İ' (2 bytes) lowers to "i\u{307}", so
+        // a query matching only part of the expansion snaps outward to
+        // the whole original char (documented approximation). The
+        // reverse — query expands, text is the 2-char sequence —
+        // matches both chars exactly ('i' 1 byte + combining dot 2).
+        assert_eq!(search_highlight_spans("\u{130}", "i"), vec![(0, 2)]);
+        assert_eq!(&"\u{130}"[0..2], "\u{130}");
+        assert_eq!(search_highlight_spans("i\u{307}", "\u{130}"), vec![(0, 3)]);
     }
 
     #[test]

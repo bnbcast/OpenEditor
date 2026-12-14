@@ -44,8 +44,10 @@
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it),
 //!   [`project_file_newer_than`] (strict mtime comparison, `false` on
-//!   any metadata error) and [`project_modified_unix_nanos`]
-//!   (`Option<i128>` Unix-epoch nanos, `None` on error/pre-epoch).
+//!   any metadata error), [`project_modified_unix_nanos`]
+//!   (`Option<i128>` Unix-epoch nanos, `None` on error/pre-epoch) and
+//!   [`project_modified_label`] (UTC `YYYY-MM-DD HH:MM` mtime label,
+//!   exactly `"unknown"` on metadata error).
 //! * Advisory single-instance project lock ([`lock_path_for`],
 //!   [`try_acquire_project_lock`], [`refresh_project_lock`],
 //!   [`release_project_lock`], [`read_project_lock`],
@@ -1194,6 +1196,65 @@ pub fn project_modified_unix_nanos(path: &Path) -> Option<i128> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     let duration = modified.duration_since(UNIX_EPOCH).ok()?;
     i128::try_from(duration.as_nanos()).ok()
+}
+
+/// Human-readable modification-time label for the file at `path`:
+/// its [`fs::Metadata::modified`] time formatted in UTC as
+/// `YYYY-MM-DD HH:MM` (24-hour, zero-padded, seconds dropped — e.g.
+/// Unix `1_700_000_000` -> `"2023-11-14 22:13"`).
+///
+/// The timestamp is converted to Unix seconds via the existing
+/// private [`unix_secs_from_system_time`] helper, then to a civil
+/// date/time by [`format_unix_secs_utc_label`]'s local
+/// civil-from-days implementation — this crate has no `chrono`
+/// dependency (see `Cargo.toml`), so none is added here.
+///
+/// On any metadata error (missing file, permission failure, ...) —
+/// or when `modified()` is unavailable — this returns exactly
+/// `"unknown"`, with no path or error text mixed in, so callers can
+/// show the label verbatim. This helper never panics.
+pub fn project_modified_label(path: &Path) -> String {
+    match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+        Ok(modified) => {
+            format_unix_secs_utc_label(unix_secs_from_system_time(modified))
+        }
+        Err(_) => "unknown".to_owned(),
+    }
+}
+
+/// Format Unix `secs` (negative before the epoch) in UTC as
+/// `YYYY-MM-DD HH:MM`.
+///
+/// Local civil-from-days conversion (Howard Hinnant's algorithm,
+/// `civil_from_days`): shifting the epoch to 0000-03-01 makes the
+/// leap-day the last day of the shifted year, so the arithmetic
+/// below needs no month-length table and no iteration. Intermediate
+/// math is `i128`, so even the `i64`-saturating extremes produced by
+/// [`unix_secs_from_system_time`] cannot overflow. Pre-epoch values
+/// use Euclidean (floor) division, so `-1` correctly yields
+/// `"1969-12-31 23:59"`. Years outside `0000..=9999` print with
+/// their natural/sign-extended width via `{year:04}`.
+fn format_unix_secs_utc_label(secs: i64) -> String {
+    let secs = i128::from(secs);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+
+    // civil_from_days: `z` counts days from 0000-03-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // day of era, [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of shifted year, [0, 365]
+    let mp = (5 * doy + 2) / 153; // month index, Mar = 0 .. Feb = 11
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    // Jan/Feb belong to the next civil year in the shifted reckoning.
+    let year = if month <= 2 { year + 1 } else { year };
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
 /// Report produced by [`validate_project_file`] /
@@ -4605,6 +4666,37 @@ mod tests {
         if fs::metadata(&path).unwrap().modified().unwrap() < std::time::UNIX_EPOCH {
             assert_eq!(project_modified_unix_nanos(&path), None);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Modification-time label (T2167) ---
+
+    #[test]
+    fn project_modified_label_formats_utc_and_unknown_on_error() {
+        let dir = temp_test_dir("t2167-modified-label");
+        let path = dir.join("timed.oreel");
+        fs::write(&path, b"{}").unwrap();
+
+        // Known epoch pin (verified independently in Python:
+        // datetime.fromtimestamp(1_700_000_000, timezone.utc) is
+        // 2023-11-14 22:13:20 UTC; seconds are dropped).
+        set_test_mtime(
+            &path,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+        assert_eq!(project_modified_label(&path), "2023-11-14 22:13");
+
+        // The epoch itself is zero-padded and at midnight UTC.
+        set_test_mtime(&path, std::time::UNIX_EPOCH);
+        assert_eq!(project_modified_label(&path), "1970-01-01 00:00");
+
+        // Any metadata error (here: missing file) is exactly
+        // "unknown", with nothing else mixed in.
+        assert_eq!(
+            project_modified_label(&dir.join("missing.oreel")),
+            "unknown"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

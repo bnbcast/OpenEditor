@@ -327,6 +327,40 @@ pub fn export_button_label(state: &ExportDialogState) -> &'static str {
     }
 }
 
+/// Whether an export can be started from `state`: no export is in
+/// flight and [`state`](ExportDialogState::settings)'s settings are
+/// valid (T2169).
+///
+/// `!(started && result.is_none()) && settings_error(&settings).is_none()`:
+/// the in-flight half is exactly the condition [`export_button_label`]
+/// labels `"Exporting…"` ([`ExportDialogState::started`] `true` with
+/// [`ExportDialogState::result`] still `None`), and the validity half
+/// is [`settings_error`] over [`ExportDialogState::settings`] -- the
+/// same pair [`ExportDialogState::ui`] combines into its local
+/// `can_export` (valid settings and not in flight) to enable the
+/// Export button and to gate an Enter-key export. A finished state
+/// (`result` is `Some(Ok(..))` or `Some(Err(..))`) and a never-started
+/// state are not in flight, so both reduce to the settings check: a
+/// finished dialog with valid settings can export again, matching the
+/// button being re-enabled in [`ExportDialogState::ui`]. Relayed
+/// `progress` alone is not the signal (see [`export_button_label`]).
+/// Pure: reads the run-state/settings fields, mutates nothing, spawns
+/// no ffmpeg and touches no filesystem.
+///
+/// Cost / caller cadence: the [`settings_error`] half is *not* free --
+/// it delegates to `crate::export::build_ffmpeg_args` (pipe variant),
+/// which builds the full ffmpeg argv (`Vec<String>`, discarded via
+/// `.err()` on success), allocating on every call. `ui` already pays
+/// that once per egui frame for its own `validation_error`. Callers
+/// outside `ui` should therefore not poll this per frame in a hot
+/// loop: evaluate it on a settings change, a click, or an
+/// enable/disable transition, or reuse `ui`'s already-computed
+/// validation. (Evaluation short-circuits: while in flight the left
+/// operand is `false`, so [`settings_error`] is not evaluated at all.)
+pub fn dialog_can_export(state: &ExportDialogState) -> bool {
+    !(state.started && state.result.is_none()) && settings_error(&state.settings).is_none()
+}
+
 /// Frame rate for [`export_settings_summary`], trimmed the
 /// `crate::export` way: whole rates bare (`30`, not `30.0`), other
 /// rates in shortest round-trip form (`29.97`).
@@ -3808,6 +3842,34 @@ mod tests {
             raw_line: "frame=7".to_string(),
         });
         assert_eq!(export_button_label(&state), "Export");
+    }
+
+    #[test]
+    fn dialog_can_export_when_idle_with_valid_settings() {
+        assert!(dialog_can_export(&ExportDialogState::default()));
+    }
+
+    #[test]
+    fn dialog_can_export_is_false_while_in_flight() {
+        let mut state = ExportDialogState::default();
+        state.started = true;
+        assert!(!dialog_can_export(&state));
+    }
+
+    #[test]
+    fn dialog_can_export_is_false_with_invalid_settings() {
+        let mut state = ExportDialogState::default();
+        state.settings.width = 0;
+        state.settings.height = 0;
+        assert!(!dialog_can_export(&state));
+    }
+
+    #[test]
+    fn dialog_can_export_when_finished_with_valid_settings() {
+        let mut state = ExportDialogState::default();
+        state.started = true;
+        state.finish(Ok("out.mp4".to_string()));
+        assert!(dialog_can_export(&state));
     }
 
     #[test]

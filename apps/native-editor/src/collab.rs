@@ -2701,6 +2701,35 @@ impl CollabSession {
         }
     }
 
+    /// The local (`is_self`) participant, if the state has one:
+    /// a delegation to [`PresenceState::self_participant`] on
+    /// [`Self::state`], so the returned entry is the roster's
+    /// first `is_self` entry, stored name/colour unchanged (no
+    /// sanitization on this accessor -- cf.
+    /// [`Self::self_display_name`] for the sanitized display
+    /// form). `None` when no self participant has been seeded,
+    /// regardless of any peer.
+    pub fn local_participant(&self) -> Option<&Participant> {
+        self.state.self_participant()
+    }
+
+    /// Whether `name` names the local participant: `true` iff a
+    /// self participant exists ([`Self::local_participant`]) and
+    /// its name matches `name` under the presence-name identity
+    /// rules ([`sanitize_presence_name`]: controls dropped,
+    /// surrounding whitespace trimmed, capped, blank ->
+    /// `"Unknown"`), applied to both sides. The comparison is
+    /// otherwise exact: case-sensitive, and internal whitespace
+    /// is preserved, so `"Grace  Hopper"` (double space) does
+    /// not match `"Grace Hopper"`. With no self participant this
+    /// is always `false`, for every `name` (including
+    /// blank/`"Unknown"`).
+    pub fn is_local_participant(&self, name: &str) -> bool {
+        self.local_participant().is_some_and(|me| {
+            sanitize_presence_name(&me.name) == sanitize_presence_name(name)
+        })
+    }
+
     /// Push the local participant's presence (sanitized name/colour
     /// from the state's `is_self` participant, playhead from
     /// [`Self::local_playhead_sec`]). No-op while disconnected or
@@ -6735,6 +6764,149 @@ mod tests {
         blank.state.add_participant(Participant::new("", "#12a594", true));
         assert_eq!(blank.self_display_name(), UNKNOWN_DISPLAY_NAME.to_string());
         assert_eq!(blank.self_playhead_sec(), Some(0.0));
+    }
+
+    #[test]
+    fn session_local_participant_and_is_local_participant_require_self() {
+        // No self participant (empty stub session): no local
+        // participant, and no name -- not even blank -- is local.
+        // Mirrors the T2027/T2085 `no_self` fixture.
+        let mut no_self = CollabSession::websocket_stub();
+        assert_eq!(no_self.local_participant(), None);
+        assert!(!no_self.is_local_participant("Grace Hopper"));
+        assert!(!no_self.is_local_participant(""));
+        assert!(!no_self.is_local_participant("Unknown"));
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Zoe Zebra", false));
+        assert_eq!(no_self.local_participant(), None);
+        assert!(!no_self.is_local_participant("Zoe Zebra"));
+        assert!(!no_self.is_local_participant(""));
+
+        // Only self (Grace Hopper), as in T2027: the accessor
+        // returns that roster entry (agreeing with
+        // `PresenceState::self_participant`) and only its name,
+        // under presence-name sanitization, is local.
+        let mut session = CollabSession::websocket_stub();
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        let expected_self = Participant::with_default_color("Grace Hopper", true);
+        assert_eq!(session.local_participant(), Some(&expected_self));
+        assert_eq!(session.local_participant(), session.state.self_participant());
+        assert_eq!(
+            session.local_participant().map(|p| p.name.as_str()),
+            Some("Grace Hopper")
+        );
+        assert!(session.local_participant().is_some_and(|p| p.is_self));
+        assert!(session.is_local_participant("Grace Hopper"));
+        assert!(session.is_local_participant("  Grace Hopper\u{0001} "));
+        assert!(session.is_local_participant("\tGrace Hopper\n"));
+        assert!(!session.is_local_participant("grace hopper"));
+        // Internal spacing is preserved by `sanitize_presence_name`.
+        assert!(!session.is_local_participant("Grace  Hopper"));
+        assert!(!session.is_local_participant("Grace Hoppe"));
+        assert!(!session.is_local_participant(""));
+
+        // Same three peers as T2027 (two via presence, Alan via a
+        // bare join): peers are never local.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Katherine Johnson",
+            "#e5484d",
+            9.0,
+        )));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#30a46c",
+            2.0,
+        )));
+        session.apply_event(&joined("Alan Turing", "#f76b15"));
+        assert_eq!(
+            session.local_participant().map(|p| p.name.as_str()),
+            Some("Grace Hopper")
+        );
+        assert!(!session.is_local_participant("Ada Lovelace"));
+        assert!(!session.is_local_participant("Alan Turing"));
+        assert!(!session.is_local_participant("Katherine Johnson"));
+
+        // Presence naming the local user updates self; it stays
+        // the local participant (never a peer).
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Grace Hopper",
+            "#12a594",
+            99.0,
+        )));
+        assert!(session.is_local_participant("Grace Hopper"));
+        assert_eq!(
+            session.local_participant().map(|p| p.color.as_str()),
+            Some("#12a594")
+        );
+
+        // A remote leave naming self never removes the local user.
+        session.apply_event(&CollabEvent::ParticipantLeft("Grace Hopper".to_string()));
+        assert_eq!(
+            session.local_participant().map(|p| p.name.as_str()),
+            Some("Grace Hopper")
+        );
+        assert!(session.is_local_participant("Grace Hopper"));
+
+        // Disconnect drops remote roster entries (keeping self).
+        session.disconnect();
+        assert_eq!(
+            session.local_participant().map(|p| p.name.as_str()),
+            Some("Grace Hopper")
+        );
+        assert!(session.is_local_participant("Grace Hopper"));
+        assert!(!session.is_local_participant("Ada Lovelace"));
+
+        // Directly seeded dirty self name: stored unchanged by
+        // `local_participant`, matched only after both sides are
+        // sanitized as presence names (trimmed, controls
+        // dropped, internal spacing preserved).
+        let mut dirty = CollabSession::websocket_stub();
+        dirty.state.add_participant(Participant::new(
+            "  Grace   Hopper\u{0001} ",
+            "#12a594",
+            true,
+        ));
+        assert_eq!(
+            dirty.local_participant().map(|p| p.name.as_str()),
+            Some("  Grace   Hopper\u{0001} ")
+        );
+        assert!(dirty.is_local_participant("Grace   Hopper"));
+        assert!(dirty.is_local_participant("  Grace   Hopper\u{0001} "));
+        assert!(!dirty.is_local_participant("Grace Hopper"));
+
+        // A blank self name sanitizes to `"Unknown"` on both
+        // sides, so blank/controls-only/`"Unknown"` inputs are
+        // local (mirroring the presence identity key).
+        let mut blank = CollabSession::websocket_stub();
+        blank.state.add_participant(Participant::new("", "#12a594", true));
+        assert_eq!(
+            blank.local_participant().map(|p| p.name.as_str()),
+            Some("")
+        );
+        assert!(blank.is_local_participant(""));
+        assert!(blank.is_local_participant("   "));
+        assert!(blank.is_local_participant("\u{0001}"));
+        assert!(blank.is_local_participant("Unknown"));
+        assert!(!blank.is_local_participant("Grace Hopper"));
+
+        // Duplicate `is_self` entries: the first wins (the `find`
+        // in `PresenceState::self_participant` this delegates to).
+        let mut duplicate_self = CollabSession::websocket_stub();
+        duplicate_self
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        duplicate_self
+            .state
+            .add_participant(Participant::with_default_color("Second Self", true));
+        assert_eq!(
+            duplicate_self.local_participant().map(|p| p.name.as_str()),
+            Some("Grace Hopper")
+        );
+        assert!(duplicate_self.is_local_participant("Grace Hopper"));
+        assert!(!duplicate_self.is_local_participant("Second Self"));
     }
 
     // -- websocket wire protocol (T922 Phase P0) ------------------------------

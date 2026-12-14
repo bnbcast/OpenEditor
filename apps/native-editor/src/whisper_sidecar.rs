@@ -440,6 +440,37 @@ pub fn whisper_engine_label(backend: &WhisperSidecarBackend) -> String {
     }
 }
 
+/// Display label for a whisper-cli `-l` language code (T2163): the
+/// code is trimmed and matched case-insensitively against the
+/// documented offered list — `"auto"` and `""` (blank) label as
+/// `"Auto-detect"`, and `en`/`es`/`de`/`fr`/`ja`/`zh`/`ko`/`pt`/`it`/
+/// `ru`/`ar`/`hi` label as their standard full names
+/// (`"English"`/`"Spanish"`/`"German"`/`"French"`/`"Japanese"`/
+/// `"Chinese"`/`"Korean"`/`"Portuguese"`/`"Italian"`/`"Russian"`/
+/// `"Arabic"`/`"Hindi"`). This file has no language-code const/preset
+/// list, so this documented list is the offered set. Any other
+/// (unknown) code echoes the trimmed code unchanged, with its
+/// original case preserved. Pure.
+pub fn whisper_language_label(code: &str) -> String {
+    let trimmed = code.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "auto" => "Auto-detect".to_string(),
+        "en" => "English".to_string(),
+        "es" => "Spanish".to_string(),
+        "de" => "German".to_string(),
+        "fr" => "French".to_string(),
+        "ja" => "Japanese".to_string(),
+        "zh" => "Chinese".to_string(),
+        "ko" => "Korean".to_string(),
+        "pt" => "Portuguese".to_string(),
+        "it" => "Italian".to_string(),
+        "ru" => "Russian".to_string(),
+        "ar" => "Arabic".to_string(),
+        "hi" => "Hindi".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Pre-transcription preflight (T1986): validate `model_path` with
 /// [`validate_whisper_model_file`] (T1838) and normalize `threads` with
 /// the same `normalized_threads` clamp used by
@@ -1932,6 +1963,41 @@ mod tests {
             ..backend
         };
         assert_eq!(whisper_engine_label(&backend), "whisper.cpp · no model");
+    }
+
+    #[test]
+    fn whisper_language_label_offered_unknown_and_blank_codes() {
+        // T2163: every documented offered code labels with its
+        // standard full name; matching trims and lowercases.
+        for (code, expected) in [
+            ("en", "English"),
+            ("es", "Spanish"),
+            ("de", "German"),
+            ("fr", "French"),
+            ("ja", "Japanese"),
+            ("zh", "Chinese"),
+            ("ko", "Korean"),
+            ("pt", "Portuguese"),
+            ("it", "Italian"),
+            ("ru", "Russian"),
+            ("ar", "Arabic"),
+            ("hi", "Hindi"),
+            (" EN ", "English"),
+            ("Es", "Spanish"),
+        ] {
+            assert_eq!(whisper_language_label(code), expected, "code: {code:?}");
+        }
+        // Blank and `auto` (trimmed/case-insensitive) are auto-detect.
+        for code in ["", "   ", "auto", " AUTO "] {
+            assert_eq!(
+                whisper_language_label(code),
+                "Auto-detect",
+                "code: {code:?}"
+            );
+        }
+        // Unknown codes echo the trimmed code unchanged.
+        assert_eq!(whisper_language_label(" tl "), "tl");
+        assert_eq!(whisper_language_label("xx-YY"), "xx-YY");
     }
 
     #[test]

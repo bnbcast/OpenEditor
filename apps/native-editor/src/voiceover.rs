@@ -2037,6 +2037,61 @@ pub fn format_take_size_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// Total on-disk size of `takes` (T2162), in bytes: the sum of
+/// [`take_file_size_bytes`] over every take, reading each take's
+/// `path` (`String`) via [`Path::new`].
+///
+/// Semantics (chosen for T2162 and pinned by the tests below):
+///
+/// - An empty slice yields `None` -- there are no takes to total,
+///   which stays distinct from a genuine zero-byte total.
+/// - Any non-empty slice yields `Some(sum)`, where present files
+///   contribute their metadata `len()` and missing/unreadable files
+///   contribute `0`. In particular an all-missing non-empty slice is
+///   `Some(0)`, **not** `None`: `None` is reserved for "no takes at
+///   all". Pair this with [`takes_missing_file_count`] to tell that
+///   case apart from present zero-byte files (all-missing: missing
+///   count > 0; zero-byte present: missing count 0; both total 0).
+/// - Summation is saturating (`u64::MAX` cap), so absurd totals
+///   never wrap or panic.
+/// - Each take entry counts once: a duplicated `path` contributes
+///   its size (or its missing count, in
+///   [`takes_missing_file_count`]) once per occurrence.
+///
+/// Pure with respect to the input slice (untouched); the only
+/// effect is `metadata` reads on the take files.
+pub fn takes_total_size_bytes(takes: &[RecordedTake]) -> Option<u64> {
+    if takes.is_empty() {
+        return None;
+    }
+    Some(
+        takes
+            .iter()
+            .fold(0u64, |total, take| {
+                total.saturating_add(
+                    take_file_size_bytes(Path::new(&take.path)).unwrap_or(0),
+                )
+            }),
+    )
+}
+
+/// Number of `takes` whose file cannot be sized (T2162): takes for
+/// which `std::fs::metadata` on the take's `path` errors -- a missing
+/// or dangling file, a permission failure, ... -- i.e. exactly the
+/// takes where [`take_file_size_bytes`] returns `None`. Duplicated
+/// paths count once per occurrence; an empty slice yields `0`.
+///
+/// This is the complement [`takes_total_size_bytes`] needs: missing
+/// takes contribute `0` to that total, so a non-zero count here
+/// means the total covers only the present files (an all-missing
+/// non-empty slice totals `Some(0)` with count == `takes.len()`).
+pub fn takes_missing_file_count(takes: &[RecordedTake]) -> usize {
+    takes
+        .iter()
+        .filter(|take| take_file_size_bytes(Path::new(&take.path)).is_none())
+        .count()
+}
+
 /// One enumerated audio input device, as reported by
 /// [`CaptureBackend::enumerate_devices`]. `name` is the device name
 /// the backend expects in `start_monitor` / `start_recording`
@@ -7434,6 +7489,103 @@ mod tests {
             "unknown size",
             "missing take labels exactly as unknown size"
         );
+    }
+
+    // --- T2162: total take sizes + missing-file count --------------------
+
+    #[test]
+    fn takes_total_size_and_missing_count_pin_semantics() {
+        // Empty slice: total is `None` (no takes to total -- distinct
+        // from a genuine zero-byte total) and nothing is missing.
+        assert_eq!(
+            takes_total_size_bytes(&[]),
+            None,
+            "empty takes have no total size"
+        );
+        assert_eq!(
+            takes_missing_file_count(&[]),
+            0,
+            "empty takes have no missing files"
+        );
+
+        // Temp-file fixtures mirroring the T2067 tests above: unique
+        // per-process names under the shared temp dir, removed first.
+        let pid = std::process::id();
+        let make_path = |label: &str| {
+            std::env::temp_dir().join(format!("openreel-voiceover-t2162-{label}-{pid}.wav"))
+        };
+        let present_a = make_path("a-512");
+        let present_b = make_path("b-1536");
+        let present_zero = make_path("zero");
+        let missing_a = make_path("missing-a");
+        let missing_b = make_path("missing-b");
+        for path in [
+            &present_a,
+            &present_b,
+            &present_zero,
+            &missing_a,
+            &missing_b,
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::write(&present_a, vec![0u8; 512]).expect("write temp take a");
+        std::fs::write(&present_b, vec![0u8; 1536]).expect("write temp take b");
+        std::fs::write(&present_zero, Vec::<u8>::new()).expect("write empty temp take");
+
+        let take = |path: &Path| recorded_take(&path.to_string_lossy(), 1.0);
+        let present_only = vec![take(&present_a), take(&present_b)];
+        let mixed = vec![
+            take(&present_a),
+            take(&missing_a),
+            take(&present_b),
+            take(&missing_b),
+        ];
+        let all_missing = vec![take(&missing_a), take(&missing_b)];
+        let zero_only = vec![take(&present_zero)];
+        let duplicates = vec![take(&present_a), take(&present_a)];
+
+        // Snapshot every result before cleaning up the fixtures.
+        let results = [
+            (
+                takes_total_size_bytes(&present_only),
+                takes_missing_file_count(&present_only),
+            ),
+            (
+                takes_total_size_bytes(&mixed),
+                takes_missing_file_count(&mixed),
+            ),
+            (
+                takes_total_size_bytes(&all_missing),
+                takes_missing_file_count(&all_missing),
+            ),
+            (
+                takes_total_size_bytes(&zero_only),
+                takes_missing_file_count(&zero_only),
+            ),
+            (
+                takes_total_size_bytes(&duplicates),
+                takes_missing_file_count(&duplicates),
+            ),
+        ];
+        for path in [&present_a, &present_b, &present_zero] {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Present only: the plain sum, nothing missing.
+        assert_eq!(results[0], (Some(512 + 1536), 0));
+        // Mixed: missing takes contribute 0 to the sum and are counted.
+        assert_eq!(results[1], (Some(512 + 1536), 2));
+        // All missing (non-empty): pinned T2162 choice -- `Some(0)`,
+        // not `None`; only the missing count reveals it.
+        assert_eq!(results[2], (Some(0), 2));
+        // Present zero-byte file: same `Some(0)` total as all-missing,
+        // but a missing count of 0 tells the two apart.
+        assert_eq!(results[3], (Some(0), 0));
+        // Duplicated path: counted once per occurrence.
+        assert_eq!(results[4], (Some(512 + 512), 0));
+        // Pure: the input slices are untouched.
+        assert_eq!(mixed[1].path, missing_a.to_string_lossy().into_owned());
+        assert_eq!(takes_missing_file_count(&all_missing), 2);
     }
 
     // --- T882: punch-crossing tracker -----------------------------------

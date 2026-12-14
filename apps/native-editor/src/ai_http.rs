@@ -917,6 +917,55 @@ pub fn parse_anthropic_content_block_count(body: &str) -> Option<usize> {
     value.get("content")?.as_array().map(|blocks| blocks.len())
 }
 
+/// Parse the finish reason from the first choice of an
+/// OpenAI-wire response body: `choices[0].finish_reason`
+/// (sibling to `message` in that choice, as in
+/// [`parse_openai_choice_count`]). Only the first choice is
+/// inspected; any later choices are ignored.
+///
+/// `Some(reason)` only when `finish_reason` is a non-empty JSON
+/// string, cloned as-is with no validation or normalisation
+/// (typical values are `"stop"`, `"length"`, `"tool_calls"`,
+/// and `"content_filter"`). `None` when the body is malformed
+/// JSON, has no `choices` array or no first element, the first
+/// choice has no `finish_reason`, or `finish_reason` is `null`
+/// (as in intermediate streaming chunks), not a string, or an
+/// empty string.
+pub fn parse_openai_finish_reason(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let reason = value
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("finish_reason")?
+        .as_str()?;
+    if reason.is_empty() {
+        None
+    } else {
+        Some(reason.to_string())
+    }
+}
+
+/// Parse the stop reason from an Anthropic response body: the
+/// top-level `stop_reason` string (sibling to `content`, as in
+/// [`parse_anthropic_content_block_count`]).
+///
+/// `Some(reason)` only when `stop_reason` is a non-empty JSON
+/// string, cloned as-is with no validation or normalisation
+/// (typical values are `"end_turn"`, `"max_tokens"`, and
+/// `"tool_use"`). `None` when the body is malformed JSON, has
+/// no `stop_reason`, or `stop_reason` is `null`, not a string,
+/// or an empty string.
+pub fn parse_anthropic_stop_reason(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let reason = value.get("stop_reason")?.as_str()?;
+    if reason.is_empty() {
+        None
+    } else {
+        Some(reason.to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SSE streaming (pure parser + one-shot convenience)
 // ---------------------------------------------------------------------------
@@ -2868,6 +2917,102 @@ mod tests {
         ] {
             assert_eq!(
                 parse_anthropic_content_block_count(raw),
+                None,
+                "anthropic {raw:?}"
+            );
+        }
+    }
+
+    // -- finish / stop reason parsers ---------------------------------------------
+
+    #[test]
+    fn parse_openai_finish_reason_golden_body() {
+        // `finish_reason` is a sibling of `message` in the first
+        // choice of the choice-count golden body above.
+        assert_eq!(
+            parse_openai_finish_reason(
+                r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":42,"total_tokens":59}}"#
+            ),
+            Some("stop".to_string())
+        );
+        assert_eq!(
+            parse_openai_finish_reason(r#"{"choices":[{"finish_reason":"length"}]}"#),
+            Some("length".to_string())
+        );
+        assert_eq!(
+            parse_openai_finish_reason(r#"{"choices":[{"finish_reason":"tool_calls"}]}"#),
+            Some("tool_calls".to_string())
+        );
+        // Only the first choice is inspected.
+        assert_eq!(
+            parse_openai_finish_reason(
+                r#"{"choices":[{"finish_reason":"stop"},{"finish_reason":"length"}]}"#
+            ),
+            Some("stop".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_anthropic_stop_reason_golden_body() {
+        // `stop_reason` is a sibling of `content` at the top level.
+        assert_eq!(
+            parse_anthropic_stop_reason(
+                r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"tool_use"}"#
+            ),
+            Some("tool_use".to_string())
+        );
+        assert_eq!(
+            parse_anthropic_stop_reason(r#"{"content":"hi","stop_reason":"end_turn"}"#),
+            Some("end_turn".to_string())
+        );
+        assert_eq!(
+            parse_anthropic_stop_reason(r#"{"stop_reason":"max_tokens"}"#),
+            Some("max_tokens".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_finish_reasons_null_missing_or_malformed_is_none() {
+        for raw in [
+            "{not json",
+            "",
+            "[]",
+            "{}",
+            r#"{"choices":null}"#,
+            r#"{"choices":{}}"#,
+            r#"{"choices":"stop"}"#,
+            r#"{"choices":[]}"#,
+            r#"{"choices":[42]}"#,
+            r#"{"choices":[{}]}"#,
+            // `null` finish_reason: intermediate streaming chunks.
+            r#"{"choices":[{"delta":{},"finish_reason":null}]}"#,
+            r#"{"choices":[{"finish_reason":""}]}"#,
+            r#"{"choices":[{"finish_reason":42}]}"#,
+            r#"{"choices":[{"finish_reason":true}]}"#,
+            r#"{"choices":[{"finish_reason":{}}]}"#,
+            r#"{"choices":[{"finish_reason":[]}]}"#,
+            // The Anthropic shape is not an OpenAI finish reason.
+            r#"{"stop_reason":"end_turn"}"#,
+        ] {
+            assert_eq!(parse_openai_finish_reason(raw), None, "openai {raw:?}");
+        }
+        for raw in [
+            "{not json",
+            "",
+            "[]",
+            "{}",
+            r#"{"content":[{"type":"text","text":"ok"}]}"#,
+            r#"{"stop_reason":null}"#,
+            r#"{"stop_reason":""}"#,
+            r#"{"stop_reason":42}"#,
+            r#"{"stop_reason":true}"#,
+            r#"{"stop_reason":{}}"#,
+            r#"{"stop_reason":[]}"#,
+            // The OpenAI shape is not an Anthropic stop reason.
+            r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}]}"#,
+        ] {
+            assert_eq!(
+                parse_anthropic_stop_reason(raw),
                 None,
                 "anthropic {raw:?}"
             );

@@ -954,6 +954,53 @@ pub fn rack_panel_state_for_track(
     )?))
 }
 
+// Master rack: the timeline-level counterpart of the track lookups
+// above, reading `Timeline.master_audio_rack`.
+
+/// The model audio rack on the main timeline's master bus
+/// (`Timeline.master_audio_rack`), if any. Shared by
+/// [`rack_view_for_master`] and [`rack_panel_state_for_master`] so
+/// the two lookups cannot disagree.
+fn master_audio_rack_for_project<'a>(
+    project: &'a model::ProjectFile,
+) -> Option<&'a model::AudioRack> {
+    project.project.timeline.master_audio_rack.as_ref()
+}
+
+/// View of the master audio rack
+/// (`project.project.timeline.master_audio_rack`), or `None` if the
+/// timeline carries no master rack. Pure: `project` is never mutated.
+///
+/// `None` is returned exactly when `Timeline.master_audio_rack` is
+/// `None`: no empty/default rack is fabricated, and there is no
+/// fallback to any track's `audio_rack` (or to a sequence timeline's
+/// master rack — only the main timeline is consulted). Conversion
+/// delegates to [`rack_view_from_model`], so the effects (in rack
+/// order, params untouched), `volume` and `pan` are preserved
+/// faithfully, and a model's `bypassed` becomes
+/// `enabled = !bypassed` — bypassed stays bypassed, never inverted.
+pub fn rack_view_for_master(project: &model::ProjectFile) -> Option<AudioRackView> {
+    Some(rack_view_from_model(master_audio_rack_for_project(project)?))
+}
+
+/// Panel state seeded from the master audio rack
+/// (`project.project.timeline.master_audio_rack`), or `None` if the
+/// timeline carries no master rack. Pure: `project` is never mutated.
+///
+/// Same rule as [`rack_view_for_master`]: `None` exactly when
+/// `Timeline.master_audio_rack` is `None`, with no fabricated rack
+/// and no fallback to a track rack. Conversion delegates to
+/// [`AudioRackPanelState::from_model`], so effects, `volume`/`pan`
+/// and bypass state carry over exactly as in
+/// [`rack_view_for_master`] (and the add-effect menu starts closed).
+pub fn rack_panel_state_for_master(
+    project: &model::ProjectFile,
+) -> Option<AudioRackPanelState> {
+    Some(AudioRackPanelState::from_model(
+        master_audio_rack_for_project(project)?,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Export filter chain (pure builder — no DSP, no export wiring)
 // ---------------------------------------------------------------------------
@@ -2997,5 +3044,101 @@ mod tests {
         }]);
         assert_eq!(rack_view_for_track(&seq_only, "seq-track"), None);
         assert_eq!(rack_panel_state_for_track(&seq_only, "seq-track"), None);
+    }
+
+    // --- rack view / panel state for master --------------------------------
+
+    fn project_with_master_rack(
+        master_audio_rack: Option<model::AudioRack>,
+    ) -> model::ProjectFile {
+        let mut project = project_with_tracks_for_rack(vec![]);
+        project.project.timeline.master_audio_rack = master_audio_rack;
+        project
+    }
+
+    #[test]
+    fn rack_for_master_returns_intact_master_rack_and_preserves_bypass() {
+        // A track rack with different volume/pan is present to prove
+        // the master lookups read the timeline master rack, not a
+        // track's rack.
+        let mut track_rack = model_rack();
+        track_rack.volume = Some(9.9);
+        track_rack.pan = Some(0.9);
+        track_rack.effects[0].id = "fx-track".to_string();
+
+        let mut project = project_with_master_rack(Some(model_rack()));
+        project
+            .project
+            .timeline
+            .tracks
+            .push(track_with_rack("track-1", Some(track_rack.clone())));
+        let before = project.clone();
+
+        // Rack intact: same conversion as rack_view_from_model /
+        // AudioRackView::from_model over the model_rack() fixture —
+        // effects in order (ids/kinds/params), volume and pan.
+        let expected_view = rack_view_from_model(&model_rack());
+        let view = rack_view_for_master(&project).expect("master rack");
+        assert_eq!(view, expected_view);
+        assert_eq!(view, AudioRackView::from_model(&model_rack()));
+        assert_eq!(view.len(), 2);
+        assert_eq!(view.effects[0].id, "fx-eq");
+        assert_eq!(view.effects[0].kind, "eq");
+        assert_eq!(view.effects[0].params, model_rack().effects[0].params);
+        assert_eq!(view.effects[1].id, "fx-comp");
+        assert_eq!(view.effects[1].kind, "compressor");
+        assert_eq!(view.effects[1].params, model_rack().effects[1].params);
+        assert_eq!(view.volume, Some(1.25));
+        assert_eq!(view.pan, Some(-0.5));
+
+        // Not the track rack.
+        assert_eq!(
+            rack_view_for_track(&project, "track-1"),
+            Some(rack_view_from_model(&track_rack))
+        );
+
+        // Bypassed stays bypassed: enabled is exactly !bypassed,
+        // never inverted, in both entry points and back to the model.
+        assert!(view.effects[0].enabled && !view.effects[0].is_bypassed());
+        assert!(!view.effects[1].enabled);
+        assert!(view.effects[1].is_bypassed() && view.effects[1].bypassed());
+        assert!(!view.to_model().effects[0].bypassed);
+        assert!(view.to_model().effects[1].bypassed);
+        assert_eq!(view.apply_to_model(&model_rack()), model_rack());
+
+        // Panel-state form: same rack, menu closed.
+        let state = rack_panel_state_for_master(&project).expect("master rack");
+        assert_eq!(state, AudioRackPanelState::from_model(&model_rack()));
+        assert_eq!(state.rack, view);
+        assert!(!state.is_add_menu_open() && !state.add_menu_open);
+        assert!(state.rack.effects[1].is_bypassed(), "bypass preserved");
+
+        // Pure lookup: the project is untouched.
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn rack_for_master_missing_master_rack_is_none() {
+        // Explicit None master: no fabricated rack, both entry points.
+        let project = project_with_master_rack(None);
+        assert_eq!(rack_view_for_master(&project), None);
+        assert_eq!(rack_panel_state_for_master(&project), None);
+
+        // The default fixture (master_audio_rack: None) likewise.
+        let default_fixture = project_with_tracks_for_rack(vec![]);
+        assert_eq!(rack_view_for_master(&default_fixture), None);
+        assert_eq!(rack_panel_state_for_master(&default_fixture), None);
+
+        // No fallback: a track rack present in the timeline does not
+        // become the master rack when the master rack is None.
+        let mut with_track_rack = project_with_master_rack(None);
+        with_track_rack
+            .project
+            .timeline
+            .tracks
+            .push(track_with_rack("track-1", Some(model_rack())));
+        assert!(rack_view_for_track(&with_track_rack, "track-1").is_some());
+        assert_eq!(rack_view_for_master(&with_track_rack), None);
+        assert_eq!(rack_panel_state_for_master(&with_track_rack), None);
     }
 }
