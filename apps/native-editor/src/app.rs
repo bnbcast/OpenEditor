@@ -2564,6 +2564,19 @@ pub struct NativeEditorApp {
     /// by default in `blank`, preserving the prior always-on dock.
     /// `reconcile_inspector` still syncs props while it is closed.
     inspector_open: bool,
+    /// Previous frame's [`Self::inspector_open`] (T2391): edge-detected
+    /// at the inspector host in `editor_ui` (see `inspector_just_opened`)
+    /// so the audio rack's presets refresh once per opening instead of
+    /// per frame (`refresh_presets` reads the rack-presets file).
+    /// `false` in `blank` while `inspector_open` starts `true`, so the
+    /// first editor frame counts as just-opened.
+    inspector_open_prev: bool,
+    /// Seeded identity the hosted audio rack's `preset_names` were
+    /// last refreshed for (T2391): `reconcile_inspector` reseeds
+    /// `inspector_props` with a fresh default `audio_fx` (empty
+    /// `preset_names`) on selection change, so a change of
+    /// [`Self::inspector_seeded_for`] also owes a refresh at the host.
+    inspector_audio_presets_seeded_for: Option<(usize, usize, String)>,
     /// Selection the current `inspector_props` were built from.
     inspector_synced_to: Option<usize>,
     /// Identity `(track, mirror_index, id_key)` the current
@@ -3076,6 +3089,10 @@ impl NativeEditorApp {
             selected_clip: None,
             inspector_props: None,
             inspector_open: true,
+            // T2391: `prev=false` makes the first editor frame a
+            // just-opened edge (see `inspector_just_opened`).
+            inspector_open_prev: false,
+            inspector_audio_presets_seeded_for: None,
             inspector_synced_to: None,
             inspector_seeded_for: None,
             settings_open: false,
@@ -8997,7 +9014,52 @@ impl NativeEditorApp {
             self.status_line = format!("Export failed: {error}");
             return;
         }
-        let plan = crate::export_queue::NativeExportPlan::from(tuple);
+        let mut plan = crate::export_queue::NativeExportPlan::from(tuple);
+        // Stage 'sei' schedule (T2382 follow-up to T2330): when the
+        // dialog settings ask for CEA-608 SEI embed, build the
+        // per-frame schedule from the typed project's subtitles --
+        // the extractor's exact cue derivation in
+        // `export::run_native_export_with_options`
+        // (`timeline.subtitles` -> `CaptionCueView::from_model` ->
+        // `caption_frame_schedule` at `settings.fps`) -- and attach
+        // it to the plan before enqueue. A builder error or an
+        // empty schedule (nothing to embed) fails exactly like the
+        // settings gate above: dialog result + status line, nothing
+        // enqueued or spawned.
+        if self.export_dialog.settings.sei_embed {
+            let cues: Vec<crate::captions::CaptionCueView> = self
+                .project_file
+                .as_ref()
+                .map(|f| {
+                    f.project
+                        .timeline
+                        .subtitles
+                        .iter()
+                        .map(crate::captions::CaptionCueView::from_model)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let schedule = crate::captions::caption_frame_schedule(
+                &cues,
+                self.export_dialog.settings.fps,
+            );
+            let schedule = match schedule {
+                Ok(schedule) if !schedule.is_empty() => schedule,
+                Ok(_) => {
+                    let error =
+                        "The caption track has no CEA-608 data to embed.".to_string();
+                    self.export_dialog.result = Some(Err(error.clone()));
+                    self.status_line = format!("Export failed: {error}");
+                    return;
+                }
+                Err(error) => {
+                    self.export_dialog.result = Some(Err(error.clone()));
+                    self.status_line = format!("Export failed: {error}");
+                    return;
+                }
+            };
+            plan = plan.with_sei_schedule(Some(schedule));
+        }
         // §9 start-status counts, computed before `plan` moves into
         // the worker call: "{n} clips{, with audio} — native
         // timeline export". The ", captions burned in" clause never
@@ -9485,7 +9547,46 @@ impl NativeEditorApp {
                 return;
             }
         };
-        let plan = crate::export_queue::NativeExportPlan::from(tuple);
+        let mut plan = crate::export_queue::NativeExportPlan::from(tuple);
+        // Stage 'sei' schedule (T2382 follow-up to T2330), as in
+        // `start_native_export`: when the queued job's settings ask
+        // for CEA-608 SEI embed, build the schedule from the typed
+        // project's subtitles at the job's fps and attach it to the
+        // plan. A builder error or an empty schedule leaves the job
+        // `Queued` (never claimed) under the needs-re-export status
+        // line, exactly like the settings/extractor no-starts above.
+        if next_settings.sei_embed {
+            let cues: Vec<crate::captions::CaptionCueView> = self
+                .project_file
+                .as_ref()
+                .map(|f| {
+                    f.project
+                        .timeline
+                        .subtitles
+                        .iter()
+                        .map(crate::captions::CaptionCueView::from_model)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let schedule =
+                crate::captions::caption_frame_schedule(&cues, next_settings.fps);
+            let schedule = match schedule {
+                Ok(schedule) if !schedule.is_empty() => schedule,
+                Ok(_) => {
+                    self.status_line = format!(
+                        "Queued export {next_id} needs re-export: \
+                         The caption track has no CEA-608 data to embed."
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.status_line =
+                        format!("Queued export {next_id} needs re-export: {error}");
+                    return;
+                }
+            };
+            plan = plan.with_sei_schedule(Some(schedule));
+        }
         let clip_scope = if plan.audio_clips.is_empty() {
             format!("{} clips", plan.video_clips.len())
         } else {
@@ -13154,7 +13255,28 @@ impl NativeEditorApp {
         // (`inspector_panel`, id unchanged), so gating visibility
         // is simply not calling it while `inspector_open` is off;
         // `reconcile_inspector` above still syncs the props.
+        // T2391: refresh the hosted audio rack's cached preset list
+        // (`props.audio_fx.preset_names`, rendered by the inspector's
+        // Audio effects section via `render_audio_rack_panel`) once
+        // per inspector (re)opening — and once per inspector reseed,
+        // which replaces `audio_fx` with a fresh default — never per
+        // frame: `refresh_presets` reads the rack-presets file
+        // (`list_rack_presets`). The prev-open snapshot advances every
+        // frame (even while closed) so the edge stays a rising edge.
+        // Runs BEFORE the `inspector_before` snapshot below so the
+        // refresh itself is not diffed as a user edit. Save/delete/
+        // apply from the panel refresh the cache themselves (T2361).
+        let just_opened = inspector_just_opened(self.inspector_open_prev, self.inspector_open);
+        self.inspector_open_prev = self.inspector_open;
         if self.inspector_open {
+            if just_opened
+                || self.inspector_seeded_for != self.inspector_audio_presets_seeded_for
+            {
+                if let Some(props) = &mut self.inspector_props {
+                    props.audio_fx.refresh_presets();
+                }
+                self.inspector_audio_presets_seeded_for = self.inspector_seeded_for.clone();
+            }
             let inspector_before = self.inspector_props.clone();
             inspector::render_inspector_panel(ctx, &mut self.inspector_props);
             if inspector_before != self.inspector_props {
@@ -14315,6 +14437,19 @@ impl NativeEditorApp {
 /// owed until it really goes out). Pure; no I/O.
 fn surface_resize_needed(first_frame_done: bool, was_max: bool, now_max: bool) -> bool {
     !first_frame_done || (was_max && !now_max)
+}
+
+/// Whether the docked inspector was just (re)opened this frame
+/// (T2391): `prev_open == false && now_open == true` — the rail's
+/// Inspector toggle in `editor_ui` flips `inspector_open` earlier in
+/// the same frame as the inspector host. Only this rising edge (plus
+/// an inspector reseed, checked at the host) refreshes the hosted
+/// audio rack's cached preset list: `AudioRackPanelState::refresh_presets`
+/// reads the rack-presets file, so calling it while open would be
+/// per-frame file IO. Staying open, staying closed, and closing owe
+/// nothing. Pure; no I/O.
+fn inspector_just_opened(prev_open: bool, now_open: bool) -> bool {
+    !prev_open && now_open
 }
 
 /// First step of the T2319 two-frame size nudge (points): the current
@@ -16833,6 +16968,10 @@ mod tests {
         // closed — the rail only flips these same `*_open` flags.
         assert!(app.pool_open);
         assert!(app.inspector_open);
+        // T2391: prev-open starts false (first editor frame is a
+        // just-opened edge) and no seeded identity has been refreshed.
+        assert!(!app.inspector_open_prev);
+        assert_eq!(app.inspector_audio_presets_seeded_for, None);
         assert!(!app.keyframes_open);
         assert!(app.keyframes_panel.is_empty());
         assert!(!app.mixer_open);
@@ -21383,6 +21522,167 @@ mod tests {
     }
 
     #[test]
+    fn start_native_export_sei_embed_with_subtitles_claims_native_job() {
+        // T2382 (T2330 queue-path follow-up): `sei_embed` on at a
+        // supported rate with a typed-project subtitle builds a
+        // non-empty CEA-608 schedule from the typed subtitles and
+        // attaches it to the plan (`with_sei_schedule`) before the
+        // enqueue -- the sei gate returns before enqueueing on a
+        // builder error or an empty schedule, so a claimed job is
+        // only reachable past a non-empty schedule. (The plan is
+        // consumed by the worker thread; as in the effects tests
+        // above, the claimed job/runner/handle are the observable
+        // pattern.) The fixture schedule itself is asserted
+        // non-empty directly, mirroring the extractor derivation.
+        let (mut app, queue_dir) = native_start_effects_app("sei", Vec::new());
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model());
+        app.export_dialog.settings.sei_embed = true;
+        app.export_dialog.settings.fps = 29.97;
+        let cues: Vec<crate::captions::CaptionCueView> = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .iter()
+            .map(crate::captions::CaptionCueView::from_model)
+            .collect();
+        assert!(
+            !crate::captions::caption_frame_schedule(&cues, 29.97)
+                .expect("fixture schedule builds")
+                .is_empty(),
+            "fixture subtitle yields a non-empty SEI schedule"
+        );
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("sei native job claimed");
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "single enqueue on the sei path");
+            let job = queue.get(job_id).expect("sei job in queue");
+            assert!(job.settings.sei_embed, "queued job carries the sei intent");
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_sei_embed_at_25fps_gates_before_enqueue() {
+        // T2382: `sei_embed` on at 25 fps fails through the
+        // settings-gate pattern (dialog result + status line) with
+        // the schedule builder's verbatim rate error, and enqueues
+        // / claims nothing.
+        let (mut app, queue_dir) = native_start_effects_app("sei-25", Vec::new());
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model());
+        app.export_dialog.settings.sei_embed = true;
+        app.export_dialog.settings.fps = 25.0;
+
+        app.start_export();
+
+        let expected = "CEA-608 in the video stream supports 29.97 and 30 fps \
+                        (SCC timing); this project is 25 fps.";
+        assert_eq!(app.export_job_id, None, "no job claimed on the sei gate");
+        assert!(app.export_handle.is_none());
+        assert!(app.export_runner.is_none());
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert_eq!(message, expected),
+            other => panic!("expected sei gate dialog failure, got {other:?}"),
+        }
+        assert_eq!(app.status_line, format!("Export failed: {expected}"));
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 0, "sei gate enqueues nothing");
+        }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_sei_embed_without_subtitles_gates_before_enqueue() {
+        // T2382: `sei_embed` on at a supported rate but with no
+        // typed-project subtitles: an empty schedule is a named
+        // gate failure (never a silent uncaptioned export), again
+        // through the settings-gate pattern with nothing enqueued.
+        let (mut app, queue_dir) = native_start_effects_app("sei-empty", Vec::new());
+        app.export_dialog.settings.sei_embed = true;
+        app.export_dialog.settings.fps = 29.97;
+
+        app.start_export();
+
+        let expected = "The caption track has no CEA-608 data to embed.";
+        assert_eq!(app.export_job_id, None, "no job claimed on the sei gate");
+        assert!(app.export_handle.is_none());
+        assert!(app.export_runner.is_none());
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert_eq!(message, expected),
+            other => panic!("expected sei gate dialog failure, got {other:?}"),
+        }
+        assert_eq!(app.status_line, format!("Export failed: {expected}"));
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 0, "sei gate enqueues nothing");
+        }
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_sei_embed_off_leaves_schedule_dormant() {
+        // T2382 dormant default: with `sei_embed` off the schedule
+        // is never built (`From(tuple)` yields `None`), so even an
+        // SEI-unsupported 25 fps claims the native job exactly as
+        // before this wiring -- the gate above cannot fire.
+        let (mut app, queue_dir) = native_start_effects_app("sei-off", Vec::new());
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model());
+        app.export_dialog.settings.sei_embed = false;
+        app.export_dialog.settings.fps = 25.0;
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("dormant sei native job claimed");
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(queue.len(), 1, "single enqueue with sei dormant");
+            let job = queue.get(job_id).expect("dormant sei job in queue");
+            assert!(!job.settings.sei_embed, "queued job carries no sei intent");
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
     fn start_export_with_dialog_range_uses_ranged_extractor() {
         // T1765 range threading (T1723): with either dialog bound set,
         // `start_export` materializes `effective_range` over the app
@@ -21704,6 +22004,77 @@ mod tests {
             queue.get(second_id).expect("second job").state,
             crate::export_queue::JobState::Queued,
             "extract-failed queued job left queued"
+        );
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn poll_export_job_drain_sei_embed_at_25fps_leaves_job_queued() {
+        // T2382 drain gate: a queued job whose own settings ask for
+        // SEI embed at an unsupported 25 fps is NOT claimed on
+        // drain -- it stays `Queued` under the needs-re-export
+        // status line carrying the builder's verbatim rate error,
+        // exactly like the settings/extractor no-starts. The typed
+        // project is eligible (one bogus-source clip, as in the
+        // drain test above) so extraction succeeds and the sei
+        // gate is the failure that fires.
+        let (mut app, queue_dir, _first_id, second_id) = drain_test_app("sei-gate", true);
+        {
+            let mut queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let second = queue
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == second_id)
+                .expect("second job enqueued");
+            second.settings.sei_embed = true;
+            second.settings.fps = 25.0;
+        }
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let pool_item =
+                media_pool::MediaItem::new("openreel-t2382-no-such-source.mp4");
+            let mut media_item =
+                model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+            media_item.metadata.has_audio = Some(false);
+            file.project.media_library.items.push(media_item);
+            file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+                "clip-1".to_string(),
+                "media-1".to_string(),
+                "track-1".to_string(),
+                "clip one".to_string(),
+                0.0,
+                4.0,
+            ));
+            file.project.timeline.subtitles.push(
+                crate::captions::CaptionCueView::new(1.0, 3.0, "Hello", None).to_model(),
+            );
+        }
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            app.poll_export_job(&ctx);
+            if app.status_line.contains("needs re-export") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.status_line.contains(&format!("Queued export {second_id} needs re-export: CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is 25 fps.")),
+            "sei gate named on the queued job: {}",
+            app.status_line
+        );
+        assert_eq!(app.export_job_id, None, "sei-gated job never claimed");
+        let queue = app
+            .export_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            queue.get(second_id).expect("second job").state,
+            crate::export_queue::JobState::Queued,
+            "sei-gated queued job left queued, never orphan-claimed"
         );
         drop(queue);
         let _ = std::fs::remove_dir_all(&queue_dir);
@@ -24259,6 +24630,27 @@ mod tests {
         );
         assert!(app.coach_started, "tour starts on the editor screen");
         assert_eq!(app.active_coach, Some(0));
+    }
+
+    #[test]
+    fn inspector_just_opened_table() {
+        // (prev_open, now_open, expected): only the rising edge —
+        // closed -> open, which is also the `blank` startup state
+        // (`inspector_open=true`, `inspector_open_prev=false`) —
+        // owes the audio-rack preset refresh at the inspector host.
+        let cases = [
+            (false, true, true),
+            (true, true, false),
+            (true, false, false),
+            (false, false, false),
+        ];
+        for (prev_open, now_open, expected) in cases {
+            assert_eq!(
+                inspector_just_opened(prev_open, now_open),
+                expected,
+                "prev_open={prev_open} now_open={now_open}"
+            );
+        }
     }
 
     #[test]

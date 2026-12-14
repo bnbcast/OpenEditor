@@ -695,9 +695,10 @@ fn sanitize_dimension_json(value: &Value, field: &str) -> Result<u32, String> {
     ))
 }
 
-/// Serialize `settings` to a flat JSON object with exactly the seven
+/// Serialize `settings` to a flat JSON object with exactly the eight
 /// [`ExportSettings`] field names (`output_path`, `width`, `height`,
-/// `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps`, `format`).
+/// `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps`, `format`,
+/// `sei_embed`).
 ///
 /// Values are sanitized with the same rules
 /// [`settings_from_json_value`] applies on the way back in (dimensions
@@ -719,6 +720,7 @@ pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
         "video_bitrate_kbps": sanitize_video_bitrate_kbps(settings.video_bitrate_kbps),
         "audio_bitrate_kbps": sanitize_audio_bitrate_kbps(settings.audio_bitrate_kbps),
         "format": settings.format.as_str(),
+        "sei_embed": settings.sei_embed,
     })
 }
 
@@ -739,6 +741,8 @@ pub fn settings_to_json_value(settings: &ExportSettings) -> Value {
 /// `1..=MAX_VIDEO_BITRATE_KBPS`, and audio bitrate to
 /// `0..=MAX_AUDIO_BITRATE_KBPS` (`0` keeps its ffmpeg-default meaning).
 /// `output_path` must be a string and is otherwise kept verbatim.
+/// `sei_embed` must be a boolean when present; a missing field keeps
+/// the [`ExportSettings::default`] `false`.
 ///
 /// `format` must name a supported container. [`ExportFormat`] exposes
 /// `as_str()` but no parse/`from_str` in `export.rs`, so the match is
@@ -793,6 +797,12 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
                 "\"format\" is unsupported ({format:?}); only \"mp4\" and \"mkv\" are supported"
             ));
         }
+    }
+    if let Some(sei_embed) = map.get("sei_embed") {
+        let Some(sei_embed) = sei_embed.as_bool() else {
+            return Err("\"sei_embed\" must be a boolean".to_string());
+        };
+        settings.sei_embed = sei_embed;
     }
 
     Ok(settings)
@@ -983,7 +993,7 @@ fn write_named_presets_map_atomically(
 /// `name` is trimmed: a blank (empty or whitespace-only) name is an
 /// `Err` and nothing is written, and the trimmed name is the stored
 /// key. Only the settings are stored, via the existing
-/// [`ExportDialogState::snapshot_settings_json`] (the seven
+/// [`ExportDialogState::snapshot_settings_json`] (the eight
 /// [`ExportSettings`] fields, sanitized as there): the dialog-only
 /// burn-in/loudnorm toggles, range fields and source dimensions are
 /// deliberately *not* persisted, exactly as in a plain settings
@@ -2126,6 +2136,7 @@ impl ExportDialogState {
         let mut format = self.settings.format;
         let mut burn_in_captions = self.burn_in_captions;
         let mut loudnorm = self.loudnorm;
+        let mut sei_embed = self.settings.sei_embed;
         ui.horizontal(|ui| {
             ui.label("Format:");
             for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
@@ -2147,10 +2158,21 @@ impl ExportDialogState {
             // doc on `loudnorm`): a headless/no-click render leaves
             // the choice untouched.
             ui.checkbox(&mut loudnorm, "Loudness normalize");
+            // CEA-608 SEI embed toggle next to loudnorm, editing a
+            // settings-local copy exactly like the toggles above:
+            // unlike burn-in/loudnorm this is an `ExportSettings`
+            // field, so it persists in settings snapshots/presets
+            // and the app attaches the schedule it gates at export
+            // start. A headless/no-click render leaves it untouched.
+            ui.checkbox(&mut sei_embed, "Embed CEA-608 captions (SEI)")
+                .on_hover_text(
+                    "Embeds caption SEI into MP4 at export; requires 29.97/30 fps H.264",
+                );
         });
         self.settings.format = format;
         self.burn_in_captions = burn_in_captions;
         self.loudnorm = loudnorm;
+        self.settings.sei_embed = sei_embed;
         if self.burn_in_captions {
             ui.label(
                 "Caption burn-in is not applied yet \
@@ -2161,6 +2183,11 @@ impl ExportDialogState {
             ui.label(
                 "Measured two-pass loudness when audio is present; \
                  ignored without audio",
+            );
+        }
+        if self.settings.sei_embed {
+            ui.label(
+                "Embeds caption SEI into MP4 at export; requires 29.97/30 fps H.264",
             );
         }
 
@@ -3302,6 +3329,7 @@ mod tests {
         settings.video_bitrate_kbps = 8000;
         // 0 is a real value (AAC default), not a missing field.
         settings.audio_bitrate_kbps = 0;
+        settings.sei_embed = true;
 
         let value = settings_to_json_value(&settings);
         assert_eq!(
@@ -3314,6 +3342,7 @@ mod tests {
                 "video_bitrate_kbps": 8000,
                 "audio_bitrate_kbps": 0,
                 "format": "mp4",
+                "sei_embed": true,
             })
         );
         assert_eq!(
@@ -3353,6 +3382,34 @@ mod tests {
                 .expect("mkv (any case) must parse");
             assert_eq!(parsed.format, ExportFormat::Mkv, "{spelling:?}");
         }
+    }
+
+    #[test]
+    fn settings_json_roundtrips_sei_embed_true_and_defaults_missing() {
+        // `sei_embed` rides the snapshot like every other settings
+        // field: `true` round-trips, and a snapshot written before
+        // the field existed (missing key) restores as the default
+        // `false` rather than failing.
+        let mut settings = ExportSettings::new("final.mp4");
+        settings.sei_embed = true;
+        let value = settings_to_json_value(&settings);
+        assert_eq!(value["sei_embed"], serde_json::json!(true));
+        assert_eq!(
+            settings_from_json_value(&value).expect("sei snapshot must parse"),
+            settings
+        );
+        assert!(
+            !settings_from_json_value(&serde_json::json!({}))
+                .expect("empty object must parse")
+                .sei_embed,
+            "missing sei_embed restores as false (the default)"
+        );
+        assert!(
+            !settings_to_json_value(&ExportSettings::default())["sei_embed"]
+                .as_bool()
+                .expect("default sei_embed is a boolean"),
+            "the default snapshot writes sei_embed: false"
+        );
     }
 
     #[test]
@@ -3400,6 +3457,8 @@ mod tests {
                 "audio_bitrate_kbps",
             ),
             (serde_json::json!({ "format": 1 }), "format"),
+            (serde_json::json!({ "sei_embed": "true" }), "sei_embed"),
+            (serde_json::json!({ "sei_embed": 1 }), "sei_embed"),
             // Present-but-null is a wrong type, not a missing field.
             (serde_json::json!({ "width": null }), "width"),
         ] {
@@ -3514,9 +3573,9 @@ mod tests {
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
         // Run state and the dialog-only burn-in/loudnorm toggles,
         // range fields, HDR choices and source dimensions are not
-        // persisted: exactly the seven settings fields.
+        // persisted: exactly the eight settings fields.
         let object = snapshot.as_object().expect("snapshot is an object");
-        assert_eq!(object.len(), 7);
+        assert_eq!(object.len(), 8);
         for run_field in [
             "started",
             "progress",
@@ -4853,7 +4912,7 @@ mod tests {
             vec!["archive".to_string(), "web".to_string()]
         );
 
-        // On disk each entry is exactly the seven settings fields of
+        // On disk each entry is exactly the eight settings fields of
         // the snapshot (no dialog-only toggles/range leaked in).
         let text = std::fs::read_to_string(&path).expect("presets file reads back");
         let value: Value = serde_json::from_str(&text).expect("presets file is JSON");
@@ -4861,7 +4920,7 @@ mod tests {
         assert_eq!(map.len(), 2);
         for name in ["web", "archive"] {
             let entry = map[name].as_object().expect("preset entry is an object");
-            assert_eq!(entry.len(), 7, "{name} entry must hold settings only");
+            assert_eq!(entry.len(), 8, "{name} entry must hold settings only");
             for dialog_only in ["burn_in_captions", "loudnorm", "range_in_sec", "source_dimensions"] {
                 assert!(!entry.contains_key(dialog_only), "{dialog_only} leaked");
             }
@@ -5223,10 +5282,10 @@ mod tests {
 
         // The preset fields are dialog UI state over the separate
         // named-presets file: a settings snapshot holds exactly the
-        // seven settings fields and none of them.
+        // eight settings fields and none of them.
         let snapshot = state.snapshot_settings_json();
         let object = snapshot.as_object().expect("snapshot is an object");
-        assert_eq!(object.len(), 7);
+        assert_eq!(object.len(), 8);
         for field in [
             "preset_names",
             "preset_name_draft",
