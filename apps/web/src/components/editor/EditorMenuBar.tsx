@@ -48,6 +48,7 @@ import { runEnhanceSpeechCommand } from "../../services/enhance-speech";
 import { canResetClipTransform, resetClipTransform } from "../../services/reset-clip-transform";
 import { useT } from "@openreel/i18n/react";
 import { isNativeMobile } from "../../native/capacitor-bridge";
+import { usePhoneEditor } from "../../hooks/usePhoneEditor";
 
 // Reset Transform enablement is a boolean derived from the selection and the project. Reading it
 // as a snapshot keeps the menu bar out of the render that a timeline click triggers: it re-renders
@@ -85,6 +86,11 @@ export function EditorMenuBar({
 }) {
   const { navigate } = useRouter();
   const t = useT();
+  const phone = usePhoneEditor();
+  // TourHost renders null on the phone editor and in the native shell, so
+  // tour items here would dead-end there (same gate as MobileProjectHome's
+  // showTourButton). Keep them on desktop.
+  const showTours = !phone && !isNativeMobile();
   const includeMarkers = useInterchangeExportPickerStore((s) => s.includeMarkers);
   const [compactPath, setCompactPath] = useState<string[]>([]);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -396,8 +402,10 @@ export function EditorMenuBar({
         action: command("view.showShortcuts"),
         shortcut: "?",
       },
-      { label: t("Editor tour"), action: launchEditorTour },
-      { label: t("Animation & effects tour"), action: launchMoGraphTour },
+      ...(showTours ? [
+        { label: t("Editor tour"), action: launchEditorTour },
+        { label: t("Animation & effects tour"), action: launchMoGraphTour },
+      ] : []),
       // The lessons sheet is hosted by the desktop shell only; the web build has no host for it.
       ...(window.openreel?.platform === "desktop"
         ? [{ label: t("Learn OpenReel…"), action: () => useOnboardingStore.getState().showSheet("lessons") }]
