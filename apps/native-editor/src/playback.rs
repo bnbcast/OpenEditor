@@ -1416,6 +1416,23 @@ impl FramePump {
             .is_some_and(|handle| !handle.is_finished())
     }
 
+    /// Alias for [`is_alive`](FramePump::is_alive), with exactly its
+    /// semantics: `true` while the supervisor thread is still running
+    /// (i.e. ffmpeg has not exited and the pump has not been stopped),
+    /// `false` once it has finished or no supervisor handle is held.
+    /// This is the same supervisor-liveness proxy as `is_alive` — the
+    /// supervisor handle's finished state — **not** thread-join state:
+    /// it does not join or reap the supervisor thread, and it does not
+    /// inspect the reader thread, the frame channel, or the ffmpeg
+    /// child directly (the child is owned by the supervisor). See
+    /// [`is_alive`](FramePump::is_alive) for the full contract,
+    /// including that queued frames remain drainable via
+    /// [`poll_latest`](FramePump::poll_latest) after it flips to
+    /// `false`.
+    pub fn is_running(&self) -> bool {
+        self.is_alive()
+    }
+
     /// Shared last-emitted-frame stamp, if a frame has been
     /// emitted yet (updated by the reader thread on every
     /// successful send — see `PumpCounters::record_emitted`).

@@ -567,6 +567,32 @@ pub fn transport_timecode_label(state: &TransportState) -> String {
     transport_timecode_label_for(state.playhead_sec, state.duration_sec)
 }
 
+/// Duration-only transport timecode label (T2143): the duration alone,
+/// rendered by [`format_transport_timecode`] (`mm:ss.s`) — e.g. `65.5`
+/// renders `"01:05.5"`. No playhead is consulted or clamped, so a UI
+/// total-duration readout can reuse this without the `"{cur} / {dur}"`
+/// pair from [`transport_timecode_label_for`].
+///
+/// Sanitization reuses [`sanitize_duration`] without mutating the
+/// input: a non-finite, negative, or zero duration is `0.0` (i.e.
+/// unknown), rendering as `"00:00.0"`. Formatting itself is delegated
+/// to [`format_transport_timecode`], not duplicated here.
+pub fn transport_duration_label_for(duration_sec: f64) -> String {
+    format_transport_timecode(sanitize_duration(duration_sec))
+}
+
+/// Duration-only transport timecode label for a [`TransportState`]
+/// (T2143): [`transport_duration_label_for`] applied to the stored
+/// `duration_sec` field, i.e.
+/// `format_transport_timecode(sanitize_duration(state.duration_sec))`
+/// (sanitized there via [`sanitize_duration`]; direct field writes of
+/// invalid values therefore still render sanely, and the state is
+/// not mutated — it takes `&TransportState`). A default/zero-duration
+/// state renders `"00:00.0"`.
+pub fn transport_duration_label(state: &TransportState) -> String {
+    transport_duration_label_for(state.duration_sec)
+}
+
 /// UI-ready snapshot of the effective loop range (T1064): the
 /// *effective* endpoints (see
 /// [`TransportState::effective_loop_range`], so an out point past a
@@ -3349,6 +3375,58 @@ mod tests {
         t.playhead_sec = 999.0;
         t.duration_sec = 60.0;
         assert_eq!(transport_timecode_label(&t), "01:00.0 / 01:00.0");
+    }
+
+    #[test]
+    fn transport_duration_label_strings_t2143() {
+        // Duration-only label from format_transport_timecode (mm:ss.s),
+        // sanitized via sanitize_duration; no playhead is consulted.
+        let cases: [(f64, &str); 7] = [
+            (0.0, "00:00.0"),
+            (65.5, "01:05.5"),
+            (34.5, "00:34.5"),
+            // Invalid durations sanitize to unknown (0.0).
+            (-5.0, "00:00.0"),
+            (f64::NAN, "00:00.0"),
+            (f64::INFINITY, "00:00.0"),
+            (f64::NEG_INFINITY, "00:00.0"),
+        ];
+        for (duration_sec, expected) in cases {
+            assert_eq!(
+                transport_duration_label_for(duration_sec),
+                expected,
+                "duration {duration_sec}"
+            );
+        }
+
+        // State delegate: exactly transport_duration_label_for over the
+        // stored duration_sec field.
+        let t = TransportState::new(65.5, 30.0);
+        assert_eq!(transport_duration_label(&t), "01:05.5");
+        assert_eq!(
+            transport_duration_label(&t),
+            transport_duration_label_for(t.duration_sec)
+        );
+        // Default / zero-duration states.
+        assert_eq!(
+            transport_duration_label(&TransportState::default()),
+            "00:00.0"
+        );
+        assert_eq!(
+            transport_duration_label(&TransportState::new(0.0, 30.0)),
+            "00:00.0"
+        );
+        // Direct field writes of invalid values sanitize on read and
+        // are not written back (the label takes &TransportState).
+        let mut t = TransportState::new(65.5, 30.0);
+        t.duration_sec = -5.0;
+        assert_eq!(transport_duration_label(&t), "00:00.0");
+        assert_eq!(t.duration_sec, -5.0, "state left unmutated");
+        t.duration_sec = f64::NAN;
+        assert_eq!(transport_duration_label(&t), "00:00.0");
+        assert!(t.duration_sec.is_nan(), "state left unmutated");
+        t.duration_sec = 65.5;
+        assert_eq!(transport_duration_label(&t), "01:05.5");
     }
 
     // --- loop status label + toolbar row (T1213) ---------------------------

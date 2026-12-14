@@ -810,6 +810,21 @@ pub fn template_has_text_slots(spec: &TemplateSpec) -> bool {
     !spec.text_slots.is_empty()
 }
 
+/// Total number of slots of `spec`: its text/copy slots
+/// (`spec.text_slots.len()`, see [`template_text_slot_count`]) plus
+/// its media placeholder slots. `TemplateSpec` has no stored media
+/// slice: the media count is derived by
+/// [`TemplateSpec::media_placeholder_count`] as
+/// `placeholder_count - text_slots.len()`, saturating at 0. For the
+/// nine built-ins this therefore equals `placeholder_count` (e.g.
+/// the slideshow: 1 caption + 5 photos = 6); for a custom spec whose
+/// copy slots outnumber `placeholder_count` it is just
+/// `text_slots.len()`. Unlike [`template_clip_count`], blank text
+/// slots still count here.
+pub fn template_slot_count(spec: &TemplateSpec) -> usize {
+    spec.text_slots.len() + spec.media_placeholder_count()
+}
+
 /// Placeholder ids of `spec`'s text/copy slots, in slot order: each
 /// [`TemplateTextSlot::placeholder_id`] in `spec.text_slots` order.
 /// Media placeholder slots have no ids on the spec, so e.g. the

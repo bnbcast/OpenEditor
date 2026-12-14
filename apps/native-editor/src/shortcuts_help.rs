@@ -93,6 +93,11 @@
 //! [`shortcut_chords_for_action`] returns the chord labels whose
 //! action description contains a given substring.
 //!
+//! Shortcut count (T2141): [`shortcut_count`] returns the number of
+//! rows in [`SHORTCUTS`], and [`shortcut_count_for`] returns the
+//! number of rows in any [`ShortcutEntryType`] slice (so
+//! `shortcut_count_for(SHORTCUTS) == shortcut_count()`).
+//!
 //! Guided tour (Migration 3.12.5, partial): [`HELP_TOUR_STEPS`] and
 //! [`HelpTourState`] are the pure tour catalog/state (navigation
 //! clamps at both ends; [`HelpTourState::finish`] records the current
@@ -363,6 +368,31 @@ pub fn shortcut_chords_for_action(
         .filter(|(_, action)| action.to_lowercase().contains(&needle))
         .map(|(key, _)| *key)
         .collect()
+}
+
+/// Number of rows in the [`SHORTCUTS`] catalog (T2141).
+///
+/// This is exactly `SHORTCUTS.len()` — the count of `(chord, action)`
+/// rows the help window displays — exposed as a named helper so
+/// callers need not reach for the static directly. The catalog is
+/// non-empty by construction (asserted in the tests), so the result
+/// is always greater than zero for the shipped catalog.
+pub fn shortcut_count() -> usize {
+    SHORTCUTS.len()
+}
+
+/// Number of rows in `entries` (T2141): exactly `entries.len()`.
+///
+/// `entries` uses the [`ShortcutEntryType`] alias (T1800) — the
+/// `(chord label, action description)` tuple [`SHORTCUTS`] already
+/// uses — so `shortcut_count_for(SHORTCUTS)` is
+/// [`shortcut_count`]() and any synthetic catalog can be counted the
+/// same way. This counts rows as given: every entry counts once,
+/// including duplicates (unlike [`find_shortcut_conflicts`], which
+/// groups by chord), and an empty slice counts as zero. No
+/// filtering or normalization is applied.
+pub fn shortcut_count_for(entries: &[ShortcutEntryType]) -> usize {
+    entries.len()
 }
 
 /// Whether a key press should open this help window (T793, D7): plain

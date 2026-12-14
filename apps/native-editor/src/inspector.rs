@@ -100,6 +100,14 @@
 //! in this file still relies on egui's automatic ids, so adopting
 //! these anchors later does not change today's header behaviour.
 //!
+//! Section tabs (T2106, pure data only):
+//! [`INSPECTOR_SECTION_TITLES`] lists, verbatim and in render order,
+//! the section titles [`render_inspector`] renders, and
+//! [`inspector_section_tab`] / [`inspector_section_count`] map a
+//! title to its index / count those titles. No tab UI is rendered
+//! yet — the inspector is still the single scroll column in
+//! [`render_inspector`]; drawing tabs from this data is a follow-up.
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -2668,6 +2676,76 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
         "inspector.section.{}",
         inspector_section_slug(title)
     ))
+}
+
+/// Titles of the sections [`render_inspector`] renders, verbatim and
+/// in render order (T2106): the tab order a future tabbed inspector
+/// would use.
+///
+/// Derived by reading `render_inspector` top to bottom, following
+/// the section helpers it calls:
+///
+/// 1. `"Timing"` — every kind.
+/// 2. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
+/// 3. `"Linked"` — only when the view carries a linked-group
+///    snapshot (via `show_linked_group`).
+/// 4. `"Nested sequence"` — only when the view carries a nested-
+///    sequence snapshot (via `show_nested_sequence`).
+/// 5. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+///    via [`render_inspector_section_isolated`]; the standalone
+///    [`render_stabilization_section`] uses the same title.
+/// 6. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 7. `"Audio effects"` — audio-carrying kinds, via
+///    [`render_audio_effects_section`].
+/// 8. `"Text"` — text clips only ([`ClipKind::is_text`]).
+///
+/// Not sections, so excluded: the top-level `"Inspector"` heading
+/// and the `"Name"`/`"Kind:"` rows above Timing, and the standalone
+/// `"Speed"` section ([`render_speed_ramp_section_with_keys`]),
+/// which `render_inspector` does not call. Conditional sections
+/// keep their existing `render_inspector` gating; a given clip
+/// renders only the subset in rows 1–8 that its kind/snapshots
+/// qualify for, in this relative order.
+///
+/// Pure data only (T2106): nothing renders tabs from this list yet —
+/// the inspector remains the single scroll column in
+/// [`render_inspector`]; tab UI is a follow-up.
+pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
+    "Timing",
+    "Transform",
+    "Linked",
+    "Nested sequence",
+    "Stabilization",
+    "Audio",
+    "Audio effects",
+    "Text",
+];
+
+/// Index (tab) of an inspector section title in
+/// [`INSPECTOR_SECTION_TITLES`] (T2106): the exact-match `position`
+/// of `title` in the const, so `INSPECTOR_SECTION_TITLES[
+/// inspector_section_tab(title)] == title` for every listed title.
+///
+/// Matching is exact — no trimming, case folding, or slug
+/// normalisation (contrast [`inspector_section_slug`]), so
+/// `"timing"` or `" Timing"` do not match `"Timing"`. Unknown
+/// titles (including `""` and titles of non-`render_inspector`
+/// sections such as `"Speed"`) fall back to `0` — the first tab,
+/// `"Timing"` — rather than clamping to a sentinel, so callers
+/// needing to tell "unknown" apart from `"Timing"` must check
+/// membership in [`INSPECTOR_SECTION_TITLES`] themselves.
+pub fn inspector_section_tab(title: &str) -> usize {
+    INSPECTOR_SECTION_TITLES
+        .iter()
+        .position(|&known| known == title)
+        .unwrap_or(0)
+}
+
+/// Number of inspector section titles (tabs) in
+/// [`INSPECTOR_SECTION_TITLES`] (T2106): its `len()`, exposed so tab
+/// UI / callers need not spell out the slice length.
+pub fn inspector_section_count() -> usize {
+    INSPECTOR_SECTION_TITLES.len()
 }
 
 /// Panic-message extraction for [`render_inspector_section_isolated`]:
@@ -6621,6 +6699,116 @@ mod tests {
             inspector_section_id("Audio"),
             inspector_section_id("Audio effects")
         );
+    }
+
+    // --- section tabs (T2106) ---
+
+    #[test]
+    fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
+        // Exact titles, verbatim and in `render_inspector` render
+        // order (Timing / Transform / Linked / Nested sequence /
+        // Stabilization / Audio / Audio effects / Text).
+        assert_eq!(
+            INSPECTOR_SECTION_TITLES,
+            &[
+                "Timing",
+                "Transform",
+                "Linked",
+                "Nested sequence",
+                "Stabilization",
+                "Audio",
+                "Audio effects",
+                "Text",
+            ]
+        );
+        assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
+        assert_eq!(inspector_section_count(), 8);
+
+        // Every listed title maps to its own index, round-tripping
+        // through the const.
+        for (index, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
+            assert_eq!(inspector_section_tab(title), index, "title = {title:?}");
+            assert_eq!(INSPECTOR_SECTION_TITLES[index], *title);
+        }
+        // Specific known mappings read from `render_inspector`.
+        assert_eq!(inspector_section_tab("Timing"), 0);
+        assert_eq!(inspector_section_tab("Transform"), 1);
+        assert_eq!(inspector_section_tab("Linked"), 2);
+        assert_eq!(inspector_section_tab("Nested sequence"), 3);
+        assert_eq!(inspector_section_tab("Stabilization"), 4);
+        assert_eq!(inspector_section_tab("Audio"), 5);
+        assert_eq!(inspector_section_tab("Audio effects"), 6);
+        assert_eq!(inspector_section_tab("Text"), 7);
+
+        // Unknown titles fall back to 0 (documented): wrong case,
+        // surrounding whitespace, empty, nonsense, and "Speed" (a
+        // standalone section `render_inspector` never calls).
+        for unknown in ["", "timing", " Timing", "Timing ", "Nope", "Speed", "Inspector"] {
+            assert_eq!(inspector_section_tab(unknown), 0, "unknown = {unknown:?}");
+        }
+    }
+
+    #[test]
+    fn inspector_section_titles_pinned_to_render_inspector_headings() {
+        // Pin the const against the actual headings in this file:
+        // slice out `render_inspector` (up to `render_inspector_panel`)
+        // and require the section headings / delegating calls to
+        // appear there in exactly INSPECTOR_SECTION_TITLES order.
+        let source = include_str!("inspector.rs");
+        let render_start = source
+            .find("pub fn render_inspector(ui:")
+            .expect("render_inspector definition present");
+        let render_end = source
+            .find("pub fn render_inspector_panel")
+            .expect("render_inspector_panel definition present");
+        assert!(render_start < render_end);
+        let render = &source[render_start..render_end];
+
+        let render_markers = [
+            "CollapsingHeader::new(\"Timing\")",
+            "CollapsingHeader::new(\"Transform\")",
+            "show_linked_group(ui, &linked_group_label(&group_id))",
+            "show_nested_sequence(ui, &info, &[])",
+            "render_inspector_section_isolated(ui, \"Stabilization\"",
+            "CollapsingHeader::new(\"Audio\")",
+            "render_audio_effects_section(ui, &mut clip.audio_fx)",
+            "CollapsingHeader::new(\"Text\")",
+        ];
+        assert_eq!(render_markers.len(), inspector_section_count());
+        let mut previous = None;
+        for (marker, title) in render_markers.iter().zip(INSPECTOR_SECTION_TITLES) {
+            let position = render
+                .find(marker)
+                .unwrap_or_else(|| panic!("render_inspector renders {title:?} via {marker:?}"));
+            if let Some(previous) = previous {
+                assert!(
+                    previous < position,
+                    "{title:?} marker {marker:?} out of render order"
+                );
+            }
+            previous = Some(position);
+        }
+
+        // The delegated sections' literal headings live in their
+        // helpers (called above in order): pin those titles too.
+        for marker in [
+            "CollapsingHeader::new(\"Linked\")",
+            "CollapsingHeader::new(\"Nested sequence\")",
+            "CollapsingHeader::new(\"Audio effects\")",
+        ] {
+            assert!(
+                source.contains(marker),
+                "helper heading missing from this file: {marker:?}"
+            );
+        }
+        // And the const itself is defined here, listing the first
+        // and last titles.
+        let const_start = source
+            .find("pub const INSPECTOR_SECTION_TITLES")
+            .expect("INSPECTOR_SECTION_TITLES definition present");
+        let definition = &source[const_start..];
+        assert!(definition.contains("\"Timing\""));
+        assert!(definition.contains("\"Text\""));
     }
 
     // --- numeric drafts + multi-clip merge (T1831) ---

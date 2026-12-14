@@ -102,6 +102,16 @@
 //! [`share_history_total_links`] returns the length of that history
 //! via [`ShareState::history`].
 //!
+//! Unconditional current-link clear (T2114): [`clear_share_link`]
+//! (free function and [`ShareState::clear_share_link`] method) drops
+//! the currently stored link and `copied` flag regardless of expiry,
+//! returning whether either was present. Provenance
+//! ([`ShareState::generated_for_project_id`]), expiry
+//! ([`ShareState::expires_at_unix`]), and history are left untouched,
+//! so [`share_url_for_project`] (T1840) simply returns `None` for the
+//! cleared state. Contrast [`clear_expired_link`] (T1689, expired
+//! only) and [`ShareState::clear_history`] (history only).
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -809,6 +819,32 @@ pub fn clear_expired_link(state: &mut ShareState, now_unix: i64) -> bool {
     state.copied = false;
     state.generated_for_project_id = None;
     true
+}
+
+/// Clear the current share link unconditionally (T2114): drop
+/// [`ShareState::link`] and the [`ShareState::copied`] flag whatever
+/// the expiry (including "never expires"), and return whether either
+/// was present beforehand (`link.is_some() || copied` -- so a stored
+/// blank link still counts as present, and a stale `copied` flag
+/// with no link counts too).
+///
+/// Unlike [`clear_expired_link`] (T1689, expired links only) there
+/// is no expiry condition here. Deliberately untouched:
+/// [`ShareState::generated_for_project_id`],
+/// [`ShareState::expires_at_unix`], and [`ShareState::history`]
+/// (as are role, expiry preset, and upload state). Keeping the
+/// generated-for provenance is safe: [`share_url_for_project`]
+/// (T1840) requires a stored link, so it returns `None` after this
+/// clear even though the provenance still matches, and surviving
+/// history entries are not resurrected as the current link.
+/// Contrast [`ShareState::reset`], which clears everything, and
+/// [`ShareState::clear_history`], which empties only the history.
+/// [`ShareState::clear_share_link`] is the method form.
+pub fn clear_share_link(state: &mut ShareState) -> bool {
+    let was_present = state.link.is_some() || state.copied;
+    state.link = None;
+    state.copied = false;
+    was_present
 }
 
 /// The stored share URL for `project_id`, if any (T1840): `Some(link)`
@@ -2321,6 +2357,16 @@ impl ShareState {
         clear_expired_link(self, now_unix)
     }
 
+    /// Clear the current share link unconditionally; see the free
+    /// [`clear_share_link`] (T2114). Unlike
+    /// [`Self::clear_expired_link`] this ignores expiry: the link
+    /// and `copied` flag are always dropped, while provenance,
+    /// expiry, and history survive. Returns whether a link or the
+    /// copied flag was present beforehand.
+    pub fn clear_share_link(&mut self) -> bool {
+        clear_share_link(self)
+    }
+
     /// Expiry label for the panel; see [`expiry_label`].
     pub fn expiry_label(&self, now_unix: i64) -> String {
         expiry_label(self, now_unix)
@@ -3611,6 +3657,94 @@ mod tests {
         let before = no_expiry.clone();
         assert!(!no_expiry.clear_expired_link(i64::MAX));
         assert_eq!(no_expiry, before);
+    }
+
+    #[test]
+    fn clear_share_link_clears_present_link_and_copied_only() {
+        // T2114: unconditional clear of a present link, regardless of
+        // expiry; provenance/expiry/history/role survive.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.generate("proj1");
+        state.set_expires_at_unix(Some(1_700_000_000));
+        state.copied = true;
+        let history_before = state.history.clone();
+        assert!(state.link.is_some());
+        assert!(state.has_link());
+
+        assert!(clear_share_link(&mut state));
+        assert_eq!(state.link, None);
+        assert!(!state.copied);
+        // Untouched by design: provenance, expiry, history, role.
+        assert_eq!(
+            state.generated_for_project_id.as_deref(),
+            Some("proj1")
+        );
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(state.history, history_before);
+        assert_eq!(state.role, ShareRole::Editor);
+        // Provenance kept, but with no stored link the T1840 lookup
+        // still finds nothing for the generating project.
+        assert_eq!(share_url_for_project(&state, "proj1"), None);
+        assert!(!share_link_matches_project(&state, "proj1"));
+
+        // Clearing again: now absent, so `false` and no change.
+        let before = state.clone();
+        assert!(!clear_share_link(&mut state));
+        assert_eq!(state, before);
+
+        // Method form agrees on a fresh present link.
+        state.link = Some("https://example.test/p/proj1".to_string());
+        state.copied = true;
+        assert!(state.clear_share_link());
+        assert_eq!(state.link, None);
+        assert!(!state.copied);
+        assert_eq!(state.history, history_before);
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn clear_share_link_absent_and_copied_only_states() {
+        // T2114: absent state (no link, not copied) reports `false`
+        // and changes nothing, provenance/expiry/history included.
+        let mut absent = ShareState::default();
+        absent.generated_for_project_id = Some("proj1".to_string());
+        absent.set_expires_at_unix(Some(1_700_000_000));
+        absent.record_history(
+            "https://app.openreel.video/p/proj1",
+            "proj1",
+            ShareRole::Viewer,
+            100,
+        );
+        let before = absent.clone();
+        assert!(!clear_share_link(&mut absent));
+        assert_eq!(absent, before);
+        assert!(!absent.clear_share_link());
+        assert_eq!(absent, before);
+
+        // Copied-only: a stale `copied` flag with no link still
+        // counts as present; the flag is cleared, the rest kept.
+        let mut copied_only = absent.clone();
+        copied_only.copied = true;
+        assert!(clear_share_link(&mut copied_only));
+        assert_eq!(copied_only.link, None);
+        assert!(!copied_only.copied);
+        assert_eq!(
+            copied_only.generated_for_project_id,
+            Some("proj1".to_string())
+        );
+        assert_eq!(copied_only.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(copied_only.history, before.history);
+        assert_eq!(share_url_for_project(&copied_only, "proj1"), None);
+
+        // A stored blank link counts as present (`is_some`, unlike
+        // `has_link`): cleared and reported.
+        let mut blank = ShareState::default();
+        blank.link = Some(String::new());
+        assert!(!blank.has_link());
+        assert!(clear_share_link(&mut blank));
+        assert_eq!(blank.link, None);
+        assert!(!blank.copied);
     }
 
     // -- project-scoped share URL (T1840) ----------------------------------

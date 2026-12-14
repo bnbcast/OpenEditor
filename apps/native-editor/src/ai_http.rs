@@ -886,6 +886,37 @@ pub fn parse_usage_counts(body: &str, provider: &str) -> Option<(u64, u64)> {
     }
 }
 
+/// Parse the number of choices from an OpenAI-wire response body:
+/// the length of the top-level `choices` array (sibling to
+/// `usage`, as in [`parse_openai_usage`]). Array elements are not
+/// inspected — only the count is returned.
+///
+/// `None` when the body is malformed JSON, has no `choices`
+/// field, or `choices` is not a JSON array (string, object,
+/// number, boolean, or `null`). An empty array is valid and
+/// returns `Some(0)`.
+pub fn parse_openai_choice_count(body: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("choices")?.as_array().map(|choices| choices.len())
+}
+
+/// Parse the number of content blocks from an Anthropic response
+/// body: the length of the top-level `content` array (sibling to
+/// `usage`, as in [`parse_anthropic_usage`]). Array elements are
+/// not inspected — text, thinking, `tool_use`, or any other block
+/// kinds all count equally; only the count is returned.
+///
+/// `None` when the body is malformed JSON, has no `content`
+/// field, or `content` is not a JSON array. In particular a
+/// string `content` (accepted as-is by
+/// [`parse_anthropic_response`]) is a non-array here and returns
+/// `None`, not `Some(1)`. An empty array is valid and returns
+/// `Some(0)`.
+pub fn parse_anthropic_content_block_count(body: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("content")?.as_array().map(|blocks| blocks.len())
+}
+
 // ---------------------------------------------------------------------------
 // SSE streaming (pure parser + one-shot convenience)
 // ---------------------------------------------------------------------------
@@ -2755,6 +2786,91 @@ mod tests {
             r#"{"usage":{"input_tokens":11,"output_tokens":null}}"#,
         ] {
             assert_eq!(parse_anthropic_usage(raw), None, "anthropic {raw:?}");
+        }
+    }
+
+    // -- choice / content-block count parsers ------------------------------------
+
+    #[test]
+    fn parse_openai_choice_count_golden_body() {
+        // `choices` is the sibling of `usage` in the usage golden
+        // body above; only the array length is counted.
+        assert_eq!(
+            parse_openai_choice_count(
+                r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}],"usage":{"prompt_tokens":17,"completion_tokens":42,"total_tokens":59}}"#
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            parse_openai_choice_count(
+                r#"{"choices":[{"message":{"content":"a"}},{"message":{"content":"b"}},{"message":{"content":"c"}}]}"#
+            ),
+            Some(3)
+        );
+        assert_eq!(parse_openai_choice_count(r#"{"choices":[]}"#), Some(0));
+        // Elements are not inspected: non-object entries still count.
+        assert_eq!(parse_openai_choice_count(r#"{"choices":[42,null]}"#), Some(2));
+    }
+
+    #[test]
+    fn parse_anthropic_content_block_count_golden_body() {
+        // `content` is the sibling of `usage` in the usage golden
+        // body above; only the array length is counted.
+        assert_eq!(
+            parse_anthropic_content_block_count(
+                r#"{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}"#
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            parse_anthropic_content_block_count(
+                r#"{"content":[{"type":"text","text":"a"},{"type":"thinking","thinking":"skip"},{"type":"tool_use","id":"toolu_1","name":"f","input":{}}]}"#
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            parse_anthropic_content_block_count(r#"{"content":[]}"#),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parse_choice_counts_missing_non_array_or_malformed_is_none() {
+        for raw in [
+            "{not json",
+            "",
+            "[]",
+            r#"{"usage":{"prompt_tokens":17,"completion_tokens":42}}"#,
+            r#"{"choices":null}"#,
+            r#"{"choices":{}}"#,
+            r#"{"choices":"nope"}"#,
+            r#"{"choices":42}"#,
+            r#"{"choices":true}"#,
+            // The Anthropic shape is not an OpenAI choices array.
+            r#"{"content":[{"type":"text","text":"ok"}]}"#,
+        ] {
+            assert_eq!(parse_openai_choice_count(raw), None, "openai {raw:?}");
+        }
+        for raw in [
+            "{not json",
+            "",
+            "[]",
+            r#"{"usage":{"input_tokens":11,"output_tokens":7}}"#,
+            r#"{"content":null}"#,
+            r#"{"content":{}}"#,
+            // String content: valid for `parse_anthropic_response`,
+            // but a non-array here, so no count.
+            r#"{"content":"hi"}"#,
+            r#"{"content":42}"#,
+            r#"{"content":true}"#,
+            // The OpenAI shape is not an Anthropic content array.
+            r#"{"choices":[{"message":{"content":"ready"}}]}"#,
+        ] {
+            assert_eq!(
+                parse_anthropic_content_block_count(raw),
+                None,
+                "anthropic {raw:?}"
+            );
         }
     }
 

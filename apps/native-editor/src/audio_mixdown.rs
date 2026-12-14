@@ -1404,6 +1404,49 @@ pub fn mixdown_clips_for_track(
     mixdown_clips_from_project_with_skipped_impl(&filtered, media_paths, None)
 }
 
+/// Extract [`MixdownClip`]s for the first timeline track whose
+/// *name* is `name`, returning the clips and the skipped count with
+/// the same semantics as [`mixdown_clips_for_track`] (which this
+/// delegates to by the matched track's index, baked master gain
+/// included).
+///
+/// Matching is by track `name` only (never by track `id`): both the
+/// stored track name and `name` are trimmed ([`str::trim`], Unicode
+/// whitespace at either edge), and the trimmed strings must then be
+/// exactly equal. The comparison is case-sensitive — no case folding
+/// is applied, so `"lead vocal"` does not match `"Lead Vocal"` — and
+/// interior whitespace is significant (`"Lead  Vocal"` with two
+/// spaces does not match `"Lead Vocal"`). An empty or whitespace-only
+/// `name` therefore matches the first track whose name also trims to
+/// empty, if any.
+///
+/// The *first* matching track in timeline order wins and is delegated
+/// as-is: a later track with the same name is never consulted, even
+/// when the first match yields no clips (hidden/muted, empty, or all
+/// candidates skipped — see [`mixdown_clips_for_track`] for the
+/// single-track consequences that apply unchanged).
+///
+/// No match yields `(vec![], 0)` — no clips and no skips, the same
+/// shape as an out-of-range index in [`mixdown_clips_for_track`].
+/// Pure: clones the project in memory (inside the delegation), calls
+/// the resolver, touches no I/O.
+pub fn mixdown_clips_for_track_name(
+    project: &model::Project,
+    name: &str,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+) -> (Vec<MixdownClip>, usize) {
+    let trimmed_name = name.trim();
+    let Some(track_index) = project
+        .timeline
+        .tracks
+        .iter()
+        .position(|track| track.name.trim() == trimmed_name)
+    else {
+        return (Vec::new(), 0);
+    };
+    mixdown_clips_for_track(project, track_index, media_paths)
+}
+
 /// Group extracted clips by track for stem mixdowns: one
 /// `(track_id, clips)` entry per timeline track that yields at
 /// least one clip, in timeline order, where `track_id` is the
@@ -3748,6 +3791,133 @@ mod tests {
         assert_eq!(mixdown_clips_for_track(&project, 1, &resolver).0.len(), 1);
     }
 
+    #[test]
+    fn mixdown_clips_for_track_name_matches_trimmed_case_sensitive_and_delegates() {
+        // Mirrors `stem_clips_by_track_groups_counts_and_omits_empty_tracks`:
+        // t1 ("Lead Vocal") has two resolvable clips, t-missing (its id is
+        // its default name) misses the resolver, and t5's name carries
+        // surrounding whitespace to prove track-side trimming.
+        let mut lead = fx_track(
+            "t1",
+            vec![fx_clip("c1", "m-a", "t1"), fx_clip("c2", "m-b", "t1")],
+        );
+        lead["name"] = serde_json::json!("Lead Vocal");
+        let mut backing = fx_one_clip_track("t5");
+        backing["name"] = serde_json::json!("  Backing  ");
+        let project = fx_project(
+            vec![
+                lead,
+                fx_track("t-missing", vec![fx_clip("cm", "missing", "t-missing")]),
+                backing,
+            ],
+            vec![],
+            None,
+        );
+        let resolver = |media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        };
+
+        // Exact and query-trimmed matches delegate to the by-index extractor.
+        for query in ["Lead Vocal", "  Lead Vocal\t"] {
+            let (clips, skipped) = mixdown_clips_for_track_name(&project, query, &resolver);
+            assert_eq!(skipped, 0, "query {query:?}");
+            assert_eq!(
+                fx_sources(&clips),
+                [PathBuf::from("media/m-a.wav"), PathBuf::from("media/m-b.wav")],
+                "query {query:?}"
+            );
+            assert_eq!(
+                (clips, skipped),
+                mixdown_clips_for_track(&project, 0, &resolver),
+                "query {query:?} must delegate to track index 0"
+            );
+        }
+        // Track-side trimming: "  Backing  " is found by the bare name.
+        let (clips, skipped) = mixdown_clips_for_track_name(&project, "Backing", &resolver);
+        assert_eq!((clips.len(), skipped), (1, 0));
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-t5.wav")]);
+
+        // Matching is case-sensitive: no case folding is applied. It is
+        // also by name only, never by id ("t1" is the lead track's id,
+        // not its name).
+        for query in ["lead vocal", "LEAD VOCAL", "backing", "t1"] {
+            assert_eq!(
+                mixdown_clips_for_track_name(&project, query, &resolver),
+                (Vec::new(), 0),
+                "query {query:?}"
+            );
+        }
+        // No match (including an empty query when no track name trims to
+        // empty) yields no clips and no skips.
+        for query in ["Nope", ""] {
+            assert_eq!(
+                mixdown_clips_for_track_name(&project, query, &resolver),
+                (Vec::new(), 0),
+                "query {query:?}"
+            );
+        }
+        let empty_project = fx_project(vec![], vec![], None);
+        assert_eq!(
+            mixdown_clips_for_track_name(&empty_project, "Lead Vocal", &resolver),
+            (Vec::new(), 0),
+            "empty project"
+        );
+
+        // The skipped count is the delegated by-index one.
+        let (clips, skipped) = mixdown_clips_for_track_name(&project, "t-missing", &resolver);
+        assert!(clips.is_empty());
+        assert_eq!(skipped, 1, "resolver miss on the named track is skipped");
+    }
+
+    #[test]
+    fn mixdown_clips_for_track_name_first_match_wins_without_fallthrough() {
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        // Duplicate names on audible tracks: only the first track's clips
+        // are returned.
+        let mut first = fx_one_clip_track("t-a");
+        first["name"] = serde_json::json!("Lead");
+        let mut second = fx_one_clip_track("t-b");
+        second["name"] = serde_json::json!("Lead");
+        let project = fx_project(vec![first, second], vec![], None);
+        let (clips, skipped) = mixdown_clips_for_track_name(&project, "Lead", &resolver);
+        assert_eq!(skipped, 0);
+        assert_eq!(fx_sources(&clips), [PathBuf::from("media/m-t-a.wav")]);
+
+        // A muted first match is delegated as-is: no fallthrough to a later
+        // audible track with the same name.
+        let mut muted_first = fx_one_clip_track("t-muted");
+        muted_first["name"] = serde_json::json!("Lead");
+        muted_first["muted"] = serde_json::json!(true);
+        let mut audible_second = fx_one_clip_track("t-b");
+        audible_second["name"] = serde_json::json!("Lead");
+        let project = fx_project(vec![muted_first, audible_second], vec![], None);
+        assert_eq!(
+            mixdown_clips_for_track_name(&project, "Lead", &resolver),
+            (Vec::new(), 0),
+            "first match (muted) wins; no fallthrough to the second Lead"
+        );
+
+        // A whitespace-only query matches the first track whose name also
+        // trims to empty.
+        let mut unnamed = fx_one_clip_track("t-unnamed");
+        unnamed["name"] = serde_json::json!("  ");
+        let project = fx_project(vec![fx_one_clip_track("t-first"), unnamed], vec![], None);
+        for query in ["", "   "] {
+            let (clips, skipped) = mixdown_clips_for_track_name(&project, query, &resolver);
+            assert_eq!(skipped, 0, "query {query:?}");
+            assert_eq!(
+                fx_sources(&clips),
+                [PathBuf::from("media/m-t-unnamed.wav")],
+                "query {query:?}"
+            );
+        }
+    }
+
     // --- stem filenames -------------------------------------------------------
 
     #[test]
@@ -4038,142 +4208,4 @@ mod tests {
         payload[2..4].copy_from_slice(&2u16.to_le_bytes());
         payload[4..8].copy_from_slice(&48_000u32.to_le_bytes());
         payload[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
-        payload[12..14].copy_from_slice(&4u16.to_le_bytes());
-        payload[14..16].copy_from_slice(&16u16.to_le_bytes());
-        payload
-    }
-
-    /// `(id, chunk offset, declared payload size)` per top-level chunk.
-    fn fx_wav_chunks(wav: &[u8]) -> Vec<([u8; 4], usize, usize)> {
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        let mut chunks = Vec::new();
-        let mut offset = 12usize;
-        while offset + 8 <= wav.len() {
-            let mut id = [0u8; 4];
-            id.copy_from_slice(&wav[offset..offset + 4]);
-            let size = u32::from_le_bytes([
-                wav[offset + 4],
-                wav[offset + 5],
-                wav[offset + 6],
-                wav[offset + 7],
-            ]) as usize;
-            chunks.push((id, offset, size));
-            offset += 8 + size + (size % 2);
-        }
-        chunks
-    }
-
-    fn fx_riff_size(wav: &[u8]) -> u32 {
-        u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]])
-    }
-
-    #[test]
-    fn insert_bext_into_wav_roundtrip_places_bext_before_data() {
-        let fmt_payload = fx_fmt_payload();
-        let data_payload = vec![1u8, 2, 3, 4];
-        let wav = fx_wav(&[
-            fx_riff_chunk(b"fmt ", &fmt_payload),
-            fx_riff_chunk(b"data", &data_payload),
-        ]);
-        assert_eq!(
-            fx_wav_chunks(&wav),
-            vec![(*b"fmt ", 12, 16), (*b"data", 36, 4)]
-        );
-        let original_riff_size = fx_riff_size(&wav);
-
-        // The real 602 byte bext payload lands right before data;
-        // fmt/data payloads and the RIFF size stay consistent.
-        let bext = bwf_bext_chunk("Test desc", "OpenReel", "2026-12-14", 12_345);
-        let out = insert_bext_into_wav(&wav, &bext).expect("insert bext");
-        assert_eq!(
-            fx_wav_chunks(&out),
-            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 602), (*b"data", 646, 4)]
-        );
-        assert_eq!(fx_riff_size(&out), original_riff_size + 610);
-        assert_eq!(fx_riff_size(&out) as usize + 8, out.len());
-        assert_eq!(out[20..36].to_vec(), fmt_payload);
-        assert_eq!(out[44..44 + 602].to_vec(), bext);
-        assert_eq!(out[654..658].to_vec(), data_payload);
-
-        // An odd-length payload gets a pad byte and the following
-        // data chunk shifts by header + payload + pad.
-        let out = insert_bext_into_wav(&wav, b"abc").expect("insert odd bext");
-        assert_eq!(
-            fx_wav_chunks(&out),
-            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 3), (*b"data", 48, 4)]
-        );
-        assert_eq!(fx_riff_size(&out), original_riff_size + 12);
-        assert_eq!(out.len(), wav.len() + 12);
-        assert_eq!(out[47], 0, "pad byte after odd bext payload");
-        assert_eq!(out[56..60].to_vec(), data_payload);
-    }
-
-    #[test]
-    fn insert_bext_into_wav_rejects_malformed_wavs() {
-        let fmt = fx_riff_chunk(b"fmt ", &fx_fmt_payload());
-        let data = fx_riff_chunk(b"data", &[1u8, 2, 3, 4]);
-        let valid = fx_wav(&[fmt.clone(), data.clone()]);
-        let bext = bwf_bext_chunk("d", "o", "2026-01-01", 0);
-
-        let mut bad_riff = valid.clone();
-        bad_riff[0] = b'X';
-        let mut bad_wave = valid.clone();
-        bad_wave[8] = b'X';
-        let mut bad_riff_size = valid.clone();
-        let mut riff_size = fx_riff_size(&bad_riff_size);
-        riff_size += 2;
-        bad_riff_size[4..8].copy_from_slice(&riff_size.to_le_bytes());
-        let mut truncated_data = data.clone();
-        truncated_data.truncate(truncated_data.len() - 2);
-        let with_bext = insert_bext_into_wav(&valid, &bext).expect("valid insert");
-
-        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
-            ("empty", Vec::new(), "shorter"),
-            ("short header", b"RIFF".to_vec(), "shorter"),
-            ("bad RIFF magic", bad_riff, "RIFF"),
-            ("bad WAVE magic", bad_wave, "WAVE"),
-            ("riff size mismatch", bad_riff_size, "RIFF size"),
-            ("missing data", fx_wav(&[fmt.clone()]), "missing data"),
-            (
-                "data before fmt",
-                fx_wav(&[data.clone(), fmt.clone()]),
-                "before fmt",
-            ),
-            (
-                "short fmt",
-                fx_wav(&[fx_riff_chunk(b"fmt ", &[1u8, 0, 2, 0]), data.clone()]),
-                "fmt",
-            ),
-            (
-                "truncated data",
-                fx_wav(&[fmt.clone(), truncated_data]),
-                "beyond",
-            ),
-            ("existing bext", with_bext, "bext"),
-        ];
-        for (name, wav, needle) in cases {
-            let err = insert_bext_into_wav(&wav, &bext)
-                .expect_err(&format!("case {name} must be rejected"));
-            assert!(err.starts_with("malformed WAV:"), "case {name}: {err}");
-            assert!(err.contains(needle), "case {name}: {err}");
-        }
-    }
-
-    #[test]
-    fn mixdown_stderr_tail_truncates_to_500_bytes_without_splitting_chars() {
-        let long = "x".repeat(600);
-        let tail = mixdown_stderr_tail(long.as_bytes());
-        assert_eq!(tail.len(), 500);
-        assert!(tail.ends_with('x'));
-
-        // Multi-byte chars: the cut must land on a char boundary.
-        let wide = "\u{00e9}".repeat(400);
-        let tail = mixdown_stderr_tail(wide.as_bytes());
-        assert!(tail.len() <= 500, "tail was {} bytes", tail.len());
-        assert!(tail.ends_with('\u{00e9}'));
-
-        assert_eq!(mixdown_stderr_tail(b""), "");
-        assert_eq!(mixdown_stderr_tail(b"  short\nerror  "), "short error");
-    }
-}
+    

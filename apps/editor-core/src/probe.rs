@@ -585,6 +585,18 @@ pub fn has_audio(probe: &MediaProbe) -> bool {
     audio_stream_count(probe) > 0
 }
 
+/// Whether `probe` has video (T2135): the stored
+/// [`MediaProbe::has_video`] flag verbatim, not re-derived from
+/// `width`/`height`/`video_codec` -- the parsers set the flag when
+/// they see a (non-attached-pic) video stream, so e.g. a stream
+/// with invalid dims still counts, while hand-built probes follow
+/// the field alone. Deliberately named `probe_has_video`, distinct
+/// from the field and from [`has_audio`] (T1941), which derives
+/// from the audio stream list rather than [`MediaProbe::has_audio`].
+pub fn probe_has_video(probe: &MediaProbe) -> bool {
+    probe.has_video
+}
+
 /// Language of the first (primary) audio stream (T1941), taken from
 /// that stream's `tags.language` (metadata block, T1080/T1812),
 /// falling back to its header-derived `language` field when the
@@ -3734,6 +3746,25 @@ mod tests {
         assert!(has_audio(&probe));
         // Only the first stream is consulted; later streams are not scanned.
         assert_eq!(primary_audio_language(&probe), None);
+    }
+
+    // --- probe_has_video (T2135) -------------------------------------------
+
+    #[test]
+    fn probe_has_video_default_false_and_set_true() {
+        // `Default` yields no video.
+        assert!(!probe_has_video(&MediaProbe::default()));
+        // Stored flag only: dims/codec alone do not set it -- the
+        // parsers set `has_video` when they see a video stream.
+        let mut with_dims = MediaProbe::default();
+        with_dims.width = Some(1920);
+        with_dims.height = Some(1080);
+        with_dims.video_codec = Some("h264".to_string());
+        assert!(!probe_has_video(&with_dims));
+        // Flag set (even with no dims) reads back as true.
+        let mut probe = MediaProbe::default();
+        probe.has_video = true;
+        assert!(probe_has_video(&probe));
     }
 
     // --- probe_duration_label / format_duration_secs_label (T1958) ----------

@@ -42,7 +42,10 @@
 //!   length, or exactly `"unknown size"` when metadata fails),
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
-//!   convention, so this module is the single source for it).
+//!   convention, so this module is the single source for it),
+//!   [`project_file_newer_than`] (strict mtime comparison, `false` on
+//!   any metadata error) and [`project_modified_unix_nanos`]
+//!   (`Option<i128>` Unix-epoch nanos, `None` on error/pre-epoch).
 //! * Advisory single-instance project lock ([`lock_path_for`],
 //!   [`try_acquire_project_lock`], [`refresh_project_lock`],
 //!   [`release_project_lock`], [`read_project_lock`],
@@ -1157,6 +1160,39 @@ pub fn project_file_size_label(path: &Path) -> String {
         Ok(metadata) => format_file_size(metadata.len()),
         Err(_) => "unknown size".to_owned(),
     }
+}
+
+/// Whether the file at `path` was modified strictly after the file at
+/// `other`, comparing both files' [`fs::Metadata::modified`] times.
+///
+/// Returns `true` only when both metadata lookups succeed, both
+/// `modified()` times are available, and `path`'s time is strictly
+/// greater than `other`'s — equal times and self-comparisons are
+/// `false`. Any error (missing file, permission failure, platform
+/// without a modification time, ...) yields `false`; this helper
+/// never panics. Callers needing the error itself should query
+/// [`fs::metadata`] directly.
+pub fn project_file_newer_than(path: &Path, other: &Path) -> bool {
+    let modified = |candidate: &Path| fs::metadata(candidate).and_then(|m| m.modified());
+    match (modified(path), modified(other)) {
+        (Ok(path_modified), Ok(other_modified)) => path_modified > other_modified,
+        _ => false,
+    }
+}
+
+/// Modification time of the file at `path` as nanoseconds since the
+/// Unix epoch (`1970-01-01T00:00:00Z`), as a signed `i128`.
+///
+/// Returns `Some(nanos)` only when [`fs::metadata`] succeeds,
+/// `modified()` is available, the time is at or after the epoch, and
+/// the count fits in `i128`. Returns `None` on any metadata /
+/// `modified()` error and for a pre-epoch modification time —
+/// pre-epoch times are deliberately reported as `None`, not as a
+/// negative count. This helper never panics.
+pub fn project_modified_unix_nanos(path: &Path) -> Option<i128> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    i128::try_from(duration.as_nanos()).ok()
 }
 
 /// Report produced by [`validate_project_file`] /
@@ -4324,6 +4360,91 @@ mod tests {
             project_file_size_label(&dir.join("missing.oreel")),
             "unknown size"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Modification-time comparison (T2116) ---
+
+    /// Set `path`'s mtime via `File::set_modified` (std; same
+    /// precedent as the fonts tests).
+    fn set_test_mtime(path: &Path, time: std::time::SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn project_file_newer_than_is_strict_and_false_on_error() {
+        let dir = temp_test_dir("t2116-newer");
+        let older = dir.join("older.oreel");
+        let newer = dir.join("newer.oreel");
+        fs::write(&older, b"old").unwrap();
+        fs::write(&newer, b"new").unwrap();
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_test_mtime(&older, base);
+        set_test_mtime(
+            &newer,
+            base + std::time::Duration::from_secs(3600),
+        );
+
+        // Strictly newer only.
+        assert!(project_file_newer_than(&newer, &older));
+        assert!(!project_file_newer_than(&older, &newer));
+        assert!(!project_file_newer_than(&older, &older));
+
+        // Equal mtimes are not newer, in either direction.
+        set_test_mtime(&newer, base);
+        assert!(!project_file_newer_than(&newer, &older));
+        assert!(!project_file_newer_than(&older, &newer));
+
+        // Any metadata error (here: missing file on either side,
+        // or both) is false, never a panic.
+        let missing = dir.join("missing.oreel");
+        assert!(!project_file_newer_than(&missing, &older));
+        assert!(!project_file_newer_than(&newer, &missing));
+        assert!(!project_file_newer_than(&missing, &missing));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_modified_unix_nanos_reports_some_and_none_cases() {
+        let dir = temp_test_dir("t2116-nanos");
+        let path = dir.join("timed.oreel");
+        fs::write(&path, b"{}").unwrap();
+
+        // A known post-epoch mtime (whole + half seconds, which
+        // survive common filesystem timestamp granularities).
+        set_test_mtime(
+            &path,
+            std::time::UNIX_EPOCH
+                + std::time::Duration::new(1_700_000_000, 500_000_000),
+        );
+        assert_eq!(
+            project_modified_unix_nanos(&path),
+            Some(1_700_000_000_500_000_000i128)
+        );
+
+        // Exactly at the epoch is Some(0), not None.
+        set_test_mtime(&path, std::time::UNIX_EPOCH);
+        assert_eq!(project_modified_unix_nanos(&path), Some(0));
+
+        // Metadata error (missing file) is None.
+        assert_eq!(
+            project_modified_unix_nanos(&dir.join("missing.oreel")),
+            None
+        );
+
+        // Pre-epoch mtimes are None (documented), when the
+        // filesystem preserves a pre-epoch time at all.
+        set_test_mtime(
+            &path,
+            std::time::UNIX_EPOCH - std::time::Duration::from_secs(60),
+        );
+        if fs::metadata(&path).unwrap().modified().unwrap() < std::time::UNIX_EPOCH {
+            assert_eq!(project_modified_unix_nanos(&path), None);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

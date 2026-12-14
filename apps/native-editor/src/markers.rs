@@ -67,7 +67,7 @@
 //! so beat operations mint no fresh id (there is no id field to mint
 //! one into; `crate::project_io::fresh_id` is not used for beats) and
 //! `index` carries the generated sequence identity instead. See
-//! [`add_beat_at`], [`remove_beat_at`], [`sort_beats`],
+//! [`add_beat_at`], [`remove_beat_at`], [`sort_beats`], [`beats_are_sorted`],
 //! [`beats_from_times`], and [`render_beat_markers_section`].
 
 use std::cmp::Ordering;
@@ -1072,6 +1072,34 @@ pub fn sort_beats(markers: &mut [BeatMarker]) {
     markers.sort_by(|a, b| {
         a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal)
     });
+}
+
+/// Whether `beats` is stored in non-decreasing `time` order. Every
+/// stored time must first pass [`valid_time_sec`] (finite and
+/// `>= 0.0`, with `-0.0` sanitized to `0.0`, so `-0.0` and `0.0` in
+/// either order are non-decreasing); empty and single-valid-beat
+/// lists are `true`. Any invalid stored time — non-finite (`NaN` /
+/// `±inf`) or negative — makes the result `false`, wherever it sits.
+///
+/// This agrees exactly with [`sort_beats`] on all-valid lists: the
+/// output of `sort_beats` always satisfies this predicate, and any
+/// descent in valid times fails it. It is deliberately stricter for
+/// invalid times, where `sort_beats` (like [`sort_markers`]) maps a
+/// non-finite comparison to `Ordering::Equal` and so can leave such a
+/// beat in place — sorting alone does not sanitize stored times.
+/// Pure.
+pub fn beats_are_sorted(beats: &[BeatMarker]) -> bool {
+    let mut previous: Option<f64> = None;
+    for beat in beats {
+        let Some(time_sec) = valid_time_sec(beat.time) else {
+            return false;
+        };
+        if previous.map_or(false, |prev| time_sec < prev) {
+            return false;
+        }
+        previous = Some(time_sec);
+    }
+    true
 }
 
 /// Build a beat grid from raw detected/manual times: keep the times that
@@ -3021,31 +3049,4 @@ mod tests {
         let indices: Vec<i64> = beats.iter().map(|b| b.index).collect();
         assert_eq!(indices, vec![11, 13, 10, 12], "stable for the two beats at 2.0");
         assert_eq!(beats[2].strength, 0.1, "fields travel with their beat");
-        assert_eq!(beats[3].strength, 0.9);
-    }
-
-    #[test]
-    fn render_beat_markers_section_smoke_headless_empty_and_sorted() {
-        // Headless egui harness (same pattern as
-        // `timeline_ops::render_history_panel_smoke_headless_*`):
-        // rendering the empty state and an unsorted populated list must
-        // not panic; with no pointer input nothing is added or deleted,
-        // but the render keeps the populated list sorted by time.
-        let mut empty: Vec<BeatMarker> = Vec::new();
-        let mut beats = vec![
-            beat(2.0, 1.0, 0, false),
-            beat(0.5, 0.5, 1, true),
-        ];
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                render_beat_markers_section(ui, &mut empty, 1.0);
-                render_beat_markers_section(ui, &mut beats, 1.0);
-            });
-        });
-        assert!(empty.is_empty(), "no clicks in a headless pass");
-        assert_eq!(beats.len(), 2, "no clicks in a headless pass");
-        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
-        assert_eq!(times, vec![0.5, 2.0], "render sorts beats by time");
-    }
-}
+        assert_eq!(beats[3].strengt

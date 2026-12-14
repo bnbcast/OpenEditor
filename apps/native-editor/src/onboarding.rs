@@ -1156,6 +1156,37 @@ pub const fn step_count() -> usize {
     ONBOARDING_STEPS.len() - 1
 }
 
+/// Distinct real content steps recorded in `completed`: the shared
+/// count behind [`progress_fraction`] and
+/// [`onboarding_completed_count`]. Counts canonical
+/// `ONBOARDING_STEPS[..step_count()]` present in `completed` via
+/// `contains`, so duplicate or terminal `Done` entries in a
+/// programmatically assigned, unsanitized `completed` cannot
+/// inflate it (unlike `completed.len()`).
+fn completed_real_count(state: &OnboardingState) -> usize {
+    let total = step_count();
+    ONBOARDING_STEPS[..total]
+        .iter()
+        .filter(|&step| state.completed.contains(&step))
+        .count()
+}
+
+/// Number of distinct real content steps (`Welcome..=Shortcuts`)
+/// recorded in `completed`, counted exactly as in
+/// [`progress_fraction`] (see [`completed_real_count`]): duplicate
+/// entries count once and a `Done` entry never counts. Ranges over
+/// `0..=step_count()`.
+///
+/// Unlike `progress_fraction`, this applies no `Done` shortcut: it
+/// counts only steps actually recorded in `completed`. A genuine or
+/// skipped `Done` state records all real steps, so it counts
+/// `step_count()`; a bare `Done` state with an empty `completed`
+/// (e.g. loaded JSON pinning `current` to `Done`) counts `0` even
+/// though `progress_fraction` reports `1.0` for it.
+pub fn onboarding_completed_count(state: &OnboardingState) -> usize {
+    completed_real_count(state)
+}
+
 /// Wizard progress as a fraction in `0.0..=1.0`: distinct real
 /// content steps recorded in `completed` divided by [`step_count`].
 /// A `Done` state is `1.0` regardless of `completed`. Counting only
@@ -1171,10 +1202,7 @@ pub fn progress_fraction(state: &OnboardingState) -> f32 {
     if total == 0 {
         return 0.0;
     }
-    let completed_real = ONBOARDING_STEPS[..total]
-        .iter()
-        .filter(|&step| state.completed.contains(&step))
-        .count();
+    let completed_real = completed_real_count(state);
     (completed_real as f32 / total as f32).clamp(0.0, 1.0)
 }
 
@@ -2014,6 +2042,95 @@ mod tests {
             persona: None,
         };
         assert_eq!(progress_fraction(&overfull), 1.0);
+    }
+
+    #[test]
+    fn t2140_onboarding_completed_count_fresh_partial_and_done() {
+        // Fresh: nothing recorded yet.
+        let mut state = OnboardingState::new();
+        assert_eq!(onboarding_completed_count(&state), 0);
+
+        // Partial: each advance records one more distinct real step.
+        state.advance();
+        assert_eq!(onboarding_completed_count(&state), 1);
+        state.advance();
+        assert_eq!(state.completed, vec![Welcome, Format]);
+        assert_eq!(onboarding_completed_count(&state), 2);
+        state.advance();
+        assert_eq!(onboarding_completed_count(&state), 3);
+
+        // Genuinely reaching Done records all 4 real steps.
+        state.advance();
+        assert_eq!(state.current(), Done);
+        assert_eq!(onboarding_completed_count(&state), 4);
+        assert_eq!(onboarding_completed_count(&state), step_count());
+
+        // Skipping to Done also records all 4 real steps.
+        let mut skipped = OnboardingState::new();
+        skipped.skip();
+        assert_eq!(onboarding_completed_count(&skipped), 4);
+
+        // No Done shortcut (unlike `progress_fraction`): a bare Done
+        // state whose `completed` is empty counts 0 recorded steps,
+        // even though its progress fraction is 1.0.
+        let done_bare =
+            state_from_json(r#"{"current":"Done","completed":[]}"#).expect("parses");
+        assert_eq!(done_bare.current(), Done);
+        assert_eq!(progress_fraction(&done_bare), 1.0);
+        assert_eq!(onboarding_completed_count(&done_bare), 0);
+    }
+
+    #[test]
+    fn t2140_onboarding_completed_count_duplicates_and_dirty() {
+        // Sanitized path: duplicates (and Done) are dropped on load,
+        // so each real step counts once.
+        let loaded = state_from_json(
+            r#"{"current":"Templates","completed":["Welcome","Welcome","Format","Done","Format"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.completed, vec![Welcome, Format]);
+        assert_eq!(onboarding_completed_count(&loaded), 2);
+
+        // Only Done entries sanitize away to nothing counted.
+        let loaded =
+            state_from_json(r#"{"current":"Welcome","completed":["Done","Done"]}"#)
+                .expect("parses");
+        assert!(loaded.completed.is_empty());
+        assert_eq!(onboarding_completed_count(&loaded), 0);
+
+        // Dirty path: a programmatically assigned unsanitized
+        // `completed` (direct struct literal, bypassing serde) still
+        // counts distinct canonical real steps only — duplicates and
+        // the terminal Done entry do not inflate the count. Matches
+        // the numerator `progress_fraction` uses for this state.
+        let dirty = OnboardingState {
+            current: Templates,
+            completed: vec![Welcome, Welcome, Format, Format, Done],
+            skip_on_startup: false,
+            skipped: false,
+            seen_coach_marks: Vec::new(),
+            persona: None,
+        };
+        assert_eq!(onboarding_completed_count(&dirty), 2);
+        assert_eq!(
+            onboarding_completed_count(&dirty) as f32 / step_count() as f32,
+            progress_fraction(&dirty)
+        );
+
+        // Overfull dirty state: every real step repeated still
+        // counts `step_count()`, never `completed.len()`.
+        let overfull = OnboardingState {
+            current: Templates,
+            completed: vec![
+                Welcome, Format, Templates, Shortcuts, Welcome, Format, Templates, Shortcuts,
+            ],
+            skip_on_startup: false,
+            skipped: false,
+            seen_coach_marks: Vec::new(),
+            persona: None,
+        };
+        assert_eq!(onboarding_completed_count(&overfull), step_count());
+        assert_eq!(onboarding_completed_count(&overfull), 4);
     }
 
     #[test]

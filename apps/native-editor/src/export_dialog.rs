@@ -297,6 +297,36 @@ pub fn export_range_label(state: &ExportDialogState, total_duration_sec: f64) ->
     )
 }
 
+/// Label for the dialog's Export button (T2118): `"Exporting…"` while an
+/// export is in flight, `"Export"` otherwise.
+///
+/// Busy is the dialog's own in-flight condition --
+/// [`ExportDialogState::started`] is `true` and
+/// [`ExportDialogState::result`] is still `None` -- exactly the
+/// condition [`ExportDialogState::ui`] uses to disable the button and
+/// to show its `"Exporting…"` status label (that exact string is
+/// reused here, single-char ellipsis `…`, as throughout this file --
+/// e.g. [`ellipsize_middle`]). [`ExportDialogState`] carries no
+/// job-id or busy field, and [`ExportDialogState::progress`] alone is
+/// not that signal: it is `None` between the Export click and the
+/// first relayed progress line, and it stays `Some` after
+/// [`ExportDialogState::finish`] (which records only the result), so
+/// keying on it would both miss a just-started export and stick on
+/// `"Exporting…"` after completion. A finished state (`result` is
+/// `Some(Ok(..))` or `Some(Err(..))`, stale progress notwithstanding)
+/// and a never-started state therefore both label `"Export"`, matching
+/// the button being enabled again in [`ExportDialogState::ui`].
+///
+/// Pure display helper: it reads the run-state fields and mutates
+/// nothing.
+pub fn export_button_label(state: &ExportDialogState) -> &'static str {
+    if state.started && state.result.is_none() {
+        "Exporting…"
+    } else {
+        "Export"
+    }
+}
+
 /// Frame rate for [`export_settings_summary`], trimmed the
 /// `crate::export` way: whole rates bare (`30`, not `30.0`), other
 /// rates in shortest round-trip form (`29.97`).

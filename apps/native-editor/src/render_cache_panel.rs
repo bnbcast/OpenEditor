@@ -212,6 +212,27 @@ pub fn cache_dir() -> PathBuf {
     render_cache_dir()
 }
 
+/// Display label for the default render-cache directory (T2131):
+/// exactly `render_cache_dir().display().to_string()` — the same
+/// resolution [`sync_from_settings`] and
+/// [`RenderCachePanelState::with_default_dir`] fall back to when no
+/// directory is configured (this file has no separate
+/// `default_cache_dir` helper; [`render_cache_dir`] is that helper).
+pub fn default_cache_dir_label() -> String {
+    render_cache_dir().display().to_string()
+}
+
+/// Whether `dir` is the default render-cache directory (T2131):
+/// exact `Path` equality with [`render_cache_dir`] (compared as
+/// `dir == render_cache_dir().as_path()`), re-resolved on every
+/// call. No filesystem canonicalization or symlink resolution is
+/// performed, so a differently-spelled alias of the same location
+/// is not reported as the default unless its path components
+/// compare equal.
+pub fn cache_dir_is_default(dir: &Path) -> bool {
+    dir == render_cache_dir().as_path()
+}
+
 /// Pure core of [`render_cache_dir`] over already-read env values
 /// (empty or whitespace-only values count as unset), in precedence
 /// order:
@@ -2316,6 +2337,23 @@ mod tests {
     }
 
     #[test]
+    fn default_cache_dir_label_is_non_empty_default_display() {
+        // T2131: the label is render_cache_dir()'s display string.
+        let label = default_cache_dir_label();
+        assert!(!label.is_empty());
+        assert_eq!(label, render_cache_dir().display().to_string());
+    }
+
+    #[test]
+    fn cache_dir_is_default_matches_only_the_default_dir() {
+        // T2131: true for the default itself, false for any other
+        // (here, tempdir) directory. Pure equality — neither path
+        // needs to exist.
+        assert!(cache_dir_is_default(&render_cache_dir()));
+        assert!(!cache_dir_is_default(&temp_dir("default-label")));
+    }
+
+    #[test]
     fn resolver_env_override_wins_verbatim() {
         // No OpenEditor/render-cache suffix is appended to the override.
         assert_eq!(
@@ -3919,7 +3957,10 @@ mod tests {
         )
         .expect_err("short rgba is rejected");
         assert!(short.contains("rgba length 3"), "names the actual length: {short}");
-        assert!(short.contains("2 * 2 * 4 = 16"), "names the expected length: {short}");
+        assert!(
+            short.contains("width 2 * height 2 * 4 = 16"),
+            "names the expected length: {short}"
+        );
         assert!(
             short.contains(&payload_path.display().to_string()),
             "names the payload: {short}"

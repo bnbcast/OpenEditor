@@ -497,12 +497,61 @@ fn unique_output_prefix() -> PathBuf {
     std::env::temp_dir().join(format!("openreel-whisper-{}-{n}", std::process::id()))
 }
 
+/// JSON output path for a whisper-cli `-of` output prefix (T2112):
+/// whisper-cli appends `.json` to the whole `-of` prefix (see the
+/// argv builders, which pass the prefix verbatim after `-of`), so the
+/// JSON lands beside the prefix as `<prefix>.json`. This is a literal
+/// append to the prefix's `file_name`, *not* `set_extension`: a
+/// dotted prefix such as `a.b` yields `a.b.json`, whereas
+/// `set_extension("json")` would replace `b` and yield `a.json`. A
+/// prefix with no `file_name` (e.g. `""`, `/`, or `..`) falls back to
+/// `parent.join(".json")` — bare `.json` when there is no parent —
+/// as documented in [`append_output_suffix`]. Pure; no filesystem
+/// access.
+pub fn whisper_output_json_path(output_prefix: &Path) -> PathBuf {
+    append_output_suffix(output_prefix, ".json")
+}
+
+/// Text output path for a whisper-cli `-of` output prefix (T2112):
+/// the `.txt` counterpart of [`whisper_output_json_path`]. The same
+/// literal-append rule applies — `a.b` yields `a.b.txt`, never
+/// `a.txt` — and a prefix with no `file_name` falls back to
+/// `parent.join(".txt")` (bare `.txt` when there is no parent). Pure;
+/// no filesystem access.
+pub fn whisper_output_text_path(output_prefix: &Path) -> PathBuf {
+    append_output_suffix(output_prefix, ".txt")
+}
+
+/// Append `suffix` (including its leading `.`) to the whole of
+/// `output_prefix`'s `file_name`, keeping it beside the prefix under
+/// the same parent. Appending — rather than `set_extension`, which
+/// replaces any existing extension — matches whisper-cli's `-of`
+/// semantics for dotted prefixes: `a.b` -> `a.b.json`, never
+/// `a.json`. A prefix with no `file_name` (empty, a root, or a
+/// trailing `..`) cannot be appended to, so it falls back to
+/// `parent.join(suffix)` (e.g. `out/..` -> `out/.json`), or to the
+/// bare suffix when there is no parent (e.g. `/` -> `.json`).
+fn append_output_suffix(output_prefix: &Path, suffix: &str) -> PathBuf {
+    match output_prefix.file_name() {
+        Some(file_name) => {
+            let mut appended = file_name.to_os_string();
+            appended.push(suffix);
+            output_prefix
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(appended)
+        }
+        None => output_prefix
+            .parent()
+            .map(|parent| parent.join(suffix))
+            .unwrap_or_else(|| PathBuf::from(suffix)),
+    }
+}
+
 /// The `.json` path whisper-cli writes for output prefix `prefix`
-/// (the prefix itself carries no extension, so this appends one).
+/// (see [`whisper_output_json_path`]).
 fn json_path_for_prefix(prefix: &Path) -> PathBuf {
-    let mut path = prefix.to_path_buf();
-    path.set_extension("json");
-    path
+    whisper_output_json_path(prefix)
 }
 
 /// Whisper sidecar backend: spawns [`Self::program`] (default:
@@ -2320,6 +2369,67 @@ mod tests {
             json_path_for_prefix(&first).extension().unwrap(),
             std::ffi::OsStr::new("json")
         );
+    }
+
+    #[test]
+    fn whisper_output_paths_append_suffix_without_replacing_dots() {
+        // T2112: whisper-cli appends `.json`/`.txt` to the whole `-of`
+        // prefix, so a dotted prefix keeps its dots (`a.b` ->
+        // `a.b.json`); `set_extension` would wrongly yield `a.json`.
+        let json_cases: &[(&str, &str)] = &[
+            ("out", "out.json"),
+            ("a.b", "a.b.json"),
+            ("out/a.b.c", "out/a.b.c.json"),
+            ("out/openreel-whisper-123-4", "out/openreel-whisper-123-4.json"),
+            (".hidden", ".hidden.json"),
+        ];
+        for (prefix, expected) in json_cases {
+            assert_eq!(
+                whisper_output_json_path(Path::new(prefix)),
+                PathBuf::from(expected),
+                "prefix: {prefix:?}"
+            );
+        }
+        // The retained private helper delegates to the same rule.
+        assert_eq!(
+            json_path_for_prefix(Path::new("a.b")),
+            PathBuf::from("a.b.json")
+        );
+
+        let text_cases: &[(&str, &str)] = &[
+            ("out", "out.txt"),
+            ("a.b", "a.b.txt"),
+            ("out/a.b.c", "out/a.b.c.txt"),
+        ];
+        for (prefix, expected) in text_cases {
+            assert_eq!(
+                whisper_output_text_path(Path::new(prefix)),
+                PathBuf::from(expected),
+                "prefix: {prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whisper_output_paths_without_file_name_fall_back_to_parent_suffix() {
+        // T2112 edge: no `file_name` -> `parent.join(".json"/".txt")`,
+        // or the bare suffix when there is no parent at all.
+        let json_cases: &[(&str, &str)] = &[("", ".json"), ("/", ".json"), ("..", ".json"), ("out/..", "out/.json")];
+        for (prefix, expected) in json_cases {
+            assert_eq!(
+                whisper_output_json_path(Path::new(prefix)),
+                PathBuf::from(expected),
+                "prefix: {prefix:?}"
+            );
+        }
+        let text_cases: &[(&str, &str)] = &[("", ".txt"), ("/", ".txt"), ("out/..", "out/.txt")];
+        for (prefix, expected) in text_cases {
+            assert_eq!(
+                whisper_output_text_path(Path::new(prefix)),
+                PathBuf::from(expected),
+                "prefix: {prefix:?}"
+            );
+        }
     }
 
     #[test]

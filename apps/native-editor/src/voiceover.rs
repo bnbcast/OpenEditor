@@ -1891,6 +1891,30 @@ pub fn longest_take_index(takes: &[RecordedTake]) -> Option<usize> {
     longest.map(|(index, _)| index)
 }
 
+/// `mm:ss.s` label for one take's duration (T2111), e.g. a
+/// `duration_sec` of `65.5` -> `"01:05.5"`. Pure delegate to
+/// [`recording_elapsed_label`] (T1928) on the take's **raw**
+/// `duration_sec` -- deliberately not the private
+/// [`sanitized_take_duration_sec`] (T2062) the aggregate helpers
+/// above use to skip invalid takes: this is a per-take display
+/// label, so an invalid duration is labeled, not skipped. The
+/// delegate sanitizes negative/non-finite input to `0`, so such a
+/// take yields `"00:00.0"` with no extra guard here.
+pub fn take_duration_label(take: &RecordedTake) -> String {
+    recording_elapsed_label(take.duration_sec)
+}
+
+/// [`take_duration_label`] for each take in `takes` (T2111): one
+/// `mm:ss.s` label per input take, in input order.
+/// Length-preserving and positional -- unlike
+/// [`takes_total_duration_sec`], invalid takes are not skipped: a
+/// zero/negative/non-finite duration labels as `"00:00.0"` (via
+/// the delegate's sanitization). An empty slice yields an empty
+/// vec. The input slice is untouched.
+pub fn takes_duration_labels(takes: &[RecordedTake]) -> Vec<String> {
+    takes.iter().map(take_duration_label).collect()
+}
+
 /// Indices into `takes` sorted by sanitized duration (T2083): the
 /// shared core of [`takes_sorted_by_duration_desc`] /
 /// [`takes_sorted_by_duration_asc`], which the `descending` flag
@@ -7117,6 +7141,99 @@ mod tests {
             Some(0),
             "equal pair -> first index"
         );
+    }
+
+    // --- T2111: take duration labels -------------------------------------
+
+    #[test]
+    fn take_duration_label_matches_recording_elapsed_label() {
+        // Struct literals (not `recorded_take`/`RecordedTake::new`) so
+        // genuinely invalid stored durations reach the helper as-is:
+        // the label reads the raw `duration_sec` through
+        // `recording_elapsed_label` (T1928) -> `format_timecode`
+        // sanitization, not the private `sanitized_take_duration_sec`
+        // (T2062) skip-filter the aggregate helpers use. Pinning the
+        // delegate's exact behavior: `mm:ss.s`, with
+        // negative/non-finite input sanitizing to `"00:00.0"`.
+        let raw = |duration_sec: f64| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec,
+            device: None,
+        };
+        for (duration_sec, expected) in [
+            (0.0, "00:00.0"),
+            (65.5, "01:05.5"),
+            (600.0, "10:00.0"),
+            (-2.0, "00:00.0"),
+            (f64::NAN, "00:00.0"),
+            (f64::INFINITY, "00:00.0"),
+            (f64::NEG_INFINITY, "00:00.0"),
+        ] {
+            assert_eq!(
+                take_duration_label(&raw(duration_sec)),
+                expected,
+                "duration {duration_sec}"
+            );
+            assert_eq!(
+                take_duration_label(&raw(duration_sec)),
+                recording_elapsed_label(duration_sec),
+                "duration {duration_sec} labels exactly as the delegate does"
+            );
+        }
+        // Takes built via `RecordedTake::new` (invalid durations
+        // collapsed to `0.0` there) label identically.
+        assert_eq!(
+            take_duration_label(&recorded_take("a.wav", f64::NAN)),
+            "00:00.0"
+        );
+        assert_eq!(
+            take_duration_label(&recorded_take("b.wav", -1.0)),
+            "00:00.0"
+        );
+        assert_eq!(
+            take_duration_label(&recorded_take("c.wav", 65.5)),
+            "01:05.5"
+        );
+    }
+
+    #[test]
+    fn takes_duration_labels_maps_each_take_in_order() {
+        let raw = |duration_sec: f64| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec,
+            device: None,
+        };
+        assert!(takes_duration_labels(&[]).is_empty());
+        assert_eq!(
+            takes_duration_labels(&[raw(65.5)]),
+            vec!["01:05.5".to_string()]
+        );
+        let takes = vec![
+            raw(0.0),
+            raw(65.5),
+            raw(f64::NAN),
+            raw(-2.0),
+            raw(f64::INFINITY),
+            raw(600.0),
+        ];
+        let labels = takes_duration_labels(&takes);
+        // One label per take, in input order: invalid takes are
+        // labeled (`"00:00.0"` via the delegate), not skipped as
+        // the T2062 aggregates skip them.
+        assert_eq!(
+            labels,
+            vec![
+                "00:00.0".to_string(),
+                "01:05.5".to_string(),
+                "00:00.0".to_string(),
+                "00:00.0".to_string(),
+                "00:00.0".to_string(),
+                "10:00.0".to_string(),
+            ]
+        );
+        assert_eq!(labels.len(), takes.len());
+        // Pure: the input slice is untouched.
+        assert!(takes[2].duration_sec.is_nan());
     }
 
     // --- T2083: takes sorted by duration --------------------------------

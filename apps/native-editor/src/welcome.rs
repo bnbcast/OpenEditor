@@ -1442,6 +1442,26 @@ pub fn recents_selection_is_visible(state: &WelcomeState) -> bool {
     }
 }
 
+/// Number of recents rows currently rendered: the length of
+/// [`WelcomeState::visible_ordered_recent_indices`] (pinned-first,
+/// filtered by [`WelcomeState::recents_query`]). A blank query
+/// counts every entry in [`WelcomeState::recent`]; a query hides
+/// the entries it does not match (see [`hidden_recent_count`]).
+/// Pure: mutates nothing.
+pub fn visible_recent_count(state: &WelcomeState) -> usize {
+    state.visible_ordered_recent_indices().len()
+}
+
+/// Number of entries in [`WelcomeState::recent`] hidden by the
+/// current [`WelcomeState::recents_query`] filter:
+/// `recent.len()` saturating-subtracting [`visible_recent_count`]
+/// (saturating so an inconsistent visible count can never
+/// underflow). Zero whenever the query matches everything,
+/// including a blank query. Pure: mutates nothing.
+pub fn hidden_recent_count(state: &WelcomeState) -> usize {
+    state.recent.len().saturating_sub(visible_recent_count(state))
+}
+
 /// Move the entry at `from` in [`WelcomeState::recent`] to index
 /// `to` (T1871 manual reorder): the entry is removed at `from` and
 /// inserted at `to`, so it ends up at `to` and every entry between
@@ -4801,6 +4821,63 @@ mod tests {
         state.selected = Some(0);
         assert_eq!(select_last_visible(&mut state), None);
         assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_and_hidden_recent_count_filtered_and_unfiltered() {
+        let dir = temp_fixture_dir("visible-hidden-counts");
+        let mut state = WelcomeState::with_dir(&dir);
+        state.recent = filter_fixture();
+
+        // Unfiltered (blank and whitespace-only queries match
+        // everything): all rows visible, none hidden.
+        for query in ["", "   "] {
+            state.recents_query = query.to_string();
+            assert_eq!(state.visible_ordered_recent_indices(), [0, 1, 2]);
+            assert_eq!(visible_recent_count(&state), 3, "query {query:?}");
+            assert_eq!(hidden_recent_count(&state), 0, "query {query:?}");
+            assert_eq!(
+                visible_recent_count(&state) + hidden_recent_count(&state),
+                state.recent.len(),
+                "query {query:?}"
+            );
+        }
+
+        // Filtered: "projects" renders rows 0 and 1 only (row 2 is
+        // under `archive/`), so one entry is hidden.
+        state.recents_query = "projects".to_string();
+        assert_eq!(state.visible_ordered_recent_indices(), [0, 1]);
+        assert_eq!(visible_recent_count(&state), 2);
+        assert_eq!(hidden_recent_count(&state), 1);
+
+        // A query matching nothing hides every entry.
+        state.recents_query = "no-such-project".to_string();
+        assert_eq!(visible_recent_count(&state), 0);
+        assert_eq!(hidden_recent_count(&state), 3);
+
+        // Pinning reorders but never hides: unfiltered counts are
+        // unchanged, and the hidden count only tracks the filter.
+        state.recents_query.clear();
+        assert!(state.pin(Path::new("archive/Gamma.oreel")));
+        assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
+        assert_eq!(visible_recent_count(&state), 3);
+        assert_eq!(hidden_recent_count(&state), 0);
+        state.recents_query = "projects".to_string();
+        assert_eq!(visible_recent_count(&state), 2);
+        assert_eq!(hidden_recent_count(&state), 1);
+
+        // Pure views: counting never mutated the full list.
+        assert_eq!(state.recent, filter_fixture());
+
+        // Empty list: both counts are zero, filtered or not.
+        state.recent = vec![];
+        assert_eq!(visible_recent_count(&state), 0);
+        assert_eq!(hidden_recent_count(&state), 0);
+        state.recents_query.clear();
+        assert_eq!(visible_recent_count(&state), 0);
+        assert_eq!(hidden_recent_count(&state), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

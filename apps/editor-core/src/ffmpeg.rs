@@ -513,6 +513,38 @@ pub fn has_filter(names: &[String], name: &str) -> bool {
     names.iter().any(|candidate| candidate == name)
 }
 
+/// Whether `needle` is among the filter `names` (T2134): an exact,
+/// case-sensitive equality check, except that `needle` is first
+/// trimmed of leading and trailing whitespace (unlike
+/// [`has_filter`], where `"subtitles "` does not match). A blank
+/// needle -- empty or all-whitespace after trimming -- never
+/// matches, not even a blank entry in `names`. Candidates in
+/// `names` are compared verbatim (not trimmed), so a listed name
+/// must equal the trimmed needle exactly.
+pub fn filter_names_contain(names: &[String], needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    names.iter().any(|candidate| candidate == needle)
+}
+
+/// ASCII case-insensitive variant of [`filter_names_contain`]
+/// (T2134): `needle` is trimmed of leading and trailing whitespace
+/// and a blank needle never matches (see [`filter_names_contain`]),
+/// but the comparison folds ASCII case only
+/// (`eq_ignore_ascii_case`) -- `"SUBTITLES"` matches a listed
+/// `"subtitles"`, while non-ASCII case pairs do not fold.
+pub fn filter_names_contain_ci(names: &[String], needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    names
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
 /// The subset of `wanted` filter names absent from `names` (from
 /// [`parse_filter_names`]), via [`has_filter`]'s exact check (T1277):
 /// callers pass the filters a feature needs (e.g. T1110 burn-in or
@@ -1830,6 +1862,47 @@ mod tests {
         assert!(!has_filter(&names, ""));
         assert!(!has_filter(&names, "scale"));
         assert!(!has_filter(&[], "subtitles"));
+    }
+
+    #[test]
+    fn filter_names_contain_trims_needle_and_rejects_blank() {
+        let names = parse_filter_names(sample_filters_output());
+        assert!(filter_names_contain(&names, "subtitles"));
+        // T2134: the needle is trimmed before the exact comparison.
+        assert!(filter_names_contain(&names, "  subtitles\t"));
+        assert!(filter_names_contain(&names, "\n drawtext "));
+        // Still exact and case-sensitive after trimming.
+        assert!(!filter_names_contain(&names, "Subtitles"));
+        assert!(!filter_names_contain(&names, "subtitle"));
+        assert!(!filter_names_contain(&names, "subtitlesx"));
+        assert!(!filter_names_contain(&names, "scale"));
+        // Blank needles never match, even against a blank entry.
+        assert!(!filter_names_contain(&names, ""));
+        assert!(!filter_names_contain(&names, "   "));
+        assert!(!filter_names_contain(&[String::new()], ""));
+        assert!(!filter_names_contain(&[String::new()], "  "));
+        assert!(!filter_names_contain(&[], "subtitles"));
+    }
+
+    #[test]
+    fn filter_names_contain_ci_is_ascii_case_insensitive() {
+        let names = parse_filter_names(sample_filters_output());
+        assert!(filter_names_contain_ci(&names, "subtitles"));
+        assert!(filter_names_contain_ci(&names, "SUBTITLES"));
+        assert!(filter_names_contain_ci(&names, "SuBtItLeS"));
+        // Trimming applies as in `filter_names_contain`.
+        assert!(filter_names_contain_ci(&names, "  Subtitles\t"));
+        // Still a whole-name match, not a substring/prefix check.
+        assert!(!filter_names_contain_ci(&names, "subtitle"));
+        assert!(!filter_names_contain_ci(&names, "subtitlesx"));
+        assert!(!filter_names_contain_ci(&names, "scale"));
+        // Blank needles never match, even against a blank entry.
+        assert!(!filter_names_contain_ci(&names, ""));
+        assert!(!filter_names_contain_ci(&names, "   "));
+        assert!(!filter_names_contain_ci(&[String::new()], ""));
+        assert!(!filter_names_contain_ci(&[], "subtitles"));
+        // ASCII folding only: non-ASCII case pairs do not match.
+        assert!(!filter_names_contain_ci(&["Ä".to_string()], "ä"));
     }
 
     #[test]

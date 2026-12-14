@@ -1258,6 +1258,23 @@ pub fn mcp_server_status(state: &NativeMcpState) -> McpServerStatus {
     }
 }
 
+/// Number of tools in `state`'s `tools/list` registry
+/// ([`NativeMcpState::tools`]). Delegates straight to `state.tools.len()`
+/// — the same value [`mcp_server_status`] reports as
+/// [`McpServerStatus::tool_count`] — without building a full status.
+pub fn mcp_state_tool_count(state: &NativeMcpState) -> usize {
+    state.tools.len()
+}
+
+/// Whether `state`'s registry contains a tool whose name (trimmed)
+/// equals `name` (trimmed). Returns `false` for an unknown name
+/// (including empty/whitespace-only, for the normal registries,
+/// whose tool names are non-empty).
+pub fn mcp_state_has_tool(state: &NativeMcpState, name: &str) -> bool {
+    let needle = name.trim();
+    state.tools.iter().any(|tool| tool.name.trim() == needle)
+}
+
 /// Stop the listener whose lifecycle is recorded in `state`:
 /// signal the shared shutdown flag the accept loop polls, clear
 /// `running`/`port`/`endpoint_path`, and dial the just-cleared
@@ -4669,6 +4686,60 @@ mod tests {
         assert!(!stopped.running);
         assert_eq!(stopped.port, None);
         assert_eq!(stopped.endpoint_path, None);
+    }
+
+    #[test]
+    fn mcp_state_tool_count_matches_registry_len_dynamically() {
+        // `sample_state` carries its own 2-tool registry.
+        let state = sample_state();
+        assert_eq!(mcp_state_tool_count(&state), state.tools.len());
+        assert_eq!(mcp_state_tool_count(&state), 2);
+        assert_eq!(
+            mcp_state_tool_count(&state),
+            mcp_server_status(&state).tool_count
+        );
+
+        // Default/`new` states carry `default_tools()` (11 tools per
+        // T1947): assert against its length dynamically rather than
+        // hard-coding the count, so registry growth stays green.
+        let expected = default_tools().len();
+        assert_eq!(mcp_state_tool_count(&NativeMcpState::default()), expected);
+        assert_eq!(
+            mcp_state_tool_count(&NativeMcpState::new("test", "welcome")),
+            expected
+        );
+    }
+
+    #[test]
+    fn mcp_state_has_tool_matches_trimmed_registry_names() {
+        let state = sample_state();
+        assert!(mcp_state_has_tool(&state, "get_app_state"));
+        assert!(mcp_state_has_tool(&state, "  get_app_state  "));
+        assert!(mcp_state_has_tool(&state, "future_tool"));
+        // A default tool absent from this state's registry is not found:
+        // the lookup reads `state.tools`, not `default_tools()`.
+        assert!(!mcp_state_has_tool(&state, "seek"));
+        assert!(!mcp_state_has_tool(&state, "no_such_tool"));
+        assert!(!mcp_state_has_tool(&state, ""));
+        assert!(!mcp_state_has_tool(&state, "   "));
+
+        // Every default tool is found (trimmed) on a default state.
+        let default_state = NativeMcpState::default();
+        for tool in default_tools() {
+            assert!(
+                mcp_state_has_tool(&default_state, &tool.name),
+                "missing tool {}",
+                tool.name
+            );
+            assert!(mcp_state_has_tool(
+                &default_state,
+                &format!("  {} ", tool.name)
+            ));
+        }
+        assert_eq!(
+            mcp_state_tool_count(&default_state),
+            default_tools().len()
+        );
     }
 
     #[test]

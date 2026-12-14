@@ -1968,6 +1968,16 @@ pub fn set_settings_current_tab(ctx: &egui::Context, index: usize) {
     });
 }
 
+/// Reset the selected settings tab to the default (`0`, `"General"`):
+/// equivalent to `set_settings_current_tab(ctx, 0)` (T2117). This
+/// affects only the session-only tab state kept in egui temp data
+/// (see [`SETTINGS_TAB_TEMP_ID_STR`] / [`settings_current_tab`]);
+/// persisted [`Settings`] values are untouched — resetting the tab
+/// does not revert, clear, or save any setting.
+pub fn reset_settings_current_tab(ctx: &egui::Context) {
+    set_settings_current_tab(ctx, 0);
+}
+
 /// Show the settings window (always visible while this is called; no
 /// close button) and return whether any setting changed this frame.
 ///
@@ -4167,6 +4177,14 @@ mod tests {
         set_settings_current_tab(&ctx, 3);
         assert_eq!(settings_current_tab(&ctx), 3);
         assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "AI");
+
+        // T2117: reset returns the selected tab to the default
+        // (`0`, "General") — tab state only, no `Settings` involved.
+        set_settings_current_tab(&ctx, 3);
+        assert_eq!(settings_current_tab(&ctx), 3);
+        reset_settings_current_tab(&ctx);
+        assert_eq!(settings_current_tab(&ctx), 0);
+        assert_eq!(SETTINGS_TABS[settings_current_tab(&ctx)], "General");
 
         // Out-of-range indices clamp to the last tab
         // (`SETTINGS_TABS.len() - 1` == 4, "System") instead of

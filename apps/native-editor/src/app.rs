@@ -3378,6 +3378,20 @@ impl NativeEditorApp {
     /// to the timeline duration). Edits write back via
     /// `apply_markers_to_project` (snapshot-compare, T1248 §2 — markers
     /// has no `take_changed`), BEFORE `mark_dirty()` (§0.2).
+    ///
+    /// Beat markers (T2100): after the markers panel, the same window
+    /// hosts `crate::markers::render_beat_markers_section` on the typed
+    /// project's `timeline.beat_markers` (`Option<Vec<...>>`, resolved
+    /// with `get_or_insert_with(Vec::new)`), fed by
+    /// `self.transport.playhead_sec` (above). The section mutates the
+    /// typed vec in place during render (add/delete/sort), so the vec
+    /// is cloned before the render and compared after it
+    /// (`model::TimelineBeatMarker` derives `PartialEq`); a change calls
+    /// `mark_dirty()` only when a typed project is present (the write
+    /// already landed in the model before the dirty call, §0.2). With
+    /// no typed project (mirror-only mode) the section is skipped and
+    /// a weak "Beat markers need a project" label is shown instead —
+    /// there is nowhere typed to persist beats.
     fn markers_window(&mut self, ctx: &egui::Context) {
         if !self.markers_open {
             return;
@@ -3386,6 +3400,11 @@ impl NativeEditorApp {
         let duration_sec = self.export_duration_sec();
         let mut open = self.markers_open;
         let mut seek_target: Option<f64> = None;
+        // T2100 snapshot of the typed beats vec, taken inside the
+        // window closure (before `render_beat_markers_section`
+        // sorts/mutates it in place); `None` = no typed project
+        // (skip-label path below).
+        let mut beats_before: Option<Vec<crate::markers::BeatMarker>> = None;
         egui::Window::new(self.i18n.t("Markers", &[]))
             .id(egui::Id::new("openeditor.markers"))
             .open(&mut open)
@@ -3396,10 +3415,44 @@ impl NativeEditorApp {
                     playhead_sec,
                     duration_sec,
                 );
+                // T2100 beat-markers section (see fn docs): typed
+                // projects only; mirror-only mode shows the skip label.
+                match self.project_file.as_mut() {
+                    Some(f) => {
+                        let beats = f
+                            .project
+                            .timeline
+                            .beat_markers
+                            .get_or_insert_with(Vec::new);
+                        beats_before = Some(beats.clone());
+                        crate::markers::render_beat_markers_section(
+                            ui,
+                            beats,
+                            playhead_sec,
+                        );
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("Beat markers need a project").weak());
+                    }
+                }
             });
         self.markers_open = open;
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
+        }
+        // T2100: beats were mutated in place on the typed model during
+        // the render above; dirty iff the post-render vec differs from
+        // the pre-render clone (typed project present only — the
+        // skip-label path leaves `beats_before` as `None`).
+        if let Some(before) = beats_before.as_ref() {
+            let changed = self
+                .project_file
+                .as_ref()
+                .and_then(|f| f.project.timeline.beat_markers.as_ref())
+                .map_or(false, |after| after != before);
+            if changed {
+                self.mark_dirty();
+            }
         }
         // T1248 §2.3 snapshot method: compare the panel vec against the
         // last written-back snapshot (`markers_last_snapshot`, seeded in

@@ -347,6 +347,14 @@ impl ExportQueue {
         }
     }
 
+    /// Cancel every [`JobState::Queued`] job and return how many were
+    /// cancelled; method form of the free `cancel_all_queued` function
+    /// (see there). [`JobState::Running`], `Done`, `Failed` and
+    /// already-`Cancelled` jobs are left untouched.
+    pub fn cancel_all_queued(&mut self) -> usize {
+        crate::export_queue::cancel_all_queued(self)
+    }
+
     /// Re-queue a failed job for another run; method form of the free
     /// `retry_job` function (see there for the full Failed-only rules,
     /// the [`MAX_JOB_ATTEMPTS`] cap, and what is cleared).
@@ -735,6 +743,52 @@ pub fn retry_all_failed(queue: &mut ExportQueue) -> usize {
         }
     }
     retried
+}
+
+/// Cancel every [`JobState::Queued`] job in `queue` (T2119) and return
+/// how many jobs were cancelled, delegating each cancellation to the
+/// per-job [`ExportQueue::cancel`].
+///
+/// Queued-only by design, enforced *before* delegating: snapshot the
+/// ids of the jobs that are `Queued` at entry, then call
+/// `queue.cancel(id)` for each snapshotted id and count the `true`
+/// returns. The pre-filter is load-bearing, not redundant --
+/// [`ExportQueue::cancel`] cancels a queued *or running* job (its
+/// state half flips both to [`JobState::Cancelled`]; the process half
+/// for a running job is the runner flag via [`cancel_export`]), so
+/// calling it blindly on every job would also cancel `Running` jobs.
+/// Restricting the snapshot to `Queued` compat-preserves every other
+/// state untouched:
+///
+/// - [`JobState::Running`] jobs keep their exact progress -- they are
+///   never passed to `cancel`, and no runner cancel flag is set here;
+///   to stop a running job, use [`ExportQueue::cancel`] together with
+///   [`cancel_export`] as appropriate;
+/// - terminal jobs (`Done` / `Failed` / `Cancelled`) are likewise
+///   never passed to `cancel` (which would refuse them anyway) and
+///   keep their path / error / state verbatim.
+///
+/// Queue order and length are preserved (cancellations are in-place
+/// state flips, not removals), and the call is idempotent: a second
+/// call returns `0` because the formerly queued jobs are now
+/// `Cancelled` and no longer match the pre-filter. An empty queue, or
+/// one with no queued jobs, returns `0` and changes nothing.
+///
+/// Method form: [`ExportQueue::cancel_all_queued`].
+pub fn cancel_all_queued(queue: &mut ExportQueue) -> usize {
+    let queued_ids: Vec<ExportJobId> = queue
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Queued))
+        .map(|job| job.id)
+        .collect();
+    let mut cancelled = 0;
+    for id in queued_ids {
+        if queue.cancel(id) {
+            cancelled += 1;
+        }
+    }
+    cancelled
 }
 
 /// Record (or clear) the non-fatal warning on one job (T1451):
@@ -3978,6 +4032,99 @@ mod tests {
         assert!(!queue.cancel(cancelled), "already cancelled");
         assert!(!queue.cancel(ExportJobId(999)), "unknown id");
         assert_eq!(queue.len(), 5, "cancel never removes jobs");
+    }
+
+    #[test]
+    fn cancel_all_queued_cancels_only_queued_in_mixed_states_and_counts() {
+        // T2119: one job per state plus a second Queued job. The
+        // per-job `cancel` would also cancel Running, so the bulk
+        // helper must pre-filter to Queued -- Running (with its exact
+        // progress) and every terminal job stay untouched.
+        let mut queue = ExportQueue::new();
+        let queued_a = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        let failed = queue.enqueue(settings("d.mp4"), "d");
+        let cancelled = queue.enqueue(settings("e.mp4"), "e");
+        let queued_b = queue.enqueue(settings("f.mp4"), "f");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+        queue.jobs[4].state = JobState::Cancelled;
+        let order_before: Vec<ExportJobId> = queue.jobs.iter().map(|job| job.id).collect();
+
+        assert_eq!(cancel_all_queued(&mut queue), 2, "only the two Queued jobs");
+        assert_eq!(queue.get(queued_a).unwrap().state, JobState::Cancelled);
+        assert_eq!(queue.get(queued_b).unwrap().state, JobState::Cancelled);
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.5 },
+            "Running untouched, unlike per-job cancel"
+        );
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("c.mp4")
+            }
+        );
+        assert_eq!(
+            queue.get(failed).unwrap().state,
+            JobState::Failed {
+                error: "encode exploded".to_string()
+            }
+        );
+        assert_eq!(queue.get(cancelled).unwrap().state, JobState::Cancelled);
+        assert_eq!(queue.len(), 6, "bulk cancel never removes jobs");
+        let order_after: Vec<ExportJobId> = queue.jobs.iter().map(|job| job.id).collect();
+        assert_eq!(order_after, order_before, "queue order preserved");
+
+        // Idempotent: nothing is Queued any more.
+        assert_eq!(cancel_all_queued(&mut queue), 0);
+        assert_eq!(queue.get(running).unwrap().state, JobState::Running { progress01: 0.5 });
+    }
+
+    #[test]
+    fn cancel_all_queued_empty_no_queued_and_method_form() {
+        // T2119: empty queue and a queue with no Queued jobs are
+        // no-ops (count 0, untouched), and the method form delegates
+        // to the free function.
+        let mut empty = ExportQueue::new();
+        assert_eq!(cancel_all_queued(&mut empty), 0);
+        assert!(empty.is_empty());
+
+        let mut no_queued = ExportQueue::new();
+        let running = no_queued.enqueue(settings("a.mp4"), "a");
+        let done = no_queued.enqueue(settings("b.mp4"), "b");
+        no_queued.jobs[0].state = JobState::Running { progress01: 0.25 };
+        no_queued.jobs[1].state = JobState::Done {
+            path: PathBuf::from("b.mp4"),
+        };
+        let before = no_queued.clone();
+        assert_eq!(cancel_all_queued(&mut no_queued), 0);
+        assert_eq!(no_queued, before, "no Queued jobs: queue untouched");
+        assert_eq!(
+            no_queued.get(running).unwrap().state,
+            JobState::Running { progress01: 0.25 }
+        );
+        assert_eq!(
+            no_queued.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("b.mp4")
+            }
+        );
+
+        // All-queued queue via the method form: every job counts.
+        let mut all_queued = ExportQueue::new();
+        let first = all_queued.enqueue(settings("a.mp4"), "a");
+        let second = all_queued.enqueue(settings("b.mp4"), "b");
+        assert_eq!(all_queued.cancel_all_queued(), 2);
+        assert_eq!(all_queued.get(first).unwrap().state, JobState::Cancelled);
+        assert_eq!(all_queued.get(second).unwrap().state, JobState::Cancelled);
+        assert_eq!(all_queued.cancel_all_queued(), 0, "idempotent");
     }
 
     #[test]

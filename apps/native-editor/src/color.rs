@@ -758,6 +758,21 @@ pub fn look_preset_names() -> Vec<&'static str> {
     LOOK_PRESETS.iter().map(|preset| preset.name).collect()
 }
 
+/// Distinct display category names of the built-in presets, in
+/// first-appearance order over [`LOOK_PRESETS`] (each entry is the
+/// corresponding [`LookCategory::label`]; for the lowercase wire ids
+/// see [`LookCategory::as_str`]).
+pub fn look_preset_category_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for preset in LOOK_PRESETS {
+        let label = preset.category.label();
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    names
+}
+
 /// Presets in `category`, in [`LOOK_PRESETS`] (web) order.
 pub fn presets_by_category(category: LookCategory) -> Vec<&'static LookPreset> {
     LOOK_PRESETS
@@ -4014,6 +4029,40 @@ mod tests {
         for (name, preset) in names.iter().zip(LOOK_PRESETS.iter()) {
             assert_eq!(*name, preset.name);
             assert_eq!(look_preset_by_name(name), Some(preset));
+        }
+    }
+
+    #[test]
+    fn look_preset_category_names_are_distinct_in_first_appearance_order() {
+        let names = look_preset_category_names();
+        assert!(!names.is_empty());
+
+        // Derive the expected list by scanning the catalog itself, so
+        // the test follows the presets rather than a hard-coded list:
+        // distinct category labels in first-appearance order.
+        let mut expected: Vec<&'static str> = Vec::new();
+        let mut expected_categories: Vec<LookCategory> = Vec::new();
+        for preset in LOOK_PRESETS {
+            if !expected_categories.contains(&preset.category) {
+                expected_categories.push(preset.category);
+            }
+            let label = preset.category.label();
+            if !expected.contains(&label) {
+                expected.push(label);
+            }
+        }
+        assert_eq!(names, expected);
+        assert_eq!(names.len(), expected_categories.len());
+
+        // Every catalog preset's category is represented.
+        for preset in LOOK_PRESETS {
+            assert!(names.contains(&preset.category.label()), "{}", preset.id);
+            assert!(names.contains(&preset.category_label()), "{}", preset.id);
+        }
+
+        // Names are unique (no repeats in catalog scan order).
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[..index].contains(name), "duplicate category {name}");
         }
     }
 

@@ -737,6 +737,50 @@ pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
     sanitized
 }
 
+/// Linear bus volume of `rack`: the stored [`AudioRackView::volume`]
+/// exactly as carried (no clamping or sanitizing — a dirty stored
+/// value, including a non-positive or non-finite one, is returned as
+/// stored, matching the view's faithful-carry rule), or `1.0` (unity)
+/// when the model carries no volume (`None`). Pure.
+pub fn rack_master_volume_linear(rack: &AudioRackView) -> f64 {
+    rack.volume.unwrap_or(1.0)
+}
+
+/// Bus volume of `rack` in dB: `20 * log10` of the stored linear
+/// [`AudioRackView::volume`]. Pure.
+///
+/// - `None` (the model carries no volume) is unity: `0.0` dB,
+///   matching [`rack_master_volume_linear`]'s `1.0`.
+/// - A finite non-positive volume (`<= 0.0`, `-0.0` included) has no
+///   dB value (`log10` is undefined at/below zero), so it reports the
+///   finite floor [`crate::mixer::MIN_GAIN_DB`] (`-60.0` dB) rather
+///   than `-inf` — the same floor `mixer` uses for a silenced fader.
+///   A finite positive volume whose dB value falls below that floor
+///   (e.g. `0.0001` -> `-80` dB) is floored to [`crate::mixer::MIN_GAIN_DB`]
+///   the same way.
+/// - A non-finite volume (`NaN`, `±inf`) falls back to unity
+///   (`0.0` dB), mirroring `mixer::clamp_gain_db`.
+///
+/// There is deliberately no ceiling clamp: the model's documented
+/// `0..4` range tops out at `20 * log10(4) ~= 12.04` dB (just above
+/// the mixer's `12` dB fader maximum), and a dirty stored value above
+/// `4.0` converts plainly rather than saturating.
+pub fn rack_master_volume_db(rack: &AudioRackView) -> f32 {
+    match rack.volume {
+        None => 0.0,
+        Some(volume) if !volume.is_finite() => 0.0,
+        Some(volume) if volume <= 0.0 => crate::mixer::MIN_GAIN_DB,
+        Some(volume) => {
+            let db = 20.0 * volume.log10();
+            if db <= f64::from(crate::mixer::MIN_GAIN_DB) {
+                crate::mixer::MIN_GAIN_DB
+            } else {
+                db as f32
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Panel state (rack + add-effect menu)
 // ---------------------------------------------------------------------------
@@ -1802,6 +1846,102 @@ mod tests {
         assert!(!rack_is_bypassed(&all_enabled));
     }
 
+    // --- master bus volume (linear / dB) -------------------------------------
+
+    fn rack_with_volume(volume: Option<f64>) -> AudioRackView {
+        AudioRackView {
+            effects: Vec::new(),
+            volume,
+            pan: None,
+        }
+    }
+
+    #[test]
+    fn rack_master_volume_none_is_unity_and_stored_value_passes_through() {
+        // None: unity in both forms.
+        let none = rack_with_volume(None);
+        assert_eq!(rack_master_volume_linear(&none), 1.0);
+        assert_eq!(rack_master_volume_db(&none), 0.0);
+        // The default (empty) rack carries no volume either.
+        assert_eq!(rack_master_volume_linear(&AudioRackView::default()), 1.0);
+        assert_eq!(rack_master_volume_db(&AudioRackView::default()), 0.0);
+
+        // Some(v) is returned exactly as stored by the linear form.
+        for volume in [0.0, 0.5, 1.0, 1.25, 4.0, -1.0] {
+            let rack = rack_with_volume(Some(volume));
+            assert_eq!(rack_master_volume_linear(&rack), volume, "volume {volume}");
+        }
+        // The model_rack fixture (volume Some(1.25)) agrees.
+        let view = AudioRackView::from_model(&model_rack());
+        assert_eq!(rack_master_volume_linear(&view), 1.25);
+    }
+
+    #[test]
+    fn rack_master_volume_db_converts_linear_values() {
+        // Unity and the model_rack fixture value.
+        assert_eq!(rack_master_volume_db(&rack_with_volume(Some(1.0))), 0.0);
+        let fixture_db = rack_master_volume_db(&rack_with_volume(Some(1.25)));
+        assert!((fixture_db - 1.938_200_3).abs() < 1e-6, "{fixture_db}");
+
+        // 20 * log10(v): doubling is ~+6.0206 dB, halving its negation.
+        let doubled = rack_master_volume_db(&rack_with_volume(Some(2.0)));
+        assert!((doubled - 6.020_6).abs() < 1e-4, "{doubled}");
+        let halved = rack_master_volume_db(&rack_with_volume(Some(0.5)));
+        assert!((halved - (-6.020_6)).abs() < 1e-4, "{halved}");
+
+        // No ceiling clamp: the documented model maximum 4.0 converts
+        // plainly to ~12.0412 dB, above the mixer's 12 dB fader max.
+        let maxed = rack_master_volume_db(&rack_with_volume(Some(4.0)));
+        assert!((maxed - 12.041_2).abs() < 1e-4, "{maxed}");
+        assert!(maxed > crate::mixer::MAX_GAIN_DB, "{maxed}");
+    }
+
+    #[test]
+    fn rack_master_volume_db_floors_non_positive_and_tiny_values() {
+        // The floor is the mixer const it documents: -60 dB.
+        assert_eq!(crate::mixer::MIN_GAIN_DB, -60.0);
+        for volume in [0.0, -0.0, -1.0, -0.5] {
+            assert_eq!(
+                rack_master_volume_db(&rack_with_volume(Some(volume))),
+                crate::mixer::MIN_GAIN_DB,
+                "volume {volume}"
+            );
+        }
+        // 0.001 is exactly the floor (-60 dB); smaller positives that
+        // would convert below it are floored to it, not passed through.
+        let at_floor = rack_master_volume_db(&rack_with_volume(Some(0.001)));
+        assert!((at_floor - crate::mixer::MIN_GAIN_DB).abs() < 1e-4, "{at_floor}");
+        assert_eq!(
+            rack_master_volume_db(&rack_with_volume(Some(0.000_1))),
+            crate::mixer::MIN_GAIN_DB
+        );
+    }
+
+    #[test]
+    fn rack_master_volume_db_non_finite_is_unity_and_helpers_are_pure() {
+        for volume in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                rack_master_volume_db(&rack_with_volume(Some(volume))),
+                0.0,
+                "volume {volume}"
+            );
+        }
+        // The linear form carries even a non-finite stored value
+        // through untouched (faithful carry; see its doc comment).
+        assert!(rack_master_volume_linear(&rack_with_volume(Some(f64::NAN))).is_nan());
+        assert_eq!(
+            rack_master_volume_linear(&rack_with_volume(Some(f64::INFINITY))),
+            f64::INFINITY
+        );
+
+        // Pure: neither helper mutates the rack.
+        let rack = rack_with_volume(Some(0.5));
+        let before = rack.clone();
+        let _ = rack_master_volume_linear(&rack);
+        let _ = rack_master_volume_db(&rack);
+        assert_eq!(rack, before);
+    }
+
     // --- lookup by kind ------------------------------------------------------
 
     #[test]
@@ -2755,107 +2895,4 @@ mod tests {
             track_with_rack("track-dup", Some(dup_second)),
         ]);
         let dup_view = rack_view_for_track(&duplicated, "track-dup").expect("dup track");
-        assert_eq!(dup_view, rack_view_from_model(&model_rack()));
-        assert_eq!(dup_view.volume, Some(1.25));
-        assert_eq!(dup_view.effects[0].id, "fx-eq", "not the second duplicate");
         assert_eq!(
-            rack_panel_state_for_track(&duplicated, "track-dup")
-                .expect("dup track")
-                .rack,
-            dup_view
-        );
-
-        // First match wins even when it has no rack: the lookup does
-        // not fall through to the second duplicate.
-        let dup_rackless_first = project_with_tracks_for_rack(vec![
-            track_with_rack("track-dup", None),
-            track_with_rack("track-dup", Some(model_rack())),
-        ]);
-        assert_eq!(rack_view_for_track(&dup_rackless_first, "track-dup"), None);
-        assert_eq!(
-            rack_panel_state_for_track(&dup_rackless_first, "track-dup"),
-            None
-        );
-    }
-
-    #[test]
-    fn rack_for_track_blank_missing_case_mismatch_and_missing_rack_are_none() {
-        let project = project_with_tracks_for_rack(vec![
-            // Blank stored ids are present to prove a blank query
-            // matches nothing — not even them.
-            track_with_rack("", Some(model_rack())),
-            track_with_rack("   ", Some(model_rack())),
-            track_with_rack("track-1", Some(model_rack())),
-            track_with_rack("track-no-rack", None),
-        ]);
-
-        for blank in ["", "   ", "\t\n"] {
-            assert_eq!(
-                rack_view_for_track(&project, blank),
-                None,
-                "query {blank:?}"
-            );
-            assert_eq!(
-                rack_panel_state_for_track(&project, blank),
-                None,
-                "query {blank:?}"
-            );
-        }
-        // ...while a non-blank query still finds the real track past
-        // the blank-id entries.
-        assert!(rack_view_for_track(&project, "track-1").is_some());
-
-        // Missing tracks (and an empty timeline) are None.
-        for missing in ["missing", "track-2"] {
-            assert_eq!(rack_view_for_track(&project, missing), None, "{missing}");
-            assert_eq!(
-                rack_panel_state_for_track(&project, missing),
-                None,
-                "{missing}"
-            );
-        }
-        let empty = project_with_tracks_for_rack(vec![]);
-        assert_eq!(rack_view_for_track(&empty, "track-1"), None);
-        assert_eq!(rack_panel_state_for_track(&empty, "track-1"), None);
-
-        // Comparison is case-sensitive (after trimming both sides).
-        for casing in ["TRACK-1", "Track-1"] {
-            assert_eq!(rack_view_for_track(&project, casing), None, "{casing}");
-            assert_eq!(
-                rack_panel_state_for_track(&project, casing),
-                None,
-                "{casing}"
-            );
-        }
-
-        // Track present but audio_rack is None: None, both entry points.
-        assert_eq!(rack_view_for_track(&project, "track-no-rack"), None);
-        assert_eq!(rack_panel_state_for_track(&project, "track-no-rack"), None);
-
-        // Sequences' timelines are not searched: a track that exists
-        // only inside a sequence does not resolve.
-        let mut seq_only = project_with_tracks_for_rack(vec![]);
-        let seq_source = project_with_tracks_for_rack(vec![track_with_rack(
-            "seq-track",
-            Some(model_rack()),
-        )]);
-        let seq_settings = seq_only.project.settings.clone();
-        let seq_timeline = seq_source.project.timeline.clone();
-        seq_only.project.sequences = Some(vec![model::Sequence {
-            id: "seq-1".to_string(),
-            name: "Sequence 1".to_string(),
-            settings: seq_settings,
-            timeline: seq_timeline,
-            in_point: None,
-            out_point: None,
-            color: None,
-            bin_id: None,
-            source_track_ids: None,
-            created_at: 0,
-            modified_at: 0,
-            extra: BTreeMap::new(),
-        }]);
-        assert_eq!(rack_view_for_track(&seq_only, "seq-track"), None);
-        assert_eq!(rack_panel_state_for_track(&seq_only, "seq-track"), None);
-    }
-}

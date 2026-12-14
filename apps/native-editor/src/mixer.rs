@@ -1094,6 +1094,23 @@ pub fn effective_gain_db_at(base_db: f32, automation: &[AutomationPoint], time_s
     clamp_gain_db(clamp_gain_db(base_db) + sample_automation(automation, time_sec))
 }
 
+/// Effective gain in dB of mixer row `index` at `time_sec` for
+/// `state` (T2126): the free-function form of
+/// [`MixerState::effective_gain_db_at`], to which this delegates
+/// exactly — there is no gain, mute/solo, automation-sampling, or
+/// bounds logic here of its own.
+///
+/// So the returned value is the method's verbatim: a muted or
+/// solo-suppressed row reports [`SILENCE_DB`] (automation never
+/// un-silences a row), an audible row reports its clamped fader
+/// gain plus its lane's sampled offset at `time_sec`, and an
+/// out-of-bounds `index` reports `None`. Pure: `state` is not
+/// mutated. Distinct from [`effective_gain_db_at`], the pure
+/// `base_db + offset` helper this ultimately builds on.
+pub fn track_gain_db_at(state: &MixerState, index: usize, time_sec: f64) -> Option<f32> {
+    state.effective_gain_db_at(index, time_sec)
+}
+
 /// Maximum absolute linear volume of a model volume-automation
 /// point (the model `volume` lanes / `AudioRack.volume` range is
 /// `0..4` in `model.rs`; `1.0` = unity / `0` dB).
@@ -4996,7 +5013,18 @@ mod tests {
         ];
         let original = dirty.clone();
         let converted = automation_offsets_to_model_volume(&dirty);
-        assert_eq!(dirty, original, "input lane is not mutated");
+        // NaN-aware non-mutation check: derived `PartialEq` can never
+        // hold for a lane containing NaN (`NaN != NaN`), however
+        // untouched it is, so compare bit patterns instead (a clone
+        // preserves them exactly, so this still proves non-mutation).
+        assert!(
+            dirty.len() == original.len()
+                && dirty.iter().zip(&original).all(|(point, before)| {
+                    point.time_sec.to_bits() == before.time_sec.to_bits()
+                        && point.value_db.to_bits() == before.value_db.to_bits()
+                }),
+            "input lane is not mutated"
+        );
         assert_eq!(converted.len(), 2);
         // The 0.0 s point collapsed into its within-eps neighbour (last wins).
         assert_eq!(converted[0].time, 0.0005);
@@ -5019,7 +5047,21 @@ mod tests {
         ];
         let original_model = dirty_model.clone();
         let offsets = model_volume_to_automation_offsets(&dirty_model);
-        assert_eq!(dirty_model, original_model, "input lane is not mutated");
+        // Same NaN-aware check as above (model points carry `f64`s):
+        // `assert_eq!` on the vecs could never pass with NaN points in
+        // them, even though the conversion only reads sanitized copies.
+        assert!(
+            dirty_model.len() == original_model.len()
+                && dirty_model
+                    .iter()
+                    .zip(&original_model)
+                    .all(|(point, before)| {
+                        point.time.to_bits() == before.time.to_bits()
+                            && point.value.to_bits() == before.value.to_bits()
+                            && point.extra == before.extra
+                    }),
+            "input lane is not mutated"
+        );
         assert_eq!(offsets.len(), 3);
         assert_eq!(offsets[0].time_sec, 0.0005);
         approx(offsets[0].value_db, -6.0206);

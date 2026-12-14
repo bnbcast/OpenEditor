@@ -7857,6 +7857,7 @@ mod tests {
         assert_eq!(qc_summary(&one), "1 caption issues");
         let mut three = one.clone();
         three.extend(one.iter().cloned());
+        three.extend(one.iter().cloned());
         assert_eq!(qc_summary(&three), "3 caption issues");
     }
 
