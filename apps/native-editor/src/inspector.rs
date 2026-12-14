@@ -1040,6 +1040,39 @@ pub fn stabilize_value_from_view(view: &ClipPropsView) -> serde_json::Value {
     stabilization_to_model_value(&view.stabilization, None)
 }
 
+/// Whether stabilization is enabled in the view
+/// ([`ClipPropsView::stabilization`].`enabled` verbatim; no analysis runs).
+pub fn stabilization_is_enabled(view: &ClipPropsView) -> bool {
+    view.stabilization.enabled
+}
+
+/// Stabilization smoothness in the view, clamped into `0..=1` via
+/// [`clamp_smoothness`] (non-finite falls back to [`DEFAULT_SMOOTHNESS`]).
+/// Reads only: a dirty stored value is clamped for the caller, never
+/// written back into the borrowed view.
+pub fn stabilization_smoothness(view: &ClipPropsView) -> f32 {
+    clamp_smoothness(view.stabilization.smoothness)
+}
+
+/// Apply a stabilization choice to the view: the write counterpart of
+/// [`stabilization_is_enabled`] / [`stabilization_smoothness`].
+///
+/// `enabled` is stored verbatim; `smoothness` is stored as
+/// `clamp_smoothness(smoothness)` — out-of-range input saturates to
+/// `0..=1` and non-finite input falls back to [`DEFAULT_SMOOTHNESS`],
+/// so the stored value is never dirty after this call. View-only: no
+/// model write and no analysis run; a choice differing from the model
+/// or baseline dirties the view (see [`changed_fields`]) until
+/// [`ClipPropsView::apply_to_model_clip`] persists it.
+pub fn apply_stabilization_choice(
+    view: &mut ClipPropsView,
+    enabled: bool,
+    smoothness: f32,
+) {
+    view.stabilization.enabled = enabled;
+    view.stabilization.smoothness = clamp_smoothness(smoothness);
+}
+
 /// Editable properties of the selected clip, as shown in the inspector.
 ///
 /// Standalone view struct for the inspector widgets; bind it to the
@@ -3778,6 +3811,131 @@ mod tests {
         assert_eq!(
             StabilizationState::new(false, -9.0).smoothness,
             MIN_SMOOTHNESS
+        );
+    }
+
+    #[test]
+    fn stabilization_view_accessors_read_enabled_and_clamped_smoothness() {
+        // Default view: disabled at the neutral smoothness.
+        let view = ClipPropsView::default();
+        assert!(!stabilization_is_enabled(&view));
+        assert_eq!(stabilization_smoothness(&view), DEFAULT_SMOOTHNESS);
+
+        // In-range values pass through verbatim.
+        let mut view = ClipPropsView::default();
+        view.stabilization = StabilizationState::new(true, 0.25);
+        assert!(stabilization_is_enabled(&view));
+        assert_eq!(stabilization_smoothness(&view), 0.25);
+
+        // Dirty stored smoothness is clamped/fallen back on read via
+        // `clamp_smoothness`, without mutating the view.
+        view.stabilization.smoothness = 2.0;
+        assert_eq!(stabilization_smoothness(&view), MAX_SMOOTHNESS);
+        assert_eq!(view.stabilization.smoothness, 2.0);
+        view.stabilization.smoothness = -1.0;
+        assert_eq!(stabilization_smoothness(&view), MIN_SMOOTHNESS);
+        view.stabilization.smoothness = f32::NAN;
+        assert_eq!(stabilization_smoothness(&view), DEFAULT_SMOOTHNESS);
+        view.stabilization.smoothness = f32::INFINITY;
+        assert_eq!(stabilization_smoothness(&view), DEFAULT_SMOOTHNESS);
+
+        // `enabled` is read verbatim, independent of smoothness.
+        view.stabilization.enabled = false;
+        view.stabilization.smoothness = 0.75;
+        assert!(!stabilization_is_enabled(&view));
+        assert_eq!(stabilization_smoothness(&view), 0.75);
+    }
+
+    #[test]
+    fn apply_stabilization_choice_sets_enabled_and_clamps_dirty_smoothness() {
+        // Absent model stabilization derives the default state
+        // (disabled, `DEFAULT_SMOOTHNESS`), so a model-seeded view
+        // starts clean against both the clip and the baseline view.
+        let clip = sample_model_clip();
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!stabilization_is_enabled(&baseline));
+        assert_eq!(
+            stabilization_smoothness(&baseline),
+            DEFAULT_SMOOTHNESS
+        );
+
+        // Re-applying the baseline choice is a no-op: not dirty.
+        let mut view = baseline.clone();
+        apply_stabilization_choice(&mut view, false, DEFAULT_SMOOTHNESS);
+        assert!(!view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, DEFAULT_SMOOTHNESS);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        // Enabled-only choice: stored verbatim, dirties only
+        // `stabilization_enabled`.
+        apply_stabilization_choice(&mut view, true, DEFAULT_SMOOTHNESS);
+        assert!(view.stabilization.enabled);
+        assert!(stabilization_is_enabled(&view));
+        assert_eq!(view.stabilization.smoothness, DEFAULT_SMOOTHNESS);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled"]
+        );
+        assert!(has_unsynced_changes(&view, &clip));
+        assert_eq!(count_changed_fields(&view, &baseline), 1);
+
+        // In-range choice: both fields stored verbatim, both dirty,
+        // and no other view field is touched.
+        let mut view = baseline.clone();
+        apply_stabilization_choice(&mut view, true, 0.25);
+        assert!(view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, 0.25);
+        assert_eq!(stabilization_smoothness(&view), 0.25);
+        assert_eq!(view.start_sec, baseline.start_sec);
+        assert_eq!(view.volume, baseline.volume);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled", "stabilization_smoothness"]
+        );
+        assert!(inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 2);
+
+        // Dirty high input is clamped on write (not merely on read):
+        // the stored value is `MAX_SMOOTHNESS`, never the raw input.
+        let mut view = baseline.clone();
+        apply_stabilization_choice(&mut view, true, 2.0);
+        assert!(view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, MAX_SMOOTHNESS);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled", "stabilization_smoothness"]
+        );
+
+        // Dirty low input clamps to `MIN_SMOOTHNESS`; `enabled` is
+        // stored verbatim, independent of the clamp.
+        let mut view = baseline.clone();
+        apply_stabilization_choice(&mut view, false, -1.0);
+        assert!(!view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, MIN_SMOOTHNESS);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_smoothness"]
+        );
+
+        // Non-finite input falls back to `DEFAULT_SMOOTHNESS` on
+        // write, so it adds no smoothness dirtiness; `enabled` still
+        // applies verbatim in both directions.
+        let mut view = baseline.clone();
+        apply_stabilization_choice(&mut view, true, f32::NAN);
+        assert!(view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, DEFAULT_SMOOTHNESS);
+        apply_stabilization_choice(&mut view, false, f32::INFINITY);
+        assert!(!view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, DEFAULT_SMOOTHNESS);
+        apply_stabilization_choice(&mut view, true, f32::NEG_INFINITY);
+        assert!(view.stabilization.enabled);
+        assert_eq!(view.stabilization.smoothness, DEFAULT_SMOOTHNESS);
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["stabilization_enabled"]
         );
     }
 

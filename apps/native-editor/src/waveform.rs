@@ -2034,6 +2034,59 @@ pub fn rms_level(peaks: &[f32]) -> f32 {
     (sum_squares / peaks.len() as f64).sqrt() as f32
 }
 
+/// Center of mass of `peaks`: the magnitude-weighted average index
+/// `sum(i * |v_i|) / sum(|v_i|)` over the finite entries, where `i` is
+/// an entry's index in `peaks` — e.g. the balance point of the peaks
+/// along the slice (a single spike sits exactly at its own index, and
+/// two equal spikes sit at their midpoint).
+///
+/// Sign is irrelevant: entries contribute their magnitude `|v|` as
+/// their weight, and finite magnitudes are not clamped, so a value
+/// above `1.0` weighs proportionally more. Non-finite entries
+/// (`NaN`, `±inf`) are skipped entirely — they contribute no weight —
+/// but they still occupy their index, so the indices of the entries
+/// after them are unchanged. Accumulation is in `f64`, as in
+/// [`rms_level`], so large finite entries cannot overflow an `f32`
+/// intermediate.
+///
+/// Returns `None` when there is no weight to balance: empty `peaks`,
+/// silence (every finite entry `0.0`), or all-non-finite `peaks`.
+pub fn peaks_center_of_mass(peaks: &[f32]) -> Option<f32> {
+    let mut weighted_sum = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    for (index, peak) in peaks.iter().enumerate() {
+        if peak.is_finite() {
+            let weight = f64::from(peak.abs());
+            weighted_sum += index as f64 * weight;
+            weight_sum += weight;
+        }
+    }
+    if weight_sum == 0.0 {
+        None
+    } else {
+        Some((weighted_sum / weight_sum) as f32)
+    }
+}
+
+/// [`peaks_center_of_mass`] normalized to a fraction of the slice:
+/// the center-of-mass index divided by `peaks.len() - 1`, so the
+/// first index maps to `0.0` and the last index to `1.0` (and a
+/// symmetric pair of equal spikes maps to `0.5`).
+///
+/// Returns `None` when `peaks.len() < 2` — a single (or empty) slice
+/// has no span to normalize against, even when the single entry is a
+/// spike with a well-defined [`peaks_center_of_mass`] — and otherwise
+/// propagates [`peaks_center_of_mass`]'s `None` for empty-weight
+/// input (silence or all-non-finite entries). The denominator is the
+/// full slice length, non-finite slots included (they are skipped as
+/// weights but still occupy their index; see [`peaks_center_of_mass`]).
+pub fn peaks_center_of_mass_fraction(peaks: &[f32]) -> Option<f32> {
+    if peaks.len() < 2 {
+        return None;
+    }
+    peaks_center_of_mass(peaks).map(|index| index / (peaks.len() - 1) as f32)
+}
+
 /// Decodes `path` to mono 8 kHz `f32le` samples with the resolved
 /// ffmpeg program ([`decode_program`], i.e.
 /// [`crate::export::ffmpeg_program`]'s `OPENREEL_FFMPEG` env chain with
@@ -5253,6 +5306,60 @@ mod tests {
         assert_eq!(rms_level(&normalized), 1.0);
         assert_eq!(level_at_time(&normalized, 0.9), 1.0);
         assert_eq!(meter_rects(meter_test_rect(), rms_level(&normalized)).len(), 3);
+    }
+
+    #[test]
+    fn peaks_center_of_mass_single_spike_at_its_index() {
+        assert_eq!(peaks_center_of_mass(&[0.0, 0.0, 1.0, 0.0]), Some(2.0));
+        // Sign is irrelevant: the weight is the magnitude.
+        assert_eq!(peaks_center_of_mass(&[0.0, -2.0, 0.0]), Some(1.0));
+        // A lone entry balances at index 0.
+        assert_eq!(peaks_center_of_mass(&[3.0]), Some(0.0));
+        assert_eq!(
+            peaks_center_of_mass_fraction(&[0.0, 0.0, 1.0, 0.0]),
+            Some(2.0 / 3.0)
+        );
+        // Endpoints map to the fraction extremes.
+        assert_eq!(peaks_center_of_mass_fraction(&[1.0, 0.0, 0.0]), Some(0.0));
+        assert_eq!(peaks_center_of_mass_fraction(&[0.0, 0.0, -1.0]), Some(1.0));
+    }
+
+    #[test]
+    fn peaks_center_of_mass_symmetric_pair_at_midpoint() {
+        assert_eq!(peaks_center_of_mass(&[1.0, 0.0, 0.0, 1.0]), Some(1.5));
+        assert_eq!(
+            peaks_center_of_mass_fraction(&[1.0, 0.0, 0.0, 1.0]),
+            Some(0.5)
+        );
+        // Equal magnitudes of opposite sign still balance midway.
+        assert_eq!(peaks_center_of_mass(&[1.0, 0.0, -1.0]), Some(1.0));
+        assert_eq!(peaks_center_of_mass_fraction(&[1.0, 0.0, -1.0]), Some(0.5));
+        // Unequal weights pull the balance toward the heavier spike:
+        // (0 * 2 + 2 * 1) / (2 + 1).
+        assert_close(peaks_center_of_mass(&[2.0, 0.0, 1.0]).unwrap(), 2.0 / 3.0);
+    }
+
+    #[test]
+    fn peaks_center_of_mass_silence_and_non_finite_are_none() {
+        assert_eq!(peaks_center_of_mass(&[]), None);
+        assert_eq!(peaks_center_of_mass(&[0.0, 0.0, 0.0]), None);
+        assert_eq!(
+            peaks_center_of_mass(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            None
+        );
+        assert_eq!(peaks_center_of_mass_fraction(&[0.0, 0.0]), None);
+        assert_eq!(
+            peaks_center_of_mass_fraction(&[f32::NAN, f32::INFINITY]),
+            None
+        );
+        // The fraction needs a span: fewer than two entries is None
+        // even for a spike.
+        assert_eq!(peaks_center_of_mass_fraction(&[]), None);
+        assert_eq!(peaks_center_of_mass_fraction(&[1.0]), None);
+        // Non-finite entries are skipped but keep occupying indices:
+        // the spike stays at index 2 wherever the NaN sits.
+        assert_eq!(peaks_center_of_mass(&[f32::NAN, 0.0, 1.0]), Some(2.0));
+        assert_eq!(peaks_center_of_mass(&[f32::INFINITY, 1.0, 0.0]), Some(1.0));
     }
 
     /// Unique empty directory under the OS temp dir for one test (the

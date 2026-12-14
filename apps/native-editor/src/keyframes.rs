@@ -186,7 +186,10 @@
 //! eased with its predecessor key's easing — sharing the interpolation
 //! core with the view-based [`lane_value_at`] (which keeps its exact
 //! property match, single caller-supplied curve, and view-value
-//! coercion semantics unchanged).
+//! coercion semantics unchanged). [`keyframe_count_for_property`]
+//! (T2146) counts stored keyframes for one property using that same
+//! trimmed, case-sensitive property compare, with no time/value
+//! filtering.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -1471,6 +1474,29 @@ pub fn model_lane_value_at(
     // equal times keep slice order.
     entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
     lane_triples_value_at(&entries, query_sec)
+}
+
+/// Number of stored keyframes carrying `property` (T2146): the count
+/// of `keyframes` whose property matches under the same trim compare
+/// as [`model_lane_value_at`] (T2002) —
+/// `keyframe.property.trim() == property.trim()`, both sides trimmed,
+/// case-sensitive, inner whitespace preserved (so `" opacity "` counts
+/// for `"opacity"`, `"Opacity"` does not, `"position . x"` does not
+/// count for `"position.x"`, and an empty/whitespace-only query
+/// matches only keys whose trimmed property is also empty).
+///
+/// Unlike [`model_lane_value_at`]'s evaluation filtering, this is a
+/// pure property count over the stored slice: no valid-time, numeric
+/// value, or easing filter is applied, so a key with an invalid time
+/// or a non-numeric value still counts for its property. Scans the
+/// whole slice in `O(n)`, assumes no sorted order, and does not mutate
+/// the slice. Pure.
+pub fn keyframe_count_for_property(keyframes: &[model::Keyframe], property: &str) -> usize {
+    let wanted = property.trim();
+    keyframes
+        .iter()
+        .filter(|keyframe| keyframe.property.trim() == wanted)
+        .count()
 }
 
 /// Sort model keyframes by `(time, property)` (stable; non-finite
@@ -6293,6 +6319,90 @@ mod tests {
         assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.0), Some(20.0));
         assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.5), Some(25.0));
         assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.0), Some(30.0));
+    }
+
+    // -- keyframe count for property (T2146) ----------------------------------
+
+    #[test]
+    fn keyframe_count_for_property_trims_both_sides_case_sensitive_inner_whitespace() {
+        let keyframes = vec![
+            model_keyframe("a", 0.0, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("b", 1.0, "  opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("c", 2.0, "opacity ", serde_json::json!(0.0), "linear"),
+            model_keyframe("d", 3.0, "\topacity\n", serde_json::json!(0.0), "linear"),
+            model_keyframe("e", 4.0, "Opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("f", 5.0, "OPACITY", serde_json::json!(0.0), "linear"),
+            model_keyframe("g", 6.0, "volume", serde_json::json!(0.0), "linear"),
+            model_keyframe("h", 7.0, "position . x", serde_json::json!(0.0), "linear"),
+            model_keyframe("i", 8.0, "position.x", serde_json::json!(0.0), "linear"),
+        ];
+
+        // Trim compare on both sides, exactly as in model_lane_value_at.
+        assert_eq!(keyframe_count_for_property(&keyframes, "opacity"), 4);
+        assert_eq!(keyframe_count_for_property(&keyframes, "  opacity  "), 4);
+        assert_eq!(keyframe_count_for_property(&keyframes, "\topacity\n"), 4);
+        // Case-sensitive: only the identically-cased keys count.
+        assert_eq!(keyframe_count_for_property(&keyframes, "Opacity"), 1);
+        assert_eq!(keyframe_count_for_property(&keyframes, "OPACITY"), 1);
+        // Inner whitespace is preserved, never normalized away.
+        assert_eq!(keyframe_count_for_property(&keyframes, "position.x"), 1);
+        assert_eq!(keyframe_count_for_property(&keyframes, "position . x"), 1);
+        // Other lanes and missing properties.
+        assert_eq!(keyframe_count_for_property(&keyframes, "volume"), 1);
+        assert_eq!(keyframe_count_for_property(&keyframes, "missing"), 0);
+        assert_eq!(keyframe_count_for_property(&[], "opacity"), 0, "empty slice");
+    }
+
+    #[test]
+    fn keyframe_count_for_property_empty_query_and_no_time_or_value_filter() {
+        let keyframes = vec![
+            // Empty/whitespace-only trimmed properties: reachable only
+            // from an equally empty/whitespace-only query.
+            model_keyframe(
+                "empty",
+                f64::NAN,
+                "",
+                Value::String("red".to_string()),
+                "linear",
+            ),
+            model_keyframe("spaces", -1.0, "   ", Value::Bool(true), "linear"),
+            // Invalid times and non-numeric values still count: this is
+            // a pure property count, not model_lane_value_at's
+            // usable-key evaluation filter.
+            model_keyframe(
+                "opacity-nan",
+                f64::NAN,
+                "opacity",
+                Value::String("0.5".to_string()),
+                "linear",
+            ),
+            model_keyframe("opacity-neg", -2.0, " opacity ", Value::Null, "linear"),
+            model_keyframe(
+                "opacity-inf",
+                f64::INFINITY,
+                "opacity",
+                serde_json::json!({ "x": 1.0 }),
+                "hold",
+            ),
+            model_keyframe("volume", 0.0, "volume", serde_json::json!(1.0), "linear"),
+        ];
+        let ids_before: Vec<String> = keyframes
+            .iter()
+            .map(|keyframe| keyframe.id.clone())
+            .collect();
+
+        assert_eq!(keyframe_count_for_property(&keyframes, ""), 2);
+        assert_eq!(keyframe_count_for_property(&keyframes, "   "), 2);
+        assert_eq!(keyframe_count_for_property(&keyframes, "\t\n"), 2);
+        assert_eq!(keyframe_count_for_property(&keyframes, "opacity"), 3);
+        assert_eq!(keyframe_count_for_property(&keyframes, " opacity "), 3);
+        assert_eq!(keyframe_count_for_property(&keyframes, "volume"), 1);
+        // The slice is only read, never mutated or reordered.
+        let ids_after: Vec<String> = keyframes
+            .iter()
+            .map(|keyframe| keyframe.id.clone())
+            .collect();
+        assert_eq!(ids_after, ids_before);
     }
 
     // -- lane unification: synchronized add/remove (T1204) --------------------

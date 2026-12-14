@@ -1915,6 +1915,26 @@ pub fn takes_duration_labels(takes: &[RecordedTake]) -> Vec<String> {
     takes.iter().map(take_duration_label).collect()
 }
 
+/// Display label for one take's input device (T2130): the take's
+/// `device` trimmed when non-blank, else [`DEFAULT_DEVICE_NAME`]
+/// (`None` and blank/whitespace-only devices both mean the system
+/// default microphone; see [`RecordedTake::device`]). Only the ends
+/// are trimmed -- interior whitespace is preserved verbatim. Pure:
+/// the take is untouched.
+pub fn take_device_label(take: &RecordedTake) -> String {
+    match take.device.as_deref() {
+        Some(device) => {
+            let trimmed = device.trim();
+            if trimmed.is_empty() {
+                DEFAULT_DEVICE_NAME.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => DEFAULT_DEVICE_NAME.to_string(),
+    }
+}
+
 /// Indices into `takes` sorted by sanitized duration (T2083): the
 /// shared core of [`takes_sorted_by_duration_desc`] /
 /// [`takes_sorted_by_duration_asc`], which the `descending` flag
@@ -7234,6 +7254,66 @@ mod tests {
         assert_eq!(labels.len(), takes.len());
         // Pure: the input slice is untouched.
         assert!(takes[2].duration_sec.is_nan());
+    }
+
+    // --- T2130: take device label ---------------------------------------
+
+    #[test]
+    fn take_device_label_trims_and_falls_back_to_default() {
+        // Struct literals (not `recorded_take`/`RecordedTake::new`) so
+        // blank stored devices reach the helper as-is:
+        // `RecordedTake::new` would already collapse blank -> `None`
+        // and trim the rest. `None`/blank -> `DEFAULT_DEVICE_NAME`
+        // ("Default microphone", T2068); non-blank -> trimmed clone,
+        // interior whitespace preserved.
+        let raw = |device: Option<&str>| RecordedTake {
+            path: "take.wav".to_string(),
+            duration_sec: 1.0,
+            device: device.map(|name| name.to_string()),
+        };
+        for (device, expected) in [
+            (None, DEFAULT_DEVICE_NAME),
+            (Some(""), DEFAULT_DEVICE_NAME),
+            (Some("   "), DEFAULT_DEVICE_NAME),
+            (Some(" \t\n "), DEFAULT_DEVICE_NAME),
+            (Some("USB Microphone"), "USB Microphone"),
+            (Some("  USB Microphone  "), "USB Microphone"),
+            (Some("\tBlue Yeti\n"), "Blue Yeti"),
+            (Some("  Blue   Yeti  "), "Blue   Yeti"),
+            (Some(DEFAULT_DEVICE_NAME), DEFAULT_DEVICE_NAME),
+        ] {
+            assert_eq!(
+                take_device_label(&raw(device)),
+                expected,
+                "device {device:?}"
+            );
+        }
+        // Takes built via `RecordedTake::new` (blank already `None`,
+        // non-blank already trimmed there) label identically.
+        assert_eq!(
+            take_device_label(&RecordedTake::new("a.wav", 1.0, None)),
+            DEFAULT_DEVICE_NAME
+        );
+        assert_eq!(
+            take_device_label(&RecordedTake::new(
+                "b.wav",
+                1.0,
+                Some("   ".to_string())
+            )),
+            DEFAULT_DEVICE_NAME
+        );
+        assert_eq!(
+            take_device_label(&RecordedTake::new(
+                "c.wav",
+                1.0,
+                Some("  USB Microphone  ".to_string())
+            )),
+            "USB Microphone"
+        );
+        // Pure: the input take is untouched.
+        let take = raw(Some("  USB Microphone  "));
+        assert_eq!(take_device_label(&take), "USB Microphone");
+        assert_eq!(take.device.as_deref(), Some("  USB Microphone  "));
     }
 
     // --- T2083: takes sorted by duration --------------------------------

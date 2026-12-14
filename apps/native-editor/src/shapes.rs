@@ -103,6 +103,11 @@
 //! positive-area intersection, and [`overlapping_shape_indices`]
 //! lists the clips overlapping a given clip.
 //!
+//! Clip area (T2147): [`shape_area_fraction`] is one clip's
+//! `rect_frac` box area `w * h` as a canvas fraction, and
+//! [`shapes_total_area_fraction`] sums it over clips (overlaps
+//! double-counted).
+//!
 //! Clip bounds (T1886): [`shape_clips_bounds`] unions the valid
 //! clips' `[x, y, w, h]` rects into `[min_x, min_y, max_x, max_y]`
 //! (distinct from the point hull [`svg_path_bounds`]), and
@@ -1922,6 +1927,45 @@ pub fn overlapping_shape_indices(clips: &[ShapeOverlayClip], index: usize) -> Ve
         })
         .map(|(other, _)| other)
         .collect()
+}
+
+/// Area of one clip's `rect_frac` box as a fraction of the canvas:
+/// `w * h` of its `[x, y, w, h]` rect, computed in `f64` after
+/// validation by `validated_rect_frac`. Pure and spatial only: time
+/// visibility and kind are ignored (the bounding box counts, not
+/// per-kind painted geometry — e.g. a `circle`'s corners included),
+/// and coordinates are used as-is with no clamping to `0..=1` or to
+/// a picture, like [`shape_rects_overlap`].
+///
+/// `rect_frac` is normalized `0..1` of the picture, so for a rect
+/// inside the unit square `w * h` is the fraction of the full-frame
+/// canvas (the picture rect) the box covers — this assumes the
+/// full-frame canvas that normalization implies; a rect extending
+/// outside `0..1` therefore reports a fraction that can exceed
+/// `1.0` geometrically, unclamped. Degenerate rects yield `0.0`:
+/// any non-finite component, or a non-positive width/height (per
+/// `validated_rect_frac`). Distinct from
+/// [`shape_overlap_area_fraction`] (T1855), which is the
+/// intersection of two rects as a fraction of the first one's area.
+pub fn shape_area_fraction(clip: &ShapeOverlayClip) -> f64 {
+    validated_rect_frac(&clip.rect_frac).map_or(0.0, |(_, _, w, h)| w * h)
+}
+
+/// Sum of [`shape_area_fraction`] over `clips`. Pure and spatial
+/// only: time visibility and kind are ignored, exactly as in
+/// [`shape_area_fraction`].
+///
+/// Overlapping clips are double-counted: this is a plain sum of
+/// the individual box areas, NOT the area of their union, so the
+/// total can exceed `1.0` (e.g. two full-frame clips give `2.0`,
+/// and two identical quarter-frame clips give `0.5`, not `0.25`).
+/// Degenerate/non-finite rects contribute `0.0` each (per
+/// [`shape_area_fraction`]) without failing the sum, and an empty
+/// slice yields `0.0`. As in [`shape_area_fraction`], each area is
+/// a canvas fraction only under the full-frame-canvas assumption
+/// that the normalized `0..1` `rect_frac` implies.
+pub fn shapes_total_area_fraction(clips: &[ShapeOverlayClip]) -> f64 {
+    clips.iter().map(shape_area_fraction).sum()
 }
 
 /// Union bounds `[min_x, min_y, max_x, max_y]` of the clips'
@@ -3782,6 +3826,92 @@ mod tests {
             Vec::<usize>::new(),
             "empty slice"
         );
+    }
+
+    // --- clip area (T2147) -------------------------------------------------------
+
+    #[test]
+    fn shape_area_fraction_table() {
+        // (rect, expected w * h); dyadic values keep the f64 exact.
+        let cases: [([f32; 4], f64); 7] = [
+            ([0.0, 0.0, 1.0, 1.0], 1.0),
+            ([0.25, 0.25, 0.5, 0.5], 0.25),
+            ([0.0, 0.0, 0.5, 0.25], 0.125),
+            // Position is irrelevant: only w and h count.
+            ([0.5, 0.75, 0.25, 0.5], 0.125),
+            // Outside the unit square: used as-is, unclamped.
+            ([2.0, 2.0, 0.5, 0.5], 0.25),
+            ([0.0, 0.0, 2.0, 1.0], 2.0),
+            ([0.0, 0.0, 0.25, 0.25], 0.0625),
+        ];
+        for (rect, expected) in cases {
+            let clip = overlay_clip(ShapeKind::Rect, rect);
+            let got = shape_area_fraction(&clip);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "{rect:?}: got {got}, expected {expected}"
+            );
+        }
+        // Kind is ignored (bounding box, not painted geometry).
+        let rect = [0.25, 0.25, 0.5, 0.5];
+        assert_eq!(
+            shape_area_fraction(&overlay_clip(ShapeKind::Circle, rect)),
+            shape_area_fraction(&overlay_clip(ShapeKind::Rect, rect))
+        );
+        // Degenerate/non-finite rects (validated_rect_frac rule) -> 0.
+        for degenerate in [
+            [0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.5, 0.0],
+            [0.0, 0.0, -0.5, 0.5],
+            [0.0, 0.0, 0.5, -1.0],
+            [f32::NAN, 0.0, 0.5, 0.5],
+            [0.0, f32::INFINITY, 0.5, 0.5],
+            [0.0, 0.0, f32::NAN, 0.5],
+            [0.0, 0.0, 0.5, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(
+                shape_area_fraction(&overlay_clip(ShapeKind::Rect, degenerate)),
+                0.0,
+                "degenerate: {degenerate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shapes_total_area_fraction_sums_and_double_counts_overlaps() {
+        // Empty slice sums to 0.
+        assert_eq!(shapes_total_area_fraction(&[]), 0.0);
+        // Single clip is its own area.
+        let single = [overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5])];
+        assert_eq!(shapes_total_area_fraction(&single), 0.25);
+        // Disjoint clips simply add up.
+        let disjoint = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.5, 0.0, 0.5, 0.5]),
+        ];
+        assert_eq!(shapes_total_area_fraction(&disjoint), 0.5);
+        // Overlapping (identical) clips are double-counted, not
+        // unioned: two 0.25 boxes over the same pixels total 0.5.
+        let identical = [
+            overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Ellipse, [0.25, 0.25, 0.5, 0.5]),
+        ];
+        assert_eq!(shapes_total_area_fraction(&identical), 0.5);
+        // The total can exceed 1.0.
+        let full_frame = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]),
+        ];
+        assert_eq!(shapes_total_area_fraction(&full_frame), 2.0);
+        // Degenerate/non-finite clips contribute 0 without failing
+        // the sum; valid neighbours still count.
+        let mixed = [
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.0, 0.5]),
+            overlay_clip(ShapeKind::Rect, [f32::NAN, 0.0, 0.5, 0.5]),
+            overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]),
+        ];
+        assert_eq!(shapes_total_area_fraction(&mixed), 0.5);
     }
 
     // --- lookup by id (T2127) --------------------------------------------------

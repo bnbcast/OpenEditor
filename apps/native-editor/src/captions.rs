@@ -84,17 +84,28 @@
 //!
 //! File IO wrappers ([`cues_from_srt_file`] / [`cues_from_vtt_file`] /
 //! [`cues_from_ass_file`] / [`write_srt_file`] / [`write_vtt_file`] /
-//! [`write_ass_file`]) are the thin path-based counterparts of those
-//! builders/parsers: reads delegate to [`parse_srt`] / [`parse_vtt`] /
-//! [`parse_ass`], writes create missing parent directories and write
-//! [`to_srt`] / [`to_vtt`] / [`build_ass`] output, and every IO or parse
-//! failure names the path. They take a path directly — picking one via
-//! a native file dialog is the app/integrator follow-up — and, like the
-//! parsers, touch no panel state. Speaker handling is inherited from
-//! the parsers/builders: SRT stays lossy (see above), WebVTT voice tags
-//! round-trip, and ASS's builder-written `Speaker: ` text prefix is
-//! recovered as the speaker by [`parse_ass`] (the builder's sanitizing
-//! aside — see [`build_ass_with_style`]).
+//! [`write_ass_file`] / [`write_txt_file`], plus the extension-dispatching
+//! [`write_cues_file`] / [`cues_from_file`]) are the thin path-based
+//! counterparts of those builders/parsers: reads delegate to
+//! [`parse_srt`] / [`parse_vtt`] / [`parse_ass`], writes create missing
+//! parent directories and write [`to_srt`] / [`to_vtt`] /
+//! [`build_ass`] output, and every IO or parse failure names the path.
+//! They take a path directly — picking one via a native file dialog is
+//! the app/integrator follow-up — and, like the parsers, touch no panel
+//! state. Speaker handling is inherited from the parsers/builders: SRT
+//! stays lossy (see above), WebVTT voice tags round-trip, and ASS's
+//! builder-written `Speaker: ` text prefix is recovered as the speaker
+//! by [`parse_ass`] (the builder's sanitizing aside — see
+//! [`build_ass_with_style`]). TXT is write-only here: there is no
+//! `cues_from_txt_file`, deliberately — the whole-second plain-text
+//! format [`crate::transcript::build_txt`] emits carries start times
+//! only (no end times) and preserves multiline cue text as untimestamped
+//! continuation lines, so any reader would have to invent end times and
+//! guess cue boundaries/speakers rather than parse unambiguously (see
+//! [`write_txt_file`]). The dispatchers keep that asymmetry:
+//! [`write_cues_file`] accepts `.txt` (delegating to [`write_txt_file`]),
+//! while [`cues_from_file`] rejects `.txt` alongside unknown/missing
+//! extensions rather than inventing cues from it.
 //!
 //! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
 //! [`nudge_cue_times`]) retime cues in place without touching text or
@@ -484,6 +495,53 @@ pub fn next_cue_start_after(playhead_sec: f64, existing: &[CaptionCueView]) -> O
         }
     }
     next
+}
+
+/// Earliest start / latest end across `cues`: `(min start, max end)` over
+/// the valid cues, each edge passed through `sanitize_sec` (non-positive
+/// times become `0.0` — but see the validity rules below). Order
+/// independent; `cues` is neither mutated nor sorted. Pure.
+///
+/// A cue counts only when both of its times are usable:
+///
+/// * **Both raw times finite**, checked *before* sanitizing (the same
+///   raw-`is_finite` guard [`next_cue_start_after`] applies to starts,
+///   extended to both edges). This pre-check matters: `sanitize_sec`
+///   maps a non-finite time to `0.0`, so a NaN-start cue would otherwise
+///   drag the minimum to `0.0`, and a valid start paired with a
+///   non-finite end would still claim its start. If either raw time is
+///   NaN or infinite the whole cue is skipped.
+/// * **Sanitized end strictly after sanitized start** — the temporal
+///   half of `exportable_cues`' rule, so zero-duration, inverted, and
+///   negative-clamped-to-a-point (`0.0..0.0`) cues are skipped and the
+///   returned span can never invert. Finite negative times that survive
+///   this rule clamp to `0.0` (e.g. `-2.0..6.0` contributes a `0.0`
+///   start).
+///
+/// Text and speaker are ignored: unlike `exportable_cues`, a blank-text
+/// cue still occupies its time range, because this is a span of cue
+/// *times*, not an export selection.
+///
+/// Returns `(0.0, 0.0)` when no cue is valid (empty slice, or every cue
+/// skipped above) — read that as "no span"; a valid span always has
+/// `end > start >= 0.0`, so it stays distinguishable from this fallback.
+pub fn cues_time_span(cues: &[CaptionCueView]) -> (f64, f64) {
+    let mut span: Option<(f64, f64)> = None;
+    for cue in cues {
+        if !cue.start_sec.is_finite() || !cue.end_sec.is_finite() {
+            continue;
+        }
+        let start = sanitize_sec(cue.start_sec);
+        let end = sanitize_sec(cue.end_sec);
+        if end <= start {
+            continue;
+        }
+        span = Some(match span {
+            Some((min_start, max_end)) => (min_start.min(start), max_end.max(end)),
+            None => (start, end),
+        });
+    }
+    span.unwrap_or((0.0, 0.0))
 }
 
 /// End time for a new cue starting at (sanitized) `start_sec`: `start +
@@ -2413,7 +2471,8 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// File IO wrappers: SRT / WebVTT / ASS files (path-in, path-out)
+// File IO wrappers: SRT / WebVTT / ASS / TXT files (path-in, path-out;
+// TXT is path-out only — see `write_txt_file`)
 // ---------------------------------------------------------------------------
 
 /// Create `path`'s parent directory (and any missing ancestors), when it
@@ -2535,6 +2594,136 @@ pub fn write_ass_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String
     std::fs::write(path, build_ass(cues)).map_err(|err| {
         format!("failed to write ASS file {}: {err}", path.display())
     })
+}
+
+/// Write `cues` to the plain-text (TXT) file at `path`: missing parent
+/// directories are created first, then the file is written (truncating
+/// any existing file). Every failure names `path`. Choosing `path`
+/// (file dialogs) is an app follow-up; no panel state is touched.
+///
+/// Builder note (verified signature): this module has no `build_txt`
+/// of its own — the whole-second plain-text exporter lives in
+/// `crate::transcript` as
+/// `build_txt(&[TranscriptCueView], include_timestamps, include_speakers)`.
+/// Each [`CaptionCueView`] is therefore mapped field-for-field onto a
+/// `crate::transcript::TranscriptCueView` (empty id, no words — the
+/// builder emits cue `text`, never a words join) and the output of
+/// `crate::transcript::build_txt(.., true, true)` is written: one
+/// `[HH:MM:SS] Speaker: text` line per selectable cue (`Speaker: `
+/// omitted for a missing/blank-after-sanitizing speaker, blank and
+/// degenerate cues dropped, sorted by start then end), the timestamp
+/// being the cue's sanitized *start* at whole-second resolution
+/// (sub-seconds dropped). An empty selection yields an empty file.
+///
+/// There is deliberately **no** `cues_from_txt_file` reader: that
+/// format is not parseable back into [`CaptionCueView`]s
+/// unambiguously. It carries no end times at all (any end in a reader
+/// would be invented — next-start, a fixed duration, or a reading-speed
+/// estimate), internal line breaks of a cue's text are preserved as
+/// untimestamped continuation lines (indistinguishable from a malformed
+/// line or text that itself begins `[HH:MM:SS]`), and the
+/// `Speaker: ` prefix cannot be told apart from speakerless text
+/// beginning `Word: `. On top of that the whole-second starts are
+/// lossy. A future reader would need to pick and document those
+/// conventions explicitly; this wrapper does not guess them.
+pub fn write_txt_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
+    create_parent_dirs(path)?;
+    let transcript_cues: Vec<crate::transcript::TranscriptCueView> = cues
+        .iter()
+        .map(|cue| {
+            crate::transcript::TranscriptCueView::new(
+                String::new(),
+                cue.start_sec,
+                cue.end_sec,
+                cue.text.clone(),
+                cue.speaker.clone(),
+                Vec::new(),
+            )
+        })
+        .collect();
+    std::fs::write(
+        path,
+        crate::transcript::build_txt(&transcript_cues, true, true),
+    )
+    .map_err(|err| format!("failed to write TXT file {}: {err}", path.display()))
+}
+
+/// Extension of `path` as written, for the dispatchers below: the
+/// [`Path::extension`] converted lossily to a string (non-UTF-8 bytes
+/// become replacement characters), or the empty string when `path` has
+/// no extension. Matching in the dispatchers lowercases it; the
+/// unsupported-extension errors report this original form.
+fn caption_file_extension(path: &Path) -> String {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Write `cues` to `path`, dispatching on its extension
+/// (case-insensitive): `.srt` delegates to [`write_srt_file`], `.vtt` to
+/// [`write_vtt_file`], `.ass` to [`write_ass_file`], and `.txt` to
+/// [`write_txt_file`]. Everything else about the write — creating
+/// missing parent directories, cue selection/sorting and speaker
+/// handling inherited from each builder, and failures naming `path` —
+/// is exactly the delegated writer's; this dispatcher only picks it.
+///
+/// An unknown or missing extension is rejected without touching the
+/// filesystem with exactly
+/// `Err(format!("unsupported caption file extension: {}", ext))`, where
+/// `ext` is the path's extension as written (see
+/// `caption_file_extension`; empty when there is none, so a path with
+/// no extension yields `"unsupported caption file extension: "`).
+/// Choosing `path` (file dialogs) is an app follow-up; no panel state
+/// is touched.
+pub fn write_cues_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
+    let ext = caption_file_extension(path);
+    match ext.to_ascii_lowercase().as_str() {
+        "srt" => write_srt_file(path, cues),
+        "vtt" => write_vtt_file(path, cues),
+        "ass" => write_ass_file(path, cues),
+        "txt" => write_txt_file(path, cues),
+        _ => Err(format!("unsupported caption file extension: {}", ext)),
+    }
+}
+
+/// Load cues from `path`, dispatching on its extension
+/// (case-insensitive): `.srt` delegates to [`cues_from_srt_file`],
+/// `.vtt` to [`cues_from_vtt_file`], and `.ass` to
+/// [`cues_from_ass_file`]. Everything else — read/parse failures naming
+/// `path` and the per-format speaker caveats (SRT lossy, WebVTT voice
+/// tags and the ASS `Speaker: ` prefix recovered) — is exactly the
+/// delegated reader's; this dispatcher only picks it. No panel state
+/// is touched.
+///
+/// There is deliberately **no `.txt` reader here**, mirroring the
+/// absence of a `cues_from_txt_file` (see [`write_txt_file`]): TXT is
+/// write-only because [`crate::transcript::build_txt`] emits
+/// whole-second start times only (no end times), preserves multiline
+/// cue text as untimestamped continuation lines, and writes speakers
+/// as an ambiguous `Speaker: ` prefix — lossy and ambiguous to read
+/// back without inventing end times and guessing cue boundaries and
+/// speakers. A `.txt` path is therefore rejected (even though
+/// [`write_cues_file`] accepts `.txt` for writing) with
+/// `unsupported caption file extension: {ext}` plus that write-only
+/// explanation. Any other unknown or missing extension is rejected
+/// with exactly
+/// `Err(format!("unsupported caption file extension: {}", ext))`
+/// (empty `ext` when the path has none), before any file access.
+pub fn cues_from_file(path: &Path) -> Result<Vec<CaptionCueView>, String> {
+    let ext = caption_file_extension(path);
+    match ext.to_ascii_lowercase().as_str() {
+        "srt" => cues_from_srt_file(path),
+        "vtt" => cues_from_vtt_file(path),
+        "ass" => cues_from_ass_file(path),
+        "txt" => Err(format!(
+            "unsupported caption file extension: {} (TXT is write-only: \
+             whole-second starts only, no end times, and multiline cue \
+             text as untimestamped continuation lines make it \
+             lossy/ambiguous to read back; see `write_txt_file`)",
+            ext
+        )),
+        _ => Err(format!("unsupported caption file extension: {}", ext)),
+    }
 }
 
 /// ASS `PlayResX`: the horizontal resolution all style coordinates
@@ -4641,6 +4830,67 @@ mod tests {
         assert_eq!(next_cue_start_after(12.0, &existing), None);
     }
 
+    // -- cues_time_span ------------------------------------------------------
+
+    #[test]
+    fn cues_time_span_single_and_unsorted_min_max() {
+        assert_eq!(cues_time_span(&[cue(3.0, 7.0, "only")]), (3.0, 7.0));
+        // Unsorted / overlapping: earliest start and latest end win,
+        // wherever they sit in the slice.
+        let cues = vec![cue(10.0, 12.0, "b"), cue(2.0, 4.0, "a"), cue(5.0, 20.0, "c")];
+        assert_eq!(cues_time_span(&cues), (2.0, 20.0));
+    }
+
+    #[test]
+    fn cues_time_span_empty_and_all_invalid_is_zero() {
+        assert_eq!(cues_time_span(&[]), (0.0, 0.0));
+        // Every entry invalid: non-finite raw times, zero-duration,
+        // inverted, and negative-clamped-to-a-point cues all skip.
+        let invalid = vec![
+            cue(f64::NAN, 8.0, "nan start"),
+            cue(2.0, f64::INFINITY, "inf end"),
+            cue(5.0, 5.0, "zero"),
+            cue(8.0, 3.0, "inverted"),
+            cue(-2.0, -1.0, "negative"),
+        ];
+        assert_eq!(cues_time_span(&invalid), (0.0, 0.0));
+    }
+
+    #[test]
+    fn cues_time_span_skips_nonfinite_cues_before_sanitizing() {
+        // A non-finite time would sanitize to 0.0 and drag the minimum
+        // to 0.0 (or claim a start whose end is unusable); the whole cue
+        // is skipped instead, on either edge.
+        let cues = vec![
+            cue(f64::NAN, 100.0, "nan start"),
+            cue(1.0, f64::NAN, "nan end"),
+            cue(f64::NEG_INFINITY, 9.0, "-inf start"),
+            cue(2.0, f64::INFINITY, "inf end"),
+            cue(4.0, 6.0, "valid"),
+        ];
+        assert_eq!(cues_time_span(&cues), (4.0, 6.0));
+    }
+
+    #[test]
+    fn cues_time_span_sanitizes_finite_negative_times() {
+        // Finite negatives clamp to 0.0 via sanitize_sec when the
+        // sanitized end still exceeds the start...
+        let cues = vec![cue(-2.0, 6.0, "neg start"), cue(10.0, 12.0, "later")];
+        assert_eq!(cues_time_span(&cues), (0.0, 12.0));
+        // ...but a cue clamped to the point 0.0..0.0 is degenerate and
+        // skipped rather than pulling the span to 0.0.
+        let cues = vec![cue(-5.0, -1.0, "neg both"), cue(4.0, 6.0, "valid")];
+        assert_eq!(cues_time_span(&cues), (4.0, 6.0));
+    }
+
+    #[test]
+    fn cues_time_span_ignores_text_content() {
+        // Time span only: a blank-text cue still occupies its range
+        // (unlike exportable_cues, which would drop it from exports).
+        let cues = vec![cue(1.0, 9.0, ""), cue(4.0, 6.0, "hi")];
+        assert_eq!(cues_time_span(&cues), (1.0, 9.0));
+    }
+
     // -- seek on cue click ---------------------------------------------------
 
     #[test]
@@ -5644,6 +5894,228 @@ mod tests {
             cues_from_ass_file(&ass_path).expect("read ASS from new parent dirs"),
             cues
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn txt_file_write_creates_parent_dirs_and_writes_timed_speaker_lines() {
+        let dir = caption_files_temp_dir("txt-write");
+        let cues = caption_files_sample_cues();
+        let path = dir.join("nested").join("deeper").join("captions.txt");
+        assert!(!path.parent().unwrap().exists());
+
+        write_txt_file(&path, &cues).expect("write TXT into new parent dirs");
+        assert!(path.is_file());
+        // Exact `crate::transcript::build_txt(.., true, true)` output:
+        // whole-second starts (0.5s -> `[00:00:00]`), `Ada: ` prefix on
+        // the speaker cue only. There is no matching reader by design
+        // (see `write_txt_file`), so this pins the written bytes only.
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read written TXT file"),
+            "[00:00:00] Ada: Hello world\n[00:00:02] No speaker\n"
+        );
+
+        // Multiline cue text keeps its internal line break as an
+        // untimestamped continuation line — one of the reasons the
+        // format has no unambiguous reader.
+        let multi_path = dir.join("multi.txt");
+        let multi = vec![CaptionCueView::new(
+            1.0,
+            2.0,
+            "line one\nline two",
+            None,
+        )];
+        write_txt_file(&multi_path, &multi).expect("write multiline TXT file");
+        assert_eq!(
+            std::fs::read_to_string(&multi_path).expect("read multiline TXT file"),
+            "[00:00:01] line one\nline two\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn txt_file_write_empty_selection_is_empty_and_err_names_path() {
+        let dir = caption_files_temp_dir("txt-empty");
+
+        // No selectable cues (empty input, and blank/degenerate-only)
+        // inherits `build_txt`'s rule: an empty file.
+        let empty_path = dir.join("empty.txt");
+        write_txt_file(&empty_path, &[]).expect("write empty TXT file");
+        assert_eq!(
+            std::fs::read_to_string(&empty_path).expect("read empty TXT file"),
+            ""
+        );
+        let unselectable = vec![cue(0.0, 1.0, "   "), cue(1.0, 1.0, "nope")];
+        write_txt_file(&empty_path, &unselectable).expect("rewrite TXT file");
+        assert_eq!(
+            std::fs::read_to_string(&empty_path).expect("read rewritten TXT file"),
+            ""
+        );
+
+        // Writing onto an existing directory fails and names the path.
+        let err = write_txt_file(&dir, &caption_files_sample_cues()).unwrap_err();
+        assert!(err.contains(&dir.display().to_string()), "{err:?}");
+        assert!(err.contains("failed to write TXT file"), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_cues_file_dispatches_by_extension_case_insensitively() {
+        let dir = caption_files_temp_dir("dispatch-write");
+        let cues = caption_files_sample_cues();
+        let txt_expected = "[00:00:00] Ada: Hello world\n[00:00:02] No speaker\n";
+
+        let srt_path = dir.join("captions.srt");
+        write_cues_file(&srt_path, &cues).expect("dispatch SRT write");
+        assert_eq!(
+            std::fs::read_to_string(&srt_path).expect("read dispatched SRT file"),
+            to_srt(&cues)
+        );
+
+        let vtt_path = dir.join("captions.vtt");
+        write_cues_file(&vtt_path, &cues).expect("dispatch WebVTT write");
+        assert_eq!(
+            std::fs::read_to_string(&vtt_path).expect("read dispatched WebVTT file"),
+            to_vtt(&cues)
+        );
+
+        let ass_path = dir.join("captions.ass");
+        write_cues_file(&ass_path, &cues).expect("dispatch ASS write");
+        assert_eq!(
+            std::fs::read_to_string(&ass_path).expect("read dispatched ASS file"),
+            build_ass(&cues)
+        );
+
+        let txt_path = dir.join("captions.txt");
+        write_cues_file(&txt_path, &cues).expect("dispatch TXT write");
+        assert_eq!(
+            std::fs::read_to_string(&txt_path).expect("read dispatched TXT file"),
+            txt_expected
+        );
+
+        // Extension matching is case-insensitive.
+        let upper_srt = dir.join("CAPTIONS.SRT");
+        write_cues_file(&upper_srt, &cues).expect("dispatch uppercase SRT write");
+        assert_eq!(
+            std::fs::read_to_string(&upper_srt).expect("read uppercase SRT file"),
+            to_srt(&cues)
+        );
+        let mixed_vtt = dir.join("captions.VtT");
+        write_cues_file(&mixed_vtt, &cues).expect("dispatch mixed-case WebVTT write");
+        assert_eq!(
+            std::fs::read_to_string(&mixed_vtt).expect("read mixed-case WebVTT file"),
+            to_vtt(&cues)
+        );
+        let upper_ass = dir.join("captions.Ass");
+        write_cues_file(&upper_ass, &cues).expect("dispatch mixed-case ASS write");
+        assert_eq!(
+            std::fs::read_to_string(&upper_ass).expect("read mixed-case ASS file"),
+            build_ass(&cues)
+        );
+        let upper_txt = dir.join("captions.TXT");
+        write_cues_file(&upper_txt, &cues).expect("dispatch uppercase TXT write");
+        assert_eq!(
+            std::fs::read_to_string(&upper_txt).expect("read uppercase TXT file"),
+            txt_expected
+        );
+
+        // Parent-directory creation is inherited from the delegated writers.
+        let nested = dir.join("nested").join("deeper").join("captions.srt");
+        write_cues_file(&nested, &cues).expect("dispatch SRT write into new parent dirs");
+        assert!(nested.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cues_from_file_dispatches_by_extension() {
+        let dir = caption_files_temp_dir("dispatch-read");
+        let cues = caption_files_sample_cues();
+
+        let srt_path = dir.join("captions.srt");
+        write_cues_file(&srt_path, &cues).expect("write SRT for dispatch read");
+        // SRT stays lossy through the dispatcher, as through its own reader.
+        assert_eq!(
+            cues_from_file(&srt_path).expect("dispatch SRT read"),
+            vec![cue(0.5, 1.5, "Ada: Hello world"), cue(2.0, 3.5, "No speaker")]
+        );
+
+        let vtt_path = dir.join("captions.vtt");
+        write_cues_file(&vtt_path, &cues).expect("write WebVTT for dispatch read");
+        assert_eq!(cues_from_file(&vtt_path).expect("dispatch WebVTT read"), cues);
+
+        let ass_path = dir.join("captions.ass");
+        write_cues_file(&ass_path, &cues).expect("write ASS for dispatch read");
+        assert_eq!(cues_from_file(&ass_path).expect("dispatch ASS read"), cues);
+
+        // Extension matching is case-insensitive on the read side too.
+        let upper_vtt = dir.join("CAPTIONS.VTT");
+        write_cues_file(&upper_vtt, &cues).expect("write uppercase WebVTT");
+        assert_eq!(
+            cues_from_file(&upper_vtt).expect("dispatch uppercase WebVTT read"),
+            cues
+        );
+        let upper_srt = dir.join("CAPTIONS.SRT");
+        write_cues_file(&upper_srt, &cues).expect("write uppercase SRT");
+        assert_eq!(
+            cues_from_file(&upper_srt).expect("dispatch uppercase SRT read"),
+            vec![cue(0.5, 1.5, "Ada: Hello world"), cue(2.0, 3.5, "No speaker")]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_file_dispatch_rejects_unknown_missing_extension_and_txt_reads() {
+        let dir = caption_files_temp_dir("dispatch-unknown");
+        let cues = caption_files_sample_cues();
+
+        // Unknown extension: exact documented error, and no file is created.
+        let unknown = dir.join("captions.xyz");
+        assert_eq!(
+            write_cues_file(&unknown, &cues).unwrap_err(),
+            "unsupported caption file extension: xyz"
+        );
+        assert!(!unknown.exists());
+        assert_eq!(
+            cues_from_file(&unknown).unwrap_err(),
+            "unsupported caption file extension: xyz"
+        );
+
+        // No extension: the same error with an empty `ext`.
+        let no_ext = dir.join("captions");
+        assert_eq!(
+            write_cues_file(&no_ext, &cues).unwrap_err(),
+            "unsupported caption file extension: "
+        );
+        assert!(!no_ext.exists());
+        assert_eq!(
+            cues_from_file(&no_ext).unwrap_err(),
+            "unsupported caption file extension: "
+        );
+
+        // The error reports the extension as written (case preserved).
+        let upper_unknown = dir.join("captions.XYZ");
+        assert_eq!(
+            write_cues_file(&upper_unknown, &cues).unwrap_err(),
+            "unsupported caption file extension: XYZ"
+        );
+        assert!(!upper_unknown.exists());
+
+        // TXT dispatches for writing but is rejected for reading: it is
+        // write-only (lossy/ambiguous — see `write_txt_file`).
+        let txt_path = dir.join("captions.txt");
+        write_cues_file(&txt_path, &cues).expect("dispatch TXT write");
+        assert!(txt_path.is_file());
+        let err = cues_from_file(&txt_path).unwrap_err();
+        assert!(
+            err.starts_with("unsupported caption file extension: txt"),
+            "{err:?}"
+        );
+        assert!(err.contains("write-only"), "{err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -29,6 +29,8 @@
 //! since T2047 — see [`SelectionSet`]),
 //! [`clear_clip_selection`]/[`has_multi_selection`] (T2077
 //! clear/query helpers over that selection),
+//! [`selection_anchor`]/[`single_selection`] (T2119
+//! primary/anchor and single-selection query helpers),
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
@@ -4262,6 +4264,46 @@ pub fn clear_clip_selection(state: &mut TimelineState) {
 /// and one with two set members but no primary reads as `true`.
 pub fn has_multi_selection(state: &TimelineState) -> bool {
     state.selection_set.len() > 1
+}
+
+/// Primary/anchor selection index (T2119): the primary
+/// [`TimelineState::selected`] `Option<usize>`, returned
+/// verbatim. This remains the primary/anchor selection: the
+/// widget's drags, trims, delete/duplicate/split keys, context
+/// menu and [`TimelineOutcome::selected`] reporting all act on
+/// and mirror this single index, exactly as before T2047 (see
+/// the `selected` field docs and the range/multi-select bullet
+/// in the module docs), and it is the anchor from which
+/// [`TimelineState::extend_selection_to`] extends (or `target`
+/// itself when nothing is selected; chained extends re-anchor
+/// at the previous target because the primary moves there).
+/// [`TimelineState::selection_set`] is not consulted, so a
+/// drifted state reports whatever the pub `selected` field was
+/// assigned directly (`Some(..)` with an empty set, or `None`
+/// with a populated set).
+pub fn selection_anchor(state: &TimelineState) -> Option<usize> {
+    state.selected
+}
+
+/// Single-selection index (T2119): the primary
+/// [`TimelineState::selected`] when the clip selection is a
+/// single selection, `None` otherwise. Delegates the
+/// multi-selection decision to [`has_multi_selection`] (T2077):
+/// `selected.filter(|_| !has_multi_selection(state))`. When the
+/// T2047 helpers mediate, the documented invariant (see the
+/// `selection_set` field docs: `selected` is `Some(i)` only
+/// when `i` is in the set, and `None` exactly when the set is
+/// empty) makes this `Some(i)` exactly for a singleton set
+/// (`selection_set.len() == 1`, with `i` its sole member), and
+/// `None` for an empty or multi-selection. The returned index
+/// is the primary, not a set member derived independently: in
+/// a drifted state the set-vs-primary rules above apply
+/// literally — a multi-selection reads `None` even with a
+/// `Some` primary, `Some` primary with an empty (non-multi)
+/// set is kept, and a singleton set with no primary reads
+/// `None`.
+pub fn single_selection(state: &TimelineState) -> Option<usize> {
+    state.selected.filter(|_| !has_multi_selection(state))
 }
 
 // ---------------------------------------------------------------------------
@@ -10472,6 +10514,107 @@ mod tests {
         drifted.selection_set.extend_range(0, 1);
         drifted.selected = None;
         assert!(has_multi_selection(&drifted));
+    }
+
+    #[test]
+    fn selection_anchor_is_primary_selected_through_t2047_helpers() {
+        // Default: no primary/anchor.
+        let mut state = TimelineState::default();
+        assert_eq!(selection_anchor(&state), None);
+        assert_eq!(selection_anchor(&state), state.selected);
+
+        // Plain click: anchor is the sole selected clip.
+        state.select_clip_only(2);
+        assert_eq!(selection_anchor(&state), Some(2));
+
+        // Toggle on: primary tracks the last clicked index.
+        state.toggle_clip_selection(4);
+        assert_eq!(state.selection_set.selected_sorted(), vec![2, 4]);
+        assert_eq!(selection_anchor(&state), Some(4));
+
+        // Shift-extend: the primary moves to the target, so a
+        // chained extend would re-anchor there (T2047 docs).
+        state.extend_selection_to(1);
+        assert_eq!(state.selection_set.selected_sorted(), vec![1, 2, 3, 4]);
+        assert_eq!(selection_anchor(&state), Some(1));
+        assert_eq!(selection_anchor(&state), state.selected);
+
+        // Clearing the selection (T2077) clears the anchor.
+        clear_clip_selection(&mut state);
+        assert_eq!(selection_anchor(&state), None);
+
+        // The set is not consulted: drifted pub-field states
+        // report the primary field verbatim.
+        let mut drifted_primary_only = TimelineState::default();
+        drifted_primary_only.selected = Some(9);
+        assert_eq!(selection_anchor(&drifted_primary_only), Some(9));
+        drifted_primary_only.selection_set.extend_range(0, 1);
+        drifted_primary_only.selected = None;
+        assert_eq!(selection_anchor(&drifted_primary_only), None);
+    }
+
+    #[test]
+    fn single_selection_is_primary_only_when_not_multi_table() {
+        // (primary, selection_set indices, expected): singleton
+        // helper-mediated states keep the primary, empty and
+        // multi-selections read `None`.
+        let cases: &[(Option<usize>, &[usize], Option<usize>)] = &[
+            (None, &[], None),
+            (Some(2), &[2], Some(2)),
+            (Some(4), &[2, 4], None),
+            (Some(1), &[0, 1, 2], None),
+            (Some(3), &[0, 1, 2, 3], None),
+        ];
+        for &(primary, indices, expected) in cases {
+            let mut state = TimelineState::default();
+            state.selected = primary;
+            state.selection_set = SelectionSet {
+                indices: indices.iter().copied().collect(),
+            };
+            assert_eq!(
+                single_selection(&state),
+                expected,
+                "primary {primary:?} selection {indices:?}"
+            );
+            assert_eq!(
+                single_selection(&state),
+                state.selected.filter(|_| !has_multi_selection(&state)),
+                "primary {primary:?} selection {indices:?}"
+            );
+        }
+
+        // Through the T2047 helpers under their invariant
+        // (`Some(i)` only when `i` is in the set; `None` exactly
+        // when the set is empty): singleton keeps the primary,
+        // toggling a second clip on and extending both drop it.
+        let mut state = TimelineState::default();
+        assert_eq!(single_selection(&state), None);
+        state.select_clip_only(2);
+        assert_eq!(single_selection(&state), Some(2));
+        state.toggle_clip_selection(4);
+        assert_eq!(single_selection(&state), None);
+        state.toggle_clip_selection(4);
+        assert_eq!(single_selection(&state), Some(2));
+        state.extend_selection_to(0);
+        assert_eq!(state.selection_set.selected_sorted(), vec![0, 1, 2]);
+        assert_eq!(single_selection(&state), None);
+        clear_clip_selection(&mut state);
+        assert_eq!(single_selection(&state), None);
+
+        // Drifted states follow the documented delegation
+        // literally: the multi decision uses only the set
+        // (via `has_multi_selection`), the value is the
+        // primary. Empty set + `Some` primary is not multi,
+        // so the primary is kept; a singleton set with no
+        // primary has no index to return.
+        let mut drifted = TimelineState::default();
+        drifted.selected = Some(9);
+        assert!(!has_multi_selection(&drifted));
+        assert_eq!(single_selection(&drifted), Some(9));
+        drifted.selection_set.select(3);
+        drifted.selected = None;
+        assert!(!has_multi_selection(&drifted));
+        assert_eq!(single_selection(&drifted), None);
     }
 
     #[test]

@@ -390,13 +390,19 @@ jobs:
           echo "Installing $APK as $APP_ID"
           adb install -r "$APK"
           adb shell pm list packages | grep -F "$APP_ID"
+          # Clear buffers BEFORE launch (T2097): capture window must include
+          # the launch; clearing first makes the post-sleep dump launch-only.
+          adb logcat -c
           adb shell am start -W -n "$COMPONENT"
           sleep 20
           # Diagnostics first (T1973 R8): capture logcat/dumpsys/pid before
           # any assert so the pid assert cannot abort before evidence exists.
-          adb logcat -d -t 300 > logcat.txt || true
-          adb shell dumpsys activity activities | head -100 > dumpsys-activities.txt || true
-          grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter" logcat.txt || true
+          # Full-buffer dump, no tail limit (T2097): -t 300 at +20s captured
+          # only 96ms of SystemServerTimingAsync noise; emulator buffer is
+          # bounded (cleared pre-launch), so full main,crash dump is fine.
+          adb logcat -b main,crash -d > logcat.txt || true
+          adb shell dumpsys activity activities > dumpsys-activities.txt || true
+          grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter|openeditor|run_native_android|eframe|wgpu|glow|UnsatisfiedLink|dlopen|FATAL EXCEPTION|Fatal signal" logcat.txt || true
           PID=$(adb shell pidof "$APP_ID" || true); echo "app pid: ${PID:-none}"
           adb shell dumpsys window windows | grep -i -m 2 -E "mCurrentFocus|mFocusedApp" || true
           adb exec-out screencap -p > launch.png; test -s launch.png
@@ -455,7 +461,7 @@ jobs:
           adb exec-out screencap -p > ime.png; test -s ime.png
           PID=$(adb shell pidof "$APP_ID" || true); echo "app pid after IME probe: ${PID:-none}"; test -n "$PID"
           echo "=== probe logcat tail (grep only, non-fatal) ==="
-          adb logcat -d -t 500 2>/dev/null | grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter" || true
+          adb logcat -d -t 500 2>/dev/null | grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter|openeditor|run_native_android|eframe|wgpu|glow|UnsatisfiedLink|dlopen|FATAL EXCEPTION|Fatal signal" || true
           ls -lh *.png logcat.txt
           EOS
 

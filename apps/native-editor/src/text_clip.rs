@@ -739,6 +739,43 @@ pub fn text_clip_index_by_id(clips: &[TextClip], id: &str) -> Option<usize> {
     clips.iter().position(|clip| clip.id == id)
 }
 
+/// Trimmed id of the first clip in `clips` (T2148), or `None`. Pure.
+///
+/// Only the first clip is examined — this is *not* a scan for the first
+/// non-blank id: an empty slice yields `None`, and so does a first clip
+/// whose stored [`TextClip::id`] is blank (empty or whitespace-only),
+/// even when a later clip has a non-blank id. Otherwise the returned
+/// `&str` is a subslice of that first clip's stored `id` with
+/// surrounding whitespace trimmed (`str::trim`); interior whitespace is
+/// preserved verbatim. For all trimmed non-blank ids, see
+/// [`text_clip_ids`].
+pub fn first_text_clip_id<'a>(clips: &'a [TextClip]) -> Option<&'a str> {
+    let id = clips.first()?.id.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// All trimmed non-blank clip ids in `clips`, in slice order (T2148).
+/// Pure.
+///
+/// Unlike [`first_text_clip_id`] — which examines only the first clip —
+/// this scans the whole slice: each stored [`TextClip::id`] is trimmed
+/// of surrounding whitespace (`str::trim`), blank ids are skipped, and
+/// the surviving ids are collected as owned `String`s in slice order.
+/// Duplicate ids are preserved (no deduplication), and an empty slice
+/// (or one whose ids are all blank) yields an empty vec.
+pub fn text_clip_ids(clips: &[TextClip]) -> Vec<String> {
+    clips
+        .iter()
+        .map(|clip| clip.id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_string())
+        .collect()
+}
+
 /// The clips visible at `time_sec`, in slice order. Pure.
 pub fn visible_clips(clips: &[TextClip], time_sec: f64) -> Vec<&TextClip> {
     clips
@@ -3569,6 +3606,67 @@ mod tests {
         // the blank-id entries.
         assert_eq!(text_clip_index_by_id(&clips, "a"), Some(2));
         assert_eq!(text_clip_by_id(&clips, " a "), Some(&clips[2]));
+    }
+
+    // -- first id / all ids (T2148) -------------------------------------------------
+
+    #[test]
+    fn first_text_clip_id_trims_first_clips_id() {
+        let clips = vec![clip("  a  ", 0.0, 5.0), clip("b", 5.0, 5.0)];
+        assert_eq!(first_text_clip_id(&clips), Some("a"));
+        // Surrounding whitespace is trimmed; interior whitespace is kept.
+        let clips = vec![clip("\t a b \n", 0.0, 5.0)];
+        assert_eq!(first_text_clip_id(&clips), Some("a b"));
+        // An empty slice has no first clip to examine.
+        assert_eq!(first_text_clip_id(&[]), None);
+    }
+
+    #[test]
+    fn first_text_clip_id_blank_first_is_none_without_scanning() {
+        // Only the first clip is examined: a blank first id yields
+        // `None` even though a later clip has a non-blank id (no scan).
+        for blank in ["", "   ", "\t\n"] {
+            let clips = vec![clip(blank, 0.0, 5.0), clip("later", 5.0, 5.0)];
+            assert_eq!(
+                first_text_clip_id(&clips),
+                None,
+                "first id {blank:?} is blank, later valid id must not be scanned"
+            );
+        }
+        let clips = vec![clip("   ", 0.0, 5.0)];
+        assert_eq!(first_text_clip_id(&clips), None);
+    }
+
+    #[test]
+    fn text_clip_ids_collects_trimmed_nonblank_ids_in_order() {
+        let clips = vec![
+            clip("  a  ", 0.0, 5.0),
+            clip("", 5.0, 5.0),
+            clip("   ", 10.0, 5.0),
+            clip("b", 15.0, 5.0),
+            clip("\tc\n", 20.0, 5.0),
+            clip("b", 25.0, 5.0),
+        ];
+        // Trimmed, blanks skipped, slice order kept, duplicate kept.
+        assert_eq!(
+            text_clip_ids(&clips),
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "b".to_string()
+            ]
+        );
+        // Interior whitespace is preserved, as in `first_text_clip_id`.
+        let clips = vec![clip(" a b ", 0.0, 5.0)];
+        assert_eq!(text_clip_ids(&clips), vec!["a b".to_string()]);
+    }
+
+    #[test]
+    fn text_clip_ids_empty_and_all_blank_are_empty() {
+        assert_eq!(text_clip_ids(&[]), Vec::<String>::new());
+        let clips = vec![clip("", 0.0, 5.0), clip("  \t\n", 5.0, 5.0)];
+        assert_eq!(text_clip_ids(&clips), Vec::<String>::new());
     }
 
     // -- placement / overlap logic ------------------------------------------------

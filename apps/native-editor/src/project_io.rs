@@ -49,6 +49,7 @@
 //! * Advisory single-instance project lock ([`lock_path_for`],
 //!   [`try_acquire_project_lock`], [`refresh_project_lock`],
 //!   [`release_project_lock`], [`read_project_lock`],
+//!   [`project_lock_holder`], [`project_is_locked_elsewhere`],
 //!   [`lock_is_stale`], over [`ProjectLockInfo`]): per
 //!   `PROJECT-LOCK-DESIGN.md` §§2–3, the lock file is the desktop
 //!   spelling `.<basename>.lock` beside the project, created
@@ -1699,13 +1700,90 @@ pub fn lock_is_stale(info: &ProjectLockInfo, now_unix: i64) -> bool {
     now_unix.saturating_sub(info.heartbeat_unix) > PROJECT_LOCK_STALE_S
 }
 
+/// Parse a lock-file body into [`ProjectLockInfo`]: the single parser
+/// behind [`read_project_lock`] and [`project_lock_holder`], so both
+/// agree exactly on what a well-formed lock body is.
+fn parse_project_lock_info(
+    text: &str,
+) -> std::result::Result<ProjectLockInfo, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
 /// Read and parse the lock file at `lock_path`. Returns `None` on any
 /// failure — missing file, unreadable, non-UTF8, invalid JSON, or JSON
 /// whose fields are missing/wrongly typed for [`ProjectLockInfo`].
 /// Never panics on I/O.
 pub fn read_project_lock(lock_path: &Path) -> Option<ProjectLockInfo> {
     let text = fs::read_to_string(lock_path).ok()?;
-    serde_json::from_str(&text).ok()
+    parse_project_lock_info(&text).ok()
+}
+
+/// Pure-read probe of whoever currently holds `path`'s project lock:
+/// resolves [`lock_path_for`], reads that file if it exists, and parses
+/// it with the same parser as [`read_project_lock`]
+/// (`parse_project_lock_info`).
+///
+/// Unlike [`read_project_lock`] — which takes a lock path and collapses
+/// every failure to `None` — this takes the *project* path and
+/// distinguishes the cases:
+///
+/// * missing lock file (including a missing parent directory) ->
+///   `Ok(None)`: nobody holds the lock;
+/// * present and well-formed -> `Ok(Some(holder))`, whatever the
+///   holder's heartbeat age: staleness is *not* filtered here (use
+///   [`lock_is_stale`]); [`try_acquire_project_lock`] remains the
+///   authority on takeover;
+/// * present but malformed (invalid JSON, or missing/wrongly-typed
+///   fields for [`ProjectLockInfo`]) -> `Err` naming both the project
+///   `path` and the lock path;
+/// * any other read failure (unreadable, non-UTF8, a directory at the
+///   lock path, ...) -> `Err` likewise naming both paths.
+///
+/// This is a pure read: it creates, modifies, and deletes nothing,
+/// takes no lock, and never removes a stale holder. Callers wanting to
+/// *become* the holder go through [`try_acquire_project_lock`] /
+/// [`ProjectLockGuard::acquire`] instead.
+pub fn project_lock_holder(
+    path: &Path,
+) -> std::result::Result<Option<ProjectLockInfo>, String> {
+    let lock_path = lock_path_for(path);
+    let text = match fs::read_to_string(&lock_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "failed to read project lock for {} ({}): {err}",
+                path.display(),
+                lock_path.display()
+            ))
+        }
+    };
+    match parse_project_lock_info(&text) {
+        Ok(info) => Ok(Some(info)),
+        Err(err) => Err(format!(
+            "malformed project lock for {} ({}): {err}",
+            path.display(),
+            lock_path.display()
+        )),
+    }
+}
+
+/// Whether `path` is locked by a holder other than `my_pid`: `true`
+/// exactly when [`project_lock_holder`] returns `Ok(Some(holder))`
+/// with `holder.pid != my_pid`.
+///
+/// Staleness is deliberately not considered (this helper has no clock
+/// input): a parseable lock naming another pid counts as locked
+/// elsewhere however old its heartbeat is — [`lock_is_stale`] /
+/// [`try_acquire_project_lock`] decide takeover. Missing, malformed,
+/// or unreadable locks are `false` (matching this module's other
+/// `bool` probes, which are `false` on error), and the check is a
+/// pure read via [`project_lock_holder`].
+pub fn project_is_locked_elsewhere(path: &Path, my_pid: u32) -> bool {
+    match project_lock_holder(path) {
+        Ok(Some(holder)) => holder.pid != my_pid,
+        _ => false,
+    }
 }
 
 /// Acquire the project lock for `project_path` exclusively for the
@@ -4273,6 +4351,88 @@ mod tests {
             successor.pid,
             successor.started_at_unix
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Read-only lock probe (T2135: project_lock_holder /
+    // project_is_locked_elsewhere) ---
+
+    #[test]
+    fn project_lock_holder_missing_present_and_malformed() {
+        let dir = temp_test_dir("t2135-lock-holder");
+        let project = dir.join("movie.oreel");
+        let lock_path = lock_path_for(&project);
+
+        // Missing lock file: Ok(None), and the probe creates nothing.
+        assert_eq!(project_lock_holder(&project), Ok(None));
+        assert!(!lock_path.exists());
+
+        // Present and well-formed (written via the canonical acquire,
+        // as in the T1221 tests above): Ok(Some(holder)), byte-identical
+        // afterwards — the probe is a pure read. A heartbeat from 1970
+        // still reports its holder: staleness is not filtered here.
+        let holder = lock_test_info(111, 1_700_000_000, 1);
+        try_acquire_project_lock(&project, &holder, 1_700_000_000).unwrap();
+        let bytes_before = fs::read(&lock_path).unwrap();
+        assert_eq!(project_lock_holder(&project), Ok(Some(holder.clone())));
+        assert_eq!(fs::read(&lock_path).unwrap(), bytes_before);
+        assert!(release_project_lock(
+            &lock_path,
+            holder.pid,
+            holder.started_at_unix
+        ));
+
+        // Malformed lock bodies are Err naming the paths, never Ok —
+        // unlike `read_project_lock`, which collapses them to None.
+        for (label, body) in [
+            ("garbage", b"not a lock".to_vec()),
+            ("wrong-fields", br#"{"pid":111}"#.to_vec()),
+            ("non-utf8", vec![0xff, 0xfe]),
+        ] {
+            let bad_project = dir.join(format!("{label}.oreel"));
+            let bad_lock = lock_path_for(&bad_project);
+            fs::write(&bad_lock, &body).unwrap();
+            let err = project_lock_holder(&bad_project).unwrap_err();
+            assert!(
+                err.contains(&bad_project.display().to_string()),
+                "error must name the project path: {err}"
+            );
+            assert!(
+                err.contains(&bad_lock.display().to_string()),
+                "error must name the lock path: {err}"
+            );
+            // Pure read again: the malformed bytes are untouched.
+            assert_eq!(fs::read(&bad_lock).unwrap(), body);
+            assert_eq!(read_project_lock(&bad_lock), None);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_is_locked_elsewhere_compares_holder_pid() {
+        let dir = temp_test_dir("t2135-locked-elsewhere");
+        let project = dir.join("movie.oreel");
+        let lock_path = lock_path_for(&project);
+
+        // No lock file: not locked elsewhere, for any pid.
+        assert!(!project_is_locked_elsewhere(&project, 111));
+        assert!(!project_is_locked_elsewhere(&project, 222));
+
+        // A parseable holder with pid 111: locked elsewhere for every
+        // other pid, not for the holder's own pid. Written directly
+        // (fs::write of the serialized info) like the corrupt fixtures
+        // in the T1221 tests.
+        let holder = lock_test_info(111, 1_700_000_000, 1_700_000_000);
+        fs::write(&lock_path, serde_json::to_string(&holder).unwrap()).unwrap();
+        assert!(project_is_locked_elsewhere(&project, 222));
+        assert!(!project_is_locked_elsewhere(&project, 111));
+
+        // Malformed/unreadable lock: false on error, file untouched.
+        fs::write(&lock_path, b"not a lock").unwrap();
+        assert!(!project_is_locked_elsewhere(&project, 222));
+        assert_eq!(fs::read(&lock_path).unwrap(), b"not a lock".to_vec());
 
         let _ = fs::remove_dir_all(&dir);
     }

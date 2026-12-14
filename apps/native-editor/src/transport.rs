@@ -4840,11 +4840,15 @@ mod tests {
     }
 
     /// Focused-widget harness (T962): widget focus is established with
-    /// `request_focus()` in one `ctx.run` frame (egui applies it at the
-    /// next frame's `begin_pass`) and the key press lands in the next
-    /// frame, with `handle_shortcuts` called *before* the panel — the
-    /// production order. This is the only test that touches the global
-    /// canvas-id registry, so parallel test threads cannot race it.
+    /// `request_focus()` in one `ctx.run` frame and the key press lands
+    /// in the next frame, with `handle_shortcuts` called *before* the
+    /// panel — the production order. The canvas-id registry is
+    /// process-global, and `timeline::timeline_ui_readonly` (plus app
+    /// frames rendering the timeline) re-registers its canvas id every
+    /// frame it renders, in parallel test threads of the same binary,
+    /// so an earlier frame's registration cannot be asserted later:
+    /// the canvas stage below re-registers its id immediately before
+    /// `handle_shortcuts` reads it.
     #[test]
     fn handle_shortcuts_yields_to_focused_widgets_but_not_canvas() {
         use egui::{CentralPanel, Event, Modifiers, RawInput, Sense, Slider, Vec2};
@@ -5019,11 +5023,14 @@ mod tests {
                 register_canvas_id(response.id);
             });
         });
-        assert_eq!(
-            canvas_id(),
-            canvas_widget_id,
-            "registry must round-trip the canvas id"
-        );
+        // No assertion on the registry's value between frames: it is
+        // process-global and timeline tests rendering
+        // `timeline_ui_readonly` in parallel re-register their own
+        // canvas id every frame they render (timeline.rs), so a value
+        // asserted here would race those threads. The action frame
+        // instead re-registers this canvas id immediately before
+        // `handle_shortcuts` reads it (below) — the previous frame's
+        // production registration, restored at the point of use.
         let mut canvas_widget_id_action: Option<Id> = None;
         let _ = ctx.run(
             RawInput {
@@ -5032,6 +5039,13 @@ mod tests {
             },
             |ctx| {
                 focused_at_handle = ctx.memory(|m| m.focused());
+                // Re-establish the registration `handle_shortcuts`
+                // reads first, adjacent to the call, in case a
+                // parallel timeline test overwrote the global
+                // registry since the request frame above.
+                register_canvas_id(
+                    canvas_widget_id.expect("harness: canvas id captured in request frame"),
+                );
                 handled = handle_shortcuts(ctx, &mut transport, &mut view);
                 CentralPanel::default().show(ctx, |ui| {
                     let (_rect, response) =

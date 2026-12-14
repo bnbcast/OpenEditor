@@ -112,6 +112,12 @@
 //! cleared state. Contrast [`clear_expired_link`] (T1689, expired
 //! only) and [`ShareState::clear_history`] (history only).
 //!
+//! History emptiness predicates (T2133): [`share_history_is_empty`]
+//! reports whether [`ShareState::history`] holds no stored entries,
+//! and [`share_history_is_nonempty`] is its exact negation. Both are
+//! plain read-only checks on the stored entries -- no link deduping
+//! or blank-link filtering -- and neither mutates state.
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -1257,6 +1263,28 @@ pub fn share_history_latest<'a>(state: &'a ShareState) -> Option<&'a ShareHistor
 /// never mutated.
 pub fn share_history_total_links(state: &ShareState) -> usize {
     state.history().len()
+}
+
+/// Whether the stored history is empty (T2133): `true` iff
+/// [`ShareState::history`] -- read via the [`ShareState::history`]
+/// accessor (T2086) -- holds no entries. This is a plain
+/// stored-entries check: no link deduping or blank-link filtering
+/// is done (see [`dedupe_share_history`] for that cleanup), and
+/// state is never mutated. The exact negation is
+/// [`share_history_is_nonempty`].
+pub fn share_history_is_empty(state: &ShareState) -> bool {
+    state.history().is_empty()
+}
+
+/// Whether the stored history is nonempty (T2133): `true` iff
+/// [`ShareState::history`] -- read via the [`ShareState::history`]
+/// accessor (T2086) -- holds at least one entry. This is the exact
+/// negation of [`share_history_is_empty`], to which it delegates,
+/// so the two predicates always agree. Like it, this is a plain
+/// stored-entries check (no deduping or blank-link filtering) and
+/// state is never mutated.
+pub fn share_history_is_nonempty(state: &ShareState) -> bool {
+    !share_history_is_empty(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -5293,6 +5321,52 @@ mod tests {
         ];
         assert_eq!(share_history_total_links(&raw), 4);
         assert_eq!(share_history_total_links(&raw), raw.history().len());
+    }
+
+    #[test]
+    fn share_history_is_empty_and_nonempty_track_recorded_and_cleared_history() {
+        // T2133: a fresh state has no stored history entries.
+        let mut state = ShareState::default();
+        assert!(share_history_is_empty(&state));
+        assert!(!share_history_is_nonempty(&state));
+        assert_eq!(share_history_is_empty(&state), state.history().is_empty());
+        assert_eq!(
+            share_history_is_nonempty(&state),
+            !share_history_is_empty(&state),
+            "the two predicates must be exact negations"
+        );
+
+        // Blank links record nothing, so the history stays empty.
+        state.record_history("", "x", ShareRole::Viewer, 50);
+        state.record_history("   ", "x", ShareRole::Viewer, 60);
+        assert!(share_history_is_empty(&state));
+        assert!(!share_history_is_nonempty(&state));
+
+        // Entries recorded via `record_history` flip both predicates
+        // (regardless of the untouched current link, which stays None).
+        state.record_history("https://example.test/p/a", "a", ShareRole::Viewer, 100);
+        assert!(!share_history_is_empty(&state));
+        assert!(share_history_is_nonempty(&state));
+        state.record_history("https://example.test/p/b", "b", ShareRole::Editor, 200);
+        assert!(!share_history_is_empty(&state));
+        assert!(share_history_is_nonempty(&state));
+        assert_eq!(share_history_is_empty(&state), state.history().is_empty());
+        assert_eq!(
+            share_history_is_nonempty(&state),
+            !share_history_is_empty(&state),
+            "the two predicates must be exact negations"
+        );
+
+        // Clearing the history flips both back to the empty verdict.
+        state.clear_history();
+        assert!(share_history_is_empty(&state));
+        assert!(!share_history_is_nonempty(&state));
+        assert_eq!(share_history_is_empty(&state), state.history().is_empty());
+        assert_eq!(
+            share_history_is_nonempty(&state),
+            !share_history_is_empty(&state),
+            "the two predicates must be exact negations"
+        );
     }
 
     #[test]

@@ -421,6 +421,25 @@ pub fn whisper_model_is_tiny(model_path: &Path) -> bool {
     whisper_model_display_name(model_path) == DEFAULT_WHISPER_MODEL_FILENAME
 }
 
+/// Engine label for a configured backend (T2131): exactly
+/// `"whisper.cpp · {display}"`, where `{display}` is
+/// [`whisper_model_display_name`] applied to `backend.model_path` when
+/// it is `Some` — so `models/ggml-tiny.bin` labels as
+/// `"whisper.cpp · ggml-tiny.bin"` and a `Some` path with no usable
+/// `file_name` (empty, `/`, `..`) labels with that helper's
+/// `"No model selected"` fallback verbatim. When `model_path` is
+/// `None` the label is exactly `"whisper.cpp · no model"`. Only the
+/// backend's own `model_path` field is consulted — no
+/// `$OPENREEL_WHISPER_MODEL`/bundled discovery-resolution rung (see
+/// `resolve_model`) — and `program`, `word_timings`, and `threads`
+/// never appear in the label. Pure; no filesystem access.
+pub fn whisper_engine_label(backend: &WhisperSidecarBackend) -> String {
+    match backend.model_path.as_deref() {
+        Some(model_path) => format!("whisper.cpp · {}", whisper_model_display_name(model_path)),
+        None => "whisper.cpp · no model".to_string(),
+    }
+}
+
 /// Pre-transcription preflight (T1986): validate `model_path` with
 /// [`validate_whisper_model_file`] (T1838) and normalize `threads` with
 /// the same `normalized_threads` clamp used by
@@ -1862,6 +1881,57 @@ mod tests {
         }
         // The tiny expectation is tied to the T1907 const itself.
         assert!(whisper_model_is_tiny(Path::new(DEFAULT_WHISPER_MODEL_FILENAME)));
+    }
+
+    #[test]
+    fn whisper_engine_label_uses_model_display_name_or_no_model() {
+        // T2131: all fields are `pub`, so fixtures are struct literals.
+        // `Some` model: the label is `whisper.cpp · <display name>`,
+        // with the display name taken from `whisper_model_display_name`
+        // (T2084) — directory components dropped, padding trimmed.
+        let backend = WhisperSidecarBackend {
+            program: PathBuf::from("whisper-cli"),
+            model_path: Some(PathBuf::from("models/ggml-tiny.bin")),
+            word_timings: false,
+            threads: None,
+        };
+        assert_eq!(whisper_engine_label(&backend), "whisper.cpp · ggml-tiny.bin");
+        let backend = WhisperSidecarBackend {
+            model_path: Some(PathBuf::from("resources/models/ggml-small.en.bin")),
+            word_timings: true,
+            threads: Some(4),
+            ..backend
+        };
+        assert_eq!(
+            whisper_engine_label(&backend),
+            "whisper.cpp · ggml-small.en.bin"
+        );
+        // `program` / `word_timings` / `threads` never leak into the
+        // label: only `model_path` is consulted.
+        let padded = WhisperSidecarBackend {
+            program: PathBuf::from("/opt/elsewhere/whisper-cli"),
+            model_path: Some(PathBuf::from("  ggml-base.bin  ")),
+            word_timings: true,
+            threads: Some(9999),
+        };
+        assert_eq!(whisper_engine_label(&padded), "whisper.cpp · ggml-base.bin");
+        // `Some` path with no usable file name: the display helper's
+        // fallback is used verbatim.
+        let backend = WhisperSidecarBackend {
+            model_path: Some(PathBuf::new()),
+            ..backend
+        };
+        assert_eq!(
+            whisper_engine_label(&backend),
+            "whisper.cpp · No model selected"
+        );
+        // `None` model: exactly the documented no-model label, with no
+        // env/bundled discovery attempted.
+        let backend = WhisperSidecarBackend {
+            model_path: None,
+            ..backend
+        };
+        assert_eq!(whisper_engine_label(&backend), "whisper.cpp · no model");
     }
 
     #[test]

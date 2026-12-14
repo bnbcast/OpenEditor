@@ -1084,6 +1084,39 @@ pub fn chat_tool_calls<'a>(state: &'a ChatState) -> Vec<(usize, &'a ToolCallCard
         .collect()
 }
 
+/// The most recent [`ToolCallCard`] in the conversation, if any.
+/// Scans `state.messages` in reverse (newest first) via
+/// [`tool_card_for_message`] and returns the first card found; the
+/// reference borrows from `state`. `None` when the conversation is
+/// empty or no message carries a card. Pure: never mutates `state`.
+///
+/// Selection is purely card-based: a card counts regardless of its
+/// message's role or text (including empty text), and a later
+/// card-less turn does not hide an earlier tool call.
+pub fn last_tool_call<'a>(state: &'a ChatState) -> Option<&'a ToolCallCard> {
+    state
+        .messages
+        .iter()
+        .rev()
+        .find_map(|msg| tool_card_for_message(msg))
+}
+
+/// Index into `state.messages` of the most recent [`ToolCallCard`],
+/// if any: the same reverse scan as [`last_tool_call`] (via
+/// [`tool_card_for_message`]), returning the position instead of
+/// the card — i.e. the index of the last entry of
+/// [`chat_tool_calls`] when one exists. `None` when the
+/// conversation is empty or no message carries a card. Pure:
+/// never mutates `state`.
+pub fn last_tool_call_index(state: &ChatState) -> Option<usize> {
+    state
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, msg)| tool_card_for_message(msg).map(|_| index))
+}
+
 /// Messages from `index` onward, as a borrowed sub-slice of
 /// `state.messages`: `&state.messages[min(index, len)..]`, in stored
 /// order (oldest first). This is the ONE canonical from-index helper
@@ -3968,6 +4001,79 @@ mod tests {
         ));
         drop(calls);
         assert_eq!(state, before, "counting is pure");
+    }
+
+    #[test]
+    fn last_tool_call_mixed_fixture_and_empty() {
+        // Empty conversation: no call / no index.
+        assert_eq!(last_tool_call(&ChatState::default()), None);
+        assert_eq!(last_tool_call_index(&ChatState::default()), None);
+
+        // Card-less conversation (mixed roles): still `None`.
+        let no_cards = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("plain reply, no card"),
+            ChatMsg::error("plain error, no card"),
+        ]);
+        assert_eq!(last_tool_call(&no_cards), None);
+        assert_eq!(last_tool_call_index(&no_cards), None);
+
+        // Mixed fixture mirroring `chat_tool_calls_mixed_fixture_and_empty`:
+        // cards at indices 1 and 3, plain turns elsewhere (including a
+        // trailing plain error that must not hide the last card).
+        let state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            ChatMsg::assistant("plain reply, no card"),
+            ChatMsg::assistant("Resizing.").with_tool_card(ToolCallCard::new(
+                "resize_frame",
+                "",
+                ToolCallStatus::Running,
+            )),
+            ChatMsg::error("plain error, no card"),
+        ]);
+        let before = state.clone();
+
+        // Reverse scan finds the newest card (index 3), borrowing the
+        // card stored on that message.
+        let card = last_tool_call(&state).unwrap();
+        assert_eq!(card.name, "resize_frame");
+        assert_eq!(card.args_summary, "");
+        assert_eq!(card.status, ToolCallStatus::Running);
+        assert!(std::ptr::eq(
+            card,
+            tool_card_for_message(&state.messages[3]).unwrap()
+        ));
+        assert_eq!(last_tool_call_index(&state), Some(3));
+
+        // Agrees with the last entry of `chat_tool_calls`.
+        let calls = chat_tool_calls(&state);
+        assert_eq!(
+            last_tool_call_index(&state),
+            calls.last().map(|(index, _)| *index)
+        );
+        assert!(std::ptr::eq(card, calls.last().unwrap().1));
+        drop(calls);
+        assert_eq!(state, before, "lookup is pure");
+
+        // Only one (earlier) card: trailing plain turns don't hide it.
+        let single = state_with(vec![
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            ChatMsg::user("and then?"),
+        ]);
+        assert_eq!(last_tool_call_index(&single), Some(0));
+        assert_eq!(
+            last_tool_call(&single).unwrap().name,
+            "apply_vertical_crop"
+        );
     }
 
     #[test]

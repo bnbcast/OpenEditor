@@ -1362,7 +1362,9 @@ struct WebSocketInner {
 ///   reconnect budget remains (design §5.5: no `Error` for
 ///   transient retries): the worker waits
 ///   [`reconnect_backoff_delay`] (base overridable via
-///   [`Self::with_reconnect_base`]) in command-channel slices --
+///   [`Self::with_reconnect_base`]; per-attempt dial/handshake
+///   budget overridable via [`Self::with_connect_timeout`]) in
+///   command-channel slices --
 ///   a disconnect queued during the wait aborts promptly -- then
 ///   re-dials the same URL with the same identity via
 ///   `ws_bounded_connect` and re-sends `hello`. The attempt
@@ -1426,6 +1428,7 @@ pub struct WebSocketTransport {
     identity: Option<CollabIdentity>,
     attempted_url: Option<String>,
     reconnect_base: Duration,
+    connect_timeout: Duration,
 }
 
 impl WebSocketTransport {
@@ -1437,6 +1440,7 @@ impl WebSocketTransport {
             identity: None,
             attempted_url: None,
             reconnect_base: WS_RECONNECT_BASE_DELAY,
+            connect_timeout: WS_CONNECT_TIMEOUT,
         }
     }
 
@@ -1476,6 +1480,35 @@ impl WebSocketTransport {
         self.reconnect_base
     }
 
+    /// Builder: set the per-attempt dial/handshake budget handed to
+    /// the worker's bounded connect (the `connect_timeout` dial and
+    /// the handshake read/write timeouts are each armed at this
+    /// budget; default [`WS_CONNECT_TIMEOUT`] = 10 s per
+    /// RUNNER-TIMEOUT-POLICY §8 P2-2). Tests can shorten it so a
+    /// refused/dropped dial exhausts the reconnect budget fast even
+    /// when the OS is slow to refuse -- on Windows a refused
+    /// loopback connect can take ~2 s to surface its reset, which
+    /// across initial + [`WS_RECONNECT_MAX_RECONNECTS`] sockets far
+    /// exceeds a 5 s test poll deadline. A zero budget restores the
+    /// default (zero is not a usable socket timeout). Calling this
+    /// while connected stores the budget for the *next* `connect`
+    /// only; the live worker keeps the budget it was spawned with.
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = if connect_timeout.is_zero() {
+            WS_CONNECT_TIMEOUT
+        } else {
+            connect_timeout
+        };
+        self
+    }
+
+    /// The per-attempt dial/handshake budget set via
+    /// [`Self::with_connect_timeout`] (default
+    /// [`WS_CONNECT_TIMEOUT`]).
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
     /// The last non-blank URL a `connect` attempt was made with
     /// (cleared by `disconnect`, and by a blank attempt while
     /// disconnected).
@@ -1499,6 +1532,7 @@ impl fmt::Debug for WebSocketTransport {
             .field("connected", &self.is_connected())
             .field("identity", &self.identity)
             .field("reconnect_base", &self.reconnect_base)
+            .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
 }
@@ -1647,9 +1681,9 @@ fn ws_url_host_port(url: &str) -> Option<(String, u16)> {
 
 /// Dial + handshake with bounded timeouts (`RUNNER-TIMEOUT-POLICY.md`
 /// §8 P2-2): resolve the URL's host/port to its first address,
-/// `connect_timeout` the dial at [`WS_CONNECT_TIMEOUT`], arm
-/// handshake-scale read/write timeouts ([`WS_HANDSHAKE_TIMEOUT`] /
-/// [`WS_WRITE_TIMEOUT`]) *before* the handshake, then run the
+/// `connect_timeout` the dial at `dial_budget`, arm handshake-scale
+/// read/write timeouts (also `dial_budget`) *before* the handshake,
+/// then run the
 /// `tungstenite::client::client` handshake over that stream. The
 /// spec's `WebSocket::from_raw_socket` sketch is realized via
 /// `client()` instead: `from_raw_socket` performs *no* handshake, so
@@ -1665,7 +1699,24 @@ fn ws_url_host_port(url: &str) -> Option<(String, u16)> {
 /// the redirects `tungstenite::connect` did (max 3): a redirecting
 /// handshake reply now surfaces as its HTTP status, like any other
 /// non-101 reply -- the canonical room URL never redirects.
-fn ws_bounded_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, String> {
+fn ws_bounded_connect(
+    url: &str,
+    dial_budget: Duration,
+) -> Result<tungstenite::WebSocket<TcpStream>, String> {
+    // Zero is not a usable socket timeout; the transport builder
+    // already normalizes it, but clamp here too so no caller can
+    // arm 0 -- a zero budget falls back to the default triple (the
+    // §8 P2-2 constants, 10 s each); any other budget arms dial,
+    // handshake-read and write all at that budget.
+    let (dial_timeout, handshake_timeout, write_timeout) = if dial_budget.is_zero() {
+        (
+            WS_CONNECT_TIMEOUT,
+            WS_HANDSHAKE_TIMEOUT,
+            WS_WRITE_TIMEOUT,
+        )
+    } else {
+        (dial_budget, dial_budget, dial_budget)
+    };
     let (host, port) = ws_url_host_port(url).ok_or_else(|| {
         format!("collaboration connection failed: invalid websocket url {url}")
     })?;
@@ -1676,13 +1727,13 @@ fn ws_bounded_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, St
         .ok_or_else(|| {
             format!("collaboration connection failed: cannot resolve host {host}")
         })?;
-    let tcp = TcpStream::connect_timeout(&addr, WS_CONNECT_TIMEOUT)
+    let tcp = TcpStream::connect_timeout(&addr, dial_timeout)
         .map_err(|error| format!("collaboration connection failed: {error}"))?;
-    tcp.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT))
+    tcp.set_read_timeout(Some(handshake_timeout))
         .map_err(|error| format!("collaboration connection failed: {error}"))?;
-    tcp.set_write_timeout(Some(WS_WRITE_TIMEOUT))
+    tcp.set_write_timeout(Some(write_timeout))
         .map_err(|error| format!("collaboration connection failed: {error}"))?;
-    let deadline = Instant::now() + WS_HANDSHAKE_TIMEOUT;
+    let deadline = Instant::now() + handshake_timeout;
     let mut handshake = tungstenite::client::client(url, tcp);
     loop {
         match handshake {
@@ -1693,7 +1744,7 @@ fn ws_bounded_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, St
             Err(tungstenite::handshake::HandshakeError::Interrupted(mid)) => {
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "collaboration connection failed: handshake timed out after {WS_HANDSHAKE_TIMEOUT:?}"
+                        "collaboration connection failed: handshake timed out after {handshake_timeout:?}"
                     ));
                 }
                 handshake = mid.handshake();
@@ -2084,6 +2135,7 @@ fn ws_worker(
     url: String,
     identity: CollabIdentity,
     reconnect_base: Duration,
+    connect_timeout: Duration,
     cmd_rx: mpsc::Receiver<WsCmd>,
     event_tx: mpsc::Sender<CollabEvent>,
     live: Arc<AtomicBool>,
@@ -2100,7 +2152,7 @@ fn ws_worker(
         // peers are re-announced.
         let mut prev_peers: Vec<WirePeer> = Vec::new();
 
-        let failure = match ws_bounded_connect(&url) {
+        let failure = match ws_bounded_connect(&url, connect_timeout) {
             Err(message) => Some((message, false)),
             Ok(mut socket) => {
                 // Bound every read so the session loop stays
@@ -2207,11 +2259,13 @@ impl CollabTransport for WebSocketTransport {
         let worker_live = Arc::clone(&live);
         let worker_url = canonical.clone();
         let reconnect_base = self.reconnect_base;
+        let connect_timeout = self.connect_timeout;
         let handle = std::thread::spawn(move || {
             ws_worker(
                 worker_url,
                 identity,
                 reconnect_base,
+                connect_timeout,
                 cmd_rx,
                 event_tx,
                 worker_live,
@@ -2868,6 +2922,27 @@ impl CollabSession {
             .iter()
             .filter(|participant| !participant.is_self)
             .count()
+    }
+
+    /// Total number of participants, including the local user when
+    /// present: [`Self::participant_count`] plus one when a self
+    /// participant exists, otherwise just
+    /// [`Self::participant_count`]. So an empty session is `0`, a
+    /// session listing only self is `1`, and peers count on top of
+    /// self. Cf. [`Self::peer_names`] (non-self only).
+    ///
+    /// Derived from the actual roster storage rather than a
+    /// `participants()` accessor: neither `CollabSession` nor
+    /// `PresenceState` has a `participants()` accessor, so this is
+    /// `participant_count() + self_participant().is_some() as usize`
+    /// (with the self lookup via `PresenceState::self_participant`
+    /// on [`Self::state`]). In a normal roster (at most one
+    /// `is_self` entry) this equals the roster length; duplicate
+    /// `is_self` entries are all excluded by
+    /// [`Self::participant_count`] and the boolean self term adds
+    /// only one, so they collapse to a single self slot here.
+    pub fn presence_count(&self) -> usize {
+        self.participant_count() + usize::from(self.state.self_participant().is_some())
     }
 }
 
@@ -5212,14 +5287,25 @@ mod tests {
 
     #[test]
     fn websocket_transport_refused_connect_emits_error_event() {
-        // Port 1 on loopback refuses immediately: connect() itself
-        // spawns the worker and returns Ok. P2 semantics: the
-        // worker silently retries within its reconnect budget --
-        // shortened here via a 1 ms base so the 1+2+4+8+16+32 ms
-        // delays exhaust well inside the 5 s poll deadline --
-        // then the last failure lands as one terminal Error event.
-        let mut transport =
-            WebSocketTransport::new().with_reconnect_base(Duration::from_millis(1));
+        // Port 1 on loopback refuses: connect() itself spawns the
+        // worker and returns Ok. P2 semantics: the worker silently
+        // retries within its reconnect budget -- shortened here via
+        // a 1 ms backoff base (1+2+4+8+16+32 ms of delays) AND a
+        // 100 ms dial budget -- then the last failure lands as one
+        // terminal Error event. The dial budget matters as much as
+        // the backoff: on Windows a refused loopback connect can
+        // take ~2 s to surface its reset (measured locally, for
+        // port 1 and for a bind-dropped ephemeral port alike), so
+        // at the default 10 s dial budget 7 attempts take ~14 s and
+        // no Error reaches the 5 s poll deadline (the CI failure
+        // this guards: events == []). With both budgets shortened,
+        // exhaustion is bounded by 7 x 100 ms of dials plus 63 ms of
+        // backoff however slow the OS is to refuse -- a timed-out
+        // dial is still a "connection failed" failure -- well
+        // inside 5 s.
+        let mut transport = WebSocketTransport::new()
+            .with_reconnect_base(Duration::from_millis(1))
+            .with_connect_timeout(Duration::from_millis(100));
         assert_eq!(
             transport.connect("ws://127.0.0.1:1/v1/collab/rooms/r_0123/ws"),
             Ok(())
@@ -5293,6 +5379,28 @@ mod tests {
                 .with_reconnect_base(base)
                 .reconnect_base(),
             base
+        );
+
+        // Dial/handshake budget: default 10 s (the §8 P2-2 constants
+        // asserted in `ws_url_host_port_parses_canonical_authorities`),
+        // overridable for tests; zero restores the default (zero is
+        // not a usable socket timeout).
+        assert_eq!(
+            WebSocketTransport::new().connect_timeout(),
+            WS_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            WebSocketTransport::new()
+                .with_connect_timeout(base)
+                .connect_timeout(),
+            base
+        );
+        assert_eq!(
+            WebSocketTransport::new()
+                .with_connect_timeout(Duration::ZERO)
+                .connect_timeout(),
+            WS_CONNECT_TIMEOUT,
+            "zero restores the default dial budget"
         );
     }
 
@@ -6467,6 +6575,111 @@ mod tests {
             vec!["Katherine Johnson".to_string(), "Unknown".to_string()]
         );
         assert_eq!(dirty.participant_count(), 2);
+    }
+
+    #[test]
+    fn session_presence_count_includes_self_mirroring_participant_count() {
+        // Mirrors the T2027 `session_peer_names_and_participant_count`
+        // fixtures on the websocket stub: `presence_count` is
+        // `participant_count` plus one iff a self participant is
+        // present.
+        let mut session = CollabSession::websocket_stub();
+
+        // Empty session: no self, no peers.
+        assert_eq!(session.participant_count(), 0);
+        assert_eq!(session.presence_count(), 0);
+
+        // Only self (Grace Hopper): excluded from
+        // `participant_count`, included in `presence_count`.
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        assert_eq!(session.participant_count(), 0);
+        assert_eq!(session.presence_count(), 1);
+
+        // Same three peers as T2027 (two via presence, Alan via a
+        // bare join): peers add on top of self.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Katherine Johnson",
+            "#e5484d",
+            9.0,
+        )));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#30a46c",
+            2.0,
+        )));
+        session.apply_event(&joined("Alan Turing", "#f76b15"));
+        assert_eq!(session.participant_count(), 3);
+        assert_eq!(session.presence_count(), 4);
+        assert_eq!(
+            session.presence_count(),
+            session.participant_count() + 1,
+            "self present adds exactly one"
+        );
+
+        // Presence naming the local user updates self; it is never
+        // a peer, so neither count moves.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Grace Hopper",
+            "#12a594",
+            99.0,
+        )));
+        assert_eq!(session.participant_count(), 3);
+        assert_eq!(session.presence_count(), 4);
+
+        // A leave removes exactly that peer from both counts.
+        session.apply_event(&CollabEvent::ParticipantLeft("Ada Lovelace".to_string()));
+        assert_eq!(session.participant_count(), 2);
+        assert_eq!(session.presence_count(), 3);
+
+        // Disconnect drops remote roster entries (keeping self).
+        session.disconnect();
+        assert_eq!(session.participant_count(), 0);
+        assert_eq!(session.presence_count(), 1);
+
+        // With no self participant seeded, `presence_count` equals
+        // `participant_count` (mirrors the T2027 `no_self` fixture).
+        let mut no_self = CollabSession::websocket_stub();
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Zoe Zebra", false));
+        no_self
+            .state
+            .add_participant(Participant::with_default_color("Bob Smith", false));
+        assert_eq!(no_self.participant_count(), 2);
+        assert_eq!(no_self.presence_count(), 2);
+        assert_eq!(no_self.presence_count(), no_self.participant_count());
+
+        // Directly seeded dirty names (mirrors the T2027 `dirty`
+        // fixture): presence-counted like any other non-self peer.
+        let mut dirty = CollabSession::websocket_stub();
+        dirty.state.add_participant(Participant::new(
+            "  Katherine Johnson  ",
+            "#e5484d",
+            false,
+        ));
+        dirty
+            .state
+            .add_participant(Participant::new("", "#e5484d", false));
+        assert_eq!(dirty.participant_count(), 2);
+        assert_eq!(dirty.presence_count(), 2);
+
+        // Duplicate `is_self` entries collapse to the single
+        // boolean self term of the documented formula: both are
+        // excluded from `participant_count`, and presence adds one.
+        let mut duplicate_self = CollabSession::websocket_stub();
+        duplicate_self
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+        duplicate_self
+            .state
+            .add_participant(Participant::with_default_color("Second Self", true));
+        duplicate_self
+            .state
+            .add_participant(Participant::with_default_color("Zoe Zebra", false));
+        assert_eq!(duplicate_self.participant_count(), 1);
+        assert_eq!(duplicate_self.presence_count(), 2);
     }
 
     #[test]

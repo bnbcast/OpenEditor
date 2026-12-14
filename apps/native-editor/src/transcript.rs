@@ -2191,6 +2191,21 @@ pub fn cue_speaker_label(cue: &TranscriptCueView) -> String {
     cue_sanitized_speaker(cue).unwrap_or_else(|| FALLBACK_SPEAKER_LABEL.to_string())
 }
 
+/// Borrowed raw speaker of `cue`, if present (T2127): a trimmed view of
+/// the stored `cue.speaker`, or `None` when it is `None`, empty, or
+/// blank after trimming. The returned slice borrows from `cue`.
+///
+/// Deliberately **raw-trim only**: unlike [`cue_speaker_label`] (which
+/// returns an owned sanitized `String` via `sanitized_speaker_name`),
+/// interior `\r`/`\n` are preserved as-is — no flattening — and there
+/// is no [`FALLBACK_SPEAKER_LABEL`] substitution. A borrowed sanitized
+/// return is not possible here because sanitizing allocates (it
+/// flattens newlines into a fresh `String`); callers needing the
+/// sanitized form should use [`cue_speaker_label`]. Pure.
+pub fn cue_speaker_if_present(cue: &TranscriptCueView) -> Option<&str> {
+    cue.speaker.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Group `cues` into maximal consecutive same-speaker [`SpeakerRun`]s,
 /// for display/search grouping.
 ///
@@ -8408,6 +8423,37 @@ mod tests {
     }
 
     #[test]
+    fn cue_speaker_if_present_none_blank_and_padded() {
+        // None and every blank spelling yield None (no fallback label).
+        assert_eq!(
+            cue_speaker_if_present(&run_cue("n", 0.0, 1.0, None, &["hi"])),
+            None
+        );
+        for blank in ["", "   ", "\n\r", " \t "] {
+            assert_eq!(
+                cue_speaker_if_present(&run_cue("b", 0.0, 1.0, Some(blank), &["hi"])),
+                None,
+                "speaker={blank:?}"
+            );
+        }
+        // Padded: outer whitespace trimmed, casing preserved.
+        assert_eq!(
+            cue_speaker_if_present(&run_cue("a", 0.0, 1.0, Some(" Ada "), &["hi"])),
+            Some("Ada")
+        );
+        assert_eq!(
+            cue_speaker_if_present(&run_cue("a", 0.0, 1.0, Some("Ada"), &["hi"])),
+            Some("Ada")
+        );
+        // Raw-trim only: interior newlines are NOT flattened, unlike
+        // cue_speaker_label's sanitized "Ada Lovelace".
+        assert_eq!(
+            cue_speaker_if_present(&run_cue("a", 0.0, 1.0, Some("Ada\nLovelace"), &["hi"])),
+            Some("Ada\nLovelace")
+        );
+    }
+
+    #[test]
     fn run_index_for_cue_boundaries_and_out_of_bounds() {
         let cues = vec![
             run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
@@ -8566,6 +8612,93 @@ mod tests {
             vec![("Ada Lovelace".to_string(), 3)]
         );
         assert_eq!(dominant_speaker(&cues), Some("Ada Lovelace".to_string()));
+    }
+
+    // -- T2108: cues for a speaker -------------------------------------------
+
+    #[test]
+    fn cue_indices_for_speaker_sanitized_exact_equality_preserving_case() {
+        let cues = vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("b1", 1.0, 2.0, Some("Bob"), &["x"]),
+            run_cue("a2", 2.0, 3.0, Some(" Ada "), &["x"]),
+            run_cue("lower", 3.0, 4.0, Some("ada"), &["x"]),
+            run_cue("al1", 4.0, 5.0, Some("Ada\nLovelace"), &["x"]),
+            run_cue("n1", 5.0, 6.0, None, &["x"]),
+            run_cue("al2", 6.0, 7.0, Some(" Ada Lovelace "), &["x"]),
+            run_cue("a3", 7.0, 8.0, Some("Ada"), &["x"]),
+        ];
+        // Sanitized on both sides (" Ada " cue, padded query), exact
+        // equality in slice order: "ada" (case) and the "Ada Lovelace"
+        // cues (more than the name) stay out.
+        assert_eq!(cue_indices_for_speaker(&cues, "Ada"), vec![0, 2, 7]);
+        assert_eq!(cue_indices_for_speaker(&cues, " Ada "), vec![0, 2, 7]);
+        // Case is preserved by the sanitizer, so only the lower-case
+        // cue matches a lower-case query.
+        assert_eq!(cue_indices_for_speaker(&cues, " ada "), vec![3]);
+        // `\r`/`\n` flatten to spaces on both sides, so every spelling
+        // of the two-word name lands on the same cues.
+        assert_eq!(cue_indices_for_speaker(&cues, "Ada Lovelace"), vec![4, 6]);
+        assert_eq!(cue_indices_for_speaker(&cues, " Ada\nLovelace "), vec![4, 6]);
+        assert_eq!(cue_indices_for_speaker(&cues, "Ada\rLovelace"), vec![4, 6]);
+        // Equality, not substring; unknown speakers match nothing.
+        assert!(cue_indices_for_speaker(&cues, "Ad").is_empty());
+        assert!(cue_indices_for_speaker(&cues, "Zed").is_empty());
+        assert!(cue_indices_for_speaker(&[], "Ada").is_empty());
+    }
+
+    #[test]
+    fn cue_indices_for_speaker_blank_query_matches_only_anonymous_cues() {
+        let cues = vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("n1", 1.0, 2.0, None, &["x"]),
+            run_cue("blank", 2.0, 3.0, Some("   "), &["x"]),
+            run_cue("nl", 3.0, 4.0, Some("\n\r"), &["x"]),
+            run_cue("b1", 4.0, 5.0, Some("Bob"), &["x"]),
+            run_cue("empty", 5.0, 6.0, Some(""), &["x"]),
+        ];
+        // Blank query sanitizes to None and matches exactly the cues
+        // whose sanitized speaker is None — not every cue (unlike the
+        // cue_speaker_matches / speaker:-prefix "no restriction" rule).
+        for blank in ["", "   ", "\n", " \t\r\n "] {
+            assert_eq!(
+                cue_indices_for_speaker(&cues, blank),
+                vec![1, 2, 3, 5],
+                "blank query {blank:?}"
+            );
+        }
+        // Conversely, a named query never sweeps in the anonymous cues.
+        assert_eq!(cue_indices_for_speaker(&cues, "Ada"), vec![0]);
+        assert!(cue_indices_for_speaker(&[], "").is_empty());
+    }
+
+    #[test]
+    fn cues_for_speaker_delegates_to_indices_in_slice_order() {
+        let cues = vec![
+            run_cue("a1", 0.0, 1.0, Some("Ada"), &["x"]),
+            run_cue("b1", 1.0, 2.0, Some("Bob"), &["x"]),
+            run_cue("a2", 2.0, 3.0, Some(" Ada "), &["x"]),
+            run_cue("n1", 3.0, 4.0, None, &["x"]),
+            run_cue("blank", 4.0, 5.0, Some("  "), &["x"]),
+            run_cue("a3", 5.0, 6.0, Some("Ada"), &["x"]),
+        ];
+        let got = cues_for_speaker(&cues, "Ada");
+        assert_eq!(got, vec![&cues[0], &cues[2], &cues[5]]);
+        assert_eq!(
+            got.iter().map(|cue| cue.id.as_str()).collect::<Vec<_>>(),
+            vec!["a1", "a2", "a3"]
+        );
+        // Same cues the index helper names, in the same order.
+        let indices = cue_indices_for_speaker(&cues, "Ada");
+        assert_eq!(
+            got,
+            indices.iter().map(|&index| &cues[index]).collect::<Vec<_>>()
+        );
+        // Blank query: only the anonymous cues (see cue_indices_for_speaker).
+        assert_eq!(cues_for_speaker(&cues, "  "), vec![&cues[3], &cues[4]]);
+        assert!(cues_for_speaker(&cues, "Zed").is_empty());
+        assert!(cues_for_speaker(&[], "Ada").is_empty());
+        assert!(cues_for_speaker(&[], "").is_empty());
     }
 
     // -- T1134: multi-clip search (T1119 design, Option A) ------------------

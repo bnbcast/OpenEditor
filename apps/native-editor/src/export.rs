@@ -1006,6 +1006,22 @@ fn push_pair(args: &mut Vec<OsString>, flag: &str, value: impl Into<OsString>) {
     push(args, value);
 }
 
+/// Validate `settings` on its own, without touching the filesystem,
+/// spawning ffmpeg, or returning an argv.
+///
+/// Delegates to [`build_ffmpeg_args`] with the pipe/no-WAV variant
+/// (`&VideoInputSpec::Pipe`, `None`) -- the same delegation
+/// `export_dialog::settings_error` uses -- and discards the argv, so
+/// the returned `Err` strings are exactly the builder's settings
+/// errors verbatim: non-empty `output_path`, positive even
+/// width/height, finite positive `fps`, positive
+/// `video_bitrate_kbps`. The pipe/no-WAV variant contributes no
+/// input-specific checks (unlike a PNG-sequence pattern or WAV path),
+/// so nothing beyond `settings` is validated.
+pub fn validate_export_settings(settings: &ExportSettings) -> Result<(), String> {
+    build_ffmpeg_args(settings, &VideoInputSpec::Pipe, None).map(|_| ())
+}
+
 /// Build the ffmpeg argv (without the program name) for one serial export.
 ///
 /// Pure: no filesystem, process, or environment access, and every path
@@ -5615,6 +5631,39 @@ mod tests {
         let err = build_ffmpeg_args(&settings(), &png, Some(Path::new("")))
             .expect_err("empty wav path must fail");
         assert!(err.contains("wav_path"), "{err}");
+    }
+
+    #[test]
+    fn validate_export_settings_accepts_default_and_rejects_invalid() {
+        // Default is valid: output_path defaults to non-empty "output.mp4".
+        assert_eq!(validate_export_settings(&ExportSettings::default()), Ok(()));
+
+        let s = ExportSettings {
+            output_path: PathBuf::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_export_settings(&s),
+            Err("settings.output_path must not be empty".to_string())
+        );
+
+        let s = ExportSettings {
+            width: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_export_settings(&s),
+            Err("settings.width must be positive".to_string())
+        );
+
+        let s = ExportSettings {
+            height: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_export_settings(&s),
+            Err("settings.height must be positive".to_string())
+        );
     }
 
     #[test]

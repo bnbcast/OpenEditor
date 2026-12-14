@@ -2831,6 +2831,22 @@ pub fn apply_lut_with_intensity(state: &LutPickerState, rgba: &mut [u8]) {
     state.apply_to_rgba(rgba);
 }
 
+/// Percent label for a raw LUT intensity (T2128): sanitized via
+/// `sanitize_lut_intensity` (finite values clamp to `0.0..=1.0`,
+/// non-finite values fall back to [`LUT_PICKER_DEFAULT_INTENSITY`],
+/// `1.0`) and formatted as `"{:.0}%"` of `sanitized * 100.0`.
+pub fn lut_intensity_percent(intensity: f32) -> String {
+    format!("{:.0}%", sanitize_lut_intensity(intensity) * 100.0)
+}
+
+/// Percent label for `state`'s LUT intensity (T2128): formatted as
+/// `"{:.0}%"` of [`LutPickerState::sanitized_intensity`] `* 100.0`,
+/// without mutating the state. Equivalent to
+/// [`lut_intensity_percent`] applied to the sanitized intensity.
+pub fn lut_intensity_label(state: &LutPickerState) -> String {
+    format!("{:.0}%", state.sanitized_intensity() * 100.0)
+}
+
 /// The LUT picker section for the color panel layout (T1744): a "3D
 /// LUT" heading, the currently selected path (or
 /// [`LUT_PICKER_NO_SELECTION_LABEL`]), an Intensity slider over
@@ -5765,6 +5781,37 @@ LUT_3D_SIZE 2
         state.lut = None;
         state.intensity = 1.0;
         assert!(!state.is_active());
+    }
+
+    #[test]
+    fn lut_intensity_percent_and_label_format_sanitized_values() {
+        // Non-finite inputs sanitize to the 1.0 default (T1744), so
+        // NaN/inf/-inf all label as "100%" (pinned actual behaviour).
+        for (input, expected) in [
+            (0.0_f32, "0%"),
+            (0.25, "25%"),
+            (0.5, "50%"),
+            (1.0, "100%"),
+            (-0.5, "0%"),
+            (2.0, "100%"),
+            (f32::NAN, "100%"),
+            (f32::INFINITY, "100%"),
+            (f32::NEG_INFINITY, "100%"),
+        ] {
+            assert_eq!(lut_intensity_percent(input), expected, "input {input}");
+            let state = LutPickerState {
+                intensity: input,
+                ..LutPickerState::default()
+            };
+            assert_eq!(lut_intensity_label(&state), expected, "input {input}");
+            // The label reads the sanitized intensity without mutating.
+            assert_eq!(
+                state.intensity.to_bits(),
+                input.to_bits(),
+                "input {input}"
+            );
+        }
+        assert_eq!(lut_intensity_label(&LutPickerState::default()), "100%");
     }
 
     #[test]

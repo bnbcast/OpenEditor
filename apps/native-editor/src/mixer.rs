@@ -565,6 +565,22 @@ pub fn master_peak_label(state: &MixerState) -> String {
     }
 }
 
+/// Format the master limiter state for display: `"Limiter on"` when
+/// [`MixerState::master_limiter_enabled`] is `true`, `"Limiter off"`
+/// when it is `false`.
+///
+/// This is a pure read of the stored flag — `state` is not mutated,
+/// and no other field (gain, tracks, mute/solo) affects the label.
+/// The flag defaults to `true` in every constructor, so a default
+/// state reads `"Limiter on"`.
+pub fn master_limiter_state_label(state: &MixerState) -> &'static str {
+    if state.master_limiter_enabled {
+        "Limiter on"
+    } else {
+        "Limiter off"
+    }
+}
+
 /// Mixer state for one track: fader gain, pan, plus mute/solo toggles.
 ///
 /// `gain_db` is expected to stay within `-60..=12` and `pan` within
@@ -4579,6 +4595,28 @@ mod tests {
         // The manual Default (not derived, which would be `false`)
         // agrees with the from-tracks empty case.
         assert_eq!(mixer_state_from_tracks(&[]), MixerState::default());
+    }
+
+    #[test]
+    fn master_limiter_state_label_reports_both_states() {
+        for (enabled, expected) in [(true, "Limiter on"), (false, "Limiter off")] {
+            let state = MixerState {
+                master_limiter_enabled: enabled,
+                ..Default::default()
+            };
+            assert_eq!(
+                master_limiter_state_label(&state),
+                expected,
+                "enabled = {enabled}"
+            );
+            // Pure: the stored flag is not rewritten.
+            assert_eq!(state.master_limiter_enabled, enabled);
+        }
+        // The default-enabled flag reads as on.
+        assert_eq!(
+            master_limiter_state_label(&MixerState::default()),
+            "Limiter on"
+        );
     }
 
     #[test]

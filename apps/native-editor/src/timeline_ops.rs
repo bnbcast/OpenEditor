@@ -2089,6 +2089,100 @@ pub fn delete_clips_at_indices(clips: &mut Vec<TimelineClip>, indices: &[usize])
     removed_count
 }
 
+// ---------------------------------------------------------------------------
+// T2120: split clips at multiple times (on `Vec<TimelineClip>`)
+// ---------------------------------------------------------------------------
+//
+// There was no ops-level multi-split: `timeline.rs` carries the
+// single-split entries (`split_at_playhead`, which locates the first
+// clip strictly containing a time, and `split_clip_at_time`, which is
+// addressed by index), and this module carried only the private
+// remnant builders [`left_remnant_to`] / [`right_remnant_at`] that
+// `insert_clip_at` / `overwrite_clip_at` use to cut a straddler.
+// [`split_clips_at_times`] is the loop a caller making several cuts
+// (blade drag, marker cuts) had to open-code: per time, re-locate the
+// containing clip — slice indices shift as pieces are inserted, while
+// the times are absolute timeline times — and cut it with those same
+// remnant builders, which mirror `timeline::split_at_playhead`
+// piece-for-piece (see the T1692 section docs).
+
+/// Split the clip containing each of `times` at that time, returning
+/// the total number of splits performed.
+///
+/// **Order:** `times` are sanitized (non-finite times are dropped,
+/// negative finite times clamp to `0.0`, duplicates collapse) and
+/// processed in **ascending** sanitized order, regardless of input
+/// order. Each split re-finds the clip containing its time *at that
+/// moment* (earlier cuts have already inserted their right pieces),
+/// so unsorted input cuts exactly like the sorted set.
+///
+/// Per time, the first clip in slice order whose sanitized span
+/// strictly contains the time splits there — mirroring
+/// `timeline::split_at_playhead`'s locating rule — using
+/// `left_remnant_to` / `right_remnant_at`: the left piece keeps
+/// its start, label and pre-cut keyframes with a shortened duration,
+/// and the right piece is inserted immediately after it starting at
+/// the cut, with the derived `"(2)"` label, keyframes at/after the
+/// cut rebased to its own start, and every other field (track,
+/// peaks, thumb, group) carried verbatim. A cut exactly on a clip
+/// edge, outside every clip, or at a non-finite time splits nothing
+/// for that time; there is no minimum-duration floor (strict
+/// containment already guarantees both pieces are positive-length).
+/// Only the one containing clip splits per time — a linked-group
+/// partner on another track (or an overlapping clip later in slice
+/// order) is not cut, as in `split_at_playhead`; both pieces keep the
+/// original `group_id`, so a caller wanting every track cut loops
+/// per track.
+///
+/// Returns the number of splits actually performed (at most the
+/// number of distinct sanitized times). An empty `times`, an empty
+/// `clips`, or times that hit no clip interior return `0`; times
+/// that split nothing leave their would-be clip untouched.
+pub fn split_clips_at_times(clips: &mut Vec<TimelineClip>, times: &[f32]) -> usize {
+    if clips.is_empty() || times.is_empty() {
+        return 0;
+    }
+    let mut cuts: Vec<f32> = times
+        .iter()
+        .copied()
+        .filter(|time| time.is_finite())
+        .map(sanitize_non_negative)
+        .collect();
+    if cuts.is_empty() {
+        return 0;
+    }
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    cuts.dedup();
+    let mut splits = 0;
+    for cut in cuts {
+        if split_once_at_time(clips, cut as f64) {
+            splits += 1;
+        }
+    }
+    splits
+}
+
+/// Split the first clip (in slice order) strictly containing
+/// `at_sec` at `at_sec`, via the shared remnant builders. Returns
+/// `false`, leaving `clips` untouched, when no clip strictly
+/// contains the time. See [`split_clips_at_times`].
+fn split_once_at_time(clips: &mut Vec<TimelineClip>, at_sec: f64) -> bool {
+    let Some(index) = clips.iter().position(|clip| {
+        let (start_sec, end_sec) = edit_clip_span_sec(clip);
+        start_sec < at_sec && at_sec < end_sec
+    }) else {
+        return false;
+    };
+    let original = clips[index].clone();
+    let (start_sec, end_sec) = edit_clip_span_sec(&original);
+    let left_piece = left_remnant_to(&original, at_sec);
+    let right_piece =
+        right_remnant_at(&original, at_sec, end_sec - at_sec, at_sec - start_sec);
+    clips[index] = left_piece;
+    clips.insert(index + 1, right_piece);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4934,6 +5028,89 @@ mod tests {
         // An empty vec has no valid index at all.
         let mut empty: Vec<TimelineClip> = Vec::new();
         assert_eq!(delete_clips_at_indices(&mut empty, &[0, 1]), 0);
+        assert!(empty.is_empty());
+    }
+
+    // --- T2120: split clips at multiple times -------------------------------
+
+    #[test]
+    fn split_clips_at_times_two_cuts_one_clip_into_three_pieces() {
+        // One clip 0..10 cut at 3 and 7 (given unsorted: times are
+        // processed in ascending sanitized order, each re-finding the
+        // clip containing it after the previous cut inserted a piece).
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "clip")];
+        let splits = split_clips_at_times(&mut clips, &[7.0, 3.0]);
+        assert_eq!(splits, 2);
+        assert_eq!(clips.len(), 3);
+        // 0..3, 3..7, 7..10 — durations sum back to the original 10.
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 4.0);
+        approx(clips[2].start_sec, 7.0);
+        approx(clips[2].duration_sec, 3.0);
+        let total: f32 = clips.iter().map(|clip| clip.duration_sec).sum();
+        approx(total, 10.0);
+        // Sequential split_at_playhead-style labels: the second cut
+        // lands in the first right piece ("clip (2)"), so its right
+        // piece derives "clip (2) (2)".
+        assert_eq!(clips[0].label, "clip");
+        assert_eq!(clips[1].label, "clip (2)");
+        assert_eq!(clips[2].label, "clip (2) (2)");
+    }
+
+    #[test]
+    fn split_clips_at_times_cuts_in_two_clips_after_index_shift() {
+        // a 0..4 cut at 2, b 4..8 cut at 6: the second cut must still
+        // find b (indices shifted by the first split's insertion).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 4.0, 4.0, "b"),
+            labelled_clip(1, 0.0, 8.0, "x"),
+        ];
+        let other_track = clips[2].clone();
+        let splits = split_clips_at_times(&mut clips, &[6.0, 2.0]);
+        assert_eq!(splits, 2);
+        assert_eq!(clips.len(), 5);
+        for (piece, (start, duration)) in clips[..4]
+            .iter()
+            .zip([(0.0, 2.0), (2.0, 2.0), (4.0, 2.0), (6.0, 2.0)])
+        {
+            approx(piece.start_sec, start);
+            approx(piece.duration_sec, duration);
+            assert_eq!(piece.track, 0);
+        }
+        // The overlapping other-track clip also contains both times
+        // but is later in slice order, so it is never the one cut.
+        assert_eq!(clips[4], other_track);
+    }
+
+    #[test]
+    fn split_clips_at_times_edges_outside_and_nonfinite_are_noops() {
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "clip")];
+        let before = clips.clone();
+        // Edges (0 after clamping -1), outside, and non-finite times
+        // split nothing and leave the clip untouched.
+        assert_eq!(
+            split_clips_at_times(
+                &mut clips,
+                &[0.0, 10.0, -1.0, 99.0, f32::NAN, f32::INFINITY]
+            ),
+            0
+        );
+        assert_eq!(clips, before);
+        assert_eq!(split_clips_at_times(&mut clips, &[]), 0);
+        assert_eq!(clips, before);
+        // A duplicated cut splits once (deduped; the repeat would
+        // land exactly on the new boundary and split nothing).
+        assert_eq!(split_clips_at_times(&mut clips, &[3.0, 3.0]), 1);
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 3.0);
+        approx(clips[1].duration_sec, 7.0);
+        // Empty vec: nothing to cut.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert_eq!(split_clips_at_times(&mut empty, &[5.0]), 0);
         assert!(empty.is_empty());
     }
 }

@@ -148,6 +148,13 @@
 //! [`TransitionsState::len`] — stored sparse entries only, not the
 //! track's total cut count.
 //!
+//! Removing a single stored cut (T2129): [`remove_transition_at`] /
+//! [`remove_selected_transition`] drop one sparse entry (the selected
+//! cut, or an explicit cut index), returning whether one was stored
+//! there. Selection is then normalised with the
+//! [`load_cuts_into_state`] fallback: preserved when still stored,
+//! otherwise the first remaining key, or `0` when none remain.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -2163,6 +2170,60 @@ pub fn clear_transitions(state: &mut TransitionsState) {
 /// are not counted. Pure read.
 pub fn transition_cut_count(state: &TransitionsState) -> usize {
     state.len()
+}
+
+// ---------------------------------------------------------------------------
+// Removing a single stored cut (T2129)
+// ---------------------------------------------------------------------------
+
+/// Remove the transition stored at `cut` from `state` (T2129):
+/// `state.cuts.remove(&cut)`, returning `true` when an entry was
+/// present there (and is now gone) and `false` when none was stored
+/// at `cut` (the map is then unchanged; this does not insert a
+/// default or renumber any other cut — the map stays sparse).
+///
+/// Selection is normalised afterwards with exactly the fallback
+/// [`load_cuts_into_state`] applies (T1984): `selected_cut` is
+/// preserved when it is still present in the map, otherwise it
+/// becomes the first remaining key (the smallest cut index,
+/// `BTreeMap` order), or `0` when no cuts remain. That normalisation
+/// runs whether or not `cut` was present, so a dangling selection
+/// (pointing at an unstored cut) snaps to the first remaining key /
+/// `0` even on a `false` return, while a present selection is
+/// preserved verbatim. Every other field (`track_name`, `query`)
+/// is left untouched.
+///
+/// This deliberately does NOT reuse
+/// [`TransitionsState::clamp_selected`]: that helper clamps by
+/// dense range (`0..cut_count`, a track total this free function
+/// is not given, landing on `cut_count - 1` whether or not that
+/// cut is stored), which is wrong for the sparse map — e.g. with
+/// cuts `{1, 5, 9}` removing `5` must select `1`, the first
+/// remaining key. Contrast [`clear_transitions`] (T2082), which
+/// drops every entry; this drops only the one at `cut`.
+pub fn remove_transition_at(state: &mut TransitionsState, cut: usize) -> bool {
+    let removed = state.cuts.remove(&cut).is_some();
+    if state.get(state.selected_cut).is_none() {
+        state.selected_cut = state.cuts.keys().next().copied().unwrap_or(0);
+    }
+    removed
+}
+
+/// Remove the transition at the currently selected cut (T2129):
+/// [`remove_transition_at`] at `state.selected_cut`, returning
+/// `true` when the selected cut had a stored transition (now
+/// removed) and `false` when it had none.
+///
+/// Because a removed selected cut is by construction no longer
+/// present, the selection always lands on the first remaining key
+/// (or `0` when none remain) — see [`remove_transition_at`] for
+/// the shared normalisation, including the dangling-selection
+/// (`false` return) case, and for why
+/// [`TransitionsState::clamp_selected`] is not used on this sparse
+/// map. `track_name`/`query` are left untouched.
+pub fn remove_selected_transition(state: &mut TransitionsState) -> bool {
+    let selected = state.selected_cut;
+    remove_transition_at(state, selected)
 }
 
 // ---------------------------------------------------------------------------
@@ -6798,5 +6859,126 @@ mod tests {
         clear_transitions(&mut state);
         assert_eq!(transition_cut_count(&state), 0);
         assert_eq!(transition_cut_count(&state), state.len());
+    }
+
+    // --- removing a single stored cut (T2129) ------------------------------
+
+    #[test]
+    fn remove_selected_transition_removes_sparse_cut_and_reselects_first_remaining() {
+        let mut state = TransitionsState::default();
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
+        let zoom = CutTransition::new(TransitionKind::Zoom, 1.5);
+        state.set_cut(9, zoom);
+        state.set_cut(1, wipe);
+        state.set_cut(5, glitch);
+        state.selected_cut = 5;
+        state.track_name = Some("V2".to_string());
+        state.set_query("wi");
+
+        assert!(remove_selected_transition(&mut state));
+
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.get(5), None, "selected sparse cut removed");
+        assert_eq!(state.get(1), Some(wipe), "unrelated sparse cuts untouched");
+        assert_eq!(state.get(9), Some(zoom), "unrelated sparse cuts untouched");
+        assert_eq!(
+            state.selected_cut, 1,
+            "first remaining key, not the next key (9) or the 0 sentinel"
+        );
+        assert_eq!(state.track_name.as_deref(), Some("V2"));
+        assert_eq!(state.query, "wi", "panel fields untouched");
+    }
+
+    #[test]
+    fn remove_selected_transition_last_cut_resets_to_zero_and_absent_on_empty_is_false() {
+        let mut state = TransitionsState::default();
+        state.set_cut(5, CutTransition::new(TransitionKind::Wipe, 0.75));
+        state.selected_cut = 5;
+
+        assert!(remove_selected_transition(&mut state));
+        assert!(state.is_empty());
+        assert_eq!(state.get(5), None);
+        assert_eq!(state.selected_cut, 0, "no remaining keys -> 0 sentinel");
+
+        // Absent on an empty map: false, and the selection normalises
+        // to the same 0 sentinel.
+        state.selected_cut = 9;
+        assert!(!remove_selected_transition(&mut state));
+        assert!(state.is_empty());
+        assert_eq!(state.selected_cut, 0);
+    }
+
+    #[test]
+    fn remove_selected_transition_absent_dangling_selection_normalizes_to_first_key() {
+        let mut state = TransitionsState::default();
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
+        state.set_cut(1, wipe);
+        state.set_cut(5, glitch);
+        state.selected_cut = 3;
+
+        assert!(!remove_selected_transition(&mut state));
+
+        assert_eq!(state.len(), 2, "nothing stored at 3 to remove");
+        assert_eq!(state.get(1), Some(wipe));
+        assert_eq!(state.get(5), Some(glitch));
+        assert_eq!(
+            state.selected_cut, 1,
+            "load_cuts_into_state fallback: dangling selection snaps to first key"
+        );
+    }
+
+    #[test]
+    fn remove_transition_at_preserves_present_selection_and_other_cuts() {
+        let mut state = TransitionsState::default();
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        let glitch = CutTransition::new(TransitionKind::Glitch, 0.5);
+        let zoom = CutTransition::new(TransitionKind::Zoom, 1.5);
+        state.set_cut(1, wipe);
+        state.set_cut(5, glitch);
+        state.set_cut(9, zoom);
+        state.selected_cut = 9;
+        state.track_name = Some("V2".to_string());
+        state.set_query("wi");
+
+        assert!(remove_transition_at(&mut state, 1));
+
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.get(1), None);
+        assert_eq!(state.get(5), Some(glitch), "other sparse cuts untouched");
+        assert_eq!(state.get(9), Some(zoom), "other sparse cuts untouched");
+        assert_eq!(state.selected_cut, 9, "still-present selection preserved");
+        assert_eq!(state.track_name.as_deref(), Some("V2"));
+        assert_eq!(state.query, "wi", "panel fields untouched");
+
+        // Absent explicit cut: false, and the still-present
+        // selection (and map) is unchanged.
+        assert!(!remove_transition_at(&mut state, 42));
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.selected_cut, 9);
+    }
+
+    #[test]
+    fn remove_transition_at_selected_falls_back_to_first_key_then_zero() {
+        let mut state = TransitionsState::default();
+        state.set_cut(1, CutTransition::new(TransitionKind::Wipe, 0.75));
+        state.set_cut(5, CutTransition::new(TransitionKind::Glitch, 0.5));
+        state.set_cut(9, CutTransition::new(TransitionKind::Zoom, 1.5));
+        state.selected_cut = 5;
+
+        assert!(remove_transition_at(&mut state, 5));
+        assert_eq!(state.get(5), None);
+        assert_eq!(state.selected_cut, 1, "selected removed -> first remaining key");
+
+        assert!(remove_transition_at(&mut state, 9));
+        assert_eq!(state.selected_cut, 1, "still present -> preserved");
+
+        assert!(remove_transition_at(&mut state, 1));
+        assert!(state.is_empty());
+        assert_eq!(state.selected_cut, 0, "last cut removed -> 0 sentinel");
+
+        assert!(!remove_transition_at(&mut state, 1), "already gone");
+        assert_eq!(state.selected_cut, 0);
     }
 }

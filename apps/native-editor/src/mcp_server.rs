@@ -941,6 +941,31 @@ impl NativeMcpState {
         self
     }
 
+    /// Builder: set [`Self::confirmation_policy`] to `policy` and
+    /// return the state, for chaining at construction time, e.g.
+    /// `NativeMcpState::default().with_confirmation_policy(
+    /// McpConfirmationPolicy::ConfirmMutations)` before wrapping in
+    /// `Arc<Mutex<_>>`. Replaces rather than blends; after
+    /// construction the same thing is available via
+    /// [`Self::set_confirmation_policy`] under the lock. The default
+    /// (no call) stays [`McpConfirmationPolicy::AllowAll`].
+    /// Lib-level state only for now: `call_tool` does not enforce it
+    /// yet (see [`McpConfirmationPolicy`]).
+    pub fn with_confirmation_policy(mut self, policy: McpConfirmationPolicy) -> Self {
+        self.confirmation_policy = policy;
+        self
+    }
+
+    /// Plain setter: replace [`Self::confirmation_policy`] with
+    /// `policy` in place (the post-construction counterpart to
+    /// [`Self::with_confirmation_policy`], for use on the live state
+    /// under the `Mutex` lock). Lib-level state only for now:
+    /// `call_tool` does not enforce it yet (see
+    /// [`McpConfirmationPolicy`]).
+    pub fn set_confirmation_policy(&mut self, policy: McpConfirmationPolicy) {
+        self.confirmation_policy = policy;
+    }
+
     /// Resolve `path` through this state's [`Self::path_guard`] (see
     /// [`resolve_guarded_path`] for the policy). This is the entry
     /// point future path-taking tools must call — and use only the
@@ -5068,5 +5093,65 @@ mod tests {
         assert_ne!(sample_state(), changed);
         let same = changed.clone();
         assert_eq!(changed, same);
+    }
+
+    #[test]
+    fn confirmation_policy_builder_and_setter_override_default() {
+        // Default preserved when neither builder nor setter is called.
+        assert_eq!(
+            NativeMcpState::default().confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+        assert_eq!(
+            NativeMcpState::new("2.0.2", "welcome").confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+
+        // Builder overrides the default, on both `Default` and `new`,
+        // and can set it back to `AllowAll`.
+        assert_eq!(
+            NativeMcpState::default()
+                .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations)
+                .confirmation_policy,
+            McpConfirmationPolicy::ConfirmMutations
+        );
+        assert_eq!(
+            NativeMcpState::new("2.0.2", "welcome")
+                .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations)
+                .confirmation_policy,
+            McpConfirmationPolicy::ConfirmMutations
+        );
+        assert_eq!(
+            NativeMcpState::default()
+                .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations)
+                .with_confirmation_policy(McpConfirmationPolicy::AllowAll)
+                .confirmation_policy,
+            McpConfirmationPolicy::AllowAll
+        );
+
+        // Plain setter overrides in place, and can set it back.
+        let mut state = NativeMcpState::default();
+        state.set_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        assert_eq!(
+            state.confirmation_policy,
+            McpConfirmationPolicy::ConfirmMutations
+        );
+        state.set_confirmation_policy(McpConfirmationPolicy::AllowAll);
+        assert_eq!(state.confirmation_policy, McpConfirmationPolicy::AllowAll);
+
+        // Equality distinguishes states differing only by policy,
+        // whether the policy came from the builder or the setter,
+        // and agrees when both routes set the same policy.
+        let mut via_setter = NativeMcpState::default();
+        via_setter.set_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        let via_builder = NativeMcpState::default()
+            .with_confirmation_policy(McpConfirmationPolicy::ConfirmMutations);
+        assert_eq!(via_builder, via_setter);
+        assert_ne!(via_builder, NativeMcpState::default());
+        assert_ne!(via_setter, NativeMcpState::default());
+        assert_eq!(
+            via_builder.with_confirmation_policy(McpConfirmationPolicy::AllowAll),
+            NativeMcpState::default()
+        );
     }
 }

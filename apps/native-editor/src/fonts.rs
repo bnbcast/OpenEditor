@@ -61,9 +61,10 @@
 //!
 //! # Availability vs loading
 //!
-//! [`available_system_fonts`], [`first_available_font`], and
-//! [`describe_font_candidates`] are existence-level diagnostics only:
-//! a candidate counts when `fs::metadata` reports a non-empty regular
+//! [`available_system_fonts`], [`first_available_font`],
+//! [`first_available_font_in`], and [`describe_font_candidates`] are
+//! existence-level diagnostics only: a candidate counts when
+//! `fs::metadata` reports a non-empty regular
 //! file (`is_file() && len() > 0`, mirroring the empty-files-skipped
 //! rule in loading). They perform no read, font parsing, or
 //! [`egui::FontData`] construction. "Available" therefore does not
@@ -81,6 +82,15 @@
 //! ([`is_cjk_font_candidate`]) get `FONT_SAMPLE_CJK`, emoji fonts
 //! (`seguiemj`/`emoji` in the file name) get `FONT_SAMPLE_EMOJI`, and
 //! everything else gets `FONT_SAMPLE_LATIN`.
+//!
+//! # Font file size label
+//!
+//! [`font_file_size_label`] returns a font file's metadata length
+//! formatted via `crate::project_io::format_file_size` (the shared,
+//! `pub`, 1024-based B/KiB/MiB/GiB formatter — reused by delegation
+//! here rather than duplicated), or exactly `"unknown size"` on any
+//! metadata error, mirroring `project_io::project_file_size_label`.
+//! No file contents are read.
 //!
 //! # Font magic (sfnt) validation
 //!
@@ -155,8 +165,9 @@
 //! Installed files are picked up automatically by the listing/loading
 //! surface — [`candidate_font_paths`] (hence
 //! [`available_system_fonts`], [`describe_font_candidates`],
-//! [`first_available_font`], and the loaders built on the candidate
-//! list) includes them via [`user_font_paths`] in the priority
+//! [`first_available_font`], [`first_available_font_in`], and the
+//! loaders built on the candidate list) includes them via
+//! [`user_font_paths`] in the priority
 //! described above. (No `enumerate_fonts` exists in this module; the
 //! candidate-based listing above is the enumeration surface.)
 //! [`is_installed_font`] is a lexical namesake check, documented on
@@ -454,6 +465,32 @@ pub fn font_sample_text(font_path: &Path) -> String {
         FONT_SAMPLE_EMOJI.to_owned()
     } else {
         FONT_SAMPLE_LATIN.to_owned()
+    }
+}
+
+/// Human-readable size label for the font file at `path`: the byte
+/// length from `fs::metadata` formatted via
+/// `crate::project_io::format_file_size` (so an empty file is
+/// `"0 B"` and a 1536-byte file is `"1.5 KiB"`).
+///
+/// The formatting is delegated to that shared `pub` formatter in
+/// `crate::project_io` (verified `pub` there) rather than duplicated
+/// module-locally, so font labels follow exactly the same
+/// 1024-based B/KiB/MiB/GiB conventions as project-file labels
+/// (capped at GiB; values under 1024 shown as a plain integer,
+/// larger values to one decimal with a trailing `".0"` trimmed).
+/// No file contents are read — the label comes from metadata alone,
+/// so it says nothing about whether the file is a valid font.
+///
+/// On any metadata error (missing file, permission failure, ...) this
+/// returns exactly `"unknown size"` — no path, error text, or
+/// fallback size is mixed in — mirroring
+/// `project_io::project_file_size_label`, so callers can show the
+/// label verbatim.
+pub fn font_file_size_label(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(metadata) => crate::project_io::format_file_size(metadata.len()),
+        Err(_) => "unknown size".to_owned(),
     }
 }
 
@@ -1008,6 +1045,39 @@ pub fn available_system_fonts() -> Vec<PathBuf> {
 /// reported here yet skipped or fail when actually loaded.
 pub fn first_available_font() -> Option<PathBuf> {
     available_system_fonts().into_iter().next()
+}
+
+/// [`first_available_font`] over an injected user fonts directory:
+/// the first candidate present as a non-empty regular file, with
+/// `user_dir` taking the place of [`user_fonts_dir`] in the
+/// candidate order.
+///
+/// Delegates to `candidate_font_paths_with_user` with no env
+/// override (`None` — unlike [`candidate_font_paths`], this never
+/// reads `$OPENREEL_FONT_PATH`, so the result depends only on the
+/// compiled-in system guesses (`system_font_paths`), the fonts
+/// listed in `user_dir` (`user_font_paths_in`), and what exists on
+/// disk), followed by `available_system_fonts_with` over the
+/// result, exactly as [`first_available_font`] filters
+/// [`candidate_font_paths`]. User fonts therefore rank after the
+/// system CJK guesses and ahead of the Windows emoji-only last
+/// resort, as in [`candidate_font_paths`]. An empty or missing
+/// `user_dir` contributes no user fonts, so the result is then the
+/// system-only fallback: the first non-empty system candidate, or
+/// `None` when no system candidate exists on this machine.
+///
+/// Existence-level only, like [`first_available_font`]: no read or
+/// font parsing, so a non-empty fake/corrupt file counts, while an
+/// empty file does not (see [`available_system_fonts`]).
+pub fn first_available_font_in(user_dir: &Path) -> Option<PathBuf> {
+    let candidates = candidate_font_paths_with_user(
+        None,
+        &system_font_paths(),
+        &user_font_paths_in(user_dir),
+    );
+    available_system_fonts_with(&candidates, is_nonempty_file)
+        .into_iter()
+        .next()
 }
 
 /// Every [`candidate_font_paths`] entry paired with whether it is
@@ -1624,6 +1694,68 @@ mod tests {
         assert_eq!(unique.len(), available.len());
         assert!(available.iter().all(|path| is_nonempty_file(path)));
         assert_eq!(first_available_font(), available.first().cloned());
+    }
+
+    #[test]
+    fn first_available_font_in_temp_user_dir_with_fake_font() {
+        // Fake (non-font) bytes count: existence-level only. Which
+        // font comes first is candidate order — a non-empty system
+        // CJK guess outranks the user font (and a user font outranks
+        // the seguiemj last resort), so the winner is machine
+        // dependent; assert agreement with the candidate core over
+        // the injected dir, as in
+        // `available_describe_and_first_agree_with_candidates_on_disk`.
+        let root = temp_install_root("firstfontin");
+        let fonts_dir = root.join("userfonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        let fake = fonts_dir.join("fake.ttf");
+        std::fs::write(&fake, [1, 2, 3]).unwrap();
+        assert_eq!(user_font_paths_in(&fonts_dir), vec![fake.clone()]);
+
+        let candidates = candidate_font_paths_with_user(
+            None,
+            &system_font_paths(),
+            &user_font_paths_in(&fonts_dir),
+        );
+        assert!(candidates.contains(&fake));
+        let expected = candidates
+            .iter()
+            .find(|path| is_nonempty_file(path.as_path()))
+            .cloned();
+
+        let result = first_available_font_in(&fonts_dir);
+        assert_eq!(result, expected);
+        // The fake guarantees a hit: itself, unless an earlier
+        // system candidate already exists on this machine.
+        assert!(result.is_some());
+        assert!(result.as_deref().is_some_and(is_nonempty_file));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_available_font_in_empty_missing_and_empty_file_fall_back_to_system_only() {
+        // System-only fallback precedent (machine-independent, as in
+        // `available_describe_and_first_agree_with_candidates_on_disk`):
+        // no usable user font means the first non-empty system
+        // candidate — `None` on a host with none present.
+        let root = temp_install_root("firstfontinempty");
+        let fonts_dir = root.join("userfonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        let system_only = system_font_paths()
+            .into_iter()
+            .find(|path| is_nonempty_file(path.as_path()));
+
+        // Empty directory: no user fonts to contribute.
+        assert_eq!(first_available_font_in(&fonts_dir), system_only);
+        // Missing directory: same (the listing yields no user fonts).
+        assert_eq!(first_available_font_in(&root.join("missing")), system_only);
+        // Only an empty user file: skipped like an empty candidate
+        // in `available_system_fonts`, so still the system fallback.
+        std::fs::write(fonts_dir.join("empty.ttf"), b"").unwrap();
+        assert_eq!(first_available_font_in(&fonts_dir), system_only);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2705,5 +2837,50 @@ mod tests {
             font_sample_text(Path::new("seguiemj.ttf")),
             FONT_SAMPLE_EMOJI.to_owned()
         );
+    }
+
+    #[test]
+    fn font_file_size_label_formats_temp_files_and_unknown_for_missing() {
+        let root = temp_install_root("filesizelabel");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Label is driven by metadata length alone: sparse files
+        // (`File::set_len`, as in the install size-cap test) cover
+        // the formatter's B/KiB/MiB cases with no real bytes.
+        let cases: [(u64, &str); 7] = [
+            (0, "0 B"),
+            (3, "3 B"),
+            (1023, "1023 B"),
+            (1024, "1 KiB"),
+            (1536, "1.5 KiB"),
+            (10240, "10 KiB"),
+            (1048576, "1 MiB"),
+        ];
+        for (index, (len, expected)) in cases.iter().enumerate() {
+            let path = root.join(format!("Size{index}.ttf"));
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(*len).unwrap();
+            drop(file);
+            assert_eq!(font_file_size_label(&path), *expected, "len={len}");
+            // Delegation: agrees with the shared `pub` formatter.
+            assert_eq!(
+                font_file_size_label(&path),
+                crate::project_io::format_file_size(*len),
+                "len={len}"
+            );
+        }
+
+        // Metadata error (missing file, incl. in a missing dir):
+        // exactly `"unknown size"`, with nothing else mixed in.
+        assert_eq!(
+            font_file_size_label(&root.join("Missing.ttf")),
+            "unknown size"
+        );
+        assert_eq!(
+            font_file_size_label(&root.join("no-such-dir").join("Missing.ttf")),
+            "unknown size"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
