@@ -638,19 +638,19 @@ mod tests {
         .expect("metacharacter paths build");
 
         // Each path is present verbatim as one whole element...
-        assert!(args.iter().any(|a| a == &output.as_os_str().to_os_string()));
-        assert!(args.iter().any(|a| a == &wav.as_os_str().to_os_string()));
-        assert!(
-            args.iter()
-                .any(|a| a == &pattern.as_os_str().to_os_string())
-        );
+        let output_os = output.as_os_str().to_os_string();
+        let wav_os = wav.as_os_str().to_os_string();
+        let pattern_os = pattern.as_os_str().to_os_string();
+        assert!(args.iter().any(|a| a == &output_os));
+        assert!(args.iter().any(|a| a == &wav_os));
+        assert!(args.iter().any(|a| a == &pattern_os));
         // ...unquoted (no element is the path wrapped in quotes)...
         let quoted = format!("\"{}\"", output.display());
         assert!(!args.iter().any(|a| a.to_string_lossy() == quoted));
         // ...unsplit (no element is a fragment of a split path)...
         assert!(!args.iter().any(|a| a.to_string_lossy() == "my"));
         // ...and the output path is still the last argument, whole.
-        assert_eq!(args.last().unwrap(), &output.clone().into_os_string());
+        assert_eq!(args.last().unwrap(), &output_os);
     }
 
     #[test]
@@ -776,11 +776,20 @@ mod tests {
             })
         };
 
-        assert_eq!(from(Some("/opt/ffmpeg-a"), Some("/opt/ffmpeg-b")), "/opt/ffmpeg-a");
-        assert_eq!(from(Some(""), Some("/opt/ffmpeg-b")), "/opt/ffmpeg-b");
+        assert_eq!(
+            from(Some("/opt/ffmpeg-a"), Some("/opt/ffmpeg-b")),
+            OsString::from("/opt/ffmpeg-a")
+        );
+        assert_eq!(
+            from(Some(""), Some("/opt/ffmpeg-b")),
+            OsString::from("/opt/ffmpeg-b")
+        );
         assert_eq!(from(Some("   "), None), OsString::from("ffmpeg"));
         assert_eq!(from(None, None), OsString::from("ffmpeg"));
-        assert_eq!(from(None, Some("/opt/ffmpeg-b")), "/opt/ffmpeg-b");
+        assert_eq!(
+            from(None, Some("/opt/ffmpeg-b")),
+            OsString::from("/opt/ffmpeg-b")
+        );
     }
 
     #[test]

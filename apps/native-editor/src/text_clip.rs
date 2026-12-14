@@ -1,7 +1,7 @@
 //! Text clips for the native editor (T512): style model, pure overlay
 //! layout, preview-overlay painting, and the add-text-at-playhead workflow.
 //!
-//! Coordination with `preview.rs` (T502, landed and read): [`PreviewPane`]
+//! Coordination with `preview.rs` (T502, landed and read): `PreviewPane`
 //! owns the transport (`playhead_sec: f64`, seconds) and paints the picture
 //! into a `Rect` it allocates in `ui()`, letterboxing the decoded texture
 //! with its `fit_size` helper. This module is deliberately independent of
