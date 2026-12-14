@@ -65,7 +65,7 @@ The fix in `app/build.gradle` splits the two identities that mobile conflates:
 | `google-services` 4.4.4 | **not copied** (no push plugin natively) | `build.gradle:11` |
 | compileSdk / targetSdk | 36 / 36 | `variables.gradle:3-4` |
 | minSdk | 24 | `variables.gradle:2` |
-| Gradle wrapper | 8.14.3 (not generated yet — see below) | `gradle/wrapper/gradle-wrapper.properties:3` |
+| Gradle wrapper | 8.14.3 (present — copied verbatim from mobile, T1534; see below) | `gradle/wrapper/gradle-wrapper.properties:3` (mirrored at `gradle/wrapper/gradle-wrapper.properties:3` here) |
 | `namespace` | `video.openeditor.android` (unchanged) | `app/build.gradle:29` |
 | `applicationId` | `video.openeditor.android.alpha` — **deliberately divergent** (T1312, see identity warning above) | `app/build.gradle:32` (do not copy verbatim) |
 | Java | 21 | `app/capacitor.build.gradle:4-7` (kept "verbatim", T937 §1) |
@@ -84,6 +84,8 @@ filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
 | `settings.gradle` | `include ':app'` only (no Capacitor/Cordova). |
 | `build.gradle` (root) | AGP 8.13.0 classpath + SDK `ext` pins above; Kotlin plugin placeholder (see TODO in-file: mobile is Java-only, there is no in-repo Kotlin pin to mirror — verify compatibility at P0). |
 | `gradle.properties` | AndroidX/JVM flags mirroring mobile. |
+| `gradlew` / `gradlew.bat` | Gradle wrapper scripts, copied verbatim from `apps/mobile/android/` (T1534). `gradlew` is recorded executable (`100755`, via `git update-index --add --chmod=+x`). |
+| `gradle/wrapper/gradle-wrapper.jar` + `gradle-wrapper.properties` | Wrapper pinned to Gradle **8.14.3** (`distributionUrl` = `gradle-8.14.3-all.zip`), copied verbatim from mobile (T1534); the jar is byte-identical to the mobile source. |
 | `app/build.gradle` | `namespace "video.openeditor.android"` with alpha `applicationId "video.openeditor.android.alpha"` (T1312 — see identity warning above), `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **commented-out `ndkVersion` placeholder**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
 | `app/src/main/AndroidManifest.xml` | `NativeActivity` path (see Activities), `.MainActivity` `exported=true`, label `OpenEditor`, `android.app.lib_name=main`, LAUNCHER filter only. |
 | `…/video/openeditor/android/MainActivity.kt` | Empty `NativeActivity` subclass stub (zero-Java P0 path). |
@@ -91,11 +93,13 @@ filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
 | `…/video/openeditor/android/MediaStoreBridge.kt` | **Sketch only** (T937 B5): `saveToMovies(sourcePath, name, mimeType)` signature + `IS_PENDING`/API-29 notes from `MediaStorePlugin.java`; throws `NotImplementedError`. |
 | `README.md` | This file. |
 
-Intentionally absent: Gradle wrapper (`gradlew`, wrapper jar/properties),
-`res/` (icons/themes/strings — the manifest uses a literal label and no
-custom theme), `proguard-rules.pro` (referenced by the release block as in
-mobile; create at P0), `jniLibs/` (cargo-ndk output lands here at P0), tests,
-and any CI workflow. A literal `android:label="OpenEditor"` replaces mobile's
+Intentionally absent: `res/` (icons/themes/strings — the manifest uses a
+literal label and no custom theme), `proguard-rules.pro` (referenced by the
+release block as in mobile; create at P0), `jniLibs/` (cargo-ndk output lands
+here at P0), tests, and any in-skeleton CI workflow. The Gradle wrapper is no
+longer absent: `gradlew`/`gradlew.bat` and `gradle/wrapper/*` were copied
+verbatim from `apps/mobile/android/` pinned to Gradle 8.14.3 (T1534, above).
+A literal `android:label="OpenEditor"` replaces mobile's
 `@string/app_name` because there is no `res/` in this skeleton.
 
 ## Activity choice: NativeActivity (P0) vs GameActivity (open decision)
@@ -132,9 +136,13 @@ background/foreground (suspend/resume).
    wgpu 22 / android-activity 0.6.1 compatibility + 16 KB page-size alignment
    at targetSdk 36. Also verify the Kotlin plugin placeholder pin (root
    `build.gradle` TODO) against AGP 8.13.0/Gradle 8.14.3/JDK 21.
-4. **Generate the Gradle wrapper** pinned to mobile's version, e.g.
-   `gradle wrapper --gradle-version 8.14.3` (wrapper properties then match
-   `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties:3`), and
+4. **Use the committed Gradle wrapper** (T1534): `gradlew`/`gradlew.bat` +
+   `gradle/wrapper/*` are copied verbatim from `apps/mobile/android/`, pinned
+   to Gradle **8.14.3** (properties `distributionUrl` =
+   `gradle-8.14.3-all.zip`, matching
+   `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties:3`) — no
+   `gradle wrapper` generation step is needed. If it ever must be regenerated,
+   pin `--gradle-version 8.14.3` so the properties still match mobile's. Also
    create `app/proguard-rules.pro` if the release block is exercised.
 5. **Uncomment/wire the cargo-ndk hook** in `app/build.gradle` (sketch at the
    bottom of that file): cargo-ndk builds the `main` cdylib per ABI
@@ -148,6 +156,12 @@ background/foreground (suspend/resume).
    (alpha `applicationId` / namespace-qualified activity — T1312 identity
    section above). Evidence = screenshot + logcat +
    process-alive (uiautomator text dumps do not work for egui, T736 §5.2.6).
+   Spike workflow note: `.github/workflows/native-android-spike.yml` (T1394)
+   gates its `Gradle assembleDebug (native skeleton)` step on the wrapper —
+   `if [ ! -x ./gradlew ]` warns and skips (`exit 0`), otherwise it runs
+   `chmod +x ./gradlew && ./gradlew assembleDebug …` (`continue-on-error:
+   true`). Now that the wrapper exists (T1534), a dispatch will actually run
+   that step instead of skipping; no workflow edit was needed.
 7. **Record in the spike log:** wgpu adapter/backend actually selected
    (SwiftShader Vulkan vs GLES on emulator; Adreno/Mali on device), whether
    a glow retry path ever engages, `.so` size per ABI, and the IME/
@@ -221,6 +235,12 @@ None of these were made by T1063. Current state verified read-only against
 
 ## Prerequisites before any P0 build (T924 §5 — none satisfied locally yet)
 
+- **Gradle wrapper — present, pinned (T1534):** `gradlew` +
+  `gradle/wrapper/gradle-wrapper.properties` pin Gradle **8.14.3**, copied
+  verbatim from `apps/mobile/android/`; no local Gradle install or
+  `gradle wrapper` generation is needed (a first run downloads the
+  `8.14.3-all` distribution named by `distributionUrl`). No Gradle run was
+  made by T1534.
 - **JDK 21** (matches CI `android.yml`; required by Gradle 8.14.3/AGP 8.13.0).
 - **Android SDK:** `platforms;android-36`, `build-tools;36.0.0`,
   `platform-tools` (plus `emulator` + the API 36 `google_apis` x86_64 image

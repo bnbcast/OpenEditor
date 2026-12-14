@@ -44,8 +44,9 @@
 //! thread first tries the ffprobe JSON leg when the program is
 //! ffprobe-named or is an ffmpeg-like path with a sibling ffprobe
 //! (`editor_core::probe::sibling_ffprobe_path`, gated on that
-//! sibling being a file), spawning `editor_core::probe::run_ffprobe_json`
-//! (no timeout); on any JSON-leg failure it falls through to the
+//! sibling being a file), spawning
+//! `editor_core::probe::run_ffprobe_json_with_timeout` with
+//! [`FFPROBE_TIMEOUT`]; on any JSON-leg failure it falls through to the
 //! existing stderr leg with the same program (`ffmpeg`/`ffprobe -i
 //! <path>`, parsed by `editor-core`'s
 //! `editor_core::probe::parse_ffmpeg_probe` via
@@ -59,10 +60,15 @@
 //! stderr parser yields no duration. The synchronous blocking
 //! helpers ([`probe_with_program`], [`probe_blocking`]) remain
 //! stderr-only; only the background thread is ffprobe-JSON-first.
-//! No timeout is enforced on either probe leg (parity: the JSON
-//! runner is the no-timeout `run_ffprobe_json`, and `-i` header
-//! reads are short-lived); a failed probe leaves the probed
-//! fields at `None` and records why in [`MediaItem::probe_error`]
+//! The ffprobe JSON leg is bounded by [`FFPROBE_TIMEOUT`] (the
+//! timed runner kills the child on expiry; its timeout error
+//! classifies as `NoSignal` -- the program ran -- see
+//! `classify_ffprobe_json_error`); the stderr leg remains
+//! unbounded per MEDIAPOOL-FFPROBE-SPEC §3/§7 parity (no timed
+//! stderr runner exists, and `-i` header reads are short-lived),
+//! so a hung stderr-leg program can still block its worker
+//! thread. A failed probe leaves the probed fields at `None` and
+//! records why in [`MediaItem::probe_error`]
 //! (never panics, never blocks the UI; see [`probe_status_label`]).
 //!
 //! Async work carries a generation (see [`next_generation`] /
@@ -87,6 +93,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Media kind classification (pure)
@@ -932,7 +939,7 @@ pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
 /// `editor-core` (`editor_core::probe::parse_ffmpeg_probe`, pure text
 /// in/out -- running the stderr-leg program stays in
 /// [`probe_with_program`]; the background thread's ffprobe JSON leg
-/// instead spawns via editor-core's `run_ffprobe_json`).
+/// instead spawns via editor-core's `run_ffprobe_json_with_timeout`).
 /// Falls back to the pre-wiring local [`parse_duration_secs`] for the
 /// duration only when editor-core yields no usable duration (the
 /// fallback value is written into the returned probe), so duration
@@ -1017,6 +1024,7 @@ fn build_probe_args(path: &Path) -> Vec<OsString> {
 /// refuses a non-UTF-8 input before spawning (the stderr leg handles
 /// such paths natively via `OsString`), so the leg is skipped
 /// silently and never becomes the final probe error.
+#[derive(Debug)]
 enum ProbeAttemptFailure {
     SpawnFailed(String),
     NoSignal(String),
@@ -1103,16 +1111,28 @@ pub fn probe_duration_blocking(path: &Path) -> Option<f64> {
         .find_map(|program| probe_duration_with_program(program, path))
 }
 
-/// Map one `run_ffprobe_json` error string onto the pool's failure
-/// taxonomy (MEDIAPOOL-FFPROBE-SPEC §4.2): the runner's not-found and
-/// spawn-failure shapes become `SpawnFailed` wrapped in the pool's
-/// `"could not run {path}: …"` convention; a non-UTF-8 input becomes
-/// `SkipLeg` (skipped silently -- the stderr leg handles such paths);
-/// every other runner error (nonzero exit, invalid JSON, no streams)
-/// becomes `NoSignal` carrying the runner's string. Pure.
+/// Map one `run_ffprobe_json_with_timeout` error string (the
+/// production JSON runner; its not-found/spawn/nonzero/parse shapes
+/// are shared with `run_ffprobe_json` in editor-core) onto the pool's
+/// failure taxonomy (MEDIAPOOL-FFPROBE-SPEC §4.2): the runner's
+/// not-found and spawn-failure shapes become `SpawnFailed` wrapped in
+/// the pool's `"could not run {path}: …"` convention; a non-UTF-8 input
+/// becomes `SkipLeg` (skipped silently -- the stderr leg handles such
+/// paths); the timeout shape (`"ffprobe timed out after …: …"`, T1514)
+/// becomes `NoSignal` carrying the runner's string -- explicitly, and
+/// never `SpawnFailed`, because a timeout means the program spawned,
+/// ran, and was killed at the deadline; every other runner error
+/// (nonzero exit, invalid JSON, no streams) likewise becomes
+/// `NoSignal` carrying the runner's string. Pure.
 fn classify_ffprobe_json_error(ffprobe: &Path, error: &str) -> ProbeAttemptFailure {
     if error.starts_with("input path is not valid UTF-8") {
         ProbeAttemptFailure::SkipLeg
+    } else if error.starts_with("ffprobe timed out after") {
+        // Explicit timeout arm (T1514 shape): the string would also
+        // fall through to the `NoSignal` default below, but pinning
+        // it here keeps a timeout from ever being reclassified as
+        // `SpawnFailed` -- the program ran.
+        ProbeAttemptFailure::NoSignal(error.to_string())
     } else if error.starts_with("ffprobe not found")
         || error.starts_with("failed to run ffprobe")
     {
@@ -1132,8 +1152,8 @@ fn classify_ffprobe_json_error(ffprobe: &Path, error: &str) -> ProbeAttemptFailu
 /// `editor_core::probe::sibling_ffprobe_path`. Both require a
 /// non-empty directory component: a bare `"ffmpeg"`/`"ffprobe"`
 /// would resolve the sibling relative to the current directory
-/// rather than via `PATH`, which `run_ffprobe_json`'s existence
-/// check cannot honor (spec §6.1), so bare names nominate nothing
+/// rather than via `PATH`, which `run_ffprobe_json_with_timeout`'s
+/// existence check cannot honor (spec §6.1), so bare names nominate nothing
 /// and keep today's PATH-only stderr leg. Any other program name
 /// nominates nothing. Pure path arithmetic; the candidate's
 /// existence as a file is gated by the JSON runner attempt itself
@@ -1159,16 +1179,35 @@ fn ffprobe_candidate_for_program(program: &str) -> Option<PathBuf> {
     }
 }
 
+/// Timeout enforced on the production ffprobe JSON leg by
+/// `editor_core::probe::run_ffprobe_json_with_timeout` (T1514),
+/// via [`probe_ffprobe_json_real`]: on expiry the runner kills the
+/// child and returns `"ffprobe timed out after …: …"`, which
+/// `classify_ffprobe_json_error` maps to `NoSignal` (the program
+/// ran), so `probe_one_with` falls through to the stderr leg.
+///
+/// Naming/value provenance: the MEDIAPOOL-FFPROBE-SPEC §3/§7
+/// timeout follow-up names no constant or value, so this pool-side
+/// name (`FFPROBE_TIMEOUT`) and 30-second value are the documented
+/// choice here (T1536). 30 s is generous for a `-i` header probe
+/// while still bounding a hung/pathological ffprobe child. Only
+/// the JSON leg is bounded: the stderr leg
+/// (`probe_with_program_attempt`, `Command::output`) remains
+/// unbounded per the same spec parity -- see the module doc.
+pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Production ffprobe JSON attempt: gate on `ffprobe` being a file
 /// (so a missing sibling costs no spawn and surfaces the runner's
 /// not-found shape, which `probe_one_with` then falls through from),
-/// then delegate to editor-core's no-timeout `run_ffprobe_json`
-/// (MEDIAPOOL-FFPROBE-SPEC §3 parity: no timeout added here).
+/// then delegate to editor-core's timed
+/// `run_ffprobe_json_with_timeout(ffprobe, path, FFPROBE_TIMEOUT)`
+/// (T1514 runner; the spec §3/§7 timeout follow-up). The stderr
+/// fallback leg stays unbounded (see [`FFPROBE_TIMEOUT`]).
 fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, String> {
     if !ffprobe.is_file() {
         return Err(format!("ffprobe not found: {}", ffprobe.display()));
     }
-    editor_core::probe::run_ffprobe_json(ffprobe, path)
+    editor_core::probe::run_ffprobe_json_with_timeout(ffprobe, path, FFPROBE_TIMEOUT)
 }
 
 /// Probe `path` by trying `programs` (the [`duration_probe_programs`]
@@ -1246,8 +1285,12 @@ where
             Err(ProbeAttemptFailure::NoSignal(error)) => {
                 no_signal_error = Some(error);
             }
-            // The stderr attempt never yields SkipLeg; an injected
-            // fake returning it is likewise dropped, as for the JSON leg.
+            // SkipLeg (MEDIAPOOL-FFPROBE-SPEC §4.2): silently skip
+            // this leg/program -- record no error and let the loop
+            // fall through to the next program, exactly like the
+            // JSON leg above. The production stderr attempt never
+            // yields it (spawn/no-signal only); an injected fake
+            // returning it is likewise dropped.
             Err(ProbeAttemptFailure::SkipLeg) => {}
         }
     }
@@ -1306,7 +1349,9 @@ struct ProbeEnvelope {
 /// program it tries the ffprobe JSON leg first when a candidate
 /// exists (ffprobe-named program directly, or the sibling ffprobe
 /// beside an ffmpeg-like program, file-gated inside
-/// `probe_ffprobe_json_real`, no timeout on either leg), falling
+/// `probe_ffprobe_json_real`; the JSON leg is bounded by
+/// [`FFPROBE_TIMEOUT`] while the stderr leg remains unbounded --
+/// see the module doc), falling
 /// through to the existing stderr leg with the same program on any
 /// JSON-leg failure. On failure the result carries a reason in
 /// [`ProbeResult::error`] instead of a bare `probe: None`: a program
@@ -1337,32 +1382,12 @@ fn spawn_probe_thread(
     let spawned = std::thread::Builder::new()
         .name("media-pool-probe".to_string())
         .spawn(move || {
-            let mut probe: Option<MediaProbe> = None;
-            let mut spawn_error: Option<String> = None;
-            let mut no_signal_error: Option<String> = None;
-            for program in &programs {
-                match probe_with_program_attempt(program, &thread_path) {
-                    Ok(found) => {
-                        probe = Some(found);
-                        break;
-                    }
-                    Err(ProbeAttemptFailure::SpawnFailed(error)) => {
-                        spawn_error = Some(error);
-                    }
-                    Err(ProbeAttemptFailure::NoSignal(error)) => {
-                        no_signal_error = Some(error);
-                    }
-                }
-            }
-            let error = if probe.is_some() {
-                None
-            } else if let Some(error) = no_signal_error {
-                Some(error)
-            } else if let Some(error) = spawn_error {
-                Some(error)
-            } else {
-                Some("no probe programs configured".to_string())
-            };
+            let (probe, error) = probe_one_with(
+                &programs,
+                &thread_path,
+                probe_ffprobe_json_real,
+                probe_with_program_attempt,
+            );
             let _ = thread_tx.send(ProbeEnvelope {
                 generation,
                 result: ProbeResult {
@@ -3199,6 +3224,422 @@ mod tests {
         assert_eq!(
             pool.request_probes_with(&["definitely-missing-probe-xyz".to_string()]),
             0
+        );
+    }
+
+    /// Synthetic usable probe for the `probe_one_with` seam tests:
+    /// no filesystem, no host ffprobe (MEDIAPOOL-FFPROBE-SPEC §8).
+    fn synthetic_usable_probe(duration: f64) -> MediaProbe {
+        let mut probe = MediaProbe::default();
+        probe.duration = Some(duration);
+        probe.width = Some(1920);
+        probe.height = Some(1080);
+        probe.has_video = true;
+        probe.has_audio = true;
+        probe
+    }
+
+    #[test]
+    fn ffprobe_candidate_for_program_cases() {
+        // ffmpeg-like (pathful) nominates its sibling, extension verbatim.
+        assert_eq!(
+            ffprobe_candidate_for_program("/opt/tools/ffmpeg.exe"),
+            Some(PathBuf::from("/opt/tools/ffprobe.exe"))
+        );
+        let upper = ffprobe_candidate_for_program("/opt/tools/ffmpeg.EXE")
+            .expect("uppercase ffmpeg stem still nominates a sibling");
+        assert_eq!(
+            upper.file_name().and_then(|name| name.to_str()),
+            Some("ffprobe.EXE")
+        );
+        assert!(ffprobe_candidate_for_program("/opt/tools/Ffmpeg.Exe").is_some());
+        // ffprobe-named (pathful) nominates itself directly.
+        assert_eq!(
+            ffprobe_candidate_for_program("/opt/tools/ffprobe"),
+            Some(PathBuf::from("/opt/tools/ffprobe"))
+        );
+        assert_eq!(
+            ffprobe_candidate_for_program("/opt/tools/ffprobe.exe"),
+            Some(PathBuf::from("/opt/tools/ffprobe.exe"))
+        );
+        // Bare names nominate nothing: the sibling would resolve
+        // relative to the CWD, not PATH (spec §6.1).
+        assert_eq!(ffprobe_candidate_for_program("ffmpeg"), None);
+        assert_eq!(ffprobe_candidate_for_program("ffmpeg.exe"), None);
+        assert_eq!(ffprobe_candidate_for_program("ffprobe"), None);
+        // Anything else -- including the bogus-program thread test's
+        // bare name -- nominates nothing and keeps the stderr leg only.
+        assert_eq!(ffprobe_candidate_for_program("definitely-missing-probe-xyz"), None);
+        assert_eq!(ffprobe_candidate_for_program("/opt/tools/something"), None);
+    }
+
+    #[test]
+    fn classify_ffprobe_json_error_cases() {
+        let ffprobe = Path::new("/media/ffprobe");
+        // Not-found / spawn shapes keep the "could not run " convention.
+        match classify_ffprobe_json_error(ffprobe, "ffprobe not found: /media/ffprobe") {
+            ProbeAttemptFailure::SpawnFailed(msg) => {
+                assert!(msg.starts_with("could not run "), "unexpected: {msg}");
+                assert!(msg.contains("ffprobe not found:"), "unexpected: {msg}");
+            }
+            other => panic!("expected SpawnFailed, got {other:?}"),
+        }
+        match classify_ffprobe_json_error(
+            ffprobe,
+            "failed to run ffprobe at /media/ffprobe: permission denied",
+        ) {
+            ProbeAttemptFailure::SpawnFailed(msg) => {
+                assert!(msg.starts_with("could not run "), "unexpected: {msg}");
+                assert!(
+                    msg.contains("failed to run ffprobe at "),
+                    "unexpected: {msg}"
+                );
+            }
+            other => panic!("expected SpawnFailed, got {other:?}"),
+        }
+        // Ran-but-unusable shapes keep the runner string as NoSignal.
+        match classify_ffprobe_json_error(ffprobe, "invalid ffprobe JSON: expected value") {
+            ProbeAttemptFailure::NoSignal(msg) => {
+                assert_eq!(msg, "invalid ffprobe JSON: expected value");
+            }
+            other => panic!("expected NoSignal, got {other:?}"),
+        }
+        assert!(matches!(
+            classify_ffprobe_json_error(ffprobe, "ffprobe failed with exit status: 1"),
+            ProbeAttemptFailure::NoSignal(_)
+        ));
+        assert!(matches!(
+            classify_ffprobe_json_error(ffprobe, "no streams in ffprobe output"),
+            ProbeAttemptFailure::NoSignal(_)
+        ));
+        // Non-UTF-8 input (the runner's pre-spawn guard string, pinned
+        // in editor-core) skips the leg instead of failing it.
+        assert!(matches!(
+            classify_ffprobe_json_error(ffprobe, "input path is not valid UTF-8: /media/clip"),
+            ProbeAttemptFailure::SkipLeg
+        ));
+    }
+
+    #[test]
+    fn probe_one_ffprobe_hit_skips_ffmpeg_leg() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffprobe = order.clone();
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            Path::new("/media/clip.mp4"),
+            move |candidate: &Path, input: &Path| -> Result<MediaProbe, String> {
+                order_ffprobe.borrow_mut().push("ffprobe");
+                assert_eq!(candidate, Path::new("/media/ffprobe.exe"));
+                assert_eq!(input, Path::new("/media/clip.mp4"));
+                Ok(synthetic_usable_probe(12.5))
+            },
+            move |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push("ffmpeg");
+                Ok(synthetic_usable_probe(99.0))
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("ffprobe JSON probe retained whole");
+        assert_eq!(probe.duration, Some(12.5));
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(
+            *order.borrow(),
+            vec!["ffprobe"],
+            "a JSON hit must not run the ffmpeg leg"
+        );
+    }
+
+    #[test]
+    fn probe_one_ffprobe_miss_falls_back_to_same_program_stderr_leg() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffprobe = order.clone();
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            Path::new("/media/clip.mp4"),
+            move |candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                order_ffprobe.borrow_mut().push("ffprobe");
+                assert_eq!(candidate, Path::new("/media/ffprobe.exe"));
+                Err("ffprobe failed with exit status: 1".to_string())
+            },
+            move |program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push("ffmpeg");
+                assert_eq!(program, "/media/ffmpeg.exe");
+                Ok(synthetic_usable_probe(83.45))
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("stderr-leg probe retained after JSON miss");
+        assert_eq!(probe.duration, Some(83.45));
+        assert_eq!(
+            *order.borrow(),
+            vec!["ffprobe", "ffmpeg"],
+            "JSON leg first, then the same program's stderr leg"
+        );
+    }
+
+    #[test]
+    fn probe_one_ffprobe_named_program_tries_json_first_directly() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffprobe = order.clone();
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &["/opt/tools/ffprobe".to_string()],
+            Path::new("/media/clip.mp4"),
+            move |candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                order_ffprobe.borrow_mut().push("ffprobe");
+                // Directly: the program itself, no sibling derivation.
+                assert_eq!(candidate, Path::new("/opt/tools/ffprobe"));
+                Ok(synthetic_usable_probe(7.25))
+            },
+            move |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push("ffmpeg");
+                Ok(synthetic_usable_probe(99.0))
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("ffprobe JSON probe retained whole");
+        assert_eq!(probe.duration, Some(7.25));
+        assert_eq!(
+            *order.borrow(),
+            vec!["ffprobe"],
+            "ffprobe-named program must try JSON first and skip stderr on a hit"
+        );
+    }
+
+    #[test]
+    fn probe_one_json_ok_unusable_falls_through_and_duration_only_passes() {
+        // Shared usable gate (spec §2.4): the default probe fails it
+        // on both legs; a duration-only probe passes it on both legs.
+        assert!(!probe_is_usable(&MediaProbe::default()));
+        let mut duration_only = MediaProbe::default();
+        duration_only.duration = Some(4.5);
+        assert!(probe_is_usable(&duration_only));
+
+        // JSON Ok-but-unusable must fall through, not short-circuit.
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffprobe = order.clone();
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            Path::new("/media/clip.mp4"),
+            move |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                order_ffprobe.borrow_mut().push("ffprobe");
+                Ok(MediaProbe::default())
+            },
+            move |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push("ffmpeg");
+                Ok(synthetic_usable_probe(3.5))
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("stderr-leg probe after unusable JSON Ok");
+        assert_eq!(probe.duration, Some(3.5));
+        assert_eq!(*order.borrow(), vec!["ffprobe", "ffmpeg"]);
+
+        // JSON Ok with only a duration passes the shared gate, exactly
+        // as the same probe from stderr would today.
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffprobe = order.clone();
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            Path::new("/media/clip.mp4"),
+            move |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                order_ffprobe.borrow_mut().push("ffprobe");
+                Ok(duration_only.clone())
+            },
+            move |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push("ffmpeg");
+                Ok(synthetic_usable_probe(99.0))
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("duration-only JSON probe passes the gate");
+        assert_eq!(probe.duration, Some(4.5));
+        assert_eq!(*order.borrow(), vec!["ffprobe"]);
+    }
+
+    #[test]
+    fn probe_one_both_miss_keeps_today_error_text() {
+        let input = Path::new("/media/clip.mp4");
+        // Spawn-failure wording comes from the stderr leg verbatim,
+        // never replaced by the JSON leg's classified string.
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                Err("ffprobe not found: /media/ffprobe.exe".to_string())
+            },
+            |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                Err(ProbeAttemptFailure::SpawnFailed(
+                    "could not run /media/ffmpeg.exe: missing".to_string(),
+                ))
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(
+            error.as_deref(),
+            Some("could not run /media/ffmpeg.exe: missing")
+        );
+
+        // No-signal wording likewise.
+        let (probe, error) = probe_one_with(
+            &["/media/ffmpeg.exe".to_string()],
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                Err("invalid ffprobe JSON: expected value".to_string())
+            },
+            |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                Err(ProbeAttemptFailure::NoSignal(
+                    "no probe data from /media/ffmpeg.exe".to_string(),
+                ))
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(
+            error.as_deref(),
+            Some("no probe data from /media/ffmpeg.exe")
+        );
+
+        // No programs at all: neither leg runs, today's sentinel stands.
+        let (probe, error) = probe_one_with(
+            &[],
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                panic!("ffprobe leg must not run without programs")
+            },
+            |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                panic!("ffmpeg leg must not run without programs")
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(error.as_deref(), Some("no probe programs configured"));
+    }
+
+    #[test]
+    fn probe_one_stderr_skipleg_is_silent_and_falls_through() {
+        // Caller arm for `Err(SkipLeg)` on the stderr leg
+        // (MEDIAPOOL-FFPROBE-SPEC §4.2): record nothing, never
+        // surface as the final error, and fall through to the next
+        // program. The production stderr attempt never yields
+        // SkipLeg (it returns only SpawnFailed/NoSignal); the
+        // shared enum type means an injected fake can, so the arm
+        // must exist and be silent. Bare non-ffmpeg/ffprobe stems
+        // nominate no JSON candidate, isolating the stderr leg.
+        let input = Path::new("/media/clip.mp4");
+        let programs = ["prog-one".to_string(), "prog-two".to_string()];
+
+        // SkipLeg on the first program falls through to the next,
+        // which succeeds: no error recorded, loop not broken.
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let order_ffmpeg = order.clone();
+        let (probe, error) = probe_one_with(
+            &programs,
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                panic!("JSON leg must not run without a candidate")
+            },
+            move |program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                order_ffmpeg.borrow_mut().push(if program == "prog-one" {
+                    "prog-one"
+                } else {
+                    "prog-two"
+                });
+                if program == "prog-one" {
+                    Err(ProbeAttemptFailure::SkipLeg)
+                } else {
+                    Ok(synthetic_usable_probe(9.5))
+                }
+            },
+        );
+        assert_eq!(error, None);
+        let probe = probe.expect("next program's probe after stderr SkipLeg");
+        assert_eq!(probe.duration, Some(9.5));
+        assert_eq!(
+            *order.borrow(),
+            vec!["prog-one", "prog-two"],
+            "stderr SkipLeg must fall through to the next program"
+        );
+
+        // SkipLeg records nothing: an earlier spawn failure keeps
+        // precedence instead of being cleared or overwritten.
+        let (probe, error) = probe_one_with(
+            &programs,
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                panic!("JSON leg must not run without a candidate")
+            },
+            |program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                if program == "prog-one" {
+                    Err(ProbeAttemptFailure::SpawnFailed(
+                        "could not run prog-one: missing".to_string(),
+                    ))
+                } else {
+                    Err(ProbeAttemptFailure::SkipLeg)
+                }
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(
+            error.as_deref(),
+            Some("could not run prog-one: missing"),
+            "stderr SkipLeg must not record or mask an error"
+        );
+
+        // And a later NoSignal still surfaces normally after a SkipLeg.
+        let (probe, error) = probe_one_with(
+            &programs,
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                panic!("JSON leg must not run without a candidate")
+            },
+            |program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                if program == "prog-one" {
+                    Err(ProbeAttemptFailure::SkipLeg)
+                } else {
+                    Err(ProbeAttemptFailure::NoSignal(
+                        "no probe data from prog-two".to_string(),
+                    ))
+                }
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(error.as_deref(), Some("no probe data from prog-two"));
+    }
+
+    #[test]
+    fn spawn_probe_thread_bogus_ffmpeg_path_keeps_stderr_error_text() {
+        // Real-runner integration, no host binary assumed: the sibling
+        // ffprobe beside a nonexistent ffmpeg is not a file, so the
+        // JSON leg is gated off and the thread reports today's
+        // stderr spawn failure in exactly one generation envelope.
+        let (tx, rx) = channel::<ProbeEnvelope>();
+        spawn_probe_thread(
+            tx,
+            GenerationToken::default(),
+            MediaId(7),
+            PathBuf::from("/media/clip.mp4"),
+            vec!["/nonexistent-tool-dir/ffmpeg.exe".to_string()],
+        );
+        let envelope = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("probe thread must report exactly one envelope");
+        assert_eq!(envelope.generation, GenerationToken::default());
+        assert_eq!(envelope.result.id, MediaId(7));
+        assert_eq!(envelope.result.path, PathBuf::from("/media/clip.mp4"));
+        assert!(envelope.result.probe.is_none());
+        let error = envelope
+            .result
+            .error
+            .expect("spawn failure recorded on the result");
+        assert!(
+            error.starts_with("could not run /nonexistent-tool-dir/ffmpeg.exe"),
+            "today's stderr text must survive the JSON leg: {error}"
         );
     }
 

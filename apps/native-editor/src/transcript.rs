@@ -12,18 +12,26 @@
 //!
 //! Transcription backend seam (T688, wired to the real sidecar in
 //! T1062): [`Transcriber`] is the object-safe trait a real Whisper
-//! backend implements. The panel's Transcribe button now constructs
-//! [`crate::whisper_sidecar::WhisperSidecarBackend`] (with the state's
-//! configured model, when any) and attempts a transcription through
-//! it, surfacing the outcome in the panel state — a missing model or
-//! missing `whisper-cli` binary shows up as honest error text, and no
-//! segments are ever fabricated. [`NotWiredTranscriber`] is retained
-//! as a pub-API honest placeholder (it always fails with
-//! [`TranscribeError::NotWired`]) but the panel no longer constructs
-//! it. Pure mapping helpers ([`segments_to_cues`] /
-//! [`apply_transcription`]) convert backend segments into cue views;
-//! remaining real-backend work (model acquisition and audio
-//! extraction to WAV) is documented on [`Transcriber`].
+//! backend implements. The panel's Transcribe button is latch-only
+//! (T1526, mirroring the T1485 app-side worker seam): on click it
+//! calls [`TranscriptPanelState::begin_transcription`], setting
+//! `transcribe_pending` and clearing stale status/error — it no
+//! longer constructs a backend or synchronously attempts a
+//! transcription with an empty WAV path. The app detects the latch
+//! after the render (`transcript_window` in `app.rs` checks
+//! `transcribe_pending && transcribe_rx.is_none()`), snapshots source
+//! and Whisper settings, spawns the worker, and polls results back
+//! into this state (`transcribe_error` / `transcribe_message` /
+//! applied cues), so a missing model or missing `whisper-cli` binary
+//! shows up as honest error text and no segments are ever fabricated.
+//! [`NotWiredTranscriber`] and
+//! [`TranscriptPanelState::attempt_transcription`] are retained as
+//! pub API for other callers/tests (T1062): the placeholder always
+//! fails with [`TranscribeError::NotWired`]. Pure mapping helpers
+//! ([`segments_to_cues`] / [`apply_transcription`]) convert backend
+//! segments into cue views; remaining real-backend work (model
+//! acquisition and audio extraction to WAV) is documented on
+//! [`Transcriber`].
 //!
 //! The view model is [`TranscriptCueView`] / [`TranscriptWordView`],
 //! projected field-for-field from [`model::Subtitle`] /
@@ -151,7 +159,6 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
 
 use egui::Ui;
 
@@ -2725,8 +2732,8 @@ pub struct TranscriptPanelState {
     pub selected_word: Option<(usize, usize)>,
     /// Whisper model file for transcription, as configured via
     /// [`Self::set_whisper_model_path`] (trimmed; blank is `None`).
-    /// The render path passes it to the sidecar backend via
-    /// `WhisperSidecarBackend::with_model`, and
+    /// The app-side worker snapshots it when it spawns (the render
+    /// only latches `transcribe_pending`; see the module docs), and
     /// [`Self::transcribe_request`] also carries it on the request.
     pub whisper_model_path: Option<String>,
     /// BCP-47 language override for transcription, as configured via
@@ -3224,10 +3231,13 @@ impl TranscriptPanelState {
 /// fields above the Transcribe button edit the state's
 /// `whisper_model_path` / `whisper_language` (blank language = backend
 /// auto-detect; see the transcribe section below). The Transcribe button
-/// attempts a transcription through a freshly constructed
-/// [`crate::whisper_sidecar::WhisperSidecarBackend`] (seeded with the
-/// state's configured model, when any) and shows the resulting
-/// status/error from state; it never fabricates cues.
+/// is latch-only (T1526): when idle its click calls
+/// [`TranscriptPanelState::begin_transcription`], setting
+/// `transcribe_pending` for the app-side worker seam to pick up after
+/// the render (see the module docs); while transcribing it renders
+/// disabled as "Transcribing…". Status/error text written into state
+/// by the app's poll is shown below the button; the render itself
+/// never runs a backend or fabricates cues.
 pub fn render_transcript_panel(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
@@ -3307,16 +3317,20 @@ pub fn render_transcript_panel(
 
     ui.label(state.match_count_text());
 
-    // T688/T1062: minimal Transcribe row. The panel has no WAV picker
-    // yet (file IO is the integrator's job, per the module docs), so
-    // the request carries no audio path. The attempt goes through the
-    // real sidecar backend, constructed here on click: creation is
-    // cheap (program resolution only), and model resolution/validation
-    // happens inside `transcribe()`, so a missing model or missing
-    // `whisper-cli` binary surfaces below as the panel error text from
-    // `attempt_transcription` — never faked segments. (`with_model`
-    // takes an `Into<PathBuf>`, not an `Option`, hence the `Some` arm;
-    // `transcribe_request` also carries the same path on the request.)
+    // T688/T1062/T1526: minimal Transcribe row, latch-only. This
+    // panel owns no WAV picker / worker (file IO is the integrator's
+    // job, per the module docs), so the click must NOT synchronously
+    // construct a backend or attempt a transcription (the old T1062
+    // path ran with `wav=""`). Instead a successful click latches
+    // `transcribe_pending` via `begin_transcription` — the exact
+    // trigger the app-side seam polls after this render
+    // (`transcript_window` in `app.rs`: `transcribe_pending &&
+    // transcribe_rx.is_none()` -> `start_transcribe_worker`, with
+    // results written back to `transcribe_error` /
+    // `transcribe_message` / cues by `poll_transcribe`). While
+    // latched the button is disabled and reads "Transcribing…", so
+    // it cannot re-latch; `begin_transcription` additionally refuses
+    // a second latch (`false`, state untouched) as a second guard.
     //
     // T1431: Whisper settings fields above the button.
     // `whisper_model_path` / `whisper_language` are `Option<String>`s,
@@ -3352,21 +3366,25 @@ pub fn render_transcript_panel(
     if whisper_language != whisper_language_before {
         state.set_whisper_language(Some(whisper_language));
     }
-    let mut transcribe_clicked = false;
+    let transcribing = state.is_transcribing();
     ui.horizontal(|ui| {
-        if ui.button("Transcribe").clicked() {
-            transcribe_clicked = true;
+        let label = if transcribing {
+            "Transcribing…"
+        } else {
+            "Transcribe"
+        };
+        if ui
+            .add_enabled(!transcribing, egui::Button::new(label))
+            .clicked()
+        {
+            // Latch only: `begin_transcription` sets the
+            // `transcribe_pending` field the app seam polls after
+            // this render and clears stale status/error. Its
+            // `false` path (already pending) is unreachable via the
+            // disabled button but stays the single-flight guard.
+            let _ = state.begin_transcription();
         }
     });
-    if transcribe_clicked {
-        let req = state.transcribe_request("");
-        let backend = match state.whisper_model_path.as_deref() {
-            Some(model_path) => crate::whisper_sidecar::WhisperSidecarBackend::new()
-                .with_model(PathBuf::from(model_path)),
-            None => crate::whisper_sidecar::WhisperSidecarBackend::new(),
-        };
-        let _ = state.attempt_transcription(&backend, &req);
-    }
     if let Some(message) = &state.transcribe_message {
         ui.label(message.as_str());
     }
@@ -5014,7 +5032,8 @@ mod tests {
     }
 
     /// Test-only backend proving the seam applies real segments; the
-    /// production panel wires `WhisperSidecarBackend` (T1062).
+    /// production app-side worker wires `WhisperSidecarBackend`
+    /// (T1062/T1526 — the panel render itself is latch-only).
     struct StubTranscriber(Vec<TranscriptSegment>);
 
     impl Transcriber for StubTranscriber {
@@ -5338,6 +5357,95 @@ mod tests {
     }
 
     #[test]
+    fn render_transcript_panel_pending_headless_no_relatch_or_mutation() {
+        // T1526 render smoke (logical): this file's headless harness
+        // (`Context::run` + `RawInput::default`, as in the T1431 smoke
+        // above) has no click simulation, so the disabled /
+        // no-re-latch contract is pinned through the exact
+        // predicates/calls the render uses: `is_transcribing()` drives
+        // the disabled "Transcribing…" button, and its click handler
+        // is precisely `begin_transcription()`. An idle render alone
+        // must not latch; a pending render must not mutate latch,
+        // status/error, cues, or Whisper settings (the old sync T1062
+        // attempt would have overwritten the error with a `wav=""`
+        // backend failure); and the pub latch must refuse a second
+        // begin while pending, leaving status untouched.
+        let ctx = egui::Context::default();
+        let mut state = TranscriptPanelState::new(search_fixture());
+        state.set_whisper_model_path(Some("models/ggml.bin".to_string()));
+        state.set_whisper_language(Some("de".to_string()));
+        let cues_before = state.cues.clone();
+
+        // Idle render alone never latches (only a click does).
+        let mut seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert!(!state.is_transcribing());
+        assert!(!state.transcribe_pending);
+
+        // The click handler's exact call latches for the app seam
+        // (`transcribe_pending` is the field `app.rs` polls after the
+        // render), clearing stale status as it does.
+        assert!(state.begin_transcription());
+        assert!(state.transcribe_pending);
+        assert!(state.is_transcribing());
+        // Sentinel status written after the latch (as the app poll
+        // would on a terminal outcome) must survive both a refused
+        // re-begin and a pending render untouched.
+        state.transcribe_message = Some("app-wrote message".to_string());
+        state.transcribe_error = Some("app-wrote error".to_string());
+        assert!(!state.begin_transcription(), "no re-latch while pending");
+        assert!(state.is_transcribing());
+        assert_eq!(
+            state.transcribe_message.as_deref(),
+            Some("app-wrote message")
+        );
+        assert_eq!(
+            state.transcribe_error.as_deref(),
+            Some("app-wrote error")
+        );
+
+        seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert!(
+            state.is_transcribing(),
+            "pending render must not clear or re-latch the latch"
+        );
+        assert!(state.transcribe_pending);
+        assert_eq!(state.cues, cues_before);
+        assert_eq!(
+            state.transcribe_message.as_deref(),
+            Some("app-wrote message")
+        );
+        assert_eq!(
+            state.transcribe_error.as_deref(),
+            Some("app-wrote error")
+        );
+        assert_eq!(
+            state.whisper_model_path.as_deref(),
+            Some("models/ggml.bin")
+        );
+        assert_eq!(state.whisper_language.as_deref(), Some("de"));
+
+        // Finish (the poll's terminal outcome) releases the latch,
+        // after which the next click may latch again.
+        state.finish_transcription();
+        assert!(!state.is_transcribing());
+        assert!(state.begin_transcription());
+        state.finish_transcription();
+        assert!(!state.is_transcribing());
+    }
+
+    #[test]
     fn attempt_transcription_not_wired_shows_error_and_preserves_cues() {
         let mut state = TranscriptPanelState::new(search_fixture());
         assert_eq!(state.click_word(0, 0), Some(0.0));
@@ -5378,8 +5486,9 @@ mod tests {
 
     #[test]
     fn attempt_transcription_sidecar_missing_model_surfaces_model_error_in_state() {
-        // T1062: the render path constructs this same backend type on
-        // Transcribe click; exercised here via `attempt_transcription`
+        // T1062: the app-side worker constructs this same backend type
+        // (T1526: the panel render itself is latch-only and constructs
+        // nothing); exercised here via `attempt_transcription`
         // directly (not egui render). Both the program and the model
         // name things that do not exist; model resolution runs before
         // any spawn/WAV check, so the surfaced error is `ModelMissing`

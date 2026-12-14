@@ -15,6 +15,12 @@ on:
       - "apps/native-editor/**"
   pull_request:
     branches: [feat/ios-app, main]
+  workflow_dispatch:
+  schedule:
+    # Nightly full-E2E backstop (CI-ECONOMICS-SPEC.md §6 Phase 2): the
+    # schedule event always runs the full 10 shards, bounding the push
+    # subset's coverage hole to <24h. Schedule runs on the default branch.
+    - cron: '17 3 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,12 +33,15 @@ jobs:
   # whose diff is provably disjoint from the §4.2 ci-relevant set skips the
   # downstream jobs (which then cost $0). ci.yml itself is ci-relevant, so a
   # change to this filter tests itself.
+  # Phase 2 (§6): also emits e2e_shards — deterministic k=3 subset on push,
+  # full [1..10] for PR/schedule/dispatch (fail-open default).
   changes:
     name: Detect ci-relevant changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       ci_relevant: ${{ steps.detect.outputs.ci_relevant }}
+      e2e_shards: ${{ steps.detect.outputs.e2e_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,6 +59,8 @@ jobs:
           # Fail open on anything we cannot prove disjoint from ci's inputs.
           relevant=true
           reason="default fail-open"
+          # Phase 2 (§6.2-6.3): full by default; push narrows to k=3 below.
+          e2e_shards='[1,2,3,4,5,6,7,8,9,10]'
           if [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && \
              [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
             if files=$(git diff --name-only "$BEFORE" "$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then

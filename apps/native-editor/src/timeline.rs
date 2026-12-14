@@ -4612,377 +4612,383 @@ pub fn timeline_ui_readonly(
         }
 
         // ---- painting (after interaction, so playhead/selection win) ----
-        let painter = ui.painter();
-        painter.rect_filled(
-            canvas,
-            Rounding::same(4.0),
-            Color32::from_rgb(28, 28, 32),
-        );
-
-        // Ruler background + baseline.
-        painter.rect_filled(
-            ruler_rect,
-            Rounding::same(4.0),
-            Color32::from_rgb(38, 38, 44),
-        );
-        painter.line_segment(
-            [Pos2::new(ruler_rect.min.x, ruler_rect.max.y), ruler_rect.max],
-            Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
-        );
-
-        // Track row backgrounds.
-        for track in 0..rows {
-            let row = track_rect(track);
-            if track % 2 == 0 {
-                painter.rect_filled(
-                    row,
-                    Rounding::ZERO,
-                    Color32::from_rgb(34, 34, 39),
-                );
-            }
-            painter.line_segment(
-                [
-                    Pos2::new(row.min.x, row.max.y),
-                    Pos2::new(row.max.x, row.max.y),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 60)),
-            );
-        }
-
-        // Track headers in the left gutter (name + M/S/Lock/Eye mini
-        // buttons; clicks are handled in the interaction pass above),
-        // the header corner above them, and the gutter separator at
-        // time zero.
-        // Header corner: gutter-width block above the headers,
-        // spanning both the overview strip and the ruler heights
-        // (T1487) so no canvas background shows beside either strip.
-        painter.rect_filled(
-            Rect::from_min_size(
-                canvas.min,
-                Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
-            ),
-            Rounding::ZERO,
-            Color32::from_rgb(38, 38, 44),
-        );
-        for track in 0..rows {
-            let header_rect = track_header_rect(canvas.min, track);
-            painter.rect_filled(
-                header_rect,
-                Rounding::ZERO,
-                Color32::from_rgb(32, 32, 37),
-            );
-            painter.rect_stroke(
-                header_rect,
-                Rounding::ZERO,
-                Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
-            );
-            painter.text(
-                Pos2::new(
-                    header_rect.min.x + TRACK_HEADER_PADDING_PX,
-                    header_rect.min.y + 2.0,
-                ),
-                Align2::LEFT_TOP,
-                header_name_text(&state.track_name(track)),
-                FontId::proportional(11.0),
-                Color32::from_rgb(200, 200, 210),
-            );
-            for button in TrackHeaderButton::ALL {
-                let button_rect = track_header_button_rect(header_rect, button);
-                let active = state.track_header_button_active(track, button);
-                let fill = if active {
-                    track_header_button_active_color(button)
-                } else {
-                    track_header_button_inactive_color()
-                };
-                painter.rect_filled(button_rect, Rounding::same(2.0), fill);
-                painter.rect_stroke(
-                    button_rect,
-                    Rounding::same(2.0),
-                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
-                );
-                painter.text(
-                    button_rect.center(),
-                    Align2::CENTER_CENTER,
-                    button.label(),
-                    FontId::proportional(10.0),
-                    text_color_for(fill),
-                );
-            }
-        }
-        painter.line_segment(
-            [
-                Pos2::new(origin_x, canvas.min.y),
-                Pos2::new(origin_x, canvas.max.y),
-            ],
-            Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
-        );
-
-        // Visible time range for painting culling
-        // (PERF-AUDIT-T742 §1): computed once before the interaction
-        // pass (T1210, Option A §4.1 — see the hoist site above)
-        // and shared with the interaction cull, which now skips
-        // fully-offscreen clips instead of hit-testing every clip.
-        // This paint pass consumes `view_time_range` (and its
-        // `view_start_sec`/`view_end_sec` parts) unchanged; the
-        // recorded `paint_ranges` are untouched by the skips
-        // below. Bounds are inclusive on both sides.
-
-        // Ruler ticks + timecode labels. Culling point (ticks): each
-        // loop starts at the first tick at/after the view start
-        // (aligned up to its step multiple) and stops past the view
-        // end, instead of accumulating from 0 over the full content;
-        // the `content_duration` bound and the `MAX_TICKS` hard cap
-        // remain as safety bounds (the cap still binds when the view
-        // is the unbounded full range of an invalid zoom).
-        let major_step = choose_tick_step_sec(px_per_sec);
-        let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
-            1.0
-        } else {
-            major_step
-        };
-        if minor_step < major_step {
-            let mut tick = first_tick_at_or_after(view_start_sec, minor_step);
-            let mut count = 0usize;
-            while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
-                let x = x_at_sec(tick, origin_x, px_per_sec);
-                painter.line_segment(
-                    [
-                        Pos2::new(x, ruler_rect.max.y),
-                        Pos2::new(x, ruler_rect.max.y - 5.0),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 122)),
-                );
-                tick += minor_step;
-                count += 1;
-            }
-        }
+        // Scope the `painter` borrow so it ends before the `&mut Ui`
+        // overview painting below (`Ui::painter()` returns `&Painter`
+        // in egui 0.29); the playhead re-acquires it afterwards.
+        // Paint order is unchanged.
         {
-            let mut tick = first_tick_at_or_after(view_start_sec, major_step);
-            let mut count = 0usize;
-            while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
-                let x = x_at_sec(tick, origin_x, px_per_sec);
+            let painter = ui.painter();
+            painter.rect_filled(
+                canvas,
+                Rounding::same(4.0),
+                Color32::from_rgb(28, 28, 32),
+            );
+
+            // Ruler background + baseline.
+            painter.rect_filled(
+                ruler_rect,
+                Rounding::same(4.0),
+                Color32::from_rgb(38, 38, 44),
+            );
+            painter.line_segment(
+                [Pos2::new(ruler_rect.min.x, ruler_rect.max.y), ruler_rect.max],
+                Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
+            );
+
+            // Track row backgrounds.
+            for track in 0..rows {
+                let row = track_rect(track);
+                if track % 2 == 0 {
+                    painter.rect_filled(
+                        row,
+                        Rounding::ZERO,
+                        Color32::from_rgb(34, 34, 39),
+                    );
+                }
                 painter.line_segment(
                     [
-                        Pos2::new(x, ruler_rect.max.y),
-                        Pos2::new(x, ruler_rect.max.y - 10.0),
+                        Pos2::new(row.min.x, row.max.y),
+                        Pos2::new(row.max.x, row.max.y),
                     ],
-                    Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 182)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 60)),
                 );
-                painter.text(
-                    Pos2::new(x + 3.0, ruler_rect.min.y + 3.0),
-                    Align2::LEFT_TOP,
-                    format_timecode(tick),
-                    FontId::monospace(10.0),
-                    Color32::from_rgb(190, 190, 200),
-                );
-                tick += major_step;
-                count += 1;
             }
-        }
 
-        // Markers (T601): a diamond (with a stem to the ruler
-        // baseline) at each `state.markers` entry whose sanitized
-        // time lies within the painted timeline, in the marker's own
-        // colour; hovering the diamond's ruler column shows its
-        // label via the hover response's tooltip. The hit rect is
-        // hover-sense only, so ruler click/drag seeking underneath
-        // is unaffected.
-        let marker_center_y = ruler_rect.max.y - MARKER_DIAMOND_HALF_SIZE_PX - 2.0;
-        for (index, marker) in state.markers.iter().enumerate() {
-            // Culling point (markers): skip markers outside the
-            // visible ruler time range (inclusive at both edges)
-            // before forming any shape/hover text; the existing
-            // content-end and full-ruler x checks remain as safety.
-            let marker_sec = marker_time_sec(marker);
-            if marker_sec > content_duration
-                || marker_sec < view_start_sec
-                || marker_sec > view_end_sec
-            {
-                continue;
-            }
-            let x = marker_x(marker, origin_x, px_per_sec);
-            if !x.is_finite() || x < ruler_rect.min.x || x > ruler_rect.max.x {
-                continue;
-            }
-            let fill = marker_paint_color(marker);
-            painter.line_segment(
-                [
-                    Pos2::new(x, marker_center_y),
-                    Pos2::new(x, ruler_rect.max.y),
-                ],
-                Stroke::new(1.0_f32, fill),
+            // Track headers in the left gutter (name + M/S/Lock/Eye mini
+            // buttons; clicks are handled in the interaction pass above),
+            // the header corner above them, and the gutter separator at
+            // time zero.
+            // Header corner: gutter-width block above the headers,
+            // spanning both the overview strip and the ruler heights
+            // (T1487) so no canvas background shows beside either strip.
+            painter.rect_filled(
+                Rect::from_min_size(
+                    canvas.min,
+                    Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
+                ),
+                Rounding::ZERO,
+                Color32::from_rgb(38, 38, 44),
             );
-            painter.add(Shape::convex_polygon(
-                marker_diamond_points(x, marker_center_y, MARKER_DIAMOND_HALF_SIZE_PX).to_vec(),
-                fill,
-                Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
-            ));
-            let response = ui.interact(
-                marker_hit_rect(x, ruler_rect),
-                Id::new(("timeline.marker", index)),
-                Sense::hover(),
-            );
-            if response.hovered() {
-                response.on_hover_text(marker_hover_text(marker));
-            }
-        }
-
-        // Clips. Linked selection (T615): every clip in the linked
-        // group around the primary selection paints highlighted
-        // alongside it; the trim grab-zone hints below stay on the
-        // primary clip only.
-        let mut linked_highlight = vec![false; clips.len()];
-        for linked_index in state.linked_indices(clips) {
-            if linked_index < linked_highlight.len() {
-                linked_highlight[linked_index] = true;
-            }
-        }
-        for (index, clip) in clips.iter().enumerate() {
-            let (start_sec, duration_sec) =
-                paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
-            // Culling point (clips, painting only): skip clips whose
-            // painted-range interval (the drag/trim preview range
-            // when present, else the clip's own) lies fully outside
-            // the visible time range; edge-touching clips paint.
-            // This test is still needed after the T1210 interaction
-            // cull: exempt-but-offscreen clips (dragged preview,
-            // selected with open menu, focused) were interacted
-            // above but must not paint offscreen, exactly as
-            // before. Non-exempt offscreen clips reach here with
-            // `paint_ranges[index] == None` and cull on their own
-            // range.
-            if !intersects_viewport(start_sec, start_sec + duration_sec, view_time_range) {
-                continue;
-            }
-            let rect = clip_pixel_rect(start_sec, duration_sec, clip);
-            let is_primary = state.selected == Some(index);
-            let is_selected = linked_highlight[index];
-            let mut fill = if is_selected {
-                lighten(clip.color, 0.18)
-            } else {
-                clip.color
-            };
-            if state.track_hidden(clip.track) {
-                // Eye off in the track header: paint the clip dimmed.
-                fill = darken(fill, 0.45);
-            }
-            painter.rect_filled(rect, Rounding::same(3.0), fill);
-            // Filmstrip thumbnails (T612): the clip's one texture
-            // repeated per segment cell across the rect, under the
-            // waveform bars and label below (the web filmstrip paints
-            // at 70% opacity, hence the tint). The caller keeps the
-            // owning `TextureHandle` alive (see the `thumb` field).
-            if let Some(thumb) = clip.thumb {
-                for_each_cell_rect(rect, THUMB_CELL_WIDTH_PX, |cell_rect| {
-                    painter.image(
-                        thumb,
-                        cell_rect,
-                        // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha(179),
-                    );
-                });
-            }
-            // Waveform strip (T535): dark mini-bars on the clip fill,
-            // under the outline and label painted below. Peaks are
-            // precomputed on the clip; painting never decodes audio.
-            if let Some(peaks) = clip.peaks.as_deref() {
-                let visible_peaks = peaks_for_clip_range(
-                    peaks,
-                    start_sec,
-                    duration_sec,
-                    start_sec,
-                    start_sec + duration_sec,
+            for track in 0..rows {
+                let header_rect = track_header_rect(canvas.min, track);
+                painter.rect_filled(
+                    header_rect,
+                    Rounding::ZERO,
+                    Color32::from_rgb(32, 32, 37),
                 );
-                let bar_color = peak_bar_color_for(fill);
-                for_each_peak_bar_rect(visible_peaks, rect, |bar_rect| {
-                    painter.rect_filled(bar_rect, Rounding::ZERO, bar_color);
-                });
-            }
-            // Keyframe diamonds (T602): one small high-contrast diamond
-            // per keyframe along the clip's bottom edge, on top of the
-            // waveform bars and under the outline below. Fractions are
-            // against the clip's own duration, so during a trim preview
-            // the diamonds stretch with the painted rect like the peaks.
-            for_each_keyframe_diamond(
-                rect,
-                clip.duration_sec,
-                &clip.keyframe_secs,
-                KEYFRAME_DIAMOND_HALF_SIZE_PX,
-                |diamond| {
-                    painter.add(Shape::convex_polygon(
-                        diamond.to_vec(),
-                        Color32::WHITE,
-                        Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
-                    ));
-                },
-            );
-            if is_selected {
                 painter.rect_stroke(
-                    rect,
-                    Rounding::same(3.0),
-                    Stroke::new(2.0_f32, Color32::WHITE),
-                );
-            } else {
-                painter.rect_stroke(
-                    rect,
-                    Rounding::same(3.0),
+                    header_rect,
+                    Rounding::ZERO,
                     Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
                 );
-            }
-            if is_primary {
-                // Trim grab-zone hints just inside both edges.
-                let handle_stroke = Stroke::new(2.0_f32, Color32::from_white_alpha(160));
-                painter.line_segment(
-                    [
-                        Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
-                        Pos2::new(rect.min.x + 1.0, rect.max.y - 3.0),
-                    ],
-                    handle_stroke,
+                painter.text(
+                    Pos2::new(
+                        header_rect.min.x + TRACK_HEADER_PADDING_PX,
+                        header_rect.min.y + 2.0,
+                    ),
+                    Align2::LEFT_TOP,
+                    header_name_text(&state.track_name(track)),
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(200, 200, 210),
                 );
-                painter.line_segment(
-                    [
-                        Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
-                        Pos2::new(rect.max.x - 1.0, rect.max.y - 3.0),
-                    ],
-                    handle_stroke,
-                );
-            }
-            // Label plus the `×2.0`-style speed badge at non-normal
-            // rates (see `TimelineClip::display_label`); an empty
-            // display text (no label, normal speed) paints nothing.
-            if rect.width() > 44.0 {
-                let display_text_cow = clip.display_label();
-                let display_text: &str = &display_text_cow;
-                if !display_text.is_empty() {
+                for button in TrackHeaderButton::ALL {
+                    let button_rect = track_header_button_rect(header_rect, button);
+                    let active = state.track_header_button_active(track, button);
+                    let fill = if active {
+                        track_header_button_active_color(button)
+                    } else {
+                        track_header_button_inactive_color()
+                    };
+                    painter.rect_filled(button_rect, Rounding::same(2.0), fill);
+                    painter.rect_stroke(
+                        button_rect,
+                        Rounding::same(2.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                    );
                     painter.text(
-                        Pos2::new(rect.min.x + 6.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        display_text,
-                        FontId::proportional(11.0),
+                        button_rect.center(),
+                        Align2::CENTER_CENTER,
+                        button.label(),
+                        FontId::proportional(10.0),
                         text_color_for(fill),
                     );
                 }
             }
-        }
+            painter.line_segment(
+                [
+                    Pos2::new(origin_x, canvas.min.y),
+                    Pos2::new(origin_x, canvas.max.y),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
+            );
 
-        // Waveform overview strip (T1487): paint-only mirrored
-        // minimap merged from every clip's precomputed peaks (raw
-        // `(start_sec, duration_sec)` spans, as clip painting uses),
-        // painted after the ruler/clips above so nothing there can
-        // overpaint it; the playhead below still paints on top,
-        // across the strip. Viewport fractions come from the hoisted
-        // `view_time_range` (T1210); the painter clamps them via
-        // `overview_viewport_rect`. Bucket count matches the
-        // painter's own column formula (`ceil(width)` capped at
-        // `MAX_OVERVIEW_COLUMNS`) so merged peaks line up 1:1 with
-        // pixel columns. An invalid `content_duration` paints the
-        // empty-peaks center line only.
-        painter.rect_filled(
-            overview_rect,
-            Rounding::ZERO,
-            Color32::from_rgb(38, 38, 44),
-        );
+            // Visible time range for painting culling
+            // (PERF-AUDIT-T742 §1): computed once before the interaction
+            // pass (T1210, Option A §4.1 — see the hoist site above)
+            // and shared with the interaction cull, which now skips
+            // fully-offscreen clips instead of hit-testing every clip.
+            // This paint pass consumes `view_time_range` (and its
+            // `view_start_sec`/`view_end_sec` parts) unchanged; the
+            // recorded `paint_ranges` are untouched by the skips
+            // below. Bounds are inclusive on both sides.
+
+            // Ruler ticks + timecode labels. Culling point (ticks): each
+            // loop starts at the first tick at/after the view start
+            // (aligned up to its step multiple) and stops past the view
+            // end, instead of accumulating from 0 over the full content;
+            // the `content_duration` bound and the `MAX_TICKS` hard cap
+            // remain as safety bounds (the cap still binds when the view
+            // is the unbounded full range of an invalid zoom).
+            let major_step = choose_tick_step_sec(px_per_sec);
+            let minor_step = if major_step > 1.0 && px_per_sec >= 10.0 {
+                1.0
+            } else {
+                major_step
+            };
+            if minor_step < major_step {
+                let mut tick = first_tick_at_or_after(view_start_sec, minor_step);
+                let mut count = 0usize;
+                while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
+                    let x = x_at_sec(tick, origin_x, px_per_sec);
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, ruler_rect.max.y),
+                            Pos2::new(x, ruler_rect.max.y - 5.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 122)),
+                    );
+                    tick += minor_step;
+                    count += 1;
+                }
+            }
+            {
+                let mut tick = first_tick_at_or_after(view_start_sec, major_step);
+                let mut count = 0usize;
+                while tick <= view_end_sec && tick <= content_duration && count < MAX_TICKS {
+                    let x = x_at_sec(tick, origin_x, px_per_sec);
+                    painter.line_segment(
+                        [
+                            Pos2::new(x, ruler_rect.max.y),
+                            Pos2::new(x, ruler_rect.max.y - 10.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 182)),
+                    );
+                    painter.text(
+                        Pos2::new(x + 3.0, ruler_rect.min.y + 3.0),
+                        Align2::LEFT_TOP,
+                        format_timecode(tick),
+                        FontId::monospace(10.0),
+                        Color32::from_rgb(190, 190, 200),
+                    );
+                    tick += major_step;
+                    count += 1;
+                }
+            }
+
+            // Markers (T601): a diamond (with a stem to the ruler
+            // baseline) at each `state.markers` entry whose sanitized
+            // time lies within the painted timeline, in the marker's own
+            // colour; hovering the diamond's ruler column shows its
+            // label via the hover response's tooltip. The hit rect is
+            // hover-sense only, so ruler click/drag seeking underneath
+            // is unaffected.
+            let marker_center_y = ruler_rect.max.y - MARKER_DIAMOND_HALF_SIZE_PX - 2.0;
+            for (index, marker) in state.markers.iter().enumerate() {
+                // Culling point (markers): skip markers outside the
+                // visible ruler time range (inclusive at both edges)
+                // before forming any shape/hover text; the existing
+                // content-end and full-ruler x checks remain as safety.
+                let marker_sec = marker_time_sec(marker);
+                if marker_sec > content_duration
+                    || marker_sec < view_start_sec
+                    || marker_sec > view_end_sec
+                {
+                    continue;
+                }
+                let x = marker_x(marker, origin_x, px_per_sec);
+                if !x.is_finite() || x < ruler_rect.min.x || x > ruler_rect.max.x {
+                    continue;
+                }
+                let fill = marker_paint_color(marker);
+                painter.line_segment(
+                    [
+                        Pos2::new(x, marker_center_y),
+                        Pos2::new(x, ruler_rect.max.y),
+                    ],
+                    Stroke::new(1.0_f32, fill),
+                );
+                painter.add(Shape::convex_polygon(
+                    marker_diamond_points(x, marker_center_y, MARKER_DIAMOND_HALF_SIZE_PX).to_vec(),
+                    fill,
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+                ));
+                let response = ui.interact(
+                    marker_hit_rect(x, ruler_rect),
+                    Id::new(("timeline.marker", index)),
+                    Sense::hover(),
+                );
+                if response.hovered() {
+                    response.on_hover_text(marker_hover_text(marker));
+                }
+            }
+
+            // Clips. Linked selection (T615): every clip in the linked
+            // group around the primary selection paints highlighted
+            // alongside it; the trim grab-zone hints below stay on the
+            // primary clip only.
+            let mut linked_highlight = vec![false; clips.len()];
+            for linked_index in state.linked_indices(clips) {
+                if linked_index < linked_highlight.len() {
+                    linked_highlight[linked_index] = true;
+                }
+            }
+            for (index, clip) in clips.iter().enumerate() {
+                let (start_sec, duration_sec) =
+                    paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
+                // Culling point (clips, painting only): skip clips whose
+                // painted-range interval (the drag/trim preview range
+                // when present, else the clip's own) lies fully outside
+                // the visible time range; edge-touching clips paint.
+                // This test is still needed after the T1210 interaction
+                // cull: exempt-but-offscreen clips (dragged preview,
+                // selected with open menu, focused) were interacted
+                // above but must not paint offscreen, exactly as
+                // before. Non-exempt offscreen clips reach here with
+                // `paint_ranges[index] == None` and cull on their own
+                // range.
+                if !intersects_viewport(start_sec, start_sec + duration_sec, view_time_range) {
+                    continue;
+                }
+                let rect = clip_pixel_rect(start_sec, duration_sec, clip);
+                let is_primary = state.selected == Some(index);
+                let is_selected = linked_highlight[index];
+                let mut fill = if is_selected {
+                    lighten(clip.color, 0.18)
+                } else {
+                    clip.color
+                };
+                if state.track_hidden(clip.track) {
+                    // Eye off in the track header: paint the clip dimmed.
+                    fill = darken(fill, 0.45);
+                }
+                painter.rect_filled(rect, Rounding::same(3.0), fill);
+                // Filmstrip thumbnails (T612): the clip's one texture
+                // repeated per segment cell across the rect, under the
+                // waveform bars and label below (the web filmstrip paints
+                // at 70% opacity, hence the tint). The caller keeps the
+                // owning `TextureHandle` alive (see the `thumb` field).
+                if let Some(thumb) = clip.thumb {
+                    for_each_cell_rect(rect, THUMB_CELL_WIDTH_PX, |cell_rect| {
+                        painter.image(
+                            thumb,
+                            cell_rect,
+                            // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::from_white_alpha(179),
+                        );
+                    });
+                }
+                // Waveform strip (T535): dark mini-bars on the clip fill,
+                // under the outline and label painted below. Peaks are
+                // precomputed on the clip; painting never decodes audio.
+                if let Some(peaks) = clip.peaks.as_deref() {
+                    let visible_peaks = peaks_for_clip_range(
+                        peaks,
+                        start_sec,
+                        duration_sec,
+                        start_sec,
+                        start_sec + duration_sec,
+                    );
+                    let bar_color = peak_bar_color_for(fill);
+                    for_each_peak_bar_rect(visible_peaks, rect, |bar_rect| {
+                        painter.rect_filled(bar_rect, Rounding::ZERO, bar_color);
+                    });
+                }
+                // Keyframe diamonds (T602): one small high-contrast diamond
+                // per keyframe along the clip's bottom edge, on top of the
+                // waveform bars and under the outline below. Fractions are
+                // against the clip's own duration, so during a trim preview
+                // the diamonds stretch with the painted rect like the peaks.
+                for_each_keyframe_diamond(
+                    rect,
+                    clip.duration_sec,
+                    &clip.keyframe_secs,
+                    KEYFRAME_DIAMOND_HALF_SIZE_PX,
+                    |diamond| {
+                        painter.add(Shape::convex_polygon(
+                            diamond.to_vec(),
+                            Color32::WHITE,
+                            Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
+                        ));
+                    },
+                );
+                if is_selected {
+                    painter.rect_stroke(
+                        rect,
+                        Rounding::same(3.0),
+                        Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                } else {
+                    painter.rect_stroke(
+                        rect,
+                        Rounding::same(3.0),
+                        Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
+                    );
+                }
+                if is_primary {
+                    // Trim grab-zone hints just inside both edges.
+                    let handle_stroke = Stroke::new(2.0_f32, Color32::from_white_alpha(160));
+                    painter.line_segment(
+                        [
+                            Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
+                            Pos2::new(rect.min.x + 1.0, rect.max.y - 3.0),
+                        ],
+                        handle_stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
+                            Pos2::new(rect.max.x - 1.0, rect.max.y - 3.0),
+                        ],
+                        handle_stroke,
+                    );
+                }
+                // Label plus the `×2.0`-style speed badge at non-normal
+                // rates (see `TimelineClip::display_label`); an empty
+                // display text (no label, normal speed) paints nothing.
+                if rect.width() > 44.0 {
+                    let display_text_cow = clip.display_label();
+                    let display_text: &str = &display_text_cow;
+                    if !display_text.is_empty() {
+                        painter.text(
+                            Pos2::new(rect.min.x + 6.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            display_text,
+                            FontId::proportional(11.0),
+                            text_color_for(fill),
+                        );
+                    }
+                }
+            }
+
+            // Waveform overview strip (T1487): paint-only mirrored
+            // minimap merged from every clip's precomputed peaks (raw
+            // `(start_sec, duration_sec)` spans, as clip painting uses),
+            // painted after the ruler/clips above so nothing there can
+            // overpaint it; the playhead below still paints on top,
+            // across the strip. Viewport fractions come from the hoisted
+            // `view_time_range` (T1210); the painter clamps them via
+            // `overview_viewport_rect`. Bucket count matches the
+            // painter's own column formula (`ceil(width)` capped at
+            // `MAX_OVERVIEW_COLUMNS`) so merged peaks line up 1:1 with
+            // pixel columns. An invalid `content_duration` paints the
+            // empty-peaks center line only.
+            painter.rect_filled(
+                overview_rect,
+                Rounding::ZERO,
+                Color32::from_rgb(38, 38, 44),
+            );
+        }
         if content_duration.is_finite() && content_duration > 0.0 {
             let spans: Vec<(f32, f32, &[f32])> = clips
                 .iter()
@@ -5012,25 +5018,28 @@ pub fn timeline_ui_readonly(
         }
 
         // Playhead line + ruler marker, painted last (on top).
-        let playhead_x = x_at_sec(state.playhead_sec, origin_x, px_per_sec);
-        let playhead_color = Color32::from_rgb(255, 64, 64);
-        painter.line_segment(
-            [
-                Pos2::new(playhead_x, canvas.min.y),
-                Pos2::new(playhead_x, canvas.max.y),
-            ],
-            Stroke::new(2.0_f32, playhead_color),
-        );
-        let marker = Shape::convex_polygon(
-            vec![
-                Pos2::new(playhead_x - 5.0, ruler_rect.min.y),
-                Pos2::new(playhead_x + 5.0, ruler_rect.min.y),
-                Pos2::new(playhead_x, ruler_rect.min.y + 9.0),
-            ],
-            playhead_color,
-            Stroke::NONE,
-        );
-        painter.add(marker);
+        {
+            let painter = ui.painter();
+            let playhead_x = x_at_sec(state.playhead_sec, origin_x, px_per_sec);
+            let playhead_color = Color32::from_rgb(255, 64, 64);
+            painter.line_segment(
+                [
+                    Pos2::new(playhead_x, canvas.min.y),
+                    Pos2::new(playhead_x, canvas.max.y),
+                ],
+                Stroke::new(2.0_f32, playhead_color),
+            );
+            let marker = Shape::convex_polygon(
+                vec![
+                    Pos2::new(playhead_x - 5.0, ruler_rect.min.y),
+                    Pos2::new(playhead_x + 5.0, ruler_rect.min.y),
+                    Pos2::new(playhead_x, ruler_rect.min.y + 9.0),
+                ],
+                playhead_color,
+                Stroke::NONE,
+            );
+            painter.add(marker);
+        }
     });
 
     outcome.selected = state.selected;

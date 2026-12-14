@@ -9,8 +9,10 @@
 //! [`OverviewColumn`] per minimap pixel column (see their docs).
 //! [`decode_peaks_for_media`] runs `ffmpeg` on a background thread and
 //! sends the result over an [`std::sync::mpsc`] channel; any failure
-//! (spawn, read, non-zero exit) yields an empty `Vec` instead of an error
-//! so callers can simply render nothing until peaks arrive. The decode
+//! (spawn, read, non-zero exit, or the per-pass decode timeout —
+//! [`DECODE_TIMEOUT_PER_PASS`] for each ffmpeg pass) yields an empty
+//! `Vec` instead of an error so callers can simply render nothing until
+//! peaks arrive. The decode
 //! streams ffmpeg's stdout in bounded chunks through an incremental
 //! bucketizer (see `decode_peaks_blocking`): retained memory is
 //! O(buckets + chunk), never the whole decoded file.
@@ -67,9 +69,10 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -1492,7 +1495,10 @@ pub fn rms_level(peaks: &[f32]) -> f32 {
 /// Runs on a spawned thread; the returned receiver yields exactly one
 /// `Vec` (or disconnects if the send itself fails because the caller
 /// dropped it). Every error — ffmpeg missing/failing to spawn, a decode
-/// failure (non-zero exit), or a read error — sends an empty `Vec`.
+/// failure (non-zero exit), a read error, or a decode pass exceeding
+/// [`DECODE_TIMEOUT_PER_PASS`] — sends an empty `Vec`. A timeout is an
+/// ordinary failed decode: it sends no partial peaks, and the
+/// success-only sidecar save below does not run for it.
 ///
 /// Sidecar cache (T977, wiring the T904 cache): the cache check runs
 /// *inside* the worker thread, before any decode — not synchronously
@@ -1597,6 +1603,14 @@ pub fn decode_peaks_for_media(
 /// longer be trusted and an empty `Vec` is returned, like any other
 /// decode error. A successful decode of an empty/short stream still
 /// yields `buckets` zeros, as before.
+///
+/// Each pass runs under its own [`DECODE_TIMEOUT_PER_PASS`] deadline
+/// (see `stream_decoded_samples_timed`): a hung ffmpeg is killed and
+/// reaped and the whole decode returns empty, exactly like any other
+/// failure — no partial peaks, no sidecar save. Worst case
+/// end-to-end is therefore about two deadlines (~60 s: a pass-1 hang
+/// ends at ~30 s with no second pass; a pass-2 hang after a slow
+/// pass 1 ends at ~59 s) of the caller's poll loop.
 fn decode_peaks_blocking(path: &Path, buckets: usize) -> Vec<f32> {
     if buckets == 0 {
         return Vec::new();
@@ -1621,6 +1635,58 @@ fn decode_peaks_blocking(path: &Path, buckets: usize) -> Vec<f32> {
 /// Size of each stdout read from the ffmpeg pipe.
 const DECODE_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Per-pass deadline for one ffmpeg decode spawn: the probe pass and
+/// the peak pass each get their own (two passes can therefore take up
+/// to ~60 s end-to-end — see `decode_peaks_blocking`). 30 s, following
+/// `preview.rs`'s reader-thread + `try_wait`-poll grab (10 s there,
+/// but a grab decodes one input-seeked frame while a waveform pass
+/// decodes the whole file) and the T1514 timed-runner conventions in
+/// `editor-core::probe` (zero-timeout check before spawn, `checked_add`
+/// deadline, kill + reap on expiry). This is the name the audit (§9.2)
+/// spec'd.
+const WAVEFORM_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Public name for [`WAVEFORM_DECODE_TIMEOUT`]: the per-pass deadline
+/// applied to every ffmpeg spawn on the [`decode_peaks_for_media`]
+/// path. Kept in sync by construction (it aliases the audit name).
+pub const DECODE_TIMEOUT_PER_PASS: Duration = WAVEFORM_DECODE_TIMEOUT;
+
+/// Poll cadence for `try_wait`/deadline checks in the timed decode
+/// core (mirrors preview's `FFMPEG_POLL_INTERVAL` / T1514's pole).
+const WAVEFORM_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Absolute deadline `timeout` after `start`, via
+/// [`Instant::checked_add`]: `Some(start + timeout)` normally, or
+/// `None` when the addition would overflow — callers treat `None` as
+/// "no deadline" and poll forever instead of panicking (T1514
+/// convention). The production const ([`DECODE_TIMEOUT_PER_PASS`]) is
+/// finite, so the `None` arm is reachable only with a test-injected
+/// absurd timeout. Pure: unit-tested directly.
+pub(crate) fn decode_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    start.checked_add(timeout)
+}
+
+/// Internal failure of one timed decode pass
+/// (`stream_decoded_samples_timed`), mapped to `None` by the
+/// `stream_decoded_samples` wrapper so the public empty-on-error
+/// contract is unchanged. Distinct variants let tests prove
+/// zero-timeout-before-spawn and timeout-vs-spawn-error discrimination
+/// (audit §9.2/§11.2), which a bare `Option` cannot express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamError {
+    /// The per-pass deadline expired; the child was killed and reaped.
+    Timeout,
+    /// The program could not be spawned (or the reader thread could
+    /// not be started, in which case the just-spawned child was
+    /// killed and reaped first).
+    SpawnFailed,
+    /// Reading the child's stdout failed.
+    ReadFailed,
+    /// The child exited non-zero, or `try_wait` itself failed (after
+    /// kill + reap).
+    ExitFailed,
+}
+
 /// argv for the waveform decode of `path`: mono 8 kHz `f32le` on
 /// stdout. `-protocol_whitelist file,pipe` precedes `-i` (T850/F1) so
 /// a crafted project path cannot make ffmpeg fetch a network URL.
@@ -1642,10 +1708,14 @@ fn decode_args(path: &Path) -> Vec<OsString> {
     ]
 }
 
-/// Spawns `ffmpeg` decoding `path` to mono 8 kHz `f32le` on stdout
-/// (see [`decode_args`]), or `None` if it cannot be spawned.
-fn spawn_ffmpeg_f32le(path: &Path) -> Option<std::process::Child> {
-    let mut command = Command::new("ffmpeg");
+/// Spawns `program` decoding `path` to mono 8 kHz `f32le` on stdout
+/// (see [`decode_args`]), or `None` if it cannot be spawned. The
+/// explicit program is the test seam for the timed decode core
+/// (audit §11.1 — production always passes bare `"ffmpeg"`). argv,
+/// null stdin/stderr, piped stdout, and the Windows
+/// `CREATE_NO_WINDOW` flag are identical for every program.
+fn spawn_ffmpeg_f32le_with_program(program: &Path, path: &Path) -> Option<Child> {
+    let mut command = Command::new(program);
     command
         .args(decode_args(path))
         .stdin(Stdio::null())
@@ -1723,54 +1793,247 @@ impl F32LeChunkDecoder {
     }
 }
 
+/// Kills `child` (ignoring a child that already exited) and reaps it.
+/// Mandatory on every abnormal path of the timed core — a spawned
+/// child whose stdout nobody drains would otherwise linger.
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Streams one full ffmpeg decode of `path`, feeding every complete
 /// `f32le` sample to `sink` in ≤[`DECODE_CHUNK_BYTES`] reads, and
 /// returns the total number of complete samples seen. Returns `None`
-/// on any failure — spawn failure, read error, or non-zero exit —
-/// discarding whatever was already fed to `sink` (callers treat the
-/// whole decode as failed, as the old `command.output()` path did).
+/// on any failure — spawn failure, read error, non-zero exit, or the
+/// [`DECODE_TIMEOUT_PER_PASS`] per-pass deadline expiring (the child
+/// is killed and reaped) — discarding whatever was already fed to
+/// `sink` (callers treat the whole decode as failed, as the old
+/// `command.output()` path did, so a timeout yields no partial peaks
+/// and no sidecar save upstream).
+///
+/// Thin wrapper over `stream_decoded_samples_timed` with the
+/// production program (`"ffmpeg"`) and timeout
+/// ([`DECODE_TIMEOUT_PER_PASS`]); signatures and behaviour for
+/// `decode_peaks_blocking`'s two passes are unchanged.
 ///
 /// A single `read` may return fewer bytes than the buffer (a short
-/// read); that is not EOF, so the loop runs until `read` returns
+/// read); that is not EOF, so the reader runs until `read` returns
 /// `Ok(0)`, and the chunk decoder carries partial samples across
 /// reads of any size. stderr is `Stdio::null()`, so reading stdout to
 /// EOF before `wait` cannot deadlock on a filled stderr pipe.
 fn stream_decoded_samples(path: &Path, sink: &mut dyn FnMut(&[f32])) -> Option<u64> {
-    let mut child = spawn_ffmpeg_f32le(path)?;
+    stream_decoded_samples_timed(Path::new("ffmpeg"), path, sink, DECODE_TIMEOUT_PER_PASS).ok()
+}
+
+/// Timed core behind [`stream_decoded_samples`]: spawns `program`
+/// decoding `path` (see [`decode_args`]; production passes
+/// `"ffmpeg"`, tests pass a fake program), streams its stdout, and
+/// bounds the whole pass by `timeout`.
+///
+/// Structure (audit Option 1, adapted from `preview.rs`'s grab):
+/// a reader thread owns the stdout pipe and the
+/// [`F32LeChunkDecoder`], forwarding decoded `Vec<f32>` chunks
+/// (ownership transferred via `mem::take` of the decoder scratch)
+/// over a bounded channel (`sync_channel(2)` — backpressure keeps
+/// in-flight audio at O(chunk)); the calling (worker) thread stays
+/// the owner of `sink`, folding each chunk as it arrives and polling
+/// `child.try_wait()` plus the deadline at least every
+/// [`WAVEFORM_POLL_INTERVAL`] (10 ms, hence ≤ every chunk when
+/// streaming) between `recv_timeout`s. The deadline is
+/// `decode_deadline(start, timeout)` (`checked_add`; overflow means
+/// no deadline), created after the spawn.
+///
+/// Zero `timeout` returns [`StreamError::Timeout`] before any spawn,
+/// so tests can distinguish it from [`StreamError::SpawnFailed`]
+/// with an unspawnable program. On deadline expiry or a `try_wait`
+/// error the child is killed + reaped and the error is returned at
+/// once, dropping `chunk_rx` and the reader handle: the detached
+/// reader then unblocks (pipe EOF once the killed child's ends
+/// close, or a failed send on the dropped receiver) and exits on
+/// its own. The reader is deliberately NOT joined on kill paths —
+/// a pathological descendant inheriting stdout could delay EOF
+/// indefinitely, which would defeat the deadline (preview's grab
+/// makes the same choice). Drain-before-join therefore applies
+/// only on the natural-exit path below. EOF is not exit: after the
+/// channel disconnects the worker still polls `try_wait` until the
+/// child exits or the deadline expires. A read failure in the
+/// reader is reported (after joining it, its channel already
+/// drained) and kills the child promptly, as the pre-timeout loop
+/// did.
+fn stream_decoded_samples_timed(
+    program: &Path,
+    path: &Path,
+    sink: &mut dyn FnMut(&[f32]),
+    timeout: Duration,
+) -> Result<u64, StreamError> {
+    if timeout.is_zero() {
+        return Err(StreamError::Timeout);
+    }
+
+    let spawned = spawn_ffmpeg_f32le_with_program(program, path);
+    let mut child = spawned.ok_or(StreamError::SpawnFailed)?;
     let mut stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let _ = child.wait();
-            return None;
+            // Unreachable with piped stdout; defence only. Kill
+            // rather than bare-wait (the pre-timeout branch blocked
+            // here forever).
+            kill_and_reap(&mut child);
+            return Err(StreamError::ReadFailed);
         }
     };
-    let mut decoder = F32LeChunkDecoder::new();
-    let mut buffer = vec![0_u8; DECODE_CHUNK_BYTES];
+
+    // Reader thread: owns stdout + decoder, forwards decoded chunks.
+    // The sink deliberately stays on this (worker) thread — the
+    // caller's closure captures non-`Send` state — so samples cross
+    // the bounded channel instead.
+    let (chunk_tx, chunk_rx) = sync_channel::<Vec<f32>>(2);
+    let reader = std::thread::Builder::new()
+        .name("waveform-decode-reader".to_string())
+        .spawn(move || {
+            let mut decoder = F32LeChunkDecoder::new();
+            let mut buffer = vec![0_u8; DECODE_CHUNK_BYTES];
+            let mut read_failed = false;
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let count = decoder.push(&buffer[..n], &mut |_| {});
+                        if count > 0 {
+                            let samples = std::mem::take(&mut decoder.scratch);
+                            if chunk_tx.send(samples).is_err() {
+                                read_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        read_failed = true;
+                        break;
+                    }
+                }
+            }
+            decoder.finish();
+            read_failed
+        });
+    let mut reader_handle = Some(match reader {
+        Ok(handle) => handle,
+        Err(_) => {
+            // Nobody would drain the pipe: kill + reap the
+            // just-spawned child rather than leaking it.
+            kill_and_reap(&mut child);
+            return Err(StreamError::SpawnFailed);
+        }
+    });
+
+    let start = Instant::now();
+    let deadline = decode_deadline(start, timeout);
+
     let mut total: u64 = 0;
     let mut read_failed = false;
-    loop {
-        match stdout.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += decoder.push(&buffer[..n], sink) as u64;
+    let mut reader_done = false;
+    let exited_status: ExitStatus = loop {
+        if reader_done {
+            // EOF != exit: the reader finished cleanly (a read
+            // failure returned in the disconnect branch below), but
+            // the child may still be running. Keep polling
+            // `try_wait` until it exits or the deadline expires.
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        // Kill path: return at once (reader already
+                        // joined at disconnect; nothing to drain).
+                        kill_and_reap(&mut child);
+                        return Err(StreamError::Timeout);
+                    }
+                    let sleep_for = match deadline {
+                        Some(d) => WAVEFORM_POLL_INTERVAL
+                            .min(d.saturating_duration_since(Instant::now())),
+                        None => WAVEFORM_POLL_INTERVAL,
+                    };
+                    if !sleep_for.is_zero() {
+                        std::thread::sleep(sleep_for);
+                    }
+                }
+                Err(_) => {
+                    // Kill path: return at once (reader already
+                    // joined at disconnect; nothing to drain).
+                    kill_and_reap(&mut child);
+                    return Err(StreamError::ExitFailed);
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                read_failed = true;
-                break;
+            continue;
+        }
+
+        match chunk_rx.recv_timeout(WAVEFORM_POLL_INTERVAL) {
+            Ok(samples) => {
+                total += samples.len() as u64;
+                sink(&samples);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                // The channel drained to disconnection (every queued
+                // chunk was already folded above on earlier `Ok`s);
+                // only now join the reader for its read-failure flag.
+                if let Some(handle) = reader_handle.take() {
+                    read_failed = handle.join().unwrap_or(true);
+                }
+                reader_done = true;
+                if read_failed {
+                    kill_and_reap(&mut child);
+                    return Err(StreamError::ReadFailed);
+                }
+                continue;
             }
         }
+
+        // Poll the child + deadline every iteration: at most every
+        // `WAVEFORM_POLL_INTERVAL` when idle, once per chunk when
+        // streaming (so a continuous decode cannot starve the
+        // deadline).
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    // Kill path: reap, then return at once. Dropping
+                    // `chunk_rx`/`reader_handle` on return detaches
+                    // the reader, which unblocks via EOF/send-failure
+                    // and exits on its own — never join here, or a
+                    // stdout-inheriting descendant could delay EOF
+                    // past the deadline (audit §9.2).
+                    kill_and_reap(&mut child);
+                    return Err(StreamError::Timeout);
+                }
+            }
+            Err(_) => {
+                // Kill path: same detached-reader rule as above.
+                kill_and_reap(&mut child);
+                return Err(StreamError::ExitFailed);
+            }
+        }
+    };
+
+    // Natural exit only: drain before join. The reader may be
+    // blocked sending on the full bounded channel (or still reading
+    // buffered pipe data); fold the tail into `sink` until it
+    // disconnects, then join for the read-failure flag.
+    while let Ok(samples) = chunk_rx.recv() {
+        total += samples.len() as u64;
+        sink(&samples);
     }
-    decoder.finish();
-    drop(stdout);
+    if !reader_done {
+        if let Some(handle) = reader_handle.take() {
+            read_failed = handle.join().unwrap_or(true);
+        }
+    }
     if read_failed {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    match child.wait() {
-        Ok(status) if status.success() => Some(total),
-        _ => None,
+        Err(StreamError::ReadFailed)
+    } else if exited_status.success() {
+        Ok(total)
+    } else {
+        Err(StreamError::ExitFailed)
     }
 }
 
@@ -3336,6 +3599,197 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_decoded_samples_timed_zero_timeout_errors_before_spawn() {
+        // Layer 1 (audit §11.2.1): "." exists but cannot be spawned,
+        // so a spawn attempt would report SpawnFailed. Getting
+        // Timeout proves the zero-timeout check ran before any spawn.
+        let result = stream_decoded_samples_timed(
+            Path::new("."),
+            Path::new("missing.wav"),
+            &mut |_| {},
+            Duration::ZERO,
+        );
+        assert_eq!(result, Err(StreamError::Timeout));
+    }
+
+    #[test]
+    fn stream_decoded_samples_timed_directory_program_is_spawn_error_not_timeout() {
+        // Layer 1 (audit §11.2.2): a nonzero (1 ms) timeout against
+        // the unspawnable directory program fails at spawn,
+        // deterministically before any polling/deadline handling.
+        let result = stream_decoded_samples_timed(
+            Path::new("."),
+            Path::new("missing.wav"),
+            &mut |_| {},
+            Duration::from_millis(1),
+        );
+        assert_eq!(result, Err(StreamError::SpawnFailed));
+    }
+
+    #[test]
+    fn stream_decoded_samples_timed_missing_program_is_spawn_error() {
+        // Layer 1 (audit §11.2.3): a program that does not exist is a
+        // fast spawn failure, never a timeout.
+        let result = stream_decoded_samples_timed(
+            Path::new("definitely-missing-ffmpeg-t1519"),
+            Path::new("missing.wav"),
+            &mut |_| {},
+            Duration::from_secs(5),
+        );
+        assert_eq!(result, Err(StreamError::SpawnFailed));
+    }
+
+    #[test]
+    fn stream_decoded_samples_timed_huge_timeout_missing_program_does_not_panic() {
+        // Layer 1 (audit §11.2.4): an absurd timeout must not panic
+        // in deadline arithmetic; with a missing program the spawn
+        // failure is reported. (The `checked_add` overflow arm
+        // itself is pinned directly by
+        // `decode_deadline_adds_timeout_and_overflows_to_none`.)
+        let result = stream_decoded_samples_timed(
+            Path::new("definitely-missing-ffmpeg-t1519"),
+            Path::new("missing.wav"),
+            &mut |_| {},
+            Duration::MAX,
+        );
+        assert_eq!(result, Err(StreamError::SpawnFailed));
+    }
+
+    #[test]
+    fn decode_deadline_adds_timeout_and_overflows_to_none() {
+        // Pure-helper pin for the T1514 `checked_add` convention: a
+        // normal timeout lands `timeout` after the start, zero lands
+        // on the start, and an overflowing timeout never panics
+        // (see the `Duration::MAX` case below).
+        assert_eq!(DECODE_TIMEOUT_PER_PASS, Duration::from_secs(30));
+        assert_eq!(WAVEFORM_DECODE_TIMEOUT, DECODE_TIMEOUT_PER_PASS);
+        let start = Instant::now();
+        let deadline = decode_deadline(start, Duration::from_secs(30)).expect("30 s must fit");
+        let delta = deadline - start;
+        assert!(
+            delta >= Duration::from_secs(29) && delta <= Duration::from_secs(31),
+            "deadline delta {delta:?} is not ~30 s"
+        );
+        assert_eq!(decode_deadline(start, Duration::ZERO), Some(start));
+        // `Duration::MAX` must not panic. On Unix `checked_add`
+        // overflows to `None` (no deadline); on Windows the tick
+        // arithmetic is wide enough that it may instead yield a
+        // deadline effectively forever away. Either outcome can
+        // never fire spuriously, which is the contract the poll
+        // loop relies on — so pin exactly that, portably.
+        match decode_deadline(start, Duration::MAX) {
+            None => {}
+            Some(far) => assert!(
+                far.saturating_duration_since(start) > Duration::from_secs(31_536_000),
+                "Duration::MAX deadline is implausibly soon: {far:?}"
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ffmpeg(tag: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = peaks_cache_temp_dir(tag);
+        let program = dir.join("fake-ffmpeg");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(unix)]
+    fn remove_fake_ffmpeg(program: &Path) {
+        if let Some(dir) = program.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_decoded_samples_timed_unix_sleeper_times_out_and_is_reaped() {
+        // Layer 2 (audit §11.3): pure sleeper, never writes — the
+        // hang-in-read case. `exec` makes kill() hit the sleeper
+        // itself. Slack bounds only: >= ~100 ms (deadline honoured),
+        // < 5 s (function returning at all proves kill+reap
+        // completed; the reader handle is dropped detached on the
+        // kill path per audit §9.2, not joined).
+        let program = write_fake_ffmpeg("timed-sleeper", "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        let result = stream_decoded_samples_timed(
+            &program,
+            Path::new("missing.wav"),
+            &mut |_| {},
+            Duration::from_millis(150),
+        );
+        let elapsed = started.elapsed();
+        remove_fake_ffmpeg(&program);
+        assert_eq!(result, Err(StreamError::Timeout));
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned after {elapsed:?}, before the 150 ms deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "took {elapsed:?} to time out a 150 ms deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_decoded_samples_timed_unix_partial_output_then_hang_times_out() {
+        // Layer 2 (audit §11.3): emits two valid f32le zero samples,
+        // then hangs. The outcome must be Timeout (which the wrapper
+        // maps to None -> empty peaks upstream), never partial
+        // results — whatever was transiently fed to `sink` is
+        // discarded by the caller on failure. (`printf` octals:
+        // eight NUL bytes = two 0.0 f32s.)
+        let program = write_fake_ffmpeg(
+            "timed-partial-sleeper",
+            "#!/bin/sh\nprintf '\\000\\000\\000\\000\\000\\000\\000\\000'\nexec sleep 30\n",
+        );
+        let mut collected: Vec<f32> = Vec::new();
+        let result = stream_decoded_samples_timed(
+            &program,
+            Path::new("missing.wav"),
+            &mut |samples| collected.extend_from_slice(samples),
+            Duration::from_millis(150),
+        );
+        remove_fake_ffmpeg(&program);
+        assert_eq!(result, Err(StreamError::Timeout));
+        assert_eq!(result.ok(), None);
+        // Anything transiently fed to the sink was the emitted zero
+        // samples (or nothing, if the deadline beat the chunk) —
+        // valid f32le either way, and discarded upstream on Err.
+        assert!(
+            collected.len() <= 2 && collected.iter().all(|sample| *sample == 0.0_f32),
+            "unexpected transient samples {collected:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_decoded_samples_timed_unix_fast_emitter_counts_samples() {
+        // Layer 2 optional variant (audit §11.3): a fast emitter
+        // (two 0.0 f32s, immediate exit 0) proves the reader-thread
+        // refactor preserves streaming semantics: success with the
+        // exact sample count, no real ffmpeg needed.
+        let program = write_fake_ffmpeg(
+            "timed-fast-emitter",
+            "#!/bin/sh\nprintf '\\000\\000\\000\\000\\000\\000\\000\\000'\n",
+        );
+        let mut collected: Vec<f32> = Vec::new();
+        let result = stream_decoded_samples_timed(
+            &program,
+            Path::new("missing.wav"),
+            &mut |samples| collected.extend_from_slice(samples),
+            Duration::from_secs(5),
+        );
+        remove_fake_ffmpeg(&program);
+        assert_eq!(result, Ok(2));
+        assert_eq!(collected, vec![0.0_f32, 0.0]);
     }
 
     fn meter_test_rect() -> egui::Rect {

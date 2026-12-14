@@ -869,7 +869,10 @@ struct SharedState {
     underruns: AtomicU64,
     last_error: Mutex<Option<String>>,
     device_name: Mutex<Option<String>>,
-    stream_error_slot: Mutex<Option<String>>,
+    // Arc so the cpal error callback can own a clone of the same slot
+    // the engine polls (build_typed_output_stream moves it into the
+    // 'static error closure).
+    stream_error_slot: Arc<Mutex<Option<String>>>,
 }
 
 impl SharedState {
@@ -887,7 +890,7 @@ impl SharedState {
             underruns: AtomicU64::new(0),
             last_error: Mutex::new(None),
             device_name: Mutex::new(None),
-            stream_error_slot: Mutex::new(None),
+            stream_error_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1074,7 +1077,7 @@ fn open_wav_discarding(
     path: &Path,
     target_frame: u64,
     stop_requested: &AtomicBool,
-) -> Result<(hound::WavReader<std::fs::File>, usize, ReaderKind), String> {
+) -> Result<(hound::WavReader<std::io::BufReader<std::fs::File>>, usize, ReaderKind), String> {
     let mut reader = hound::WavReader::open(path)
         .map_err(|err| format!("failed to open preview audio {}: {err}", path.display()))?;
     let spec = reader.spec();
@@ -1106,16 +1109,20 @@ fn open_wav_discarding(
     Ok((reader, channels, kind))
 }
 
-// Concrete per-format reader helpers via one macro body (the two
-// supported sample types). Kept concrete rather than generic over a
-// hound trait bound: `samples::<i16>()` / `samples::<f32>()` are the
-// shapes already proven in-tree (waveform/voiceover).
+// Per-format reader helpers via one macro body (the two supported
+// sample types), generic over the reader's inner type: hound's
+// `WavReader::open` yields `WavReader<BufReader<File>>`, while the
+// `spec()`/`samples()` surface used here lives on
+// `impl<R: Read> WavReader<R>` (hound 3.5.1; `Seek` is needed only
+// for `seek()`), so the conservative `Read + Seek` bound below is
+// satisfied by `BufReader<File>` and keeps the helpers usable with
+// any seekable reader.
 macro_rules! wav_reader_helpers {
     ($discard_name:ident, $read_name:ident, $ty:ty) => {
         /// Skip up to `count` samples; returns true when
         /// `stop_requested` aborted the scan (every 4096 samples).
-        fn $discard_name(
-            reader: &mut hound::WavReader<std::fs::File>,
+        fn $discard_name<R: std::io::Read + std::io::Seek>(
+            reader: &mut hound::WavReader<R>,
             mut count: u64,
             stop_requested: &AtomicBool,
         ) -> bool {
@@ -1144,8 +1151,8 @@ macro_rules! wav_reader_helpers {
         /// first two skipped). Returns `(frames_read, ended)`; a
         /// frame cut short by EOF/error is discarded, reported via
         /// `ended`.
-        fn $read_name(
-            reader: &mut hound::WavReader<std::fs::File>,
+        fn $read_name<R: std::io::Read + std::io::Seek>(
+            reader: &mut hound::WavReader<R>,
             channels: usize,
             frames_wanted: usize,
             out: &mut Vec<f32>,

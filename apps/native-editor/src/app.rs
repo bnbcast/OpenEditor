@@ -962,6 +962,22 @@ pub struct NativeEditorApp {
     waveform_peaks: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
     waveform_for: Option<PathBuf>,
+    /// Preview-audio sink (T1435 P0): lazy cpal handle slaved to the
+    /// canonical transport by `sync_preview_audio`. `Default` spawns
+    /// nothing (no device probe at startup); the engine starts on
+    /// the first load.
+    audio_preview: crate::audio_preview::AudioPreviewHandle,
+    /// Previous frame's transport snapshot for the audio diff
+    /// (`audio_preview::transport_command_for`); `None` before the
+    /// first sync / after a source change.
+    audio_snapshot: Option<crate::audio_preview::TransportSnapshot>,
+    /// Source path the audio sink was last told to load (the dedup
+    /// key: a failed decode latches here instead of retrying per
+    /// frame, mirror-style).
+    audio_source_key: Option<PathBuf>,
+    /// Last master-gain value pushed to the sink (bits), so the
+    /// volume push is change-only.
+    audio_volume_bits: Option<u32>,
     mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
     last_theme_applied: Option<bool>,
     /// Unsaved-changes flag (T619): set by timeline / inspector edits,
@@ -1039,12 +1055,28 @@ pub struct NativeEditorApp {
     /// Shared effects/color state (T757): the effects sliders and the
     /// color preset grids edit the same `EffectState`.
     effect_state: crate::effects::EffectState,
+    /// White-balance panel state (T1280): Kelvin/tint sliders edited
+    /// beside `effect_state` in the color window; daylight-neutral by
+    /// default, so adoption is behaviour-neutral until touched.
+    color_wb: crate::color::ColorPanelState,
     effects_open: bool,
     color_open: bool,
-    /// AI chat state (T757); the panel itself reports that native AI
-    /// execution is not wired yet.
+    /// AI chat state (T757); panel Send routes to the worker below
+    /// (`send_mode = Worker`, T1490 seam in `ai_chat.rs`).
     ai_chat_state: crate::ai_chat::ChatState,
     ai_chat_open: bool,
+    /// AI connection settings + keychain (T1209/T1300): non-secret
+    /// provider/model/base URL plus the presence flag; the raw key
+    /// lives only in the OS keychain and is fetched fresh at send
+    /// time (never cached in the app).
+    ai_settings: crate::ai_settings::AiSettings,
+    /// AI settings panel transient state (T1362), hosted inside the
+    /// AI chat window below the chat (sequence §S12-AI hosting).
+    ai_panel: crate::ai_settings::AiSettingsPanelState,
+    ai_keychain: crate::ai_keychain::OsAiKeychain,
+    /// In-flight AI reply worker (T1209); polled every frame before
+    /// the AI window's open check so replies land while closed.
+    ai_worker: crate::ai_chat::ChatSendWorker,
     /// Collaboration session (T757 state, T1263 wiring): owns the
     /// transport (real `WebSocketTransport` once connected) + the
     /// `PresenceState` the panel renders (`collab_session.state`).
@@ -1140,6 +1172,10 @@ impl NativeEditorApp {
             waveform_peaks: Vec::new(),
             waveform_rx: None,
             waveform_for: None,
+            audio_preview: crate::audio_preview::AudioPreviewHandle::default(),
+            audio_snapshot: None,
+            audio_source_key: None,
+            audio_volume_bits: None,
             mcp_state: None,
             last_theme_applied: None,
             dirty: false,
@@ -1173,10 +1209,22 @@ impl NativeEditorApp {
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_open: false,
             effect_state: crate::effects::EffectState::default(),
+            color_wb: crate::color::ColorPanelState::default(),
             effects_open: false,
             color_open: false,
-            ai_chat_state: crate::ai_chat::ChatState::default(),
+            ai_chat_state: {
+                let mut state = crate::ai_chat::ChatState::default();
+                // T1490 panel-send seam: this app owns a worker, so
+                // panel Send records a request for the drain in
+                // `ai_chat_window` instead of the legacy local path.
+                state.send_mode = crate::ai_chat::ChatSendMode::Worker;
+                state
+            },
             ai_chat_open: false,
+            ai_settings: crate::ai_settings::AiSettings::default(),
+            ai_panel: crate::ai_settings::AiSettingsPanelState::default(),
+            ai_keychain: crate::ai_keychain::OsAiKeychain::default(),
+            ai_worker: crate::ai_chat::ChatSendWorker::default(),
             collab_session: crate::collab::CollabSession::default(),
             collab_open: false,
             collab_active: false,
@@ -1219,8 +1267,24 @@ impl NativeEditorApp {
             }
         }
         let mut app = Self::blank(settings::Settings::load());
+        // T1300 startup: sync the key-presence flags from the OS
+        // keychain (presence bool only — the key string is never
+        // cached in the app) and re-assert worker send mode.
+        app.refresh_ai_api_key_set();
         app.start_mcp();
         app
+    }
+
+    /// Sync the API-key presence flag from the keychain into both
+    /// `ai_settings` and the chat mirror (T1300; the landed
+    /// `refresh_api_key_set` syncs only `AiSettings`, mirroring into
+    /// `ChatState` is this layer's line). Also re-asserts worker send
+    /// mode after any `ai_chat_state` reconstruction.
+    fn refresh_ai_api_key_set(&mut self) {
+        let present =
+            crate::ai_keychain::refresh_api_key_set(&mut self.ai_settings, &self.ai_keychain);
+        self.ai_chat_state.api_key_set = present;
+        self.ai_chat_state.send_mode = crate::ai_chat::ChatSendMode::Worker;
     }
 
     /// Preview-spike entry preserved from the old `main.rs`: editor
@@ -1268,8 +1332,22 @@ impl NativeEditorApp {
             .selected_clip
             .and_then(|idx| self.timeline_clips.get(idx))
             .map(|clip| clip.label.clone());
+        // T1348: project the mirror clips to `McpClipInfo` rows BEFORE
+        // taking the state lock, keeping lock hold time to the plain
+        // assignments below. `index` is the zero-based mirror position.
+        let mcp_clips: Vec<mcp_server::McpClipInfo> = self
+            .timeline_clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| mcp_server::McpClipInfo {
+                label: clip.label.clone(),
+                index,
+                start_sec: clip.start_sec as f64,
+                duration_sec: clip.duration_sec as f64,
+            })
+            .collect();
         // Drain queued MCP actions before mirroring state (T731), then
-        // mirror route / project / duration / selection / playhead.
+        // mirror route / project / duration / selection / playhead / clips.
         let actions = {
             let mut guard = state
                 .lock()
@@ -1291,6 +1369,7 @@ impl NativeEditorApp {
             guard.duration_sec = duration_sec;
             guard.selected_clip_label = selected_clip_label;
             guard.playhead_sec = self.transport.playhead_sec;
+            guard.clips = mcp_clips;
             actions
         };
         for action in actions {
@@ -1717,6 +1796,11 @@ impl NativeEditorApp {
                 }
                 ui.separator();
                 ui.label(self.status_line.as_str());
+                // T1403: pump stats as its own label beside the status
+                // line (never overwriting `status_line`, which carries
+                // transient action messages) — `Pump N.N fps` while the
+                // pump is active, else `Grab`.
+                ui.label(self.preview.pump_status_text());
             });
         });
     }
@@ -2457,9 +2541,17 @@ impl NativeEditorApp {
         self.effects_open = open;
     }
 
-    /// Color panel (T757): toggled window hosting `render_color_panel`
-    /// over the shared `effect_state`; preset clicks apply to that
-    /// state in place.
+    /// Color panel (T757 + T1280): toggled window hosting
+    /// `render_color_panel_with_white_balance` over the shared
+    /// `effect_state` plus the `color_wb` white-balance state; preset
+    /// clicks apply to that state in place.
+    ///
+    /// Limitation (honest label below): the preview pane has no
+    /// white-balance seam yet — preview frames go through the ffmpeg
+    /// effects chain (`set_effects`), so WB sliders do not affect the
+    /// preview today. WB is a CPU grade (`apply_white_balance_to_frame`)
+    /// earmarked for the export/stills follow-up; the sliders only
+    /// edit panel state for now.
     fn color_window(&mut self, ctx: &egui::Context) {
         if !self.color_open {
             return;
@@ -2469,16 +2561,35 @@ impl NativeEditorApp {
             .id(egui::Id::new("openeditor.color"))
             .open(&mut open)
             .show(ctx, |ui| {
-                crate::color::render_color_panel(ui, &mut self.effect_state);
+                crate::color::render_color_panel_with_white_balance(
+                    ui,
+                    &mut self.effect_state,
+                    &mut self.color_wb,
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "White balance is not applied to preview or export yet.",
+                    )
+                    .weak(),
+                );
             });
         self.color_open = open;
     }
 
-    /// AI chat panel (T757): toggled window hosting `show_ai_chat`.
-    /// The panel honestly reports that native AI execution is not
-    /// wired yet (that needs a configured backend + API key —
-    /// TODO); sending only records the message locally.
+    /// AI chat panel (T757 + T1209/T1300/T1490): toggled window
+    /// hosting `show_ai_chat` plus the AI settings section
+    /// (`show_ai_settings`, hosted below the chat per sequence
+    /// §S12-AI — it was previously unhosted). Panel Send records a
+    /// worker-send request (`send_mode = Worker`); the request is
+    /// drained after render and spawned on the reply worker with a
+    /// backend built from a fresh keychain fetch.
     fn ai_chat_window(&mut self, ctx: &egui::Context) {
+        // Poll BEFORE the open check so a reply lands (and pending
+        // clears) even while the window is closed; the cheap
+        // presence-bool mirror keeps the chat header honest after
+        // settings-panel set/forget in the same frame.
+        self.ai_worker.poll(&mut self.ai_chat_state);
+        self.ai_chat_state.api_key_set = self.ai_settings.api_key_set;
         if !self.ai_chat_open {
             return;
         }
@@ -2488,8 +2599,50 @@ impl NativeEditorApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::ai_chat::show_ai_chat(ui, &mut self.ai_chat_state);
+                ui.separator();
+                // AI settings section (T1362 panel state): provider/
+                // model/key fields; persistence of the non-secret
+                // fields is the ai_settings owner's follow-up.
+                let _ = crate::ai_settings::show_ai_settings(
+                    ui,
+                    &mut self.ai_settings,
+                    &mut self.ai_panel,
+                );
             });
         self.ai_chat_open = open;
+        // Drain the panel's send request AFTER render (T1490): the
+        // draft is still intact at this point; spawning consumes it.
+        if self.ai_chat_state.take_send_requested() {
+            self.spawn_ai_send_from_draft();
+        }
+    }
+
+    /// Build a backend from a fresh keychain fetch and spawn the
+    /// pending chat send (T1490 drain step): on the UI thread at
+    /// construction only — the backend (owning the key) moves to the
+    /// worker thread, the keychain is never touched off-UI. A
+    /// keychain `Err` surfaces via `ai_chat_state.ai_error` with the
+    /// draft intact and nothing spawned; `Ok(false)` (already
+    /// pending) likewise leaves state untouched.
+    fn spawn_ai_send_from_draft(&mut self) {
+        let key = match crate::ai_keychain::load_ai_key(&self.ai_keychain) {
+            Ok(key) => key,
+            Err(message) => {
+                self.ai_chat_state.ai_error = Some(message);
+                return;
+            }
+        };
+        let backend =
+            crate::ai_http::HttpAiBackend::from_settings(&self.ai_settings, key);
+        match self
+            .ai_worker
+            .spawn_send_from_state(&mut self.ai_chat_state, backend)
+        {
+            Ok(_) => {}
+            Err(error) => {
+                self.ai_chat_state.ai_error = Some(error.to_string());
+            }
+        }
     }
 
     /// Collaboration presence panel (T757): toggled window hosting
@@ -2958,6 +3111,14 @@ impl NativeEditorApp {
     /// loaded, or for an unknown/rejected template, only the status
     /// line changes; nothing is mutated.
     fn apply_template_by_id(&mut self, id: &str) {
+        // T1396 residual 1: flush unsynced mirror edits into the typed
+        // model before applying, so the `rebuild_from_project` below
+        // cannot discard a drag that only lives in the mirror. Guarded
+        // on a typed project so the no-project error path stays
+        // mutation-free (APP-BUNDLE-3B-SEQUENCE §S1).
+        if self.project_file.is_some() {
+            self.sync_typed_from_mirror();
+        }
         let applied = match self.project_file.as_mut() {
             Some(f) => match crate::templates::template_by_id(id) {
                 Some(template) => {
@@ -2987,8 +3148,20 @@ impl NativeEditorApp {
     /// Open the export dialog (File > Export MP4...), seeding its
     /// width/height/fps from the project composition / transport rate
     /// (the same sources the preview uses: [`Self::composition_dims`])
-    /// so the defaults match what is on screen. The output path and
-    /// bitrates keep whatever the dialog already holds.
+    /// so the defaults match what is on screen.
+    ///
+    /// Settings seeding (T1102/T1367, APP-BUNDLE-3B-SEQUENCE §S3):
+    /// the format is seeded from `settings.export_format` only when
+    /// the stored value is engine-supported (`"mp4"`/`"mkv"`, via
+    /// [`settings::normalize_export_format`]); a stored
+    /// `"mov"`/`"webm"` is never silently coerced — the dialog keeps
+    /// its current format and the status line names the
+    /// stored-but-unsupported value once per open. The output path's
+    /// directory is seeded from `settings.last_export_dir` when the
+    /// dialog path has no parent directory (existing file name kept,
+    /// else the format's default file name). `export_quality` is
+    /// deliberately NOT wired: no %→bitrate mapping exists anywhere
+    /// (EXPORT-DIALOG-PARITY §3.2), so it stays stored-only.
     fn open_export_dialog(&mut self) {
         let (width, height) = self.composition_dims();
         self.export_dialog.settings.width = width;
@@ -2996,6 +3169,45 @@ impl NativeEditorApp {
         let fps = self.transport.frame_rate();
         if fps.is_finite() && fps > 0.0 {
             self.export_dialog.settings.fps = fps;
+        }
+        // §S3.1: format seeding (engine-supported values only).
+        let stored_format = settings::normalize_export_format(&self.settings.export_format);
+        if settings::stored_format_supported(stored_format) {
+            self.export_dialog.settings.format = match stored_format {
+                "mkv" => crate::export::ExportFormat::Mkv,
+                _ => crate::export::ExportFormat::Mp4,
+            };
+        } else {
+            self.status_line = format!(
+                "Stored export format \"{}\" is not supported by the export engine yet \
+                 (mp4/mkv only) — keeping the dialog format.",
+                self.settings.export_format
+            );
+        }
+        // §S3.2: output-directory seeding when the path has no parent.
+        if let Some(dir) = self
+            .settings
+            .last_export_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let current = self.export_dialog.settings.output_path.clone();
+            let parent_empty = current
+                .parent()
+                .map(|p| p.as_os_str().is_empty())
+                .unwrap_or(true);
+            if parent_empty {
+                let file_name = current
+                    .file_name()
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| {
+                        format!("output.{}", self.export_dialog.settings.format.extension())
+                            .into()
+                    });
+                self.export_dialog.settings.output_path = PathBuf::from(dir).join(file_name);
+            }
         }
         self.export_open = true;
     }
@@ -3278,6 +3490,78 @@ impl NativeEditorApp {
         if self.export_job_id.is_some() {
             return;
         }
+        // T1318 Phase 2 demux (PARTIAL, APP-BUNDLE-3B-SEQUENCE §S12):
+        // with a typed project present the routing rule (spec §2) is
+        // native-direct — extract first; an ineligible project
+        // (multi-track, gaps/overlaps, unsupported features…) is a
+        // named `stage 'extract'` failure with NO spawn and NO
+        // silent fallback to single-clip. Caption burn-in on this
+        // path is the spec §10.5 binding reject (Phase 3). An
+        // *eligible* extraction falls through to the legacy
+        // provider path below for now: the native queue runner
+        // (spec Phase 1 sibling in `export_queue.rs` —
+        // `run_next_in_background_native` owning §6 progress weights
+        // + §7 cancel polling over `run_native_export`, whose
+        // `loudness_two_pass` would take the dialog loudnorm toggle
+        // via `NativeExportStages`) has not landed, and
+        // `export_queue.rs` is another owner's file in this wave —
+        // that enqueue is the gated remainder. The legacy path
+        // already threads the loudnorm toggle through
+        // `confirm_and_start_export`, so no toggle handling is lost.
+        if self.project_file.is_some() {
+            if self.export_dialog.burn_in_captions {
+                let message = "stage 'extract': caption burn-in is not \
+                               supported on the native export path yet"
+                    .to_string();
+                self.export_dialog.result = Some(Err(message.clone()));
+                self.status_line = format!("Export failed: {message}");
+                return;
+            }
+            // Flush mirror edits so extraction sees the timeline as
+            // shown (mirrors the templates/autosave flush precedent).
+            self.sync_typed_from_mirror();
+            let media_map: Vec<(String, PathBuf)> = match &self.project_file {
+                Some(f) => f
+                    .project
+                    .media_library
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        media_path(item).map(|path| (item.id.clone(), path))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            let extract_width = self.export_dialog.settings.width;
+            let extract_height = self.export_dialog.settings.height;
+            let extracted = self.project_file.as_ref().map(|f| {
+                crate::export::export_specs_from_project(
+                    &f.project,
+                    &|id: &str| {
+                        media_map
+                            .iter()
+                            .find(|(media_id, _)| media_id == id)
+                            .map(|(_, path)| path.clone())
+                    },
+                    extract_width,
+                    extract_height,
+                )
+            });
+            if let Some(Err(error)) = extracted {
+                // Extractor errors are already `stage 'extract':`
+                // prefixed by construction; never double-prefix.
+                let message = if error.starts_with("stage 'extract':") {
+                    error
+                } else {
+                    format!("stage 'extract': {error}")
+                };
+                self.export_dialog.result = Some(Err(message.clone()));
+                self.status_line = format!("Export failed: {message}");
+                return;
+            }
+            // Eligible: native enqueue gated on the queue-side
+            // runner (see the demux note above) — legacy carries.
+        }
         let source = self.export_source();
         let width = self.export_dialog.settings.width;
         let height = self.export_dialog.settings.height;
@@ -3370,6 +3654,17 @@ impl NativeEditorApp {
                     "Exporting {output} ({total_frames} frames @ {fps:.2} fps, \
                      single-clip source, no audio)"
                 );
+                // §S3.2 write-back: remember this export's directory
+                // for the next dialog open (the `settings_window`
+                // persistence pattern). Only a non-empty parent is
+                // stored; a bare file name leaves the preference alone.
+                if let Some(parent) = std::path::Path::new(&output).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        self.settings
+                            .set_last_export_dir(Some(&parent.to_string_lossy()));
+                        let _ = self.settings.save();
+                    }
+                }
             }
             None => {
                 // Validation/start failure: the dialog already records
@@ -3499,7 +3794,12 @@ impl NativeEditorApp {
             .show(ctx, |ui| {
                 export_clicked = self.export_dialog.ui(ui, total_frames);
                 // Single-clip limitation (see `start_export`): the
-                // dialog itself renders settings/progress only.
+                // dialog itself renders settings/progress only. The
+                // spec §9 P0-scope label swap lands with the native
+                // queue runner (the T1318 demux's gated remainder) —
+                // until then eligible projects still export through
+                // the legacy single-clip path, so this label stays
+                // the accurate one.
                 ui.label(
                     "Exports the selected (else first visual) clip only — \
                      no timeline compositing, and no audio yet.",
@@ -3828,6 +4128,13 @@ impl NativeEditorApp {
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
+        // T1435: stop preview audio with the project it belonged to
+        // (unload joins the reader + deletes the owned temp; the
+        // lazy handle itself is kept for the next load).
+        self.audio_preview.unload();
+        self.audio_snapshot = None;
+        self.audio_source_key = None;
+        self.audio_volume_bits = None;
         // T757: project-tied panel mirrors reset here; the seeded
         // ones are rebuilt from the typed project below.
         self.captions_panel = crate::captions::CaptionsPanelState::default();
@@ -3850,6 +4157,9 @@ impl NativeEditorApp {
         self.transitions_state = crate::transitions::TransitionsState::default();
         self.keyframes_panel = crate::keyframes::KeyframesPanelState::default();
         self.effect_state = crate::effects::EffectState::default();
+        // T1280: WB resets with the shared effect state on project
+        // switch (symmetry decision, APP-BUNDLE-3B-SEQUENCE §S6).
+        self.color_wb = crate::color::ColorPanelState::default();
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
         self.transport = transport::TransportState::default();
@@ -4308,6 +4618,137 @@ impl NativeEditorApp {
         self.preview.transport.duration_sec = self.transport.duration_sec;
         self.preview.transport.frame_rate = self.transport.frame_rate();
         self.preview.set_source(path, w, h);
+    }
+
+    /// Slave the preview-audio sink to the canonical transport
+    /// (T1435 P0, design §4.3/§6.3): called once per editor frame
+    /// right after `transport.tick`. Diffs the transport snapshot
+    /// against last frame's (`transport_command_for`: play/pause,
+    /// seek jumps beyond the 0.25 s tolerance incl. loop wraps,
+    /// rate changes, reverse→silent), loads the wanted source on
+    /// change, pushes the mixer master gain on change, and surfaces
+    /// sink errors on `status_line`. Audio failures never touch the
+    /// video path.
+    ///
+    /// P0 source mapping (honest limitation, design §4.1): the WAV
+    /// is *source*-time, so the timeline playhead is passed through
+    /// directly — exact for the first-clip-at-zero case and
+    /// approximate for exotic clip offsets (the same approximation
+    /// the grab preview already makes); programme-accurate audio is
+    /// the P1 mixdown render. The pump mirror gate
+    /// (`pump_mirror_playing`, rate==1 only) does NOT apply here:
+    /// audio diffs `transport.playing` directly per design, and the
+    /// sink itself handles rate ≠1 (pitch follows shuttle) and
+    /// reverse (silent + labelled).
+    fn sync_preview_audio(&mut self) {
+        use crate::audio_preview::{AudioCommand, PreviewAudioEvent, TransportSnapshot};
+
+        // Master gain push (change-only): `master_linear_gain` is
+        // 10^(master_gain_db/20) clamped/sanitized by the mixer.
+        let volume = self.mixer_state.master_linear_gain();
+        if self.audio_volume_bits != Some(volume.to_bits()) {
+            self.audio_volume_bits = Some(volume.to_bits());
+            self.audio_preview.set_volume(volume);
+        }
+
+        // Wanted source (P0): the selected clip's media file (the
+        // `load_preview_for_selection` world), else the preview
+        // pane's source (the preview-spike path).
+        let wanted = self
+            .selected_clip
+            .and_then(|idx| self.clip_media.get(idx))
+            .filter(|meta| meta.kind.has_audio())
+            .and_then(|meta| meta.path.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                self.preview
+                    .source()
+                    .map(|s| s.path.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
+            });
+        if wanted != self.audio_source_key {
+            self.audio_source_key = wanted.clone();
+            // Fresh diff baseline for the new source: if the
+            // transport is playing, the diff below yields `PlayAt`.
+            self.audio_snapshot = None;
+            match &wanted {
+                Some(path) if path.is_file() => {
+                    let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                    if ffmpeg.is_file() {
+                        // Resolved ffmpeg program: decode on the
+                        // sink's worker (load_source handles the
+                        // starts-check/decode internally).
+                        self.audio_preview.load_source(&ffmpeg, path);
+                    } else if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                    {
+                        // No real ffmpeg path but the source is
+                        // already WAV: stream it directly.
+                        self.audio_preview.load_wav(path);
+                    } else {
+                        // Bare program name only: the decode runner
+                        // fails its exists-check and reports an
+                        // honest EngineError via drain_events below.
+                        self.audio_preview.load_source(&ffmpeg, path);
+                    }
+                }
+                // Missing/non-file source or none selected: unload
+                // once (deduped by `audio_source_key` above).
+                _ => self.audio_preview.unload(),
+            }
+        }
+
+        let cur = TransportSnapshot {
+            playing: self.transport.playing,
+            rate: self.transport.rate,
+            playhead_sec: self.transport.playhead_sec,
+            loop_enabled: self.transport.loop_enabled,
+        };
+        // Rate push on change: latches reverse-shuttle silence in
+        // the sink even when the diff command is just `Pause`.
+        if let Some(prev) = &self.audio_snapshot {
+            if cur.rate != prev.rate {
+                self.audio_preview.set_rate(cur.rate);
+            }
+        }
+        let prev = self.audio_snapshot.unwrap_or(TransportSnapshot {
+            playing: false,
+            rate: cur.rate,
+            playhead_sec: cur.playhead_sec,
+            loop_enabled: cur.loop_enabled,
+        });
+        if self.audio_source_key.is_some() {
+            match crate::audio_preview::transport_command_for(
+                &prev,
+                &cur,
+                self.transport.duration_sec,
+            ) {
+                AudioCommand::PlayAt(sec) => {
+                    self.audio_preview.set_rate(cur.rate);
+                    if let Err(error) = self.audio_preview.play_at(sec) {
+                        self.status_line = format!("Audio unavailable: {error}");
+                    }
+                }
+                AudioCommand::Pause => self.audio_preview.pause(),
+                AudioCommand::Seek(sec) => self.audio_preview.seek(sec),
+                AudioCommand::SetRate(rate) => self.audio_preview.set_rate(rate),
+                AudioCommand::None => {}
+            }
+        }
+        self.audio_snapshot = Some(cur);
+
+        // Surface sink failures honestly; `Loaded`/`Finished` stay
+        // silent (status_line carries transient action messages).
+        for event in self.audio_preview.drain_events() {
+            match event {
+                PreviewAudioEvent::EngineError(message)
+                | PreviewAudioEvent::StreamError(message) => {
+                    self.status_line = format!("Audio unavailable: {message}");
+                }
+                PreviewAudioEvent::Loaded { .. } | PreviewAudioEvent::Finished => {}
+            }
+        }
     }
 
     fn spawn_waveform(&mut self, path: PathBuf) {
@@ -4865,6 +5306,9 @@ impl NativeEditorApp {
         // preview pane's own tick is disabled by the bridge below).
         let dt = ctx.input(|i| i.predicted_dt) as f64;
         self.transport.tick(dt);
+        // T1435 P0: slave preview audio to the post-tick transport
+        // (editor screen only, never inside `central_preview_ui`).
+        self.sync_preview_audio();
 
         self.reconcile_inspector();
 
@@ -5475,13 +5919,25 @@ enum LaunchAttempt {
 impl LaunchAttempt {
     /// Full window/renderer options for this attempt (built fresh per
     /// attempt, like the app creator closure in [`launch_native`]).
+    ///
+    /// Window size/maximized come from the persisted settings via the
+    /// T1513 helpers (`initial_window_size` / `initial_window_maximized`).
+    /// Plumbing note: `options()` takes no `&Settings` (the public
+    /// launch chain's signatures live in `main.rs`), so it loads the
+    /// same settings file [`NativeEditorApp::new`] loads — one extra
+    /// read per attempt, no signature change.
     fn options(self) -> eframe::NativeOptions {
         let renderer = match self {
             Self::Wgpu => eframe::Renderer::Wgpu,
             Self::Glow => eframe::Renderer::Glow,
         };
+        let loaded = settings::Settings::load();
+        let (initial_w, initial_h) = settings::initial_window_size(&loaded);
+        let initial_maximized = settings::initial_window_maximized(&loaded);
         let mut options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([initial_w as f32, initial_h as f32])
+                .with_maximized(initial_maximized),
             renderer,
             ..Default::default()
         };
@@ -5671,8 +6127,14 @@ pub fn run_native_android(
 
 /// Run an already-constructed app (preview-spike CLI path in `main.rs`).
 pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
+    // T1513: initial size/maximized from the app's already-loaded
+    // settings (read before `app` moves into the creator closure).
+    let (initial_w, initial_h) = settings::initial_window_size(&app.settings);
+    let initial_maximized = settings::initial_window_maximized(&app.settings);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([initial_w as f32, initial_h as f32])
+            .with_maximized(initial_maximized),
         ..Default::default()
     };
     eframe::run_native(
