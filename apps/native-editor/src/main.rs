@@ -51,6 +51,19 @@
 //! stdout via `mcp_server::run_stdio_reader` and never launches
 //! the GUI.
 //!
+//! T2321: the stdio host seeds its path guard once at startup
+//! from the persisted settings (`settings.mcp_allowed_roots`,
+//! mapped by [`stdio_roots_from_settings`]) — the same roots the
+//! HTTP host seeds in `start_mcp` (`app.rs`). This is
+//! startup-only: the stdio process is separate from the GUI
+//! process, so the GUI's live `apply_mcp_allowed_roots` re-copy
+//! on settings save cannot reach it; edits take effect on the
+//! next stdio launch. A corrupt settings file recovers to
+//! defaults (deny-all roots) with a note on stderr (stdout
+//! carries only JSON-RPC in this mode). No confirmation-policy
+//! setting exists in `settings.rs` yet, so the stdio state's
+//! confirmation policy stays at its `AllowAll` default.
+//!
 //! With no (valid) preview-spike arguments the full editor starts on
 //! the welcome screen via the wgpu->glow fallback in `app.rs`.
 //! ffmpeg is looked up via `OPENREEL_FFMPEG` (see `preview::ffmpeg_path`).
@@ -59,6 +72,7 @@ use main::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
 use main::mcp_server::{run_stdio_reader, NativeMcpState};
+use main::settings::{settings_path, Settings};
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -566,6 +580,25 @@ pub fn validated_project_arg(args: &[OsString]) -> Option<PathBuf> {
     take_project_arg(args).and_then(validated_existing_project_file)
 }
 
+/// MCP allowed roots for the stdio host (T2321): the persisted
+/// `settings.mcp_allowed_roots` as `PathBuf`s, verbatim and in
+/// order — the exact mapping the HTTP host applies in
+/// `start_mcp` / `apply_mcp_allowed_roots` (`app.rs`), without
+/// re-sanitizing (loading via `Settings::load_from_path_report`
+/// already sanitized; the GUI setters do the same).
+///
+/// Empty settings roots yield an empty vec, which
+/// `NativeMcpState::set_allowed_roots` installs as the deny-all
+/// guard (the `NativeMcpState::default()` behavior, pinned by
+/// the tests below). Pure: no I/O, no panics.
+pub fn stdio_roots_from_settings(settings: &Settings) -> Vec<PathBuf> {
+    settings
+        .mcp_allowed_roots
+        .iter()
+        .map(|root| PathBuf::from(root.as_str()))
+        .collect()
+}
+
 fn main() -> eframe::Result<()> {
     main::crash::install_crash_hook();
 
@@ -617,7 +650,42 @@ fn main() -> eframe::Result<()> {
     // cleanly; on an I/O error report it on stderr and exit 1
     // (stdout carries only JSON-RPC lines in this mode).
     if matches!(mode, CliLaunchMode::McpStdio) {
-        let state = NativeMcpState::default();
+        // T2321: seed the path guard from the persisted settings
+        // roots before serving, mirroring the HTTP host's
+        // `start_mcp` seed (`app.rs`). Startup-only by necessity:
+        // a running GUI's later settings edits (its live
+        // `apply_mcp_allowed_roots` re-copy) cannot reach this
+        // separate stdio process; the new roots apply on the next
+        // stdio launch. `Settings::load` is infallible
+        // (missing/corrupt -> defaults), so use its reporting
+        // twin at the default path to stay honest: only an
+        // existing-but-corrupt file is a load failure worth a
+        // stderr note, and it falls back to deny-all roots (the
+        // report's `settings` are the defaults then). stdout
+        // carries only JSON-RPC in this mode, hence `eprintln!`.
+        // No `mcp_confirmation` preference exists in
+        // `settings.rs` yet, so the state's confirmation policy
+        // stays at its `AllowAll` default.
+        let mut state = NativeMcpState::default();
+        let persisted_path = settings_path();
+        let report = Settings::load_from_path_report(&persisted_path);
+        if report.recovered_from_corrupt {
+            match &report.backup_path {
+                Some(backup) => eprintln!(
+                    "mcp-stdio: could not load settings from {}; \
+                     backing up the corrupt file to {} and using \
+                     default deny-all MCP allowed roots",
+                    persisted_path.display(),
+                    backup.display()
+                ),
+                None => eprintln!(
+                    "mcp-stdio: could not load settings from {}; \
+                     using default deny-all MCP allowed roots",
+                    persisted_path.display()
+                ),
+            }
+        }
+        state.set_allowed_roots(stdio_roots_from_settings(&report.settings));
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let reader = stdin.lock();
@@ -1802,5 +1870,57 @@ mod tests {
             take_project_arg(&os_args(&["openeditor-native", "--bogus", "proj.oreel"])),
             Some(PathBuf::from("proj.oreel"))
         );
+    }
+
+    // ---- T2321: stdio roots seeded from persisted settings ----
+
+    #[test]
+    fn stdio_roots_from_settings_table() {
+        // Empty settings roots -> empty vec: the deny-all pin.
+        // `set_allowed_roots(vec![])` installs the same guard as
+        // `NativeMcpState::default()`, so a first-run stdio host
+        // (or one whose settings failed to load, yielding
+        // `Settings::default()`) denies every path argument.
+        // Non-empty roots map verbatim, in order.
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&["/tmp/foo"], &["/tmp/foo"]),
+            (
+                &["/tmp/foo", "/tmp/bar", "media"],
+                &["/tmp/foo", "/tmp/bar", "media"],
+            ),
+        ];
+        for &(roots, expected) in cases {
+            let mut settings = Settings::default();
+            settings.set_mcp_allowed_roots(
+                roots.iter().map(|root| root.to_string()).collect(),
+            );
+            assert_eq!(
+                stdio_roots_from_settings(&settings),
+                expected
+                    .iter()
+                    .map(|root| PathBuf::from(*root))
+                    .collect::<Vec<_>>(),
+                "{roots:?}"
+            );
+        }
+        assert_eq!(
+            stdio_roots_from_settings(&Settings::default()),
+            Vec::<PathBuf>::new()
+        );
+        // End-to-end pin for the branch in `main`: seeding a
+        // default state with the mapped roots installs exactly
+        // those roots in its path guard.
+        let mut settings = Settings::default();
+        settings.set_mcp_allowed_roots(vec!["/tmp/foo".to_string(), "/tmp/bar".to_string()]);
+        let mut state = NativeMcpState::default();
+        state.set_allowed_roots(stdio_roots_from_settings(&settings));
+        assert_eq!(
+            state.path_guard.allowed_roots,
+            vec![PathBuf::from("/tmp/foo"), PathBuf::from("/tmp/bar")]
+        );
+        let mut denied = NativeMcpState::default();
+        denied.set_allowed_roots(stdio_roots_from_settings(&Settings::default()));
+        assert!(denied.path_guard.allowed_roots.is_empty());
     }
 }
