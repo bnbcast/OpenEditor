@@ -44,6 +44,15 @@
 //!   fn); timeline drags are recorded on release.
 //! - MCP: [`mcp_server::NativeMcpState`] started in [`NativeEditorApp::new`]
 //!   and refreshed each frame (route / project name / playhead).
+//! - Panels (T757): the previously unhosted panel modules are mounted
+//!   as toggled `egui::Window`s from the View menu (mirroring the
+//!   voiceover window): keyframes (timeline `keyframe_secs` bridge),
+//!   mixer, captions, transcript, markers, transitions, effects/color
+//!   (one shared `EffectState`), AI chat, collaboration presence, share,
+//!   and the render-cache panel. Panel edits are in-memory state except
+//!   the mixer, which writes back to the typed tracks when it changes
+//!   them; shapes from the typed project overlay the preview (T723).
+//!   The MCP drain (T731) applies queued `Seek` actions per frame.
 //! - Fonts (T730): [`crate::fonts::try_load_fonts`] registers a system
 //!   CJK font on `cc.egui_ctx` in [`NativeEditorApp::new`] as the last
 //!   `Proportional` fallback (built-ins stay primary); missing fonts
@@ -142,6 +151,53 @@ fn export_source_time_sec(
         0.0
     };
     (in_point + frame_index as f64 / fps - clip_start).max(in_point)
+}
+
+/// Preview-overlay view of one typed shape clip (T723): kind parsed
+/// from the model's wire `shape_type` (unknown kinds paint as
+/// `Rect`), timing/id copied, and fill/stroke colours and stroke
+/// width read from the opaque style value when they carry the
+/// `default_shape_style` shape (`fill.color` / `stroke.color` hex,
+/// `stroke.width`); everything else keeps the overlay defaults.
+/// TODO: no transform-to-`rect_frac` mapping is defined by the
+/// shapes module, so the centred half-size rect (and full opacity)
+/// is used for every shape.
+fn shape_overlay_clip_from_model(clip: &model::ShapeClip) -> crate::shapes::ShapeOverlayClip {
+    let mut overlay = crate::shapes::ShapeOverlayClip::default();
+    overlay.id = clip.id.clone();
+    overlay.start_sec = clip.start_time;
+    overlay.duration_sec = clip.duration;
+    overlay.kind = crate::shapes::ShapeKind::from_wire_str(&clip.shape_type)
+        .unwrap_or(crate::shapes::ShapeKind::Rect);
+    if let Some(fill) = clip
+        .style
+        .get("fill")
+        .and_then(|fill| fill.get("color"))
+        .and_then(|color| color.as_str())
+        .and_then(parse_hex_color)
+    {
+        overlay.fill_rgba = fill;
+    }
+    if let Some(stroke) = clip
+        .style
+        .get("stroke")
+        .and_then(|stroke| stroke.get("color"))
+        .and_then(|color| color.as_str())
+        .and_then(parse_hex_color)
+    {
+        overlay.stroke_rgba = stroke;
+    }
+    if let Some(width) = clip
+        .style
+        .get("stroke")
+        .and_then(|stroke| stroke.get("width"))
+        .and_then(|width| width.as_f64())
+    {
+        if width.is_finite() && width > 0.0 {
+            overlay.stroke_width_px = width as f32;
+        }
+    }
+    overlay
 }
 
 // ---------------------------------------------------------------------------
@@ -698,6 +754,56 @@ pub struct NativeEditorApp {
     /// Last title sent via `ViewportCommand::Title`, so [`Self::sync_window_title`]
     /// does not resend the same title every frame.
     last_window_title: Option<String>,
+    /// Keyframes panel state (T757/T720): timeline-clip `keyframe_secs`
+    /// bridge rows for the selected clip; seeded per frame by
+    /// `ui_clip_rows` from the mirror clip.
+    keyframes_panel: crate::keyframes::KeyframesPanelState,
+    keyframes_open: bool,
+    /// Mixer panel state (T757/T727) plus the bindings mapping mixer
+    /// rows back to typed project track indices; rebuilt from the
+    /// project in `rebuild_from_project` and written back when the
+    /// panel changes it (`mixer_window`).
+    mixer_state: crate::mixer::MixerState,
+    mixer_bindings: Vec<crate::mixer::TrackMixerBinding>,
+    mixer_open: bool,
+    /// Captions / transcript / markers panel states (T757), seeded
+    /// from the typed project's subtitles/markers in
+    /// `rebuild_from_project`. Edits stay in this in-memory state
+    /// (not written back on save yet).
+    captions_panel: crate::captions::CaptionsPanelState,
+    captions_open: bool,
+    transcript_panel: crate::transcript::TranscriptPanelState,
+    transcript_open: bool,
+    markers_panel: crate::markers::MarkersPanelState,
+    markers_open: bool,
+    /// Transitions panel state (T757): per-cut transitions for the
+    /// selected clip's track, in memory only (not persisted).
+    transitions_state: crate::transitions::TransitionsState,
+    transitions_open: bool,
+    /// Shared effects/color state (T757): the effects sliders and the
+    /// color preset grids edit the same `EffectState`.
+    effect_state: crate::effects::EffectState,
+    effects_open: bool,
+    color_open: bool,
+    /// AI chat state (T757); the panel itself reports that native AI
+    /// execution is not wired yet.
+    ai_chat_state: crate::ai_chat::ChatState,
+    ai_chat_open: bool,
+    /// Collaboration presence state (T757): stub connect toggle, no
+    /// transport wired.
+    collab_state: crate::collab::PresenceState,
+    collab_open: bool,
+    /// Share panel state (T757): last generated link for the current
+    /// project id (the panel clears stale-project links itself).
+    share_state: crate::share::ShareState,
+    share_open: bool,
+    /// Render-cache panel state (T757), constructed for the module's
+    /// default cache directory.
+    render_cache_state: crate::render_cache_panel::RenderCachePanelState,
+    render_cache_open: bool,
+    /// Shape clips painted over the preview (T723), derived from the
+    /// typed project's `shape_clips` in `rebuild_from_project`.
+    shape_overlay_clips: Vec<crate::shapes::ShapeOverlayClip>,
 }
 
 impl NativeEditorApp {
@@ -745,6 +851,32 @@ impl NativeEditorApp {
             dirty: false,
             close_prompt_open: false,
             last_window_title: None,
+            keyframes_panel: crate::keyframes::KeyframesPanelState::default(),
+            keyframes_open: false,
+            mixer_state: crate::mixer::MixerState::default(),
+            mixer_bindings: Vec::new(),
+            mixer_open: false,
+            captions_panel: crate::captions::CaptionsPanelState::default(),
+            captions_open: false,
+            transcript_panel: crate::transcript::TranscriptPanelState::default(),
+            transcript_open: false,
+            markers_panel: crate::markers::MarkersPanelState::default(),
+            markers_open: false,
+            transitions_state: crate::transitions::TransitionsState::default(),
+            transitions_open: false,
+            effect_state: crate::effects::EffectState::default(),
+            effects_open: false,
+            color_open: false,
+            ai_chat_state: crate::ai_chat::ChatState::default(),
+            ai_chat_open: false,
+            collab_state: crate::collab::PresenceState::default(),
+            collab_open: false,
+            share_state: crate::share::ShareState::default(),
+            share_open: false,
+            render_cache_state:
+                crate::render_cache_panel::RenderCachePanelState::with_default_dir(),
+            render_cache_open: false,
+            shape_overlay_clips: Vec::new(),
         }
     }
 
@@ -808,26 +940,62 @@ impl NativeEditorApp {
         self.mcp_state = Some(state);
     }
 
-    fn update_mcp(&self) {
-        let Some(state) = &self.mcp_state else {
+    fn update_mcp(&mut self) {
+        // Clone the `Arc` out first so the lock guard below does not
+        // borrow `self` while queued actions are applied to it.
+        let Some(state) = self.mcp_state.clone() else {
             return;
         };
+        let duration_sec = self.export_duration_sec();
+        let selected_clip_label = self
+            .selected_clip
+            .and_then(|idx| self.timeline_clips.get(idx))
+            .map(|clip| clip.label.clone());
+        // Drain queued MCP actions before mirroring state (T731), then
+        // mirror route / project / duration / selection / playhead.
+        let actions = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let actions = guard.take_pending_actions();
+            guard.route = match self.screen {
+                welcome::AppScreen::Welcome => "welcome".to_string(),
+                welcome::AppScreen::Editor => "editor".to_string(),
+            };
+            guard.project_name = self
+                .project_file
+                .as_ref()
+                .map(|f| f.project.name.clone())
+                .or_else(|| {
+                    self.project
+                        .as_ref()
+                        .and_then(|p| p.name.clone())
+                });
+            guard.duration_sec = duration_sec;
+            guard.selected_clip_label = selected_clip_label;
+            guard.playhead_sec = self.transport.playhead_sec;
+            actions
+        };
+        for action in actions {
+            match action {
+                mcp_server::PendingAction::Seek { position_sec } => {
+                    self.transport.seek(position_sec);
+                }
+                mcp_server::PendingAction::SelectClip { label } => {
+                    // TODO(T731): selecting a clip by label is not
+                    // wired yet (no selection tool exists upstream);
+                    // surface the request instead of dropping it.
+                    self.status_line = format!(
+                        "MCP requested clip selection \"{label}\" (not yet applied)"
+                    );
+                }
+            }
+        }
+        // Re-mirror the playhead after applying any queued seeks so
+        // this frame's snapshot already reflects them.
         let mut guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.route = match self.screen {
-            welcome::AppScreen::Welcome => "welcome".to_string(),
-            welcome::AppScreen::Editor => "editor".to_string(),
-        };
-        guard.project_name = self
-            .project_file
-            .as_ref()
-            .map(|f| f.project.name.clone())
-            .or_else(|| {
-                self.project
-                    .as_ref()
-                    .and_then(|p| p.name.clone())
-            });
         guard.playhead_sec = self.transport.playhead_sec;
     }
 
@@ -944,6 +1112,43 @@ impl NativeEditorApp {
                     ui.separator();
                     if ui.button(self.i18n.t("Voiceover", &[])).clicked() {
                         self.voiceover_open = true;
+                    }
+                    ui.separator();
+                    if ui.button(self.i18n.t("Keyframes", &[])).clicked() {
+                        self.keyframes_open = true;
+                    }
+                    if ui.button(self.i18n.t("Mixer", &[])).clicked() {
+                        self.mixer_open = true;
+                    }
+                    if ui.button(self.i18n.t("Captions", &[])).clicked() {
+                        self.captions_open = true;
+                    }
+                    if ui.button(self.i18n.t("Transcript", &[])).clicked() {
+                        self.transcript_open = true;
+                    }
+                    if ui.button(self.i18n.t("Markers", &[])).clicked() {
+                        self.markers_open = true;
+                    }
+                    if ui.button(self.i18n.t("Transitions", &[])).clicked() {
+                        self.transitions_open = true;
+                    }
+                    if ui.button(self.i18n.t("Effects", &[])).clicked() {
+                        self.effects_open = true;
+                    }
+                    if ui.button(self.i18n.t("Color", &[])).clicked() {
+                        self.color_open = true;
+                    }
+                    if ui.button(self.i18n.t("AI Chat", &[])).clicked() {
+                        self.ai_chat_open = true;
+                    }
+                    if ui.button(self.i18n.t("Collaboration", &[])).clicked() {
+                        self.collab_open = true;
+                    }
+                    if ui.button(self.i18n.t("Share", &[])).clicked() {
+                        self.share_open = true;
+                    }
+                    if ui.button(self.i18n.t("Render Cache", &[])).clicked() {
+                        self.render_cache_open = true;
                     }
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
@@ -1064,6 +1269,335 @@ impl NativeEditorApp {
                 self.status_line = format!("Voiceover take recorded: {path}");
             }
         }
+    }
+
+    // -- panels (T757, following the voiceover window) -------------------
+
+    /// Keyframes panel (T720/T757): toggled `egui::Window` (View menu)
+    /// hosting `KeyframesPanelState::ui_clip_rows` for the selected
+    /// mirror clip — the timeline-clip `keyframe_secs` bridge, whose
+    /// rows re-derive from the clip every frame. A clicked row's seek
+    /// target moves the transport playhead; add/delete edits mark
+    /// the project dirty.
+    ///
+    /// Undo: the undo mirror is snapshotted before the panel call
+    /// (the moved-clip pattern in `editor_ui`), but no keyframe
+    /// `Undoable` command exists yet, so keyframe edits are not
+    /// undoable — TODO(T720) recording one needs a command type in
+    /// `undo.rs` (outside this file).
+    fn keyframes_window(&mut self, ctx: &egui::Context) {
+        if !self.keyframes_open {
+            return;
+        }
+        self.sync_undo_clips_from_timeline();
+        let selected = self.selected_clip;
+        let playhead_sec = self.transport.playhead_sec as f32;
+        let before_secs = selected
+            .and_then(|idx| self.timeline_clips.get(idx))
+            .map(|clip| clip.keyframe_secs.clone());
+        let mut open = self.keyframes_open;
+        let mut seek_target: Option<f32> = None;
+        egui::Window::new(self.i18n.t("Keyframes", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| match selected {
+                Some(idx) if idx < self.timeline_clips.len() => {
+                    let (start_sec, duration_sec) = {
+                        let clip = &self.timeline_clips[idx];
+                        (clip.start_sec, clip.duration_sec)
+                    };
+                    seek_target = self.keyframes_panel.ui_clip_rows(
+                        ui,
+                        start_sec,
+                        duration_sec,
+                        &mut self.timeline_clips[idx].keyframe_secs,
+                        playhead_sec,
+                    );
+                }
+                _ => {
+                    ui.label("No clip selected");
+                }
+            });
+        self.keyframes_open = open;
+        if let Some(sec) = seek_target {
+            self.transport.seek_clamped(sec as f64);
+        }
+        if let (Some(idx), Some(before)) = (selected, before_secs) {
+            if self
+                .timeline_clips
+                .get(idx)
+                .is_some_and(|clip| clip.keyframe_secs != before)
+            {
+                self.mark_dirty();
+            }
+        }
+    }
+
+    /// Mixer panel (T727/T757): toggled window (View menu) hosting
+    /// `render_mixer_panel`. Rows were rebuilt from the typed tracks
+    /// in `rebuild_from_project`
+    /// (`mixer_state_and_bindings_from_tracks`); when the panel
+    /// changes the state, it is written back onto the typed tracks
+    /// (`apply_mixer_state_to_tracks`, the same
+    /// `project_file.as_mut()` access `sync_typed_from_mirror` uses)
+    /// and the project is marked dirty. Gating the write-back on an
+    /// actual change keeps merely opening the window from creating
+    /// audio racks on tracks that have none. The master gain is
+    /// panel state only (the bridge writes no master).
+    fn mixer_window(&mut self, ctx: &egui::Context) {
+        if !self.mixer_open {
+            return;
+        }
+        let before = self.mixer_state.clone();
+        let mut open = self.mixer_open;
+        egui::Window::new(self.i18n.t("Mixer", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::mixer::render_mixer_panel(ui, &mut self.mixer_state);
+            });
+        self.mixer_open = open;
+        if self.mixer_state != before {
+            self.mark_dirty();
+            let state = self.mixer_state.clone();
+            let bindings = self.mixer_bindings.clone();
+            if let Some(f) = self.project_file.as_mut() {
+                crate::mixer::apply_mixer_state_to_tracks(
+                    &state,
+                    &bindings,
+                    &mut f.project.timeline.tracks,
+                );
+            }
+        }
+    }
+
+    /// Captions panel (T757): toggled window hosting
+    /// `render_captions_panel`, seeded from the project's subtitles
+    /// in `rebuild_from_project`. A clicked cue seeks the transport.
+    /// Edits are in-memory panel state (not written back on save:
+    /// `CaptionCueView::to_model` drops subtitle ids/style, so
+    /// write-back needs the `apply_to_model` boundary — TODO).
+    fn captions_window(&mut self, ctx: &egui::Context) {
+        if !self.captions_open {
+            return;
+        }
+        let playhead_sec = self.transport.playhead_sec;
+        let mut open = self.captions_open;
+        let mut seek_target: Option<f64> = None;
+        egui::Window::new(self.i18n.t("Captions", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                seek_target = crate::captions::render_captions_panel(
+                    ui,
+                    &mut self.captions_panel,
+                    playhead_sec,
+                );
+            });
+        self.captions_open = open;
+        if let Some(sec) = seek_target {
+            self.transport.seek_clamped(sec);
+        }
+    }
+
+    /// Transcript panel (T757): toggled window hosting
+    /// `render_transcript_panel`, seeded from the project's
+    /// subtitles. A clicked word/cue header seeks the transport.
+    /// The panel's Transcribe button already attempts through the
+    /// module's not-wired transcriber (T688) and reports honestly;
+    /// a real backend still needs a wired `Transcriber` + WAV
+    /// picker — TODO, not supplied here.
+    fn transcript_window(&mut self, ctx: &egui::Context) {
+        if !self.transcript_open {
+            return;
+        }
+        let mut open = self.transcript_open;
+        let mut seek_target: Option<f64> = None;
+        egui::Window::new(self.i18n.t("Transcript", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                seek_target = crate::transcript::render_transcript_panel(
+                    ui,
+                    &mut self.transcript_panel,
+                );
+            });
+        self.transcript_open = open;
+        if let Some(sec) = seek_target {
+            self.transport.seek_clamped(sec);
+        }
+    }
+
+    /// Markers panel (T757): toggled window hosting
+    /// `render_markers_panel`, seeded from the project's markers.
+    /// A clicked marker seeks the transport (clamped by the panel
+    /// to the timeline duration). Edits are in-memory panel state
+    /// (not written back on save — same `to_model` id caveat as
+    /// captions, TODO).
+    fn markers_window(&mut self, ctx: &egui::Context) {
+        if !self.markers_open {
+            return;
+        }
+        let playhead_sec = self.transport.playhead_sec;
+        let duration_sec = self.export_duration_sec();
+        let mut open = self.markers_open;
+        let mut seek_target: Option<f64> = None;
+        egui::Window::new(self.i18n.t("Markers", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                seek_target = crate::markers::render_markers_panel(
+                    ui,
+                    &mut self.markers_panel,
+                    playhead_sec,
+                    duration_sec,
+                );
+            });
+        self.markers_open = open;
+        if let Some(sec) = seek_target {
+            self.transport.seek_clamped(sec);
+        }
+    }
+
+    /// Transitions panel (T757): toggled window hosting
+    /// `render_transitions_panel`. The cut count is derived from the
+    /// mirror clips on the selected clip's track (else the first
+    /// clip's track): clips on that track minus one. State is
+    /// in-memory only (persisting via `to_models` onto the typed
+    /// tracks is TODO).
+    fn transitions_window(&mut self, ctx: &egui::Context) {
+        if !self.transitions_open {
+            return;
+        }
+        let track = self
+            .selected_clip
+            .and_then(|idx| self.timeline_clips.get(idx))
+            .map(|clip| clip.track)
+            .or_else(|| self.timeline_clips.first().map(|clip| clip.track));
+        let cut_count = track
+            .map(|track| {
+                self.timeline_clips
+                    .iter()
+                    .filter(|clip| clip.track == track)
+                    .count()
+            })
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let mut open = self.transitions_open;
+        egui::Window::new(self.i18n.t("Transitions", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::transitions::render_transitions_panel(
+                    ui,
+                    &mut self.transitions_state,
+                    cut_count,
+                );
+            });
+        self.transitions_open = open;
+    }
+
+    /// Effects panel (T757): toggled window hosting
+    /// `render_effects_panel` over the shared `effect_state` (the
+    /// color window edits the same state). The preview/export path
+    /// does not consume this state yet.
+    fn effects_window(&mut self, ctx: &egui::Context) {
+        if !self.effects_open {
+            return;
+        }
+        let mut open = self.effects_open;
+        egui::Window::new(self.i18n.t("Effects", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::effects::render_effects_panel(ui, &mut self.effect_state);
+            });
+        self.effects_open = open;
+    }
+
+    /// Color panel (T757): toggled window hosting `render_color_panel`
+    /// over the shared `effect_state`; preset clicks apply to that
+    /// state in place.
+    fn color_window(&mut self, ctx: &egui::Context) {
+        if !self.color_open {
+            return;
+        }
+        let mut open = self.color_open;
+        egui::Window::new(self.i18n.t("Color", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::color::render_color_panel(ui, &mut self.effect_state);
+            });
+        self.color_open = open;
+    }
+
+    /// AI chat panel (T757): toggled window hosting `show_ai_chat`.
+    /// The panel honestly reports that native AI execution is not
+    /// wired yet (that needs a configured backend + API key —
+    /// TODO); sending only records the message locally.
+    fn ai_chat_window(&mut self, ctx: &egui::Context) {
+        if !self.ai_chat_open {
+            return;
+        }
+        let mut open = self.ai_chat_open;
+        egui::Window::new(self.i18n.t("AI Chat", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::ai_chat::show_ai_chat(ui, &mut self.ai_chat_state);
+            });
+        self.ai_chat_open = open;
+    }
+
+    /// Collaboration presence panel (T757): toggled window hosting
+    /// `show_presence_panel`. Presence is the module's stub state
+    /// (connect toggle with no server configured unless the user
+    /// types one; no transport/`CollabSession` wired yet — TODO).
+    fn collab_window(&mut self, ctx: &egui::Context) {
+        if !self.collab_open {
+            return;
+        }
+        let mut open = self.collab_open;
+        egui::Window::new(self.i18n.t("Collaboration", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::collab::show_presence_panel(ui, &mut self.collab_state);
+            });
+        self.collab_open = open;
+    }
+
+    /// Share panel (T757): toggled window hosting `show_share_panel`
+    /// for the typed project's id (empty when no project is loaded,
+    /// which disables Generate in the panel). Links use the module's
+    /// default placeholder builder; a real upload closure is TODO.
+    fn share_window(&mut self, ctx: &egui::Context) {
+        if !self.share_open {
+            return;
+        }
+        let project_id = self
+            .project_file
+            .as_ref()
+            .map(|f| f.project.id.clone())
+            .unwrap_or_default();
+        let mut open = self.share_open;
+        egui::Window::new(self.i18n.t("Share", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::share::show_share_panel(ui, &mut self.share_state, &project_id);
+            });
+        self.share_open = open;
+    }
+
+    /// Render-cache panel (T757): toggled window hosting
+    /// `render_cache_panel` over the state built with the module's
+    /// default cache directory in `blank()` (Refresh/Clear act on
+    /// that directory for real, per the module).
+    fn render_cache_window(&mut self, ctx: &egui::Context) {
+        if !self.render_cache_open {
+            return;
+        }
+        let mut open = self.render_cache_open;
+        egui::Window::new(self.i18n.t("Render Cache", &[]))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::render_cache_panel::render_cache_panel(
+                    ui,
+                    &mut self.render_cache_state,
+                );
+            });
+        self.render_cache_open = open;
     }
 
     // -- export (T709) ---------------------------------------------------
@@ -1648,6 +2182,17 @@ impl NativeEditorApp {
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
+        // T757: project-tied panel mirrors reset here; the seeded
+        // ones are rebuilt from the typed project below.
+        self.captions_panel = crate::captions::CaptionsPanelState::default();
+        self.transcript_panel = crate::transcript::TranscriptPanelState::default();
+        self.markers_panel = crate::markers::MarkersPanelState::default();
+        self.mixer_state = crate::mixer::MixerState::default();
+        self.mixer_bindings.clear();
+        self.transitions_state = crate::transitions::TransitionsState::default();
+        self.keyframes_panel = crate::keyframes::KeyframesPanelState::default();
+        self.effect_state = crate::effects::EffectState::default();
+        self.shape_overlay_clips.clear();
         self.transport = transport::TransportState::default();
         self.timeline_view = transport::TimelineViewState::default();
         self.timeline = timeline::TimelineState::default();
@@ -1754,6 +2299,28 @@ impl NativeEditorApp {
                     });
                 }
             }
+            // T757: seed the project-tied panels from the typed model
+            // (captions/transcript share the subtitle list; the mixer
+            // keeps its track-index bindings for write-back).
+            self.captions_panel =
+                crate::captions::CaptionsPanelState::from_model(&f.project.timeline.subtitles);
+            self.transcript_panel = crate::transcript::TranscriptPanelState::from_model(
+                &f.project.timeline.subtitles,
+            );
+            self.markers_panel =
+                crate::markers::MarkersPanelState::from_model(&f.project.timeline.markers);
+            let (mixer_state, mixer_bindings) =
+                crate::mixer::mixer_state_and_bindings_from_tracks(&f.project.timeline.tracks);
+            self.mixer_state = mixer_state;
+            self.mixer_bindings = mixer_bindings;
+            self.shape_overlay_clips = f
+                .project
+                .shape_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(shape_overlay_clip_from_model)
+                .collect();
             if f.project.timeline.duration.is_finite() && f.project.timeline.duration > 0.0 {
                 duration = f.project.timeline.duration;
             }
@@ -2384,6 +2951,21 @@ impl NativeEditorApp {
         // rendered by `voiceover_window` before it can draw.
         self.voiceover_window(ctx);
 
+        // T757: the remaining toggled panel windows (View menu),
+        // each a voiceover-style `egui::Window` over its panel state.
+        self.keyframes_window(ctx);
+        self.mixer_window(ctx);
+        self.captions_window(ctx);
+        self.transcript_window(ctx);
+        self.markers_window(ctx);
+        self.transitions_window(ctx);
+        self.effects_window(ctx);
+        self.color_window(ctx);
+        self.ai_chat_window(ctx);
+        self.collab_window(ctx);
+        self.share_window(ctx);
+        self.render_cache_window(ctx);
+
         // Bottom: timeline.
         self.timeline.selected = self.selected_clip;
         self.timeline.duration_sec = self.transport.duration_sec as f32;
@@ -2748,6 +3330,20 @@ impl NativeEditorApp {
                     self.transport.playhead_sec,
                 );
             }
+
+            // Shapes overlay (T723): same fitted rect as the text
+            // overlay, painted after it.
+            if picture_area.width() > 0.0
+                && picture_area.height() > 0.0
+                && !self.shape_overlay_clips.is_empty()
+            {
+                crate::shapes::render_shape_overlay(
+                    ui.painter(),
+                    picture_rect.unwrap_or(picture_area),
+                    &self.shape_overlay_clips,
+                    self.transport.playhead_sec,
+                );
+            }
         });
 
         if self.preview.transport.playing {
@@ -2972,7 +3568,8 @@ mod tests {
         app.new_project_from_welcome();
 
         let file = app.project_file.expect("project file");
-        // Slideshow template: 1920x1080, 30s, 6 placeholder clips.
+        // Slideshow template: 1920x1080, 30s, 5 media placeholder clips
+        // (T724: 6 editable slots = 5 photos + 1 caption text slot).
         assert_eq!(
             (file.project.settings.width, file.project.settings.height),
             (1920, 1080)
@@ -2980,17 +3577,17 @@ mod tests {
         assert_eq!(file.project.timeline.duration, 30.0);
         let video = &file.project.timeline.tracks[0];
         assert_eq!(video.track_type, model::TrackType::Video);
-        assert_eq!(video.clips.len(), 6);
+        assert_eq!(video.clips.len(), 5);
         assert!(
             video
                 .clips
                 .iter()
                 .enumerate()
-                .all(|(index, clip)| clip.start_time == 5.0 * index as f64
-                    && clip.duration == 5.0)
+                .all(|(index, clip)| clip.start_time == 6.0 * index as f64
+                    && clip.duration == 6.0)
         );
         assert!(file.project.timeline.tracks[1].clips.is_empty());
-        assert_eq!(file.project.media_library.items.len(), 6);
+        assert_eq!(file.project.media_library.items.len(), 5);
         assert!(
             file.project
                 .media_library
@@ -2998,8 +3595,28 @@ mod tests {
                 .iter()
                 .all(|item| item.is_placeholder == Some(true))
         );
-        // rebuild_from_project mirrors the placeholder clips.
+        // T724: the sixth slot is a real caption text clip, not a
+        // sixth media placeholder.
+        let text_clips = file
+            .project
+            .text_clips
+            .as_deref()
+            .expect("caption text clip");
+        assert_eq!(text_clips.len(), 1);
+        assert_eq!(text_clips[0].text, "My Photo Album");
+        assert_eq!((text_clips[0].start_time, text_clips[0].duration), (2.0, 26.0));
+        assert_eq!(text_clips[0].track_id, video.id);
+        // rebuild_from_project mirrors the placeholder clips and also
+        // appends a timeline/clip_media mirror entry per text clip:
+        // 5 track clips + 1 text mirror = 6 timeline clips.
         assert_eq!(app.timeline_clips.len(), 6);
+        assert_eq!(app.clip_media.len(), 6);
+        assert_eq!(app.text_clips.len(), 1);
+        assert_eq!(app.text_clips[0].style.text, "My Photo Album");
+        assert_eq!(
+            (app.text_clips[0].start_time, app.text_clips[0].duration),
+            (2.0, 26.0)
+        );
     }
 
     #[test]
@@ -3166,6 +3783,40 @@ mod tests {
             .lock()
             .expect("export queue lock")
             .is_empty());
+    }
+
+    #[test]
+    fn blank_panel_fields_start_idle() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.keyframes_open);
+        assert!(app.keyframes_panel.is_empty());
+        assert!(!app.mixer_open);
+        assert!(app.mixer_state.tracks.is_empty());
+        assert!(app.mixer_bindings.is_empty());
+        assert!(!app.captions_open);
+        assert!(app.captions_panel.cues.is_empty());
+        assert!(!app.transcript_open);
+        assert!(app.transcript_panel.cues.is_empty());
+        assert!(!app.markers_open);
+        assert!(app.markers_panel.markers.is_empty());
+        assert!(!app.transitions_open);
+        assert!(app.transitions_state.is_empty());
+        assert!(!app.effects_open);
+        assert!(!app.color_open);
+        assert_eq!(app.effect_state, crate::effects::EffectState::default());
+        assert!(!app.ai_chat_open);
+        assert!(app.ai_chat_state.messages.is_empty());
+        assert!(!app.collab_open);
+        assert!(app.collab_state.participants.is_empty());
+        assert!(!app.collab_state.connected);
+        assert!(!app.share_open);
+        assert_eq!(app.share_state.link, None);
+        assert!(!app.render_cache_open);
+        assert_eq!(
+            app.render_cache_state.limit_bytes,
+            crate::render_cache_panel::DEFAULT_LIMIT_BYTES
+        );
+        assert!(app.shape_overlay_clips.is_empty());
     }
 
     #[test]
@@ -3370,9 +4021,34 @@ mod tests {
         }
 
         fn press(ctx: &egui::Context, app: &mut NativeEditorApp, event: Event) {
+            // A non-repeat press is a fresh tap, so prepend its release:
+            // egui tracks `keys_down` across frames and rewrites a press
+            // of an already-down key to `repeat = true`, which
+            // `handle_app_shortcuts` correctly ignores — without the
+            // release the second Z press below (Ctrl+Shift+Z redo) would
+            // be dropped as a held-key repeat and never reach `do_redo`.
+            // Mirrors the `transport` keyboard tests' `press` helper.
+            let mut events = Vec::new();
+            if let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = &event
+            {
+                events.push(Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: *modifiers,
+                });
+            }
+            events.push(event);
             let _ = ctx.run(
                 RawInput {
-                    events: vec![event],
+                    events,
                     ..Default::default()
                 },
                 |_| {},
