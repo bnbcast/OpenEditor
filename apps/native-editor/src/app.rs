@@ -1416,6 +1416,31 @@ pub(crate) fn browse_project_target(picked: Option<PathBuf>) -> BrowseOutcome {
     }
 }
 
+/// Supported media files directly inside `dir` (T2303, MIGRATION
+/// 1.9): the pure scan behind `import_media_folder`'s folder
+/// picker (`project_io::pick_folder`). Top level only (no
+/// recursion into subfolders), regular files only, filtered by
+/// the media pool's own `is_supported_media_path` extension rule
+/// (the same gate `MediaPool::add_paths` applies), sorted by path
+/// for a deterministic import order. An unreadable/missing
+/// directory yields an empty vec (the caller reports that as
+/// "no supported media files found"); per-entry read errors are
+/// skipped. No picker and no pool mutation here — both seams are
+/// unit-tested separately.
+#[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+pub(crate) fn media_files_in_folder(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && crate::media_pool::is_supported_media_path(path))
+        .collect();
+    files.sort();
+    files
+}
+
 /// Minimal constructible [`model::ProjectFile`] for a welcome-screen
 /// `NewProject` choice: schema `1.2.0`, one empty track per
 /// [`welcome::DefaultProjectState`] track (video + audio), 48 kHz stereo.
@@ -1782,6 +1807,229 @@ pub(crate) fn coach_visible_on_screen(screen: welcome::AppScreen) -> bool {
     matches!(screen, welcome::AppScreen::Editor)
 }
 
+/// Default media-pool width (T2296): mirrors `editor_ui`'s
+/// `SidePanel::left("media_pool_panel").default_width(260.0)`; used
+/// only to synthesize the pool rect when no persisted panel state
+/// has been stored yet (first/headless frame).
+const COACH_MEDIA_POOL_DEFAULT_WIDTH: f32 = 260.0;
+/// Default inspector width (T2296): mirrors
+/// `inspector::render_inspector_panel`'s
+/// `SidePanel::right("inspector_panel").default_width(280.0)`.
+const COACH_INSPECTOR_DEFAULT_WIDTH: f32 = 280.0;
+/// Default timeline height (T2296): mirrors `editor_ui`'s
+/// `TopBottomPanel::bottom("timeline_panel").default_height(220.0)`.
+const COACH_TIMELINE_DEFAULT_HEIGHT: f32 = 220.0;
+/// Inset (px) from a panel edge / screen edge for the coach card.
+const COACH_PANEL_INSET: f32 = 8.0;
+/// Top offset (px) below a side panel's top edge: places the card
+/// below the panel heading-row area instead of covering it.
+const COACH_PANEL_TOP_OFFSET: f32 = 48.0;
+
+/// Panel rects the coach tour can anchor to (T2296): the persisted
+/// editor panels behind the Welcome marks in
+/// `crate::onboarding::COACH_MARKS` (`media_pool_intro` ->
+/// `"media_pool_panel"`, `inspector_intro` -> `"inspector_panel"`,
+/// `timeline_intro` -> `"timeline_panel"`). `None` means no panel
+/// state was stored yet; [`coach_anchor_pos`] synthesizes a
+/// default-sized rect instead.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct CoachPanelRects {
+    pub(crate) media_pool: Option<egui::Rect>,
+    pub(crate) inspector: Option<egui::Rect>,
+    pub(crate) timeline: Option<egui::Rect>,
+}
+
+/// Load the persisted panel rects for [`coach_anchor_pos`] (T2296)
+/// via egui 0.29's `PanelState::load` (verified in the vendored
+/// egui 0.29.1 `containers/panel.rs`: `pub fn load(ctx, bar_id) ->
+/// Option<Self>` with a `pub rect`; not re-exported at the crate
+/// root, hence the full `containers::panel` path). The ids are the
+/// same string literals the panels are shown with
+/// (`SidePanel::left("media_pool_panel")` in `editor_ui`,
+/// `SidePanel::right("inspector_panel")` in
+/// `inspector::render_inspector_panel`,
+/// `TopBottomPanel::bottom("timeline_panel")` in `editor_ui`):
+/// a `&'static str` panel id becomes `Id::new(<literal>)`, exactly
+/// the `Id` loaded here, and the panels store their state under it
+/// on every frame — `editor_ui` runs before `coach_overlay_ui` in
+/// `update()`, so on the editor screen these normally load. `None`
+/// (first frame / headless mounts without `editor_ui`) falls back
+/// to default-sized synthesized rects in [`coach_anchor_pos`].
+pub(crate) fn coach_panel_rects(ctx: &egui::Context) -> CoachPanelRects {
+    let load = |id: &'static str| {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id))
+            .map(|state| state.rect)
+    };
+    CoachPanelRects {
+        media_pool: load("media_pool_panel"),
+        inspector: load("inspector_panel"),
+        timeline: load("timeline_panel"),
+    }
+}
+
+fn coach_finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Normalize a rect for placement math: non-finite coordinates fall
+/// back to `0.0` / the sanitized min, axes swapped so `min <= max`.
+fn coach_sanitized_rect(rect: egui::Rect) -> egui::Rect {
+    let x0 = coach_finite_or(rect.min.x, 0.0);
+    let y0 = coach_finite_or(rect.min.y, 0.0);
+    let x1 = coach_finite_or(rect.max.x, x0);
+    let y1 = coach_finite_or(rect.max.y, y0);
+    egui::Rect::from_min_max(
+        egui::Pos2::new(x0.min(x1), y0.min(y1)),
+        egui::Pos2::new(x0.max(x1), y0.max(y1)),
+    )
+}
+
+/// Loaded panel rect when usable (finite, non-empty), else the
+/// synthesized default-sized `fallback`.
+fn coach_panel_or_fallback(
+    loaded: Option<egui::Rect>,
+    fallback: egui::Rect,
+) -> egui::Rect {
+    match loaded {
+        Some(rect)
+            if rect.min.x.is_finite()
+                && rect.min.y.is_finite()
+                && rect.max.x.is_finite()
+                && rect.max.y.is_finite()
+                && rect.width() > 0.0
+                && rect.height() > 0.0 =>
+        {
+            coach_sanitized_rect(rect)
+        }
+        _ => coach_sanitized_rect(fallback),
+    }
+}
+
+fn coach_clamp_axis(desired: f32, low: f32, high: f32) -> f32 {
+    let desired = coach_finite_or(desired, low);
+    if high < low || desired < low {
+        low
+    } else if desired > high {
+        high
+    } else {
+        desired
+    }
+}
+
+/// Coach-card top-left for mark `mark_id` (T2296): anchored to the
+/// panel it describes instead of floating centred over the preview
+/// (screenshot evidence: "Media Pool — Step 1 of 6" covered the
+/// preview empty-state text while describing the left panel).
+/// Mark -> panel mapping (ids read from
+/// `crate::onboarding::COACH_MARKS`):
+///
+/// - `"media_pool_intro"` -> media-pool panel: card inside the
+///   panel at `x = panel.min.x + 8`, `y = panel.min.y + 48`
+///   (below the panel heading; the ~280px card extends past the
+///   260px-default pool into the preview, which is fine — it does
+///   not cover the pool heading or the preview centre).
+/// - `"inspector_intro"` -> inspector panel, mirrored:
+///   `x = panel.max.x - card_w - 8`, `y = panel.min.y + 48`.
+/// - `"timeline_intro"` -> timeline panel, above it:
+///   `x = panel.min.x + 8`, `y = panel.min.y - card_h - 8`
+///   (never covering timeline content).
+/// - `"preview_intro"` and every other mark (`"export_intro"`,
+///   `"export_cuts_only"`, `"templates_intro"`,
+///   `"keyboard_shortcuts_intro"`, unknown ids): centred on the
+///   screen, the pre-T2296 placement — preview is the centre pane,
+///   and the export/templates/shortcuts targets are menu items /
+///   on-demand windows with no persistent panel rect to load.
+///
+/// Missing/invalid loaded rects fall back to default-sized
+/// synthesized rects at the screen edges (see the `COACH_*_DEFAULT_*`
+/// consts). The result is clamped inside `screen` shrunk by
+/// [`COACH_PANEL_INSET`] per side (margin clamped to half the axis
+/// so a tiny screen pins to the inner min instead of inverting).
+/// Pure; no egui state is touched.
+pub(crate) fn coach_anchor_pos(
+    mark_id: &str,
+    panels: CoachPanelRects,
+    card_size: egui::Vec2,
+    screen: egui::Rect,
+) -> egui::Pos2 {
+    let screen = coach_sanitized_rect(screen);
+    let card_size = egui::vec2(
+        if card_size.x.is_finite() && card_size.x > 0.0 {
+            card_size.x
+        } else {
+            0.0
+        },
+        if card_size.y.is_finite() && card_size.y > 0.0 {
+            card_size.y
+        } else {
+            0.0
+        },
+    );
+    let media_pool = coach_panel_or_fallback(
+        panels.media_pool,
+        egui::Rect::from_min_size(
+            screen.min,
+            egui::vec2(COACH_MEDIA_POOL_DEFAULT_WIDTH, screen.height()),
+        ),
+    );
+    let inspector = coach_panel_or_fallback(
+        panels.inspector,
+        egui::Rect::from_min_size(
+            egui::Pos2::new(
+                screen.max.x - COACH_INSPECTOR_DEFAULT_WIDTH,
+                screen.min.y,
+            ),
+            egui::vec2(COACH_INSPECTOR_DEFAULT_WIDTH, screen.height()),
+        ),
+    );
+    let timeline = coach_panel_or_fallback(
+        panels.timeline,
+        egui::Rect::from_min_size(
+            egui::Pos2::new(
+                screen.min.x,
+                screen.max.y - COACH_TIMELINE_DEFAULT_HEIGHT,
+            ),
+            egui::vec2(screen.width(), COACH_TIMELINE_DEFAULT_HEIGHT),
+        ),
+    );
+    let desired = match mark_id {
+        "media_pool_intro" => egui::Pos2::new(
+            media_pool.min.x + COACH_PANEL_INSET,
+            media_pool.min.y + COACH_PANEL_TOP_OFFSET,
+        ),
+        "inspector_intro" => egui::Pos2::new(
+            inspector.max.x - card_size.x - COACH_PANEL_INSET,
+            inspector.min.y + COACH_PANEL_TOP_OFFSET,
+        ),
+        "timeline_intro" => egui::Pos2::new(
+            timeline.min.x + COACH_PANEL_INSET,
+            timeline.min.y - card_size.y - COACH_PANEL_INSET,
+        ),
+        _ => egui::Pos2::new(
+            (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
+            (screen.min.y + screen.max.y) * 0.5 - card_size.y * 0.5,
+        ),
+    };
+    let margin_x = COACH_PANEL_INSET.min(screen.width() * 0.5);
+    let margin_y = COACH_PANEL_INSET.min(screen.height() * 0.5);
+    egui::Pos2::new(
+        coach_clamp_axis(
+            desired.x,
+            screen.min.x + margin_x,
+            screen.max.x - margin_x - card_size.x,
+        ),
+        coach_clamp_axis(
+            desired.y,
+            screen.min.y + margin_y,
+            screen.max.y - margin_y - card_size.y,
+        ),
+    )
+}
+
 /// Max media-pool thumbnail grabs in flight at once (T2043): the
 /// spawn phase of `poll_thumbnails` tops up to this many worker
 /// threads, then drains their results on later frames.
@@ -1931,6 +2179,55 @@ pub(crate) fn preview_source_stale(
     }
 }
 
+/// Preview grab quality (T2302, T2291 quality seam): the header
+/// dropdown's rendition for the pane's frame grabs. Applied app-side
+/// at load time only — `load_preview_for_selection` /
+/// `preview_source_target` pass [`scaled_dims`] of `composition_dims`
+/// into the loaded `PreviewSource`, so no `preview.rs` change is
+/// needed: a `PreviewSource`'s dims are the exact size the grab asks
+/// ffmpeg for (`scale=<w>:<h>`, see `preview.rs`) and the size the
+/// decode pump builds its config from, so scaling them at load
+/// genuinely reduces grab/pump frames (Full = today's behaviour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PreviewQuality {
+    #[default]
+    Full,
+    Half,
+    Quarter,
+}
+
+impl PreviewQuality {
+    /// Header dropdown label for this quality.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            PreviewQuality::Full => "Full",
+            PreviewQuality::Half => "Half",
+            PreviewQuality::Quarter => "Quarter",
+        }
+    }
+}
+
+/// Linear scale each quality grabs at (T2302): Full `1.0`, Half
+/// `0.5`, Quarter `0.25`. Pure.
+pub(crate) fn preview_quality_scale(quality: PreviewQuality) -> f32 {
+    match quality {
+        PreviewQuality::Full => 1.0,
+        PreviewQuality::Half => 0.5,
+        PreviewQuality::Quarter => 0.25,
+    }
+}
+
+/// `composition_dims` scaled by `quality` (T2302): each dimension is
+/// multiplied by [`preview_quality_scale`], rounded to the nearest
+/// pixel, and floored at `2` px (`max(2)` per dim) so a Quarter grab
+/// of a tiny composition still requests a grabbable size instead of
+/// collapsing to `0`/`1`. Pure.
+pub(crate) fn scaled_dims(width: u32, height: u32, quality: PreviewQuality) -> (u32, u32) {
+    let scale = preview_quality_scale(quality);
+    let scaled = |dim: u32| ((dim as f32 * scale).round() as u32).max(2);
+    (scaled(width), scaled(height))
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -1971,6 +2268,20 @@ pub struct NativeEditorApp {
     /// the fitted picture in `central_preview_ui` when on. Paint-only;
     /// blank seed is off, so existing layout is unchanged until toggled.
     pub preview_guides: bool,
+    /// Preview grab quality (T2302): the header dropdown's selection,
+    /// applied at load time via [`scaled_dims`] in
+    /// `load_preview_for_selection` and `preview_source_target`.
+    /// Blank seed is `Full` (today's unscaled grabs). Not persisted.
+    preview_quality: PreviewQuality,
+    /// Quality the pane's current source was loaded at (T2302):
+    /// stamped by the Program loader and by every Source
+    /// `load_source`, and compared against `preview_quality` in the
+    /// loader's early-return — the loader's pre-T2302 key was the
+    /// path alone, so a quality (dims) change with the same clip
+    /// selected would never have reloaded the pane without this
+    /// stamp. Blank seed is `Full`, matching `preview_quality`.
+    /// Not persisted.
+    preview_loaded_quality: PreviewQuality,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -2298,8 +2609,17 @@ pub struct NativeEditorApp {
     /// (markers has no `take_changed`); seeded in `rebuild_from_project`.
     markers_last_snapshot: Vec<crate::markers::MarkerView>,
     /// Transitions panel state (T757): per-cut transitions for the
-    /// selected clip's track, in memory only (not persisted).
+    /// selected clip's track. T2303 (MIGRATION 3.6.4): seeded from the
+    /// typed tracks in `rebuild_from_project` (first track) and on
+    /// panel-track change in `transitions_window`
+    /// (`transitions_track` below); panel edits write back to the
+    /// typed track via `write_back_transition_edits_if_changed`.
     transitions_state: crate::transitions::TransitionsState,
+    /// Mirror-track index `transitions_state` was last seeded from
+    /// (T2303): `transitions_window` reseeds when the panel's derived
+    /// track changes, so one track's cuts are never shown or written
+    /// onto another. `None` = not seeded yet for any track.
+    transitions_track: Option<usize>,
     transitions_open: bool,
     /// Shared effects/color state (T757): the effects sliders and the
     /// color preset grids edit the same `EffectState`. T2098: seeded
@@ -2454,6 +2774,10 @@ impl NativeEditorApp {
             // guides off — construction stays behaviour-neutral.
             preview_tab: PreviewTab::Program,
             preview_guides: false,
+            // T2302: blank seed is Full quality, loaded at Full — no
+            // spurious reload of an empty pane at construction.
+            preview_quality: PreviewQuality::Full,
+            preview_loaded_quality: PreviewQuality::Full,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -2558,6 +2882,7 @@ impl NativeEditorApp {
             markers_open: false,
             markers_last_snapshot: Vec::new(),
             transitions_state: crate::transitions::TransitionsState::default(),
+            transitions_track: None,
             transitions_open: false,
             effect_state: crate::effects::EffectState::default(),
             speed_state: crate::speed::SpeedState::default(),
@@ -3415,6 +3740,31 @@ impl NativeEditorApp {
                         .clicked()
                     {
                         self.open_export_dialog();
+                    }
+                    // T2303 (MIGRATION 1.9): import every supported
+                    // media file in a picked folder into the pool
+                    // (`project_io::pick_folder` + top-level scan);
+                    // Android disables it like Open above (no rfd
+                    // backend), desktop calls the blocking picker.
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if ui
+                            .button(self.i18n.t("Import Media Folder…", &[]))
+                            .clicked()
+                        {
+                            self.import_media_folder();
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!(
+                                "{} (unavailable on Android)",
+                                self.i18n.t("Import Media Folder…", &[])
+                            )),
+                        )
+                        .on_hover_text("File picker not available on Android yet");
                     }
                     // T1263 §B4: real cloud upload lives in the Share
                     // window (picker there); this item only opens it.
@@ -4948,6 +5298,69 @@ impl NativeEditorApp {
         }
     }
 
+    /// Import-media-folder dialog (T2303, MIGRATION 1.9): the
+    /// native folder picker (`project_io::pick_folder`), seeded
+    /// from `settings.last_open_dir` like the welcome Browse and
+    /// captions import pickers. A picked folder is scanned by
+    /// [`media_files_in_folder`] (top-level supported media only)
+    /// and imported through the pool's own
+    /// `add_paths` + `request_probes` — the same downstream path
+    /// as the panel's pick-files import and OS drops, duplicates
+    /// and unsupported types skipped by the pool. A cancel leaves
+    /// state untouched; an empty scan says so honestly. Android
+    /// keeps the stub status line (`pick_folder` has no rfd
+    /// backend there; the menu item is disabled, this is the
+    /// belt-and-braces path).
+    #[cfg_attr(target_os = "android", allow(dead_code))] // picker stub there
+    fn import_media_folder(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let picked = crate::project_io::pick_folder(
+                "Import media folder",
+                self.settings
+                    .last_open_dir
+                    .as_deref()
+                    .map(std::path::Path::new),
+            );
+            let Some(dir) = picked else {
+                return;
+            };
+            let files = media_files_in_folder(&dir);
+            if files.is_empty() {
+                self.status_line = format!(
+                    "No supported media files found in {}",
+                    dir.display()
+                );
+                return;
+            }
+            let added = self.media_pool.add_paths(files);
+            self.media_pool.request_probes();
+            if added.is_empty() {
+                self.status_line = format!(
+                    "No new media imported from {} \
+                     (only video/audio/image files are imported, and duplicates are skipped).",
+                    dir.display()
+                );
+            } else {
+                let names: Vec<String> = added
+                    .iter()
+                    .filter_map(|id| self.media_pool.get(*id))
+                    .map(|item| item.name.clone())
+                    .collect();
+                self.status_line = format!(
+                    "Imported {} media file(s) from {}: {}",
+                    added.len(),
+                    dir.display(),
+                    names.join(", ")
+                );
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.status_line = "File picker not available on Android yet".to_string();
+        }
+    }
+
     /// Export… dialog (T2250): the native save picker for the
     /// combo-chosen `captions_export_format` (filter + default name
     /// follow the format), seeded from `settings.last_open_dir`
@@ -5467,9 +5880,15 @@ impl NativeEditorApp {
     /// Transitions panel (T757): toggled window hosting
     /// `render_transitions_panel`. The cut count is derived from the
     /// mirror clips on the selected clip's track (else the first
-    /// clip's track): clips on that track minus one. State is
-    /// in-memory only (persisting via `to_models` onto the typed
-    /// tracks is TODO).
+    /// clip's track): clips on that track minus one.
+    ///
+    /// T2303 (MIGRATION 3.6.4): panel state is seeded from the typed
+    /// track's stored pair transitions — in `rebuild_from_project`
+    /// (first track) and here whenever the derived panel track
+    /// changes (`transitions_track`) — and edits write back to the
+    /// typed track after the render via
+    /// `write_back_transition_edits_if_changed` (the T2228
+    /// snapshot-compare pattern; the render returns `()`).
     fn transitions_window(&mut self, ctx: &egui::Context) {
         if !self.transitions_open {
             return;
@@ -5488,6 +5907,29 @@ impl NativeEditorApp {
             })
             .unwrap_or(0)
             .saturating_sub(1);
+        // T2303: reseed when the panel's track changed since the
+        // state was last seeded, so stored kinds/durations show
+        // (instead of materialized defaults) and edits land on the
+        // track they were made against. Mirror-only mode (or a
+        // track index the typed timeline does not have) reseeds to
+        // the empty default. Runs before the snapshot below, so the
+        // reseed itself never counts as an edit.
+        if self.transitions_track != track {
+            let seeded = track
+                .and_then(|track_idx| {
+                    self.project_file
+                        .as_ref()
+                        .and_then(|f| f.project.timeline.tracks.get(track_idx))
+                })
+                .map(|typed_track| {
+                    crate::transitions::seed_transitions_state_from_track_cuts(
+                        &crate::transitions::transition_cuts_from_track(typed_track),
+                    )
+                })
+                .unwrap_or_default();
+            self.transitions_state = seeded;
+            self.transitions_track = track;
+        }
         // T1371/T1694: label the panel with the current track before
         // rendering. Prefer the typed track's real name when a
         // project is open (the same `tracks.get(clip.track)` lookup
@@ -5501,6 +5943,10 @@ impl NativeEditorApp {
                 .unwrap_or_else(|| timeline::default_track_name(track_idx))
         });
         self.transitions_state.track_name = track_name;
+        // T2303: snapshot the seeded cuts before the render mutates
+        // them in place (the render returns `()`, no changed signal);
+        // the write-back helper diffs after the render.
+        let cuts_before = self.transitions_state.cuts.clone();
         let mut open = self.transitions_open;
         egui::Window::new(self.i18n.t("Transitions", &[]))
             .id(egui::Id::new("openeditor.transitions"))
@@ -5513,6 +5959,80 @@ impl NativeEditorApp {
                 );
             });
         self.transitions_open = open;
+        // T2303: persist any edit made during the render above.
+        self.write_back_transition_edits_if_changed(&cuts_before, track);
+    }
+
+    /// Transitions-panel write-back (T2303, MIGRATION 3.6.4):
+    /// snapshot-compare `transitions_state.cuts` against the
+    /// pre-render clone from `transitions_window`. The render fn
+    /// (`render_transitions_panel`, transitions.rs) returns `()` and
+    /// the state has no changed flag — kind/duration edits mutate
+    /// the cuts map in place — so, like `transcript_window` (T2228),
+    /// the diff IS the signal. Returns `true` when at least one
+    /// edited cut was applied to the typed track.
+    ///
+    /// Changed-cut selection: an index counts as edited when its
+    /// post-render entry differs from the pre-render entry, EXCEPT
+    /// pure materialization — the render's `sync_cut_count` inserts
+    /// a default (`crossfade`, 1s) for every cut with none stored,
+    /// and merely opening the panel must neither write those
+    /// defaults onto the model nor dirty the project. (Explicitly
+    /// re-picking the default crossfade on a previously unset cut
+    /// is therefore also not written; every other kind/duration
+    /// edit is.) Edits apply via the lib's upsert
+    /// `apply_transition_cuts_to_track` on the typed track at
+    /// `track` (the same mirror→typed index mapping the panel
+    /// label uses), preserving unknown-kind/edge entries and
+    /// existing ids/params. The panel has no remove-cut UI, so
+    /// upsert-only is complete for its edits; stale pair entries
+    /// for since-deleted clips are left untouched (they no longer
+    /// match any consecutive pair). Apply precedes `mark_dirty()`
+    /// (the §0.2 ordering); with no typed project open the edit is
+    /// consumed with an honest status line and no dirty (§0.4),
+    /// mirroring `captions_window`.
+    fn write_back_transition_edits_if_changed(
+        &mut self,
+        before: &std::collections::BTreeMap<usize, crate::transitions::CutTransition>,
+        track: Option<usize>,
+    ) -> bool {
+        let changed: Vec<(usize, crate::transitions::TransitionKind, f64)> = self
+            .transitions_state
+            .cuts
+            .iter()
+            .filter_map(|(&index, cut)| match before.get(index) {
+                Some(previous) if previous == cut => None,
+                // Pure materialization by the render's
+                // `sync_cut_count` (see doc): not an edit.
+                None if *cut == crate::transitions::CutTransition::default() => None,
+                _ => Some((index, cut.kind, cut.duration_sec)),
+            })
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        let has_project = self.project_file.is_some();
+        let applied = {
+            match self.project_file.as_mut().and_then(|f| {
+                track.and_then(|track_idx| f.project.timeline.tracks.get_mut(track_idx))
+            }) {
+                Some(typed_track) => crate::transitions::apply_transition_cuts_to_track(
+                    typed_track,
+                    &changed,
+                ),
+                None => 0,
+            }
+        };
+        if applied > 0 {
+            self.mark_dirty();
+            true
+        } else if !has_project {
+            self.status_line =
+                "Transition edits cannot be saved: no typed project open".to_string();
+            false
+        } else {
+            false
+        }
     }
 
     /// Effects panel (T757): toggled window hosting
@@ -8598,10 +9118,12 @@ impl NativeEditorApp {
     /// seen on `Next` would shrink the recomputed unseen list under
     /// the index — while `Finish`/`Dismiss` record the current mark
     /// seen ([`crate::onboarding::OnboardingState::mark_seen`]) and
-    /// end the tour. The anchor is `None` (centred per T1746)
-    /// because panel rects are untracked app-side; resolving
-    /// `CoachMark::target` labels to anchor rects is a documented
-    /// follow-up limitation.
+    /// end the tour. T2296: the card is anchored to the panel the
+    /// mark describes via [`coach_anchor_pos`] over the persisted
+    /// panel rects from [`coach_panel_rects`] (media pool /
+    /// inspector inside their panels, timeline card above its
+    /// panel; preview and menu/window marks stay centred) instead
+    /// of always floating centred over the preview.
     ///
     /// T2200 live-GUI fixes: (a) the tour is gated to the editor
     /// screen via [`coach_visible_on_screen`] — it previously
@@ -8616,8 +9138,8 @@ impl NativeEditorApp {
     /// window move/resize widgets competing in that layer — in the
     /// live app the window form's buttons never fired (clicks on
     /// the centred card changed nothing, same-session panel
-    /// buttons worked). Centre placement and the
-    /// [`coach_action_advance`] state machine are unchanged.
+    /// buttons worked). The [`coach_action_advance`] state machine
+    /// is unchanged by T2296 (placement only).
     fn coach_overlay_ui(&mut self, ctx: &egui::Context) {
         if !coach_visible_on_screen(self.screen) {
             return;
@@ -8650,18 +9172,21 @@ impl NativeEditorApp {
         let total = marks.len();
         // T2200: render the card app-side in a foreground Area
         // (same content/progress/primary-button semantics as
-        // `crate::onboarding::render_coach_mark_overlay`, centred
-        // placement kept) so the buttons sit in the topmost
-        // interactable layer — see the fn doc above.
+        // `crate::onboarding::render_coach_mark_overlay`) so the
+        // buttons sit in the topmost interactable layer — see the
+        // fn doc above. T2296: placement anchored per mark below.
         let primary_is_finish = total > 0 && active + 1 >= total;
         let screen = ctx.screen_rect();
         let size = egui::vec2(
             crate::onboarding::COACH_TOOLTIP_WIDTH,
             crate::onboarding::COACH_TOOLTIP_ESTIMATED_HEIGHT,
         );
-        let mut pos = screen.center() - size * 0.5;
-        pos.x = pos.x.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
-        pos.y = pos.y.clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
+        // T2296: anchor the card to the panel the mark describes
+        // (loaded persisted panel rects; default-sized fallback on
+        // the first/headless frame) instead of always centring it
+        // over the preview; preview/export/menu marks stay centred
+        // inside `coach_anchor_pos`.
+        let pos = coach_anchor_pos(mark_id, coach_panel_rects(ctx), size, screen);
         let style = ctx.style();
         let mut action = crate::onboarding::CoachOverlayAction::None;
         egui::Area::new(egui::Id::new("openeditor.coach-mark"))
@@ -8724,13 +9249,36 @@ impl NativeEditorApp {
         let mut action = welcome::WelcomeAction::None;
         let mut create_with_form_spec = false;
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(egui::RichText::new("New project details").size(18.0).strong());
-            ui.add_space(8.0);
-            let _ = welcome::render_new_project_form(ui, &mut self.new_project_spec);
-            if ui.button("Create new project").clicked() {
-                create_with_form_spec = true;
-            }
+            // T2299: centre the form in a fixed-width column so it
+            // lines up with the centred welcome content below
+            // instead of hugging the panel's left edge. The outer
+            // scope is `vertical_centered` (top-down, horizontally
+            // centred widgets): egui 0.29's `horizontal_centered`
+            // instead allocates the full remaining height and
+            // centres on the cross (vertical) axis, which would
+            // leave a 420-wide child at the left edge.
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(420.0, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("New project details")
+                                .size(18.0)
+                                .strong(),
+                        );
+                        ui.add_space(8.0);
+                        let _ =
+                            welcome::render_new_project_form(ui, &mut self.new_project_spec);
+                        if ui.button("Create new project").clicked() {
+                            create_with_form_spec = true;
+                        }
+                    },
+                );
+            });
             ui.add_space(16.0);
+            ui.separator();
             action = welcome::show_welcome(ui, &mut self.welcome);
             // T2269: `status_line`'s persistent channel on Welcome
             // (the editor bottom status bar does not exist here):
@@ -9045,6 +9593,7 @@ impl NativeEditorApp {
         self.mixer_state = crate::mixer::MixerState::default();
         self.mixer_bindings.clear();
         self.transitions_state = crate::transitions::TransitionsState::default();
+        self.transitions_track = None;
         self.keyframes_panel = crate::keyframes::KeyframesPanelState::default();
         self.effect_state = crate::effects::EffectState::default();
         // T2244: the speed panel state resets with the effects state
@@ -9191,6 +9740,27 @@ impl NativeEditorApp {
             // T1248 §2: snapshot the seeded vec so merely opening the
             // panel (or a selection click) never counts as a change.
             self.markers_last_snapshot = self.markers_panel.markers.clone();
+            // T2303 (MIGRATION 3.6.4): seed the transitions panel
+            // from the first typed track's stored pair transitions
+            // (`transition_cuts_from_track` inverse of the panel
+            // write-back); `transitions_window` reseeds when the
+            // panel track changes. Seeding alone never dirties.
+            self.transitions_state = f
+                .project
+                .timeline
+                .tracks
+                .first()
+                .map(|first_track| {
+                    crate::transitions::seed_transitions_state_from_track_cuts(
+                        &crate::transitions::transition_cuts_from_track(first_track),
+                    )
+                })
+                .unwrap_or_default();
+            self.transitions_track = if f.project.timeline.tracks.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
             let (mut mixer_state, mixer_bindings) =
                 crate::mixer::mixer_state_and_bindings_from_tracks(&f.project.timeline.tracks);
             mixer_state.sync_master_from_timeline(&f.project.timeline);
@@ -9568,23 +10138,42 @@ impl NativeEditorApp {
         ) {
             return;
         }
-        if self.preview.source().map(|s| s.path.clone()) == Some(path.clone()) {
+        // T2302 early-return key is (path, scaled dims, loaded
+        // quality) — NOT path alone as pre-T2302: the old key would
+        // have kept a stale Full-size grab alive after the header
+        // Quality dropdown changed, since the scaled dims only take
+        // effect inside `set_source` below. A mismatch on any part
+        // (new clip, resized composition, changed quality) reloads
+        // the pane source at the new size — `set_source` ->
+        // `load_source` drops the old texture/grab and stops the old
+        // pump; the pump's wanted config then carries the new dims.
+        let (composition_w, composition_h) = self.composition_dims();
+        let (w, h) = scaled_dims(composition_w, composition_h, self.preview_quality);
+        if self.preview_loaded_quality == self.preview_quality
+            && self
+                .preview
+                .source()
+                .is_some_and(|s| s.path == path && s.width == w && s.height == h)
+        {
             return;
         }
-        let (w, h) = self.composition_dims();
         self.preview.transport.duration_sec = self.transport.duration_sec;
         self.preview.transport.frame_rate = self.transport.frame_rate();
         self.preview.set_source(path, w, h);
+        self.preview_loaded_quality = self.preview_quality;
     }
 
     /// Source-monitor target for the selected timeline clip (T2291):
     /// its `clip_media` path/kind (the pool tracks no selection state —
     /// `media_pool::MediaPool::remove_items` docs — so the selected
     /// timeline clip is the only honest "selected media" the app has),
-    /// grab dimensions from `composition_dims` (the same rendition
+    /// grab dimensions from `composition_dims` scaled by the header
+    /// Quality (`scaled_dims`, T2302 — the same rendition
     /// `load_preview_for_selection` loads, so Program and Source show
     /// identical pixels and only the playhead/transport ownership
-    /// differs), duration from the pool item matched by path
+    /// differs; the scaled dims also mean `preview_source_stale`
+    /// detects a quality change here and reloads), duration from the
+    /// pool item matched by path
     /// (`preview_source_duration_sec`, clip-span fallback), frame rate
     /// from that pool item when usable else the canonical transport's.
     /// `None` when nothing is selected or the selected clip is not a
@@ -9612,7 +10201,8 @@ impl NativeEditorApp {
             .get(idx)
             .map(|clip| clip.duration_sec as f64)
             .unwrap_or(0.0);
-        let (width, height) = self.composition_dims();
+        let (composition_w, composition_h) = self.composition_dims();
+        let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
         Some(crate::preview::PreviewSource {
             path,
             width,
@@ -10657,6 +11247,20 @@ impl NativeEditorApp {
             };
             if kind == inspector::ClipKind::Text {
                 if let Some(tid) = meta.as_ref().and_then(|m| m.text_id.as_deref()) {
+                    // T2311: font_family has no mirror counterpart
+                    // (`text_clip::TextClipStyle` carries no family —
+                    // T2304), so seed it raw from the model text clip
+                    // (`project.text_clips`, resolved by the same
+                    // `text_id`); the view's `sanitize` trims /
+                    // blanks-to-default (`Inter`) on render.
+                    if let Some(model_tc) = self
+                        .project_file
+                        .as_ref()
+                        .and_then(|f| f.project.text_clips.as_ref())
+                        .and_then(|clips| clips.iter().find(|c| c.id == tid))
+                    {
+                        props.font_family = model_tc.style.font_family.clone();
+                    }
                     if let Some(tc) = self.text_clips.iter().find(|c| c.id == tid) {
                         // T1261 T3: seed the remaining text props
                         // (previously text-only seed left font/align/bg
@@ -10757,6 +11361,33 @@ impl NativeEditorApp {
                             &track_id_for_apply,
                         );
                     }
+                }
+                // T2311: font_family sync-back. The mirror style has
+                // no family field (T2304), so — unlike `font_size`
+                // above, which writes the mirror and reaches the
+                // model through the apply — this targets the model
+                // text clip directly, change-gated exactly like
+                // `font_size` (sanitize the view value, compare
+                // against the stored value, write + dirty only on a
+                // difference). It runs AFTER the apply above:
+                // `apply_text_clips_to_project` preserves (matched)
+                // or defaults (appended) the stored family, so
+                // writing last guarantees the picked family wins,
+                // and a font-family-only edit still persists (and
+                // dirties) when no mirror field changed.
+                let font_family = inspector::sanitize_font_family(&props.font_family);
+                if let Some(model_tc) = self
+                    .project_file
+                    .as_mut()
+                    .and_then(|f| f.project.text_clips.as_mut())
+                    .and_then(|clips| clips.iter_mut().find(|c| c.id == tid))
+                {
+                    if model_tc.style.font_family != font_family {
+                        model_tc.style.font_family = font_family;
+                        changed = true;
+                    }
+                }
+                if changed {
                     self.mark_dirty();
                 }
             }
@@ -11388,14 +12019,32 @@ impl NativeEditorApp {
         // rendered later this frame. `selectable_label` paints the
         // active (visible/open) state. Editor-only by construction:
         // this fn runs only on the Editor screen, never on Welcome.
+        // T2309: widened 44 -> 60px and labels 10 -> 9px (T2295
+        // noted "Inspector"/"Transcript" overflowed slightly at
+        // 44px). Honest width estimate: egui's default
+        // Proportional font (Ubuntu-Light advances, vendored
+        // epaint_default_fonts) measures "Transcript" ~40px at
+        // 9px (~45px at 10px) and "Inspector" ~38px; with
+        // SelectableLabel's 2x4px button padding the widest
+        // label is ~48px, inside the 60-8px padding budget.
+        // Vendored egui 0.29.1 panel.rs: SidePanel::new defaults
+        // width_range to 96..INF, but default_width() lowers
+        // width_range.min via at_most(default), so 44px did
+        // render at 44; however show_inside_dyn starts from any
+        // stored PanelState rect and only clamp_to_range()s it,
+        // so min_width(52)/max_width(64) after default_width(60)
+        // bound a stale stored width to 52..=64 around the 60px
+        // default (fresh panels render exactly 60px).
         egui::SidePanel::left("rail")
-            .default_width(44.0)
+            .default_width(60.0)
+            .min_width(52.0)
+            .max_width(64.0)
             .resizable(false)
             .show(ctx, |ui| {
                 if ui
                     .selectable_label(
                         self.pool_open,
-                        egui::RichText::new("Pool").size(10.0),
+                        egui::RichText::new("Pool").size(9.0),
                     )
                     .on_hover_text("Media Pool — show/hide the docked panel")
                     .clicked()
@@ -11405,7 +12054,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.inspector_open,
-                        egui::RichText::new("Inspector").size(10.0),
+                        egui::RichText::new("Inspector").size(9.0),
                     )
                     .on_hover_text("Inspector — show/hide the docked panel")
                     .clicked()
@@ -11415,7 +12064,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.captions_open,
-                        egui::RichText::new("Captions").size(10.0),
+                        egui::RichText::new("Captions").size(9.0),
                     )
                     .on_hover_text("Captions — show/hide the Captions window")
                     .clicked()
@@ -11425,7 +12074,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.transcript_open,
-                        egui::RichText::new("Transcript").size(10.0),
+                        egui::RichText::new("Transcript").size(9.0),
                     )
                     .on_hover_text("Transcript — show/hide the Transcript window")
                     .clicked()
@@ -11435,7 +12084,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.mixer_open,
-                        egui::RichText::new("Mixer").size(10.0),
+                        egui::RichText::new("Mixer").size(9.0),
                     )
                     .on_hover_text("Mixer — show/hide the Mixer window")
                     .clicked()
@@ -11445,7 +12094,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.effects_open,
-                        egui::RichText::new("Effects").size(10.0),
+                        egui::RichText::new("Effects").size(9.0),
                     )
                     .on_hover_text("Effects — show/hide the Effects window")
                     .clicked()
@@ -11455,7 +12104,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.color_open,
-                        egui::RichText::new("Color").size(10.0),
+                        egui::RichText::new("Color").size(9.0),
                     )
                     .on_hover_text("Color — show/hide the Color window")
                     .clicked()
@@ -11465,7 +12114,7 @@ impl NativeEditorApp {
                 if ui
                     .selectable_label(
                         self.speed_open,
-                        egui::RichText::new("Speed").size(10.0),
+                        egui::RichText::new("Speed").size(9.0),
                     )
                     .on_hover_text("Speed — show/hide the Speed window")
                     .clicked()
@@ -12145,6 +12794,11 @@ impl NativeEditorApp {
             if let Some(want) = source_target.clone() {
                 if preview_source_stale(self.preview.source(), &want) {
                     self.preview.load_source(want);
+                    // T2302: `want` was built at the current quality
+                    // (`scaled_dims` in `preview_source_target`), so
+                    // the loaded-quality stamp follows it — a later
+                    // Program loader call must not reload-at-same-size.
+                    self.preview_loaded_quality = self.preview_quality;
                 }
             }
         } else {
@@ -12164,12 +12818,17 @@ impl NativeEditorApp {
             // accounts for the row. Source is enabled iff a visual
             // timeline clip with a media path is selected
             // (`preview_source_target`); there is no Multicam tab (no
-            // native multicam backend) and no zoom/quality control
-            // (`PreviewPane` has no zoom state — it always fits — and
-            // its grab/pump size is fixed at load time to
-            // `composition_dims`; both need `preview.rs` seams, see
-            // the T2291 report — painting dead controls is not done).
+            // native multicam backend) and no zoom control
+            // (`PreviewPane` has no zoom state — it always fits).
+            // T2302 adds the Quality dropdown after Guides: unlike
+            // zoom it needs no `preview.rs` seam, because the pane's
+            // grab/pump size is exactly the loaded `PreviewSource`
+            // dims, fixed at load time app-side (`scaled_dims` in
+            // the loader / Source target) — a quality change is
+            // applied by reloading the selected clip at the new size
+            // below, in this same frame before `preview.ui`.
             let mut clicked_tab: Option<PreviewTab> = None;
+            let quality_before = self.preview_quality;
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(self.preview_tab == PreviewTab::Program, "Program")
@@ -12189,6 +12848,21 @@ impl NativeEditorApp {
                         .on_hover_text("Select a video or image clip to view its source");
                 }
                 ui.checkbox(&mut self.preview_guides, "Guides");
+                egui::ComboBox::from_label("Quality")
+                    .selected_text(self.preview_quality.label())
+                    .show_ui(ui, |ui| {
+                        for quality in [
+                            PreviewQuality::Full,
+                            PreviewQuality::Half,
+                            PreviewQuality::Quarter,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.preview_quality,
+                                quality,
+                                quality.label(),
+                            );
+                        }
+                    });
             });
             let new_tab = preview_tab_after(self.preview_tab, clicked_tab, source_enabled);
             if new_tab != self.preview_tab {
@@ -12197,7 +12871,39 @@ impl NativeEditorApp {
                     self.transport.pause();
                     if let Some(want) = source_target.clone() {
                         self.preview.load_source(want);
+                        // T2302: stamp alongside the stale-branch load
+                        // above (`want` carries the current quality).
+                        self.preview_loaded_quality = self.preview_quality;
                     }
+                }
+            }
+            // T2302 quality-change reload, same frame, before the
+            // pane paints below. Program goes through the loader —
+            // its (path, dims, loaded-quality) key now misses on the
+            // new quality, so it reloads the selected clip at the
+            // scaled size and re-stamps `preview_loaded_quality`
+            // (the waveform spawn dedupes by path). Source reloads
+            // its freshly-built target directly (the stale check at
+            // the top already ran this frame with the pre-change
+            // quality, when `source_target` was computed); the next
+            // frame's stale check then sees matching scaled dims.
+            // No selected visual clip: nothing to reload — the next
+            // loader call stamps the new quality when one loads.
+            if self.preview_quality != quality_before {
+                if self.preview_tab == PreviewTab::Source {
+                    if let Some(want) = self.preview_source_target() {
+                        self.preview.load_source(want);
+                        self.preview_loaded_quality = self.preview_quality;
+                    }
+                } else if let Some(idx) = self.selected_clip {
+                    self.load_preview_for_selection(idx);
+                    // The loader's `set_source` reset the pane
+                    // playhead to 0 (`load_source`) and the Program
+                    // bridge copy at the top already ran this frame —
+                    // restore the canonical playhead so this frame
+                    // grabs the timeline frame, not t=0 (the next
+                    // frame's bridge copy would correct it anyway).
+                    self.preview.transport.playhead_sec = mirrored_playhead;
                 }
             }
             let avail = ui.available_size();
@@ -12360,22 +13066,35 @@ impl NativeEditorApp {
                     self.preview.transport.playhead_sec, self.preview.transport.duration_sec,
                 ));
             } else {
-                ui.label(format!(
-                    "{} | {:.2}s / {:.2}s | rate {:.1}x{}",
-                    if self.transport.playing {
-                        "Playing"
-                    } else {
-                        "Paused"
-                    },
-                    self.transport.playhead_sec,
-                    self.transport.duration_sec,
-                    self.transport.rate,
-                    if self.transport.loop_enabled {
-                        " | loop"
-                    } else {
-                        ""
-                    },
-                ));
+                // T2306 mount of `transport::render_loop_status_row`
+                // (T1213, previously defined but never called): the
+                // canonical loop toggle + range/progress/clear row,
+                // on the same horizontal row as this Program status
+                // label, so it adds width rather than a new row (the
+                // `preview_h` reserve above is computed before this
+                // point, so a separate row could push content out of
+                // the panel). Program-only like the label itself: in
+                // Source the pane transport is pane-owned and the
+                // canonical transport is paused (see above).
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{} | {:.2}s / {:.2}s | rate {:.1}x{}",
+                        if self.transport.playing {
+                            "Playing"
+                        } else {
+                            "Paused"
+                        },
+                        self.transport.playhead_sec,
+                        self.transport.duration_sec,
+                        self.transport.rate,
+                        if self.transport.loop_enabled {
+                            " | loop"
+                        } else {
+                            ""
+                        },
+                    ));
+                    transport::render_loop_status_row(ui, &mut self.transport);
+                });
             }
 
             // Text overlay over the fitted picture rect (T3/T6): mirror
@@ -13194,6 +13913,38 @@ mod tests {
     }
 
     #[test]
+    fn media_files_in_folder_scans_top_level_supported_only() {
+        // T2303 (MIGRATION 1.9): the pure scan behind
+        // `import_media_folder` — top-level supported media files
+        // only (no recursion, no unsupported/extensionless files),
+        // sorted by path; a missing directory scans empty.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2303-folder-scan-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("nested")).expect("temp dir");
+        for name in ["b.mp4", "a.wav", "notes.txt", "noext"] {
+            std::fs::write(dir.join(name), b"x").expect("fixture file");
+        }
+        std::fs::write(dir.join("nested").join("inner.mp4"), b"x")
+            .expect("nested fixture file");
+
+        assert_eq!(
+            media_files_in_folder(&dir),
+            vec![dir.join("a.wav"), dir.join("b.mp4")]
+        );
+        assert!(
+            media_files_in_folder(&dir.join("does-not-exist")).is_empty(),
+            "missing directory scans empty, never panics"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_project_from_welcome_applies_template() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state =
@@ -13678,6 +14429,131 @@ mod tests {
         assert_eq!(app.inspector_seeded_for, None);
         assert!(app.inspector_props.is_none());
         assert_eq!(app.selected_clip, None);
+    }
+
+    /// Blank app rebuilt from a typed project with one model text
+    /// clip (`text-insp`: family `Lora`, 32px, text `Hello`) — T2311
+    /// fixture, mirroring `app_with_inspector_model_clip` (T1817)
+    /// for the text path: `rebuild_from_project` seeds both the
+    /// native mirror (`text_clips`, font size) and the
+    /// timeline/clip_media rows from `project.text_clips` (family).
+    fn app_with_text_inspector_clip() -> NativeEditorApp {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        let mut style = text_clip::TextClipStyle::new("Hello");
+        style.font_size_px = 32.0;
+        let native = text_clip::TextClip::new("text-insp", 0.0, 4.0, style);
+        let mut model_clip = native.to_model(&track_id);
+        model_clip.style.font_family = "Lora".to_string();
+        file.project.text_clips = Some(vec![model_clip]);
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        app
+    }
+
+    /// Model `(font_family, font_size)` of the T2311 fixture clip.
+    fn text_inspector_model_font(app: &NativeEditorApp) -> (String, f64) {
+        let model_clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .text_clips
+            .as_ref()
+            .expect("model text clips")[0];
+        assert_eq!(model_clip.id, "text-insp");
+        (model_clip.style.font_family.clone(), model_clip.style.font_size)
+    }
+
+    #[test]
+    fn inspector_text_seed_includes_model_font_family() {
+        // T2311: seeding overlays the mirror text fields (content /
+        // font_size, as before) and now also seeds `font_family`
+        // from the model text clip — seeding alone never dirties
+        // and never writes the model.
+        let mut app = app_with_text_inspector_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        let props = app.inspector_props.as_ref().expect("seeded view");
+        assert_eq!(props.kind, inspector::ClipKind::Text);
+        assert_eq!(props.text_content, "Hello");
+        assert_eq!(props.font_size, 32.0);
+        assert_eq!(props.font_family, "Lora");
+        assert!(!app.dirty, "seeding alone must not dirty");
+        assert_eq!(text_inspector_model_font(&app).0, "Lora");
+    }
+
+    #[test]
+    fn inspector_text_font_family_edit_persists_to_model() {
+        // T2311: a picker edit writes the model text clip directly
+        // (the mirror style has no family field), change-gated like
+        // `font_size`; a combined font-size + family edit lands
+        // both (mirror apply first, family write after it, so the
+        // apply's family preservation cannot clobber the pick);
+        // a blank pick sanitizes to the model default (`Inter`).
+        let mut app = app_with_text_inspector_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        // Font-family-only edit: no mirror field changes, yet the
+        // model write lands and the project dirties.
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .font_family = "Roboto".to_string();
+        app.reconcile_inspector();
+        assert!(app.dirty, "font-family-only edit must mark dirty");
+        assert_eq!(text_inspector_model_font(&app), ("Roboto".to_string(), 32.0));
+        // Combined edit: font_size reaches the model through the
+        // mirror apply, font_family directly afterwards.
+        app.dirty = false;
+        {
+            let props = app.inspector_props.as_mut().expect("seeded view");
+            props.font_size = 40.0;
+            props.font_family = "Montserrat".to_string();
+        }
+        app.reconcile_inspector();
+        assert!(app.dirty, "combined text edit must mark dirty");
+        assert_eq!(
+            text_inspector_model_font(&app),
+            ("Montserrat".to_string(), 40.0)
+        );
+        assert_eq!(app.text_clips[0].style.font_size_px, 40.0);
+        // Blank pick sanitizes to the default family.
+        app.dirty = false;
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .font_family = "   ".to_string();
+        app.reconcile_inspector();
+        assert!(app.dirty, "sanitized family change must mark dirty");
+        assert_eq!(text_inspector_model_font(&app).0, "Inter");
+        // In sync now: a further reconcile writes nothing.
+        app.dirty = false;
+        app.reconcile_inspector();
+        assert!(!app.dirty, "synced font family must not re-dirty");
+        assert_eq!(text_inspector_model_font(&app).0, "Inter");
+    }
+
+    #[test]
+    fn inspector_text_font_family_unchanged_stays_clean() {
+        // T2311: an untouched (or whitespace-only-different, i.e.
+        // sanitized-equal) family writes nothing and never dirties
+        // — the `font_size` change gate mirrored for the model.
+        let mut app = app_with_text_inspector_clip();
+        app.selected_clip = Some(0);
+        app.reconcile_inspector();
+        assert!(!app.dirty, "seeding alone must not dirty");
+        app.reconcile_inspector();
+        assert!(!app.dirty, "unchanged font family must not dirty");
+        app.inspector_props
+            .as_mut()
+            .expect("seeded view")
+            .font_family = "  Lora ".to_string();
+        app.reconcile_inspector();
+        assert!(!app.dirty, "sanitized-equal font family must not dirty");
+        assert_eq!(text_inspector_model_font(&app).0, "Lora");
     }
 
     /// Blank app rebuilt from a typed project with three track clips
@@ -16581,6 +17457,156 @@ mod tests {
     }
 
     #[test]
+    fn transitions_writeback_persists_edits_and_skips_materialized_defaults() {
+        // T2303 (MIGRATION 3.6.4): a panel edit (here simulated by
+        // direct state mutation through the same state ops the
+        // render drives) writes back to the typed track — kind +
+        // duration upserted, project dirtied — while the render's
+        // `sync_cut_count` materialization of a default crossfade
+        // for an unset cut is NOT written and does not dirty on its
+        // own. A second call with no diff is a no-op.
+        fn clip_with_id(id: &str) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips = vec![
+            clip_with_id("a"),
+            clip_with_id("b"),
+            clip_with_id("c"),
+        ];
+        // Stored pair transition at cut 0 (wipe, 0.75s).
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+        );
+        app.project_file = Some(file);
+        // Seed exactly as rebuild/window seeding does.
+        let seeded = {
+            let f = app.project_file.as_ref().expect("typed project");
+            crate::transitions::seed_transitions_state_from_track_cuts(
+                &crate::transitions::transition_cuts_from_track(
+                    &f.project.timeline.tracks[0],
+                ),
+            )
+        };
+        assert_eq!(
+            seeded.get(0),
+            Some(crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+            ))
+        );
+        app.transitions_state = seeded;
+        app.transitions_track = Some(0);
+
+        // Open-panel simulation: snapshot, render materializes the
+        // cut-1 default (`sync_cut_count(2)`), user edits cut 0.
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.sync_cut_count(2);
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+            ),
+        );
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "model write-back must dirty");
+        let cuts = crate::transitions::transition_cuts_from_track(
+            &app.project_file.as_ref().expect("typed").project.timeline.tracks[0],
+        );
+        assert_eq!(
+            cuts,
+            vec![(0, crate::transitions::TransitionKind::Zoom, 0.5)],
+            "edited cut upserted; materialized cut-1 default not written"
+        );
+
+        // No diff (materialization already in the snapshot): no-op,
+        // no re-dirty.
+        app.dirty = false;
+        let before2 = app.transitions_state.cuts.clone();
+        assert!(!app.write_back_transition_edits_if_changed(&before2, Some(0)));
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn transitions_writeback_without_project_is_honest_noop() {
+        // T2303: mirror-only mode — an edit with no typed project is
+        // consumed with the honest status line, never dirtied; pure
+        // default materialization stays silent either way.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.project_file.is_none(), "blank app is mirror-only");
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Wipe,
+                0.5,
+            ),
+        );
+        assert!(!app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(!app.dirty);
+        assert_eq!(
+            app.status_line,
+            "Transition edits cannot be saved: no typed project open"
+        );
+
+        // Materialized default alone: no status, no dirty.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.status_line = "keep me".to_string();
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state
+            .set_cut(0, crate::transitions::CutTransition::default());
+        assert!(!app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(!app.dirty);
+        assert_eq!(app.status_line, "keep me");
+    }
+
+    #[test]
+    fn rebuild_seeds_transitions_state_from_first_track() {
+        // T2303: rebuild seeds the panel from the first typed
+        // track's stored pair transitions and records the seeded
+        // track; seeding alone never dirties.
+        fn clip_with_id(id: &str) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips =
+            vec![clip_with_id("a"), clip_with_id("b")];
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+        );
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.transitions_track, Some(0));
+        assert_eq!(
+            app.transitions_state.get(0),
+            Some(crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+            ))
+        );
+        assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
     fn transcript_edit_before_captions_apply_patches_pending_words() {
         // T2228 (T2207 audit #1 pending-words case): a transcript edit
         // landing after `poll_transcribe` retained the measured words
@@ -17410,6 +18436,98 @@ mod tests {
         let mut nudged = want.clone();
         nudged.duration_sec = 12.5 + 5e-7;
         assert!(!preview_source_stale(Some(&nudged), &want));
+    }
+
+    #[test]
+    fn preview_quality_scale_and_scaled_dims_table() {
+        // T2302: blank seed is Full for both the live selection and
+        // the loaded-quality stamp (no reload of an empty pane).
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.preview_quality, PreviewQuality::Full);
+        assert_eq!(app.preview_loaded_quality, PreviewQuality::Full);
+        assert_eq!(PreviewQuality::default(), PreviewQuality::Full);
+        assert_eq!(PreviewQuality::Full.label(), "Full");
+        assert_eq!(PreviewQuality::Half.label(), "Half");
+        assert_eq!(PreviewQuality::Quarter.label(), "Quarter");
+
+        assert_eq!(preview_quality_scale(PreviewQuality::Full), 1.0);
+        assert_eq!(preview_quality_scale(PreviewQuality::Half), 0.5);
+        assert_eq!(preview_quality_scale(PreviewQuality::Quarter), 0.25);
+
+        // Canonical compositions at every quality.
+        assert_eq!(scaled_dims(1920, 1080, PreviewQuality::Full), (1920, 1080));
+        assert_eq!(scaled_dims(1920, 1080, PreviewQuality::Half), (960, 540));
+        assert_eq!(
+            scaled_dims(1920, 1080, PreviewQuality::Quarter),
+            (480, 270)
+        );
+        assert_eq!(scaled_dims(640, 360, PreviewQuality::Half), (320, 180));
+        // Odd dims round to the nearest pixel (959.5 -> 960, 539.5 -> 540).
+        assert_eq!(scaled_dims(1919, 1079, PreviewQuality::Half), (960, 540));
+        // `max(2)` per dim: tiny/zero dims never collapse below 2px.
+        assert_eq!(scaled_dims(3, 5, PreviewQuality::Quarter), (2, 2));
+        assert_eq!(scaled_dims(4, 4, PreviewQuality::Quarter), (2, 2));
+        assert_eq!(scaled_dims(1, 0, PreviewQuality::Full), (2, 2));
+    }
+
+    #[test]
+    fn preview_quality_loader_reloads_on_quality_and_dims_change() {
+        // T2302 loader evidence, headless: the pre-T2302 early-return
+        // key was the path alone, so neither a quality change nor a
+        // dims change with the same clip selected would reload. The
+        // (path, scaled dims, loaded-quality) key reloads in both
+        // cases and re-stamps `preview_loaded_quality`; the Source
+        // target carries the same scaled dims.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(PathBuf::from("clip.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        // Pre-seed the waveform dedupe (`spawn_waveform` returns when
+        // `waveform_for` matches and peaks/rx exist) so the loader's
+        // waveform call never spawns a decode for the fake path.
+        app.waveform_for = Some(PathBuf::from("clip.mov"));
+        app.waveform_peaks = vec![0.0];
+
+        let source_dims = |app: &NativeEditorApp| {
+            app.preview.source().map(|s| (s.width, s.height))
+        };
+
+        // Full load at the composition size (blank = 1920x1080).
+        app.load_preview_for_selection(0);
+        assert_eq!(source_dims(&app), Some((1920, 1080)));
+        assert_eq!(app.preview_loaded_quality, PreviewQuality::Full);
+
+        // Dims mismatch alone (tampered source, same path+quality)
+        // reloads back to the wanted scaled size.
+        app.preview
+            .set_source(PathBuf::from("clip.mov"), 999, 999);
+        assert_eq!(source_dims(&app), Some((999, 999)));
+        app.load_preview_for_selection(0);
+        assert_eq!(source_dims(&app), Some((1920, 1080)));
+
+        // Quality change with the same clip selected reloads smaller
+        // and re-stamps — the case the path-only key missed.
+        app.preview_quality = PreviewQuality::Half;
+        app.load_preview_for_selection(0);
+        assert_eq!(source_dims(&app), Some((960, 540)));
+        assert_eq!(app.preview_loaded_quality, PreviewQuality::Half);
+
+        app.preview_quality = PreviewQuality::Quarter;
+        app.load_preview_for_selection(0);
+        assert_eq!(source_dims(&app), Some((480, 270)));
+        assert_eq!(app.preview_loaded_quality, PreviewQuality::Quarter);
+
+        // Source target is scaled by the same helper/quality.
+        let target = app
+            .preview_source_target()
+            .expect("selected visual clip yields a Source target");
+        assert_eq!(target.path, PathBuf::from("clip.mov"));
+        assert_eq!((target.width, target.height), (480, 270));
     }
 
     #[test]
@@ -20366,6 +21484,51 @@ mod tests {
     }
 
     #[test]
+    fn loop_row_mount_renders_in_central_preview_without_mutating() {
+        // T2306 mount smoke (the scopes headless pattern above):
+        // `central_preview_ui` (Program) now hosts
+        // `transport::render_loop_status_row` next to the canonical
+        // status label. A click-free headless frame must come through
+        // state-neutral in both branches of the row — loop off (toggle
+        // tooltip only) and loop on with a marked range (label +
+        // progress + clear painted); the click paths themselves are
+        // covered by `transport.rs`'s `toggle_loop` /
+        // `clear_loop_range` tests.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.transport.set_duration(60.0);
+        let ctx = egui::Context::default();
+        let run_frame = |app: &mut NativeEditorApp, ctx: &egui::Context| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.central_preview_ui(ctx),
+            );
+        };
+        run_frame(&mut app, &ctx);
+        assert!(!app.transport.loop_enabled, "rendering must not toggle loop");
+        assert_eq!(app.transport.loop_range_display(), None);
+
+        assert!(app.transport.set_loop_in(12.0));
+        assert!(app.transport.set_loop_out(34.5));
+        assert!(app.transport.toggle_loop());
+        app.transport.seek_clamped(20.0);
+        run_frame(&mut app, &ctx);
+        assert!(app.transport.loop_enabled, "rendering must not toggle loop");
+        assert_eq!(app.transport.loop_in_sec, Some(12.0));
+        assert_eq!(app.transport.loop_out_sec, Some(34.5));
+        assert!(app.transport.loop_range_display().is_some());
+        assert_eq!(
+            app.transport.loop_status_label(),
+            "Loop 00:12.0–00:34.5"
+        );
+    }
+
+    #[test]
     fn coach_action_advance_table() {
         // T1968 pure tour state machine: Next mid-tour advances, Next
         // on the last mark ends the tour, Finish/Dismiss always end
@@ -20471,6 +21634,155 @@ mod tests {
         // may render on the editor screen only — never on Welcome.
         assert!(!coach_visible_on_screen(crate::welcome::AppScreen::Welcome));
         assert!(coach_visible_on_screen(crate::welcome::AppScreen::Editor));
+    }
+
+    #[test]
+    fn coach_anchor_pos_table() {
+        // T2296 pure placement: each mark anchors to the panel it
+        // describes (media pool/inspector inside the panel below
+        // its heading, timeline card above its panel) and the
+        // preview/export/menu marks stay centred. Loaded rects are
+        // used verbatim (the pool below is resized to 300px wide,
+        // not the 260px default). Card size is the overlay's
+        // COACH_TOOLTIP_WIDTH x COACH_TOOLTIP_ESTIMATED_HEIGHT.
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            egui::Rect::from_min_max(egui::Pos2::new(x0, y0), egui::Pos2::new(x1, y1))
+        };
+        let screen = rect(0.0, 0.0, 1280.0, 800.0);
+        let card = egui::vec2(
+            crate::onboarding::COACH_TOOLTIP_WIDTH,
+            crate::onboarding::COACH_TOOLTIP_ESTIMATED_HEIGHT,
+        );
+        assert_eq!(card, egui::vec2(280.0, 176.0));
+        let panels = CoachPanelRects {
+            media_pool: Some(rect(0.0, 30.0, 300.0, 580.0)),
+            inspector: Some(rect(1000.0, 30.0, 1280.0, 580.0)),
+            timeline: Some(rect(0.0, 580.0, 1280.0, 800.0)),
+        };
+        for (mark, expected) in [
+            // media pool: panel.min + (8, 48)
+            ("media_pool_intro", egui::Pos2::new(8.0, 78.0)),
+            // inspector: right edge inset 8 -> 1280-280-8, top + 48
+            ("inspector_intro", egui::Pos2::new(992.0, 78.0)),
+            // timeline: above panel -> 580-176-8
+            ("timeline_intro", egui::Pos2::new(8.0, 396.0)),
+            // everything else: centred (1280/2-140, 800/2-88)
+            ("preview_intro", egui::Pos2::new(500.0, 312.0)),
+            ("export_intro", egui::Pos2::new(500.0, 312.0)),
+            ("export_cuts_only", egui::Pos2::new(500.0, 312.0)),
+            ("templates_intro", egui::Pos2::new(500.0, 312.0)),
+            ("keyboard_shortcuts_intro", egui::Pos2::new(500.0, 312.0)),
+            ("not_a_coach_mark", egui::Pos2::new(500.0, 312.0)),
+        ] {
+            assert_eq!(
+                coach_anchor_pos(mark, panels, card, screen),
+                expected,
+                "mark={mark}"
+            );
+        }
+        // No loaded panel state (first/headless frame): synthesized
+        // defaults — pool 260 wide at the left edge, inspector
+        // 280 wide at the right edge, timeline 220 tall at the
+        // bottom — on a 1000x600 screen.
+        let screen = rect(0.0, 0.0, 1000.0, 600.0);
+        let none = CoachPanelRects::default();
+        for (mark, expected) in [
+            ("media_pool_intro", egui::Pos2::new(8.0, 48.0)),
+            ("inspector_intro", egui::Pos2::new(712.0, 48.0)),
+            // timeline top = 600-220=380 -> 380-176-8
+            ("timeline_intro", egui::Pos2::new(8.0, 196.0)),
+            ("preview_intro", egui::Pos2::new(360.0, 212.0)),
+        ] {
+            assert_eq!(
+                coach_anchor_pos(mark, none, card, screen),
+                expected,
+                "fallback mark={mark}"
+            );
+        }
+        // Degenerate/non-finite loaded rects fall back the same way.
+        let invalid = CoachPanelRects {
+            media_pool: Some(egui::Rect::from_min_size(
+                egui::Pos2::new(f32::NAN, 0.0),
+                egui::vec2(0.0, 0.0),
+            )),
+            inspector: Some(rect(500.0, 0.0, 500.0, 100.0)),
+            timeline: Some(rect(0.0, 700.0, 1280.0, 600.0)),
+        };
+        let screen = rect(0.0, 0.0, 1280.0, 800.0);
+        assert_eq!(
+            coach_anchor_pos("media_pool_intro", invalid, card, screen),
+            egui::Pos2::new(8.0, 48.0),
+            "non-finite pool rect -> fallback"
+        );
+        assert_eq!(
+            coach_anchor_pos("inspector_intro", invalid, card, screen),
+            egui::Pos2::new(992.0, 48.0),
+            "zero-width inspector rect -> fallback"
+        );
+        assert_eq!(
+            coach_anchor_pos("timeline_intro", invalid, card, screen),
+            egui::Pos2::new(8.0, 396.0),
+            "inverted timeline rect -> fallback (top = 800-220)"
+        );
+        // Non-zero screen origin: anchors follow the screen/panel
+        // mins, and the centre is the rect centre.
+        let screen = rect(100.0, 50.0, 1100.0, 650.0);
+        for (mark, expected) in [
+            ("media_pool_intro", egui::Pos2::new(108.0, 98.0)),
+            ("inspector_intro", egui::Pos2::new(812.0, 98.0)),
+            ("timeline_intro", egui::Pos2::new(108.0, 246.0)),
+            ("preview_intro", egui::Pos2::new(460.0, 262.0)),
+        ] {
+            assert_eq!(
+                coach_anchor_pos(mark, none, card, screen),
+                expected,
+                "offset-screen mark={mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn coach_anchor_pos_clamps_inside_screen() {
+        // T2296 clamp: a panel hugging a screen edge, a card
+        // taller than the space above the timeline, and an
+        // oversized card all pin inside the screen inset by 8px
+        // instead of overflowing.
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            egui::Rect::from_min_max(egui::Pos2::new(x0, y0), egui::Pos2::new(x1, y1))
+        };
+        let card = egui::vec2(280.0, 176.0);
+        // 300x200 screen: x clamps to 300-8-280=12, y to 200-8-176=16.
+        let screen = rect(0.0, 0.0, 300.0, 200.0);
+        let panels = CoachPanelRects {
+            media_pool: Some(rect(200.0, 150.0, 300.0, 200.0)),
+            inspector: Some(rect(0.0, 0.0, 300.0, 200.0)),
+            timeline: Some(rect(0.0, 0.0, 300.0, 200.0)),
+        };
+        assert_eq!(
+            coach_anchor_pos("media_pool_intro", panels, card, screen),
+            egui::Pos2::new(12.0, 16.0),
+            "pool at bottom-right clamps inside"
+        );
+        assert_eq!(
+            coach_anchor_pos("inspector_intro", panels, card, screen),
+            egui::Pos2::new(12.0, 16.0),
+            "inspector card clamps inside"
+        );
+        assert_eq!(
+            coach_anchor_pos("timeline_intro", panels, card, screen),
+            egui::Pos2::new(8.0, 8.0),
+            "no room above the timeline -> pins to the inset min"
+        );
+        // Card larger than the screen on both axes pins top-left.
+        let screen = rect(0.0, 0.0, 800.0, 600.0);
+        let huge = egui::vec2(2000.0, 2000.0);
+        for mark in ["media_pool_intro", "preview_intro", "timeline_intro"] {
+            assert_eq!(
+                coach_anchor_pos(mark, CoachPanelRects::default(), huge, screen),
+                egui::Pos2::new(8.0, 8.0),
+                "oversized card mark={mark}"
+            );
+        }
     }
 
     #[test]

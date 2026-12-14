@@ -226,16 +226,26 @@ pub const MAX_LEGACY_STRENGTH: f64 = 100.0;
 /// Default legacy web stabilization `strength` (`50`, i.e.
 /// [`DEFAULT_SMOOTHNESS`] × 100).
 pub const DEFAULT_LEGACY_STRENGTH: f64 = 50.0;
-/// Honest availability note shown in the stabilization section: the native
-/// build has no stabilization analysis yet, so toggling or adjusting the
-/// settings below stores view state only and runs no processing.
-pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in native build yet";
-/// Honest Phase-0 stub notice shown under the stabilization controls
-/// (see [`stabilization_stub_notice`]): the controls themselves are
-/// preview/view state only — this section applies, analyses, and
-/// saves nothing (persistence is the adapter write-back, T2057).
+/// Honest availability note shown in the stabilization section:
+/// stabilization is applied at export (T2305: the export prepare
+/// stage runs vidstabdetect + vidstabtransform for enabled clips),
+/// so toggling or adjusting the settings below stores view/model
+/// state and runs no processing in the inspector itself; export
+/// requires ffmpeg vidstab filters and fails at the stabilize stage
+/// if they are unavailable. The const name is retained from when
+/// stabilization analysis was unavailable in the native build.
+pub const STABILIZATION_UNAVAILABLE_NOTE: &str =
+    "Stabilization applies at export (vidstab detect + transform) — requires ffmpeg vidstab filters; if unavailable, export fails at the stabilize stage";
+/// Honest preview caveat shown under the stabilization controls
+/// (see [`stabilization_stub_notice`]): preview does not apply
+/// stabilization live — export does (see
+/// [`STABILIZATION_UNAVAILABLE_NOTE`]). The controls themselves are
+/// view state only in this section — it applies and analyses
+/// nothing and saves nothing (persistence is the adapter
+/// write-back, T2057). The const name is retained from the Phase-0
+/// stub notice.
 pub const STABILIZATION_STUB_NOTICE: &str =
-    "Preview only — stabilization is not applied or saved yet";
+    "Preview doesn't apply stabilization — export does";
 /// Honest availability note shown in the audio section: `model::Clip` has
 /// no per-clip muted field (see [`ClipPropsView::muted`]), so editing
 /// mute below stores view state only — it is not saved to the clip
@@ -538,14 +548,16 @@ pub fn clamp_smoothness(value: f32) -> f32 {
     }
 }
 
-/// Honest Phase-0 stub notice for the stabilization section (exact
+/// Honest preview caveat for the stabilization section (exact
 /// wording: [`STABILIZATION_STUB_NOTICE`]).
 ///
-/// Shown as a small muted label under the stabilization controls: the
-/// native controls mutate view state only in Phase 0 — this section
-/// itself runs no analysis or rendering and writes no model value;
-/// persisting an edit is the caller's `apply_to_model_clip` write-back
-/// (see [`StabilizationState`]).
+/// Shown as a small muted label under the stabilization controls:
+/// preview doesn't apply stabilization — export does (see
+/// [`STABILIZATION_UNAVAILABLE_NOTE`]). This section itself runs no
+/// analysis or rendering and writes no model value; persisting an
+/// edit is the caller's `apply_to_model_clip` write-back (see
+/// [`StabilizationState`]). The fn/const names are retained from
+/// the Phase-0 stub notice.
 pub fn stabilization_stub_notice() -> &'static str {
     STABILIZATION_STUB_NOTICE
 }
@@ -965,11 +977,12 @@ impl From<model::TrackType> for ClipKind {
 
 /// Stabilization settings for a clip, as shown in the inspector.
 ///
-/// View state only: the native build has no stabilization analysis yet
-/// (see [`STABILIZATION_UNAVAILABLE_NOTE`] and
-/// [`stabilization_stub_notice`]), so mutating this struct runs
-/// no analysis or rendering processing. `model::Clip::stabilization` is
-/// still an untyped `Option<Value>` ("not yet ported" in `model.rs`).
+/// View state: mutating this struct runs no analysis or rendering
+/// processing itself — stabilization is applied at export when
+/// enabled, not in preview (see [`STABILIZATION_UNAVAILABLE_NOTE`]
+/// and [`stabilization_stub_notice`]). `model::Clip::stabilization`
+/// is still an untyped `Option<Value>` ("not yet ported" in
+/// `model.rs`).
 ///
 /// Phase-0 note (updated by T1421, read-wired by T2048, write-wired
 /// by T2057): the [`ClipPropsView`] adapters are wired both ways —
@@ -991,7 +1004,8 @@ impl From<model::TrackType> for ClipKind {
 /// [`changed_fields`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StabilizationState {
-    /// Whether stabilization is enabled (preference only; no analysis runs).
+    /// Whether stabilization is enabled (persisted via write-back;
+    /// applied at export, not in preview or this inspector).
     pub enabled: bool,
     /// Smoothing amount, clamped to `0..=1` by [`sanitize`](Self::sanitize).
     pub smoothness: f32,
@@ -2009,8 +2023,9 @@ impl ClipPropsView {
     /// unknown keys (`cropMode`, `warp`/`warpAnalysis`, ...) survive
     /// untouched — including across a disable, which still writes
     /// `{"enabled": false, "strength": …}` rather than clearing the
-    /// field. No analysis runs (see
-    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). Both `changed_fields`
+    /// field. This adapter itself runs no analysis — stabilization is
+    /// applied at export (see [`STABILIZATION_UNAVAILABLE_NOTE`]).
+    /// Both `changed_fields`
     /// lists report `stabilization_enabled` /
     /// `stabilization_smoothness` when those view fields differ from
     /// the model-derived (or baseline) state, so a
@@ -3271,14 +3286,18 @@ pub fn render_inspector_section_isolated(
 ///
 /// Shows the `enabled` toggle and the `smoothness` slider (in `0..=1`,
 /// displayed as a percentage, inert while disabled) bound to
-/// `stabilization`, which is sanitized first. This is honest placeholder
-/// state only: the native build has no stabilization analysis yet, so the
-/// section always shows [`STABILIZATION_UNAVAILABLE_NOTE`] and, under the
-/// controls, the small muted [`stabilization_stub_notice`] label, and
-/// editing the controls runs no analysis or processing — there is
-/// deliberately no "Analyse" button, progress, or applied-result
-/// affordance here. Nothing here (the render section itself) is read
-/// from or written to `model::Clip::stabilization`; this section does
+/// `stabilization`, which is sanitized first. This section itself
+/// runs no analysis or processing: editing the controls mutates view
+/// state only (persistence is the `apply_to_model_clip` write-back),
+/// preview doesn't apply stabilization — export does when enabled
+/// (vidstab detect + transform; see
+/// [`STABILIZATION_UNAVAILABLE_NOTE`]). The section always shows
+/// that note and, under the controls, the small muted
+/// [`stabilization_stub_notice`] label — there is deliberately no
+/// "Analyse" button, progress, or applied-result affordance here,
+/// since analysis happens at export, not interactively. Nothing here
+/// (the render section itself) is read from or written to
+/// `model::Clip::stabilization`; this section does
 /// not call the bridge — seeding happens in `from_model_clip*` via
 /// [`stabilization_from_model`] (T2048) and persistence goes through
 /// `apply_to_model_clip`'s [`stabilization_to_model`] write-back
@@ -3304,9 +3323,11 @@ pub fn render_stabilization_section(
 /// Stabilization controls without the section heading (factored out
 /// of [`render_stabilization_section`] for the T1819 isolated wiring
 /// in [`render_inspector`], whose helper supplies the heading):
-/// the `enabled` toggle, the `smoothness` slider, and the stub /
-/// unavailable notes. Sanitizes first (idempotent, so the extra
-/// sanitize in `render_stabilization_section` above is harmless).
+/// the `enabled` toggle, the `smoothness` slider, and the
+/// preview/export notes (see [`stabilization_stub_notice`] /
+/// [`STABILIZATION_UNAVAILABLE_NOTE`]). Sanitizes first (idempotent,
+/// so the extra sanitize in `render_stabilization_section` above is
+/// harmless).
 fn show_stabilization_controls(
     ui: &mut egui::Ui,
     stabilization: &mut StabilizationState,
@@ -3839,8 +3860,8 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 ui.add_space(8.0);
             }
 
-            // Stabilization (video clips only; placeholder state — no
-            // analysis runs in the native build yet, see the section).
+            // Stabilization (video clips only; view state here —
+            // preview doesn't apply it; export does, see the section).
             // Routed through the panic-isolating helper (T1819, proof
             // wiring): the helper supplies the usual "Stabilization"
             // collapsing heading, so the body is the heading-less
@@ -4685,30 +4706,31 @@ mod tests {
 
     #[test]
     fn stabilization_unavailable_note_is_honest() {
-        // Exact wording shown by the render section: no analysis is
-        // claimed or faked in the native build.
+        // Exact wording shown by the render section: stabilization is
+        // applied at export via vidstab, and export fails at the
+        // stabilize stage if ffmpeg vidstab filters are unavailable.
         assert_eq!(
             STABILIZATION_UNAVAILABLE_NOTE,
-            "Analysis not available in native build yet"
+            "Stabilization applies at export (vidstab detect + transform) — requires ffmpeg vidstab filters; if unavailable, export fails at the stabilize stage"
         );
     }
 
     #[test]
     fn stabilization_stub_notice_is_honest() {
         // Exact wording of the small muted label under the stabilization
-        // controls: preview/view state only in Phase 0 — the native
-        // build neither applies nor saves stabilization.
+        // controls: preview doesn't apply stabilization — export does.
         assert_eq!(
             stabilization_stub_notice(),
-            "Preview only — stabilization is not applied or saved yet"
+            "Preview doesn't apply stabilization — export does"
         );
         assert_eq!(STABILIZATION_STUB_NOTICE, stabilization_stub_notice());
     }
 
     #[test]
     fn stabilization_panel_smoke_renders_without_moving_state() {
-        // Headless render of the stabilization section (with the stub
-        // notice under the controls) — logic smoke only: no interaction
+        // Headless render of the stabilization section (with the
+        // preview/export notes under the controls) — logic smoke
+        // only: no interaction
         // is simulated, and rendering alone must not move any value.
         let mut state = StabilizationState {
             enabled: true,
