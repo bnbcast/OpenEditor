@@ -20,6 +20,9 @@ pub mod autosave;
 pub mod captions;
 pub mod collab;
 pub mod collab_ops;
+/// Pure multicam ops on clip metadata values + plain structs (seam
+/// spec T2414 §3.2 steps 1-4; no `model` dependency yet).
+pub mod multicam;
 pub mod color;
 pub mod crash;
 pub mod crop;

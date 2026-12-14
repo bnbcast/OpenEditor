@@ -1255,6 +1255,62 @@ pub struct Keyframe {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Where a pair transition's window sits on its cut:
+/// `CommonTransitionParams.alignment` from `types/effects.ts`
+/// (`"start" | "center" | "end"`, kept in `Transition.params` —
+/// there is no top-level alignment field on the web `Transition`,
+/// see [`Transition::alignment`]). Closed union: unknown wire
+/// strings fail to deserialize (no `#[serde(other)]` catch-all);
+/// callers reading `params` map absent/unknown values to
+/// [`Self::Center`] instead, mirroring the web engine's else-branch.
+///
+/// Window per alignment, for a cut at `cut` and duration `D`
+/// (`TransitionEngine.getTransitionWindow` in
+/// `packages/core/src/video/transition-engine.ts`): `Start` is
+/// `[cut, cut + D]`, `Center` is `[cut - D / 2, cut + D / 2]`, and
+/// `End` is `[cut - D, cut]`. `Center` is the default everywhere
+/// in web code (an absent `params.alignment` behaves as center).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransitionAlignment {
+    /// `"start"` — window after the cut: `[cut, cut + D]`.
+    Start,
+    /// `"center"` — window centred on the cut (the default).
+    #[default]
+    Center,
+    /// `"end"` — window before the cut: `[cut - D, cut]`.
+    End,
+}
+
+impl TransitionAlignment {
+    /// Every alignment, in web radio order (`start`, `center`, `end`).
+    pub const ALL: &'static [TransitionAlignment; 3] = &[Self::Start, Self::Center, Self::End];
+
+    /// The exact web wire string: `"start"`, `"center"` or `"end"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+        }
+    }
+
+    /// Alias for [`Self::as_str`]: the core wire string.
+    pub fn wire_str(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Parse a web wire string back into an alignment (exact,
+    /// case-sensitive; anything else is `None`).
+    pub fn from_wire_str(wire: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|alignment| alignment.as_str() == wire)
+    }
+}
+
+fn default_transition_alignment() -> TransitionAlignment {
+    TransitionAlignment::Center
+}
+
 /// `Transition` from `types/timeline.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1275,6 +1331,45 @@ pub struct Transition {
     pub params: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Transition {
+    /// This transition's alignment: `params.alignment`
+    /// ([`TransitionAlignment`], the `CommonTransitionParams` field
+    /// of `types/effects.ts`). The web `Transition` has no top-level
+    /// alignment field, so this accessor — not a struct field — is
+    /// the parity-correct seam: the serialized shape stays exactly
+    /// `{id, clipAId, clipBId?, edge?, type, duration, params}`.
+    ///
+    /// Absent, non-string or unknown values read as
+    /// [`TransitionAlignment::Center`] (the web default: inspector
+    /// `typeof params.alignment === "string" ? ... : "center"`, and
+    /// the engine's else-branch), so old project JSON with no
+    /// `alignment` key loads as centered.
+    pub fn alignment(&self) -> TransitionAlignment {
+        self.params
+            .get("alignment")
+            .and_then(Value::as_str)
+            .and_then(TransitionAlignment::from_wire_str)
+            .unwrap_or_else(default_transition_alignment)
+    }
+
+    /// Set `params.alignment` to `alignment`. Center removes the
+    /// key: absent is the web-canonical spelling of center
+    /// (`getDefaultTransitionParams` never injects `alignment`),
+    /// so centered transitions keep empty/unchanged `params`.
+    /// Start/End insert the lowercase wire string. Other params
+    /// are left untouched.
+    pub fn set_alignment(&mut self, alignment: TransitionAlignment) {
+        if alignment == TransitionAlignment::Center {
+            self.params.remove("alignment");
+        } else {
+            self.params.insert(
+                "alignment".to_string(),
+                Value::String(alignment.as_str().to_string()),
+            );
+        }
+    }
 }
 
 /// `Marker` from `types/timeline.ts`.
@@ -2153,6 +2248,108 @@ mod tests {
         let project_reparsed: Project =
             serde_json::from_str(&project_json).expect("re-parse bare Project");
         assert_eq!(project_reparsed, file.project);
+    }
+
+    #[test]
+    fn transition_alignment_enum_wire_spellings_are_closed() {
+        // `CommonTransitionParams.alignment` (types/effects.ts):
+        // exactly "start" | "center" | "end", lowercase.
+        for (alignment, wire) in [
+            (TransitionAlignment::Start, "start"),
+            (TransitionAlignment::Center, "center"),
+            (TransitionAlignment::End, "end"),
+        ] {
+            assert_eq!(alignment.as_str(), wire);
+            assert_eq!(alignment.wire_str(), wire);
+            assert_eq!(TransitionAlignment::from_wire_str(wire), Some(alignment));
+            let json = serde_json::to_string(&alignment).expect("serialize alignment");
+            assert_eq!(json, format!("\"{wire}\""));
+            let parsed: TransitionAlignment =
+                serde_json::from_str(&json).expect("alignment round-trip");
+            assert_eq!(parsed, alignment);
+        }
+        assert_eq!(TransitionAlignment::default(), TransitionAlignment::Center);
+        // Closed enum: unknown/cased/other strings fail (no catch-all).
+        for bad in ["middle", "Start", "CENTER", "", "0"] {
+            assert_eq!(TransitionAlignment::from_wire_str(bad), None, "{bad:?}");
+            assert!(
+                serde_json::from_str::<TransitionAlignment>(&format!("\"{bad}\"")).is_err(),
+                "{bad:?} must not deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_alignment_reads_params_and_old_json_defaults_center() {
+        // Old JSON (no params.alignment, as in the w5 fixture's
+        // `"params": {}`) loads as Center.
+        let old: Transition = serde_json::from_str(
+            r#"{"id":"t-old","clipAId":"a","clipBId":"b","type":"crossfade","duration":0.5,"params":{}}"#,
+        )
+        .expect("old transition JSON must parse");
+        assert_eq!(old.alignment(), TransitionAlignment::Center);
+
+        // The w5 fixture transition likewise reads Center.
+        let file: ProjectFile =
+            serde_json::from_str(W5_JSON).expect("w5 fixture must parse as ProjectFile");
+        let w5_transition = &file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|track| track.name == "Main")
+            .expect("Main track")
+            .transitions[0];
+        assert_eq!(w5_transition.alignment(), TransitionAlignment::Center);
+
+        // params.alignment spellings mirror the web union exactly.
+        for (wire, expected) in [
+            ("start", TransitionAlignment::Start),
+            ("center", TransitionAlignment::Center),
+            ("end", TransitionAlignment::End),
+            // Web else-branch: unknown/non-string values read center.
+            ("bogus", TransitionAlignment::Center),
+        ] {
+            let transition: Transition = serde_json::from_str(&format!(
+                r#"{{"id":"t","clipAId":"a","type":"wipe","duration":1,"params":{{"alignment":"{wire}"}}}}"#
+            ))
+            .expect("transition with alignment must parse");
+            assert_eq!(transition.alignment(), expected, "{wire}");
+        }
+        let numeric: Transition = serde_json::from_str(
+            r#"{"id":"t","clipAId":"a","type":"wipe","duration":1,"params":{"alignment":1}}"#,
+        )
+        .expect("non-string alignment must still parse");
+        assert_eq!(numeric.alignment(), TransitionAlignment::Center);
+
+        // set_alignment: Start/End write params.alignment only
+        // (never a top-level key — web parity), Center removes it.
+        let mut transition = old.clone();
+        transition.set_alignment(TransitionAlignment::Start);
+        assert_eq!(transition.alignment(), TransitionAlignment::Start);
+        assert_eq!(
+            transition.params.get("alignment"),
+            Some(&Value::String("start".to_string()))
+        );
+        let json = serde_json::to_string(&transition).expect("serialize transition");
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        let object = value.as_object().expect("transition object");
+        assert!(object.get("alignment").is_none(), "no top-level alignment: {json}");
+        assert_eq!(
+            object["params"]["alignment"],
+            Value::String("start".to_string()),
+            "{json}"
+        );
+        transition.set_alignment(TransitionAlignment::Center);
+        assert_eq!(transition.alignment(), TransitionAlignment::Center);
+        assert!(transition.params.is_empty(), "center removes the key");
+        // Round-trip through JSON preserves the accessor result.
+        transition.set_alignment(TransitionAlignment::End);
+        let reparsed: Transition =
+            serde_json::from_str(&serde_json::to_string(&transition).expect("serialize"))
+                .expect("re-parse transition");
+        assert_eq!(reparsed, transition);
+        assert_eq!(reparsed.alignment(), TransitionAlignment::End);
     }
 
     #[test]

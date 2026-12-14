@@ -3731,9 +3731,11 @@ mod tests {
             ),
         ];
         for &(role, expires_at_unix, now_unix, expected) in cases {
-            let mut state = ShareState::default();
-            state.role = role;
-            state.expires_at_unix = expires_at_unix;
+            let mut state = ShareState {
+                role: role,
+                expires_at_unix: expires_at_unix,
+                ..Default::default()
+            };
             let before = state.clone();
             assert_eq!(
                 share_state_summary_label(&state, now_unix),
@@ -3880,8 +3882,10 @@ mod tests {
     fn clear_share_link_absent_and_copied_only_states() {
         // T2114: absent state (no link, not copied) reports `false`
         // and changes nothing, provenance/expiry/history included.
-        let mut absent = ShareState::default();
-        absent.generated_for_project_id = Some("proj1".to_string());
+        let mut absent = ShareState {
+            generated_for_project_id: Some("proj1".to_string()),
+            ..Default::default()
+        };
         absent.set_expires_at_unix(Some(1_700_000_000));
         absent.record_history(
             "https://app.openreel.video/p/proj1",
@@ -3912,8 +3916,10 @@ mod tests {
 
         // A stored blank link counts as present (`is_some`, unlike
         // `has_link`): cleared and reported.
-        let mut blank = ShareState::default();
-        blank.link = Some(String::new());
+        let mut blank = ShareState {
+            link: Some(String::new()),
+            ..Default::default()
+        };
         assert!(!blank.has_link());
         assert!(clear_share_link(&mut blank));
         assert_eq!(blank.link, None);
@@ -3953,8 +3959,10 @@ mod tests {
         // No stored link: `None` even when the recorded provenance
         // matches -- and a history entry for the project (T1077) is
         // not resurrected as a fallback.
-        let mut state = ShareState::default();
-        state.generated_for_project_id = Some("proj1".to_string());
+        let mut state = ShareState {
+            generated_for_project_id: Some("proj1".to_string()),
+            ..Default::default()
+        };
         state.record_history(
             "https://app.openreel.video/p/proj1",
             "proj1",
@@ -3966,8 +3974,10 @@ mod tests {
         assert!(!share_link_matches_project(&state, "proj1"));
 
         // Hand-assigned link with no provenance: never returned.
-        let mut hand_assigned = ShareState::default();
-        hand_assigned.link = Some("https://example.test/p/proj1".to_string());
+        let mut hand_assigned = ShareState {
+            link: Some("https://example.test/p/proj1".to_string()),
+            ..Default::default()
+        };
         assert_eq!(hand_assigned.generated_for_project_id, None);
         assert_eq!(share_url_for_project(&hand_assigned, "proj1"), None);
         assert!(!share_link_matches_project(&hand_assigned, "proj1"));
@@ -3990,9 +4000,11 @@ mod tests {
         }
 
         // Blank wins even when provenance would otherwise match blank.
-        let mut blank_provenance = ShareState::default();
-        blank_provenance.link = Some("https://example.test/p/x".to_string());
-        blank_provenance.generated_for_project_id = Some(String::new());
+        let mut blank_provenance = ShareState {
+            link: Some("https://example.test/p/x".to_string()),
+            generated_for_project_id: Some(String::new()),
+            ..Default::default()
+        };
         assert_eq!(share_url_for_project(&blank_provenance, ""), None);
         assert!(!share_link_matches_project(&blank_provenance, ""));
     }
@@ -5036,19 +5048,21 @@ mod tests {
 
     #[test]
     fn dedupe_share_history_keeps_first_occurrence_drops_blanks_preserving_order() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
-            share_history_entry("", "blank", ShareRole::Viewer, 110),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
-            // Later duplicate of `a` with different metadata: dropped
-            // entirely (the first occurrence's fields win).
-            share_history_entry("https://example.test/p/a", "a-later", ShareRole::Editor, 300),
-            share_history_entry("   ", "blank-2", ShareRole::Viewer, 120),
-            // Later duplicate of `b`: likewise dropped.
-            share_history_entry("https://example.test/p/b", "b-later", ShareRole::Viewer, 400),
-            share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 500),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+                share_history_entry("", "blank", ShareRole::Viewer, 110),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+                // Later duplicate of `a` with different metadata: dropped
+                // entirely (the first occurrence's fields win).
+                share_history_entry("https://example.test/p/a", "a-later", ShareRole::Editor, 300),
+                share_history_entry("   ", "blank-2", ShareRole::Viewer, 120),
+                // Later duplicate of `b`: likewise dropped.
+                share_history_entry("https://example.test/p/b", "b-later", ShareRole::Viewer, 400),
+                share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 500),
+            ],
+            ..Default::default()
+        };
 
         // 2 later duplicates + 2 blank entries are removed.
         assert_eq!(dedupe_share_history(&mut state), 4);
@@ -5073,11 +5087,13 @@ mod tests {
         assert_eq!(dedupe_share_history(&mut empty), 0);
         assert!(empty.history.is_empty());
 
-        let mut unique = ShareState::default();
-        unique.history = vec![
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
-        ];
+        let mut unique = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+            ],
+            ..Default::default()
+        };
         let untouched = unique.history.clone();
         assert_eq!(dedupe_share_history(&mut unique), 0);
         assert_eq!(unique.history, untouched);
@@ -5123,18 +5139,20 @@ mod tests {
 
     #[test]
     fn share_history_for_project_exact_match_preserving_order() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
-            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
-            // Case differs: not an exact match for `"a"`.
-            share_history_entry("https://example.test/p/A", "A", ShareRole::Viewer, 400),
-            // Trailing space differs: stored ids are not trimmed.
-            share_history_entry("https://example.test/p/a-space", "a ", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 600),
-            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 700),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 200),
+                share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
+                // Case differs: not an exact match for `"a"`.
+                share_history_entry("https://example.test/p/A", "A", ShareRole::Viewer, 400),
+                // Trailing space differs: stored ids are not trimmed.
+                share_history_entry("https://example.test/p/a-space", "a ", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/c", "c", ShareRole::Viewer, 600),
+                share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 700),
+            ],
+            ..Default::default()
+        };
 
         let matches = share_history_for_project(&state, "a");
         assert_eq!(
@@ -5163,18 +5181,20 @@ mod tests {
 
     #[test]
     fn share_history_for_project_trims_query_and_blank_query_matches_nothing() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
-            share_history_entry(
-                "https://example.test/p/spaces",
-                "   ",
-                ShareRole::Viewer,
-                300,
-            ),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 400),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+                share_history_entry(
+                    "https://example.test/p/spaces",
+                    "   ",
+                    ShareRole::Viewer,
+                    300,
+                ),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 400),
+            ],
+            ..Default::default()
+        };
 
         // Surrounding whitespace on the query is ignored.
         assert_eq!(
@@ -5230,14 +5250,16 @@ mod tests {
 
         // Blank ids are kept verbatim, once each (contrast the
         // blank-*query* rule of `share_history_for_project`).
-        let mut blanks = ShareState::default();
-        blanks.history = vec![
-            share_history_entry("https://example.test/p/1", "", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/2", "x", ShareRole::Viewer, 200),
-            share_history_entry("https://example.test/p/3", "", ShareRole::Viewer, 300),
-            share_history_entry("https://example.test/p/4", " ", ShareRole::Viewer, 400),
-            share_history_entry("https://example.test/p/5", "x", ShareRole::Viewer, 500),
-        ];
+        let mut blanks = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/1", "", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/2", "x", ShareRole::Viewer, 200),
+                share_history_entry("https://example.test/p/3", "", ShareRole::Viewer, 300),
+                share_history_entry("https://example.test/p/4", " ", ShareRole::Viewer, 400),
+                share_history_entry("https://example.test/p/5", "x", ShareRole::Viewer, 500),
+            ],
+            ..Default::default()
+        };
         assert_eq!(
             share_history_project_ids(&blanks),
             vec!["".to_string(), "x".to_string(), " ".to_string()]
@@ -5246,19 +5268,21 @@ mod tests {
 
     #[test]
     fn share_history_latest_for_project_picks_max_generated_at_not_position() {
-        let mut state = ShareState::default();
         // Stored order deliberately disagrees with timestamp order
         // (possible via the public field / non-monotonic injected
         // timestamps): the max-timestamp `a` entry is neither the
         // first nor the last matching entry in the slice.
-        state.history = vec![
-            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
-            // Another project's higher timestamp must not win.
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 9_999),
-            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
-            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/a4", "a", ShareRole::Viewer, 400),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+                // Another project's higher timestamp must not win.
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 9_999),
+                share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 300),
+                share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/a4", "a", ShareRole::Viewer, 400),
+            ],
+            ..Default::default()
+        };
 
         let latest = share_history_latest_for_project(&state, "a");
         assert_eq!(latest, Some(&state.history[3]));
@@ -5278,15 +5302,17 @@ mod tests {
 
     #[test]
     fn share_history_latest_for_project_ties_go_to_last_in_stored_order() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Viewer, 500),
-            // Same maximum timestamp as `a1`, later in stored order:
-            // this is the documented tie-break winner.
-            share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 500),
-            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 499),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Viewer, 500),
+                // Same maximum timestamp as `a1`, later in stored order:
+                // this is the documented tie-break winner.
+                share_history_entry("https://example.test/p/a2", "a", ShareRole::Editor, 500),
+                share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 499),
+            ],
+            ..Default::default()
+        };
 
         assert_eq!(
             share_history_latest_for_project(&state, "a"),
@@ -5297,11 +5323,13 @@ mod tests {
 
     #[test]
     fn share_history_latest_for_project_none_and_blank_query_cases() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+            ],
+            ..Default::default()
+        };
 
         // No exact match (case-sensitive, as in T2028) and no history.
         assert_eq!(share_history_latest_for_project(&state, "missing"), None);
@@ -5359,19 +5387,21 @@ mod tests {
 
     #[test]
     fn share_history_latest_picks_max_generated_at_not_position() {
-        let mut state = ShareState::default();
         // Stored order deliberately disagrees with timestamp order
         // and spans projects: the overall max-timestamp entry is
         // neither the first nor the last entry in the slice. There
         // is no project filter, so the blank-project entry below is
         // a candidate too (it just does not hold the maximum).
-        state.history = vec![
-            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 300),
-            share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 400),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 200),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 300),
+                share_history_entry("https://example.test/p/a3", "a", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 400),
+            ],
+            ..Default::default()
+        };
 
         let latest = share_history_latest(&state);
         assert_eq!(latest, Some(&state.history[3]));
@@ -5380,13 +5410,15 @@ mod tests {
 
         // A single entry is returned as-is, even with a negative
         // timestamp (the scan has no zero sentinel).
-        let mut single = ShareState::default();
-        single.history = vec![share_history_entry(
-            "https://example.test/p/neg",
-            "a",
-            ShareRole::Viewer,
-            -42,
-        )];
+        let mut single = ShareState {
+            history: vec![share_history_entry(
+                "https://example.test/p/neg",
+                "a",
+                ShareRole::Viewer,
+                -42,
+            )],
+            ..Default::default()
+        };
         assert_eq!(share_history_latest(&single), Some(&single.history[0]));
 
         // Pure read-only projection: nothing removed or reordered.
@@ -5396,16 +5428,18 @@ mod tests {
 
     #[test]
     fn share_history_latest_ties_go_to_last_in_stored_order() {
-        let mut state = ShareState::default();
-        state.history = vec![
-            share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 499),
-            // Same maximum timestamp as `a1`, later in stored
-            // order and a different project: an intermediate
-            // equal-maximum candidate the scan must advance past.
-            share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 500),
-            share_history_entry("https://example.test/p/a2", "a", ShareRole::Viewer, 500),
-        ];
+        let mut state = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a1", "a", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/b", "b", ShareRole::Editor, 499),
+                // Same maximum timestamp as `a1`, later in stored
+                // order and a different project: an intermediate
+                // equal-maximum candidate the scan must advance past.
+                share_history_entry("https://example.test/p/b2", "b", ShareRole::Viewer, 500),
+                share_history_entry("https://example.test/p/a2", "a", ShareRole::Viewer, 500),
+            ],
+            ..Default::default()
+        };
 
         assert_eq!(
             share_history_latest(&state),
@@ -5457,13 +5491,15 @@ mod tests {
         // A directly assigned history is counted verbatim: no
         // deduping of the repeated link and no blank-link
         // filtering (that cleanup is `dedupe_share_history`).
-        let mut raw = ShareState::default();
-        raw.history = vec![
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
-            share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 200),
-            share_history_entry("", "b", ShareRole::Editor, 300),
-            share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 400),
-        ];
+        let mut raw = ShareState {
+            history: vec![
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 100),
+                share_history_entry("https://example.test/p/a", "a", ShareRole::Viewer, 200),
+                share_history_entry("", "b", ShareRole::Editor, 300),
+                share_history_entry("https://example.test/p/blank", "", ShareRole::Viewer, 400),
+            ],
+            ..Default::default()
+        };
         assert_eq!(share_history_total_links(&raw), 4);
         assert_eq!(share_history_total_links(&raw), raw.history().len());
     }
@@ -5716,8 +5752,10 @@ mod tests {
         // clock-independent. Rendering without clicks must not
         // mutate state at all (existing headless-smoke pattern).
         let ctx = Context::default();
-        let mut state = ShareState::default();
-        state.link = Some("https://example.test/p/proj1".to_string());
+        let mut state = ShareState {
+            link: Some("https://example.test/p/proj1".to_string()),
+            ..Default::default()
+        };
         state.set_expires_at_unix(Some(0));
         assert_eq!(expiry_label(&state, 0), "Expired");
         assert!(state.is_expired(system_now_unix()));
@@ -5760,9 +5798,11 @@ mod tests {
         // the channel nor mutates logical state -- `poll_upload`
         // remains the only drain (app-side).
         let ctx = Context::default();
-        let mut state = ShareState::default();
         let (tx, rx) = mpsc::channel::<Result<ShareUploadSuccess, String>>();
-        state.upload_rx = Some(rx);
+        let mut state = ShareState {
+            upload_rx: Some(rx),
+            ..Default::default()
+        };
         assert_eq!(state.upload_pending_label(), Some("Uploading…"));
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -5834,9 +5874,11 @@ mod tests {
         // it (picking an option likewise only sets `expiry_preset`).
         let ctx = Context::default();
         for preset in [None, Some(1), Some(24), Some(168), Some(72)] {
-            let mut state = ShareState::default();
-            state.expiry_preset = preset;
-            state.expires_at_unix = Some(1_700_000_000);
+            let mut state = ShareState {
+                expiry_preset: preset,
+                expires_at_unix: Some(1_700_000_000),
+                ..Default::default()
+            };
             let before = state.clone();
 
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -6776,8 +6818,10 @@ mod tests {
         .into_bytes();
         let (port, server, obs_rx) = spawn_loopback_server(response);
 
-        let mut state = ShareState::default();
-        state.expiry_preset = Some(2);
+        let mut state = ShareState {
+            expiry_preset: Some(2),
+            ..Default::default()
+        };
         let before_ms = current_unix_ms().expect("clock");
         assert!(state.generate_async(ShareUploadRequest {
             base_url: format!("http://127.0.0.1:{port}"),
@@ -6823,8 +6867,10 @@ mod tests {
 
     #[test]
     fn poll_upload_surfaces_https_error_into_last_error() {
-        let mut state = ShareState::default();
-        state.link = Some("https://old.test/p/keep".to_string());
+        let mut state = ShareState {
+            link: Some("https://old.test/p/keep".to_string()),
+            ..Default::default()
+        };
         assert!(state.generate_async(ShareUploadRequest {
             base_url: "https://example.test".to_string(),
             file_path: PathBuf::from("never-read.mp4"),

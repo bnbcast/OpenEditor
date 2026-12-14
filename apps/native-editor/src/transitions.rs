@@ -27,6 +27,24 @@
 //! geometry allows. No timeline handles are drawn or dragged here;
 //! rendering/interaction stays with the timeline caller.
 //!
+//! Transition alignment (T2413, MIGRATION 3.6.4): pair windows sit
+//! on their cut per [`TransitionAlignment`] (`model::TransitionAlignment`,
+//! re-exported here): `Start` is `[cut, cut + D]`, `Center` (the
+//! default — absent `params.alignment` in web project JSON) is the
+//! centred `[cut - D / 2, cut + D / 2]`, and `End` is
+//! `[cut - D, cut]`, mirroring `TransitionEngine.getTransitionWindow`
+//! in `packages/core/src/video/transition-engine.ts`. Stored cuts
+//! carry it on [`CutTransition::alignment`]; project persistence is
+//! `params.alignment` via `model::Transition::alignment` /
+//! `set_alignment` (never a top-level field), so Center keeps the
+//! pre-T2413 empty `params` and every centred golden below. The
+//! scalar helpers gained `*_aligned` forms plus
+//! [`transition_window_at_cut`]; the unaligned names delegate with
+//! Center. Clip-edge windows ([`transition_window`]) and the shared
+//! pair halves ([`pair_transition_windows`]) are unaffected: web
+//! alignment applies to pair cuts only (the web inspector hides it
+//! for edge transitions), and each pair half is already one side.
+//!
 //! Per-kind defaults (T872): [`TRANSITION_KIND_INFOS`] gives every
 //! [`TransitionKind`] its own display name (the [`TransitionKind::label`]
 //! strings), default duration and `[min, max]` duration range — all
@@ -64,13 +82,17 @@
 //!
 //! Active transitions at a time (T1905):
 //! [`transitions_at_time`] returns the stored cut indices whose
-//! centred window (`|time - cut_time| < duration / 2`, strict)
-//! contains a playhead time, and [`cut_transition_progress_at`]
-//! maps that centred window to raw linear `0.0..=1.0` progress
-//! (`None` outside it). The latter is `cut_`-prefixed because
+//! aligned window (strictly inside `[cut_time, cut_time + duration]`
+//! for Start, `[cut_time - duration, cut_time]` for End, the centred
+//! `|time - cut_time| < duration / 2` for Center — the T2413
+//! alignment of each stored cut) contains a playhead time, and
+//! [`cut_transition_progress_at`] maps the centred window to raw
+//! linear `0.0..=1.0` progress (`None` outside it;
+//! [`cut_transition_progress_at_aligned`] is the per-alignment
+//! form). The latter is `cut_`-prefixed because
 //! T735's [`transition_progress_at`] already occupies the plain
 //! name for eased clip-edge progress (clamped, never `None`); Rust
-//! has no overloading and the semantics differ (centred vs
+//! has no overloading and the semantics differ (cut window vs
 //! clip-edge, raw `f64` `Option` vs eased `f32`).
 //!
 //! Kind-picker search (T1074): [`filter_transition_kinds`] filters
@@ -126,7 +148,8 @@
 //! `(usize, TransitionKind, f64)` triples directly.
 //!
 //! Transition pixel rects (T2061): [`transition_pixel_rects`] maps
-//! each stored cut's centred transition window to a
+//! each stored cut's aligned transition window (centred for
+//! Center cuts — the pre-T2413 behaviour, see T2413 above) to a
 //! viewport-relative `(cut_index, x_left, width)` rect in pixels for
 //! timeline overlays. Partially visible rects are included with
 //! UNCLAMPED coordinates (negative `x_left`, or extending past the
@@ -168,9 +191,13 @@
 //!   field — direction/orientation choices live inside `params` in the web
 //!   model (e.g. `wipe.direction`, `splitReveal.orientation`), which this
 //!   prototype does not model yet, so converted transitions carry empty
-//!   `params`. (Web per-kind param defaults live in
+//!   `params` — except `alignment` (T2413), carried on
+//!   [`CutTransition::alignment`] and written as `params.alignment`
+//!   for Start/End cuts (Center writes nothing, the web-canonical
+//!   absent spelling). (Web per-kind param defaults live in
 //!   `video/transition-default-params.ts` for the integrator to port when
-//!   param controls land.)
+//!   param controls land; `CommonTransitionParams.alignment` in
+//!   `types/effects.ts` is the one shared param modelled here.)
 //! - `packages/core/src/video/transition-presets.ts` —
 //!   `FALLBACK_DEFAULT_TRANSITION` (`crossfade`, 1s): the default kind and
 //!   duration used here.
@@ -199,6 +226,12 @@ use egui::{Button, Grid, Slider, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::model;
+
+/// Canonical transition alignment type (T2413): `model::TransitionAlignment`
+/// (`"start" | "center" | "end"`, from web `CommonTransitionParams`),
+/// re-exported so transition callers name it in this module's
+/// namespace, next to [`TransitionKind`].
+pub use crate::model::TransitionAlignment;
 
 /// Minimum transition duration offered by the panel, in seconds.
 pub const MIN_DURATION_SEC: f64 = 0.1;
@@ -998,14 +1031,24 @@ pub struct CutTransition {
     pub kind: TransitionKind,
     /// Duration in seconds, `0.1..=2.0` after sanitising.
     pub duration_sec: f64,
+    /// Where the transition window sits on the cut (T2413): web
+    /// `CommonTransitionParams.alignment`, persisted as
+    /// `params.alignment` on the [`model::Transition`] mirror.
+    /// `Center` (the default, and what pre-T2413 JSON without the
+    /// key loads as) keeps the centred window; `Start`/`End` shift
+    /// the whole window after/before the cut — see
+    /// [`transition_window_at_cut`].
+    #[serde(default)]
+    pub alignment: TransitionAlignment,
 }
 
 impl Default for CutTransition {
-    /// The web fallback default: `crossfade` for 1s.
+    /// The web fallback default: `crossfade` for 1s, centred.
     fn default() -> Self {
         Self {
             kind: TransitionKind::Crossfade,
             duration_sec: DEFAULT_DURATION_SEC,
+            alignment: TransitionAlignment::Center,
         }
     }
 }
@@ -1021,6 +1064,24 @@ impl CutTransition {
         Self {
             kind,
             duration_sec: clamp_duration_sec(duration_sec),
+            alignment: TransitionAlignment::Center,
+        }
+    }
+
+    /// Create a cut transition like [`Self::new`] but with an
+    /// explicit [`TransitionAlignment`] (T2413) instead of the
+    /// Center default. Key callers: the app/inspector alignment
+    /// radio (follow-up wiring, see the T2413 module docs) and
+    /// tests pinning per-alignment windows.
+    pub fn new_with_alignment(
+        kind: TransitionKind,
+        duration_sec: f64,
+        alignment: TransitionAlignment,
+    ) -> Self {
+        Self {
+            kind,
+            duration_sec: clamp_duration_sec(duration_sec),
+            alignment,
         }
     }
 
@@ -1034,6 +1095,7 @@ impl CutTransition {
         Self {
             kind,
             duration_sec: default_duration_for(kind),
+            alignment: TransitionAlignment::Center,
         }
     }
 
@@ -1058,9 +1120,15 @@ impl CutTransition {
     /// With `clip_b_id = Some(b)` the result is a pair transition
     /// (`clipAId`/`clipBId`, no `edge`). With `None` it mirrors the web
     /// `buildTransitionAtCut`: a single-clip edge transition on clip A
-    /// (`edge = "out"`, no `clipBId`). `params`/`extra` are empty — this
-    /// prototype models no per-kind parameters, and `model::Transition`
-    /// has no `horizontal`/direction field to fill.
+    /// (`edge = "out"`, no `clipBId`). `params`/`extra` are empty —
+    /// except alignment (T2413): a Start/End cut writes
+    /// `params.alignment` (via `model::Transition::set_alignment`),
+    /// while Center writes nothing, keeping the pre-T2413 empty
+    /// `params` exactly. This prototype models no other per-kind
+    /// parameters, and `model::Transition` has no
+    /// `horizontal`/direction field to fill. Alignment is written
+    /// for edge models too so it round-trips; the clip-edge windows
+    /// themselves ignore it (web does the same).
     pub fn to_model(
         &self,
         id: &str,
@@ -1069,7 +1137,7 @@ impl CutTransition {
     ) -> model::Transition {
         let mut clean = *self;
         clean.sanitize();
-        model::Transition {
+        let mut model_transition = model::Transition {
             id: id.to_string(),
             clip_a_id: clip_a_id.to_string(),
             clip_b_id: clip_b_id.map(str::to_string),
@@ -1082,7 +1150,9 @@ impl CutTransition {
             duration: clean.duration_sec,
             params: BTreeMap::new(),
             extra: BTreeMap::new(),
-        }
+        };
+        model_transition.set_alignment(clean.alignment);
+        model_transition
     }
 
     /// Like [`Self::to_model`] but derives a deterministic id from the clip
@@ -1106,13 +1176,19 @@ impl CutTransition {
     /// `None` when `transition_type` is not a known core wire string
     /// (see [`TransitionKind::from_wire_str`]) — unknown kinds are never
     /// coerced to a default. The duration is sanitised on the way in
-    /// ([`clamp_duration_sec`]: `0.1..=2.0`, non-finite -> 1s). Lossy in
-    /// the same places [`Self::to_model`] is: clip ids, `edge`, `params`
-    /// and `extra` have no counterpart on [`CutTransition`] and are
-    /// dropped, so use [`transition_for_clip`] when the edge matters.
+    /// ([`clamp_duration_sec`]: `0.1..=2.0`, non-finite -> 1s).
+    /// Alignment (T2413) is read from `params.alignment` via
+    /// `model::Transition::alignment` (absent/unknown -> Center,
+    /// the web else-branch), so web-authored Start/End cuts load
+    /// with their window intact. Still lossy elsewhere: clip ids,
+    /// `edge`, other `params` entries and `extra` have no
+    /// counterpart on [`CutTransition`] and are dropped, so use
+    /// [`transition_for_clip`] when the edge matters.
     pub fn from_model(transition: &model::Transition) -> Option<Self> {
         let kind = TransitionKind::from_wire_str(&transition.transition_type)?;
-        Some(Self::new(kind, transition.duration))
+        let mut cut = Self::new(kind, transition.duration);
+        cut.alignment = transition.alignment();
+        Some(cut)
     }
 }
 
@@ -1750,6 +1826,65 @@ pub fn transition_for_pair(
 }
 
 // ---------------------------------------------------------------------------
+// Aligned cut windows (T2413)
+// ---------------------------------------------------------------------------
+
+/// Raw aligned window arithmetic (T2413): `[start, end]` for a cut at
+/// `cut_time_sec` with `duration_sec`, per `alignment` — Start
+/// `[cut, cut + D]`, Center `[cut - D/2, cut + D/2]`, End
+/// `[cut - D, cut]` (web `TransitionEngine.getTransitionWindow`).
+/// Assumes finite `cut_time_sec` and finite positive `duration_sec`
+/// (callers validate, as in [`cut_transition_progress_at`]); no
+/// sanitising here. Pure.
+fn aligned_cut_window(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    alignment: TransitionAlignment,
+) -> (f64, f64) {
+    match alignment {
+        TransitionAlignment::Start => (cut_time_sec, cut_time_sec + duration_sec),
+        TransitionAlignment::End => (cut_time_sec - duration_sec, cut_time_sec),
+        TransitionAlignment::Center => {
+            let half_sec = duration_sec / 2.0;
+            (cut_time_sec - half_sec, cut_time_sec + half_sec)
+        }
+    }
+}
+
+/// The timeline window `(start_sec, end_sec)` a pair transition of
+/// `duration_sec` occupies at a cut at `cut_time_sec`, per
+/// `alignment` (T2413): Start `[cut, cut + D]`, Center
+/// `[cut - D/2, cut + D/2]`, End `[cut - D, cut]` — the web
+/// `TransitionEngine.getTransitionWindow` placement (the web
+/// `cut` there is clip A's end, which for adjacent clips is clip
+/// B's start). Callers painting timeline spans (e.g. `app.rs`
+/// deriving `timeline::TimelineState::transition_spans`) should
+/// use this instead of hard-coding the centred form.
+///
+/// Sanitising: a non-finite `cut_time_sec` yields the empty window
+/// `(0.0, 0.0)`; a non-finite or `<= 0.0` `duration_sec` ("no
+/// transition") yields the empty window at the cut `(cut, cut)`
+/// for a finite cut. An empty window paints/progresses as nothing
+/// (see [`crate::timeline::transition_span_rect`]'s empty-span
+/// skip). Finite positive inputs are used as given — no panel
+/// clamp and no window-bound overflow check (callers wanting the
+/// progress query's `None`-on-overflow contract should use
+/// [`cut_transition_progress_at_aligned`]). Pure.
+pub fn transition_window_at_cut(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    alignment: TransitionAlignment,
+) -> (f64, f64) {
+    if !cut_time_sec.is_finite() {
+        return (0.0, 0.0);
+    }
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return (cut_time_sec, cut_time_sec);
+    }
+    aligned_cut_window(cut_time_sec, duration_sec, alignment)
+}
+
+// ---------------------------------------------------------------------------
 // Transition handle geometry (T1783)
 // ---------------------------------------------------------------------------
 
@@ -1786,9 +1921,11 @@ pub struct TransitionHandles {
 }
 
 /// Transition handle geometry at one cut (T1783): the handles a
-/// transition *centred on the cut* — spanning
-/// `[cut - duration/2, cut + duration/2]` — has inside its two
-/// neighbouring clips, plus the duration that geometry allows.
+/// transition spanning its aligned window (T2413 — for Center,
+/// *centred on the cut*, spanning `[cut - duration/2,
+/// cut + duration/2]`) has inside its two neighbouring clips, plus
+/// the duration that geometry allows. [`transition_handles`] is
+/// this function at [`TransitionAlignment::Center`].
 ///
 /// `prev_clip_span` / `next_clip_span` are each clip's timeline
 /// `(start_sec, end_sec)` span, or `None` when that neighbour is
@@ -1801,16 +1938,21 @@ pub struct TransitionHandles {
 /// or a next clip ending before it, leaves no handle on that side).
 /// Only those outer bounds are consulted — the inner bounds
 /// (`prev_end` / `next_start`) do not shorten a handle when the clips
-/// gap or overlap at the cut. `clamped_duration_sec` is then
-/// `min(duration_sec, 2 * before, 2 * after)`: the whole centred
-/// span must fit, so each side contributes twice its handle.
+/// gap or overlap at the cut. `clamped_duration_sec` is then the
+/// largest duration whose aligned window fits its neighbours:
+/// `min(duration_sec, 2 * before, 2 * after)` for Center (the whole
+/// centred span must fit, so each side contributes twice its
+/// handle), `min(duration_sec, after)` for Start (the window lies
+/// wholly after the cut), and `min(duration_sec, before)` for End.
 ///
 /// Missing spans are *unbounded on that side*: with no previous span
 /// `before_sec` is `f64::INFINITY` and only the after side limits the
-/// duration (`min(duration, 2 * after)`); with neither span the
-/// requested duration passes through untouched. A zero-length
-/// neighbour at the cut is not missing — it yields a `0.0` handle on
-/// that side and clamps the duration to `0.0`.
+/// duration (e.g. `min(duration, 2 * after)` for Center); with
+/// neither span the requested duration passes through untouched. A
+/// zero-length neighbour on the side the alignment reaches into is
+/// not missing — it yields a `0.0` handle there and clamps the
+/// duration to `0.0` (for Start only the after handle can clamp,
+/// for End only the before handle).
 ///
 /// Sanitising (all inputs): a span counts as missing when either
 /// bound is non-finite (the span is treated whole — a corrupt end
@@ -1834,9 +1976,10 @@ pub struct TransitionHandles {
 /// of two finite inputs can only overflow to `±INFINITY`, which the
 /// `>= 0.0` floor or the `min` absorbs). Pure. No timeline handles are
 /// created — callers render/drag from these numbers themselves.
-pub fn transition_handles(
+pub fn transition_handles_aligned(
     cut_time_sec: f64,
     duration_sec: f64,
+    alignment: TransitionAlignment,
     prev_clip_span: Option<(f64, f64)>,
     next_clip_span: Option<(f64, f64)>,
 ) -> TransitionHandles {
@@ -1863,10 +2006,16 @@ pub fn transition_handles(
         (Some(cut), Some((_, next_end))) => (next_end - cut).max(0.0),
         _ => f64::INFINITY,
     };
-    // 2.0 * INFINITY == INFINITY, so an unbounded side never limits.
-    let clamped_duration_sec = requested_sec
-        .min(2.0 * before_sec)
-        .min(2.0 * after_sec);
+    // INFINITY handles never limit (2.0 * INFINITY == INFINITY).
+    // Start reaches only into the after handle, End only into the
+    // before handle; Center reaches half into each (see above).
+    let clamped_duration_sec = match alignment {
+        TransitionAlignment::Start => requested_sec.min(after_sec),
+        TransitionAlignment::End => requested_sec.min(before_sec),
+        TransitionAlignment::Center => requested_sec
+            .min(2.0 * before_sec)
+            .min(2.0 * after_sec),
+    };
 
     TransitionHandles {
         before_sec,
@@ -1875,10 +2024,29 @@ pub fn transition_handles(
     }
 }
 
-/// Whether a centred transition of `duration_sec` fits inside
-/// `handles` (T1783): its half-duration must fit on each side —
-/// `duration_sec <= 2 * before_sec` and `<= 2 * after_sec`
-/// (equivalently `duration_sec / 2 <=` each handle). This recomputes
+/// [`transition_handles_aligned`] at [`TransitionAlignment::Center`]
+/// (the pre-T2413 centred behaviour, preserved exactly).
+pub fn transition_handles(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    prev_clip_span: Option<(f64, f64)>,
+    next_clip_span: Option<(f64, f64)>,
+) -> TransitionHandles {
+    transition_handles_aligned(
+        cut_time_sec,
+        duration_sec,
+        TransitionAlignment::Center,
+        prev_clip_span,
+        next_clip_span,
+    )
+}
+
+/// Whether an aligned transition of `duration_sec` fits inside
+/// `handles` (T1783, alignment T2413): Center needs its
+/// half-duration on each side — `duration_sec <= 2 * before_sec`
+/// and `<= 2 * after_sec`; Start needs `duration_sec <= after_sec`
+/// only; End needs `duration_sec <= before_sec` only.
+/// [`handles_fit`] is this function at Center. This recomputes
 /// from the two handle fields and ignores
 /// [`TransitionHandles::clamped_duration_sec`], so any duration —
 /// not just the one the handles were built with — can be checked
@@ -1891,11 +2059,28 @@ pub fn transition_handles(
 /// taken as given: a hand-built negative or NaN handle fits nothing
 /// (the comparisons fail), and an `f64::INFINITY` handle admits every
 /// finite duration on that side. Pure.
+pub fn handles_fit_aligned(
+    handles: &TransitionHandles,
+    duration_sec: f64,
+    alignment: TransitionAlignment,
+) -> bool {
+    if !duration_sec.is_finite() || duration_sec < 0.0 {
+        return false;
+    }
+    match alignment {
+        TransitionAlignment::Start => duration_sec <= handles.after_sec,
+        TransitionAlignment::End => duration_sec <= handles.before_sec,
+        TransitionAlignment::Center => {
+            duration_sec <= 2.0 * handles.before_sec
+                && duration_sec <= 2.0 * handles.after_sec
+        }
+    }
+}
+
+/// [`handles_fit_aligned`] at [`TransitionAlignment::Center`]
+/// (the pre-T2413 centred behaviour, preserved exactly).
 pub fn handles_fit(handles: &TransitionHandles, duration_sec: f64) -> bool {
-    duration_sec.is_finite()
-        && duration_sec >= 0.0
-        && duration_sec <= 2.0 * handles.before_sec
-        && duration_sec <= 2.0 * handles.after_sec
+    handles_fit_aligned(handles, duration_sec, TransitionAlignment::Center)
 }
 
 /// Per-cut transition state for one track: a transition per cut index
@@ -2231,14 +2416,19 @@ pub fn remove_selected_transition(state: &mut TransitionsState) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Raw linear `0.0..=1.0` progress of `time_sec` through the
-/// transition centred on a cut at `cut_time_sec` whose span is
-/// `duration_sec` (T1905): the closed centred window
-/// `[cut_time_sec - duration_sec / 2, cut_time_sec + duration_sec / 2]`
-/// (cf. the centred span in [`transition_handles`]) maps linearly
-/// to `0.0..=1.0` — `0.0` at the window start, `0.5` at the cut
-/// itself, `1.0` at the window end:
-/// `(time_sec - (cut_time_sec - duration_sec / 2)) / duration_sec`,
-/// clamped to `0.0..=1.0` against rounding at the ends.
+/// transition at a cut at `cut_time_sec` whose span is
+/// `duration_sec`, placed per `alignment` (T2413; cf.
+/// [`transition_window_at_cut`]): the closed aligned window —
+/// `[cut_time_sec, cut_time_sec + duration_sec]` for Start,
+/// `[cut_time_sec - duration_sec, cut_time_sec]` for End, and the
+/// centred `[cut_time_sec - duration_sec / 2,
+/// cut_time_sec + duration_sec / 2]` (cf. the centred span in
+/// [`transition_handles`]) for Center — maps linearly to
+/// `0.0..=1.0`: `0.0` at the window start, `0.5` at the window
+/// middle (the cut itself only for Center), `1.0` at the window
+/// end, i.e. `(time_sec - window_start) / duration_sec`, clamped
+/// to `0.0..=1.0` against rounding at the ends.
+/// [`cut_transition_progress_at`] is this function at Center.
 ///
 /// `None` when `time_sec` lies outside that closed window, and also
 /// when there is no well-defined window: any input non-finite
@@ -2247,9 +2437,9 @@ pub fn remove_selected_transition(state: &mut TransitionsState) -> bool {
 /// `duration_sec <= 0.0` ("no transition" — a zero span has no
 /// interior progress to report, not even at the cut). Endpoints are
 /// inclusive here (`Some(0.0)` / `Some(1.0)`); contrast
-/// [`transitions_at_time`], whose activeness test is the strict
-/// `< duration / 2` form, so a time exactly half a duration from
-/// the cut has progress here but is not reported active there.
+/// [`transitions_at_time`], whose activeness test is strict
+/// inside the aligned window, so a time exactly on a window edge
+/// has progress here but is not reported active there.
 ///
 /// `duration_sec` is used as given (finite and positive): no panel
 /// clamp ([`clamp_duration_sec`] / [`clamp_transition_duration`]) is
@@ -2262,9 +2452,10 @@ pub fn remove_selected_transition(state: &mut TransitionsState) -> bool {
 /// see [`transition_progress_at`]; this centred query is
 /// `cut_`-prefixed precisely because that name is taken and Rust
 /// has no overloading.) Pure.
-pub fn cut_transition_progress_at(
+pub fn cut_transition_progress_at_aligned(
     cut_time_sec: f64,
     duration_sec: f64,
+    alignment: TransitionAlignment,
     time_sec: f64,
 ) -> Option<f64> {
     if !cut_time_sec.is_finite()
@@ -2274,9 +2465,7 @@ pub fn cut_transition_progress_at(
     {
         return None;
     }
-    let half_sec = duration_sec / 2.0;
-    let start_sec = cut_time_sec - half_sec;
-    let end_sec = cut_time_sec + half_sec;
+    let (start_sec, end_sec) = aligned_cut_window(cut_time_sec, duration_sec, alignment);
     if !start_sec.is_finite() || !end_sec.is_finite() {
         return None;
     }
@@ -2286,14 +2475,33 @@ pub fn cut_transition_progress_at(
     Some(((time_sec - start_sec) / duration_sec).clamp(0.0, 1.0))
 }
 
-/// Indices of the stored cuts whose centred transition is active at
-/// `time_sec` (T1905): cut `i` is active iff it is stored in
-/// `state.cuts` and
-/// `|time_sec - cut_times[i]| < duration_i / 2` (strict — a time
-/// exactly half of cut `i`'s duration from its cut is NOT active),
-/// where `duration_i` is that cut's stored
-/// [`CutTransition::duration_sec`]. Indices are returned in
-/// ascending order. Pure read: `state` is never mutated.
+/// [`cut_transition_progress_at_aligned`] at
+/// [`TransitionAlignment::Center`] (the pre-T2413 centred
+/// behaviour, preserved exactly).
+pub fn cut_transition_progress_at(
+    cut_time_sec: f64,
+    duration_sec: f64,
+    time_sec: f64,
+) -> Option<f64> {
+    cut_transition_progress_at_aligned(
+        cut_time_sec,
+        duration_sec,
+        TransitionAlignment::Center,
+        time_sec,
+    )
+}
+
+/// Indices of the stored cuts whose aligned transition is active at
+/// `time_sec` (T1905, alignment T2413): cut `i` is active iff it is
+/// stored in `state.cuts` and `time_sec` lies strictly inside cut
+/// `i`'s aligned window (see [`transition_window_at_cut`]) — for a
+/// Center cut that is the original
+/// `|time_sec - cut_times[i]| < duration_i / 2` form (strict — a
+/// time exactly half of cut `i`'s duration from its cut is NOT
+/// active), where `duration_i` is that cut's stored
+/// [`CutTransition::duration_sec`] and the alignment is its stored
+/// [`CutTransition::alignment`]. Indices are returned in ascending
+/// order. Pure read: `state` is never mutated.
 ///
 /// `cut_times` is a dense parallel slice indexed by cut index:
 /// `cut_times[i]` is the timeline time of cut `i` (the caller
@@ -2319,11 +2527,13 @@ pub fn cut_transition_progress_at(
 /// wider/narrower window, and `0.0` reads as "no transition".
 /// An empty state or empty `cut_times` yields an empty vec.
 ///
-/// Boundary note: activeness here is strict (`< duration / 2`),
-/// whereas [`cut_transition_progress_at`] treats its centred
-/// window as closed and reports `0.0`/`1.0` at the endpoints — so
-/// at exactly half a duration from a cut that helper returns
-/// `Some(0.0)`/`Some(1.0)` while this query omits the cut.
+/// Boundary note: activeness here is strict inside the aligned
+/// window, whereas [`cut_transition_progress_at_aligned`] treats
+/// its window as closed and reports `0.0`/`1.0` at the endpoints —
+/// so at exactly a window edge that helper returns
+/// `Some(0.0)`/`Some(1.0)` while this query omits the cut. A cut
+/// whose aligned window bounds overflow to non-finite is skipped
+/// (mirroring that helper's `None` there).
 pub fn transitions_at_time(
     state: &TransitionsState,
     cut_times: &[f64],
@@ -2344,7 +2554,12 @@ pub fn transitions_at_time(
         if !duration_sec.is_finite() || duration_sec <= 0.0 {
             continue;
         }
-        if (time_sec - cut_time_sec).abs() < duration_sec / 2.0 {
+        let (start_sec, end_sec) =
+            aligned_cut_window(*cut_time_sec, duration_sec, cut.alignment);
+        if !start_sec.is_finite() || !end_sec.is_finite() {
+            continue;
+        }
+        if time_sec > start_sec && time_sec < end_sec {
             active.push(index);
         }
     }
@@ -2445,15 +2660,19 @@ pub fn cut_index_at_or_before(cut_times: &[f64], time_sec: f64) -> Option<usize>
 // Transition pixel rects (T2061)
 // ---------------------------------------------------------------------------
 
-/// Viewport-relative pixel rects for the stored cuts' centred
-/// transitions (T2061): for cut `i`, the transition window centred
-/// on `cut_times[i]` becomes `(i, x_left, width)` in pixels, where
+/// Viewport-relative pixel rects for the stored cuts' aligned
+/// transitions (T2061, alignment T2413): for cut `i`, the
+/// transition window placed per [`CutTransition::alignment`] on
+/// `cut_times[i]` becomes `(i, x_left, width)` in pixels, where
 /// (all arithmetic in `f64`, cast to `f32` only for the result)
 ///
-/// - `centre_px = cut_times[i] * px_per_sec - scroll_x_px`,
+/// - `centre_px = cut_times[i] * px_per_sec - scroll_x_px` (the
+///   cut's own pixel position),
 /// - `width_px = duration_i * px_per_sec`, with `duration_i` the
 ///   stored [`CutTransition::duration_sec`] for cut `i`,
-/// - `x_left = centre_px - width_px / 2`.
+/// - `x_left = centre_px - width_px / 2` for Center (the pre-T2413
+///   form), `centre_px` for Start (window after the cut), and
+///   `centre_px - width_px` for End (window before the cut).
 ///
 /// Rects are returned in ascending cut-index order. Pure read:
 /// neither input is mutated.
@@ -2519,7 +2738,11 @@ pub fn transition_pixel_rects(
         if !centre_px.is_finite() || !width_px.is_finite() || width_px <= 0.0 {
             continue;
         }
-        let x_left_px = centre_px - width_px / 2.0;
+        let x_left_px = match cut.alignment {
+            TransitionAlignment::Start => centre_px,
+            TransitionAlignment::End => centre_px - width_px,
+            TransitionAlignment::Center => centre_px - width_px / 2.0,
+        };
         let x_right_px = x_left_px + width_px;
         if !x_left_px.is_finite() || !x_right_px.is_finite() {
             continue;
@@ -2546,14 +2769,16 @@ pub fn transition_pixel_rects(
 /// `cuts[i]` becomes the transition between `track.clips[i]` and
 /// `track.clips[i + 1]`.
 ///
-/// `CutTransition` carries no clip ids (only kind + duration), so — unlike
+/// `CutTransition` carries no clip ids (only kind + duration +
+/// alignment), so — unlike
 /// [`TransitionsState::to_models`], which takes clip ids separately — the
 /// ids here are taken verbatim from `track.clips` in stored order (the
 /// clips are not re-sorted by start time). Internally the cuts are loaded
 /// into a throwaway [`TransitionsState`] and converted with the existing
 /// `to_models` mapping, so written transitions inherit its exact shape:
 /// id `"transition-{i}"`, `clipAId`/`clipBId` set, no `edge`, empty
-/// `params`/`extra`, and the duration panel-sanitised
+/// `params`/`extra` except a Start/End cut's `params.alignment`
+/// (T2413), and the duration panel-sanitised
 /// ([`clamp_duration_sec`] via `CutTransition::to_model`) on a copy — the
 /// shared `cuts` slice is not mutated and no kind is changed.
 ///
@@ -2910,6 +3135,9 @@ pub fn load_track_cuts_into_state(
                 CutTransition {
                     kind,
                     duration_sec: clamp_duration_for(kind, duration_sec),
+                    // The (index, kind, duration) triples carry no
+                    // alignment (T2413): seeded cuts read Center.
+                    alignment: TransitionAlignment::Center,
                 },
             )
         })
@@ -3021,12 +3249,16 @@ impl TransitionPreset {
     }
 
     /// The cut transition this preset applies: its (sanitised)
-    /// kind + per-kind-clamped duration. Pure.
+    /// kind + per-kind-clamped duration. Pure. Presets carry no
+    /// alignment (T2413), so the applied cut reads Center (and
+    /// `apply_preset_to_state` leaves the selected cut's own
+    /// alignment untouched — see there).
     pub fn to_cut_transition(&self) -> CutTransition {
         let clean = self.clone().sanitized();
         CutTransition {
             kind: clean.kind_or_default(),
             duration_sec: clean.duration_sec,
+            alignment: TransitionAlignment::Center,
         }
     }
 }
@@ -3605,6 +3837,7 @@ mod tests {
         let mut cut = CutTransition {
             kind: TransitionKind::Glitch,
             duration_sec: 42.0,
+            alignment: TransitionAlignment::Center,
         };
         cut.sanitize();
         assert_eq!(cut.duration_sec, MAX_DURATION_SEC);
@@ -3866,6 +4099,7 @@ mod tests {
         let cut = CutTransition {
             kind: TransitionKind::Zoom,
             duration_sec: 99.0,
+            alignment: TransitionAlignment::Center,
         };
         let model = cut.to_model("t3", "a", Some("b"));
         assert_eq!(model.duration, MAX_DURATION_SEC);
@@ -3874,6 +4108,7 @@ mod tests {
         let nan_cut = CutTransition {
             kind: TransitionKind::Zoom,
             duration_sec: f64::NAN,
+            alignment: TransitionAlignment::Center,
         };
         assert_eq!(nan_cut.to_model("t4", "a", Some("b")).duration, DEFAULT_DURATION_SEC);
 
@@ -4017,6 +4252,7 @@ mod tests {
         let cut = CutTransition {
             kind: TransitionKind::Crossfade,
             duration_sec: 99.0,
+            alignment: TransitionAlignment::Center,
         };
         assert_eq!(
             build_xfade_args(&cut, 1.0),
@@ -4027,6 +4263,7 @@ mod tests {
         let low = CutTransition {
             kind: TransitionKind::Crossfade,
             duration_sec: 0.0,
+            alignment: TransitionAlignment::Center,
         };
         assert_eq!(
             build_xfade_args(&low, 1.0),
@@ -4039,6 +4276,7 @@ mod tests {
             let cut = CutTransition {
                 kind: TransitionKind::Wipe,
                 duration_sec: bad,
+                alignment: TransitionAlignment::Center,
             };
             assert_eq!(
                 build_xfade_args(&cut, 1.0),
@@ -4370,6 +4608,7 @@ mod tests {
         let raw_zero = CutTransition {
             kind: TransitionKind::Wipe,
             duration_sec: 0.0,
+            alignment: TransitionAlignment::Center,
         };
         assert_eq!(
             transition_window_for_cut(10.0, 4.0, &raw_zero, TransitionEdge::In),
@@ -4524,6 +4763,7 @@ mod tests {
             Some(CutTransition {
                 kind: TransitionKind::Slide,
                 duration_sec: 0.5,
+                alignment: TransitionAlignment::Center,
             })
         );
         assert_eq!(
@@ -5649,6 +5889,7 @@ mod tests {
         let raw = CutTransition {
             kind: TransitionKind::Zoom,
             duration_sec: 99.0,
+            alignment: TransitionAlignment::Center,
         };
         apply_transitions_to_track(&mut track, &[raw]);
 
@@ -6042,10 +6283,12 @@ mod tests {
         let raw = CutTransition {
             kind: TransitionKind::Glitch,
             duration_sec: 99.0,
+            alignment: TransitionAlignment::Center,
         };
         let last = CutTransition {
             kind: TransitionKind::Zoom,
             duration_sec: f64::NAN,
+            alignment: TransitionAlignment::Center,
         };
         let state = seed_transitions_state(&[(1, raw), (1, last), (3, raw)]);
         assert_eq!(state.len(), 2, "duplicate index collapses");
@@ -6148,6 +6391,7 @@ mod tests {
             Some(CutTransition {
                 kind: TransitionKind::Flash,
                 duration_sec: 1.0,
+                alignment: TransitionAlignment::Center,
             }),
             "per-kind max preserved, not the global clamp"
         );
@@ -6172,6 +6416,7 @@ mod tests {
             Some(CutTransition {
                 kind: TransitionKind::Flash,
                 duration_sec: 0.3,
+                alignment: TransitionAlignment::Center,
             }),
             "Flash default on non-finite input"
         );
@@ -6254,6 +6499,7 @@ mod tests {
             CutTransition {
                 kind: TransitionKind::FilmBurn,
                 duration_sec: 0.25,
+                alignment: TransitionAlignment::Center,
             }
         );
     }
@@ -6560,6 +6806,7 @@ mod tests {
             CutTransition {
                 kind: TransitionKind::Crossfade,
                 duration_sec: 0.0,
+                alignment: TransitionAlignment::Center,
             },
         );
         hand.cuts.insert(
@@ -6567,6 +6814,7 @@ mod tests {
             CutTransition {
                 kind: TransitionKind::Crossfade,
                 duration_sec: f64::NAN,
+                alignment: TransitionAlignment::Center,
             },
         );
         hand.cuts.insert(
@@ -6574,6 +6822,7 @@ mod tests {
             CutTransition {
                 kind: TransitionKind::Crossfade,
                 duration_sec: -1.0,
+                alignment: TransitionAlignment::Center,
             },
         );
         hand.cuts.insert(
@@ -6702,6 +6951,7 @@ mod tests {
         let cut = |duration_sec: f64| CutTransition {
             kind: TransitionKind::Crossfade,
             duration_sec,
+            alignment: TransitionAlignment::Center,
         };
         // Base map/times: cut 0 -> 2.0s at 5s, cut 1 -> 1.0s at 10s,
         // cut 2 -> 0.5s at 20s. Every px/scroll/cut-time product
