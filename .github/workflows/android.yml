@@ -9,6 +9,22 @@ name: Android
 # Release signing: manual dispatch without secrets falls back to a debug
 # build; android-v* TAG pushes FAIL instead of publishing a debug fallback
 # as a release (all four ANDROID_KEYSTORE_* / ANDROID_KEY_* secrets required).
+#
+# Version code (scheme A'): versionCode =
+#   MAJOR*1000000 + MINOR*1000 + PATCH*10 + (run_attempt-1)
+# derived from the android-vX.Y.Z tag, or from root package.json on
+# workflow_dispatch. Dispatch builds are artifact-only, never for Play
+# (the Resolve step warns when a version is dispatch-derived). Guards fail
+# closed: PATCH<=99, MINOR<=999, run_attempt 1..10, MAJOR a positive
+# integer, computed code within 1..2100000000; components are forced
+# base-10 (10#) so leading-zero values (08/09) are not parsed as octal.
+# Operating rules: to rebuild a tag, use "Re-run jobs" (attempt increments,
+# so the code increments) - do NOT delete and re-push the tag, which resets
+# run_attempt to 1 and reuses the same code; once a build of a tag has
+# reached Play, bump PATCH and cut a new tag instead. Never upload a minor
+# to Play before a pending patch hotfix of the previous minor has shipped
+# (backport codes sort below the minor). If run_attempt exceeds 10, bump
+# PATCH and re-tag rather than rerunning.
 
 on:
   push:
@@ -26,7 +42,7 @@ on:
 
 concurrency:
   group: android-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -43,6 +59,7 @@ jobs:
     outputs:
       variant: ${{ steps.keystore.outputs.variant }}
       signed: ${{ steps.keystore.outputs.signed }}
+      version_code: ${{ steps.version.outputs.version_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -89,9 +106,11 @@ jobs:
         working-directory: apps/mobile
         run: pnpm exec cap sync android
 
-      - name: Resolve version name
+      - name: Resolve version name and code
         id: version
         shell: bash
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
@@ -102,11 +121,41 @@ jobs:
             fi
           else
             version="$(node -p "require('./package.json').version")"
+            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::package.json version $version is not X.Y.Z"
+              exit 1
+            fi
           fi
           test -n "$version"
+          IFS='.' read -r major minor patch <<< "$version"
+          # 10# forces base-10: bash would otherwise parse 08/09 as (invalid) octal.
+          major_n=$((10#$major)); minor_n=$((10#$minor)); patch_n=$((10#$patch))
+          attempt_n=$((10#$RUN_ATTEMPT - 1))
+          if [ "$major_n" -lt 1 ]; then
+            echo "::error::version $version major component '$major' is not a positive integer"
+            exit 1
+          fi
+          if [ "$attempt_n" -lt 0 ] || [ "$attempt_n" -gt 9 ]; then
+            echo "::error::run_attempt $RUN_ATTEMPT is outside supported range 1-10; bump the patch version and re-tag instead of rerunning"
+            exit 1
+          fi
+          if [ "$minor_n" -gt 999 ] || [ "$patch_n" -gt 99 ]; then
+            echo "::error::version $version out of encodable range (minor<=999, patch<=99)"
+            exit 1
+          fi
+          code=$((major_n * 1000000 + minor_n * 1000 + patch_n * 10 + attempt_n))
+          if [ "$code" -lt 1 ] || [ "$code" -gt 2100000000 ]; then
+            echo "::error::computed versionCode $code out of Play range 1..2100000000 for version $version"
+            exit 1
+          fi
           echo "OPENREEL_VERSION_NAME=$version" >> "$GITHUB_ENV"
+          echo "OPENREEL_VERSION_CODE=$code" >> "$GITHUB_ENV"
           echo "version_name=$version" >> "$GITHUB_OUTPUT"
-          echo "Version name: $version (version code: ${{ github.run_number }})"
+          echo "version_code=$code" >> "$GITHUB_OUTPUT"
+          echo "Version name: $version (version code: $code, run_attempt: $RUN_ATTEMPT)"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::warning::Dispatch build: versionCode is deterministic per version+attempt. Artifact only - do not upload to Play; cut an android-vX.Y.Z tag to publish."
+          fi
 
       # Optional signing: only attempted for a release build. The Gradle signing
       # config (central edit in app/build.gradle) reads keystore.properties with
@@ -169,11 +218,11 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          echo "Variant: $ANDROID_VARIANT signed=${ANDROID_SIGNED:-false} version=$OPENREEL_VERSION_NAME code=${{ github.run_number }}"
+          echo "Variant: $ANDROID_VARIANT signed=${ANDROID_SIGNED:-false} version=$OPENREEL_VERSION_NAME code=$OPENREEL_VERSION_CODE"
           if [ "$ANDROID_VARIANT" = "release" ]; then
-            ./gradlew bundleRelease assembleRelease --no-daemon -POPENREEL_VERSION_CODE=${{ github.run_number }} -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
+            ./gradlew bundleRelease assembleRelease --no-daemon -POPENREEL_VERSION_CODE="$OPENREEL_VERSION_CODE" -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
           else
-            ./gradlew assembleDebug --no-daemon -POPENREEL_VERSION_CODE=${{ github.run_number }} -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
+            ./gradlew assembleDebug --no-daemon -POPENREEL_VERSION_CODE="$OPENREEL_VERSION_CODE" -POPENREEL_VERSION_NAME="$OPENREEL_VERSION_NAME"
           fi
 
       - name: Stage artifacts with SHA256 checksums

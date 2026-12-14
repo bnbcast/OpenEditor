@@ -28,8 +28,10 @@
 //! and the effects-aware free grab ([`grab_frame_rgba_with_effects`])
 //! appends the [`crate::effects::ffmpeg_filter_chain`] after the
 //! `scale=...` segment in the same single `-vf` argument (mirroring
-//! export's T762 composition), while [`PreviewPane`] itself grabs the
-//! full frame and paints the pane's crop ([`PreviewPane::crop`] /
+//! export's T762 composition; [`PreviewPane`] does the same for its
+//! grabbed stills when [`PreviewPane::effects`] yield a chain — see
+//! [`PreviewPane::set_effects`]), while [`PreviewPane`] itself grabs
+//! the full frame and paints the pane's crop ([`PreviewPane::crop`] /
 //! [`PreviewPane::set_crop`]) as a
 //! UV sub-rect of the texture (see [`crop_uv_rect`]) (no rotation or
 //! colour-matrix handling), 8-bit `rgba` only (no
@@ -782,11 +784,13 @@ pub fn grab_frame_rgba_with_crop(
 /// rejected before any ffmpeg spawn (T970), via the internal timed
 /// grab this delegates to.
 ///
-/// Integrator note: [`PreviewPane`] does not call this — the pane (and
-/// its decode pump) still grabs ungained frames, so an app holding an
-/// [`crate::effects::EffectState`] must apply effects at preview time
-/// itself (e.g. by grabbing stills through this function when an
-/// effect state is present) if it wants them visible before export.
+/// [`PreviewPane`] reaches this same timed implementation for its
+/// grabbed stills when its `effects` yield a chain (see `spawn_grab`
+/// there), so an app holding a [`crate::effects::EffectState`] only
+/// needs to mirror it into the pane via
+/// [`PreviewPane::set_effects`] for stills to show it before export.
+/// The continuous decode pump does not apply effects yet (it has no
+/// filter-chain config field — T1222).
 ///
 /// [`crate::effects::EffectState`]: crate::effects::EffectState
 pub fn grab_frame_rgba_with_effects(
@@ -1001,18 +1005,48 @@ struct FrameMessage {
     result: Result<ColorImage, String>,
 }
 
-/// Dedupe key for "the frame at the current playhead was already requested":
-/// `(path, frame_index, width, height)`. Keying on the frame index (not
-/// rounded milliseconds) keeps dedupe correct above 1000 fps, where two
-/// distinct frames can share a millisecond.
-type RequestKey = (PathBuf, i64, u32, u32);
+/// Dedupe key for "the frame at the current playhead was already
+/// requested": `(path, frame_index, width, height,
+/// effects_fingerprint)`. Keying on the frame index (not rounded
+/// milliseconds) keeps dedupe correct above 1000 fps, where two
+/// distinct frames can share a millisecond; the effects fingerprint
+/// (see [`effects_fingerprint_local`]) keeps a frame grabbed under one
+/// effects chain from deduping a re-grab under a different one.
+type RequestKey = (PathBuf, i64, u32, u32, u64);
 
-fn request_key(source: &PreviewSource, playhead_sec: f64, fps: f64) -> RequestKey {
+/// Local fingerprint of the visible effects chain for `effects`
+/// (T1223): FNV-1a (64-bit) over the bytes of
+/// [`crate::effects::ffmpeg_filter_chain`]'s string, or `0` when there
+/// is no chain (`None` — empty, all-disabled, or all-neutral effects).
+/// Deliberately local to this module (no dependency on any shared
+/// helper): parameter changes that alter the chain string change the
+/// fingerprint, while raw states that render identically (e.g. a
+/// disabled state vs no state) share fingerprint `0`. Pure.
+pub(crate) fn effects_fingerprint_local(effects: &[crate::effects::EffectState]) -> u64 {
+    let Some(chain) = crate::effects::ffmpeg_filter_chain(effects) else {
+        return 0;
+    };
+    // FNV-1a 64-bit: offset basis 14695981039346656037, prime 1099511628211.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in chain.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn request_key(
+    source: &PreviewSource,
+    playhead_sec: f64,
+    fps: f64,
+    effects_fingerprint: u64,
+) -> RequestKey {
     (
         source.path.clone(),
         frame_index(playhead_sec, fps),
         source.width,
         source.height,
+        effects_fingerprint,
     )
 }
 
@@ -1071,6 +1105,20 @@ pub struct PreviewPane {
     /// filters remain available as free functions
     /// ([`grab_frame_with_crop`]).
     pub crop: Option<CropRect>,
+    /// Effects applied to grabbed preview stills (T1223): when
+    /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
+    /// slice, `spawn_grab` grabs through the effects-aware path
+    /// ([`grab_frame_rgba_with_effects`]'s timed implementation);
+    /// empty / disabled-only / fully-neutral effects yield no chain
+    /// and take the exact pre-effects grab path. Defaults to empty.
+    /// Set it via [`Self::set_effects`] (not by writing this field
+    /// directly) so a visible-chain change also invalidates the
+    /// current grab. Caller-owned like `crop`: `load_source` /
+    /// `clear_source` do not reset it. The continuous decode pump
+    /// does not apply these yet — `FramePumpConfig` has no
+    /// filter-chain field (T1222 pending), so pump frames are
+    /// uneffected until that lands.
+    pub effects: Vec<crate::effects::EffectState>,
     /// External-playing mirror (T860): the embedder's canonical
     /// playing state, mirrored in via [`Self::set_external_playing`]
     /// when the embedder owns (and advances) the playhead and keeps
@@ -1152,6 +1200,34 @@ impl PreviewPane {
         self.crop = crop
             .map(|c| c.sanitized())
             .filter(|c| *c != CropRect::default());
+    }
+
+    /// Set the effects applied to grabbed preview stills (T1223; see
+    /// the [`effects`](PreviewPane::effects) field). Stores the slice
+    /// and — when the visible chain actually changes
+    /// ([`effects_fingerprint_local`] differs) — invalidates the
+    /// current grab by clearing both grab trackers
+    /// (`last_attempted_key` / `last_grabbed_frame`, the same
+    /// mechanism [`Self::request_frame_now`] and the Retry button
+    /// use), so the next [`Self::request_frame_if_needed`] re-grabs
+    /// even at the same paused frame index, now under the new chain.
+    /// The fingerprint is also folded into every [`RequestKey`] the
+    /// pane builds, so a stale key from the previous chain can never
+    /// dedupe a grab for the new one. Re-setting effects with the
+    /// same fingerprint (e.g. an embedder mirroring the selected
+    /// clip's effects every frame) invalidates nothing. An in-flight
+    /// grab is not cancelled: it may land one stale-effects frame,
+    /// which the cleared trackers then supersede with a fresh grab.
+    /// Does not restart the decode pump (see the field docs: pump
+    /// frames stay uneffected until T1222).
+    pub fn set_effects(&mut self, effects: Vec<crate::effects::EffectState>) {
+        let changed = effects_fingerprint_local(&effects)
+            != effects_fingerprint_local(&self.effects);
+        self.effects = effects;
+        if changed {
+            self.last_attempted_key = None;
+            self.last_grabbed_frame = None;
+        }
     }
 
     /// Mirror the embedder's canonical playing state into the pane
@@ -1276,6 +1352,7 @@ impl PreviewPane {
                 &source,
                 self.transport.playhead_sec,
                 self.transport.frame_rate,
+                effects_fingerprint_local(&self.effects),
             ));
         }
     }
@@ -1945,7 +2022,12 @@ impl PreviewPane {
         let Some(source) = self.source.as_ref() else {
             return;
         };
-        let key = request_key(source, self.transport.playhead_sec, self.transport.frame_rate);
+        let key = request_key(
+            source,
+            self.transport.playhead_sec,
+            self.transport.frame_rate,
+            effects_fingerprint_local(&self.effects),
+        );
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
         }
@@ -2006,22 +2088,48 @@ impl PreviewPane {
         ));
 
         let time_sec = self.transport.playhead_sec;
+        // T1223: effects-aware still grab. When the pane's effects
+        // yield a visible chain, clone them for the worker and grab
+        // through the timed effects implementation (the one behind
+        // [`grab_frame_rgba_with_effects`], keeping this path's
+        // timeout + cancellation); empty/invisible effects keep the
+        // exact existing crop-timed path (and its baseline argv).
+        let grab_effects: Vec<crate::effects::EffectState> =
+            if crate::effects::ffmpeg_filter_chain(&self.effects).is_some() {
+                self.effects.clone()
+            } else {
+                Vec::new()
+            };
         // `Builder::spawn` (not `thread::spawn`) so an OS refusal to start
         // the thread is a recoverable error below instead of a panic that
         // would leave the pane stuck `in_flight` with no consumer.
         let spawn_result = std::thread::Builder::new()
             .name("openreel-preview-grab".to_string())
             .spawn(move || {
-                let result = grab_frame_rgba_with_crop_timed(
-                    &ffmpeg_path(),
-                    &path,
-                    time_sec,
-                    width,
-                    height,
-                    None,
-                    FFMPEG_GRAB_TIMEOUT,
-                    Some(&cancel),
-                )
+                let result = if grab_effects.is_empty() {
+                    grab_frame_rgba_with_crop_timed(
+                        &ffmpeg_path(),
+                        &path,
+                        time_sec,
+                        width,
+                        height,
+                        None,
+                        FFMPEG_GRAB_TIMEOUT,
+                        Some(&cancel),
+                    )
+                } else {
+                    grab_frame_rgba_with_effects_timed(
+                        &ffmpeg_path(),
+                        &path,
+                        time_sec,
+                        width,
+                        height,
+                        None,
+                        &grab_effects,
+                        FFMPEG_GRAB_TIMEOUT,
+                        Some(&cancel),
+                    )
+                }
                 .and_then(|rgba| rgba_to_color_image(&rgba, width, height));
                 let _ = tx.send(FrameMessage { seq, result });
             });
@@ -2733,10 +2841,184 @@ mod tests {
         let ctx = Context::default();
         let mut pane = PreviewPane::default();
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4));
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0));
         pane.request_frame_now(&ctx);
         assert_eq!(pane.last_grabbed_frame(), None);
         assert!(pane.last_attempted_key.is_none());
+    }
+
+    // --- pane effects (T1223) -------------------------------------------------
+
+    #[test]
+    fn effects_fingerprint_local_none_is_zero_and_param_change_changes_it() {
+        // No visible chain -> fingerprint 0 (empty, neutral, disabled).
+        assert_eq!(effects_fingerprint_local(&[]), 0);
+        assert_eq!(
+            effects_fingerprint_local(&[crate::effects::EffectState::default()]),
+            0
+        );
+        let mut disabled = crate::effects::EffectState::default();
+        disabled.brightness = 50.0;
+        disabled.enabled = false;
+        assert_eq!(
+            effects_fingerprint_local(&[disabled]),
+            0,
+            "invisible effects hash as no chain"
+        );
+
+        let base = crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        };
+        let fp = effects_fingerprint_local(&[base.clone()]);
+        assert_ne!(fp, 0, "a visible chain fingerprints non-zero");
+        assert_eq!(
+            fp,
+            effects_fingerprint_local(&[base.clone()]),
+            "same chain, same fingerprint"
+        );
+
+        let mut brighter = base.clone();
+        brighter.brightness = 26.0;
+        assert_ne!(
+            fp,
+            effects_fingerprint_local(&[brighter]),
+            "a parameter change changes the fingerprint"
+        );
+        let mut blurred = base;
+        blurred.blur_px = 4.0;
+        assert_ne!(fp, effects_fingerprint_local(&[blurred]));
+    }
+
+    #[test]
+    fn pane_set_effects_stores_and_invalidates_current_grab_on_fingerprint_change() {
+        let mut pane = PreviewPane::default();
+        assert!(pane.effects.is_empty(), "effects default to empty");
+
+        let visible = vec![crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        // Same tracker setup as
+        // `request_frame_now_clears_frame_tracker_so_retry_can_refire`.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0));
+        pane.set_effects(visible.clone());
+        assert_eq!(pane.effects, visible, "effects are stored");
+        assert_eq!(
+            pane.last_grabbed_frame(),
+            None,
+            "fingerprint change clears the grabbed-frame tracker"
+        );
+        assert!(
+            pane.last_attempted_key.is_none(),
+            "fingerprint change clears the attempted key"
+        );
+
+        // Re-mirroring the same visible effects (an embedder does this
+        // every frame) must not invalidate again.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some((
+            PathBuf::from("clip.mov"),
+            250,
+            4,
+            4,
+            effects_fingerprint_local(&visible),
+        ));
+        pane.set_effects(visible.clone());
+        assert_eq!(
+            pane.last_grabbed_frame(),
+            Some(7),
+            "same fingerprint does not invalidate"
+        );
+        assert!(pane.last_attempted_key.is_some());
+
+        // Clearing back to no chain changes the fingerprint (to 0) and
+        // invalidates again; empty -> empty does not.
+        pane.set_effects(Vec::new());
+        assert!(pane.effects.is_empty());
+        assert_eq!(pane.last_grabbed_frame(), None);
+        assert!(pane.last_attempted_key.is_none());
+        pane.last_grabbed_frame = Some(3);
+        pane.set_effects(Vec::new());
+        assert_eq!(pane.last_grabbed_frame(), Some(3), "0 -> 0 is no change");
+    }
+
+    #[test]
+    fn request_key_includes_effects_fingerprint() {
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let visible = vec![crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let fp = effects_fingerprint_local(&visible);
+        let plain = request_key(&source, 0.0, 30.0, 0);
+        let effected = request_key(&source, 0.0, 30.0, fp);
+        assert_ne!(plain, effected, "same frame, different chain: different key");
+        assert_eq!(plain.4, 0);
+        assert_eq!(effected.4, fp);
+    }
+
+    #[test]
+    fn pane_empty_effects_match_baseline_argv_and_visible_effects_append_chain() {
+        // Spawn-path argument without ffmpeg: `spawn_grab` branches on
+        // `ffmpeg_filter_chain(&pane.effects)`, and the timed effects
+        // grab builds argv via `build_frame_args_with_effects_os` — so
+        // an empty pane must produce exactly the baseline argv (the
+        // old spawn path), and a visible pane the appended chain.
+        let mut pane = PreviewPane::default();
+        let baseline = build_frame_args_os(Path::new("in.mov"), 1.5, 1280, 720, None);
+        assert_eq!(
+            crate::effects::ffmpeg_filter_chain(&pane.effects),
+            None,
+            "default pane effects are invisible"
+        );
+        assert_eq!(
+            build_frame_args_with_effects_os(
+                Path::new("in.mov"),
+                1.5,
+                1280,
+                720,
+                None,
+                &pane.effects
+            ),
+            baseline,
+            "empty pane effects take the old spawn path's argv"
+        );
+
+        pane.set_effects(vec![crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }]);
+        let args = build_frame_args_with_effects_os(
+            Path::new("in.mov"),
+            1.5,
+            1280,
+            720,
+            None,
+            &pane.effects,
+        );
+        let vf = args
+            .iter()
+            .position(|a| a.to_str() == Some("-vf"))
+            .expect("-vf present");
+        assert_eq!(
+            args[vf + 1].to_str(),
+            Some("scale=1280:720,eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"),
+            "{args:?}"
+        );
     }
 
     // --- layout / labels ----------------------------------------------------
@@ -2959,8 +3241,8 @@ mod tests {
         };
         // 1000 fps: t=0.0009 (frame 0) and t=0.0011 (frame 1) round to the
         // same millisecond (1) but are different frames -> different keys.
-        let k0 = request_key(&source, 0.0009, 1000.0);
-        let k1 = request_key(&source, 0.0011, 1000.0);
+        let k0 = request_key(&source, 0.0009, 1000.0, 0);
+        let k1 = request_key(&source, 0.0011, 1000.0, 0);
         assert_ne!(k0, k1, "{k0:?} vs {k1:?}");
         assert_eq!(k0.1, 0);
         assert_eq!(k1.1, 1);

@@ -57,6 +57,24 @@
 //! dependencies). [`NotWiredAiBackend`] is the honest placeholder
 //! backend until then.
 //!
+//! Non-blocking send (additive): [`ChatSendWorker`] +
+//! [`spawn_backend_reply`] move the blocking
+//! [`AiBackend::stream_reply`] call onto a thread named
+//! `"openreel-ai-reply"` ([`AI_WORKER_THREAD_NAME`]) so the egui
+//! thread never waits on the network. The worker collects text
+//! chunks into one [`BackendReply`] using `run_reply`'s
+//! terminal-chunk/error precedence; the UI thread calls
+//! [`ChatSendWorker::poll`] (or [`poll_reply`]) each frame and
+//! [`apply_reply`] folds the reply into `ChatState` with the same
+//! surfacing as `run_reply` (assistant message on success;
+//! `ai_error` when no text streamed; an [`ChatRole::Error`] message
+//! replacing partial text otherwise). `ChatState` itself is never
+//! sent to the worker: callers pass an owned history snapshot
+//! (`Vec<ChatMsg>`, error rows excluded by the spawn fn). The
+//! panel's Send button still uses the legacy path until the
+//! integrator rewires it (see
+//! [`ChatSendWorker::spawn_send_from_state`]).
+//!
 //! Message ops (additive, pure state transitions): editing the last
 //! user turn ([`edit_last_user_message`]) or regenerating its reply
 //! ([`regenerate_last_reply`]) truncates the conversation at that
@@ -77,7 +95,11 @@
 //! version-specific APIs (the crate targets egui 0.29; see
 //! `Cargo.toml`).
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use egui::{Context, RichText, Ui};
+
+use crate::ai_http::HttpAiBackend;
 
 /// Default provider id, mirroring the web AI connection store
 /// (`provider: "openai"` in `apps/web/src/stores/ai-connection-store.ts`).
@@ -376,6 +398,11 @@ impl ChatState {
     /// has no backend instance to pass.
     pub fn send_with_backend(&mut self, backend: &dyn AiBackend) -> Result<(), AiError> {
         send_with_backend(self, backend)
+    }
+
+    /// Method form of [`apply_reply`] (see it for the surfacing rules).
+    pub fn apply_reply(&mut self, reply: BackendReply) {
+        apply_reply(self, reply);
     }
 
     /// Fill the draft with chip `index` from [`CHAT_STARTER_PROMPTS`]
@@ -887,6 +914,35 @@ pub fn can_send_with_backend(state: &ChatState) -> bool {
     !state.draft.trim().is_empty()
 }
 
+/// Append the pending user turn for a backend send (steps 1–3 of
+/// [`send_with_backend`]): consume the trimmed draft as a new user
+/// turn, or apply it as a staged edit of the last user turn. Shared
+/// by the blocking seam and the non-blocking worker
+/// ([`ChatSendWorker::spawn_send_from_state`]) so both append the
+/// turn identically. On error nothing has changed (see
+/// [`send_with_backend`] steps 1–2).
+fn append_pending_user_turn(state: &mut ChatState) -> Result<(), AiError> {
+    if state.draft.trim().is_empty() {
+        return Err(AiError::Transport("empty message".to_string()));
+    }
+    if state.editing_last_user {
+        let staged = state.draft.clone();
+        if !edit_last_user_message(state, &staged) {
+            return Err(AiError::Transport("nothing to send".to_string()));
+        }
+        state.draft.clear();
+        state.editing_last_user = false;
+    } else {
+        // Only the user-append part of `send()`/`send_text()`
+        // (trimmed turn, draft consumed) — no placeholder reply.
+        let text = std::mem::take(&mut state.draft);
+        state
+            .messages
+            .push(ChatMsg::user(text.trim().to_string()));
+    }
+    Ok(())
+}
+
 /// Send `state`'s draft through `backend` and stream its reply: the
 /// composition the integrator uses once a real [`AiBackend`] is
 /// constructed (e.g. from `ai_settings` in `app.rs`). Additive seam
@@ -923,25 +979,306 @@ pub fn can_send_with_backend(state: &ChatState) -> bool {
 ///    a mid-stream failure appends an error message instead (see
 ///    [`run_reply`]). Success appends the one assistant reply.
 pub fn send_with_backend(state: &mut ChatState, backend: &dyn AiBackend) -> Result<(), AiError> {
-    if state.draft.trim().is_empty() {
-        return Err(AiError::Transport("empty message".to_string()));
-    }
-    if state.editing_last_user {
-        let staged = state.draft.clone();
-        if !edit_last_user_message(state, &staged) {
-            return Err(AiError::Transport("nothing to send".to_string()));
-        }
-        state.draft.clear();
-        state.editing_last_user = false;
-    } else {
-        // Only the user-append part of `send()`/`send_text()`
-        // (trimmed turn, draft consumed) — no placeholder reply.
-        let text = std::mem::take(&mut state.draft);
-        state
-            .messages
-            .push(ChatMsg::user(text.trim().to_string()));
-    }
+    append_pending_user_turn(state)?;
     run_reply(state, backend)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking send orchestration (worker thread; panel Send unchanged)
+// ---------------------------------------------------------------------------
+
+/// Name of the worker thread spawned by [`spawn_backend_reply`].
+pub const AI_WORKER_THREAD_NAME: &str = "openreel-ai-reply";
+
+/// Error surfaced by [`poll_reply`] when the worker sender vanished
+/// without delivering a reply (e.g. the thread could not be spawned).
+pub const AI_WORKER_DISCONNECTED_MESSAGE: &str = "AI reply worker exited without a reply.";
+
+/// Error reported instead of a reply when a backend panics on the
+/// worker thread (caught, so a broken backend cannot take the
+/// panel down).
+pub const AI_BACKEND_PANICKED_MESSAGE: &str =
+    "AI backend panicked before completing its reply.";
+
+/// One completed worker reply: accumulated text plus, on failure,
+/// the display text of the error (see [`apply_reply`] for how it is
+/// surfaced). `text` is empty when nothing streamed; on error any
+/// partial `text` is kept here for inspection but is *not* shown as
+/// an assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendReply {
+    pub text: String,
+    pub error: Option<String>,
+}
+
+impl BackendReply {
+    /// Successful reply carrying `text` (may be empty).
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: None,
+        }
+    }
+
+    /// Failed reply: accumulated `text` so far plus the error's
+    /// display text.
+    pub fn err(text: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Handle for one in-flight backend reply, owned by the integrator
+/// (`app.rs`), never by [`ChatState`]: the panel has no worker and
+/// its Send button keeps the legacy path (see module docs). Poll it
+/// once per frame with [`Self::poll`]; while
+/// [`Self::is_pending`] is `true` the Send affordance should be
+/// disabled and no second send spawned.
+#[derive(Debug, Default)]
+pub struct ChatSendWorker {
+    /// Receiver of the in-flight reply; `None` when idle (never
+    /// spawned, applied, disconnected, or cancelled).
+    pub rx: Option<Receiver<BackendReply>>,
+}
+
+impl ChatSendWorker {
+    /// Idle worker (`rx == None`).
+    pub fn new() -> Self {
+        Self { rx: None }
+    }
+
+    /// Whether a reply is in flight (spawned but not yet polled to
+    /// completion — note the reply may already be sitting in the
+    /// channel; it counts as pending until [`Self::poll`] applies it).
+    pub fn is_pending(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Spawn a worker reply for an owned history snapshot.
+    /// `messages` is typically `state.messages.clone()` taken after
+    /// the user turn was appended; [`spawn_backend_reply`] excludes
+    /// [`ChatRole::Error`] rows from the snapshot itself.
+    ///
+    /// Returns `false` — spawning nothing and leaving the in-flight
+    /// receiver untouched — when a reply is already pending.
+    pub fn spawn_send(&mut self, backend: HttpAiBackend, messages: Vec<ChatMsg>) -> bool {
+        if self.rx.is_some() {
+            return false;
+        }
+        self.rx = Some(spawn_backend_reply(backend, messages));
+        true
+    }
+
+    /// Append the pending user turn (the composition of
+    /// `append_pending_user_turn` + [`Self::spawn_send`]): the
+    /// non-blocking form of [`send_with_backend`]'s preparation, for
+    /// the integrator who rewires panel Send (steps 1–3 there,
+    /// including staged-edit handling and draft clearing; the reply
+    /// arrives later via [`Self::poll`]).
+    ///
+    /// - Already pending: `Ok(false)`, checked *first*, so `state`
+    ///   is untouched (no orphan user turn without a worker).
+    /// - Blank draft / refused staged edit: the
+    ///   `append_pending_user_turn` error (`"empty message"` /
+    ///   `"nothing to send"`), nothing spawned, `state` unchanged.
+    /// - Otherwise the user turn is appended (draft consumed) and
+    ///   the worker spawned on a snapshot of `state.messages`:
+    ///   `Ok(true)`.
+    pub fn spawn_send_from_state(
+        &mut self,
+        state: &mut ChatState,
+        backend: HttpAiBackend,
+    ) -> Result<bool, AiError> {
+        if self.rx.is_some() {
+            return Ok(false);
+        }
+        append_pending_user_turn(state)?;
+        self.rx = Some(spawn_backend_reply(backend, state.messages.clone()));
+        Ok(true)
+    }
+
+    /// Non-blocking poll: method form of [`poll_reply`].
+    pub fn poll(&mut self, state: &mut ChatState) -> bool {
+        poll_reply(state, &mut self.rx)
+    }
+
+    /// Detach from any in-flight reply. This cannot abort an HTTP
+    /// request already sent (the blocking transport owns its socket
+    /// on the worker thread, bounded by its connect/read timeouts):
+    /// the thread runs to completion and its send is then ignored.
+    /// The conversation keeps the user turn with no reply or error.
+    pub fn cancel(&mut self) {
+        self.rx = None;
+    }
+}
+
+/// Worker history snapshot: clone excluding [`ChatRole::Error`]
+/// rows (mirrors [`run_reply`]'s pre-stream snapshot — local-only
+/// notices are never provider input).
+fn provider_history(messages: &[ChatMsg]) -> Vec<ChatMsg> {
+    messages
+        .iter()
+        .filter(|message| !message.is_error())
+        .cloned()
+        .collect()
+}
+
+/// Collect one reply from `backend` for `history`, mirroring
+/// [`run_reply`]'s chunk precedence: text chunks append in order,
+/// chunks after the first terminal chunk are ignored, a returned
+/// `Err` is authoritative, and a terminal [`AiChunk::Error`] (with
+/// an `Ok` return) maps to [`AiError::Transport`]. Runs on the
+/// worker thread; errors surface as display text in the reply.
+fn collect_backend_reply(backend: &HttpAiBackend, history: &[ChatMsg]) -> BackendReply {
+    let mut text = String::new();
+    let mut saw_terminal = false;
+    let mut chunk_error: Option<String> = None;
+    let mut on_chunk = |chunk: AiChunk| {
+        if saw_terminal {
+            return;
+        }
+        match chunk {
+            AiChunk::Text(part) => text.push_str(&part),
+            AiChunk::Done => {
+                saw_terminal = true;
+            }
+            AiChunk::Error(message) => {
+                saw_terminal = true;
+                chunk_error = Some(message);
+            }
+        }
+    };
+    match backend.stream_reply(history, &mut on_chunk) {
+        Err(error) => BackendReply {
+            text,
+            error: Some(error.to_string()),
+        },
+        Ok(()) => match chunk_error {
+            Some(message) => BackendReply {
+                text,
+                error: Some(AiError::Transport(message).to_string()),
+            },
+            None => BackendReply { text, error: None },
+        },
+    }
+}
+
+/// Spawn the blocking [`HttpAiBackend::stream_reply`] call on a
+/// thread named [`AI_WORKER_THREAD_NAME`] and return the receiver
+/// for its single [`BackendReply`]. `messages` is the history
+/// snapshot (oldest first, including the just-appended user turn);
+/// [`ChatRole::Error`] rows are excluded before the thread starts.
+///
+/// Never panics and never blocks the caller on the network:
+///
+/// - thread-spawn failure drops the sender with the closure, so
+///   the receiver is immediately disconnected and [`poll_reply`]
+///   surfaces [`AI_WORKER_DISCONNECTED_MESSAGE`] instead of hanging;
+/// - a panicking backend is caught (`catch_unwind`) and reported
+///   as [`AI_BACKEND_PANICKED_MESSAGE`];
+/// - a failed send (receiver already dropped via
+///   [`ChatSendWorker::cancel`]) is ignored.
+///
+/// Poll the receiver with [`poll_reply`] (or hold it in a
+/// [`ChatSendWorker`]).
+pub fn spawn_backend_reply(
+    backend: HttpAiBackend,
+    messages: Vec<ChatMsg>,
+) -> Receiver<BackendReply> {
+    let history = provider_history(&messages);
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(AI_WORKER_THREAD_NAME.to_string())
+        .spawn(move || {
+            let reply =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    collect_backend_reply(&backend, &history)
+                })) {
+                    Ok(reply) => reply,
+                    Err(_) => BackendReply {
+                        text: String::new(),
+                        error: Some(AI_BACKEND_PANICKED_MESSAGE.to_string()),
+                    },
+                };
+            let _ = tx.send(reply);
+        });
+    if spawned.is_err() {
+        // The closure (and its sender) was dropped with the failed
+        // spawn, so `rx` is disconnected; `poll_reply` surfaces
+        // `AI_WORKER_DISCONNECTED_MESSAGE` instead of hanging.
+    }
+    rx
+}
+
+/// Fold one completed worker reply into `state`, mirroring
+/// [`run_reply`]'s surfacing (and the legacy `send()` path's
+/// local-only error rows):
+///
+/// - success with text: append one [`ChatMsg::assistant`] and clear
+///   `ai_error`;
+/// - success without text: append nothing, clear `ai_error`
+///   (`run_reply`'s "Done alone" case);
+/// - error before any text: no message appended, the display text
+///   goes to `state.ai_error` (the slot the panel renders);
+/// - error after partial text: the partial text is discarded as a
+///   reply and a [`ChatMsg::error`] with the display text is
+///   appended instead; `ai_error` is cleared (it described the
+///   attempt `run_reply` cleared at its start).
+///
+/// `reply.text` emptiness is the "any text streamed" signal: the
+/// Phase-1 HTTP backend only emits non-empty text chunks, so this
+/// matches `run_reply`'s saw-text test for real replies. The
+/// pending user turn is already in `state.messages` (see
+/// [`ChatSendWorker::spawn_send_from_state`]); this never appends,
+/// removes, or reorders it.
+pub fn apply_reply(state: &mut ChatState, reply: BackendReply) {
+    match reply.error {
+        Some(message) => {
+            if reply.text.is_empty() {
+                state.ai_error = Some(message);
+            } else {
+                state.ai_error = None;
+                state.messages.push(ChatMsg::error(message));
+            }
+        }
+        None => {
+            state.ai_error = None;
+            if !reply.text.is_empty() {
+                state.messages.push(ChatMsg::assistant(reply.text));
+            }
+        }
+    }
+}
+
+/// Non-blocking poll of a worker receiver: `try_recv` only, never
+/// waits. Returns `true` when the poll reached a terminal state —
+/// a reply was applied via [`apply_reply`] and `rx` cleared, or the
+/// sender disconnected without a reply, in which case
+/// [`AI_WORKER_DISCONNECTED_MESSAGE`] is stored in `state.ai_error`
+/// and `rx` cleared (so a dead worker never wedges the panel).
+/// Returns `false` while a reply is pending (receiver kept) or when
+/// `rx` is `None`. Call once per frame; request a repaint while it
+/// returns `false` with a pending receiver if the UI is otherwise idle.
+pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>) -> bool {
+    let receiver = match rx.as_ref() {
+        Some(receiver) => receiver,
+        None => return false,
+    };
+    match receiver.try_recv() {
+        Ok(reply) => {
+            *rx = None;
+            apply_reply(state, reply);
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            *rx = None;
+            state.ai_error = Some(AI_WORKER_DISCONNECTED_MESSAGE.to_string());
+            true
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2370,5 +2707,310 @@ mod tests {
             "# AI Conversation\n\n## User\n\nhi\n\n"
         );
         assert_eq!(export_conversation_plain(&state), "You: hi\n\n");
+    }
+
+    // -- non-blocking worker: spawn + poll -----------------------------------
+    //
+    // Loopback server mirrors `ai_http::tests::serve_once`: one
+    // canned response on an ephemeral port, request captured, 5 s
+    // server read bound. Polls run against a 5 s deadline so a
+    // broken worker fails the test instead of hanging it.
+
+    use crate::ai_http::{AiProviderKind, HttpAiBackend};
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn serve_once_worker(response: String) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().expect("listener port").port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _peer) = listener.accept().expect("accept test client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("server read timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut captured = String::new();
+            let mut content_length: usize = 0;
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).expect("read request line");
+                if read == 0 {
+                    break;
+                }
+                let done = line == "\r\n" || line == "\n";
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                captured.push_str(&line);
+                if done {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).expect("read request body");
+            captured.push_str(&String::from_utf8_lossy(&body));
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            captured
+        });
+        (port, handle)
+    }
+
+    fn canned_worker_response(status_line: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn closed_worker_port() -> u16 {
+        // Bind then drop to get a (very likely) closed port.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    fn worker_backend(base_url: String) -> HttpAiBackend {
+        HttpAiBackend::new(
+            base_url,
+            "test-model",
+            Some("test-key".to_string()),
+            AiProviderKind::OpenAi,
+        )
+    }
+
+    /// Poll (non-blocking `poll_reply` each round) until a terminal
+    /// reply is applied or the deadline passes.
+    fn poll_until_applied(
+        state: &mut ChatState,
+        rx: &mut Option<Receiver<BackendReply>>,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if poll_reply(state, rx) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn spawn_backend_reply_loopback_poll_applies_assistant_reply() {
+        let body = r#"{"choices":[{"message":{"content":"ready from worker"}}]}"#;
+        let (port, server) = serve_once_worker(canned_worker_response("200 OK", body));
+        let backend = worker_backend(format!("http://127.0.0.1:{port}/v1"));
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+
+        let mut rx = Some(spawn_backend_reply(backend, state.messages.clone()));
+        assert!(
+            poll_until_applied(&mut state, &mut rx, Duration::from_secs(5)),
+            "reply must arrive within the timeout: {state:?}"
+        );
+
+        assert!(rx.is_none(), "receiver cleared once applied");
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("hi"),
+                ChatMsg::assistant("ready from worker"),
+            ]
+        );
+        assert_eq!(state.ai_error, None);
+        let request = server.join().expect("server thread");
+        assert!(
+            request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+            "request: {request}"
+        );
+        assert!(request.contains("\"content\":\"hi\""), "{request}");
+    }
+
+    #[test]
+    fn spawn_send_from_state_appends_user_once_until_polled() {
+        let body = r#"{"choices":[{"message":{"content":"done on the worker"}}]}"#;
+        let (port, server) = serve_once_worker(canned_worker_response("200 OK", body));
+        let mut state = configured();
+        state.draft = "  add a title card  ".to_string();
+        let mut worker = ChatSendWorker::new();
+        assert!(!worker.is_pending());
+        assert!(worker.rx.is_none());
+
+        assert_eq!(
+            worker.spawn_send_from_state(
+                &mut state,
+                worker_backend(format!("http://127.0.0.1:{port}/v1")),
+            ),
+            Ok(true)
+        );
+
+        // User turn appended and draft consumed synchronously; the
+        // reply itself has not been applied yet.
+        assert!(worker.is_pending());
+        assert_eq!(state.draft, "");
+        assert_eq!(state.messages, vec![ChatMsg::user("add a title card")]);
+
+        // A second spawn while pending is refused before touching
+        // state (no orphan user turn, receiver kept).
+        assert_eq!(
+            worker.spawn_send_from_state(
+                &mut state,
+                worker_backend("http://127.0.0.1:9/v1".to_string()),
+            ),
+            Ok(false)
+        );
+        assert!(
+            !worker.spawn_send(
+                worker_backend("http://127.0.0.1:9/v1".to_string()),
+                vec![ChatMsg::user("orphan")],
+            ),
+            "spawn_send must refuse while a reply is pending"
+        );
+        assert_eq!(state.messages, vec![ChatMsg::user("add a title card")]);
+
+        assert!(
+            poll_until_applied(&mut state, &mut worker.rx, Duration::from_secs(5)),
+            "reply must arrive within the timeout: {state:?}"
+        );
+        assert!(!worker.is_pending());
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("add a title card"),
+                ChatMsg::assistant("done on the worker"),
+            ]
+        );
+        assert_eq!(state.ai_error, None);
+        let request = server.join().expect("server thread");
+        assert!(
+            request.contains("\"content\":\"add a title card\""),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn spawn_send_from_state_blank_draft_errors_without_spawning() {
+        let mut state = configured();
+        state.draft = "   ".to_string();
+        state.ai_error = Some("keep error".to_string());
+        let before = state.clone();
+        let mut worker = ChatSendWorker::new();
+
+        let error = worker
+            .spawn_send_from_state(
+                &mut state,
+                worker_backend("http://127.0.0.1:9/v1".to_string()),
+            )
+            .expect_err("blank draft must err");
+        assert_eq!(error, AiError::Transport("empty message".to_string()));
+        assert_eq!(state, before, "blank draft must change nothing");
+        assert!(!worker.is_pending(), "nothing may spawn for a blank draft");
+    }
+
+    #[test]
+    fn spawn_backend_reply_to_closed_port_polls_into_ai_error() {
+        let port = closed_worker_port();
+        let backend = worker_backend(format!("http://127.0.0.1:{port}/v1"));
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+
+        let mut rx = Some(spawn_backend_reply(backend, state.messages.clone()));
+        assert!(
+            poll_until_applied(&mut state, &mut rx, Duration::from_secs(5)),
+            "error reply must arrive within the timeout: {state:?}"
+        );
+
+        assert!(rx.is_none(), "receiver cleared once the error is applied");
+        // No text streamed: user turn kept, no message appended, the
+        // failure lands in `ai_error` (mirrors `run_reply`).
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        let error = state.ai_error.expect("connect failure stored in ai_error");
+        assert!(error.contains("connect"), "error: {error}");
+    }
+
+    #[test]
+    fn apply_reply_surfaces_like_run_reply() {
+        // Success with text: assistant appended, stale error cleared.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        state.ai_error = Some("stale".to_string());
+        apply_reply(&mut state, BackendReply::ok("hello"));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::assistant("hello")]
+        );
+        assert_eq!(state.ai_error, None);
+
+        // Success without text (Done alone): nothing appended.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        state.ai_error = Some("stale".to_string());
+        apply_reply(&mut state, BackendReply::ok(""));
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, None);
+
+        // Error before any text: stored in `ai_error`, no message.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        apply_reply(&mut state, BackendReply::err("", "connection refused"));
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, Some("connection refused".to_string()));
+
+        // Error after partial text: partial text is not kept as an
+        // assistant reply; a local Error message replaces it and
+        // `ai_error` is cleared (mid-stream `run_reply` semantics).
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        state.ai_error = Some("stale".to_string());
+        apply_reply(&mut state, BackendReply::err("partial", "stream broke"));
+        assert_eq!(
+            state.messages,
+            vec![ChatMsg::user("hi"), ChatMsg::error("stream broke")]
+        );
+        assert_eq!(state.ai_error, None);
+        assert!(state.messages.iter().all(|m| !m.is_assistant()));
+
+        // Method form delegates to the free function.
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+        state.apply_reply(BackendReply {
+            text: "via method".to_string(),
+            error: None,
+        });
+        assert_eq!(state.last_message(), Some(&ChatMsg::assistant("via method")));
+    }
+
+    #[test]
+    fn poll_reply_empty_keeps_receiver_disconnected_surfaces_and_clears() {
+        let mut state = state_with(vec![ChatMsg::user("hi")]);
+
+        // No receiver: nothing to poll.
+        assert!(!poll_reply(&mut state, &mut None));
+
+        // Pending: false, receiver kept, state untouched.
+        let (tx, channel_rx) = mpsc::channel::<BackendReply>();
+        let mut rx = Some(channel_rx);
+        assert!(!poll_reply(&mut state, &mut rx));
+        assert!(rx.is_some(), "pending receiver must be kept");
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(state.ai_error, None);
+
+        // Sender vanished without a reply: terminal — error stored,
+        // receiver cleared, messages untouched.
+        drop(tx);
+        assert!(poll_reply(&mut state, &mut rx));
+        assert!(rx.is_none(), "disconnected receiver must be cleared");
+        assert_eq!(state.messages, vec![ChatMsg::user("hi")]);
+        assert_eq!(
+            state.ai_error,
+            Some(AI_WORKER_DISCONNECTED_MESSAGE.to_string())
+        );
+
+        // Worker method form agrees (idle worker polls false).
+        let mut worker = ChatSendWorker::default();
+        assert!(!worker.poll(&mut state));
+        assert!(!worker.is_pending());
+        worker.cancel();
+        assert!(!worker.is_pending());
     }
 }

@@ -22,7 +22,7 @@
 //! `ctx` is T21's `TauriFfmpegArgsContext` as sent by the frontend:
 //! `{ settings, project, outputPath, jobId, width, height, frameRate,
 //!    totalFrames, audioWavPath?, captionSidecarPath?, captionLanguage?,
-//!    videoFilter? }`.
+//!    captionBurnIn?, videoFilter? }`.
 //! `project`/`jobId`/`totalFrames` are
 //! accepted and unused (the pipe keys jobs by id, ffmpeg counts frames, and
 //! `TauriFFmpegBackend::start` rejects colour-managed/HDR before spawn;
@@ -61,6 +61,30 @@
 //! whole-file export is likewise rejected (named error: caption sidecar
 //! requires mp4) -- `mov_text` is never silently muxed into Matroska.
 //!
+//! CAPTION BURN-IN: opt-in strict-bool `ctx.captionBurnIn` (absent/null/
+//! `false` = off, byte-identical baseline argv; any other type is an
+//! `Err` naming the key). When `true`, `ctx.captionSidecarPath` (ASS from
+//! the native editor, or SRT) is NOT added as an `-i` input and NOT muxed:
+//! no sidecar whitelist pair, no pinned `-map`/`mov_text`, no language
+//! metadata (`captionLanguage` is still type-validated, just not emitted).
+//! Instead `,subtitles='<escaped>'` is appended LAST to the single pinned
+//! `-vf` value (after `scale=...` and any valid `videoFilter`), so libass
+//! draws the cues over the scaled/graded picture. `force_style` is never
+//! emitted: for ASS input the file's `[V4+ Styles]` line is authoritative,
+//! and a builder-level override would be a second source of truth.
+//! `captionBurnIn=true` without a present/non-blank sidecar is an `Err`
+//! naming both keys; in segment mode it is likewise rejected (segments are
+//! video-only MPEG-TS pieces whose frames start at 0 while cue times are
+//! timeline-absolute). The design scopes burn-in to whole-file MP4 and
+//! does not define an mkv shape, so mkv + burn-in is rejected here
+//! (`caption burn-in requires mp4`) rather than guessed -- mirroring the
+//! sidecar's mkv rejection above. Path escaping follows the empirically
+//! verified rule (design §5.2): `\` -> `/`, then `:` -> `\:`, wrapped in
+//! single quotes (see `subtitles_filter_arg`); a path containing `'`, a
+//! control character or `://` is rejected with an `Err` naming
+//! `ctx.captionSidecarPath` (an apostrophe cannot be represented safely
+//! in the filter argument).
+//!
 //! VIDEO FILTER (T763): opt-in `ctx.videoFilter` (camelCase, like
 //! `audioWavPath`/`captionSidecarPath` here and the
 //! `editor_core_ctx_for_settings` keys `outputPath`/`totalFrames` in
@@ -93,7 +117,8 @@
 //! pure-pipe mode without one either: `pipe:0` itself carries the pair,
 //! which its `pipe` entry permits), the optional whole-file mixdown WAV
 //! (`ctx.audioWavPath`), and the optional whole-file caption sidecar
-//! (`ctx.captionSidecarPath`). Segment mode therefore carries exactly
+//! (`ctx.captionSidecarPath`, mux case only -- burn-in adds no `-i`, see
+//! CAPTION BURN-IN above). Segment mode therefore carries exactly
 //! one pair (pipe only: the WAV is ignored and a sidecar is rejected
 //! there). Byte-compat: the argv changes for ALL consumers -- notably
 //! `desktop-tauri`, whose thin wrapper delegates here and whose spawn
@@ -162,6 +187,7 @@
 //! | `-y` + rawvideo rgba pipe input | verbatim `-y -f rawvideo -pix_fmt rgba -s WxH -r FPS -thread_queue_size N -protocol_whitelist file,pipe -i pipe:0` |
 //! | `audioWavPath` (temp WAV, always present on Electron) | `-protocol_whitelist file,pipe -i ctx.audioWavPath` only when present/non-empty (video-only export otherwise) |
 //! | `captionInputs` (SRT -> mov_text, Electron `captionMuxArgs`) | `-protocol_whitelist file,pipe -i ctx.captionSidecarPath` when present/non-empty (whole-file MP4 only), then `-map 0:v:0` (+ `-map <wav>:a:0` with audio) `-map <sidecar>:0 -c:s:0 mov_text -metadata:s:s:0 language=<ctx.captionLanguage if 3 lowercase letters, else und>` |
+//! | `captionBurnIn` (opt-in strict bool; no Electron equivalent) | when `true` (whole-file MP4 only): sidecar NOT muxed (no `-i`/`-map`/`mov_text`/language metadata); the single `-vf` gains `,subtitles='<escaped sidecar path>'` LAST (after any `videoFilter`; no `force_style`) |
 //! | `audioCodecFor` mp4/mkv -> aac; `audioBitrateKbps` clamped 32..512 | `-c:a aac` (+ `-b:a Nk` when `audioSettings.bitrate` set), with an audio input only |
 //! | mp4 -> `-movflags +faststart`, no `-f` (`explicitMuxerArgs`); mkv -> `-f matroska`, no `-movflags` | mp4 verbatim (muxer inferred from the .mp4 output path); mkv explicit muxer before `outputPath` (mirrors native `export.rs`), output extension not consulted |
 //! | `-progress pipe:2` (`ExportJob` parses stderr) | `-progress pipe:2 -nostats` (`-nostats` is the Tauri addition: keeps stats chatter out of the progress stream) |
@@ -545,6 +571,31 @@ fn validated_video_filter(ctx: &Value) -> Option<String> {
     }
 }
 
+/// `subtitles='<escaped-path>'` filter fragment for caption burn-in
+/// (design §5.2): the sidecar path with `\` -> `/`, then `:` -> `\:`,
+/// wrapped in single quotes -- the shape probed against the bundled
+/// ffmpeg, where a bare drive colon splits filter options and quoted
+/// backslash separators are mangled by the filtergraph parser. Paths
+/// containing `'`, a control character or `://` cannot be represented
+/// safely (an apostrophe has no working escape inside the quotes, and
+/// `://` would let the filter open a remote protocol) and are rejected
+/// with an error naming `ctx.captionSidecarPath`. Pure string transform:
+/// no I/O, so the native direct builder can reuse it (design §5.1.6).
+pub fn subtitles_filter_arg(path: &str) -> Result<String, String> {
+    if path.contains('\'')
+        || path.contains("://")
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err(format!(
+            "ctx.captionSidecarPath {path:?} cannot be used for caption burn-in: \
+             paths containing a single quote, a control character or '://' cannot \
+             be represented safely in the subtitles filter argument"
+        ));
+    }
+    let escaped = path.replace('\\', "/").replace(':', "\\:");
+    Ok(format!("subtitles='{escaped}'"))
+}
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -570,7 +621,8 @@ pub fn export_build_args(ctx: Value) -> Result<Vec<String>, String> {
 /// PROTOCOL WHITELIST (T858): `-protocol_whitelist file,pipe` immediately
 /// precedes EVERY `-i` emitted below (the unconditional `pipe:0` input,
 /// the optional whole-file WAV input, and the optional whole-file caption
-/// sidecar input; segment mode has only the pipe input). Input options
+/// sidecar input, mux case only -- `captionBurnIn` adds no input; segment
+/// mode has only the pipe input). Input options
 /// are per-input, so the pair repeats rather than appearing once.
 /// Byte-compat: this changes the argv for all consumers (including
 /// desktop-tauri, which delegates here and spawns the result verbatim);
@@ -785,10 +837,60 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
             return Err("ctx.captionSidecarPath must be a string when present".to_string())
         }
     };
+    // Optional caption burn-in (`ctx.captionBurnIn`, strict bool; see the
+    // module header's CAPTION BURN-IN section): absent/null/false keep the
+    // byte-identical baseline (the sidecar muxes as a stream, as below).
+    // When true the sidecar is burned in by the `subtitles` filter instead
+    // of being muxed, so it needs a path -- and whole-file MP4 only. These
+    // checks precede the mux sidecar's own segment/mkv rejections so a
+    // burn-in request gets the burn-in-named error.
+    let caption_burn_in: bool = match ctx.get("captionBurnIn") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err("ctx.captionBurnIn must be a boolean when present".to_string())
+        }
+    };
+    let caption_burn_in_filter: Option<String> = if caption_burn_in {
+        let sidecar = caption_sidecar_path.as_ref().ok_or_else(|| {
+            "ctx.captionBurnIn requires ctx.captionSidecarPath (a non-blank \
+             sidecar path string): set captionBurnIn=false or pass the sidecar \
+             to burn in"
+                .to_string()
+        })?;
+        if segment.is_some() {
+            return Err(
+                "unsupported captionBurnIn in segment mode yet: export_build_args \
+                 builds video-only MPEG-TS segments; caption burn-in is \
+                 whole-file MP4 only (cue timestamps are timeline-absolute \
+                 while a segment run's frames start at 0)"
+                    .to_string(),
+            );
+        }
+        if is_mkv {
+            return Err(
+                "unsupported captionBurnIn for mkv yet: caption burn-in requires mp4 \
+                 (whole-file MP4 only in this builder; export as mp4 or without \
+                 caption burn-in)"
+                    .to_string(),
+            );
+        }
+        Some(subtitles_filter_arg(sidecar)?)
+    } else {
+        None
+    };
     if segment.is_some() && caption_sidecar_path.is_some() {
         return Err(
             "unsupported captionSidecarPath in segment mode yet: export_build_args builds \
              video-only MPEG-TS segments; embedded captions belong to the whole-file MP4 export"
+                .to_string(),
+        );
+    }
+    if is_mkv && caption_sidecar_path.is_some() {
+        return Err(
+            "unsupported captionSidecarPath for mkv yet: caption sidecar requires mp4 \
+             (embedded mov_text captions are MP4-only in this builder; export as mp4 \
+             or without embedded captions)"
                 .to_string(),
         );
     }
@@ -941,8 +1043,10 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
     }
     args.push("-pix_fmt".to_string());
     args.push("yuv420p".to_string());
-    if is_x265 {
-        // Apple players require the hvc1 tag in MP4 (Electron does the same).
+    if is_x265 && !is_mkv {
+        // Apple players require the hvc1 tag in MP4 (Electron does the same);
+        // segments join into mp4/mov finals, so they keep it too. hvc1 is an
+        // MP4 track tag -- suppress it for mkv (Matroska has no such tag).
         args.push("-tag:v".to_string());
         args.push("hvc1".to_string());
     }
@@ -981,8 +1085,17 @@ pub fn build_args(ctx: &Value) -> Result<Vec<String>, String> {
                 args.push(format!("{kbps}k"));
             }
         }
-        args.push("-movflags".to_string());
-        args.push("+faststart".to_string());
+        // Container tail (mirrors native `export.rs`): mp4 infers its muxer
+        // from the output extension and takes faststart; mkv forces the
+        // matroska muxer explicitly (robust even if `outputPath` lacks a
+        // `.mkv` extension) and takes no `-movflags` (MP4-only).
+        if is_mkv {
+            args.push("-f".to_string());
+            args.push("matroska".to_string());
+        } else {
+            args.push("-movflags".to_string());
+            args.push("+faststart".to_string());
+        }
     }
     args.push("-progress".to_string());
     args.push("pipe:2".to_string());
@@ -1024,6 +1137,13 @@ mod tests {
             "totalFrames": 900,
             "audioWavPath": "/tmp/audio.wav"
         })
+    }
+
+    fn mkv_ctx() -> Value {
+        let mut ctx = base_ctx();
+        ctx["settings"]["format"] = json!("mkv");
+        ctx["outputPath"] = json!("/tmp/out.mkv");
+        ctx
     }
 
     fn pair(args: &[String], flag: &str, value: &str) -> bool {
@@ -1110,6 +1230,161 @@ mod tests {
         ctx["settings"]["colorDepth"] = json!(10);
         let err = build_args(&ctx).expect_err("10-bit must be rejected");
         assert!(err.contains("unsupported colorDepth 10 yet"), "{err}");
+    }
+
+    #[test]
+    fn mkv_whole_file_argv_exact_matroska_no_faststart() {
+        // G1 exact golden: identical to the mp4 whole-file golden except
+        // the container tail (`-f matroska` for `-movflags +faststart`)
+        // and the output path, which stays last.
+        let args = build_args(&mkv_ctx()).expect("mkv ctx builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "/tmp/audio.wav",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-crf",
+            "22",
+            "-preset",
+            "fast",
+            "-g",
+            "60",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-f",
+            "matroska",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mkv",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        assert!(pair(&args, "-f", "matroska"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-movflags"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "+faststart"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-tag:v"), "{}", args.join(" "));
+        let matroska_at = args
+            .iter()
+            .position(|a| a == "matroska")
+            .expect("matroska muxer present");
+        assert!(
+            matroska_at + 1 < args.len() - 1,
+            "matroska pair must precede output: {}",
+            args.join(" ")
+        );
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mkv"));
+    }
+
+    #[test]
+    fn mkv_h265_omits_hvc1_tag() {
+        // G1: hvc1 is an MP4 track tag; mkv x265 must not emit it (the
+        // mp4 and segment-mov/mp4 h265 cases keep it, pinned elsewhere).
+        let mut ctx = mkv_ctx();
+        ctx["settings"]["codec"] = json!("h265");
+        let args = build_args(&ctx).expect("mkv h265 ctx builds");
+        assert!(pair(&args, "-c:v", "libx265"), "{}", args.join(" "));
+        assert!(pair(&args, "-crf", "23"), "{}", args.join(" "));
+        assert!(pair(&args, "-f", "matroska"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-tag:v"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "hvc1"), "{}", args.join(" "));
+        assert!(!args.iter().any(|a| a == "-movflags"), "{}", args.join(" "));
+    }
+
+    #[test]
+    fn mkv_caption_sidecar_is_rejected_not_muxed_as_mov_text() {
+        // G1: embedded captions are MP4-only here; never mux mov_text
+        // into Matroska silently.
+        let mut ctx = mkv_ctx();
+        ctx["captionSidecarPath"] = json!("/tmp/captions.srt");
+        let err = build_args(&ctx).expect_err("mkv + sidecar must be rejected");
+        assert!(
+            err.contains("unsupported captionSidecarPath for mkv yet"),
+            "{err}"
+        );
+        assert!(err.contains("caption sidecar requires mp4"), "{err}");
+        assert!(err.contains("mov_text"), "{err}");
+    }
+
+    #[test]
+    fn segment_mode_rejects_mkv_with_segment_specific_error() {
+        // G4: mkv finals are single-encode-only in this builder.
+        let mut ctx = segment_ctx();
+        ctx["settings"]["format"] = json!("mkv");
+        let err = build_args(&ctx).expect_err("segment + mkv must be rejected");
+        assert!(err.contains("unsupported container 'mkv' yet"), "{err}");
+        assert!(err.contains("segment mode supports only mp4"), "{err}");
+        assert!(err.contains("whole-file only"), "{err}");
+
+        // The split: segment mp4/mov finals still build as MPEG-TS pieces.
+        for format in ["mp4", "mov"] {
+            let mut ctx = segment_ctx();
+            ctx["settings"]["format"] = json!(format);
+            let args = build_args(&ctx).expect("segment mp4/mov ctx builds");
+            assert!(pair(&args, "-f", "mpegts"), "{format}: {}", args.join(" "));
+        }
+    }
+
+    #[test]
+    fn format_is_trimmed_and_lowercased_before_matching() {
+        // Audit G1 (Low): normalize like the other format parsers.
+        let mut ctx = mkv_ctx();
+        ctx["settings"]["format"] = json!(" MKV ");
+        assert_eq!(
+            build_args(&ctx).expect("padded MKV builds"),
+            build_args(&mkv_ctx()).expect("mkv builds")
+        );
+
+        let baseline = build_args(&base_ctx()).expect("mp4 builds");
+        let mut ctx = base_ctx();
+        ctx["settings"]["format"] = json!(" Mp4 ");
+        assert_eq!(
+            build_args(&ctx).expect("mixed-case Mp4 builds"),
+            baseline,
+            "normalized mp4 must keep the mp4 argv byte-identical"
+        );
+
+        // Normalization feeds the segment gate too (error names 'mkv').
+        let mut ctx = segment_ctx();
+        ctx["settings"]["format"] = json!(" MKV ");
+        let err = build_args(&ctx).expect_err("segment padded MKV rejected");
+        assert!(err.contains("unsupported container 'mkv' yet"), "{err}");
+        assert!(err.contains("segment mode supports only mp4"), "{err}");
     }
 
     #[test]

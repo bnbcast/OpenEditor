@@ -5,18 +5,27 @@
 //! command line:
 //!
 //! ```text
-//! cargo run -p openreel-native-editor -- [--version | --help] [project-path]
+//! cargo run -p openreel-native-editor -- [--version | --help] [--project <path> | <project-path.oreel>]
 //! cargo run -p openreel-native-editor -- <media-path> <width> <height> [duration-sec] [fps]
 //! cargo run -p openreel-native-editor -- --preview <media-path> --width <n> --height <n> [--duration <s>] [--fps <f>]
 //! ```
 //!
-//! CLI seam (T797): `CliArgs` / `parse_cli_args` / `parse_cli_args_os` /
-//! `cli_args_from_env` below parse `--version`/`-V`, `--help`/`-h`, the
-//! `--` separator, and the first positional argument. `--version` and
-//! `--help` exit before any GUI launches. The project path is parsed
-//! and logged but NOT yet passed to the app (see the TODO at the
-//! fallback launch in `main`): `app.rs` is owned by another agent, so
-//! the integrator threads it through there.
+//! CLI seam (T797/T1234): `CliArgs` / `parse_cli_args` /
+//! `parse_cli_args_os` / `cli_args_from_env` below parse
+//! `--version`/`-V`, `--help`/`-h`, the `--` separator, and the
+//! first positional argument. `--version` and `--help` exit before
+//! any GUI launches. `take_project_arg` then extracts an explicit
+//! `--project <path>` (or `--project=<path>`) value, else a first
+//! positional ending in `.oreel`, suppressing preview-shaped and
+//! `--version`/`--help` invocations; `validated_project_arg`
+//! additionally requires the candidate to exist and be a file
+//! (a missing/non-file candidate warns on stderr and falls back
+//! to the welcome screen -- never a panic or nonzero exit). The
+//! validated path is logged but NOT yet passed to the app (see
+//! the TODO at the fallback launch in `main`): `app.rs` is owned
+//! by another agent and integrator wiring there is still pending,
+//! because `NativeEditorApp::open_project_path` is private and no
+//! public constructor accepts a project path.
 //!
 //! The classifier (T896: `is_preview_invocation` /
 //! `classify_launch_mode` / `effective_project_path`) then
@@ -40,7 +49,7 @@ use openreel_native_editor::app::{
 };
 use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Command-line arguments parsed from `argv` (T797 seam; see the
 /// module docs). Pure data: `main` decides what each field does.
@@ -368,6 +377,113 @@ pub fn classify_launch_mode(cli: &CliArgs, args: &[OsString]) -> CliLaunchMode {
     }
 }
 
+/// Whether `path` ends in `.oreel` (ASCII case-insensitive, so
+/// `PROJ.OREEL` counts; a bare `.oreel` file name also counts).
+fn has_oreel_extension(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".oreel")
+}
+
+/// First explicit `--project` value in `args` (argv0 skipped),
+/// stopping at a `--` separator. Supports `--project <path>` (the
+/// next token is consumed as the value, byte-exact, unless it is
+/// the `--` terminator or missing, in which case there is no
+/// explicit value) and `--project=<path>` (an empty value is
+/// ignored and scanning continues). The first explicit value
+/// wins. Pure: no I/O, no panics.
+fn explicit_project_arg(args: &[OsString]) -> Option<PathBuf> {
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--" {
+            return None;
+        }
+        if lossy == "--project" {
+            return match args.get(index + 1) {
+                Some(next) if next.to_string_lossy() != "--" => {
+                    Some(PathBuf::from(next.clone()))
+                }
+                _ => None,
+            };
+        }
+        if let Some(value) = lossy.strip_prefix("--project=") {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+/// Extract the project-path candidate from `args` (argv0
+/// included), if any (T1234). Pure: no filesystem access, no
+/// panics; existence is [`validated_project_arg`]'s job.
+///
+/// Precedence: an explicit `--project <path>` / `--project=<path>`
+/// value (see `explicit_project_arg`; any extension, the user
+/// named it explicitly) wins over a positional; otherwise the
+/// first positional counts only when it ends in `.oreel`
+/// (case-insensitive). Unknown flags are ignored without
+/// consuming the next token, and `--` ends flag parsing (so a
+/// `--project` after `--` is an ordinary positional).
+///
+/// Returns `None` for preview invocations in either form (see
+/// [`is_preview_invocation`] -- e.g. `<media> 640 480`, even when
+/// the media is named `*.oreel`), for `--version`/`--help`
+/// invocations (those exit in `main` before any launch), for a
+/// missing `--project` value, and when no candidate token exists.
+pub fn take_project_arg(args: &[OsString]) -> Option<PathBuf> {
+    let cli = parse_cli_args_os(args.iter().cloned());
+    if cli.print_version || cli.show_help || is_preview_invocation(args) {
+        return None;
+    }
+    if let Some(path) = explicit_project_arg(args) {
+        return Some(path);
+    }
+    cli.project_path.filter(|path| has_oreel_extension(path))
+}
+
+/// Validate a syntactic project candidate: `Some(path)` only when
+/// `path` exists and is a file (symlinks followed). A candidate
+/// that is missing or not a file logs a warning on stderr and
+/// yields `None`, so the caller launches the welcome screen
+/// normally -- never a panic or a nonzero exit from this check.
+fn validated_existing_project_file(path: PathBuf) -> Option<PathBuf> {
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Some(path),
+        Ok(_) => {
+            eprintln!(
+                "openeditor-native: project path {} is not a file; \
+                 starting with the welcome screen",
+                path.display()
+            );
+            None
+        }
+        Err(_) => {
+            eprintln!(
+                "openeditor-native: project file {} not found; \
+                 starting with the welcome screen",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// [`take_project_arg`] plus existence validation (T1234):
+/// `Some` only for a candidate that exists and is a file. A
+/// syntactically present but missing/non-file candidate warns on
+/// stderr and yields `None` (welcome-screen fallback); no
+/// candidate at all yields `None` silently. Never panics.
+///
+/// `main` currently only logs the result: threading it into the
+/// app launch is pending in `app.rs` (see the TODO in `main`),
+/// because `open_project_path` is private there and no public
+/// constructor accepts a project path.
+pub fn validated_project_arg(args: &[OsString]) -> Option<PathBuf> {
+    take_project_arg(args).and_then(validated_existing_project_file)
+}
+
 fn main() -> eframe::Result<()> {
     openreel_native_editor::crash::install_crash_hook();
 
@@ -387,6 +503,7 @@ fn main() -> eframe::Result<()> {
         println!("Options:");
         println!("  -h, --help       Print help and exit");
         println!("  -V, --version    Print version and exit");
+        println!("      --project <path>  Project file to open at startup (also --project=<path>)");
         println!("  --preview <media>  Preview spike launch; <media> follows --preview (requires --width and --height)");
         println!("      --width <n>    Preview width, > 0 (required with --preview)");
         println!("      --height <n>   Preview height, > 0 (required with --preview)");
@@ -394,7 +511,7 @@ fn main() -> eframe::Result<()> {
         println!("      --fps <f>      Preview frame rate (default 0)");
         println!();
         println!("Arguments:");
-        println!("  [PROJECT_PATH]   Project file to open at startup (app wiring follows)");
+        println!("  [PROJECT_PATH]   Project file to open at startup (positional *.oreel, or --project <path>)");
         return Ok(());
     }
 
@@ -446,27 +563,64 @@ fn main() -> eframe::Result<()> {
             // Logged on the full-editor path only, and only for an
             // `Editor` project: a preview launch returned above, and
             // its first positional is a media path, not a project.
-            if let Some(path) = &project_path {
+            //
+            // T1234: `take_project_arg` extracts a `.oreel`
+            // positional / `--project <path>` candidate and
+            // `validated_project_arg` requires exists+is_file; a
+            // missing/non-file candidate has already warned on
+            // stderr inside the validator and simply falls through
+            // to the welcome screen below (no panic, no nonzero
+            // exit). The classifier's `project_path` log below is
+            // kept only for the legacy any-first-positional case
+            // with no T1234 candidate (e.g. an invalid preview
+            // tail), preserving the pre-existing log line.
+            let candidate = take_project_arg(&raw_args);
+            let validated = validated_project_arg(&raw_args);
+            if let Some(path) = &validated {
                 eprintln!(
                     "openeditor-native: opening {} (app wiring follows)",
                     path.display()
                 );
-                // TODO(T797 integrator): `project_path` is
-                // deliberately not passed to the app yet (`app.rs` is
-                // owned by another agent). Exact wiring point: thread
-                // `Option<PathBuf>` through `run_native_with_fallback`
-                // and `launch_native` in `app.rs` so each attempt's
-                // freshly built AppCreator closure clones it and,
-                // after `NativeEditorApp::new(cc)`, calls the
-                // module-private `open_project_path(path)` when `Some`
-                // (the initial open; `false` leaves the welcome screen
-                // up with an "Open failed" status). The closure is
-                // `FnOnce` and rebuilt per attempt, so clone the path
-                // into every attempt. Pass this classifier's
-                // `project_path` (equivalently
-                // `effective_project_path(&cli, &raw_args)`), never
-                // raw `cli.project_path`: the preview-spike form's
-                // first positional is a media path.
+                // TODO(T797/T1234 integrator): `validated` is
+                // deliberately not passed to the app yet (`app.rs`
+                // is owned by another agent, T1234 confined to
+                // `main.rs`). Verified in `app.rs`: `open_project_path`
+                // (line 2296) is private `fn(&mut self, PathBuf) -> bool`,
+                // NO public constructor accepts a project path
+                // (`blank` is private, `new` takes only
+                // `&CreationContext`, `with_preview_source` is
+                // preview-only), and the only public launch entries
+                // are `run_native_with_fallback()` (no args),
+                // `run_native()` (delegates to it), and
+                // `run_native_with_app(app)` (needs a pre-built app,
+                // which `main` cannot build without a
+                // `CreationContext`). Exact wiring (the launch call
+                // below is intentionally left unchanged by T1234):
+                // thread `Option<PathBuf>` through
+                // `run_native_with_fallback(project_path)` and
+                // `launch_native(attempt, project_path)` in
+                // `app.rs`, cloning per attempt (`run_native()`
+                // passes `None`), and inside the AppCreator
+                // closure, right after
+                // `let mut app = NativeEditorApp::new(cc);`, add:
+                //   if let Some(path) = project_path.clone() { app.open_project_path(path); }
+                // (the initial open; `false` leaves the welcome
+                // screen up with an "Open failed" status). The
+                // closure is `FnOnce` and rebuilt per attempt, so
+                // clone the path into every attempt. In `main`,
+                // hoist `validated` above the `match` (or store it
+                // in a pre-match binding) and change the final call
+                // to `run_native_with_fallback(validated)`; pass
+                // this validated value, never raw
+                // `cli.project_path` (the preview-spike form's
+                // first positional is a media path).
+            } else if candidate.is_none() {
+                if let Some(path) = &project_path {
+                    eprintln!(
+                        "openeditor-native: opening {} (app wiring follows)",
+                        path.display()
+                    );
+                }
             }
         }
     }
@@ -1158,6 +1312,188 @@ mod tests {
         assert_eq!(
             effective_project_path(&cli, &raw),
             Some(PathBuf::from("media.mp4"))
+        );
+    }
+
+    // ---- T1234: `.oreel` positional / `--project` extraction ----
+
+    #[test]
+    fn take_project_arg_table() {
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&[], None),
+            (&["openeditor-native"], None),
+            // argv0 is always skipped, whatever it contains.
+            (&["proj.oreel"], None),
+            (&["openeditor-native", "proj.oreel"], Some("proj.oreel")),
+            (&["openeditor-native", "PROJ.OREEL"], Some("PROJ.OREEL")),
+            (
+                &["openeditor-native", "some/dir/proj.oreel"],
+                Some("some/dir/proj.oreel"),
+            ),
+            (&["openeditor-native", ".oreel"], Some(".oreel")),
+            // First positional wins.
+            (
+                &["openeditor-native", "first.oreel", "second.oreel"],
+                Some("first.oreel"),
+            ),
+            // Non-.oreel positional is not a project candidate.
+            (&["openeditor-native", "media.mp4"], None),
+            (&["openeditor-native", "proj.oreel.bak"], None),
+            (&["openeditor-native", "-"], None),
+            // Explicit --project, space and `=` forms, any extension.
+            (
+                &["openeditor-native", "--project", "proj.oreel"],
+                Some("proj.oreel"),
+            ),
+            (
+                &["openeditor-native", "--project", "custom.bin"],
+                Some("custom.bin"),
+            ),
+            (
+                &["openeditor-native", "--project=proj.oreel"],
+                Some("proj.oreel"),
+            ),
+            (&["openeditor-native", "--project="], None),
+            // Missing --project value.
+            (&["openeditor-native", "--project"], None),
+            // First explicit wins; explicit beats positional.
+            (
+                &[
+                    "openeditor-native",
+                    "--project",
+                    "first.oreel",
+                    "--project",
+                    "second.oreel",
+                ],
+                Some("first.oreel"),
+            ),
+            (
+                &["openeditor-native", "other.oreel", "--project", "explicit.oreel"],
+                Some("explicit.oreel"),
+            ),
+            // Unknown flags are ignored and do not consume the next token.
+            (
+                &["openeditor-native", "--bogus", "proj.oreel"],
+                Some("proj.oreel"),
+            ),
+            (
+                &["openeditor-native", "--bogus=1", "proj.oreel"],
+                Some("proj.oreel"),
+            ),
+            (&["openeditor-native", "--bogus"], None),
+            // `--` terminator: a positional still counts, the
+            // `--project` spelling after it does not.
+            (&["openeditor-native", "--", "proj.oreel"], Some("proj.oreel")),
+            (&["openeditor-native", "--", "--project", "proj.oreel"], None),
+            (&["openeditor-native", "--", "--project"], None),
+            // `--project` followed by `--`: no explicit value, but
+            // the positional after the terminator still counts.
+            (
+                &["openeditor-native", "--project", "--", "proj.oreel"],
+                Some("proj.oreel"),
+            ),
+            // Version/help suppression (main exits on them first).
+            (&["openeditor-native", "--help", "proj.oreel"], None),
+            (&["openeditor-native", "-h", "proj.oreel"], None),
+            (&["openeditor-native", "--version", "proj.oreel"], None),
+            (&["openeditor-native", "--", "--help"], None),
+            // Preview suppression, positional and flag forms.
+            (&["openeditor-native", "media.mp4", "640", "480"], None),
+            (&["openeditor-native", "proj.oreel", "640", "480"], None),
+            (
+                &[
+                    "openeditor-native",
+                    "--preview",
+                    "media.mp4",
+                    "--width",
+                    "640",
+                    "--height",
+                    "480",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "openeditor-native",
+                    "--preview",
+                    "proj.oreel",
+                    "--width",
+                    "640",
+                    "--height",
+                    "480",
+                ],
+                None,
+            ),
+        ];
+        for &(args, expected) in cases {
+            assert_eq!(
+                take_project_arg(&os_args(args)),
+                expected.map(PathBuf::from),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validated_project_arg_missing_file_and_directory() {
+        fn temp_path(label: &str, extension: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            std::env::temp_dir().join(format!(
+                "openreel-t1234-{label}-{}-{nanos}.{extension}",
+                std::process::id()
+            ))
+        }
+        fn argv(tokens: &[OsString]) -> Vec<OsString> {
+            let mut args = vec![OsString::from("openeditor-native")];
+            args.extend(tokens.iter().cloned());
+            args
+        }
+
+        // Missing file: the syntactic parse succeeds, validation
+        // drops it (welcome-screen fallback, no panic), for both
+        // the positional and the explicit form.
+        let missing = temp_path("missing", "oreel");
+        let _ = std::fs::remove_file(&missing);
+        let positional = argv(&[missing.clone().into_os_string()]);
+        assert_eq!(take_project_arg(&positional), Some(missing.clone()));
+        assert_eq!(validated_project_arg(&positional), None);
+        let explicit = argv(&[
+            OsString::from("--project"),
+            missing.clone().into_os_string(),
+        ]);
+        assert_eq!(take_project_arg(&explicit), Some(missing.clone()));
+        assert_eq!(validated_project_arg(&explicit), None);
+
+        // An existing file passes validation.
+        let existing = temp_path("existing", "oreel");
+        std::fs::write(&existing, b"{}").expect("create temp project file");
+        let existing_args = argv(&[existing.clone().into_os_string()]);
+        assert_eq!(
+            validated_project_arg(&existing_args),
+            Some(existing.clone())
+        );
+        let _ = std::fs::remove_file(&existing);
+
+        // A directory named *.oreel exists but is not a file.
+        let dir = temp_path("dir", "oreel");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("create temp project dir");
+        let dir_args = argv(&[dir.clone().into_os_string()]);
+        assert_eq!(take_project_arg(&dir_args), Some(dir.clone()));
+        assert_eq!(validated_project_arg(&dir_args), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No candidate at all stays None.
+        assert_eq!(
+            validated_project_arg(&os_args(&["openeditor-native"])),
+            None
+        );
+        assert_eq!(
+            validated_project_arg(&os_args(&["openeditor-native", "media.mp4"])),
+            None
         );
     }
 

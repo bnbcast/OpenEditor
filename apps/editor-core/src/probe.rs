@@ -9,10 +9,11 @@
 //! and should be collapsed when desktop-tauri delegates to this crate.
 //!
 //! Visibility exception to the verbatim copy: `parse_dims`,
-//! `sanitized_dims` (T1013) and `parse_duration_secs` are `pub` here
-//! (private `fn` in media.rs) so shells and tests can call the named
-//! helpers directly; all other helpers keep their original private
-//! visibility and bodies are identical.
+//! `sanitized_dims` (T1013), `parse_duration_secs` and
+//! `parse_frame_rate`/`format_frame_rate` (T1285) are `pub` here
+//! (private `fn` in media.rs, or new in T1285) so shells and tests
+//! can call the named helpers directly; all other helpers keep
+//! their original private visibility and bodies are identical.
 
 use serde::Serialize;
 
@@ -67,6 +68,9 @@ pub struct MediaProbe {
     /// Same range rule as `width`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
+    /// Frames per second from the video stream's `fps`/`tbr` token,
+    /// gated through `parse_frame_rate` (T1285): finite, `> 0` and
+    /// `<= 1000`, or `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,6 +272,89 @@ pub fn parse_duration_secs(stderr: &str) -> Option<f64> {
         return None;
     }
     Some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
+}
+
+/// Frame rate from a decimal or rational fps string (T1285), e.g.
+/// an ffprobe `avg_frame_rate`/`r_frame_rate` value.
+///
+/// Grammar: the whole input is trimmed, then it is either a decimal
+/// (`"30"`, `"29.97"`, `"23.976"`) or a rational `<num>/<den>`
+/// (`"30/1"`, `"30000/1001"` — the ffprobe shape), each component
+/// parsed in full as `f64`. No internal whitespace and no second
+/// `/` (a second slash lands in the denominator parse and fails).
+///
+/// `Some` only when the result is finite, `> 0` and `<= 1000`.
+/// `None` for: empty or junk (`"N/A"`, `"unknown"`, `"abc"`,
+/// suffixed tokens like `"30fps"`), a zero denominator (`"30/0"`),
+/// the ffprobe unknown marker `"0/0"` (and plain `"0"`), any
+/// negative component (even `"-30000/-1001"`, whose quotient is
+/// positive), non-finite operands or results (`"inf"`, `"NaN"`,
+/// overflow), and results over the cap (`"1001"`, `"1000.001"`).
+///
+/// Integrator note: `MediaProbe` has no raw fps string field —
+/// `frame_rate` is `Option<f64>` — and no Rust parser of ffprobe
+/// `avg_frame_rate`/`r_frame_rate` JSON exists in this repo today,
+/// so no existing parse site was replaced. This is the helper such
+/// a site should call on the raw string (feed `avg_frame_rate`,
+/// falling back to `r_frame_rate`; `"0/0"` maps to `None` rather
+/// than dividing by zero). Inside this file, `parse_ffmpeg_probe`
+/// now routes its `fps`/`tbr` token through here, so fraction
+/// tokens and the finite/`(0, 1000]` gate apply there too.
+pub fn parse_frame_rate(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let result = if let Some((num, den)) = trimmed.split_once('/') {
+        let num: f64 = num.parse().ok()?;
+        let den: f64 = den.parse().ok()?;
+        if num < 0.0 || den < 0.0 || den == 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        trimmed.parse().ok()?
+    };
+    if result.is_finite() && result > 0.0 && result <= 1000.0 {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+/// Format a frame rate for display (T1285): `{:.3}` with trailing
+/// zeros (and then a bare trailing `.`) trimmed — `30.0 -> "30"`,
+/// `29.97 -> "29.97"`, `24000/1001 -> "23.976"`.
+///
+/// Intentionally generic: no NTSC relabelling, so `30000/1001`
+/// formats as `"29.97"`, not `"29.97 (30000/1001)"`. The 3-decimal
+/// rounding is lossy (rates closer than 0.0005 collapse; the exact
+/// NTSC value `29.970029...` becomes `"29.97"`), so do not
+/// round-trip this string for exact timing — keep the `f64` (or
+/// the original rational) instead. Non-finite or negative inputs
+/// are not special-cased (`"inf"`, `"NaN"`, `"-29.97"` pass through
+/// `{:.3}`); validate with the `parse_frame_rate` range first if
+/// that matters to the caller.
+pub fn format_frame_rate(fps: f64) -> String {
+    let formatted = format!("{fps:.3}");
+    if formatted.contains('.') {
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        formatted
+    }
+}
+
+/// The `fps`/`tbr` token immediately before `needle` on a video
+/// stream line (`25 fps`, `30000/1001 fps`), gated through
+/// `parse_frame_rate` (T1285) so fraction tokens are accepted and
+/// non-finite / out-of-`(0, 1000]` values drop to `None`.
+fn frame_rate_before(line: &str, needle: &str) -> Option<f64> {
+    let pos = line.find(needle)?;
+    let tok = line[..pos].split_whitespace().last()?;
+    parse_frame_rate(tok.trim_end_matches(','))
 }
 
 fn parse_timecode_line(line: &str) -> Option<String> {

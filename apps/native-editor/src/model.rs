@@ -55,6 +55,15 @@ use serde_json::Value;
 /// `packages/core/src/storage/project-serializer.ts` (`SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: &str = "1.2.0";
 
+/// Minimum clip duration (seconds) applied by
+/// [`sanitize_timeline_times`]: finite durations below it (including
+/// `0.0` and negatives) floor up to it. Mirrors
+/// `inspector::MIN_CLIP_DURATION_SEC` (`f64`) and
+/// `timeline::MIN_CLIP_DURATION_SEC` (`f32`), both `0.1` s — the house
+/// trim floor. Defined here rather than imported so the model layer
+/// stays dependency-free.
+pub const MIN_CLIP_DURATION_SEC: f64 = 0.1;
+
 fn default_one() -> f64 {
     1.0
 }
@@ -426,6 +435,151 @@ impl Timeline {
     /// not consulted.
     pub fn max_clip_end(&self) -> f64 {
         self.tracks.iter().map(Track::duration_of_track).fold(0.0, f64::max)
+    }
+}
+
+/// Sanitize a non-negative time in seconds: finite positive values are
+/// kept verbatim; negative values, `-0.0`, `NaN` and both infinities
+/// become `0.0`. Same rule as `markers::sanitize_sec` /
+/// `captions::sanitize_sec`, and the timeline-origin fallback of
+/// `inspector::clamp_start_sec`.
+fn sanitize_non_negative_time(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Sanitize a clip duration: finite values floor up to
+/// [`MIN_CLIP_DURATION_SEC`] (`value.max(MIN)`, so `<= 0.0` and
+/// sub-floor positives clamp up); non-finite values become the floor.
+/// Deliberately differs from `inspector::clamp_duration_sec`, whose
+/// non-finite fallback is the UI placeholder `1.0` s: load repair uses
+/// the floor so a corrupt duration invents no more than the minimum.
+fn sanitize_clip_duration(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(MIN_CLIP_DURATION_SEC)
+    } else {
+        MIN_CLIP_DURATION_SEC
+    }
+}
+
+/// Sanitize a `(start, end)` time pair (subtitle cue or word): each end
+/// is clamped via [`sanitize_non_negative_time`] first, then an
+/// inverted pair (`end < start`) is repaired to
+/// `end = start + MIN_CLIP_DURATION_SEC` (the `0.1` s house minimum,
+/// also `captions::MIN_CUE_DURATION_SEC`). Zero-length pairs
+/// (`end == start`) and positive pairs shorter than the minimum are
+/// preserved — only inversion is corrupt, mirroring `captions` trims
+/// keeping any positive-length overlap.
+fn sanitize_start_end_times(start: &mut f64, end: &mut f64) {
+    *start = sanitize_non_negative_time(*start);
+    *end = sanitize_non_negative_time(*end);
+    if *end < *start {
+        *end = *start + MIN_CLIP_DURATION_SEC;
+    }
+}
+
+/// Sanitize a linear gain: finite values are kept verbatim (range
+/// clamping is the owning UI/mixer layer's job — see
+/// [`sanitize_project`]); non-finite values become unity `1.0`
+/// (`0` dB), the `Clip.volume` default and the non-finite fallback of
+/// `inspector::clamp_volume`.
+fn sanitize_linear_gain(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        1.0
+    }
+}
+
+/// Repair corrupt timeline times in place. Already-valid timelines are
+/// unchanged. Rules, per field:
+///
+/// - `Timeline.duration`: non-finite or negative -> `0.0`
+///   ([`sanitize_non_negative_time`]).
+/// - `Clip.start_time`, `Clip.in_point`, `Clip.out_point` (each
+///   independently): non-finite or negative -> `0.0`. Ordering is NOT
+///   enforced: `in_point == out_point` (freeze frames) stays, and no
+///   upper bound is applied because the source-media length is not
+///   known at this layer.
+/// - `Clip.duration`: non-finite -> [`MIN_CLIP_DURATION_SEC`];
+///   finite -> floored to [`MIN_CLIP_DURATION_SEC`] (see
+///   `sanitize_clip_duration`).
+/// - `Subtitle.start_time` / `end_time`, and each `SubtitleWord`'s
+///   pair when `words` is present: each end non-finite or negative ->
+///   `0.0`, then `end < start` -> `end = start + MIN_CLIP_DURATION_SEC`
+///   (see `sanitize_start_end_times`).
+///
+/// Out of scope (untouched): id dedupe — duplicate clip/track/subtitle
+/// ids are preserved verbatim; marker, transition, keyframe and
+/// automation times; gain fields (see [`sanitize_project`]); and any
+/// rippling/reordering of clips. Pure in-place repair, no I/O.
+/// Intended call site is project load (`project_io::load_project_model`,
+/// integrator wiring — not done in this module).
+pub fn sanitize_timeline_times(timeline: &mut Timeline) {
+    timeline.duration = sanitize_non_negative_time(timeline.duration);
+    for track in &mut timeline.tracks {
+        for clip in &mut track.clips {
+            clip.start_time = sanitize_non_negative_time(clip.start_time);
+            clip.duration = sanitize_clip_duration(clip.duration);
+            clip.in_point = sanitize_non_negative_time(clip.in_point);
+            clip.out_point = sanitize_non_negative_time(clip.out_point);
+        }
+    }
+    for subtitle in &mut timeline.subtitles {
+        sanitize_start_end_times(&mut subtitle.start_time, &mut subtitle.end_time);
+        if let Some(words) = &mut subtitle.words {
+            for word in words {
+                sanitize_start_end_times(&mut word.start_time, &mut word.end_time);
+            }
+        }
+    }
+}
+
+/// Repair a whole project in place at load: [`sanitize_timeline_times`]
+/// on `project.timeline`, plus non-finite gain repair:
+///
+/// - `Track.audio_rack.volume`: `Some(non-finite)` -> `Some(1.0)`.
+///   The field is a linear bus volume (`0..4`, `1.0` = `0` dB unity,
+///   per `AudioRack/volume`), so unity — not `0.0` (silence) — is the
+///   `0` dB fallback, matching `mixer::gain_db_from_model_volume`
+///   (non-finite -> `0.0` dB). `None` stays `None` (absent also reads
+///   as unity downstream).
+/// - `Timeline.master_audio_rack.volume`: same rule.
+/// - `Clip.volume`: non-finite -> `1.0` (unity/default; see
+///   `sanitize_linear_gain`).
+///
+/// Finite gain values are preserved verbatim even outside the
+/// documented/editor ranges (`0..4` rack, `0..=1` inspector clip
+/// slider): those clamps belong to the mixer/inspector layers, which
+/// already sanitize on read, so load repair only fixes values that
+/// cannot be represented at all. Pan fields are untouched.
+///
+/// Out of scope (untouched): id dedupe (duplicate ids preserved),
+/// `Project.sequences` timelines, and the `textClips` / `shapeClips` /
+/// `svgClips` / `stickerClips` arrays — only the main
+/// `project.timeline` is sanitized. Pure in-place repair, no I/O.
+/// Intended call site is project load (`project_io::load_project_model`
+/// on the parsed `Project`, integrator wiring — not done here, and
+/// callers holding a `ProjectFile` pass `&mut file.project`).
+pub fn sanitize_project(project: &mut Project) {
+    sanitize_timeline_times(&mut project.timeline);
+    if let Some(rack) = &mut project.timeline.master_audio_rack {
+        if let Some(volume) = rack.volume {
+            rack.volume = Some(sanitize_linear_gain(volume));
+        }
+    }
+    for track in &mut project.timeline.tracks {
+        if let Some(rack) = &mut track.audio_rack {
+            if let Some(volume) = rack.volume {
+                rack.volume = Some(sanitize_linear_gain(volume));
+            }
+        }
+        for clip in &mut track.clips {
+            clip.volume = sanitize_linear_gain(clip.volume);
+        }
     }
 }
 

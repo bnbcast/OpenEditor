@@ -118,3 +118,67 @@ jobs:
             native-editor-cargo-test.log
             editor-core-cargo-test.log
             native-editor-clippy.log
+
+  # Report-only drift detector (T1125/T1088/T1097): the committed
+  # apps/native-editor/Cargo.lock went stale (missing cpal/hound/
+  # sys-locale/tungstenite declared in Cargo.toml) and CI stayed green
+  # because `cargo test` above runs without --locked, silently
+  # re-resolving in the runner. This job regenerates the lockfile and,
+  # only when it differs from the committed one, uploads it as the
+  # `cargo-lock` artifact (with a `git diff --stat` summary) for a
+  # deliberate human/parent commit -- it never commits or pushes:
+  # workflow permissions stay `contents: read` and checkout uses
+  # persist-credentials: false, so no write token is available. When
+  # the lock is already in sync the job succeeds and uploads nothing.
+  # Separate job-level concurrency group (suffix differs from the
+  # workflow-level `native-check-` group above) so a refresh run does
+  # not cancel the check-windows job it runs alongside.
+  lockfile-refresh:
+    name: Refresh Cargo.lock (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    concurrency:
+      group: native-check-lockfile-refresh-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Same Rust setup pattern as check-windows above, minus the
+      # clippy component (unused here) and the Cargo cache step
+      # (generate-lockfile/metadata only resolve dependencies; a cache
+      # keyed on the possibly-stale lock would only add restore/save
+      # contention with check-windows, which uses the same key).
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Regenerate lockfile and detect drift
+        id: diff
+        shell: bash
+        run: |
+          cargo generate-lockfile --manifest-path apps/native-editor/Cargo.toml
+          cargo metadata --format-version 1 --manifest-path apps/native-editor/Cargo.toml --locked > /dev/null
+          git diff --stat -- apps/native-editor/Cargo.lock > lockfile-diff-stat.txt
+          if git diff --quiet -- apps/native-editor/Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Committed apps/native-editor/Cargo.lock is in sync with Cargo.toml; no artifact uploaded."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Committed apps/native-editor/Cargo.lock is stale; uploading refreshed lockfile artifact for deliberate review/commit."
+            git diff --stat -- apps/native-editor/Cargo.lock
+          fi
+
+      - name: Upload refreshed Cargo.lock
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            apps/native-editor/Cargo.lock
+            lockfile-diff-stat.txt

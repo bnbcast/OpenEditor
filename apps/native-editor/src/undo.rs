@@ -59,6 +59,12 @@
 //!   one clip's `(start, duration)` pair (index-based apply fn, see
 //!   [`ApplyTrimFn`]); prefer it over a whole-list [`SnapshotCommand`]
 //!   when only one clip's trim should be undone.
+//! - Single-clip mirror sync: [`sync_clip_from_timeline`] clones one
+//!   index from the live clip list into an undo mirror (O(1 clip),
+//!   OOB-guarded) for panel edits, instead of a whole-vector sync.
+//!   [`MoveClipCommand::moved_clip_index`] parses the positional index
+//!   the timeline app encodes in `clip_id`, so undo/redo restore can
+//!   target the one moved clip (see [`CommandStack::peek_undo_moved_clip_index`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -84,6 +90,20 @@ pub trait Undoable {
     fn redo_checked(&mut self) -> Result<(), String> {
         self.redo();
         Ok(())
+    }
+
+    /// Positional index of the single clip this command moves, when it
+    /// is addressable by position (T1251 / PERF-FIX-PLAN §3.3.2 Phase
+    /// 4b). The default is `None`: callers must fall back to a wholesale
+    /// restore. Only [`MoveClipCommand`] overrides this today, by
+    /// parsing its `clip_id` (the timeline app records the decimal clip
+    /// index there; see `apply_timeline_move` in `app.rs`).
+    /// [`CompoundCommand`] inherits `None` even if all its children are
+    /// moves (conservative: a compound may move several clips), as do
+    /// [`SnapshotCommand`] and [`TrimClipCommand`] (a trim restore
+    /// needs start *and* duration, not start alone).
+    fn moved_clip_index(&self) -> Option<usize> {
+        None
     }
 
     /// Short human-readable label, e.g. for an Edit-menu entry.
@@ -300,6 +320,26 @@ impl CommandStack {
         self.redo.last().map(|cmd| cmd.label())
     }
 
+    /// Positional index of the clip [`undo`](Self::undo) would revert
+    /// next, when that command is a single-clip move addressable by
+    /// position (see [`Undoable::moved_clip_index`]). Read this
+    /// *before* calling `undo()` pops the command. `None` when the
+    /// undo stack is empty or the top command is not such a move —
+    /// callers must fall back to a wholesale restore.
+    pub fn peek_undo_moved_clip_index(&self) -> Option<usize> {
+        self.undo.last().and_then(|cmd| cmd.moved_clip_index())
+    }
+
+    /// Positional index of the clip [`redo`](Self::redo) would
+    /// re-apply next, when that command is a single-clip move
+    /// addressable by position (see [`Undoable::moved_clip_index`]).
+    /// Read this *before* calling `redo()` pops the command. `None`
+    /// when the redo stack is empty or the top command is not such a
+    /// move — callers must fall back to a wholesale restore.
+    pub fn peek_redo_moved_clip_index(&self) -> Option<usize> {
+        self.redo.last().and_then(|cmd| cmd.moved_clip_index())
+    }
+
     /// Evict the oldest undo entries (front of the vec) beyond
     /// `max_history`. No-op when `max_history == 0` (unbounded).
     ///
@@ -347,18 +387,34 @@ pub fn apply_clip_move(clips: &mut Vec<Clip>, clip_id: &str, start: f64) {
     }
 }
 
-/// Moves one clip from `from_start` to `to_start` (seconds) in a shared
-/// clip vector. Owns before/after values plus a clone of the shared
-/// handle and an apply fn pointer — no borrowed state, no closures.
+/// Moves one clip from `from_start_sec` to `to_start` (seconds) in a
+/// shared clip vector. Owns before/after values plus a clone of the
+/// shared handle and an apply fn pointer — no borrowed state, no
+/// closures.
 ///
-/// `undo` sets the clip back to `from_start`; `redo` sets it to
+/// `undo` sets the clip back to `from_start_sec`; `redo` sets it to
 /// `to_start`. Because both are absolute assignments (and a missing clip
 /// is a no-op), undo/redo stay safe if the clip was edited or deleted
 /// in between.
+///
+/// `from_start_sec` is the seconds-suffixed name matching
+/// `TimelineClip::start_sec` (T1251); `from_start` is retained as its
+/// backwards-compatible alias. Every constructor in this module sets
+/// the two equal, and [`with_from_start_sec`](Self::with_from_start_sec)
+/// updates both together; new code should read/write
+/// `from_start_sec` (directly writing only one of the two pub fields
+/// leaves the other stale, and `undo` applies `from_start_sec`).
 pub struct MoveClipCommand<C> {
     pub clip_id: String,
+    /// Start (seconds) before the move; applied by `undo`. Kept equal
+    /// to [`from_start_sec`](Self::from_start_sec) by every constructor
+    /// and by [`with_from_start_sec`](Self::with_from_start_sec).
     pub from_start: f64,
     pub to_start: f64,
+    /// Start (seconds) before the move; applied by `undo`. This is the
+    /// canonical field `undo` reads (see the type docs on the
+    /// `from_start` alias).
+    pub from_start_sec: f64,
     clips: SharedClips<C>,
     apply: ApplyMoveFn<C>,
     label: String,
@@ -384,10 +440,60 @@ impl<C> MoveClipCommand<C> {
             clip_id,
             from_start,
             to_start,
+            from_start_sec: from_start,
             clips,
             apply,
             label,
         }
+    }
+
+    /// Move the clip at positional `clip_index` in `clips` from
+    /// `from_start_sec` to `to_start` (seconds), using `apply`. The
+    /// index is recorded as the decimal string [`clip_id`], exactly as
+    /// the timeline app records it (`apply_timeline_move` in `app.rs`
+    /// parses it back), so [`moved_clip_index`](Self::moved_clip_index)
+    /// recovers it without any extra stored field. Argument order is
+    /// `(clips, from_start_sec, to_start, clip_index, apply)` (T1251's
+    /// `new_with_from(old_start, new_start, index)` sketch, with the
+    /// shared handle first to match `with_apply`).
+    ///
+    /// [`clip_id`]: Self::clip_id
+    pub fn new_with_from(
+        clips: SharedClips<C>,
+        from_start_sec: f64,
+        to_start: f64,
+        clip_index: usize,
+        apply: ApplyMoveFn<C>,
+    ) -> Self {
+        Self::with_apply(clips, clip_index.to_string(), from_start_sec, to_start, apply)
+    }
+
+    /// Set the pre-move start (seconds), updating both
+    /// [`from_start_sec`](Self::from_start_sec) and its `from_start`
+    /// alias together, then return the command for chaining on a
+    /// freshly constructed value.
+    pub fn with_from_start_sec(mut self, from_start_sec: f64) -> Self {
+        self.from_start_sec = from_start_sec;
+        self.from_start = from_start_sec;
+        self
+    }
+
+    /// Positional index encoded in [`clip_id`](Self::clip_id), if it is
+    /// one: the timeline app records a move of clip `n` with
+    /// `clip_id == n.to_string()` (see [`new_with_from`](Self::new_with_from)
+    /// and `apply_timeline_move` in `app.rs`), so this agrees with that
+    /// apply fn exactly — a real id like `"c1"`, `"-1"`, a leading-space
+    /// id, or an overflowing decimal all parse to `None`.
+    pub fn clip_index(&self) -> Option<usize> {
+        self.clip_id.parse::<usize>().ok()
+    }
+
+    /// Alias for [`clip_index`](Self::clip_index): the positional index
+    /// this command moves, when `clip_id` encodes one (the form the
+    /// [`Undoable::moved_clip_index`] trait query and the
+    /// `CommandStack` peeks use).
+    pub fn moved_clip_index(&self) -> Option<usize> {
+        self.clip_index()
     }
 
     /// The shared clip vector this command mutates.

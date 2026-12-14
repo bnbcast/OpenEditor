@@ -693,6 +693,12 @@ pub struct NativeEditorApp {
     pub timeline_view: transport::TimelineViewState,
     pub media_pool: media_pool::MediaPool,
     pub settings: settings::Settings,
+    /// Frozen at [`Self::blank`] from
+    /// `settings.onboarding_state.should_show_on_startup()` (T1120
+    /// §3.1): consulted only in the Welcome arm, never re-evaluated
+    /// per frame, and cleared locally when the flow reaches `Done`
+    /// so the normal welcome panel shows same-session.
+    show_onboarding: bool,
     pub i18n: i18n::I18n,
     /// Timeline index of the selected clip (`timeline.selected` mirrors it).
     pub selected_clip: Option<usize>,
@@ -809,6 +815,10 @@ pub struct NativeEditorApp {
 impl NativeEditorApp {
     fn blank(settings: settings::Settings) -> Self {
         let i18n = i18n::I18n::new(&settings.language);
+        // Freeze the onboarding gate before `settings` is moved in
+        // (T1120 §3.1); mid-session `skip_on_startup` toggles apply
+        // from the next launch and must not unmount the flow.
+        let show_onboarding = settings.onboarding_state.should_show_on_startup();
         Self {
             screen: welcome::AppScreen::default(),
             welcome: welcome::WelcomeState::new(),
@@ -823,6 +833,7 @@ impl NativeEditorApp {
             timeline_view: transport::TimelineViewState::default(),
             media_pool: media_pool::MediaPool::new(),
             settings,
+            show_onboarding,
             i18n,
             selected_clip: None,
             inspector_props: None,
@@ -982,21 +993,65 @@ impl NativeEditorApp {
                     self.transport.seek(position_sec);
                 }
                 mcp_server::PendingAction::SelectClip { label } => {
-                    // TODO(T731): selecting a clip by label is not
-                    // wired yet (no selection tool exists upstream);
-                    // surface the request instead of dropping it.
-                    self.status_line = format!(
-                        "MCP requested clip selection \"{label}\" (not yet applied)"
-                    );
+                    // Select by (trimmed) label, first match wins
+                    // (MCP-SELECTCLIP-DESIGN §3): labels queued via
+                    // `queue_select_clip` are already trimmed and
+                    // non-empty; re-trim so a raw `queue_action`
+                    // cannot smuggle whitespace/empty past the drain.
+                    // Selection alone never dirties (no `mark_dirty`,
+                    // no undo touch, no inspector reset — the outcome
+                    // block in `editor_ui` is the semantics reference:
+                    // set selection + load preview, inspector rebuild
+                    // is deferred to `reconcile_inspector`).
+                    let wanted = label.trim();
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    let mut matches = self
+                        .timeline_clips
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, clip)| clip.label.trim() == wanted);
+                    match matches.next() {
+                        Some((idx, _)) => {
+                            let count = 1 + matches.count();
+                            // `position` in-range guarantees `true`;
+                            // fall through to not-found defensively so
+                            // app/timeline selection can never disagree.
+                            if self.timeline.select_clip(&self.timeline_clips, idx) {
+                                self.selected_clip = Some(idx);
+                                self.load_preview_for_selection(idx);
+                                self.status_line = if count > 1 {
+                                    format!(
+                                        "MCP selected clip \"{wanted}\" (clip {idx}; {count} clips share this label - first selected)"
+                                    )
+                                } else {
+                                    format!("MCP selected clip \"{wanted}\" (clip {idx})")
+                                };
+                            } else {
+                                self.status_line =
+                                    format!("MCP clip not found: {wanted}");
+                            }
+                        }
+                        None => {
+                            self.status_line = format!("MCP clip not found: {wanted}");
+                        }
+                    }
                 }
             }
         }
-        // Re-mirror the playhead after applying any queued seeks so
-        // this frame's snapshot already reflects them.
+        // Re-mirror the playhead and selection after applying any
+        // queued actions so this frame's snapshot already reflects
+        // them (the pre-drain mirror above ran before Seek/SelectClip
+        // applied; MCP-SELECTCLIP-DESIGN §5 hunk 2).
         let mut guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.playhead_sec = self.transport.playhead_sec;
+        guard.selected_clip_label = self
+            .selected_clip
+            .and_then(|idx| self.timeline_clips.get(idx))
+            .map(|clip| clip.label.clone());
     }
 
     fn sync_undo_clips_from_timeline(&mut self) {
@@ -1208,10 +1263,19 @@ impl NativeEditorApp {
 
     fn help_windows(&mut self, ctx: &egui::Context) {
         about::render_about_window(ctx, &mut self.about_open);
-        // Clone the translator so the closure does not borrow `self`
-        // while `self.shortcuts_open` is borrowed mutably (mirrors
-        // `settings_window`).
-        let translator = self.i18n.clone();
+        // Scoped guard *after* the About call (HELP-CLONE-FIX-SPEC
+        // §1.4 trap: a top-of-function guard would break About when
+        // only `about_open` is set); mirrors the `settings_window`
+        // guard. Settings runs before help in `update`, so a locale
+        // switch in Settings is picked up by this borrow same-frame.
+        if !self.shortcuts_open {
+            return;
+        }
+        // `i18n` and `shortcuts_open` are disjoint fields (edition
+        // 2021), so the closure can borrow `&self.i18n` while
+        // `&mut self.shortcuts_open` is borrowed — no clone needed
+        // (eliminates the 14,538-entry per-frame clone).
+        let translator = &self.i18n;
         shortcuts_help::render_shortcuts_help_with(
             ctx,
             &mut self.shortcuts_open,
@@ -1280,16 +1344,19 @@ impl NativeEditorApp {
     /// target moves the transport playhead; add/delete edits mark
     /// the project dirty.
     ///
-    /// Undo: the undo mirror is snapshotted before the panel call
-    /// (the moved-clip pattern in `editor_ui`), but no keyframe
-    /// `Undoable` command exists yet, so keyframe edits are not
-    /// undoable — TODO(T720) recording one needs a command type in
-    /// `undo.rs` (outside this file).
+    /// Undo: no keyframe `Undoable` command exists yet, so keyframe
+    /// edits are not undoable — TODO(T720) recording one needs a
+    /// command type in `undo.rs` (outside this file). On an actual
+    /// panel edit (the changed-detect below) only the selected clip
+    /// is mirrored into the undo vec, so a subsequent undo/redo of
+    /// other commands preserves the edit; there is deliberately no
+    /// unconditional full-vec pre-sync here (UNDO-CLONE-COST-AUDIT
+    /// finding #1: that cloned the whole timeline every frame the
+    /// window was open, and baked in unrelated divergences).
     fn keyframes_window(&mut self, ctx: &egui::Context) {
         if !self.keyframes_open {
             return;
         }
-        self.sync_undo_clips_from_timeline();
         let selected = self.selected_clip;
         let playhead_sec = self.transport.playhead_sec as f32;
         let before_secs = selected
@@ -1328,6 +1395,18 @@ impl NativeEditorApp {
                 .is_some_and(|clip| clip.keyframe_secs != before)
             {
                 self.mark_dirty();
+                // Single-clip mirror sync only (no single-clip sync
+                // helper exists in `undo.rs`, so it is inlined here):
+                // index-guarded clone of the edited clip into the
+                // undo vec, wholesale fallback only when the mirror
+                // is shorter than the live list (stale length).
+                if let Some(clip) = self.timeline_clips.get(idx).cloned() {
+                    if idx < self.undo_clips.borrow().len() {
+                        self.undo_clips.borrow_mut()[idx] = clip;
+                    } else {
+                        *self.undo_clips.borrow_mut() = self.timeline_clips.clone();
+                    }
+                }
             }
         }
     }
@@ -2092,6 +2171,75 @@ impl NativeEditorApp {
     }
 
     // -- welcome / project lifecycle -----------------------------------
+
+    /// First-run onboarding wizard (T1120 §3.2): rendered from the
+    /// Welcome arm *instead of* `welcome::show_welcome_panel` while
+    /// the frozen `show_onboarding` gate is on and the flow is not
+    /// complete, so the frame keeps exactly one `CentralPanel` (the
+    /// welcome panel owns one too — two in one frame is the bug to
+    /// avoid). Advance/skip transitions persist via
+    /// `Settings::save()` — the embedded `settings.onboarding_state`
+    /// field is canonical, never the standalone `onboarding` file
+    /// helpers, which would diverge into a second store (T1120
+    /// §2.2/§3.3). Reaching `Done` (advancing past Shortcuts, or
+    /// skip) clears the frozen flag locally so the normal welcome
+    /// panel shows same-session; the persisted `Done` state hides
+    /// the wizard from next launch. The frozen flag itself is never
+    /// re-evaluated mid-session (T1120 §3.1).
+    fn show_onboarding_panel(&mut self, ctx: &egui::Context) {
+        let step = self.settings.onboarding_state.current();
+        let progress = self.settings.onboarding_state.progress_label();
+        let description = match step {
+            crate::onboarding::OnboardingStep::Welcome => {
+                "Create a new project or open a recent one to get started."
+            }
+            crate::onboarding::OnboardingStep::Format => {
+                "Choose a project format — size and frame rate — for your edit."
+            }
+            crate::onboarding::OnboardingStep::Templates => {
+                "Browse templates to start from a ready-made layout, or a blank project."
+            }
+            crate::onboarding::OnboardingStep::Shortcuts => {
+                "Review the keymap any time via Help > Keyboard Shortcuts."
+            }
+            crate::onboarding::OnboardingStep::Done => "You're all set.",
+        };
+        let next_label = if step == crate::onboarding::OnboardingStep::Shortcuts {
+            "Finish"
+        } else {
+            "Next"
+        };
+        let mut advance = false;
+        let mut skip = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.heading("Welcome to OpenEditor");
+                ui.label(progress.as_str());
+                ui.label(step.label());
+                ui.label(description);
+                if ui.button(next_label).clicked() {
+                    advance = true;
+                }
+                if ui.button("Skip").clicked() {
+                    skip = true;
+                }
+            });
+        });
+        if advance {
+            self.settings.onboarding_state.advance();
+            let _ = self.settings.save();
+            if self.settings.onboarding_state.is_complete() {
+                self.show_onboarding = false;
+            }
+        }
+        if skip {
+            self.settings.onboarding_state.skip();
+            let _ = self.settings.save();
+            if self.settings.onboarding_state.is_complete() {
+                self.show_onboarding = false;
+            }
+        }
+    }
 
     fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
         let was_welcome = self.screen.is_welcome();
@@ -3383,8 +3531,18 @@ impl eframe::App for NativeEditorApp {
                 self.menu_bar(ctx);
                 self.settings_window(ctx);
                 self.help_windows(ctx);
-                let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
-                self.handle_welcome_action(action);
+                // Onboarding wizard (T1120 §3.2 recommended branch):
+                // while the frozen gate is on and the flow is not
+                // complete, the wizard owns the frame's single
+                // `CentralPanel` instead of `show_welcome_panel`.
+                // `with_preview_source` forces the Editor screen, so
+                // a frozen `true` stays inert there.
+                if self.show_onboarding && !self.settings.onboarding_state.is_complete() {
+                    self.show_onboarding_panel(ctx);
+                } else {
+                    let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
+                    self.handle_welcome_action(action);
+                }
             }
             welcome::AppScreen::Editor => {
                 self.menu_bar(ctx);
@@ -3822,6 +3980,104 @@ mod tests {
             crate::render_cache_panel::DEFAULT_LIMIT_BYTES
         );
         assert!(app.shape_overlay_clips.is_empty());
+    }
+
+    #[test]
+    fn mcp_select_clip_hit_selects_and_mirrors_same_frame() {
+        // T1116 §8 case 1: `clip_media` stays empty, so
+        // `load_preview_for_selection` early-returns before any spawn.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        for label in ["Intro", "Outro"] {
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                0.0,
+                4.0,
+                label,
+                egui::Color32::RED,
+            ));
+        }
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        app.mcp_state = Some(state.clone());
+        state
+            .lock()
+            .expect("mcp state lock")
+            .queue_select_clip("Outro");
+        app.update_mcp();
+        assert_eq!(app.selected_clip, Some(1));
+        assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(
+            app.status_line,
+            "MCP selected clip \"Outro\" (clip 1)"
+        );
+        // Post-drain re-mirror: same `update_mcp` call already reports it.
+        assert_eq!(
+            state.lock().expect("mcp state lock").selected_clip_label,
+            Some("Outro".to_string())
+        );
+        assert!(!app.dirty, "selection alone must not dirty");
+    }
+
+    #[test]
+    fn mcp_select_clip_not_found_leaves_selection_untouched() {
+        // T1116 §8 case 3.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            4.0,
+            "Intro",
+            egui::Color32::RED,
+        ));
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.inspector_synced_to = Some(0);
+        app.inspector_props = Some(inspector::ClipProps::new(
+            inspector::ClipKind::Video,
+            "Intro".to_string(),
+        ));
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        app.mcp_state = Some(state.clone());
+        state
+            .lock()
+            .expect("mcp state lock")
+            .queue_select_clip("Nope");
+        app.update_mcp();
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.timeline.selected, Some(0));
+        assert_eq!(app.inspector_synced_to, Some(0));
+        assert!(app.inspector_props.is_some(), "inspector untouched");
+        assert_eq!(app.status_line, "MCP clip not found: Nope");
+        assert_eq!(
+            state.lock().expect("mcp state lock").selected_clip_label,
+            Some("Intro".to_string())
+        );
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn blank_onboarding_gate_is_frozen_at_startup() {
+        // Default settings: flow at Welcome, no skip preference -> shown.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.show_onboarding);
+
+        // `skip_on_startup` persisted before launch -> frozen off.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.set_skip_on_startup(true);
+        let app = NativeEditorApp::blank(settings);
+        assert!(!app.show_onboarding);
+
+        // Flow already Done before launch -> frozen off.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        assert!(settings.onboarding_state.is_complete());
+        let app = NativeEditorApp::blank(settings);
+        assert!(!app.show_onboarding);
+
+        // Mid-session toggle does not unmount the frozen gate.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.show_onboarding);
+        app.settings.onboarding_state.set_skip_on_startup(true);
+        assert!(app.show_onboarding, "gate is frozen at blank()");
     }
 
     #[test]

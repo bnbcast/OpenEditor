@@ -2,16 +2,23 @@
 //! add-at-playhead (clamped to the timeline duration), delete-selected,
 //! and label editing.
 //!
-//! The view model is [`MarkerView`] (`time_sec`/`label`/`color`);
-//! [`crate::model::Marker`] is the persistence model. Mapping is
-//! field-for-field on those three fields (`time`/`label`/`color`);
-//! everything else on `Marker` (id, duration, comment, kind, author,
-//! status, replies, `created_at`, `extra`, ...) is preserved by
-//! [`MarkerView::apply_to_model`], which overwrites only the three view
-//! fields on a clone of an existing marker. [`MarkerView::to_model`]
-//! mints a fresh marker with a placeholder empty id — at the persistence
-//! boundary prefer `to_model_with_id` or `apply_to_model` so ids and the
-//! unmapped fields are not lost.
+//! The view model is [`MarkerView`] (`id`/`time_sec`/`label`/`color`);
+//! [`crate::model::Marker`] is the persistence model. `id` is identity
+//! only (the match key on apply); the editable mapping is on
+//! `time`/`label`/`color`. Everything else on `Marker` (duration,
+//! comment, kind, author, status, replies, `created_at`, `extra`, ...)
+//! is preserved by [`MarkerView::apply_to_model`], which overwrites
+//! only the three edited fields on a clone of an existing marker, and
+//! by [`apply_markers_to_project`] at slice/project level: match by id
+//! (first wins), clone-existing-then-overwrite for matched markers,
+//! empty/unknown ids mint fresh ids (see [`mint_marker_id`]), and
+//! wholesale replacement in panel order — model markers absent from
+//! the panel list are deleted. [`markers_snapshot_from_project`] is
+//! the inverse snapshot (model order, ids carried, no sorting).
+//! [`MarkerView::to_model`] preserves the view's `id` (`""` for new
+//! views) but is still lossy for the unmapped fields — at the
+//! persistence boundary prefer `apply_markers_to_project`,
+//! `apply_to_model`, or `to_model_with_id` so those fields are not lost.
 //!
 //! Web-parity defaults (`apps/web/src/components/editor/MarkersPanel.tsx`,
 //! `apps/web/src/services/marker-commands.ts`): a marker added at the
@@ -48,12 +55,15 @@
 //! names of the three panel fields on `model::Marker` (`time`, not the
 //! view's `time_sec`). Import also accepts the wrapped
 //! `{"markers": [...]}` shape (`model::Timeline`'s `markers` field;
-//! `Clip`/`MediaItem` carry the same key). Only the three view fields
-//! cross this boundary: `id`/`duration`/`comment`/… are neither
-//! emitted nor read (as with the fresh-marker [`MarkerView::to_model`]).
+//! `Clip`/`MediaItem` carry the same key). Only the three edited
+//! fields cross this boundary: `id`/`duration`/`comment`/… are neither
+//! emitted nor read here (imported views get `id = ""`), even though a
+//! fresh-marker [`MarkerView::to_model`] preserves `id`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::Ui;
 use serde::{Deserialize, Serialize};
@@ -142,11 +152,20 @@ pub fn clamp_time_sec(time_sec: f64, duration_sec: f64) -> f64 {
 // View model + model conversion
 // ---------------------------------------------------------------------------
 
-/// One timeline marker as shown/edited by the panel. Field-for-field
-/// mirror of the subset of [`model::Marker`] the panel edits; see the
-/// module docs for how the remaining model fields survive a round trip.
+/// One timeline marker as shown/edited by the panel. `id` is the
+/// identity/match key (mirroring `model::Marker::id`); the remaining
+/// fields field-for-field mirror the subset of [`model::Marker`] the
+/// panel edits. See the module docs for how the remaining model
+/// fields survive a round trip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarkerView {
+    /// Model marker id; `""` is the canonical new/unmatched sentinel
+    /// (panel-created views; a fresh id is minted only at the
+    /// persistence boundary, see [`apply_markers_to_project`]).
+    /// `#[serde(default)]` so views serialized before this field
+    /// existed still load, as `""`.
+    #[serde(default)]
+    pub id: String,
     pub time_sec: f64,
     pub label: String,
     pub color: String,
@@ -159,27 +178,48 @@ impl MarkerView {
     /// clamps the time into the timeline.
     pub fn new(time_sec: f64, label: impl Into<String>, color: impl Into<String>) -> Self {
         Self {
+            id: String::new(),
             time_sec,
             label: label.into(),
             color: color.into(),
         }
     }
 
-    /// View from a persistence-model marker (copies the three panel fields).
+    /// Like [`Self::new`] but with an explicit `id` (e.g. copied from a
+    /// model marker). Fields are stored as given (no sanitizing).
+    pub fn new_with_id(
+        id: impl Into<String>,
+        time_sec: f64,
+        label: impl Into<String>,
+        color: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            time_sec,
+            label: label.into(),
+            color: color.into(),
+        }
+    }
+
+    /// View from a persistence-model marker (copies `id` and the three
+    /// panel fields).
     pub fn from_model(marker: &model::Marker) -> Self {
         Self {
+            id: marker.id.clone(),
             time_sec: marker.time,
             label: marker.label.clone(),
             color: marker.color.clone(),
         }
     }
 
-    /// Fresh persistence-model marker for this marker with a placeholder
-    /// empty `id` and all optional fields empty. Prefer
-    /// [`Self::to_model_with_id`] (new marker) or [`Self::apply_to_model`]
-    /// (editing an existing marker) at the persistence boundary.
+    /// Fresh persistence-model marker for this marker, preserving this
+    /// view's `id` (`""` for new views) and all optional fields empty.
+    /// Prefer [`Self::to_model_with_id`] (new marker, minted id),
+    /// [`Self::apply_to_model`] (editing an existing marker), or
+    /// [`apply_markers_to_project`] (whole panel list) at the
+    /// persistence boundary so ids and the unmapped fields are not lost.
     pub fn to_model(&self) -> model::Marker {
-        self.to_model_with_id(String::new())
+        self.to_model_with_id(self.id.clone())
     }
 
     /// Fresh persistence-model marker for this marker under `id`; all
@@ -246,14 +286,14 @@ impl From<model::Marker> for MarkerView {
 }
 
 impl From<&MarkerView> for model::Marker {
-    /// Same placeholder-id semantics as [`MarkerView::to_model`].
+    /// Same semantics as [`MarkerView::to_model`] (preserves the view id).
     fn from(view: &MarkerView) -> Self {
         view.to_model()
     }
 }
 
 impl From<MarkerView> for model::Marker {
-    /// Same placeholder-id semantics as [`MarkerView::to_model`].
+    /// Same semantics as [`MarkerView::to_model`] (preserves the view id).
     fn from(view: MarkerView) -> Self {
         view.to_model()
     }
@@ -1767,6 +1807,4 @@ mod tests {
         assert_eq!(
             markers_from_json_with_report(r#"{"markers": []}"#),
             Ok((Vec::new(), 0))
-        );
-    }
-}
+ 

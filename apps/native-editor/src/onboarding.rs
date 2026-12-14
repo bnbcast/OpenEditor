@@ -1,14 +1,18 @@
 //! First-run onboarding state machine (T908): pure value, no egui.
 //!
 //! Persistence seam is serde — [`OnboardingState`] derives
-//! `Serialize`/`Deserialize` so `settings.rs` can embed it later.
-//! The free helpers [`state_to_json`] / [`state_from_json`] convert
-//! to/from JSON strings (sanitizing `completed` on the way in), and
-//! [`save_state_to_path`] / [`load_state_from_path`] delegate file
-//! I/O to `crate::project_io` (inheriting its atomic save and
-//! rolling `.bak` backup). `settings.rs` is untouched here; the
-//! integrator wiring note below shows the exact `settings.rs`
-//! addition that is still needed.
+//! `Serialize`/`Deserialize`; `settings.rs` embeds it as
+//! `Settings::onboarding_state` since T1120 (missing from older
+//! JSON -> [`OnboardingState::new`] via serde `default`).
+//! Deserializing `completed` sanitizes it on the way in (drops
+//! `Done`, dedupes; see the field docs), and the free helpers
+//! [`state_to_json`] / [`state_from_json`] convert to/from JSON
+//! strings (also sanitizing `completed`); [`save_state_to_path`] /
+//! [`load_state_from_path`] delegate file I/O to
+//! `crate::project_io` (inheriting its atomic save and rolling
+//! `.bak` backup). The one remaining integrator wiring (a single
+//! line in `Settings::sanitize_all`, for values assigned
+//! programmatically rather than parsed) is shown below.
 //!
 //! # Web parity (what each step mirrors)
 //!
@@ -64,23 +68,36 @@
 //!   after both genuine completion and `skip()`; use
 //!   [`OnboardingState::is_skipped`] to tell them apart.
 //!
-//! # Integrator wiring (not done here)
+//! # Integrator wiring (T1120 done; one `sanitize_all` line left)
 //!
-//! `settings.rs` does **not** have an onboarding field yet. Add:
+//! `settings.rs` already has the field (T1120), beside the other
+//! persisted prefs, with `OnboardingState::new()` in
+//! `impl Default for Settings`:
 //!
 //! ```ignore
-//! // in `Settings` (settings.rs), beside the other persisted prefs:
 //! #[serde(default)]
 //! pub onboarding_state: crate::onboarding::OnboardingState,
-//! // and in `impl Default for Settings`:
-//! onboarding_state: crate::onboarding::OnboardingState::new(),
 //! ```
 //!
-//! (No `sanitize_all` entry is needed: the value is self-describing
-//! serde data with per-field defaults, so old settings JSON without
-//! the field loads as a fresh state.)
+//! Old settings JSON without the field loads as a fresh state.
+//! Deserializing `completed` drops `Done` and dedupes (via
+//! `deserialize_with`), so a settings load through serde is already
+//! sanitized even though `Settings::sanitize_all` currently leaves
+//! `onboarding_state` untouched. To also cover a value assigned
+//! programmatically (bypassing serde) and then passed through
+//! `sanitize_all`, the settings integrator adds exactly this one
+//! line in `Settings::sanitize_all` (`settings.rs`):
 //!
-//! `app.rs` then owns load/save and rendering:
+//! ```ignore
+//! self.onboarding_state = self.onboarding_state.sanitized();
+//! ```
+//!
+//! Equivalently `sanitize_loaded_state(&self.onboarding_state)` —
+//! see [`sanitize_loaded_state`]. Idempotent (see
+//! [`OnboardingState::sanitized`]).
+//!
+//! `app.rs` owns load/save and rendering (T1120 froze the startup
+//! gate in `blank()`); per frame while shown:
 //!
 //! ```ignore
 //! // startup (freeze once, like web App.tsx:85-87):
@@ -182,7 +199,7 @@ fn default_step() -> OnboardingStep {
 /// Serializable onboarding progress value (see module docs for the
 /// exact semantics). File persistence goes through
 /// [`save_state_to_path`] / [`load_state_from_path`] below (or
-/// embedding in `settings.rs` later).
+/// embedding in `settings.rs`, as `Settings::onboarding_state`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingState {
     /// Step currently shown. Defaults to `Welcome` when absent from
@@ -191,8 +208,13 @@ pub struct OnboardingState {
     pub current: OnboardingStep,
     /// Steps finished via [`advance`](Self::advance) /
     /// [`skip`](Self::skip), in the order they were completed,
-    /// without duplicates. `Done` is never stored here.
-    #[serde(default)]
+    /// without duplicates. `Done` is never stored here:
+    /// deserialization sanitizes the list on the way in (drops
+    /// `Done`, dedupes keeping first-occurrence order — including
+    /// on the `settings.rs` load path, not just the JSON helpers
+    /// below). No other clamping: unknown step names are a serde
+    /// error, and steps ahead of `current` are preserved as-is.
+    #[serde(default, deserialize_with = "deserialize_completed")]
     pub completed: Vec<OnboardingStep>,
     /// "Skip on startup" preference: when `true`, onboarding is not
     /// shown at launch (applied from the next startup, like web).
@@ -314,21 +336,69 @@ impl OnboardingState {
         *self = Self::new();
         self.skip_on_startup = skip_on_startup;
     }
+
+    /// Return this state with the `completed` invariants restored
+    /// (the same rules as deserialization / the JSON helpers):
+    /// drop `Done` and dedupe, keeping first-occurrence order. No
+    /// other field is touched, and no other clamping is done
+    /// (unknown step names cannot occur in a typed value; steps
+    /// ahead of `current` are preserved). Idempotent: a valid
+    /// state is returned unchanged, so a second call is a no-op.
+    ///
+    /// This covers values that bypassed serde (direct field
+    /// assignment, a programmatically built `Settings`); callers
+    /// that hold such a value can store `state.sanitized()`.
+    pub fn sanitized(mut self) -> Self {
+        sanitize_completed(&mut self);
+        self
+    }
 }
 
-/// Restore the `completed` invariants after deserialization:
-/// drop `Done` (never recorded as completed, per T908 semantics)
-/// and dedupe, keeping first-occurrence order. There is no
-/// pre-existing sanitize/re-sanitize method on
-/// [`OnboardingState`], so this is done manually here.
-fn sanitize_completed(state: &mut OnboardingState) {
+/// The `completed` sanitizing rules (T908 semantics, unchanged):
+/// drop `Done` (never recorded as completed) and dedupe, keeping
+/// first-occurrence order. Nothing else is clamped or reordered.
+fn sanitized_completed(completed: Vec<OnboardingStep>) -> Vec<OnboardingStep> {
     let mut sanitized: Vec<OnboardingStep> = Vec::new();
-    for step in state.completed.drain(..) {
+    for step in completed {
         if step != OnboardingStep::Done && !sanitized.contains(&step) {
             sanitized.push(step);
         }
     }
-    state.completed = sanitized;
+    sanitized
+}
+
+/// Restore the `completed` invariants in place (see
+/// [`sanitized_completed`]).
+fn sanitize_completed(state: &mut OnboardingState) {
+    state.completed = sanitized_completed(std::mem::take(&mut state.completed));
+}
+
+/// `serde(deserialize_with)` for [`OnboardingState::completed`]:
+/// parse the list, then apply [`sanitized_completed`], so *every*
+/// deserialization path — including `settings.rs` embedding the
+/// state and loading it via serde — sanitizes `completed`, not
+/// only [`state_from_json`] / [`load_state_from_path`]. Wire shape
+/// is unchanged (serialization still emits the plain list);
+/// unknown step names remain a serde error.
+fn deserialize_completed<'de, D>(deserializer: D) -> Result<Vec<OnboardingStep>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let completed = Vec::<OnboardingStep>::deserialize(deserializer)?;
+    Ok(sanitized_completed(completed))
+}
+
+/// Sanitize a loaded state's `completed` without mutating the
+/// input (a clone via [`OnboardingState::sanitized`]).
+///
+/// For the settings integrator: `Settings::sanitize_all` can call
+/// `self.onboarding_state = self.onboarding_state.sanitized();`
+/// (equivalently
+/// `self.onboarding_state = sanitize_loaded_state(&self.onboarding_state);`)
+/// to also cover values assigned programmatically. Idempotent; a
+/// valid state is returned unchanged.
+pub fn sanitize_loaded_state(state: &OnboardingState) -> OnboardingState {
+    state.clone().sanitized()
 }
 
 /// Serialize `state` as pretty-printed JSON.
@@ -352,10 +422,12 @@ pub fn state_to_json(state: &OnboardingState) -> String {
 /// silently defaulting — as is malformed JSON or a wrongly-typed
 /// field.
 pub fn state_from_json(json: &str) -> Result<OnboardingState, String> {
-    let mut state: OnboardingState =
+    let state: OnboardingState =
         serde_json::from_str(json).map_err(|err| err.to_string())?;
-    sanitize_completed(&mut state);
-    Ok(state)
+    // `completed` is already sanitized by `deserialize_with`; the
+    // explicit `sanitized()` keeps this helper self-contained and
+    // is idempotent.
+    Ok(state.sanitized())
 }
 
 /// Save `state` as JSON to `path`.
@@ -395,10 +467,11 @@ pub fn save_state_to_path(path: &Path, state: &OnboardingState) -> Result<(), St
 /// fields, or names an unknown step.
 pub fn load_state_from_path(path: &Path) -> Result<OnboardingState, String> {
     let model = crate::project_io::load_project(path).map_err(|err| err.to_string())?;
-    let mut state: OnboardingState =
+    let state: OnboardingState =
         serde_json::from_value(model.value).map_err(|err| err.to_string())?;
-    sanitize_completed(&mut state);
-    Ok(state)
+    // As in `state_from_json`: idempotently re-apply the rules (see
+    // `OnboardingState::sanitized`).
+    Ok(state.sanitized())
 }
 
 #[cfg(test)]

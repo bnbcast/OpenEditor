@@ -44,6 +44,15 @@
 //! [`EffectState`] has no raw/custom filter-string field, so there is
 //! deliberately no passthrough helper for one.
 //!
+//! Preview cache keying (T1109 Phase 1): [`effects_fingerprint`]
+//! (alias [`effects_chain_fingerprint`]) is a deterministic FNV-1a
+//! hash of the canonical [`ffmpeg_filter_chain`] string, and
+//! [`has_visible_effects`] mirrors whether that chain exists. An
+//! integrator wiring preview grab-with-effects must fold the
+//! fingerprint into `preview.rs`'s cache-dedupe key (its
+//! `RequestKey` tuple — see the [`effects_fingerprint`] docs);
+//! neither helper by itself makes the preview pane apply effects.
+//!
 //! Presets ([`EFFECT_PRESETS`]): a small starter library of
 //! single-purpose [`EffectState`] values (see [`apply_preset`] /
 //! [`preset_by_name`]), offered as a picker row in
@@ -547,6 +556,136 @@ pub fn ffmpeg_filter_chain(effects: &[EffectState]) -> Option<String> {
     } else {
         Some(segments.join(","))
     }
+}
+
+/// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
+const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+/// FNV-1a 64 prime (fixed forever, so hashes are stable).
+const FNV1A64_PRIME: u64 = 0x100000001b3;
+
+/// Feed `bytes` into a running FNV-1a 64 hash starting at `hash`:
+/// per byte, xor then multiply by [`FNV1A64_PRIME`] (wrapping).
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
+/// FNV-1a 64 hash of `bytes` from [`FNV1A64_OFFSET_BASIS`]. The
+/// empty input hashes to the offset basis itself.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(FNV1A64_OFFSET_BASIS, bytes)
+}
+
+/// Stable cache-key fingerprint of `effects` for the preview
+/// grab-with-effects path (T1109 Phase 1): an FNV-1a 64 hash of the
+/// canonical applied filter chain.
+///
+/// Hash input: the [`ffmpeg_filter_chain`] string, or `""` when the
+/// chain is `None`. That string is already the canonical
+/// per-effect form — each contributing state's [`build_eq_filter`]
+/// fragment carries its kind tokens (`eq=` / `gblur=`; [`EffectState`]
+/// has no separate kind field) and its non-neutral parameters in
+/// the builder's fixed `brightness`/`contrast`/`saturation` order,
+/// numbered by the existing `format_ffmpeg_number` helper
+/// (`%.4f` trimmed, `-0` normalised — the file's compact
+/// numeric formatting), with fragments joined `,` in slice order.
+/// Hashing the chain (rather than raw struct fields) is what makes
+/// the required equivalences hold:
+///
+/// - an empty slice, all-disabled, all-neutral, and
+///   sanitize-to-neutral (e.g. non-finite) slices all fingerprint
+///   exactly like `&[]` — the FNV offset basis — and agree with
+///   [`has_visible_effects`] being `false`;
+/// - a parameter change flips the fingerprint exactly when it
+///   changes the formatted chain a preview grab would apply (a
+///   change below `format_ffmpeg_number` resolution, or clamped
+///   away by sanitizing, yields the identical grab argv, so it
+///   correctly does not bust the cache);
+/// - effect order matters exactly when it matters to the chain:
+///   swapping two contributing states changes the chain string and
+///   the fingerprint, while swapping/inserting inert
+///   (disabled/neutral) states changes neither.
+///
+/// Determinism: FNV-1a with the fixed constants above is identical
+/// across calls, processes, runs and releases. `std`'s
+/// `DefaultHasher` is deliberately not used: its algorithm/output
+/// carry no cross-release stability guarantee, so it cannot back a
+/// cache key that must compare equal across restarts. This is a
+/// dedupe fingerprint, not a security hash.
+///
+/// Integrator note (`preview.rs`): fold this into the pane's
+/// dedupe key, e.g. widen `type RequestKey = (PathBuf, i64, u32,
+/// u32);` to a 5-tuple with a trailing `u64` set to
+/// `crate::effects::effects_fingerprint(effects)` inside
+/// `request_key` (threading the same `effects` slice through to
+/// `spawn_grab` / `grab_frame_rgba_with_effects` — the two must be
+/// the same slice or the key will lie). Keeping the
+/// `PathBuf`/`frame_index`-based leading fields preserves the
+/// existing key semantics; prefer that over [`preview_request_key`]
+/// there, since the pane's path is not lossy UTF-8. The fingerprint
+/// alone does not make the pane apply effects — the grab call
+/// itself must go through the effects-aware path (an empty
+/// fingerprint means the plain grab's argv is already correct;
+/// see [`has_visible_effects`]).
+pub fn effects_fingerprint(effects: &[EffectState]) -> u64 {
+    fnv1a64(
+        ffmpeg_filter_chain(effects)
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+}
+
+/// Alias of [`effects_fingerprint`]: the same FNV-1a hash of the
+/// [`ffmpeg_filter_chain`] string, under the name for call sites
+/// that think in terms of the applied chain. The two functions
+/// always return equal values for equal inputs (one delegates to
+/// the other), so either may be folded into a preview cache key.
+pub fn effects_chain_fingerprint(effects: &[EffectState]) -> u64 {
+    effects_fingerprint(effects)
+}
+
+/// Whether `effects` contributes any visible filter segment:
+/// exactly `ffmpeg_filter_chain(effects).is_some()`.
+///
+/// `false` for empty, all-disabled, all-neutral and
+/// sanitize-to-neutral slices — precisely the cases whose
+/// [`effects_fingerprint`] equals the empty fingerprint — and
+/// `true` as soon as one state emits an `eq=`/`gblur=` fragment.
+/// Integrators may use it to choose the plain preview grab over
+/// the effects grab (their argv is identical when this is `false`).
+pub fn has_visible_effects(effects: &[EffectState]) -> bool {
+    ffmpeg_filter_chain(effects).is_some()
+}
+
+/// Combined deterministic preview-request key for simple callers:
+/// FNV-1a 64 over `source`, a `0xFF` separator (never a valid UTF-8
+/// byte), `time_sec_bits` in little-endian, another separator, and
+/// the [`effects_fingerprint`] of `effects` in little-endian.
+///
+/// `time_sec_bits` is caller-owned canonical time bits (e.g.
+/// `playhead_sec.to_bits()`); distinct bits give distinct keys even
+/// within one frame. Empty/disabled/neutral `effects` fold to the
+/// [`effects_fingerprint`] empty value, so they share a key with
+/// no effects at the same source/time. Stable across calls and
+/// runs like [`effects_fingerprint`].
+///
+/// Prefer folding [`effects_fingerprint`] into `preview.rs`'s
+/// existing `RequestKey` tuple there (see the integrator note on
+/// [`effects_fingerprint`]); this helper is for standalone
+/// dedupe/cache keys keyed by a string source and exact time bits.
+pub fn preview_request_key(source: &str, time_sec_bits: u64, effects: &[EffectState]) -> u64 {
+    const SEPARATOR: u8 = 0xFF;
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    hash = fnv1a64_update(hash, source.as_bytes());
+    hash = fnv1a64_update(hash, &[SEPARATOR]);
+    hash = fnv1a64_update(hash, &time_sec_bits.to_le_bytes());
+    hash = fnv1a64_update(hash, &[SEPARATOR]);
+    hash = fnv1a64_update(hash, &effects_fingerprint(effects).to_le_bytes());
+    hash
 }
 
 /// Serialize `effects` as a pretty-printed standalone JSON array.
@@ -1090,6 +1229,196 @@ mod tests {
         for token in ["hue=", "negate", "colorchannelmixer=", "vignette=", "boxblur="] {
             assert!(!chain.contains(token), "{token} in {chain}");
         }
+    }
+
+    // --- preview cache-key fingerprints (T1109 Phase 1) ---------------------
+
+    #[test]
+    fn fingerprint_empty_disabled_and_neutral_agree_and_none_visible() {
+        // The empty fingerprint is the FNV-1a offset basis itself:
+        // hashing "" (the None chain) never enters the loop.
+        let empty = effects_fingerprint(&[]);
+        assert_eq!(empty, FNV1A64_OFFSET_BASIS);
+        assert_eq!(empty, 0xcbf29ce484222325_u64);
+        assert!(!has_visible_effects(&[]));
+
+        let mut disabled_full = state(50.0, 20.0, -30.0, 4.0);
+        disabled_full.enabled = false;
+        let mut disabled_default = EffectState::default();
+        disabled_default.enabled = false;
+        let inert: Vec<Vec<EffectState>> = vec![
+            vec![EffectState::default()],
+            vec![state(0.0, 0.0, 0.0, 0.0)],
+            vec![disabled_full.clone()],
+            vec![disabled_default],
+            vec![disabled_full, EffectState::default()],
+            // Non-finite values sanitize to neutral on the copy.
+            vec![state(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN)],
+        ];
+        for effects in &inert {
+            assert_eq!(effects_fingerprint(effects), empty, "{effects:?}");
+            assert_eq!(effects_chain_fingerprint(effects), empty, "{effects:?}");
+            assert!(!has_visible_effects(effects), "{effects:?}");
+            assert_eq!(ffmpeg_filter_chain(effects), None, "{effects:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_calls_and_alias_agrees() {
+        let effects = [
+            state(25.0, 20.0, -30.0, 4.0),
+            state(0.0, 0.0, 50.0, 0.0),
+        ];
+        let first = effects_fingerprint(&effects);
+        // No per-process/per-instance randomness: repeated calls and
+        // the chain-named alias all agree (unlike a RandomState-
+        // seeded hasher, there is nothing to re-seed).
+        for _ in 0..3 {
+            assert_eq!(effects_fingerprint(&effects), first);
+            assert_eq!(effects_chain_fingerprint(&effects), first);
+        }
+        assert_eq!(effects_chain_fingerprint(&[]), effects_fingerprint(&[]));
+        assert!(has_visible_effects(&effects));
+        // Pinned known value: FNV-1a 64 of "eq=brightness=0.1".
+        // Guards the constants/algorithm against silent drift.
+        assert_eq!(
+            effects_fingerprint(&[state(10.0, 0.0, 0.0, 0.0)]),
+            0xcb4dc15c9bb62585_u64
+        );
+    }
+
+    #[test]
+    fn fingerprint_flips_on_any_param_change_and_on_disable() {
+        let base = state(10.0, 20.0, 30.0, 2.0);
+        let base_fp = effects_fingerprint(&[base.clone()]);
+        assert!(has_visible_effects(&[base.clone()]));
+
+        // One field at a time, each still in range and each
+        // changing the formatted chain.
+        let variants = [
+            state(20.0, 20.0, 30.0, 2.0), // brightness
+            state(10.0, 30.0, 30.0, 2.0), // contrast
+            state(10.0, 20.0, 40.0, 2.0), // saturation
+            state(10.0, 20.0, 30.0, 3.0), // blur
+        ];
+        let mut fps = vec![base_fp];
+        for variant in &variants {
+            let fp = effects_fingerprint(std::slice::from_ref(variant));
+            assert_ne!(fp, base_fp, "{variant:?}");
+            assert!(has_visible_effects(std::slice::from_ref(variant)));
+            fps.push(fp);
+        }
+        // All five (base + one-field variants) are pairwise distinct.
+        for (i, a) in fps.iter().enumerate() {
+            for b in &fps[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // Disabling the same state collapses it to the empty fingerprint.
+        let mut disabled = base;
+        disabled.enabled = false;
+        assert_eq!(effects_fingerprint(&[disabled.clone()]), effects_fingerprint(&[]));
+        assert!(!has_visible_effects(&[disabled]));
+    }
+
+    #[test]
+    fn fingerprint_order_matters_only_when_the_chain_order_does() {
+        let bright = state(10.0, 0.0, 0.0, 0.0);
+        let blur = state(0.0, 0.0, 0.0, 3.0);
+        let forward = [bright.clone(), blur.clone()];
+        let swapped = [blur, bright.clone()];
+        // Premise: the chains themselves differ by order...
+        assert_ne!(ffmpeg_filter_chain(&forward), ffmpeg_filter_chain(&swapped));
+        // ...so the chain-hashed fingerprints differ.
+        assert_ne!(effects_fingerprint(&forward), effects_fingerprint(&swapped));
+
+        // Inserting/swapping inert states leaves the chain (and so
+        // the fingerprint) unchanged.
+        let mut disabled = state(0.0, 0.0, 50.0, 9.0);
+        disabled.enabled = false;
+        let with_inert = [bright.clone(), disabled, EffectState::default(), blur.clone()];
+        assert_eq!(ffmpeg_filter_chain(&with_inert), ffmpeg_filter_chain(&forward));
+        assert_eq!(effects_fingerprint(&with_inert), effects_fingerprint(&forward));
+        assert!(has_visible_effects(&with_inert));
+    }
+
+    #[test]
+    fn has_visible_effects_mirrors_chain_presence() {
+        let mut disabled = state(0.0, 0.0, 50.0, 0.0);
+        disabled.enabled = false;
+        let cases: Vec<Vec<EffectState>> = vec![
+            vec![],
+            vec![EffectState::default()],
+            vec![disabled.clone()],
+            vec![state(10.0, 0.0, 0.0, 0.0)],
+            vec![state(0.0, 0.0, 0.0, 2.5)],
+            vec![disabled, state(0.0, 0.0, 50.0, 0.0)],
+            vec![state(f32::NAN, 0.0, 0.0, 0.0)],
+        ];
+        for effects in &cases {
+            let visible = has_visible_effects(effects);
+            assert_eq!(visible, ffmpeg_filter_chain(effects).is_some(), "{effects:?}");
+            // Inert cases share the empty fingerprint; visible ones
+            // (all verified distinct from the offset basis) do not.
+            if visible {
+                assert_ne!(effects_fingerprint(effects), effects_fingerprint(&[]));
+            } else {
+                assert_eq!(effects_fingerprint(effects), effects_fingerprint(&[]));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_request_key_flips_with_source_time_and_effects() {
+        let time_bits = 1.5_f64.to_bits();
+        let bright10 = [state(10.0, 0.0, 0.0, 0.0)];
+        let base = preview_request_key("clip.mp4", time_bits, &bright10);
+
+        // Stable across calls.
+        assert_eq!(preview_request_key("clip.mp4", time_bits, &bright10), base);
+        // Each component flips the key.
+        assert_ne!(
+            preview_request_key("other.mp4", time_bits, &bright10),
+            base
+        );
+        assert_ne!(
+            preview_request_key("clip.mp4", 2.5_f64.to_bits(), &bright10),
+            base
+        );
+        assert_ne!(
+            preview_request_key(
+                "clip.mp4",
+                time_bits,
+                &[state(20.0, 0.0, 0.0, 0.0)]
+            ),
+            base
+        );
+        assert_ne!(preview_request_key("clip.mp4", time_bits, &[]), base);
+        assert_ne!(
+            preview_request_key(
+                "clip.mp4",
+                time_bits,
+                &[state(0.0, 0.0, 0.0, 3.0)] // blur instead of brightness
+            ),
+            base
+        );
+
+        // Inert effects share the no-effects key at the same source/time.
+        let mut disabled = state(10.0, 0.0, 0.0, 0.0);
+        disabled.enabled = false;
+        assert_eq!(
+            preview_request_key("clip.mp4", time_bits, &[disabled]),
+            preview_request_key("clip.mp4", time_bits, &[])
+        );
+        assert_eq!(
+            preview_request_key(
+                "clip.mp4",
+                time_bits,
+                &[EffectState::default()]
+            ),
+            preview_request_key("clip.mp4", time_bits, &[])
+        );
     }
 
     // --- preset library (EFFECT_PRESETS) -----------------------------------

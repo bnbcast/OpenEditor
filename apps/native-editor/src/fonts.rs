@@ -354,17 +354,143 @@ fn record_font_load(status: FontLoadStatus) {
 }
 
 /// Clone snapshot of the outcome recorded by the most recent
-/// [`try_load_fonts`] call in this process.
+/// [`try_load_fonts`] or [`register_font`] call in this process.
 ///
 /// Before any call this is [`FontLoadStatus::default`] (`attempted ==
 /// false`, `registered == false`, `loaded_path == None`). Afterwards
 /// `attempted` is `true`, and `registered == loaded_path.is_some()`
 /// — a registered path on success, `None` when no candidate existed
-/// or could be read. Per-candidate read failures are not recorded;
-/// only the final outcome of each call is. [`load_fonts`] delegates
-/// to [`try_load_fonts`], so it updates this snapshot too.
+/// or could be read (or empty bytes were passed to [`register_font`]).
+/// Per-candidate read failures are not recorded; only the final
+/// outcome of each attempt is, at registration time. [`load_fonts`]
+/// delegates to [`try_load_fonts`], so it updates this snapshot too,
+/// as does the read half's absence from recording: neither
+/// [`load_font_bytes_from_candidates`] nor [`spawn_font_loader`]
+/// ever writes this snapshot.
 pub fn last_font_load_status() -> FontLoadStatus {
     lock_last_font_load().clone()
+}
+
+/// Read (but do not register) the first readable candidate font:
+/// the [`candidate_font_paths`] entries in order, skipping missing,
+/// unreadable, and empty files. Returns the candidate's path paired
+/// with its bytes (guaranteed non-empty), or `None` when no candidate
+/// could be read.
+///
+/// This is the blocking read half of [`try_load_fonts`], split out so
+/// callers can do the read on a background thread (see
+/// [`spawn_font_loader`]) and register the bytes later via
+/// [`register_font`]. It touches no [`egui::Context`] and records no
+/// [`FontLoadStatus`] — recording happens at registration time (see
+/// the module docs).
+pub fn load_font_bytes_from_candidates() -> Option<(PathBuf, Vec<u8>)> {
+    load_font_bytes_from_candidates_with(&candidate_font_paths())
+}
+
+/// Core of [`load_font_bytes_from_candidates`] over an injected
+/// candidate list, mirroring the `candidate_font_paths_with` pure-core
+/// pattern so the read order is testable with temp files instead of
+/// the host's real candidates / environment. The filesystem access
+/// itself is real (`is_file` + `fs::read`, via `read_first_font`):
+/// candidates are skipped when they are not regular files (missing,
+/// directories), fail to read, or read as empty.
+pub(crate) fn load_font_bytes_from_candidates_with(
+    candidates: &[PathBuf],
+) -> Option<(PathBuf, Vec<u8>)> {
+    read_first_font(
+        candidates,
+        |path: &Path| path.is_file(),
+        |path: &Path| std::fs::read(path).ok(),
+    )
+}
+
+/// Register already-read font `bytes` on `ctx` as the last
+/// `Proportional` and `Monospace` fallbacks (see module docs), and
+/// record the outcome in [`last_font_load_status`] at registration
+/// time. `path` is not read; it is reported as the recorded
+/// `loaded_path` on success.
+///
+/// Returns `true` iff `ctx.set_fonts(...)` was applied, i.e. iff
+/// `bytes` is non-empty. Empty bytes return `false` and leave `ctx`
+/// untouched (a failure outcome is still recorded).
+///
+/// No validation is added: egui 0.29's `FontData::from_owned` merely
+/// wraps the `Vec<u8>` (infallible for any bytes) and parsing happens
+/// lazily later, so non-empty corrupt / non-font bytes register
+/// (`true`) here and only fail — typically panic in egui's font
+/// parsing, or tofu — when the definitions are consumed. That is the
+/// pre-existing [`try_load_fonts`] behaviour, unchanged by the split.
+///
+/// Safe to call mid-run: the new definitions become active at the
+/// start of the next egui pass. `set_fonts` itself requests no
+/// repaint, so a mid-run caller should schedule one if it wants the
+/// swap promptly.
+pub fn register_font(ctx: &egui::Context, path: &Path, bytes: Vec<u8>) -> bool {
+    if bytes.is_empty() {
+        record_font_load(FontLoadStatus {
+            loaded_path: None,
+            registered: false,
+            attempted: true,
+        });
+        return false;
+    }
+    ctx.set_fonts(font_definitions_with(bytes));
+    record_font_load(FontLoadStatus {
+        loaded_path: Some(path.to_path_buf()),
+        registered: true,
+        attempted: true,
+    });
+    true
+}
+
+/// Spawn the named `openreel-font-loader` reader thread: it resolves
+/// candidates and reads the first readable font
+/// ([`load_font_bytes_from_candidates`]), sends the result exactly
+/// once (`Some((path, bytes))`, or `None` when no candidate could be
+/// read), and exits, dropping its sender so the channel then
+/// disconnects.
+///
+/// The thread handle is deliberately detached (not returned or
+/// joined): callers poll the receiver non-blockingly (`try_recv`),
+/// and shutdown never waits on a font read. If the receiver is
+/// dropped early, the thread's single `send` simply fails and is
+/// ignored. Thread naming makes any reader panic attributable in
+/// crash logs (the crash hook records `thread: <name>`).
+///
+/// Spawn-failure fallback: if `Builder::spawn` fails, the read is
+/// performed inline on the calling thread and sent before this
+/// returns, so the caller blocks for the read duration only on that
+/// rare OS-failure path. Receiver semantics are unchanged — it
+/// always yields exactly one `Ok(Some(..))` / `Ok(None)` (never a
+/// disconnect for spawn failure). A reader *panic* before sending
+/// still surfaces as `Err(Disconnected)` on the receiver.
+///
+/// Neither this spawner nor the read it runs records
+/// [`FontLoadStatus`]; completion is recorded by [`register_font`]
+/// on registration (or by [`try_load_fonts`] when it has no
+/// candidate), never at read start.
+pub fn spawn_font_loader() -> Receiver<Option<(PathBuf, Vec<u8>)>> {
+    let (tx, rx) = mpsc::channel();
+    let thread_tx = tx.clone();
+    match std::thread::Builder::new()
+        .name("openreel-font-loader".to_owned())
+        .spawn(move || {
+            let _ = thread_tx.send(load_font_bytes_from_candidates());
+        }) {
+        Ok(_handle) => {
+            // Detached: dropping the handle detaches the thread, and
+            // dropping our sender lets the channel disconnect once
+            // the thread has sent its single message and exited.
+            drop(tx);
+        }
+        Err(_spawn_error) => {
+            // Synchronous fallback: read on the calling thread and
+            // send before returning, so the receiver always yields
+            // its single `Ok(..)` (see doc comment).
+            let _ = tx.send(load_font_bytes_from_candidates());
+        }
+    }
+    rx
 }
 
 /// Load the first available system CJK font (see
@@ -375,14 +501,12 @@ pub fn last_font_load_status() -> FontLoadStatus {
 /// exists / could be read (in which case `ctx` is left untouched and
 /// egui's built-in fonts remain in effect). Either way the final
 /// outcome is recorded for [`last_font_load_status`] (see
-/// [`FontLoadStatus`]); on success the record is written at
-/// registration time, after `ctx.set_fonts(...)`.
+/// [`FontLoadStatus`]) exactly once per call: the no-candidate
+/// failure here, and success at registration time via
+/// [`register_font`] after `ctx.set_fonts(...)`. The read itself
+/// ([`load_font_bytes_from_candidates`]) records nothing.
 pub fn try_load_fonts(ctx: &egui::Context) -> Option<PathBuf> {
-    let Some((path, bytes)) = read_first_font(
-        &candidate_font_paths(),
-        |path: &Path| path.is_file(),
-        |path: &Path| std::fs::read(path).ok(),
-    ) else {
+    let Some((path, bytes)) = load_font_bytes_from_candidates() else {
         record_font_load(FontLoadStatus {
             loaded_path: None,
             registered: false,
@@ -390,13 +514,15 @@ pub fn try_load_fonts(ctx: &egui::Context) -> Option<PathBuf> {
         });
         return None;
     };
-    ctx.set_fonts(font_definitions_with(bytes));
-    record_font_load(FontLoadStatus {
-        loaded_path: Some(path.clone()),
-        registered: true,
-        attempted: true,
-    });
-    Some(path)
+    // `bytes` is non-empty by the loader's guarantee, so registration
+    // applies (and records the success) in practice. The `false`
+    // branch is defensive: `register_font` has already recorded the
+    // failure outcome in that case.
+    if register_font(ctx, &path, bytes) {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 /// Convenience wrapper over [`try_load_fonts`]: `true` iff a system
@@ -413,6 +539,21 @@ mod tests {
 
     fn paths(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(|name| PathBuf::from(*name)).collect()
+    }
+
+    /// Serializes the tests that write the process-wide
+    /// `LAST_FONT_LOAD` snapshot (`try_load_fonts`/`load_fonts` and
+    /// `register_font`, which now records at registration time too),
+    /// so a parallel test cannot overwrite the snapshot between a
+    /// call and its status assertions. Tests that only read files or
+    /// only spawn the loader never record and need no lock. Poison is
+    /// recovered from, matching the production lock pattern.
+    static STATUS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_status_test() -> MutexGuard<'static, ()> {
+        STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -698,16 +839,22 @@ mod tests {
     #[test]
     fn try_load_fonts_records_final_outcome_and_load_fonts_inherits_it() {
         // `LAST_FONT_LOAD` is process-wide and tests run in parallel,
-        // so this test must tolerate prior/concurrent state instead of
-        // asserting the pre-load default on the global. It is the only
-        // test that calls `try_load_fonts`/`load_fonts` (hence no other
-        // test overwrites the snapshot between the calls and reads
-        // below), and it does not mutate `FONT_PATH_ENV`. Which outcome
-        // occurs is machine-dependent (a system CJK font on a dev
-        // machine vs none on CI), so only cross-field consistency and
-        // agreement with the return value are asserted.
+        // so this test must tolerate prior state instead of asserting
+        // the pre-load default on the global. It holds
+        // `STATUS_TEST_LOCK` for its whole body (shared with the
+        // `register_font` recording test, the only other test that
+        // writes the snapshot) so no parallel test overwrites the
+        // snapshot between the calls and reads below, and it does not
+        // mutate `FONT_PATH_ENV`. Which outcome occurs is
+        // machine-dependent (a system CJK font on a dev machine vs
+        // none on CI), so only cross-field consistency and agreement
+        // with the return value are asserted. This still pins the
+        // refactored call path: `try_load_fonts` reads via
+        // `load_font_bytes_from_candidates` and registers (recording
+        // the success) via `register_font`.
         // `egui::Context::default()` is usable headless: `set_fonts`
         // needs no display.
+        let _status_guard = lock_status_test();
         let result = try_load_fonts(&egui::Context::default());
         let status = last_font_load_status();
         assert!(status.attempted);
@@ -721,5 +868,107 @@ mod tests {
         assert!(status.attempted);
         assert_eq!(status.registered, status.loaded_path.is_some());
         assert_eq!(loaded, status.loaded_path.is_some());
+    }
+
+    #[test]
+    fn load_font_bytes_with_first_readable_wins_skipping_missing_dir_and_empty() {
+        // Real temp files (distinct names per test: tests run in
+        // parallel in one process). Order: missing, directory,
+        // empty, first readable, second readable — the first
+        // readable's bytes must win.
+        let dir = std::env::temp_dir();
+        let tag = format!("openreel-fonts-loadbytes-{}", std::process::id());
+        let missing = dir.join(format!("{tag}-missing.ttc"));
+        let empty = dir.join(format!("{tag}-empty.ttc"));
+        let first = dir.join(format!("{tag}-first.ttc"));
+        let second = dir.join(format!("{tag}-second.ttc"));
+        for path in [&missing, &empty, &first, &second] {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&first, [1, 2, 3]).unwrap();
+        std::fs::write(&second, [9, 9]).unwrap();
+
+        let candidates = vec![
+            missing.clone(),
+            dir.clone(), // directory: not a regular file, skipped
+            empty.clone(),
+            first.clone(),
+            second.clone(),
+        ];
+        assert_eq!(
+            load_font_bytes_from_candidates_with(&candidates),
+            Some((first.clone(), vec![1, 2, 3]))
+        );
+
+        for path in [&empty, &first, &second] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn load_font_bytes_with_none_when_no_candidate_readable() {
+        let dir = std::env::temp_dir();
+        let tag = format!("openreel-fonts-loadbytesnone-{}", std::process::id());
+        let missing = dir.join(format!("{tag}-missing.ttc"));
+        let empty = dir.join(format!("{tag}-empty.ttc"));
+        for path in [&missing, &empty] {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::write(&empty, b"").unwrap();
+
+        // Missing + directory + empty: nothing readable.
+        let candidates = vec![missing, dir, empty.clone()];
+        assert_eq!(load_font_bytes_from_candidates_with(&candidates), None);
+        assert_eq!(load_font_bytes_from_candidates_with(&[]), None);
+
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn register_font_rejects_empty_and_applies_nonempty_recording_status() {
+        // Holds the same lock as the `try_load_fonts` status test:
+        // both write the process-wide snapshot.
+        let _status_guard = lock_status_test();
+        let ctx = egui::Context::default();
+
+        // Empty bytes: not applied, and the recorded outcome is the
+        // attempted-but-unregistered failure.
+        assert!(!register_font(&ctx, Path::new("fake.ttc"), Vec::new()));
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert!(!status.registered);
+        assert_eq!(status.loaded_path, None);
+
+        // Non-empty (fake) bytes: applied and recorded at
+        // registration time. Safe headless because `set_fonts` only
+        // stores pending definitions — this test must never begin a
+        // pass, which would parse the fake bytes and panic.
+        assert!(register_font(&ctx, Path::new("fake.ttc"), vec![1, 2, 3]));
+        let status = last_font_load_status();
+        assert!(status.attempted);
+        assert!(status.registered);
+        assert_eq!(status.loaded_path, Some(PathBuf::from("fake.ttc")));
+    }
+
+    #[test]
+    fn spawn_font_loader_sends_once_then_disconnects() {
+        // Host-dependent payload (a dev machine may have a system CJK
+        // font, a CI runner may not): assert only the shape — one
+        // delivery within the timeout, either `None` or a
+        // `(path, bytes)` pair with an existing path and non-empty
+        // bytes — then disconnection (all senders dropped).
+        let rx = spawn_font_loader();
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("font loader must send exactly once within 5s");
+        if let Some((path, bytes)) = &first {
+            assert!(!bytes.is_empty());
+            assert!(path.is_file(), "loaded path {path:?} must exist");
+        }
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }

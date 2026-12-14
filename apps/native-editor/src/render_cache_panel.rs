@@ -6,8 +6,11 @@
 //! `%LOCALAPPDATA%/OpenEditor/render-cache` on Windows. Resolution is
 //! manual from environment variables (no `dirs`-style dependency),
 //! mirroring `settings::config_dir`; when `LOCALAPPDATA` is unset the
-//! fallbacks are `$XDG_CACHE_HOME/OpenEditor/render-cache`, then
-//! `$HOME/.cache/OpenEditor/render-cache`, then that same `.cache/...`
+//! fallbacks are `$XDG_CACHE_HOME/OpenEditor/render-cache`
+//! (absolute values only — a relative `XDG_CACHE_HOME` is ignored
+//! per the XDG basedir spec and resolution falls through to the
+//! next root), then `$HOME/.cache/OpenEditor/render-cache`, then
+//! that same `.cache/...`
 //! path relative to the working directory. The pure core is
 //! [`resolve_render_cache_dir`] over already-read env values, so the
 //! precedence rules are testable without mutating process environment.
@@ -40,7 +43,15 @@
 //! the user merely linked into place). Symlinked entries *inside*
 //! the cache are unlinked themselves; their targets are never touched.
 //! A missing cache directory clears to an all-zero report, so a fresh
-//! install's Clear button is a harmless no-op.
+//! install's Clear button is a harmless no-op. Residual (audit
+//! §2/§5.3, documented, not fixed here): only the leaf root is
+//! symlink-checked — a symlinked *parent* component (e.g.
+//! `.cache/OpenEditor` -> elsewhere) is followed by the OS during
+//! `read_dir`/removal/creation. A complete fix needs fd-relative
+//! `O_NOFOLLOW` traversal per component, for which this crate has
+//! no dependency; it is deferred because the default roots are
+//! per-user (an attacker needs write access to the cache parent,
+//! which per-user roots deny), so the residual is LOW.
 //!
 //! Size limit: the panel state carries `limit_bytes`, clamped to the
 //! shared desktop range (512 MiB..=2 TiB, default 20 GiB — mirroring
@@ -146,7 +157,10 @@ pub fn cache_dir() -> PathBuf {
 ///
 /// 1. `override_dir` (`$OPENREEL_RENDER_CACHE_DIR`) verbatim,
 /// 2. `<local_appdata>/OpenEditor/render-cache` (`%LOCALAPPDATA%`),
-/// 3. `<xdg_cache_home>/OpenEditor/render-cache`,
+/// 3. `<xdg_cache_home>/OpenEditor/render-cache` — absolute values
+///    only: a relative `xdg_cache_home` is ignored (per the XDG
+///    basedir spec) and resolution falls through to the next root
+///    instead of silently anchoring to the working directory,
 /// 4. `<home>/.cache/OpenEditor/render-cache`,
 /// 5. `.cache/OpenEditor/render-cache` relative to the working directory.
 pub fn resolve_render_cache_dir(
@@ -167,7 +181,12 @@ pub fn resolve_render_cache_dir(
     if let Some(dir) = clean(local_app_data) {
         return dir.join(APP_DIR_NAME).join(CACHE_DIR_NAME);
     }
-    if let Some(dir) = clean(xdg_cache_home) {
+    // Absolute-only XDG (audit §5.2): a relative `XDG_CACHE_HOME`
+    // must be ignored, not CWD-anchored. `has_root()` alongside
+    // `is_absolute()` keeps Windows rooted literals ("/xdg", as the
+    // existing tests use) counting as absolute; on unix the two
+    // coincide. Plain relative values have neither and fall through.
+    if let Some(dir) = clean(xdg_cache_home).filter(|dir| dir.is_absolute() || dir.has_root()) {
         return dir.join(APP_DIR_NAME).join(CACHE_DIR_NAME);
     }
     if let Some(dir) = clean(home_dir) {
@@ -176,6 +195,51 @@ pub fn resolve_render_cache_dir(
     PathBuf::from(".cache")
         .join(APP_DIR_NAME)
         .join(CACHE_DIR_NAME)
+}
+
+/// Create `path` and any missing parents, owner-only on unix:
+/// the creation helper for whoever legitimately creates the cache
+/// directory in the future (audit §1/§5.1).
+///
+/// Unix: `DirBuilderExt::mode(0o700)` with a recursive builder —
+/// the mode is applied at `mkdir` time to every directory this
+/// call creates (leaf and newly-created parents alike; a
+/// recursive `DirBuilder` reuses itself for parents), subject to
+/// umask (`0o700 & ~umask` stays `0o700` under umask 022/077).
+/// Pre-existing directories are left untouched (never chmodded,
+/// so e.g. `$HOME/.cache` or `$XDG_CACHE_HOME` itself is not
+/// tightened), and an already-existing directory is `Ok`
+/// (idempotent, like `create_dir_all`). Non-unix: plain
+/// `std::fs::create_dir_all` — on Windows the directory inherits
+/// the per-user ACL from `%LOCALAPPDATA%`.
+///
+/// Deliberately **not** wired into any existing path: there is
+/// currently no production creation site in this module
+/// ([`resolve_render_cache_dir`] is pure path computation and
+/// [`clear_cache_contents`] must not create — a missing directory
+/// clears to an all-zero report, pinned by test). This helper is
+/// exposed `pub` for the future writer/integrator creation site
+/// to call instead of a bare `create_dir_all` (which would yield
+/// `0777 & ~umask`, typically 0755). It does not check parent
+/// components for symlinks (see the module docs' residual note);
+/// creation traverses whatever parents are in place.
+pub fn ensure_cache_dir_mode_0700(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // mode is applied at mkdir time to every directory this
+        // call creates (the recursive builder reuses itself for
+        // parents) — no chmod-after window; pre-existing parents
+        // are left untouched.
+        return std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path);
+    }
+    #[cfg(not(unix))]
+    {
+        return std::fs::create_dir_all(path);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,6 +1538,88 @@ mod tests {
             resolve_render_cache_dir(None, None, None, None),
             PathBuf::from(".cache").join("OpenEditor").join("render-cache")
         );
+    }
+
+    #[test]
+    fn resolver_ignores_relative_xdg_cache_home() {
+        // Audit §5.2 / XDG basedir spec: a relative XDG_CACHE_HOME
+        // counts as unset — it must fall through to the next root
+        // ($HOME/.cache/...), never silently anchor to the CWD.
+        for relative in [
+            "relative-cache",
+            "./relative-cache",
+            "../relative-cache",
+            "cache/xdg",
+            "  relative-cache  ",
+        ] {
+            assert_eq!(
+                resolve_render_cache_dir(None, None, Some(relative), Some("/home/u")),
+                PathBuf::from("/home/u")
+                    .join(".cache")
+                    .join("OpenEditor")
+                    .join("render-cache"),
+                "relative XDG_CACHE_HOME {relative:?} falls through to HOME"
+            );
+        }
+        // With no HOME either, the fallthrough lands on the
+        // CWD-relative root 5 — still not the relative XDG value.
+        assert_eq!(
+            resolve_render_cache_dir(None, None, Some("relative-cache"), None),
+            PathBuf::from(".cache").join("OpenEditor").join("render-cache")
+        );
+        // An absolute XDG_CACHE_HOME still wins over HOME (the
+        // "/xdg-cache" literal is absolute on unix and
+        // root-anchored on Windows, so it counts either way).
+        assert_eq!(
+            resolve_render_cache_dir(None, None, Some("/xdg-cache"), Some("/home/u")),
+            PathBuf::from("/xdg-cache").join("OpenEditor").join("render-cache")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_cache_dir_mode_0700_creates_owner_only_tree_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("ensure-mode");
+        let app_dir = base.join("OpenEditor");
+        let cache = app_dir.join("render-cache");
+
+        ensure_cache_dir_mode_0700(&cache).expect("create cache tree");
+        assert!(cache.is_dir());
+        // Every directory this call created (the leaf and its
+        // newly-created parent) is owner-only: 0o700, subject only
+        // to umask, which cannot widen it.
+        for dir in [&app_dir, &cache] {
+            let mode = std::fs::metadata(dir)
+                .expect("stat created dir")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{} should be 0700", dir.display());
+        }
+        // Idempotent: a second call on the existing tree is Ok
+        // and leaves the mode as it was.
+        ensure_cache_dir_mode_0700(&cache).expect("existing cache tree is Ok");
+        assert!(cache.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn ensure_cache_dir_mode_0700_creates_dir_on_non_unix() {
+        // Non-unix smoke test: plain create_dir_all semantics (the
+        // mode is unix-only; Windows inherits the per-user ACL).
+        let base = temp_dir("ensure-mode");
+        let cache = base.join("OpenEditor").join("render-cache");
+
+        ensure_cache_dir_mode_0700(&cache).expect("create cache tree");
+        assert!(cache.is_dir(), "the cache directory was created");
+        // Idempotent, like create_dir_all.
+        ensure_cache_dir_mode_0700(&cache).expect("existing cache tree is Ok");
+        assert!(cache.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

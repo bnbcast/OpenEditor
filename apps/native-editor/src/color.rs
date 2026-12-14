@@ -90,6 +90,22 @@
 //! let mut frame = preview_rgba.clone();
 //! color::apply_white_balance(&mut frame, 3200.0, 0.0);
 //! ```
+//!
+//! 3D LUT scope (T1215): [`Lut3d`] is a CPU-sampled 3D colour lattice
+//! (preview design option D input) holding `size^3` interleaved RGB
+//! entries with red varying fastest; [`Lut3d::sample`] trilinearly
+//! interpolates it, [`Lut3d::apply`] rewrites packed RGBA in place
+//! (alpha untouched), [`Lut3d::identity`] builds the pass-through
+//! lattice, and [`Lut3d::from_cube_text`] parses a minimal `.cube`
+//! file (only the default `0..=1` domain is supported — see that
+//! function). The RGBA bytes are integrator-supplied, as above;
+//! wiring example:
+//!
+//! ```ignore
+//! let lut = color::Lut3d::from_cube_text(&cube_text)?;
+//! let mut frame = preview_rgba.clone();
+//! lut.apply(&mut frame);
+//! ```
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
@@ -1385,6 +1401,379 @@ pub fn apply_white_balance(rgba: &mut [u8], kelvin: f64, tint: f32) {
     }
 }
 
+// --- 3D LUT scope ----------------------------------------------------------
+
+/// Smallest lattice side accepted by [`Lut3d::new`] /
+/// [`Lut3d::from_cube_text`] (a 1x1x1 lattice cannot interpolate).
+pub const LUT3D_MIN_SIZE: usize = 2;
+/// Largest lattice side accepted by [`Lut3d::new`] /
+/// [`Lut3d::from_cube_text`] (64^3 entries * 3 bytes is the CPU memory
+/// budget for the preview path).
+pub const LUT3D_MAX_SIZE: usize = 64;
+
+/// Exact byte length of a well-formed lattice of side `size`
+/// (`size^3 * 3`, checked; `None` on overflow).
+fn lut3d_expected_len(size: usize) -> Option<usize> {
+    size.checked_pow(3)?.checked_mul(3)
+}
+
+/// Output byte of the identity lattice at coordinate `index` of
+/// `size`: `round(index * 255 / (size - 1))`, clamped to `0..=255`
+/// (`0` for a degenerate `size < 2`, which [`Lut3d::identity`]
+/// rejects before reaching here).
+fn lut3d_lattice_byte(index: usize, size: usize) -> u8 {
+    if size < 2 {
+        return 0;
+    }
+    let scaled = index as f32 * 255.0 / (size - 1) as f32;
+    scaled.round().clamp(0.0, 255.0) as u8
+}
+
+/// Trilinear axis position for one input byte: the lattice coordinate
+/// `value / 255 * (size - 1)` clamped to `0..=(size - 1)`, split into
+/// the bracketing lattice indices (`lo`, `hi == lo + 1` unless at the
+/// top lattice point, where both are `size - 1`) and the fractional
+/// weight `frac` (`0.0` at the top). Assumes `size >= 2`.
+fn lut3d_axis(value: u8, size: usize) -> (usize, usize, f32) {
+    debug_assert!(size >= 2);
+    let max = (size - 1) as f32;
+    let scaled = (f32::from(value) / 255.0 * max).clamp(0.0, max);
+    let lo = scaled.floor() as usize;
+    let hi = (lo + 1).min(size - 1);
+    let frac = if hi == lo { 0.0 } else { scaled - lo as f32 };
+    (lo, hi, frac)
+}
+
+/// Validates one `DOMAIN_MIN`/`DOMAIN_MAX` line of a `.cube` text
+/// (see [`Lut3d::from_cube_text`]): exactly three components, each
+/// parsing to exactly `expected` (`0.0` for the minimum, `1.0` for
+/// the maximum). Anything else is an unsupported-domain error, not a
+/// silently ignored remapping.
+fn lut3d_validate_cube_domain(
+    tokens: &[&str],
+    keyword: &str,
+    expected: f32,
+    line_no: usize,
+) -> Result<(), String> {
+    if tokens.len() != 4 {
+        return Err(format!(
+            "line {line_no}: {keyword} expects exactly 3 components"
+        ));
+    }
+    for token in &tokens[1..] {
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| format!("line {line_no}: invalid {keyword} component {token:?}"))?;
+        if !value.is_finite() || value != expected {
+            return Err(format!(
+                "line {line_no}: unsupported {keyword} component {token:?}: \
+                 only the default 0..=1 domain is supported \
+                 (DOMAIN_MIN 0 0 0 / DOMAIN_MAX 1 1 1)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A CPU 3D colour-lookup-table lattice (preview design option D input).
+///
+/// `data` holds `size^3` interleaved RGB entries — output red, green
+/// and blue bytes per lattice point — in row-major order with red
+/// *fastest*: the entry for lattice coordinates `(r, g, b)` (each
+/// `0..size`) starts at byte index `((b * size + g) * size + r) * 3`,
+/// so `r` varies first, then `g`, then `b` (the `.cube` file order
+/// too), and `data.len()` is exactly `size^3 * 3`. Lattice coordinate
+/// `i` of `size` corresponds to the normalised input `i / (size - 1)`
+/// (byte `round(i * 255 / (size - 1))`).
+///
+/// Construct through [`Lut3d::new`], [`Lut3d::identity`] or
+/// [`Lut3d::from_cube_text`], which enforce the invariant
+/// `2 <= size <= 64` plus the exact data length. The fields are
+/// public for integrator inspection/sharing; a hand-built value that
+/// breaks the invariant does not panic [`Lut3d::sample`] — it samples
+/// as the identity instead (see there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lut3d {
+    /// Lattice side length: the lattice has `size^3` entries.
+    pub size: usize,
+    /// Interleaved RGB lattice bytes, red fastest (see the struct docs).
+    pub data: Vec<u8>,
+}
+
+impl Lut3d {
+    /// Builds a lattice from raw interleaved RGB `data` (red fastest,
+    /// see the struct docs), validating the invariant.
+    ///
+    /// Returns `Err` when `size` is outside `2..=64`
+    /// ([`LUT3D_MIN_SIZE`]..=[`LUT3D_MAX_SIZE`]) or when
+    /// `data.len() != size^3 * 3` (checked arithmetic; the size check
+    /// runs first, so an absurd `size` errors instead of overflowing).
+    pub fn new(size: usize, data: Vec<u8>) -> Result<Self, String> {
+        if !(LUT3D_MIN_SIZE..=LUT3D_MAX_SIZE).contains(&size) {
+            return Err(format!(
+                "LUT3D size {size} outside supported range \
+                 {LUT3D_MIN_SIZE}..={LUT3D_MAX_SIZE}"
+            ));
+        }
+        let expected = lut3d_expected_len(size)
+            .ok_or_else(|| format!("LUT3D size {size} overflows the lattice byte count"))?;
+        if data.len() != expected {
+            return Err(format!(
+                "LUT3D data length {} does not match size {size}: \
+                 expected {expected} bytes (size^3 * 3)",
+                data.len()
+            ));
+        }
+        Ok(Self { size, data })
+    }
+
+    /// The pass-through lattice of side `size`: the entry at lattice
+    /// coordinates `(r, g, b)` is
+    /// `(round(r * 255 / (size - 1)), round(g * 255 / (size - 1)),
+    /// round(b * 255 / (size - 1)))`, so [`Lut3d::sample`] reproduces
+    /// lattice-point inputs exactly (and, for `size == 2`, every input
+    /// exactly, the lattice being the whole RGB cube).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `size` is outside `2..=64`: there is no `Result`
+    /// in this signature, and the invariant cannot be satisfied
+    /// otherwise. Use [`Lut3d::new`] for untrusted sizes.
+    pub fn identity(size: usize) -> Self {
+        assert!(
+            (LUT3D_MIN_SIZE..=LUT3D_MAX_SIZE).contains(&size),
+            "Lut3d::identity size {size} outside supported range \
+             {LUT3D_MIN_SIZE}..={LUT3D_MAX_SIZE}"
+        );
+        let mut data = Vec::with_capacity(lut3d_expected_len(size).unwrap_or(0));
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    data.push(lut3d_lattice_byte(r, size));
+                    data.push(lut3d_lattice_byte(g, size));
+                    data.push(lut3d_lattice_byte(b, size));
+                }
+            }
+        }
+        Self { size, data }
+    }
+
+    /// The lattice entry at `(r, g, b)` as floats (missing bytes of a
+    /// hand-built malformed lattice read as `0`; see [`Lut3d::sample`]
+    /// for the malformed-value fallback that keeps this unreachable
+    /// through the public constructor invariant).
+    fn corner(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+        let entry = (((b * self.size) + g) * self.size + r) * 3;
+        let mut out = [0.0_f32; 3];
+        for channel in 0..3 {
+            out[channel] = f32::from(*self.data.get(entry + channel).unwrap_or(&0));
+        }
+        out
+    }
+
+    /// Samples the lattice at input `(r, g, b)` by trilinear
+    /// interpolation, rounded to nearest and clamped to `0..=255`.
+    ///
+    /// Each channel byte maps to a lattice coordinate
+    /// `value / 255 * (size - 1)` (clamped to the lattice), and the
+    /// result is the trilinear blend of the 8 bracketing lattice
+    /// entries (at the top lattice point the bracket collapses onto
+    /// that point). Lattice-point inputs therefore reproduce their
+    /// entry exactly, up to floating-point rounding of the coordinate
+    /// (absorbed by the round/clamp).
+    ///
+    /// A hand-built malformed value (possible only through the public
+    /// fields: `size < 2`, or `data.len() != size^3 * 3`) samples as
+    /// the identity — returns the input unchanged — instead of
+    /// panicking on the preview path. Values from [`Lut3d::new`] /
+    /// [`Lut3d::identity`] / [`Lut3d::from_cube_text`] always satisfy
+    /// the invariant and never take that path.
+    pub fn sample(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        if self.size < LUT3D_MIN_SIZE || lut3d_expected_len(self.size) != Some(self.data.len()) {
+            return [r, g, b];
+        }
+        let (r0, r1, tr) = lut3d_axis(r, self.size);
+        let (g0, g1, tg) = lut3d_axis(g, self.size);
+        let (b0, b1, tb) = lut3d_axis(b, self.size);
+        let c000 = self.corner(r0, g0, b0);
+        let c100 = self.corner(r1, g0, b0);
+        let c010 = self.corner(r0, g1, b0);
+        let c110 = self.corner(r1, g1, b0);
+        let c001 = self.corner(r0, g0, b1);
+        let c101 = self.corner(r1, g0, b1);
+        let c011 = self.corner(r0, g1, b1);
+        let c111 = self.corner(r1, g1, b1);
+        let mut out = [0_u8; 3];
+        for channel in 0..3 {
+            let value = c000[channel] * (1.0 - tr) * (1.0 - tg) * (1.0 - tb)
+                + c100[channel] * tr * (1.0 - tg) * (1.0 - tb)
+                + c010[channel] * (1.0 - tr) * tg * (1.0 - tb)
+                + c110[channel] * tr * tg * (1.0 - tb)
+                + c001[channel] * (1.0 - tr) * (1.0 - tg) * tb
+                + c101[channel] * tr * (1.0 - tg) * tb
+                + c011[channel] * (1.0 - tr) * tg * tb
+                + c111[channel] * tr * tg * tb;
+            out[channel] = value.round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+
+    /// Applies the LUT to packed RGBA bytes in place (stride 4, byte
+    /// order R, G, B, A): each pixel's colour channels are replaced by
+    /// [`Lut3d::sample`] and alpha is untouched. A trailing incomplete
+    /// pixel (a final 1-3 bytes) is left untouched, as in
+    /// [`apply_white_balance`]; an empty slice is a no-op.
+    pub fn apply(&self, rgba: &mut [u8]) {
+        for pixel in rgba.chunks_exact_mut(4) {
+            let sampled = self.sample(pixel[0], pixel[1], pixel[2]);
+            pixel[0] = sampled[0];
+            pixel[1] = sampled[1];
+            pixel[2] = sampled[2];
+            // pixel[3] (alpha) is deliberately untouched.
+        }
+    }
+
+    /// Parses a minimal `.cube` (Adobe/Iridas Cube) 3D LUT from text.
+    ///
+    /// Accepted, tolerantly (leading/trailing whitespace, tabs and
+    /// `#` comments — whole-line or trailing — are ignored, and
+    /// keywords are matched case-insensitively):
+    ///
+    /// - one `LUT_3D_SIZE n` header (`n` in `2..=64`); a duplicate or
+    ///   malformed header is an `Err`, as is a missing one. The header
+    ///   may appear before or after the data lines.
+    /// - `TITLE ...` lines, ignored entirely.
+    /// - `DOMAIN_MIN` / `DOMAIN_MAX` lines (and the non-standard
+    ///   six-component `DOMAIN min-r min-g min-b max-r max-g max-b`
+    ///   shorthand): the input domain is *not* remapped by this
+    ///   parser because [`Lut3d::sample`] is defined on `0..=1`, so
+    ///   these lines are accepted only when they state exactly the
+    ///   default domain (`0 0 0` / `1 1 1`, component-wise) and any
+    ///   other domain is rejected with `Err` rather than silently
+    ///   mis-sampled. An absent domain means the same default.
+    /// - data lines of exactly 3 floats each in `0.0..=1.0` (finite;
+    ///   out-of-range, non-finite or non-numeric tokens are `Err`),
+    ///   converted to bytes by `round(v * 255)` clamped — so `0.5`
+    ///   becomes `128`, `0.25` becomes `64`. Lines are stored in file
+    ///   order, which is the `.cube` order (red fastest, then green,
+    ///   then blue) and therefore this struct's lattice order.
+    ///
+    /// After the header checks the data must hold exactly `n^3`
+    /// triples; any other count (short or long) is an `Err` naming
+    /// the expected and actual counts, as is any other keyword line
+    /// (including `LUT_1D_SIZE`, whose entries this minimal parser
+    /// does not consume). The result is built through
+    /// [`Lut3d::new`], so the size range and length are re-validated.
+    pub fn from_cube_text(text: &str) -> Result<Self, String> {
+        let mut size: Option<usize> = None;
+        let mut data: Vec<u8> = Vec::new();
+        for (index, raw_line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            let without_comment = match raw_line.find('#') {
+                Some(pos) => &raw_line[..pos],
+                None => raw_line,
+            };
+            let line = without_comment.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let keyword = tokens[0].to_ascii_uppercase();
+            match keyword.as_str() {
+                "LUT_3D_SIZE" => {
+                    if tokens.len() != 2 {
+                        return Err(format!(
+                            "line {line_no}: LUT_3D_SIZE expects exactly one size argument"
+                        ));
+                    }
+                    if size.is_some() {
+                        return Err(format!("line {line_no}: duplicate LUT_3D_SIZE"));
+                    }
+                    let parsed = tokens[1].parse::<usize>().map_err(|_| {
+                        format!("line {line_no}: invalid LUT_3D_SIZE {:?}", tokens[1])
+                    })?;
+                    if !(LUT3D_MIN_SIZE..=LUT3D_MAX_SIZE).contains(&parsed) {
+                        return Err(format!(
+                            "line {line_no}: LUT_3D_SIZE {parsed} outside supported \
+                             range {LUT3D_MIN_SIZE}..={LUT3D_MAX_SIZE}"
+                        ));
+                    }
+                    size = Some(parsed);
+                }
+                "TITLE" => {
+                    // Ignored entirely (including any quoted text).
+                }
+                "LUT_1D_SIZE" => {
+                    return Err(format!(
+                        "line {line_no}: LUT_1D_SIZE is not supported by this \
+                         minimal 3D LUT parser"
+                    ));
+                }
+                "DOMAIN_MIN" => {
+                    lut3d_validate_cube_domain(&tokens, "DOMAIN_MIN", 0.0, line_no)?;
+                }
+                "DOMAIN_MAX" => {
+                    lut3d_validate_cube_domain(&tokens, "DOMAIN_MAX", 1.0, line_no)?;
+                }
+                "DOMAIN" => {
+                    if tokens.len() != 7 {
+                        return Err(format!(
+                            "line {line_no}: DOMAIN expects exactly 6 components \
+                             (min RGB then max RGB)"
+                        ));
+                    }
+                    for (pos, token) in tokens[1..].iter().enumerate() {
+                        let expected = if pos < 3 { 0.0 } else { 1.0 };
+                        let value = token.parse::<f32>().map_err(|_| {
+                            format!("line {line_no}: invalid DOMAIN component {token:?}")
+                        })?;
+                        if !value.is_finite() || value != expected {
+                            return Err(format!(
+                                "line {line_no}: unsupported DOMAIN component \
+                                 {token:?}: only the default 0..=1 domain is supported"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    if tokens.len() != 3 {
+                        return Err(format!(
+                            "line {line_no}: expected LUT data triple (3 floats), \
+                             found {} tokens",
+                            tokens.len()
+                        ));
+                    }
+                    for token in &tokens {
+                        let value = token.parse::<f32>().map_err(|_| {
+                            format!("line {line_no}: invalid LUT data value {token:?}")
+                        })?;
+                        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                            return Err(format!(
+                                "line {line_no}: LUT data value {token:?} outside \
+                                 the supported range 0.0..=1.0"
+                            ));
+                        }
+                        data.push((value * 255.0).round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+        }
+        let size = size.ok_or_else(|| {
+            "missing LUT_3D_SIZE header in .cube text".to_string()
+        })?;
+        // `size` was range-checked above, so the cube cannot overflow.
+        let expected_triples = size * size * size;
+        let actual_triples = data.len() / 3;
+        if actual_triples != expected_triples {
+            return Err(format!(
+                "LUT data count mismatch for LUT_3D_SIZE {size}: \
+                 expected {expected_triples} triples, found {actual_triples}"
+            ));
+        }
+        Self::new(size, data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2178,5 +2567,282 @@ mod tests {
         let mut empty: [u8; 0] = [];
         apply_white_balance(&mut empty, 3200.0, 1.0);
         assert!(empty.is_empty());
+    }
+
+    // --- 3D LUT ------------------------------------------------------------
+
+    /// Hand-built pink-tint size-2 LUT (red fastest): red is lifted by
+    /// 32 at zero and full at 255, green is halved at its top (255 ->
+    /// 128), blue mirrors red's lift. Entries in `(r, g, b)` lattice
+    /// order:
+    /// `(0,0,0)->(32,0,32)`, `(1,0,0)->(255,0,32)`,
+    /// `(0,1,0)->(32,128,32)`, `(1,1,0)->(255,128,32)`,
+    /// `(0,0,1)->(32,0,255)`, `(1,0,1)->(255,0,255)`,
+    /// `(0,1,1)->(32,128,255)`, `(1,1,1)->(255,128,255)`.
+    fn lut3d_pink() -> Lut3d {
+        Lut3d::new(
+            2,
+            vec![
+                32, 0, 32, // (0,0,0)
+                255, 0, 32, // (1,0,0)
+                32, 128, 32, // (0,1,0)
+                255, 128, 32, // (1,1,0)
+                32, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                32, 128, 255, // (0,1,1)
+                255, 128, 255, // (1,1,1)
+            ],
+        )
+        .expect("valid pink LUT")
+    }
+
+    #[test]
+    fn lut3d_new_validates_size_and_length() {
+        assert_eq!(LUT3D_MIN_SIZE, 2);
+        assert_eq!(LUT3D_MAX_SIZE, 64);
+        assert_eq!(Lut3d::new(2, vec![0_u8; 24]).expect("size 2").size, 2);
+        assert_eq!(
+            Lut3d::new(64, vec![0_u8; 64 * 64 * 64 * 3])
+                .expect("size 64")
+                .data
+                .len(),
+            64 * 64 * 64 * 3
+        );
+
+        // Size outside 2..=64 errors (checked before any size^3
+        // arithmetic, so even usize::MAX errors instead of overflowing).
+        for size in [0_usize, 1, 65, usize::MAX] {
+            let err = Lut3d::new(size, Vec::new()).unwrap_err();
+            assert!(err.contains("size"), "size {size}: {err}");
+            assert!(err.contains("2..=64"), "size {size}: {err}");
+        }
+
+        // Length must be exactly size^3 * 3 (24 for size 2).
+        for len in [0_usize, 23, 25] {
+            let err = Lut3d::new(2, vec![0_u8; len]).unwrap_err();
+            assert!(err.contains("expected 24"), "len {len}: {err}");
+        }
+    }
+
+    #[test]
+    fn lut3d_identity_size2_is_exact_at_corners_and_arbitrary_pixels() {
+        let lut = Lut3d::identity(2);
+        assert_eq!(lut.size, 2);
+        // Red fastest, then green, then blue.
+        assert_eq!(
+            lut.data,
+            vec![
+                0, 0, 0, // (0,0,0)
+                255, 0, 0, // (1,0,0)
+                0, 255, 0, // (0,1,0)
+                255, 255, 0, // (1,1,0)
+                0, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                0, 255, 255, // (0,1,1)
+                255, 255, 255, // (1,1,1)
+            ]
+        );
+        // Every lattice corner round-trips exactly.
+        for r in [0_u8, 255] {
+            for g in [0_u8, 255] {
+                for b in [0_u8, 255] {
+                    assert_eq!(lut.sample(r, g, b), [r, g, b], "corner ({r},{g},{b})");
+                }
+            }
+        }
+        // Size 2 spans the whole cube, so arbitrary fixed pixels are
+        // exact too (identity is linear; trilinear reproduces it).
+        for pixel in [
+            [12_u8, 34, 56],
+            [200, 15, 99],
+            [255, 128, 0],
+            [1, 2, 3],
+            [254, 253, 252],
+            [77, 77, 77],
+            [90, 180, 30],
+            [5, 250, 128],
+        ] {
+            assert_eq!(
+                lut.sample(pixel[0], pixel[1], pixel[2]),
+                pixel,
+                "pixel {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lut3d_identity_size16_reproduces_every_lattice_point() {
+        // 255 / (16 - 1) = 17 exactly, so lattice inputs are i * 17.
+        let lut = Lut3d::identity(16);
+        assert_eq!(lut.size, 16);
+        assert_eq!(lut.data.len(), 16 * 16 * 16 * 3);
+        for bi in 0..16_usize {
+            for gi in 0..16_usize {
+                for ri in 0..16_usize {
+                    let expected = [(ri * 17) as u8, (gi * 17) as u8, (bi * 17) as u8];
+                    let entry = ((bi * 16 + gi) * 16 + ri) * 3;
+                    assert_eq!(
+                        &lut.data[entry..entry + 3],
+                        expected.as_slice(),
+                        "lattice entry ({ri},{gi},{bi})"
+                    );
+                    assert_eq!(
+                        lut.sample(expected[0], expected[1], expected[2]),
+                        expected,
+                        "lattice point ({ri},{gi},{bi})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "outside supported range")]
+    fn lut3d_identity_rejects_out_of_range_sizes() {
+        let _ = Lut3d::identity(65);
+    }
+
+    #[test]
+    fn lut3d_pink_tint_sample_and_apply_are_hand_computed() {
+        let lut = lut3d_pink();
+        // Lattice corners are exact.
+        assert_eq!(lut.sample(0, 0, 0), [32, 0, 32]);
+        assert_eq!(lut.sample(255, 0, 0), [255, 0, 32]);
+        assert_eq!(lut.sample(0, 255, 0), [32, 128, 32]);
+        assert_eq!(lut.sample(255, 255, 0), [255, 128, 32]);
+        assert_eq!(lut.sample(255, 255, 255), [255, 128, 255]);
+        // Midpoint grey: t = 128/255 ~= 0.50196 per axis.
+        //   R' = B' = 32 + (255 - 32) * t ~= 143.94 -> 144
+        //   G'        = 128 * t          ~=  64.25 ->  64
+        assert_eq!(lut.sample(128, 128, 128), [144, 64, 144]);
+
+        // Yellow goes salmon-pink, black lifts to (32, 0, 32), the grey
+        // blends as above; alpha is untouched and the trailing
+        // incomplete pixel (3 bytes) is left alone.
+        let mut rgba = vec![
+            255_u8, 255, 0, 200, // yellow, alpha 200
+            0, 0, 0, 0, // black, alpha 0
+            128, 128, 128, 255, // mid grey
+            10, 20, 30, // trailing incomplete pixel
+        ];
+        lut.apply(&mut rgba);
+        assert_eq!(
+            rgba,
+            vec![
+                255, 128, 32, 200,
+                32, 0, 32, 0,
+                144, 64, 144, 255,
+                10, 20, 30,
+            ]
+        );
+
+        let mut empty: Vec<u8> = Vec::new();
+        lut.apply(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn lut3d_sample_of_malformed_hand_built_value_is_identity_not_panic() {
+        // Only reachable through the public fields (the constructors
+        // enforce the invariant): sampling falls back to identity.
+        let bad_size = Lut3d { size: 0, data: Vec::new() };
+        assert_eq!(bad_size.sample(12, 34, 56), [12, 34, 56]);
+        let short_data = Lut3d { size: 2, data: vec![1, 2, 3] };
+        assert_eq!(short_data.sample(200, 15, 99), [200, 15, 99]);
+    }
+
+    #[test]
+    fn lut3d_from_cube_text_golden_size2() {
+        // File order is red fastest; conversions are round(v * 255):
+        // 0.5 -> 128 (127.5 rounds half away from zero), 0.25 -> 64.
+        let text = r#"
+# tiny golden cube
+TITLE "pink tiny"
+LUT_3D_SIZE 2 # trailing comment
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0 1.0 1.0
+
+0.0 0.0 0.0
+1.0	0.5 0.0 # inline comment
+0.0 1.0 0.0
+1.0 1.0 0.25
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+"#;
+        let lut = Lut3d::from_cube_text(text).expect("golden cube");
+        assert_eq!(lut.size, 2);
+        assert_eq!(
+            lut.data,
+            vec![
+                0, 0, 0, // (0,0,0)
+                255, 128, 0, // (1,0,0): 0.5 green -> 128
+                0, 255, 0, // (0,1,0)
+                255, 255, 64, // (1,1,0): 0.25 blue -> 64
+                0, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                0, 255, 255, // (0,1,1)
+                255, 255, 255, // (1,1,1)
+            ]
+        );
+        // Ordering is red fastest: second entry answers red input.
+        assert_eq!(lut.sample(255, 0, 0), [255, 128, 0]);
+        assert_eq!(lut.sample(0, 255, 0), [0, 255, 0]);
+        assert_eq!(lut.sample(0, 0, 255), [0, 0, 255]);
+        assert_eq!(lut.sample(255, 255, 255), [255, 255, 255]);
+    }
+
+    #[test]
+    fn lut3d_from_cube_text_rejects_missing_size_wrong_count_and_bad_domain() {
+        // Missing LUT_3D_SIZE (with or without data).
+        let err = Lut3d::from_cube_text("0.0 0.0 0.0\n1.0 1.0 1.0\n").unwrap_err();
+        assert!(err.contains("missing LUT_3D_SIZE"), "{err}");
+        let err = Lut3d::from_cube_text("# only a comment\n").unwrap_err();
+        assert!(err.contains("missing LUT_3D_SIZE"), "{err}");
+        let err = Lut3d::from_cube_text("").unwrap_err();
+        assert!(err.contains("missing LUT_3D_SIZE"), "{err}");
+
+        // Wrong count: 7 and 9 triples for a size-2 LUT (expects 8).
+        for triples in [7_usize, 9] {
+            let text = format!("LUT_3D_SIZE 2\n{}", "0.0 0.0 0.0\n".repeat(triples));
+            let err = Lut3d::from_cube_text(&text).unwrap_err();
+            assert!(err.contains("expected 8 triples"), "{triples}: {err}");
+            assert!(err.contains(&format!("found {triples}")), "{triples}: {err}");
+        }
+
+        // Non-default domain is rejected, not silently ignored.
+        let text = format!(
+            "LUT_3D_SIZE 2\nDOMAIN_MAX 1.0 1.0 0.5\n{}",
+            "0.0 0.0 0.0\n".repeat(8)
+        );
+        let err = Lut3d::from_cube_text(&text).unwrap_err();
+        assert!(err.contains("DOMAIN_MAX"), "{err}");
+        assert!(err.contains("unsupported"), "{err}");
+        let text = format!(
+            "LUT_3D_SIZE 2\nDOMAIN_MIN 0.1 0.0 0.0\n{}",
+            "0.0 0.0 0.0\n".repeat(8)
+        );
+        let err = Lut3d::from_cube_text(&text).unwrap_err();
+        assert!(err.contains("DOMAIN_MIN"), "{err}");
+
+        // Out-of-range and malformed data values, and a short triple.
+        let out_of_range = format!("LUT_3D_SIZE 2\n0.0 0.0 1.5\n{}", "0.0 0.0 0.0\n".repeat(7));
+        let err = Lut3d::from_cube_text(&out_of_range).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+
+        let short_triple = format!("LUT_3D_SIZE 2\n0.0 0.0\n{}", "0.0 0.0 0.0\n".repeat(7));
+        let err = Lut3d::from_cube_text(&short_triple).unwrap_err();
+        assert!(err.contains("triple"), "{err}");
+
+        let not_a_number = format!("LUT_3D_SIZE 2\n0.0 nope 0.0\n{}", "0.0 0.0 0.0\n".repeat(7));
+        let err = Lut3d::from_cube_text(&not_a_number).unwrap_err();
+        assert!(err.contains("invalid"), "{err}");
+
+        // Size header itself: out of range and duplicated.
+        let err = Lut3d::from_cube_text("LUT_3D_SIZE 65\n").unwrap_err();
+        assert!(err.contains("LUT_3D_SIZE 65"), "{err}");
+        let err = Lut3d::from_cube_text("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n").unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
     }
 }

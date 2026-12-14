@@ -1,6 +1,10 @@
 //! Audio waveform peaks: decode, bucketize, and paint.
 //!
 //! [`compute_peaks`] is the pure core (max absolute sample per bucket).
+//! [`peaks_from_samples`] / [`peaks_from_stereo`] are pure slice-to-peaks
+//! helpers with clamped, finite-sanitized magnitudes for callers that
+//! already hold decoded samples (see their docs for how empty floor
+//! ranges differ from [`compute_peaks`]).
 //! [`decode_peaks_for_media`] runs `ffmpeg` on a background thread and
 //! sends the result over an [`std::sync::mpsc`] channel; any failure
 //! (spawn, read, non-zero exit) yields an empty `Vec` instead of an error
@@ -25,6 +29,15 @@
 //! [`decode_peaks_for_media`] wires the sidecar into the decode path
 //! on its worker thread (see that function for the flow and the v1
 //! no-mtime-check limitation).
+//!
+//! A [`PeaksCacheKey`] (from [`cache_key_for`] /
+//! [`cache_key_for_with_duration`]) fingerprints a media file by path,
+//! modification time, length, and optional caller-provided duration
+//! bits, so `media_pool`/app-level caches can decide with
+//! [`peaks_cache_stale`] / [`cache_key_matches`] whether peaks
+//! computed earlier are still current without decoding. The on-disk
+//! sidecar itself does not store a key (see the v1 limitation on
+//! [`decode_peaks_for_media`]).
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -179,6 +192,93 @@ pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
     accumulator.finish()
 }
 
+/// Absolute value of a finite sample; non-finite samples (`NaN`, `±inf`)
+/// count as `0.0`, so they can never raise a peak.
+fn finite_sample_abs(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.abs()
+    } else {
+        0.0
+    }
+}
+
+/// Sanitized peak of one channel in one bucket: the maximum finite
+/// absolute sample in the bucket's floor-partition range
+/// `[bucket * n / buckets, (bucket + 1) * n / buckets)`, clamped to
+/// `0.0..=1.0` via [`clamp01`]. An empty range (possible when
+/// `buckets > n`) falls back to the single sample at
+/// `min(start, n - 1)`, sanitized the same way. An empty channel, or
+/// `buckets == 0`, yields `0.0`. u128 intermediates keep the products
+/// from overflowing on any target (as in [`bucket_boundary`]).
+fn channel_bucket_peak(samples: &[f32], bucket: usize, buckets: usize) -> f32 {
+    if samples.is_empty() || buckets == 0 {
+        return 0.0;
+    }
+    let total = samples.len() as u128;
+    let buckets = buckets as u128;
+    let start = (bucket as u128 * total / buckets) as usize;
+    let end = ((bucket as u128 + 1) * total / buckets) as usize;
+    if start >= end {
+        let index = start.min(samples.len() - 1);
+        return clamp01(finite_sample_abs(samples[index]));
+    }
+    let mut peak = 0.0_f32;
+    for &sample in &samples[start..end] {
+        peak = peak.max(finite_sample_abs(sample));
+    }
+    clamp01(peak)
+}
+
+/// Pure peaks from mono samples: splits `samples` into `buckets`
+/// contiguous floor-partition ranges — bucket `i` covers
+/// `[i * n / buckets, (i + 1) * n / buckets)` in integer math, where
+/// `n = samples.len()` — and returns one peak per bucket.
+///
+/// The result always has exactly `buckets` entries: `buckets == 0`
+/// yields an empty vec, and empty input yields `vec![0.0; buckets]`.
+/// A bucket's peak is the maximum absolute *finite* sample in its
+/// range (non-finite samples count as `0.0`, including `±inf`),
+/// clamped to `0.0..=1.0` via [`clamp01`].
+///
+/// When `buckets > samples.len()`, some floor ranges are empty; an
+/// empty range yields the sanitized, clamped absolute value of the
+/// single sample at `min(start, n - 1)` rather than `0.0`. This is the
+/// one deliberate divergence from [`compute_peaks`], whose empty
+/// buckets are `0.0` and whose peaks are not clamped or
+/// finite-sanitized (`+inf` propagates there): this helper is for
+/// callers holding decoded samples who want render-ready peaks.
+pub fn peaks_from_samples(samples: &[f32], buckets: usize) -> Vec<f32> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    if samples.is_empty() {
+        return vec![0.0; buckets];
+    }
+    (0..buckets)
+        .map(|bucket| channel_bucket_peak(samples, bucket, buckets))
+        .collect()
+}
+
+/// Pure peaks from stereo samples: per bucket, the maximum of the two
+/// channels' peaks (see [`peaks_from_samples`] for the range, empty
+/// range, sanitizing, and clamping rules).
+///
+/// The channels are partitioned independently, each by its *own*
+/// length, so `left.len()` may differ from `right.len()`; an empty
+/// channel contributes `0.0` to every bucket. `buckets == 0` yields an
+/// empty vec, and two empty channels yield `vec![0.0; buckets]`.
+pub fn peaks_from_stereo(left: &[f32], right: &[f32], buckets: usize) -> Vec<f32> {
+    if buckets == 0 {
+        return Vec::new();
+    }
+    (0..buckets)
+        .map(|bucket| {
+            channel_bucket_peak(left, bucket, buckets)
+                .max(channel_bucket_peak(right, bucket, buckets))
+        })
+        .collect()
+}
+
 /// Current on-disk version of a [`PeaksCache`] sidecar. Bump when the
 /// JSON shape changes incompatibly; [`load_peaks_cache`] accepts only
 /// this version.
@@ -309,6 +409,126 @@ pub fn cached_peaks_for_media(media_path: &Path, buckets: usize) -> Option<Vec<f
         return None;
     }
     Some(cache.peaks)
+}
+
+/// Fingerprint of a media file for peaks-caching callers
+/// (`media_pool`/app-level caches), distinct from the on-disk
+/// [`PeaksCache`] sidecar, which stores only peaks/buckets: a key
+/// says *which file state* a set of peaks was computed from, so a
+/// caller holding peaks in memory (or elsewhere) can tell whether
+/// they are still current via [`cache_key_matches`] /
+/// [`peaks_cache_stale`] without decoding anything.
+///
+/// Equality is the derived `PartialEq`: every field must match for
+/// two keys to be the same cache entry. `path` is stored exactly as
+/// supplied to the constructor (not canonicalized), so the same file
+/// reached through a different path spelling yields a different key.
+/// `duration_sec_bits == 0` means "no duration known" — it is also
+/// the bits of `0.0` and the mapped value for a non-finite duration
+/// (see [`cache_key_for_with_duration`]), so those cases are
+/// indistinguishable by design.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PeaksCacheKey {
+    /// Media path as supplied by the caller (see the type doc on
+    /// path-spelling sensitivity).
+    pub path: PathBuf,
+    /// Last-modification time as nanoseconds since the Unix epoch
+    /// (`metadata.modified()` duration since epoch, via
+    /// `Duration::as_nanos`).
+    pub modified_unix_nanos: u128,
+    /// File length in bytes (`metadata.len()`).
+    pub len_bytes: u64,
+    /// Caller-provided duration in seconds as `f64::to_bits` (see
+    /// [`cache_key_for_with_duration`]); `0` when no duration is
+    /// known ([`cache_key_for`]) or the supplied duration was
+    /// non-finite.
+    pub duration_sec_bits: u64,
+}
+
+/// Shared constructor behind [`cache_key_for`] and
+/// [`cache_key_for_with_duration`]: `fs::metadata` (follows
+/// symlinks), mtime as nanos since the Unix epoch, and length.
+/// `None` on any failure — metadata error, an unavailable mtime, or
+/// an mtime before the Unix epoch — never a panic.
+fn peaks_cache_key_with_bits(path: &Path, duration_sec_bits: u64) -> Option<PeaksCacheKey> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified_unix_nanos = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(PeaksCacheKey {
+        path: path.to_path_buf(),
+        modified_unix_nanos,
+        len_bytes: metadata.len(),
+        duration_sec_bits,
+    })
+}
+
+/// Cache key for the media file at `path`, with no duration known
+/// (`duration_sec_bits == 0`; see [`PeaksCacheKey`]).
+///
+/// Built from `fs::metadata` alone — path, mtime as nanoseconds
+/// since the Unix epoch, and length — and returns `None` on any
+/// error (missing/unreadable file, unavailable mtime, or an mtime
+/// before the Unix epoch), never panicking. While the file is
+/// unchanged, repeated calls with the same path spelling return
+/// equal keys; appending/replacing the file changes the length
+/// and/or mtime, hence the key.
+pub fn cache_key_for(path: &Path) -> Option<PeaksCacheKey> {
+    peaks_cache_key_with_bits(path, 0)
+}
+
+/// [`cache_key_for`] with a caller-provided media duration: the
+/// duration is known to the caller (e.g. from `media_pool`'s probe)
+/// but not derivable from `fs::metadata`, so it is supplied here and
+/// stored as `duration_sec.to_bits()` — bit-exact, including the
+/// sign of `-0.0` — whenever it is finite.
+///
+/// A non-finite duration (`NaN`, `±inf`) maps to `0` bits, the same
+/// value as an unknown duration ([`cache_key_for`]) and as `0.0`:
+/// a non-finite/unknown duration is not a usable fingerprint
+/// component, and colliding at `0` keeps such keys comparable
+/// rather than poisoning the cache with per-value NaN bit patterns.
+/// Returns `None` exactly when [`cache_key_for`] would.
+pub fn cache_key_for_with_duration(path: &Path, duration_sec: f64) -> Option<PeaksCacheKey> {
+    let duration_sec_bits = if duration_sec.is_finite() {
+        duration_sec.to_bits()
+    } else {
+        0
+    };
+    peaks_cache_key_with_bits(path, duration_sec_bits)
+}
+
+/// Whether two [`PeaksCacheKey`]s identify the same cached peaks.
+///
+/// This is a thin wrapper over the derived `PartialEq` (`a == b`):
+/// all fields — path, mtime, length, and duration bits — must match.
+/// It exists so cache call sites read as a cache check rather than a
+/// bare equality, and so the comparison has one documented home.
+pub fn cache_key_matches(a: &PeaksCacheKey, b: &PeaksCacheKey) -> bool {
+    a == b
+}
+
+/// Whether the peaks fingerprinted by `cached` are stale for the
+/// media file at `path`: `true` unless recomputing the key for
+/// `path` ([`cache_key_for`]) succeeds and matches `cached` exactly
+/// — so a missing/unreadable file (recompute yields `None`) is
+/// stale, as is any mtime/length change.
+///
+/// Caveat: the recompute is [`cache_key_for`], whose duration bits
+/// are `0`, so a `cached` key built with
+/// [`cache_key_for_with_duration`] carrying a non-zero finite
+/// duration always reports stale, even for an unchanged file.
+/// Duration-carrying callers should recompute with the same
+/// duration and compare via [`cache_key_matches`], or keep a
+/// separate duration-less key for this check.
+pub fn peaks_cache_stale(cached: &PeaksCacheKey, path: &Path) -> bool {
+    match cache_key_for(path) {
+        Some(current) => !cache_key_matches(cached, &current),
+        None => true,
+    }
 }
 
 /// Clamps `value` to `0.0..=1.0`; `NaN` counts as `0.0`, `+inf` saturates
@@ -878,6 +1098,144 @@ mod tests {
         );
         // NaN never raises a peak above a real sample.
         assert_eq!(compute_peaks(&[f32::NAN, 0.5], 1), vec![0.5]);
+    }
+
+    #[test]
+    fn peaks_from_samples_exact_hand_values() {
+        // Constant signal: every bucket is the constant's magnitude,
+        // sign irrelevant.
+        assert_eq!(peaks_from_samples(&[0.5; 8], 4), vec![0.5; 4]);
+        assert_eq!(peaks_from_samples(&[-0.25; 4], 2), vec![0.25; 2]);
+        // Alternating signs: the absolute value wins within a bucket,
+        // and each single-sample bucket keeps its own magnitude.
+        let alternating = [0.5, -0.5, 0.25, -0.25];
+        assert_eq!(peaks_from_samples(&alternating, 2), vec![0.5, 0.25]);
+        assert_eq!(
+            peaks_from_samples(&alternating, 4),
+            vec![0.5, 0.5, 0.25, 0.25]
+        );
+        // Uneven magnitudes, one max-abs per bucket (same hand values
+        // as the `compute_peaks` partition test, all within 0..=1).
+        let samples = [0.1, -0.5, 0.2, -0.25, 0.75, -0.1, 0.0, 0.3];
+        assert_eq!(peaks_from_samples(&samples, 4), vec![0.5, 0.25, 0.75, 0.3]);
+        // Single bucket over everything.
+        assert_eq!(peaks_from_samples(&samples, 1), vec![0.75]);
+    }
+
+    #[test]
+    fn peaks_from_samples_single_spike_lands_in_its_bucket() {
+        // 100 samples into 10 buckets of 10: index 29 is the last
+        // sample of bucket 2, index 30 the first of bucket 3.
+        for (index, bucket) in [(29_usize, 2_usize), (30, 3), (37, 3), (99, 9)] {
+            let mut samples = vec![0.0_f32; 100];
+            samples[index] = -1.0; // negative: peak uses the absolute value
+            let mut expected = vec![0.0_f32; 10];
+            expected[bucket] = 1.0;
+            assert_eq!(
+                peaks_from_samples(&samples, 10),
+                expected,
+                "spike at index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn peaks_from_samples_empty_and_zero_buckets() {
+        assert!(peaks_from_samples(&[1.0, -1.0], 0).is_empty());
+        assert!(peaks_from_samples(&[], 0).is_empty());
+        assert_eq!(peaks_from_samples(&[], 4), vec![0.0; 4]);
+        assert_eq!(peaks_from_samples(&[-0.5], 1), vec![0.5]);
+        // Stereo edges: no buckets, and both channels empty.
+        assert!(peaks_from_stereo(&[1.0], &[-1.0], 0).is_empty());
+        assert_eq!(peaks_from_stereo(&[], &[], 3), vec![0.0; 3]);
+    }
+
+    #[test]
+    fn peaks_from_samples_more_buckets_than_samples_uses_fallback_sample() {
+        // n=2, b=4: ranges are [0,0) [0,1) [1,1) [1,2); the empty
+        // ranges fall back to the sample at min(start, n - 1), unlike
+        // `compute_peaks` whose empty buckets are 0.0.
+        assert_eq!(
+            peaks_from_samples(&[0.5, -0.25], 4),
+            vec![0.5, 0.5, 0.25, 0.25]
+        );
+        // n=1, b=3: every bucket resolves to the only sample.
+        assert_eq!(peaks_from_samples(&[-0.5], 3), vec![0.5; 3]);
+        // n=3, b=5: ranges [0,0) [0,1) [1,1) [1,2) [2,3).
+        assert_eq!(
+            peaks_from_samples(&[0.5, -0.25, 0.75], 5),
+            vec![0.5, 0.5, 0.25, 0.25, 0.75]
+        );
+    }
+
+    #[test]
+    fn peaks_from_samples_non_finite_treated_as_zero_and_clamps_to_one() {
+        // Non-finite samples count as 0.0 — including `+inf`, which
+        // `clamp01` alone would saturate to 1.0.
+        assert_eq!(
+            peaks_from_samples(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5], 1),
+            vec![0.5]
+        );
+        assert_eq!(
+            peaks_from_samples(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 3),
+            vec![0.0; 3]
+        );
+        // The empty-range fallback sample is sanitized the same way:
+        // n=2, b=4 over [inf, 0.5] -> [fallback inf, range inf, fallback, range].
+        assert_eq!(
+            peaks_from_samples(&[f32::INFINITY, 0.5], 4),
+            vec![0.0, 0.0, 0.5, 0.5]
+        );
+        // Finite peaks above full scale clamp to 1.0.
+        assert_eq!(
+            peaks_from_samples(&[2.0, -1.5, 0.25], 3),
+            vec![1.0, 1.0, 0.25]
+        );
+        assert_eq!(peaks_from_samples(&[2.0, -1.5, 0.25], 1), vec![1.0]);
+    }
+
+    #[test]
+    fn peaks_from_stereo_takes_per_bucket_max_of_both_channels() {
+        let left = [0.5, 0.0, 0.25, 0.0];
+        let right = [0.0, 0.75, 0.0, 0.125];
+        assert_eq!(
+            peaks_from_stereo(&left, &right, 4),
+            vec![0.5, 0.75, 0.25, 0.125]
+        );
+        // 2 buckets: left [0.5, 0.25], right [0.75, 0.125].
+        assert_eq!(peaks_from_stereo(&left, &right, 2), vec![0.75, 0.25]);
+        // Sanitizing and clamping apply per channel before the max:
+        // left [inf -> 0, 2.0 -> 1.0], right [NaN -> 0, -0.5].
+        assert_eq!(
+            peaks_from_stereo(
+                &[f32::INFINITY, 2.0],
+                &[f32::NAN, -0.5],
+                2,
+            ),
+            vec![0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn peaks_from_stereo_mismatched_lengths_use_each_channels_own_partition() {
+        // Left (n=4) into 4 buckets: [0.5, 0.25, 0.75, 0.0]. Right
+        // (n=2) into its own 4-bucket partition [0,0) [0,1) [1,1) [1,2):
+        // fallback/sample peaks [0.125, 0.125, 0.875, 0.875].
+        let left = [0.5, -0.25, 0.75, 0.0];
+        let right = [0.125, -0.875];
+        assert_eq!(
+            peaks_from_stereo(&left, &right, 4),
+            vec![0.5, 0.25, 0.875, 0.875]
+        );
+        // Swapping the channels changes nothing (each still maps by
+        // its own length).
+        assert_eq!(
+            peaks_from_stereo(&right, &left, 4),
+            vec![0.5, 0.25, 0.875, 0.875]
+        );
+        // A missing channel contributes 0.0 to every bucket.
+        assert_eq!(peaks_from_stereo(&left, &[], 2), vec![0.5, 0.75]);
+        assert_eq!(peaks_from_stereo(&[], &right, 2), vec![0.125, 0.875]);
     }
 
     #[test]
@@ -1626,6 +1984,147 @@ mod tests {
         // A corrupted sidecar is a miss at every resolution.
         std::fs::write(peaks_cache_path(&media_path), b"garbage").unwrap();
         assert!(cached_peaks_for_media(&media_path, 4).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_key_is_stable_for_unchanged_file() {
+        let dir = peaks_cache_temp_dir("key-stable");
+        let media_path = dir.join("clip.wav");
+        let contents = b"not really wav, just key-test bytes";
+        std::fs::write(&media_path, contents).unwrap();
+
+        let first = cache_key_for(&media_path).expect("existing file has a key");
+        let second = cache_key_for(&media_path).expect("existing file has a key");
+        assert_eq!(first, second);
+        assert!(cache_key_matches(&first, &second));
+        assert!(cache_key_matches(&second, &first));
+
+        // Fields come straight from `fs::metadata`; no duration known.
+        assert_eq!(first.path, media_path);
+        assert_eq!(first.len_bytes, contents.len() as u64);
+        assert_eq!(first.duration_sec_bits, 0);
+        assert!(first.modified_unix_nanos > 0);
+        let metadata = std::fs::metadata(&media_path).unwrap();
+        assert_eq!(first.len_bytes, metadata.len());
+        assert_eq!(
+            first.modified_unix_nanos,
+            metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        // An unchanged file is not stale.
+        assert!(!peaks_cache_stale(&first, &media_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_key_changes_after_append_and_reports_stale() {
+        use std::io::Write as _;
+
+        let dir = peaks_cache_temp_dir("key-append");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"original").unwrap();
+        let before = cache_key_for(&media_path).expect("existing file has a key");
+        assert!(!peaks_cache_stale(&before, &media_path));
+
+        // Append bytes: the length change alone (independent of any
+        // mtime granularity) must change the key.
+        let extra = b"-appended";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&media_path)
+            .unwrap()
+            .write_all(extra)
+            .unwrap();
+
+        let after = cache_key_for(&media_path).expect("existing file has a key");
+        assert_eq!(after.len_bytes, before.len_bytes + extra.len() as u64);
+        assert_eq!(after.path, before.path);
+        assert_ne!(before, after);
+        assert!(!cache_key_matches(&before, &after));
+        assert!(cache_key_matches(&after, &after));
+
+        // The pre-append key is stale; the new key is current.
+        assert!(peaks_cache_stale(&before, &media_path));
+        assert!(!peaks_cache_stale(&after, &media_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_key_missing_file_is_none_and_stale() {
+        let dir = peaks_cache_temp_dir("key-missing");
+        let missing = dir.join("definitely-missing.wav");
+        assert!(!missing.exists());
+
+        // Missing file: no key from either constructor, never a panic.
+        assert!(cache_key_for(&missing).is_none());
+        assert!(cache_key_for_with_duration(&missing, 1.5).is_none());
+
+        // A key taken while the file existed goes stale once the
+        // file is gone (recompute yields `None`).
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"data").unwrap();
+        let cached = cache_key_for(&media_path).expect("existing file has a key");
+        assert!(!peaks_cache_stale(&cached, &media_path));
+        std::fs::remove_file(&media_path).unwrap();
+        assert!(cache_key_for(&media_path).is_none());
+        assert!(peaks_cache_stale(&cached, &media_path));
+        // ...and against a path that never existed.
+        assert!(peaks_cache_stale(&cached, &missing));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peaks_cache_key_duration_bits_differ() {
+        let dir = peaks_cache_temp_dir("key-duration");
+        let media_path = dir.join("clip.wav");
+        std::fs::write(&media_path, b"data").unwrap();
+
+        let no_duration = cache_key_for(&media_path).unwrap();
+        let one = cache_key_for_with_duration(&media_path, 1.5).unwrap();
+        let two = cache_key_for_with_duration(&media_path, 2.5).unwrap();
+
+        // Finite durations are stored bit-exact via `to_bits`, and
+        // every other field matches the duration-less key.
+        assert_eq!(one.duration_sec_bits, 1.5_f64.to_bits());
+        assert_eq!(two.duration_sec_bits, 2.5_f64.to_bits());
+        assert_eq!(one.path, no_duration.path);
+        assert_eq!(one.modified_unix_nanos, no_duration.modified_unix_nanos);
+        assert_eq!(one.len_bytes, no_duration.len_bytes);
+
+        // Different durations are different cache entries.
+        assert_ne!(one, two);
+        assert_ne!(one, no_duration);
+        assert!(!cache_key_matches(&one, &two));
+        assert!(cache_key_matches(&one, &one));
+
+        // Non-finite durations map to 0 bits (documented collision
+        // with unknown/`0.0`): all of them equal the duration-less key.
+        for duration in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let key = cache_key_for_with_duration(&media_path, duration).unwrap();
+            assert_eq!(key.duration_sec_bits, 0, "duration={duration}");
+            assert_eq!(key, no_duration, "duration={duration}");
+        }
+        let zero = cache_key_for_with_duration(&media_path, 0.0).unwrap();
+        assert_eq!(zero.duration_sec_bits, 0.0_f64.to_bits());
+        assert_eq!(zero, no_duration);
+
+        // Documented `peaks_cache_stale` caveat: it recomputes via
+        // `cache_key_for` (0 duration bits), so a non-zero-duration
+        // key reports stale even for the unchanged file — compare
+        // those via `cache_key_matches` on a same-duration recompute.
+        assert!(peaks_cache_stale(&one, &media_path));
+        let recomputed = cache_key_for_with_duration(&media_path, 1.5).unwrap();
+        assert!(cache_key_matches(&one, &recomputed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

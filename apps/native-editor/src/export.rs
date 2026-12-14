@@ -42,9 +42,11 @@
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
-//! standalone WAV-mixdown argv on top of the latter. Nothing spawns them
-//! yet; a future integrator wires them into the compositing/export path
-//! (see their docs).
+//! standalone WAV-mixdown argv on top of the latter. [`ExportClipSpec`],
+//! [`concat_video_filter_complex`] and [`build_concat_export_args`] add
+//! the P0 cuts-only video-only concat shape on top of those. Nothing
+//! spawns them yet; a future integrator wires them into the
+//! compositing/export path (see their docs).
 //!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
@@ -871,6 +873,232 @@ pub fn build_mixdown_args(inputs: &[PathBuf], output: &Path) -> Vec<OsString> {
     push_pair(&mut args, "-f", "wav");
     push(&mut args, output.as_os_str().to_os_string());
     args
+}
+
+/// One source clip for a cuts-only concat export (P0 pure-builder input).
+///
+/// Field mapping to `COMPOSITING-DESIGN.md` §7.1 `CompositeClipSpec`:
+/// `in_sec` ~ `source_in_sec`, `out_sec` ~ `source_out_sec` (exclusive)
+/// and `timeline_start` ~ `timeline_start_sec`. The design text names no
+/// `ExportClipSpec` of its own; these field names are this native
+/// builder's spec, the one [`build_concat_export_args`] takes.
+///
+/// `width`/`height` are this clip's dimensions. The first clip's
+/// dimensions are the scale target for every input in
+/// [`build_concat_export_args`]; later clips' dimensions are validated
+/// but do not change the target. `timeline_start` is validated (finite,
+/// non-negative) but does not place the clip: P0 concatenates in slice
+/// order, back-to-back, so a caller modelling a gap must supply whatever
+/// fills it as its own clip (the design's colour-run idea is planner
+/// work, not this builder).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportClipSpec {
+    /// Source media path, copied verbatim as one `-i` argv element.
+    pub source: PathBuf,
+    /// Source trim start in seconds (finite, `>= 0`).
+    pub in_sec: f64,
+    /// Source trim end in seconds (exclusive; finite and `> in_sec`).
+    pub out_sec: f64,
+    /// Timeline placement in seconds (finite, `>= 0`); validated only --
+    /// see the struct docs.
+    pub timeline_start: f64,
+    /// Clip frame width in pixels (must be positive).
+    pub width: u32,
+    /// Clip frame height in pixels (must be positive).
+    pub height: u32,
+}
+
+/// Build the exact video-only `-filter_complex` graph that concatenates
+/// `inputs` video inputs into the labelled output `[v]`:
+///
+/// ```text
+/// [0:v][1:v]...[n-1:v]concat=n=N:v=1:a=0[v]
+/// ```
+///
+/// e.g. `inputs == 2` yields `"[0:v][1:v]concat=n=2:v=1:a=0[v]"`. This is
+/// the video-only sibling of [`concat_filter_complex`], which requires an
+/// `[i:a]` label per input: image and muted sources carry no audio, so
+/// they cannot feed that graph, and P0 is video-only in any case (see
+/// [`build_concat_export_args`]). The `a=0` is explicit, mirroring the
+/// `v=1:a=1` spelling of [`concat_filter_complex`].
+///
+/// Returns `None` for `inputs < 2`: concatenating zero inputs is
+/// meaningless and a single input needs no `concat` filter at all. Pure
+/// string builder: stream/format/resolution agreement between inputs is
+/// ffmpeg `concat`'s concern at run time (callers producing these inputs
+/// from per-input filter chains, as [`build_concat_export_args`] does,
+/// normalise them before the `concat` node).
+pub fn concat_video_filter_complex(inputs: usize) -> Option<String> {
+    if inputs < 2 {
+        return None;
+    }
+    let mut graph = String::new();
+    for index in 0..inputs {
+        graph.push_str(&format!("[{index}:v]"));
+    }
+    graph.push_str(&format!("concat=n={inputs}:v=1:a=0[v]"));
+    Some(graph)
+}
+
+/// Shortest-decimal seconds for a `trim=start=...:end=...` value: integers
+/// bare (`2`), other values in shortest round-trip form (`2.5`), reusing
+/// [`format_frame_rate`]'s formatting rule.
+fn format_concat_sec(sec: f64) -> String {
+    format_frame_rate(sec)
+}
+
+/// Build the ffmpeg argv (without the program name) for a P0 cuts-only
+/// concat export: every clip in `clips`, in slice order, trimmed to
+/// `[in_sec, out_sec)`, scaled to the first clip's `width`x`height`, and
+/// concatenated video-only into `output`.
+///
+/// Exact shape for two clips `a.mp4` (`in 0, out 2.5`, 1920x1080) and
+/// `b.mp4` (`in 1, out 4`, 1280x720) and output `joined.mp4`:
+///
+/// ```text
+/// -y -protocol_whitelist file -i a.mp4
+///    -protocol_whitelist file -i b.mp4
+///    -filter_complex [0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]
+///    -map [v] -c:v libx264 -crf 18 -preset medium
+///    -movflags +faststart joined.mp4
+/// ```
+///
+/// Notes:
+///
+/// - `-protocol_whitelist file` (T850 pattern, as in
+///   [`build_mixdown_args`]) precedes *every* `-i`: input options are
+///   per-input in ffmpeg, so one whitelist before the first `-i` would
+///   not cover later inputs. The value is `file` only: these inputs are
+///   regular files and no stdin pipe carries media here.
+/// - Per-input chain: `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS,
+///   scale=<W>:<H>:flags=lanczos[v{i}]`, where `W`/`H` are the *first*
+///   clip's dimensions (ffmpeg `concat` requires one size/format for all
+///   segments), joined by `;` and finished with
+///   `[v0]...[v{n-1}]concat=n=N:v=1:a=0[v]` -- the [`concat_video_filter_complex`]
+///   shape with the trimmed intermediate labels in place of `[i:v]`.
+///   The existing [`concat_filter_complex`] cannot be used here: it
+///   requires `[i:a]` per input. A single clip gets no `concat` node:
+///   its chain labels its output `[v]` directly.
+/// - Video-only (P0): there is no audio map, codec, or bitrate in this
+///   argv at all. Audio mixdown is a separate module (T1207; the existing
+///   [`build_mixdown_args`] builds that standalone WAV) and wiring it into
+///   a concat export is future integrator work, not this builder.
+/// - Container mirrors the T972 logic in [`build_ffmpeg_args`] (there keyed
+///   on `ExportFormat`, here on the output extension): a `.mkv` output
+///   (ASCII case-insensitive) emits an explicit `-f matroska` before the
+///   output and no `-movflags`; any other output is treated as MP4 --
+///   muxer inferred from the `.mp4` path, `-movflags +faststart` emitted,
+///   no `-f` pair.
+/// - `timeline_start` is validated but not used to place clips (see
+///   [`ExportClipSpec`]): trim/`setpts` re-bases each clip and `concat`
+///   joins them back-to-back in slice order.
+/// - Paths are copied verbatim as single `OsString` argv elements (no
+///   shell, no quoting), and `output` is the last element.
+///
+/// Errors (named, with the clip index where one applies): empty `clips`
+/// or empty `output`; an empty `source`; a non-finite or negative
+/// `in_sec`/`out_sec`/`timeline_start`; `out_sec <= in_sec`; or a zero
+/// `width`/`height`. Pure: no filesystem, process, or environment access,
+/// and nothing in this change spawns it (future wiring: spawn via
+/// [`ffmpeg_program`] + [`assembled_command`], verify with
+/// [`check_output_file`]).
+pub fn build_concat_export_args(
+    clips: &[ExportClipSpec],
+    output: &Path,
+) -> Result<Vec<OsString>, String> {
+    if clips.is_empty() {
+        return Err(
+            "clips must not be empty: at least one ExportClipSpec is required".to_string(),
+        );
+    }
+    if output.as_os_str().is_empty() {
+        return Err("output must not be empty".to_string());
+    }
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.source.as_os_str().is_empty() {
+            return Err(format!("clips[{index}].source must not be empty"));
+        }
+        for (field, value) in [
+            ("in_sec", clip.in_sec),
+            ("out_sec", clip.out_sec),
+            ("timeline_start", clip.timeline_start),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "clips[{index}].{field} must be finite and non-negative (got {value})"
+                ));
+            }
+        }
+        if clip.out_sec <= clip.in_sec {
+            return Err(format!(
+                "clips[{index}].out_sec ({}) must be greater than clips[{index}].in_sec ({})",
+                format_concat_sec(clip.out_sec),
+                format_concat_sec(clip.in_sec)
+            ));
+        }
+        if clip.width == 0 {
+            return Err(format!("clips[{index}].width must be positive"));
+        }
+        if clip.height == 0 {
+            return Err(format!("clips[{index}].height must be positive"));
+        }
+    }
+
+    // Scale target: the first clip's dimensions, for every input.
+    let (target_width, target_height) = (clips[0].width, clips[0].height);
+    let single = clips.len() == 1;
+    let mut graph = String::new();
+    for (index, clip) in clips.iter().enumerate() {
+        if index > 0 {
+            graph.push(';');
+        }
+        let label = if single {
+            "v".to_string()
+        } else {
+            format!("v{index}")
+        };
+        graph.push_str(&format!(
+            "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS,scale={target_width}:{target_height}:flags=lanczos[{label}]",
+            format_concat_sec(clip.in_sec),
+            format_concat_sec(clip.out_sec)
+        ));
+    }
+    if !single {
+        graph.push(';');
+        for index in 0..clips.len() {
+            graph.push_str(&format!("[v{index}]"));
+        }
+        graph.push_str(&format!("concat=n={}:v=1:a=0[v]", clips.len()));
+    }
+
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
+    push(&mut args, "-y");
+    for clip in clips {
+        // T850/F1: repeated before each `-i` (per-input options), file
+        // inputs only.
+        push_pair(&mut args, "-protocol_whitelist", "file");
+        push_pair(&mut args, "-i", clip.source.as_os_str().to_os_string());
+    }
+    push_pair(&mut args, "-filter_complex", graph);
+    push_pair(&mut args, "-map", "[v]");
+    push_pair(&mut args, "-c:v", "libx264");
+    push_pair(&mut args, "-crf", "18");
+    push_pair(&mut args, "-preset", "medium");
+    // Container (T972 mirror, keyed on the output extension here): MKV
+    // forces the `matroska` muxer and takes no MP4-only faststart; any
+    // other output is the MP4 case (inferred muxer + faststart).
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        push_pair(&mut args, "-f", "matroska");
+    } else {
+        push_pair(&mut args, "-movflags", "+faststart");
+    }
+    push(&mut args, output.as_os_str().to_os_string());
+    Ok(args)
 }
 
 /// Resolve the ffmpeg program to spawn: `$OPENREEL_FFMPEG`, else the legacy
@@ -2517,7 +2745,7 @@ mod tests {
         let f_pos = a.iter().position(|arg| arg == "-f").expect("-f present");
         assert!(f_pos + 1 < a.len() - 1, "{}", a.join(" "));
         assert_eq!(a.last().map(String::as_str), Some("out.wav"));
-        assert!(args.iter().any(|arg| arg == OsString::from("in one.wav")));
+        assert!(args.iter().any(|arg| *arg == OsString::from("in one.wav")));
 
         // No inputs: the documented empty-argv sentinel (the filter
         // graph is None); a caller must not spawn this.
@@ -2545,5 +2773,289 @@ mod tests {
         );
         assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 3);
         assert_eq!(a.last().map(String::as_str), Some("mix.wav"));
+    }
+
+    fn concat_clip(
+        source: &str,
+        in_sec: f64,
+        out_sec: f64,
+        timeline_start: f64,
+        width: u32,
+        height: u32,
+    ) -> ExportClipSpec {
+        ExportClipSpec {
+            source: PathBuf::from(source),
+            in_sec,
+            out_sec,
+            timeline_start,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn concat_video_filter_complex_exact_strings_and_edges() {
+        // Fewer than two inputs cannot be concatenated.
+        assert_eq!(concat_video_filter_complex(0), None);
+        assert_eq!(concat_video_filter_complex(1), None);
+        // Exact format: per-input [i:v] labels, then the video-only
+        // concat (v=1:a=0) into [v]. No [i:a] anywhere, unlike
+        // `concat_filter_complex` which requires audio per input.
+        assert_eq!(
+            concat_video_filter_complex(2).as_deref(),
+            Some("[0:v][1:v]concat=n=2:v=1:a=0[v]")
+        );
+        assert_eq!(
+            concat_video_filter_complex(3).as_deref(),
+            Some("[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]")
+        );
+        assert_eq!(
+            concat_video_filter_complex(4).as_deref(),
+            Some("[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]")
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_exact_golden_two_clips_mp4() {
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("two clips build");
+        let a = str_args(&args);
+        // Golden argv: both clips scaled to the *first* clip's 1920x1080
+        // (the second clip's own 1280x720 appears nowhere), trimmed and
+        // re-based per input, concatenated video-only into [v].
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "b.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        // Video-only P0: no audio map/codec/bitrate, and no explicit
+        // muxer for the inferred-MP4 case.
+        assert!(!a.iter().any(|x| x == "-c:a"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-b:a"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "aac"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-f"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_concat_export_args_whitelist_precedes_every_input() {
+        // T850/F1 scan (mirrors build_mixdown_args_whitelist_precedes_every_input):
+        // every `-i` must be covered by a preceding
+        // `-protocol_whitelist file` pair since the previous `-i`.
+        let assert_covers_all_inputs = |a: &[String], input_count: usize| {
+            let mut covered = false;
+            let mut input_seen = 0usize;
+            for (idx, arg) in a.iter().enumerate() {
+                if arg == "-protocol_whitelist" {
+                    assert_eq!(a[idx + 1], "file", "{}", a.join(" "));
+                    covered = true;
+                } else if arg == "-i" {
+                    assert!(covered, "uncovered -i in: {}", a.join(" "));
+                    covered = false;
+                    input_seen += 1;
+                }
+            }
+            assert_eq!(input_seen, input_count, "{}", a.join(" "));
+            assert_eq!(
+                a.iter()
+                    .filter(|arg| arg.as_str() == "-protocol_whitelist")
+                    .count(),
+                input_count,
+                "{}",
+                a.join(" ")
+            );
+        };
+
+        for clips in [
+            vec![concat_clip("only.mp4", 0.0, 1.0, 0.0, 640, 360)],
+            vec![
+                concat_clip("a.mp4", 0.0, 1.0, 0.0, 640, 360),
+                concat_clip("b.mp4", 0.0, 1.0, 1.0, 640, 360),
+            ],
+            vec![
+                concat_clip("a.mp4", 0.0, 1.0, 0.0, 640, 360),
+                concat_clip("b.mp4", 0.0, 1.0, 1.0, 640, 360),
+                concat_clip("c.mp4", 0.0, 1.0, 2.0, 640, 360),
+            ],
+        ] {
+            let args = build_concat_export_args(&clips, Path::new("joined.mp4"))
+                .expect("concat clips build");
+            assert_covers_all_inputs(&str_args(&args), clips.len());
+        }
+    }
+
+    #[test]
+    fn build_concat_export_args_mkv_emits_matroska_without_faststart() {
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 2.5, 2.0, 1920, 1080),
+        ];
+        // `.mkv` and `.MKV` alike: explicit matroska muxer before the
+        // output, and no MP4-only faststart anywhere.
+        for output in ["joined.mkv", "joined.MKV"] {
+            let args = build_concat_export_args(&clips, Path::new(output))
+                .expect("mkv concat clips build");
+            let a = str_args(&args);
+            assert!(pair(&a, "-f", "matroska"), "{output}: {}", a.join(" "));
+            assert_eq!(a.iter().filter(|arg| arg.as_str() == "-f").count(), 1);
+            let f_pos = a.iter().position(|arg| arg == "-f").expect("-f present");
+            assert!(
+                f_pos + 1 < a.len() - 1,
+                "{output}: matroska pair must precede output: {}",
+                a.join(" ")
+            );
+            assert_eq!(a.last().map(String::as_str), Some(output));
+            assert!(!a.iter().any(|x| x == "-movflags"), "{output}: {}", a.join(" "));
+            assert!(!a.iter().any(|x| x == "+faststart"), "{output}: {}", a.join(" "));
+            // Encode tail is container-agnostic.
+            assert!(pair(&a, "-c:v", "libx264"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-crf", "18"), "{output}: {}", a.join(" "));
+            assert!(pair(&a, "-preset", "medium"), "{output}: {}", a.join(" "));
+        }
+
+        // `.MP4` (any case) is the inferred-MP4 case: faststart, no `-f`.
+        let args = build_concat_export_args(&clips, Path::new("joined.MP4"))
+            .expect("upper-case mp4 concat clips build");
+        let a = str_args(&args);
+        assert!(pair(&a, "-movflags", "+faststart"), "{}", a.join(" "));
+        assert!(!a.iter().any(|x| x == "-f"), "{}", a.join(" "));
+        assert_eq!(a.last().map(String::as_str), Some("joined.MP4"));
+    }
+
+    #[test]
+    fn build_concat_export_args_single_clip_has_no_concat_node() {
+        let clips = [concat_clip("in one.mp4", 0.5, 1.5, 0.0, 640, 360)];
+        let args =
+            build_concat_export_args(&clips, Path::new("single.mp4")).expect("one clip builds");
+        let a = str_args(&args);
+        // Trim + setpts + scale straight into [v]: no concat node for a
+        // single input (mirrors concat_video_filter_complex(1) == None).
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0.5:end=1.5,setpts=PTS-STARTPTS,scale=640:360:flags=lanczos[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(!a.iter().any(|x| x.contains("concat=")), "{}", a.join(" "));
+        assert!(pair(&a, "-map", "[v]"), "{}", a.join(" "));
+        // The source path (space included) stays one argv element.
+        assert!(args.iter().any(|arg| *arg == OsString::from("in one.mp4")));
+        assert_eq!(a.last().map(String::as_str), Some("single.mp4"));
+    }
+
+    #[test]
+    fn build_concat_export_args_reject_cases_name_the_clip_index() {
+        let valid = || {
+            vec![
+                concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080),
+                concat_clip("b.mp4", 1.0, 3.0, 2.0, 1280, 720),
+            ]
+        };
+
+        // Empty clip list.
+        let err = build_concat_export_args(&[], Path::new("joined.mp4"))
+            .expect_err("empty clips must fail");
+        assert!(err.contains("clips") && err.contains("empty"), "{err}");
+
+        // Empty output path.
+        let err = build_concat_export_args(&valid(), Path::new(""))
+            .expect_err("empty output must fail");
+        assert!(err.contains("output"), "{err}");
+
+        // Negative in_sec on the second clip.
+        let mut clips = valid();
+        clips[1].in_sec = -0.5;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("negative in_sec must fail");
+        assert!(err.contains("clips[1]") && err.contains("in_sec"), "{err}");
+
+        // NaN out_sec on the first clip.
+        let mut clips = valid();
+        clips[0].out_sec = f64::NAN;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("NaN out_sec must fail");
+        assert!(
+            err.contains("clips[0]") && err.contains("out_sec") && err.contains("finite"),
+            "{err}"
+        );
+
+        // Infinite timeline_start on the second clip.
+        let mut clips = valid();
+        clips[1].timeline_start = f64::INFINITY;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("infinite timeline_start must fail");
+        assert!(
+            err.contains("clips[1]") && err.contains("timeline_start"),
+            "{err}"
+        );
+
+        // out == in, and out < in: both reject naming the clip index.
+        let mut clips = valid();
+        clips[1].in_sec = 2.0;
+        clips[1].out_sec = 2.0;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("out == in must fail");
+        assert!(
+            err.contains("clips[1]") && err.contains("out_sec") && err.contains("in_sec"),
+            "{err}"
+        );
+
+        let mut clips = valid();
+        clips[0].in_sec = 3.0;
+        clips[0].out_sec = 1.0;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("out < in must fail");
+        assert!(
+            err.contains("clips[0]") && err.contains("out_sec") && err.contains("in_sec"),
+            "{err}"
+        );
+
+        // Empty source, zero dimensions.
+        let mut clips = valid();
+        clips[1].source = PathBuf::new();
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("empty source must fail");
+        assert!(err.contains("clips[1]") && err.contains("source"), "{err}");
+
+        let mut clips = valid();
+        clips[1].width = 0;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("zero width must fail");
+        assert!(err.contains("clips[1]") && err.contains("width"), "{err}");
+
+        let mut clips = valid();
+        clips[0].height = 0;
+        let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
+            .expect_err("zero height must fail");
+        assert!(err.contains("clips[0]") && err.contains("height"), "{err}");
     }
 }

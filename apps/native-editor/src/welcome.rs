@@ -189,6 +189,14 @@ pub const THUMB_PLACEHOLDER_TEXT: &str = "[thumb]";
 pub const EMPTY_RECENT_TEXT: &str =
     "No recent projects yet. Create a new project to get started.";
 
+/// Text shown instead of the recent-projects list while the first
+/// asynchronous recents scan is still in flight (see
+/// [`WelcomeState::poll_scan`]) and nothing has been listed yet. A
+/// refresh keeps the previous rows (and their text) on screen
+/// instead, so this placeholder only appears before the first
+/// result lands.
+pub const LOADING_RECENT_TEXT: &str = "Loading recent projects…";
+
 /// Text shown instead of the recent-projects list when the list is
 /// non-empty but the [`WelcomeState::recents_query`] search matches
 /// no recent project (see [`filter_recents`]).
@@ -1300,14 +1308,16 @@ pub fn recovery_prompt_for_decision(
 /// scanned from, the selected row, the templates gallery's filter
 /// pill, and the crash-recovery offer (plus its pending accepted
 /// path, see [`WelcomeState::take_recovery_accept`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeState {
     /// Recent projects, newest first, de-duplicated by path and
     /// capped at [`MAX_RECENT_PROJECTS`] (see
     /// [`scan_recent_projects_in_dir`] / [`sort_recents`]).
     /// [`Self::touch_recent_project`] keeps the cap; hand-built
     /// assignments are the caller's responsibility until the next
-    /// refresh/touch.
+    /// refresh/touch — and while a background scan is pending
+    /// they race it: the next [`Self::poll_scan`] replaces the
+    /// list wholesale. Settle the scan first ([`Self::is_scanned`])
+    /// before hand-assigning fixtures.
     pub recent: Vec<RecentProject>,
     /// Recents search query (T875): the welcome panel's search field
     /// is bound to this string, and the rendered rows are the
@@ -1338,34 +1348,241 @@ pub struct WelcomeState {
     /// [`Self::accept_recovery`] calls return the path immediately
     /// and do not fill this slot.
     pub pending_recovery_accept: Option<PathBuf>,
+    /// Receiver for the in-flight background recents scan (T1132):
+    /// the `"openreel-welcome-scan"` thread sends its (already
+    /// sorted / de-duplicated / capped) list here and
+    /// [`Self::poll_scan`] applies it. `None` when no scan is in
+    /// flight. Re-spawning a scan replaces (drops) the previous
+    /// receiver, so a superseded thread's send fails silently and
+    /// its result can never be applied. Private: a `Receiver`
+    /// cannot be `Clone`d, which is why this struct no longer
+    /// derives `Clone`/`PartialEq`/`Eq` (no in-crate user relied on
+    /// those impls; `Debug` is manual below).
+    scan_rx: Option<std::sync::mpsc::Receiver<Vec<RecentProject>>>,
+    /// Generation that owns the receiver currently in
+    /// [`Self::scan_rx`]. [`Self::poll_scan`] discards a result
+    /// whose owning generation is not [`Self::scan_generation`]
+    /// (only reachable through hand-staged receivers, since
+    /// spawning always installs receiver + generation together).
+    scan_rx_generation: u64,
+    /// Generation of the most recently issued scan; bumped
+    /// (wrapping) on every spawn so a superseded scan's result is
+    /// recognisable and dropped (see [`Self::poll_scan`]).
+    scan_generation: u64,
+    /// Whether a background scan is currently in flight. Cleared
+    /// when its result is applied, when the receiver disconnects
+    /// (scan thread died without sending), or via the inline
+    /// spawn-failure fallback (see module docs).
+    scan_pending: bool,
+}
+
+impl std::fmt::Debug for WelcomeState {
+    /// Manual `Debug` (the `mpsc::Receiver` cannot be shown
+    /// meaningfully and the struct no longer derives
+    /// `Clone`/`PartialEq`/`Eq`): lists the data fields and
+    /// reports scan bookkeeping instead of the receiver.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WelcomeState")
+            .field("recent", &self.recent)
+            .field("recents_query", &self.recents_query)
+            .field("projects_dir", &self.projects_dir)
+            .field("selected", &self.selected)
+            .field("templates_state", &self.templates_state)
+            .field("recovery", &self.recovery)
+            .field("pending_recovery_accept", &self.pending_recovery_accept)
+            .field("scan_pending", &self.scan_pending)
+            .field("scan_generation", &self.scan_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spawn the background recents-scan thread running `scan` and
+/// return the receiver its result list will arrive on (T1132
+/// test seam: production passes a closure calling
+/// [`scan_recent_projects_in_dir`], tests pass fakes). The thread
+/// is named `"openreel-welcome-scan"` and detached (its
+/// `JoinHandle` is dropped); its single send is ignored if the
+/// receiver was dropped meanwhile (superseded scan, or the state
+/// went away). Returns `None` only when the OS refuses the spawn —
+/// callers are expected to fall back to scanning inline (see
+/// `WelcomeState::begin_scan_with`).
+pub(crate) fn spawn_scan_with<F>(
+    scan: F,
+) -> Option<std::sync::mpsc::Receiver<Vec<RecentProject>>>
+where
+    F: FnOnce() -> Vec<RecentProject> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<RecentProject>>();
+    match std::thread::Builder::new()
+        .name("openreel-welcome-scan".to_string())
+        .spawn(move || {
+            let _ = tx.send(scan());
+        }) {
+        Ok(_handle) => Some(rx),
+        Err(_spawn_error) => None,
+    }
 }
 
 impl WelcomeState {
-    /// Scan [`default_projects_dir`] for recent projects.
+    /// Start scanning [`default_projects_dir`] for recent
+    /// projects in the background (see [`Self::with_dir`]).
     pub fn new() -> Self {
         Self::with_dir(default_projects_dir())
     }
 
-    /// Scan `dir` for recent projects (used by tests and embedders
-    /// that manage the directory themselves).
+    /// Start scanning `dir` for recent projects on a background
+    /// thread (used by tests and embedders that manage the
+    /// directory themselves). Returns before the result lands:
+    /// `recent` starts empty and [`Self::is_scanned`] is `false`
+    /// until [`Self::poll_scan`] (called automatically at the top
+    /// of each welcome render) applies the scan — poll (or render)
+    /// before reading `recent` / [`Self::selected`]. The one
+    /// exception is the documented spawn-failure fallback, where
+    /// the scan runs inline and the list is populated on return
+    /// (see the module docs).
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
-        let projects_dir = dir.into();
-        let recent = scan_recent_projects_in_dir(&projects_dir);
-        let selected = if recent.is_empty() { None } else { Some(0) };
-        Self {
-            recent,
+        let mut state = Self {
+            recent: Vec::new(),
             recents_query: String::new(),
-            projects_dir,
-            selected,
+            projects_dir: dir.into(),
+            selected: None,
             templates_state: TemplatesState::new(),
             recovery: RecoveryPrompt::None,
             pending_recovery_accept: None,
+            scan_rx: None,
+            scan_rx_generation: 0,
+            scan_generation: 0,
+            scan_pending: false,
+        };
+        state.begin_scan();
+        state
+    }
+
+    /// Rescan [`Self::projects_dir`] on a background thread. The
+    /// current list stays visible (and the selection stays valid)
+    /// until the new result is applied by [`Self::poll_scan`] —
+    /// stale-while-revalidate; the previous rows are never
+    /// cleared up front. Calling `refresh` while a scan is in
+    /// flight supersedes it: the older receiver is dropped and
+    /// its generation becomes stale, so only the newest result
+    /// can apply (see [`Self::poll_scan`]). On application the
+    /// selection is clamped exactly as the old synchronous rescan
+    /// clamped it (empty → `None`; `Some(i)` → `min(i, len - 1)`;
+    /// `None` → `Some(0)` when non-empty).
+    pub fn refresh(&mut self) {
+        self.begin_scan();
+    }
+
+    /// Issue a production recents scan of [`Self::projects_dir`]
+    /// on the named background thread (see [`spawn_scan_with`]).
+    fn begin_scan(&mut self) {
+        let dir = self.projects_dir.clone();
+        self.begin_scan_with(move || scan_recent_projects_in_dir(&dir));
+    }
+
+    /// Issue a recents scan running the injected `scan` closure
+    /// (production passes [`scan_recent_projects_in_dir`] via
+    /// [`Self::begin_scan`]; tests pass fakes). Bumps
+    /// [`Self::scan_generation`] and replaces [`Self::scan_rx`],
+    /// dropping any previous receiver so a superseded scan can
+    /// never apply. `recent` is deliberately not cleared: the old
+    /// list stays on screen until the new result polls in. If
+    /// the thread spawn fails, falls back to scanning
+    /// [`Self::projects_dir`] inline with
+    /// [`scan_recent_projects_in_dir`] and applying the result
+    /// immediately (the injected closure is dropped unused in
+    /// that case — in production it *is* that function, so
+    /// behaviour is identical).
+    fn begin_scan_with<F>(&mut self, scan: F)
+    where
+        F: FnOnce() -> Vec<RecentProject> + Send + 'static,
+    {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        self.scan_rx = None;
+        self.scan_rx_generation = generation;
+        self.scan_pending = true;
+        match spawn_scan_with(scan) {
+            Some(rx) => {
+                self.scan_rx = Some(rx);
+            }
+            None => {
+                // Documented synchronous fallback: the OS refused
+                // a thread, so pay the scan inline rather than
+                // lose the recents list (spawn-failure edge only).
+                self.scan_pending = false;
+                let results = scan_recent_projects_in_dir(&self.projects_dir);
+                self.apply_scan_results(results);
+            }
         }
     }
 
-    /// Rescan [`Self::projects_dir`], keeping the selection in bounds.
-    pub fn refresh(&mut self) {
-        self.recent = scan_recent_projects_in_dir(&self.projects_dir);
+    /// Whether the initial (or latest) recents scan has landed:
+    /// its result was applied, its receiver disconnected, or the
+    /// inline spawn-failure fallback ran. `false` only while a
+    /// scan is in flight.
+    pub fn is_scanned(&self) -> bool {
+        self.scan_rx.is_none() && !self.scan_pending
+    }
+
+    /// Whether a background recents scan is currently in flight
+    /// (see [`Self::is_scanned`]).
+    pub fn is_scan_pending(&self) -> bool {
+        self.scan_pending
+    }
+
+    /// Non-blocking poll of the in-flight recents scan; applies a
+    /// landed result (already sorted / de-duplicated / capped by
+    /// [`scan_recent_projects_in_dir`]) via
+    /// `apply_scan_results`, clamping [`Self::selected`] into
+    /// bounds with the `refresh` rule. Called once per frame at
+    /// the top of `show_welcome_with_thumb_loader`.
+    ///
+    /// Outcomes: generation mismatch (the receiver was
+    /// superseded / hand-staged stale) → the result is discarded
+    /// and the scan settles; `Empty` → still running, receiver
+    /// restored; `Disconnected` (scan thread died without
+    /// sending — [`scan_recent_projects_in_dir`] itself never
+    /// errors, it yields an empty list for a missing/unreadable
+    /// directory) → settles with the existing list kept, so the
+    /// panel can never spin on the loading placeholder forever.
+    pub fn poll_scan(&mut self) {
+        let Some(rx) = self.scan_rx.take() else {
+            return;
+        };
+        if self.scan_rx_generation != self.scan_generation {
+            // Stale: superseded by a newer scan. The newer scan
+            // installs its own receiver + generation together, so
+            // this receiver can only be a hand-staged leftover —
+            // discard it and settle.
+            self.scan_pending = false;
+            return;
+        }
+        match rx.try_recv() {
+            Ok(results) => {
+                self.scan_pending = false;
+                self.apply_scan_results(results);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.scan_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.scan_pending = false;
+            }
+        }
+    }
+
+    /// Replace [`Self::recent`] with a landed scan result,
+    /// settling the scan and clamping [`Self::selected`] with the
+    /// `refresh` rule: empty → `None`; `Some(i)` → clamped into
+    /// range; `None` → `Some(0)` when non-empty (so the initial
+    /// load lands exactly where the old synchronous `with_dir`
+    /// landed). This is index-clamping, not follow-the-project:
+    /// the follow logic in [`Self::remove_recent_project`] /
+    /// [`Self::touch_recent_project`] is untouched.
+    fn apply_scan_results(&mut self, results: Vec<RecentProject>) {
+        self.recent = results;
+        self.scan_pending = false;
         self.selected = match (self.selected, self.recent.len()) {
             (_, 0) => None,
             (Some(index), len) => Some(index.min(len - 1)),
@@ -1620,16 +1837,33 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// after any refresh / remove / row-click selection), and
 /// `Enter` opens the then-selected project through the same
 /// deferred `open_path` flag as the Open buttons
-/// ([`WelcomeAction::OpenProject`]).
+/// ([`WelcomeAction::OpenProject`]). The asynchronous recents
+/// scan is polled at the top of every call
+/// ([`WelcomeState::poll_scan`], T1132) before the thumbnail loop
+/// reads the list, and while the first scan is pending with
+/// nothing listed yet the recents section shows
+/// [`LOADING_RECENT_TEXT`]; a pending refresh keeps the previous
+/// rows on screen.
 pub fn show_welcome_with_thumb_loader(
     ui: &mut egui::Ui,
     state: &mut WelcomeState,
     load_thumb: &mut ThumbTextureLoader<'_>,
 ) -> WelcomeAction {
+    // Poll the asynchronous recents scan first (T1132), before
+    // the thumbnail loop reads `state.recent`, so a result that
+    // lands this frame is what gets painted; while a scan is in
+    // flight, schedule a near-term repaint so the loading
+    // placeholder settles without waiting for the next input
+    // event (mirrors the waveform poll's 50 ms cadence).
+    let ctx = ui.ctx().clone();
+    state.poll_scan();
+    if state.is_scan_pending() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
     // Resolve textures before entering the layout closure, so the
     // loader is called from plain code (freshness-gated, in row
     // order) and the closure only paints what it is handed.
-    let ctx = ui.ctx().clone();
     let mut thumb_textures: Vec<Option<egui::TextureHandle>> =
         Vec::with_capacity(state.recent.len());
     for project in &state.recent {
@@ -1775,7 +2009,12 @@ pub fn show_welcome_with_thumb_loader(
         // (resolved over the full list above) all keep their
         // original-index meaning under an active filter.
         let visible_indices = state.visible_recent_indices();
-        if state.recent.is_empty() {
+        if state.is_scan_pending() && state.recent.is_empty() {
+            // First async scan still in flight (T1132): loading
+            // placeholder, not the empty text. A pending refresh
+            // with rows already listed falls through to them.
+            ui.label(LOADING_RECENT_TEXT);
+        } else if state.recent.is_empty() {
             ui.label(EMPTY_RECENT_TEXT);
         } else if visible_indices.is_empty() {
             ui.label(NO_MATCHING_RECENT_TEXT);
@@ -1909,7 +2148,7 @@ pub fn show_welcome_panel_with_thumb_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn recent(name: &str, modified: Option<SystemTime>) -> RecentProject {
         RecentProject {
@@ -1936,6 +2175,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp fixture dir");
         dir
+    }
+
+    /// Poll `state` until its background recents scan settles
+    /// (T1132: `with_dir`/`refresh` no longer scan synchronously,
+    /// so tests that read `recent` immediately — or hand-assign a
+    /// fixture a later render-time poll would overwrite — must
+    /// settle the scan first). Deadline-bounded so a wedged scan
+    /// fails the test instead of hanging it.
+    fn poll_until_scanned(state: &mut WelcomeState) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.is_scanned() {
+            state.poll_scan();
+            assert!(
+                Instant::now() < deadline,
+                "background welcome scan never settled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     // -- specs -------------------------------------------------------
@@ -2522,6 +2779,10 @@ mod tests {
     fn render_smoke_welcome_with_filtered_and_unmatched_recents() {
         let dir = temp_fixture_dir("filter-render");
         let mut state = WelcomeState::with_dir(&dir);
+        // T1132: settle the async scan before hand-assigning the
+        // fixture, or its (empty) result would clear it at the
+        // render-time poll.
+        poll_until_scanned(&mut state);
         state.recent = filter_fixture();
         state.selected = Some(2);
         let ctx = egui::Context::default();
@@ -2654,6 +2915,9 @@ mod tests {
 
         let dir = temp_fixture_dir("keyboard-nav-render");
         let mut state = WelcomeState::with_dir(&dir);
+        // T1132: settle the async scan before hand-assigning the
+        // fixture (see `render_smoke_welcome_with_filtered...`).
+        poll_until_scanned(&mut state);
         let fixture = filter_fixture();
         state.recent = fixture.clone();
         state.selected = Some(0);
@@ -2782,6 +3046,9 @@ mod tests {
 
         let mut state = WelcomeState::with_dir(&dir);
         assert_eq!(state.projects_dir, dir);
+        // T1132: the scan is async now; poll it in instead of
+        // reading `recent` synchronously off the constructor.
+        poll_until_scanned(&mut state);
         assert_eq!(state.recent.len(), 1);
         assert_eq!(state.selected, Some(0));
         assert_eq!(
@@ -2793,8 +3060,201 @@ mod tests {
 
         std::fs::write(dir.join("two.oreel"), b"{}").expect("write fixture file");
         state.refresh();
+        // Refresh is stale-while-revalidate: the old list stays
+        // until the new scan polls in.
+        assert_eq!(state.recent.len(), 1, "refresh keeps old rows until polled");
+        poll_until_scanned(&mut state);
         assert_eq!(state.recent.len(), 2);
         assert!(state.selected.is_some_and(|i| i < state.recent.len()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- async recents scan (T1132) ------------------------------------
+    //
+    // The fake-scan seam is `begin_scan_with` / `spawn_scan_with`:
+    // a blocking fake (waits on a test control channel, then
+    // returns a canned list) makes the pending state
+    // deterministic without sleeps; `poll_until_scanned` covers
+    // the real-thread cases. Fakes replace the whole scan
+    // (sort/cap stay covered by the real T770 scan tests above).
+
+    #[test]
+    fn poll_scan_applies_fake_results_and_clamps_selection() {
+        let dir = temp_fixture_dir("async-fake-apply");
+        let mut state = WelcomeState::with_dir(&dir);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        state.begin_scan_with(move || {
+            let _ = release_rx.recv();
+            vec![
+                recent("a.oreel", Some(at(20))),
+                recent("b.oreel", Some(at(10))),
+            ]
+        });
+        // Hand-set an out-of-bounds selection while pending, then
+        // poll before releasing: nothing applies yet.
+        state.selected = Some(5);
+        state.poll_scan();
+        assert!(state.is_scan_pending());
+        assert!(!state.is_scanned());
+        assert!(state.recent.is_empty(), "blocked scan applies nothing");
+
+        release_tx.send(()).expect("release fake scan");
+        poll_until_scanned(&mut state);
+        assert!(state.is_scanned());
+        assert_eq!(state.recent.len(), 2);
+        assert_eq!(state.recent[0].name, "a.oreel");
+        assert_eq!(state.selected, Some(1), "selection clamped into bounds");
+
+        // Empty fake result: list clears and selection follows.
+        state.begin_scan_with(|| Vec::new());
+        poll_until_scanned(&mut state);
+        assert!(state.recent.is_empty());
+        assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_generation_result_is_discarded() {
+        let dir = temp_fixture_dir("async-stale");
+        let mut state = WelcomeState::with_dir(&dir);
+
+        // Spawn twice through the production seam, then deliver
+        // the old (generation 1) result first: out of order.
+        let (old_release_tx, old_release_rx) = std::sync::mpsc::channel::<()>();
+        let rx_old = spawn_scan_with(move || {
+            let _ = old_release_rx.recv();
+            vec![recent("old.oreel", None)]
+        })
+        .expect("spawn old scan");
+        let (new_release_tx, new_release_rx) = std::sync::mpsc::channel::<()>();
+        let rx_new = spawn_scan_with(move || {
+            let _ = new_release_rx.recv();
+            vec![recent("new.oreel", None)]
+        })
+        .expect("spawn new scan");
+
+        // Stage the new scan exactly as `begin_scan_with` would
+        // (its receiver replaces the constructor scan's, dropping
+        // that receiver); the old result lands in `rx_old`, which
+        // is never staged, so it can never apply.
+        state.scan_generation = 2;
+        state.scan_rx_generation = 2;
+        state.scan_rx = Some(rx_new);
+        state.scan_pending = true;
+        old_release_tx.send(()).expect("release old scan");
+        new_release_tx.send(()).expect("release new scan");
+        poll_until_scanned(&mut state);
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.recent[0].name, "new.oreel");
+        assert_eq!(state.selected, Some(0));
+
+        // A directly staged stale channel (owning generation !=
+        // current) is discarded by the poll's generation check
+        // itself, without overwriting the list.
+        let (tx_stale, rx_stale) = std::sync::mpsc::channel();
+        tx_stale
+            .send(vec![recent("stale.oreel", None)])
+            .expect("send stale result");
+        state.scan_rx = Some(rx_stale);
+        state.scan_rx_generation = 1;
+        state.scan_pending = true;
+        state.poll_scan();
+        assert_eq!(
+            state.recent[0].name, "new.oreel",
+            "stale generation never overwrites a newer result"
+        );
+        assert!(state.is_scanned());
+
+        drop(rx_old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnected_scan_settles_scanned() {
+        let dir = temp_fixture_dir("async-disconnect");
+        let mut state = WelcomeState::with_dir(&dir);
+
+        // Scan thread died without sending (sender dropped):
+        // settles scanned with the (still empty) initial list —
+        // never a permanent loading placeholder.
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        state.scan_rx = Some(rx);
+        state.scan_rx_generation = state.scan_generation;
+        state.scan_pending = true;
+        state.poll_scan();
+        assert!(state.is_scanned());
+        assert!(!state.is_scan_pending());
+        assert!(state.recent.is_empty());
+        assert_eq!(state.selected, None);
+
+        // Same on a refresh: the stale rows are kept rather than
+        // blanked over a dead thread (T1122 design decision).
+        state.recent = vec![recent("keep.oreel", None)];
+        state.selected = Some(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        state.scan_rx = Some(rx);
+        state.scan_rx_generation = state.scan_generation;
+        state.scan_pending = true;
+        state.poll_scan();
+        assert!(state.is_scanned());
+        assert_eq!(state.recent[0].name, "keep.oreel");
+        assert_eq!(state.selected, Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_scan_of_missing_dir_settles_empty() {
+        let base = temp_fixture_dir("async-missing");
+        let mut state = WelcomeState::with_dir(base.join("does-not-exist"));
+        poll_until_scanned(&mut state);
+        assert!(state.is_scanned());
+        assert!(state.recent.is_empty());
+        assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blocking_scan_renders_loading_then_rows() {
+        let dir = temp_fixture_dir("async-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        state.begin_scan_with(move || {
+            let _ = release_rx.recv();
+            vec![recent("row.oreel", Some(at(10)))]
+        });
+
+        // While blocked: the render poll finds nothing, stays
+        // pending (loading placeholder, `LOADING_RECENT_TEXT`),
+        // and no action is produced.
+        assert_eq!(LOADING_RECENT_TEXT, "Loading recent projects…");
+        let ctx = egui::Context::default();
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert!(state.is_scan_pending() && !state.is_scanned());
+        assert!(state.recent.is_empty());
+
+        // Release: the next poll applies the row; rendering again
+        // shows it (still no clicks in this harness).
+        release_tx.send(()).expect("release fake scan");
+        poll_until_scanned(&mut state);
+        assert!(state.is_scanned());
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.selected, Some(0));
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(state.recent.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

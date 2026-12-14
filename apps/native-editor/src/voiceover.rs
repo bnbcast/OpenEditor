@@ -2183,6 +2183,161 @@ impl CaptureBackend for CpalCaptureBackend {
 }
 
 // ---------------------------------------------------------------------------
+// Backend probe helpers (T1208): presence/default-config check for the
+// app seam. These borrow the same cpal enumerators as
+// `CpalCaptureBackend` above (`cpal::available_hosts`, the default
+// host's `input_devices` / `default_input_device`, and
+// `default_input_config`) but never open a stream or record.
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the usable default audio input reported by
+/// [`probe_backend`]: the trimmed device name when the platform
+/// provides one (`None` = system default / unreadable name), plus
+/// the device's default-config sample rate (Hz) and channel count.
+/// Both numbers are `> 0` on every `Ok` probe (a zero value is
+/// reported as an `Err` instead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendProbe {
+    /// Trimmed input device name, or `None` for the system default
+    /// when the platform reports no usable name.
+    pub device_name: Option<String>,
+    /// Default-config sample rate in Hz.
+    pub sample_rate: u32,
+    /// Default-config channel count.
+    pub channels: u16,
+}
+
+/// Probe the default audio input: whether any host/device is usable
+/// and, if so, the default-config sample rate and channel count of
+/// the device a capture would open. Device selection mirrors the
+/// backend's start path ([`resolve_device_name`]): the system
+/// default input when there is one, otherwise the first enumerated
+/// input with a usable name.
+///
+/// This only enumerates devices and reads the default config -- it
+/// does not open a stream and does not record. It must never panic:
+/// every platform failure (no audio host, no input device, a failed
+/// enumeration or config read, a zero sample rate/channel count)
+/// comes back as a display-ready `Err(String)` instead.
+pub fn probe_backend() -> Result<BackendProbe, String> {
+    if cpal::available_hosts().is_empty() {
+        return Err("no audio host is available on this platform".to_string());
+    }
+    let host = cpal::default_host();
+    let default_device = host.default_input_device();
+    let default_name = default_device
+        .as_ref()
+        .and_then(|device| device.name().ok())
+        .and_then(|name| trimmed_nonempty(&name));
+    let mut devices: Vec<cpal::Device> = Vec::new();
+    let mut available_names: Vec<String> = Vec::new();
+    let mut enumeration_error: Option<String> = None;
+    match host.input_devices() {
+        Ok(iter) => {
+            for device in iter {
+                if let Ok(name) = device.name() {
+                    if let Some(trimmed) = trimmed_nonempty(&name) {
+                        available_names.push(trimmed);
+                        devices.push(device);
+                    }
+                }
+            }
+        }
+        Err(error) => enumeration_error = Some(error.to_string()),
+    }
+    let resolved = resolve_device_name(None, &available_names, default_name.as_deref());
+    let mut chosen: Option<cpal::Device> = None;
+    if let Some(wanted) = resolved.as_deref() {
+        if let Some(position) = available_names.iter().position(|name| name == wanted) {
+            chosen = Some(devices.remove(position));
+        }
+    }
+    let device = match chosen.or(default_device) {
+        Some(device) => device,
+        None => {
+            return Err(enumeration_error.unwrap_or_else(|| "No input device".to_string()))
+        }
+    };
+    let supported = device
+        .default_input_config()
+        .map_err(|error| error.to_string())?;
+    let config = supported.config();
+    let sample_rate = config.sample_rate.0;
+    let channels = config.channels;
+    if sample_rate == 0 || channels == 0 {
+        return Err(format!(
+            "audio device reported an invalid stream config ({sample_rate} Hz, {channels} channels)"
+        ));
+    }
+    Ok(BackendProbe {
+        device_name: device
+            .name()
+            .ok()
+            .and_then(|name| trimmed_nonempty(&name))
+            .or_else(|| resolved.clone()),
+        sample_rate,
+        channels,
+    })
+}
+
+/// Whether the audio backend looks wired: a usable input device is
+/// present ([`probe_backend`] succeeds). This is the value the app
+/// assigns to the panel's `backend_wired` flag once the real
+/// [`CpalCaptureBackend`] is held by the app, replacing a hard-coded
+/// `false`.
+///
+/// Device presence is **not** record success: the device may still
+/// be busy, denied, or fail mid-stream, so the caller must still
+/// surface capture errors from the backend itself (the typed
+/// [`VoiceoverError`] returned by the start/stop calls, and a
+/// polled stream error while capturing) instead of treating
+/// `backend_wired() == true` as "recording works".
+pub fn backend_wired() -> bool {
+    probe_backend().is_ok()
+}
+
+/// Human one-liner for the default input, for panel/status labels:
+/// `"Default input: <name> (<rate>kHz, <channels>ch)"` -- e.g.
+/// `"Default input: USB Mic (48kHz, 2ch)"`, or `"No input device"`
+/// exactly when [`probe_backend`] fails. A present-but-unnamed
+/// device falls back to [`DEFAULT_DEVICE_NAME`]; fractional-kHz
+/// rates keep their fraction (`44100` -> `"44.1kHz"`). Never panics.
+pub fn default_device_summary() -> String {
+    match probe_backend() {
+        Ok(probe) => summarize_backend_probe(&probe),
+        Err(_) => "No input device".to_string(),
+    }
+}
+
+/// Format a Hz sample rate as kHz with the exact fraction kept
+/// (`48000` -> `"48"`, `44100` -> `"44.1"`, `11025` -> `"11.025"`).
+fn format_sample_rate_khz(sample_rate: u32) -> String {
+    let whole = sample_rate / 1000;
+    let remainder = sample_rate % 1000;
+    if remainder == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{remainder:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+/// Pure formatting core of [`default_device_summary`], split out so
+/// the exact label shape is testable without audio hardware.
+fn summarize_backend_probe(probe: &BackendProbe) -> String {
+    let name = probe
+        .device_name
+        .as_deref()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_DEVICE_NAME);
+    format!(
+        "Default input: {name} ({}kHz, {}ch)",
+        format_sample_rate_khz(probe.sample_rate),
+        probe.channels
+    )
+}
+
+// ---------------------------------------------------------------------------
 // State + events + pure transitions
 // ---------------------------------------------------------------------------
 
@@ -5480,5 +5635,83 @@ mod tests {
         }
         backend.cancel();
         assert_eq!(backend.monitor_level(), 0.0);
+    }
+
+    // --- T1208: backend probe helpers -----------------------------------
+    // Host-dependent by nature (CI runners may have no microphone at
+    // all), so the hardware-touching test below asserts shape only --
+    // Ok carries a valid probe / Err carries a message -- mirroring the
+    // typed-outcome match in `cpal_backend_hardware_smoke_manual_only`
+    // above. The formatter test needs no hardware and is exact.
+
+    #[test]
+    fn backend_probe_summary_formatting_is_exact() {
+        let probe = BackendProbe {
+            device_name: Some("USB Mic".to_string()),
+            sample_rate: 48000,
+            channels: 2,
+        };
+        assert_eq!(
+            summarize_backend_probe(&probe),
+            "Default input: USB Mic (48kHz, 2ch)"
+        );
+        // Name is trimmed; fractional kHz rates keep their fraction.
+        assert_eq!(
+            summarize_backend_probe(&BackendProbe {
+                device_name: Some("  USB Mic  ".to_string()),
+                sample_rate: 44100,
+                channels: 1,
+            }),
+            "Default input: USB Mic (44.1kHz, 1ch)"
+        );
+        // Missing/blank names fall back to the default label.
+        for blank in [None, Some(String::new()), Some("   ".to_string())] {
+            assert_eq!(
+                summarize_backend_probe(&BackendProbe {
+                    device_name: blank,
+                    sample_rate: 8000,
+                    channels: 1,
+                }),
+                "Default input: Default microphone (8kHz, 1ch)"
+            );
+        }
+        assert_eq!(format_sample_rate_khz(48000), "48");
+        assert_eq!(format_sample_rate_khz(44100), "44.1");
+        assert_eq!(format_sample_rate_khz(11025), "11.025");
+        assert_eq!(format_sample_rate_khz(0), "0");
+    }
+
+    #[test]
+    fn backend_probe_helpers_never_panic_shape_only() {
+        // Shape-only, host-dependent: a runner with a mic yields the
+        // Ok arm, one without yields a display-ready Err; neither may
+        // panic and neither is asserted as "the" outcome. Each helper
+        // re-probes independently, so no cross-call consistency (e.g.
+        // `backend_wired()` vs the summary) is asserted either -- a
+        // device appearing/disappearing mid-test must not flake this.
+        match probe_backend() {
+            Ok(probe) => {
+                assert!(probe.sample_rate > 0, "Ok probe carries a real rate");
+                assert!(probe.channels > 0, "Ok probe carries real channels");
+                if let Some(name) = probe.device_name.as_deref() {
+                    assert!(!name.trim().is_empty(), "device name is usable");
+                    assert_eq!(name, name.trim(), "device name is trimmed");
+                }
+            }
+            Err(message) => {
+                assert!(!message.trim().is_empty(), "probe errors are usable");
+            }
+        }
+        let _wired = backend_wired();
+        let summary = default_device_summary();
+        assert!(!summary.trim().is_empty(), "summary is never blank");
+        assert!(
+            summary == "No input device" || summary.starts_with("Default input: "),
+            "unexpected summary shape: {summary:?}"
+        );
+        if let Some(rest) = summary.strip_prefix("Default input: ") {
+            assert!(rest.contains("kHz, "), "summary carries a rate: {summary:?}");
+            assert!(rest.ends_with("ch)"), "summary carries channels: {summary:?}");
+        }
     }
 }

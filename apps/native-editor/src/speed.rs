@@ -38,6 +38,12 @@
 //! callers holding a real ramp pass their keys and clip duration to
 //! [`paint_speed_curve`] directly.
 //!
+//! Export-side helpers (T1217) add [`atempo_decompose`] /
+//! [`atempo_filter_chain`] (splitting a requested rate into ffmpeg
+//! `atempo` factors within `0.5..=2.0`, rejecting rather than
+//! clamping invalid rates) and [`segment_boundaries`] (the sorted
+//! interior ramp-key times at which an export splits a clip).
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -722,8 +728,132 @@ pub fn paint_speed_curve(ui: &mut Ui, keys: &[SpeedKey], duration_sec: f64, size
     }
 }
 
-/// Playback speed settings for one clip.
+/// Smallest factor targeted for a single ffmpeg `atempo` instance
+/// by the export helpers below.
+pub const ATEMPO_MIN_FACTOR: f64 = 0.5;
+/// Largest factor targeted for a single ffmpeg `atempo` instance
+/// by the export helpers below.
+pub const ATEMPO_MAX_FACTOR: f64 = 2.0;
+
+/// Decompose a requested playback `rate` into ffmpeg `atempo`
+/// factors, each within `0.5..=2.0` ([`ATEMPO_MIN_FACTOR`] ..=
+/// [`ATEMPO_MAX_FACTOR`]), whose product is exactly `rate`
+/// (export side, T1217).
 ///
+/// Modern ffmpeg accepts `0.5..100.0` per `atempo` instance, but
+/// older builds accept only `0.5..2.0`; decomposing into the
+/// conservative range keeps the resulting filter chain valid on
+/// both. The decomposition is greedy, in this order:
+///
+/// * while the remainder is `> 2.0`, push `2.0` and divide the
+///   remainder by `2.0`;
+/// * while the remainder is `< 0.5`, push `0.5` and divide the
+///   remainder by `0.5`;
+/// * push the remainder, unless it is exactly `1.0`.
+///
+/// Omitting a `1.0` remainder changes no product, so the only
+/// empty result is for `rate == 1.0`: the empty product is `1.0`,
+/// and [`atempo_filter_chain`] maps that case to `anull`. The
+/// chunks commute, so their order cannot affect the audio tempo;
+/// it is fixed only for determinism (extracted `2.0`/`0.5` factors
+/// first, remainder last). E.g. `0.25 -> [0.5, 0.5]`,
+/// `4.0 -> [2.0, 2.0]`, `3.0 -> [2.0, 1.5]`, and
+/// `100.0 -> [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.5625]`.
+///
+/// Invalid rates are an `Err`, **never silently clamped**: a
+/// non-finite (`NaN`, `±inf`) or non-positive (`<= 0.0`, including
+/// `-0.0`) rate is rejected. This deliberately differs from the
+/// panel-facing [`clamp_rate`] (`0.1..=4.0`, non-finite -> `1.0`):
+/// export must reproduce the requested rate exactly or fail, so
+/// e.g. `100.0` (above the UI maximum) decomposes as-is and
+/// `0.05` (below the UI minimum) decomposes as-is, while `0.0` or
+/// `NaN` do not fall back. Callers who *want* the UI semantics —
+/// a sanitized [`SpeedState`] rate already has them — can pass
+/// `clamp_rate(rate)` explicitly.
+pub fn atempo_decompose(rate: f64) -> Result<Vec<f64>, String> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err(format!(
+            "atempo rate must be finite and positive, got {rate}"
+        ));
+    }
+    let mut factors = Vec::new();
+    let mut remaining = rate;
+    while remaining > ATEMPO_MAX_FACTOR {
+        factors.push(ATEMPO_MAX_FACTOR);
+        remaining /= ATEMPO_MAX_FACTOR;
+    }
+    while remaining < ATEMPO_MIN_FACTOR {
+        factors.push(ATEMPO_MIN_FACTOR);
+        remaining /= ATEMPO_MIN_FACTOR;
+    }
+    // The remainder is now within `0.5..=2.0` (the loops stop only
+    // there; at most one of them can run). A remainder of exactly
+    // `1.0` — reached only from `rate == 1.0`, since a divided
+    // remainder lands in `(1.0, 2.0]` or `[0.5, 1.0)` — is omitted,
+    // giving the empty decomposition of `1.0`.
+    if remaining != DEFAULT_RATE {
+        factors.push(remaining);
+    }
+    Ok(factors)
+}
+
+/// ffmpeg filter chain applying `rate` as audio tempo, via
+/// [`atempo_decompose`] (T1217): the decomposed factors joined as
+/// `"atempo=<factor>"` entries separated by commas, e.g.
+/// `"atempo=2.0,atempo=1.5"` for `3.0` and
+/// `"atempo=0.5,atempo=0.5"` for `0.25`. Factors are formatted
+/// with `{:?}` so integer-valued ones keep their decimal
+/// (`"2.0"`, not `"2"`). For `rate == 1.0` exactly — the empty
+/// decomposition — the bare passthrough `"anull"` is returned
+/// instead (callers embedding it in a labelled filtergraph add
+/// the `[0:a]…[a]` labels themselves).
+///
+/// Propagates [`atempo_decompose`]'s `Err` unchanged for a
+/// non-finite or non-positive rate; like the decomposition, the
+/// chain is never silently clamped to the UI range.
+pub fn atempo_filter_chain(rate: f64) -> Result<String, String> {
+    let factors = atempo_decompose(rate)?;
+    if factors.is_empty() {
+        return Ok("anull".to_string());
+    }
+    Ok(factors
+        .iter()
+        .map(|factor| format!("atempo={factor:?}"))
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// Sorted, unique interior ramp-key times at which an export
+/// splits a clip (T1217): the `time_sec`s of the sanitized keys
+/// (see [`sanitize_speed_keys`]) that lie strictly inside
+/// `(0, duration_sec)`.
+///
+/// Sanitizing drops keys with negative/non-finite times, sorts
+/// ascending, and dedupes exact duplicate times, so the result is
+/// sorted with no repeats; `-0.0` normalizes to `0.0` and is then
+/// excluded as the clip start. Keys at exactly `0.0` or
+/// `duration_sec`, and keys beyond the clip, are not boundaries —
+/// segments already start/end there. Together with the endpoints
+/// `0` and `duration_sec` (which this function does not return),
+/// the boundaries partition `[0, duration_sec]` into the spans an
+/// export renders separately. Rates do not affect the result
+/// beyond sanitizing (a key's time counts even if its rate needed
+/// clamping or fell back to `1.0`).
+///
+/// A non-finite or non-positive `duration_sec` yields an empty
+/// `Vec`: no finite interior exists to split at.
+pub fn segment_boundaries(keys: &[SpeedKey], duration_sec: f64) -> Vec<f64> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Vec::new();
+    }
+    sanitize_speed_keys(keys)
+        .into_iter()
+        .map(|key| key.time_sec)
+        .filter(|t| *t > 0.0 && *t < duration_sec)
+        .collect()
+}
+
+/// Playback speed settings for one clip.
 /// `rate` is expected to stay within `0.1..=4.0`; call [`Self::sanitize`]
 /// after any untrusted edit (the panel does this before and after its
 /// widgets run, and [`Self::effective_duration`] clamps on the fly
@@ -1692,11 +1822,11 @@ mod tests {
         }
         for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(
-                curve_points(&keys, 4.0, bad, 100.0, MAX_RATE).is_empty(),
+                curve_points(&keys, 4.0, bad as f32, 100.0, MAX_RATE).is_empty(),
                 "width {bad}"
             );
             assert!(
-                curve_points(&keys, 4.0, 200.0, bad, MAX_RATE).is_empty(),
+                curve_points(&keys, 4.0, 200.0, bad as f32, MAX_RATE).is_empty(),
                 "height {bad}"
             );
         }
@@ -1749,5 +1879,216 @@ mod tests {
                 assert_eq!(raw_state.rate, MAX_RATE, "panel sanitizes its state");
             });
         });
+    }
+
+    // --- export helpers: atempo decomposition / chain (T1217) ------------
+
+    #[test]
+    fn atempo_decompose_greedy_factors_have_exact_products() {
+        // Expected factor lists written out independently of the
+        // greedy loop (halve/double the remainder by hand).
+        let cases: &[(f64, &[f64])] = &[
+            (1.0, &[]),
+            (0.5, &[0.5]),
+            (2.0, &[2.0]),
+            (0.25, &[0.5, 0.5]),
+            (4.0, &[2.0, 2.0]),
+            (3.0, &[2.0, 1.5]),
+            (1.5, &[1.5]),
+            (0.75, &[0.75]),
+            (8.0, &[2.0, 2.0, 2.0]),
+            (0.125, &[0.5, 0.5, 0.5]),
+            (5.0, &[2.0, 2.0, 1.25]),
+            (0.4, &[0.5, 0.8]),
+            (0.1, &[0.5, 0.5, 0.5, 0.8]),
+            // 100 = 2^6 * 1.5625 and 99 = 2^6 * 1.546875.
+            (100.0, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.5625]),
+            (99.0, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.546875]),
+        ];
+        for &(rate, expected) in cases {
+            let factors = atempo_decompose(rate)
+                .unwrap_or_else(|err| panic!("rate {rate} must decompose: {err}"));
+            assert_eq!(factors, expected, "rate {rate}");
+            for factor in &factors {
+                assert!(
+                    (ATEMPO_MIN_FACTOR..=ATEMPO_MAX_FACTOR).contains(factor),
+                    "factor {factor} of rate {rate} within 0.5..=2.0"
+                );
+            }
+            // Exact product: the empty product is 1.0, and every
+            // case above is a binary-exact scaling of the rate.
+            let product = factors.iter().product::<f64>();
+            assert_eq!(product, rate, "exact product for rate {rate}");
+        }
+        // The empty decomposition is exactly the `1.0` case.
+        assert!(atempo_decompose(1.0).expect("1.0 decomposes").is_empty());
+        assert!(!atempo_decompose(2.0).expect("2.0 decomposes").is_empty());
+        assert!(!atempo_decompose(0.5).expect("0.5 decomposes").is_empty());
+    }
+
+    #[test]
+    fn atempo_decompose_arbitrary_rates_stay_in_range_and_multiply_back() {
+        for rate in [1e6, 1e-6, 123.456, 3.3, 0.3, 0.05, 7.77, 0.99, 2.5] {
+            let factors = atempo_decompose(rate).expect("positive finite rate decomposes");
+            assert!(
+                factors
+                    .iter()
+                    .all(|f| (ATEMPO_MIN_FACTOR..=ATEMPO_MAX_FACTOR).contains(f)),
+                "rate {rate}: {factors:?}"
+            );
+            let product = factors.iter().product::<f64>();
+            // Scaling by 2.0/0.5 is exact, so this is in fact
+            // exact; a tight relative tolerance keeps the intent
+            // (multiply back to the requested rate) without
+            // depending on repr specifics.
+            assert!(
+                (product - rate).abs() <= rate.abs() * 1e-12,
+                "rate {rate}: product {product} from {factors:?}"
+            );
+        }
+        // Bounds constants are the conservative per-instance range.
+        assert_eq!(ATEMPO_MIN_FACTOR, 0.5);
+        assert_eq!(ATEMPO_MAX_FACTOR, 2.0);
+    }
+
+    #[test]
+    fn atempo_decompose_rejects_non_finite_and_non_positive_without_clamping() {
+        for bad in [0.0, -0.0, -1.0, -100.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = atempo_decompose(bad).expect_err("invalid rate must be rejected");
+            assert!(
+                err.contains("finite") && err.contains("positive"),
+                "rate {bad}: error {err:?} documents the requirement"
+            );
+            assert!(
+                atempo_filter_chain(bad).is_err(),
+                "filter chain rejects rate {bad} too"
+            );
+        }
+        // No silent clamping to the UI range (clamp_rate would map
+        // 100 -> 4, 0.05 -> 0.1, NaN -> 1): export reproduces the
+        // requested rate exactly or fails above.
+        let big = atempo_decompose(100.0).expect("100 decomposes");
+        assert_eq!(big.iter().product::<f64>(), 100.0);
+        assert_ne!(big.iter().product::<f64>(), clamp_rate(100.0));
+        let small = atempo_decompose(0.05).expect("0.05 decomposes");
+        assert_eq!(small, vec![0.5, 0.5, 0.5, 0.5, 0.8]);
+        assert_eq!(small.iter().product::<f64>(), 0.05);
+        assert_ne!(small.iter().product::<f64>(), clamp_rate(0.05));
+    }
+
+    #[test]
+    fn atempo_filter_chain_formats_factors_and_anull_for_unity() {
+        assert_eq!(atempo_filter_chain(1.0), Ok("anull".to_string()));
+        assert_eq!(atempo_filter_chain(1.5), Ok("atempo=1.5".to_string()));
+        assert_eq!(atempo_filter_chain(2.0), Ok("atempo=2.0".to_string()));
+        assert_eq!(atempo_filter_chain(0.5), Ok("atempo=0.5".to_string()));
+        assert_eq!(
+            atempo_filter_chain(3.0),
+            Ok("atempo=2.0,atempo=1.5".to_string())
+        );
+        assert_eq!(
+            atempo_filter_chain(0.25),
+            Ok("atempo=0.5,atempo=0.5".to_string())
+        );
+        assert_eq!(
+            atempo_filter_chain(4.0),
+            Ok("atempo=2.0,atempo=2.0".to_string())
+        );
+        assert_eq!(
+            atempo_filter_chain(100.0),
+            Ok("atempo=2.0,atempo=2.0,atempo=2.0,atempo=2.0,atempo=2.0,atempo=2.0,atempo=1.5625".to_string())
+        );
+
+        // Round-trip: parsing each factor back multiplies to the
+        // requested rate; `anull` is the factor-free unity case.
+        for rate in [0.25, 0.75, 1.0, 1.5, 3.0, 4.0, 100.0] {
+            let chain = atempo_filter_chain(rate).expect("positive finite rate");
+            if rate == 1.0 {
+                assert_eq!(chain, "anull");
+                continue;
+            }
+            let mut product = 1.0;
+            for part in chain.split(',') {
+                let value: f64 = part
+                    .strip_prefix("atempo=")
+                    .expect("each entry is an atempo factor")
+                    .parse()
+                    .expect("factor parses as f64");
+                assert!(
+                    (ATEMPO_MIN_FACTOR..=ATEMPO_MAX_FACTOR).contains(&value),
+                    "rate {rate}: factor {value} in range"
+                );
+                product *= value;
+            }
+            assert_eq!(product, rate, "chain {chain:?} reproduces rate {rate}");
+        }
+    }
+
+    // --- export helpers: segment boundaries (T1217) -----------------------
+
+    #[test]
+    fn segment_boundaries_are_sorted_unique_and_strictly_interior() {
+        // Unsorted, duplicated, endpoint, out-of-clip and invalid
+        // keys all collapse to the strictly interior times.
+        let raw = [
+            sk(5.0, 2.0),
+            sk(0.0, 1.0),          // clip start: not a boundary
+            sk(10.0, 1.0),         // clip end: not a boundary
+            sk(2.5, 0.5),
+            sk(5.0, 3.0),          // duplicate time: kept once
+            sk(-1.0, 2.0),         // invalid time: dropped
+            sk(f64::NAN, 2.0),     // invalid time: dropped
+            sk(f64::INFINITY, 2.0),
+            sk(f64::NEG_INFINITY, 2.0),
+            sk(12.0, 2.0),         // beyond the clip: dropped
+            sk(-0.0, 4.0),         // normalizes to 0.0: not interior
+            sk(1.0, f64::NAN),     // rate falls back; time still counts
+            sk(7.5, 99.0),         // rate clamped on sanitize; time counts
+        ];
+        let got = segment_boundaries(&raw, 10.0);
+        assert_eq!(got, vec![1.0, 2.5, 5.0, 7.5]);
+        for pair in got.windows(2) {
+            assert!(pair[0] < pair[1], "strictly ascending and unique: {got:?}");
+        }
+        assert!(got.iter().all(|t| *t > 0.0 && *t < 10.0));
+
+        // Close-but-not-equal times are distinct boundaries.
+        assert_eq!(
+            segment_boundaries(&[sk(1.0, 1.0), sk(1.0 + 1e-12, 2.0)], 10.0),
+            vec![1.0, 1.0 + 1e-12]
+        );
+        // A key exactly at the duration is excluded; just inside counts.
+        assert_eq!(
+            segment_boundaries(&[sk(0.25, 1.0), sk(0.5, 1.0)], 0.5),
+            vec![0.25]
+        );
+    }
+
+    #[test]
+    fn segment_boundaries_empty_ramps_and_degenerate_durations() {
+        assert!(segment_boundaries(&[], 10.0).is_empty());
+        // Only endpoint keys: nothing to split at.
+        assert!(segment_boundaries(&[sk(0.0, 2.0), sk(10.0, 0.5)], 10.0).is_empty());
+        // All-invalid keys sanitize away.
+        assert!(segment_boundaries(
+            &[sk(-1.0, 1.0), sk(f64::NAN, 1.0)],
+            10.0
+        )
+        .is_empty());
+        // Non-finite or non-positive durations have no interior.
+        let keys = [sk(1.0, 1.0), sk(5.0, 2.0)];
+        for duration in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                segment_boundaries(&keys, duration).is_empty(),
+                "duration {duration}"
+            );
+        }
+        // Boundaries plus the implicit endpoints partition the clip.
+        let bounds = segment_boundaries(&[sk(3.0, 1.0), sk(1.0, 2.0)], 4.0);
+        assert_eq!(bounds, vec![1.0, 3.0]);
+        let mut spans = vec![0.0];
+        spans.extend(bounds.iter().copied());
+        spans.push(4.0);
+        assert_eq!(spans, vec![0.0, 1.0, 3.0, 4.0]);
     }
 }

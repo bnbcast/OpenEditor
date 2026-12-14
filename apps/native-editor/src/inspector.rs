@@ -1021,6 +1021,144 @@ impl Default for ClipPropsView {
     }
 }
 
+/// Sanitize one canvas-position component as in
+/// [`ClipPropsView::sanitize`] / [`ClipPropsView::apply_to_model_clip`]:
+/// finite values are kept verbatim (positions have no range clamp)
+/// and non-finite input falls back to `0.0`.
+fn sanitize_position_value(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Names of the model-backed view fields whose sanitized value differs
+/// from the corresponding [`model::Clip`] value (dirty detection for
+/// inspector sync-back, T1252; guards the T946 rebuild hazard).
+///
+/// Scope is exactly the fields [`ClipPropsView::apply_to_model_clip`]
+/// writes, in this deterministic order: `start_sec`, `duration_sec`,
+/// `position_x`, `position_y`, `scale_x_percent`, `scale_y_percent`,
+/// `rotation_degrees`, `opacity`, `volume`. View-only fields have no
+/// model value to compare against and are never reported: `name` /
+/// `kind` (media/track context), the legacy `scale_percent` mirror
+/// (ignored on write-back, derived from `scale_x_percent` by
+/// [`ClipPropsView::sanitize`]), `lock_aspect` / `lock_ratio`, `pan` /
+/// `muted`, `text_content` / `font_size` / `align` / `show_background`
+/// / `background_color`, and `stabilization`.
+///
+/// Both sides are sanitized with the same clamp helpers used by
+/// [`ClipPropsView::sanitize`], `from_model_clip*`, and
+/// `apply_to_model_clip`, then compared with exact `==` — there is
+/// deliberately no epsilon tolerance (matching the file's exact-value
+/// test conventions): a one-ulp difference counts as changed, while
+/// values that sanitize to the same thing (e.g. a NaN view position
+/// vs a model position of `0.0`, or an out-of-range view opacity of
+/// `2.0` vs a model effective opacity of `1.0`) do not. The model
+/// side mirrors the `from_model_clip*` derivation exactly (including
+/// the `f64 -> f32` casts), so a view freshly built by
+/// `from_model_clip*` always reports no changes. Opacity compares the
+/// *effective* rendered opacity
+/// (`transform.opacity * blend_opacity_factor(clip.blend_opacity)`),
+/// with `clip.blend_opacity` itself left out of the comparison just
+/// as `apply_to_model_clip` preserves it untouched.
+pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if clamp_start_sec(view.start_sec) != clamp_start_sec(clip.start_time) {
+        changed.push("start_sec");
+    }
+    if clamp_duration_sec(view.duration_sec) != clamp_duration_sec(clip.duration) {
+        changed.push("duration_sec");
+    }
+    if sanitize_position_value(view.position_x)
+        != sanitize_position_value(clip.transform.position.x as f32)
+    {
+        changed.push("position_x");
+    }
+    if sanitize_position_value(view.position_y)
+        != sanitize_position_value(clip.transform.position.y as f32)
+    {
+        changed.push("position_y");
+    }
+    if clamp_scale_percent(view.scale_x_percent)
+        != clamp_scale_percent((clip.transform.scale.x as f32) * 100.0)
+    {
+        changed.push("scale_x_percent");
+    }
+    if clamp_scale_percent(view.scale_y_percent)
+        != clamp_scale_percent((clip.transform.scale.y as f32) * 100.0)
+    {
+        changed.push("scale_y_percent");
+    }
+    if clamp_rotation_degrees(view.rotation_degrees)
+        != clamp_rotation_degrees(clip.transform.rotation as f32)
+    {
+        changed.push("rotation_degrees");
+    }
+    // Effective rendered opacity, as in `from_model_clip_with_context`.
+    let model_opacity = clamp_opacity(
+        (clip.transform.opacity * blend_opacity_factor(clip.blend_opacity)) as f32,
+    );
+    if clamp_opacity(view.opacity) != model_opacity {
+        changed.push("opacity");
+    }
+    if clamp_volume(view.volume) != clamp_volume(clip.volume as f32) {
+        changed.push("volume");
+    }
+    changed
+}
+
+/// Whether `view` holds model-backed edits that are not yet written
+/// to `clip` — i.e. [`changed_fields`] is non-empty. View-only edits
+/// (see [`changed_fields`]) do not count as unsynced changes.
+pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
+    !changed_fields(view, clip).is_empty()
+}
+
+/// Refresh `view`'s model-backed fields from `clip`, but only when
+/// the view has no unsynced changes (see [`has_unsynced_changes`]).
+///
+/// Inspector sync-back guard (T946): rebuilding the view from the
+/// model unconditionally would clobber edits the user just made in
+/// the inspector but has not applied yet. When the view is dirty
+/// this returns `false` and leaves `view` completely untouched.
+/// When it is clean this returns `true` and overwrites only the
+/// model-backed fields (the [`changed_fields`] set, plus the derived
+/// `scale_percent` mirror) with their freshly sanitized
+/// `from_model_clip*` values — which, by construction of the guard,
+/// are sanitized-equal to what the view already holds, so this
+/// canonicalizes raw-but-sanitized-equal values (e.g. an out-of-range
+/// or non-finite direct field write) rather than moving any value.
+/// Note the guard cannot distinguish a user edit from an external
+/// model change (both make view and clip differ), so it deliberately
+/// never overwrites a differing value either way; picking up
+/// external model changes would need baseline-snapshot tracking by
+/// the caller, beyond this helper. Context and view-only
+/// state (`name`, `kind`, `lock_aspect` / `lock_ratio`, `pan` /
+/// `muted`, text fields, `stabilization`) is preserved — a wholesale
+/// rebuild would silently lose it. This fn is model-to-view only:
+/// `clip` is never written; writing view edits back still goes
+/// through [`ClipPropsView::apply_to_model_clip`].
+pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> bool {
+    if has_unsynced_changes(view, clip) {
+        return false;
+    }
+    let fresh =
+        ClipPropsView::from_model_clip_with_context(clip, view.kind, view.name.clone());
+    view.start_sec = fresh.start_sec;
+    view.duration_sec = fresh.duration_sec;
+    view.position_x = fresh.position_x;
+    view.position_y = fresh.position_y;
+    view.scale_x_percent = fresh.scale_x_percent;
+    view.scale_y_percent = fresh.scale_y_percent;
+    view.scale_percent = fresh.scale_percent;
+    view.rotation_degrees = fresh.rotation_degrees;
+    view.opacity = fresh.opacity;
+    view.volume = fresh.volume;
+    true
+}
+
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
 /// pretty JSON.
 ///
@@ -2940,5 +3078,264 @@ mod tests {
         assert!(save_props_preset(&missing_parent, &view).is_err());
         // A missing file is an `Err`, not a default view.
         assert!(load_props_preset(&missing_parent).is_err());
+    }
+
+    // --- dirty detection / sync-back guard (changed_fields et al.) ---
+
+    #[test]
+    fn changed_fields_identical_view_has_no_changes() {
+        let clip = sample_model_clip();
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        // Name/kind context supplied by the caller is not compared
+        // against the model clip, so it cannot read as dirty either.
+        let contextual =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
+        assert_eq!(changed_fields(&contextual, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&contextual, &clip));
+    }
+
+    #[test]
+    fn changed_fields_detects_each_model_backed_field_flip() {
+        let clip = sample_model_clip(); // start 1, dur 4, pos 12.5/-7.25,
+                                        // scale 150/150, rot -30, eff. opacity 0.4, vol 0.6
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.start_sec = 2.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["start_sec"]);
+        assert!(has_unsynced_changes(&view, &clip));
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.duration_sec = 5.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["duration_sec"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.position_x = 13.5;
+        assert_eq!(changed_fields(&view, &clip), vec!["position_x"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.position_y = -6.25;
+        assert_eq!(changed_fields(&view, &clip), vec!["position_y"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.scale_x_percent = 160.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["scale_x_percent"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.scale_y_percent = 160.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["scale_y_percent"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.rotation_degrees = -29.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["rotation_degrees"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.opacity = 0.5;
+        assert_eq!(changed_fields(&view, &clip), vec!["opacity"]);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.volume = 0.7;
+        assert_eq!(changed_fields(&view, &clip), vec!["volume"]);
+
+        // Multiple flips report in deterministic field order,
+        // regardless of the order they were edited in.
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.volume = 0.7;
+        view.opacity = 0.5;
+        view.start_sec = 2.0;
+        assert_eq!(
+            changed_fields(&view, &clip),
+            vec!["start_sec", "opacity", "volume"]
+        );
+
+        // The comparison is symmetric: a model-side change (here the
+        // blend factor moving the effective opacity 0.4 -> 0.8) is
+        // detected against the unchanged view too.
+        let mut moved = sample_model_clip();
+        moved.blend_opacity = Some(100.0);
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(changed_fields(&view, &moved), vec!["opacity"]);
+    }
+
+    #[test]
+    fn changed_fields_ignores_view_only_fields_and_scale_mirror() {
+        let clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+
+        // Every view-only field flipped; none has a model counterpart.
+        view.name = "Renamed".to_string();
+        view.kind = ClipKind::Audio;
+        view.lock_aspect = true;
+        view.lock_ratio = 2.0;
+        view.pan = -0.5;
+        view.muted = true;
+        view.text_content = "hello".to_string();
+        view.font_size = 99.0;
+        view.align = "left".to_string();
+        view.show_background = true;
+        view.background_color = [1.0, 0.0, 0.0, 1.0];
+        view.stabilization.enabled = true;
+        view.stabilization.smoothness = 0.9;
+        // The legacy mirror is derived from scale_x_percent and
+        // ignored on write-back, so a stale direct write is not dirty.
+        view.scale_percent = 42.0;
+
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+    }
+
+    #[test]
+    fn changed_fields_sanitized_equal_values_are_not_changes() {
+        // NaN/infinite view values sanitize to the neutral fallbacks,
+        // matching a model clip already holding those values.
+        let mut clip = sample_model_clip();
+        clip.start_time = 0.0;
+        clip.transform.position = crate::model::Point { x: 0.0, y: 0.0 };
+        clip.transform.rotation = 0.0;
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.start_sec = f64::NAN;
+        view.position_x = f32::NAN;
+        view.position_y = f32::INFINITY;
+        view.rotation_degrees = f32::NAN;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Non-finite duration/scale/volume/opacity on the view vs the
+        // neutral model values (1 s, 100%, volume 1, opacity 1).
+        let mut clip = sample_model_clip();
+        clip.duration = DEFAULT_DURATION_SEC;
+        clip.transform.scale = crate::model::Point { x: 1.0, y: 1.0 };
+        clip.transform.opacity = 1.0;
+        clip.blend_opacity = None;
+        clip.volume = 1.0;
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.duration_sec = f64::NAN;
+        view.scale_x_percent = f32::NAN;
+        view.scale_y_percent = f32::INFINITY;
+        view.opacity = f32::INFINITY;
+        view.volume = f32::NAN;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Out-of-range view values saturate exactly onto model values
+        // already at (or sanitizing to) the same bound.
+        let mut clip = sample_model_clip();
+        clip.start_time = 0.0;
+        clip.duration = 0.0; // sanitizes to the 0.1 floor, like the view below
+        clip.transform.scale = crate::model::Point { x: 4.0, y: 0.05 };
+        clip.transform.rotation = MAX_ROTATION_DEGREES;
+        clip.transform.opacity = 1.0;
+        clip.blend_opacity = None;
+        clip.volume = 0.0;
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.start_sec = -5.0;
+        view.duration_sec = 0.0;
+        view.scale_x_percent = 999.0;
+        view.scale_y_percent = 0.0;
+        view.rotation_degrees = 270.0;
+        view.opacity = 2.0;
+        view.volume = -1.0;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        // Both sides sanitize: a model clip full of non-finite values
+        // reads as the neutral defaults a fresh view already holds.
+        let mut clip = sample_model_clip();
+        clip.start_time = f64::NAN;
+        clip.duration = f64::INFINITY;
+        clip.transform.position = crate::model::Point {
+            x: f64::NAN,
+            y: f64::INFINITY,
+        };
+        clip.transform.scale = crate::model::Point { x: f64::NAN, y: f64::NAN };
+        clip.transform.rotation = f64::INFINITY;
+        clip.transform.opacity = f64::NAN;
+        clip.blend_opacity = None;
+        clip.volume = f64::INFINITY;
+        let view = ClipPropsView::new(ClipKind::Video, "clip");
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+    }
+
+    #[test]
+    fn refreshed_from_model_blocks_dirty_view_without_touching_it() {
+        let clip = sample_model_clip();
+        let mut view =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
+        // View-only edits that a wholesale rebuild would clobber.
+        view.pan = -0.5;
+        view.muted = true;
+        view.text_content = "hello".to_string();
+        // A model-backed edit not yet applied to the clip.
+        view.volume = 0.9;
+        let before = view.clone();
+
+        assert!(has_unsynced_changes(&view, &clip));
+        assert!(!refreshed_from_model(&mut view, &clip));
+        assert_eq!(view, before);
+        assert_eq!(view.volume, 0.9);
+        assert_eq!(view.pan, -0.5);
+    }
+
+    #[test]
+    fn refreshed_from_model_canonicalizes_clean_view_and_preserves_view_only() {
+        // Model clip sitting exactly on the neutral/sanitized values.
+        let mut clip = sample_model_clip();
+        clip.start_time = 0.0;
+        clip.duration = DEFAULT_DURATION_SEC;
+        clip.transform.position = crate::model::Point { x: 0.0, y: 0.0 };
+        clip.transform.scale = crate::model::Point { x: 1.0, y: 1.0 };
+        clip.transform.rotation = 0.0;
+        clip.transform.opacity = 1.0;
+        clip.blend_opacity = None;
+        clip.volume = 1.0;
+
+        let mut view =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
+        view.pan = -0.5;
+        view.muted = true;
+        view.text_content = "hello".to_string();
+        view.lock_aspect = true;
+        view.lock_ratio = 2.0;
+        // Raw writes that sanitize to the model values (not dirty),
+        // plus a stale legacy scale mirror.
+        view.start_sec = -3.0;
+        view.duration_sec = f64::NAN;
+        view.position_x = f32::NAN;
+        view.scale_x_percent = f32::NAN;
+        view.scale_percent = 42.0;
+        view.rotation_degrees = f32::NAN;
+        view.opacity = 2.0;
+        view.volume = f32::INFINITY;
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        assert!(refreshed_from_model(&mut view, &clip));
+
+        // Model-backed fields canonicalized to the model values.
+        assert_eq!(view.start_sec, 0.0);
+        assert_eq!(view.duration_sec, DEFAULT_DURATION_SEC);
+        assert_eq!(view.position_x, 0.0);
+        assert_eq!(view.scale_x_percent, 100.0);
+        assert_eq!(view.scale_percent, 100.0);
+        assert_eq!(view.rotation_degrees, 0.0);
+        assert_eq!(view.opacity, 1.0);
+        assert_eq!(view.volume, 1.0);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Context / view-only state preserved, not rebuilt away.
+        assert_eq!(view.name, "take.wav");
+        assert_eq!(view.kind, ClipKind::Audio);
+        assert_eq!(view.pan, -0.5);
+        assert!(view.muted);
+        assert_eq!(view.text_content, "hello");
+        assert!(view.lock_aspect);
+        assert_eq!(view.lock_ratio, 2.0);
+
+        // A perfectly identical clean view also refreshes (true) and
+        // is left value-identical.
+        let clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        let before = view.clone();
+        assert!(refreshed_from_model(&mut view, &clip));
+        assert_eq!(view, before);
     }
 }

@@ -49,6 +49,15 @@ hound = "3"
 # compiled in. The "dx12" feature (wgpu 22.1.0 has no "gles" feature; its
 # GLES backend is always enabled on Windows/Linux) adds it to the build.
 wgpu = { version = "22.1.0", default-features = false, features = ["dx12"] }
+# Collaboration WebSocket (T922 P1, ci-logs/COLLAB-PROTOCOL-DESIGN.md
+# §11-12): blocking tungstenite sync API driven from one dedicated
+# worker thread per transport in collab.rs -- no tokio runtime. The
+# 0.21 line is pinned deliberately: the Message::Text(String) /
+# Binary(Vec<u8>) payloads and connect/accept surface used there are
+# the 0.21 shape (later 0.2x lines change Text to Utf8Bytes), and the
+# caret requirement "0.21" stays inside that line (<0.22). No TLS
+# features in P1, so ws:// only; wss:// via rustls is P2 (design §12).
+tungstenite = "0.21"
 editor-core = { path = "../editor-core" }
 
 [dev-dependencies]

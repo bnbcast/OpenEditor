@@ -39,6 +39,13 @@
 //! panel search text (see [`render_transitions_panel`] and
 //! [`TransitionsState::filtered_kinds`]).
 //!
+//! Multi-clip xfade chain (T1218, compositing P3):
+//! [`build_xfade_chain_filter`] joins `inputs` streams (`[0:v]`,
+//! `[1:v]`, …) with one [`XfadeStep`] per cut into a single
+//! `-filter_complex` fragment (`[x0]`, `[x1]`, … intermediates, `[v]`
+//! output), reusing the [`build_xfade_args`] mapping
+//! ([`xfade_transition_name`]) and rejecting unmapped kinds by name.
+//!
 //! Track persistence write-back (T986): [`apply_transitions_to_track`] /
 //! [`sync_track_transitions`] replace a `model::Track`'s `transitions`
 //! from a `&[CutTransition]` (clip ids taken from `track.clips` in
@@ -1071,6 +1078,142 @@ pub fn build_xfade_args(
         format_xfade_sec(clean.duration_sec),
         format_xfade_sec(offset_sec)
     )])
+}
+
+/// One step of a multi-clip `xfade` chain (T1218): the transition at one
+/// cut between two consecutive input streams.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XfadeStep {
+    /// Transition kind; must have a direct ffmpeg `xfade` equivalent
+    /// (see [`xfade_transition_name`]) or the chain builder rejects it.
+    pub kind: TransitionKind,
+    /// Transition duration in seconds. Finite values are clamped into
+    /// the kind's own `[min, max]` range via [`clamp_duration_for`]
+    /// (so an over-long duration lands on the kind's max); a non-finite
+    /// duration is rejected instead of silently defaulted — see
+    /// [`build_xfade_chain_filter`].
+    pub duration_sec: f64,
+    /// Cumulative timeline position, in seconds, at which this
+    /// transition starts within the concatenated stream. The caller
+    /// computes it (it depends on every preceding clip's duration less
+    /// the overlaps already taken); [`build_xfade_chain_filter`] only
+    /// validates that it is finite and `>= 0.0` and emits it verbatim.
+    pub offset_sec: f64,
+}
+
+/// Build a chained ffmpeg `xfade` filter fragment for `inputs`
+/// consecutive streams joined by `steps` (T1218, compositing P3), e.g.
+/// for two inputs `"[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]"`,
+/// and for three inputs
+/// `"[0:v][1:v]xfade=...[x0];[x0][2:v]xfade=...[v]"` — intermediate
+/// results are labelled `[x0]`, `[x1]`, … and the final output is `[v]`.
+/// Numbers are formatted with the same helper as [`build_xfade_args`]
+/// (the private `format_xfade_sec`: 6-decimal fixed, trailing zeros trimmed).
+///
+/// Pure: `steps` is only read. `steps[i]` joins stream `i` (or the
+/// `[x{i-1}]` chain result) to stream `i + 1`, so the caller owns the
+/// graph around the fragment: inputs must already be the `[i:v]`
+/// streams, padded/scaled to a common size/framerate, and `[v]` is the
+/// label to consume downstream.
+///
+/// Validation (every failure is an `Err` naming the offending step):
+///
+/// - `inputs < 2`, or `steps.len() != inputs - 1` — a chain needs
+///   exactly one step per cut;
+/// - a step whose kind has no direct `xfade` equivalent
+///   ([`xfade_transition_name`] is `None`, the 36 kinds outside
+///   [`XFADE_TRANSITIONS`]) — rejected by name (wire string and
+///   `Debug` variant), never coerced to a substitute transition: a
+///   silently different transition would also shift every later
+///   cumulative `offset_sec`;
+/// - a step whose `offset_sec` is negative or non-finite
+///   (`-0.0` is a valid zero and renders as `0`);
+/// - a step whose `duration_sec` is non-finite. Finite durations are
+///   sanitised with [`clamp_duration_for`] — clamped into the kind's
+///   own `[min, max]` range (e.g. 99s on `DipToWhite` becomes its
+///   1.5s max, 0s on `Crossfade` its 0.1s min) — and a clamped
+///   duration that is somehow still non-finite or `<= 0.0` is also an
+///   `Err` (defensive: unreachable while every per-kind minimum in
+///   [`TRANSITION_KIND_INFOS`] is positive). Non-finite is rejected
+///   rather than taking [`clamp_duration_for`]'s per-kind default
+///   because durations here are caller-computed timeline values (like
+///   `offset_sec`, which is likewise rejected): silently substituting
+///   a default would desynchronise the rest of the chain.
+pub fn build_xfade_chain_filter(inputs: usize, steps: &[XfadeStep]) -> Result<String, String> {
+    if inputs < 2 {
+        return Err(format!(
+            "xfade chain requires at least 2 inputs, got {inputs}"
+        ));
+    }
+    let expected_steps = inputs - 1;
+    if steps.len() != expected_steps {
+        return Err(format!(
+            "xfade chain requires {expected_steps} step(s) for {inputs} input(s) \
+             (steps.len() == inputs - 1), got {}",
+            steps.len()
+        ));
+    }
+
+    let mut out = String::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let transition = xfade_transition_name(step.kind).ok_or_else(|| {
+            format!(
+                "xfade chain step {idx}: unsupported transition kind {} ({:?}) \
+                 has no direct ffmpeg xfade equivalent",
+                step.kind.as_str(),
+                step.kind
+            )
+        })?;
+        if !step.offset_sec.is_finite() || step.offset_sec < 0.0 {
+            return Err(format!(
+                "xfade chain step {idx}: offset_sec must be finite and >= 0, \
+                 got {} for kind {} ({:?})",
+                step.offset_sec,
+                step.kind.as_str(),
+                step.kind
+            ));
+        }
+        if !step.duration_sec.is_finite() {
+            return Err(format!(
+                "xfade chain step {idx}: duration_sec must be finite, got {} \
+                 for kind {} ({:?})",
+                step.duration_sec,
+                step.kind.as_str(),
+                step.kind
+            ));
+        }
+        let duration_sec = clamp_duration_for(step.kind, step.duration_sec);
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return Err(format!(
+                "xfade chain step {idx}: duration_sec {} clamped to invalid \
+                 duration {duration_sec} for kind {} ({:?})",
+                step.duration_sec,
+                step.kind.as_str(),
+                step.kind
+            ));
+        }
+
+        if idx > 0 {
+            out.push(';');
+        }
+        let left_label = if idx == 0 {
+            "[0:v]".to_string()
+        } else {
+            format!("[x{}]", idx - 1)
+        };
+        let out_label = if idx + 1 == steps.len() {
+            "[v]".to_string()
+        } else {
+            format!("[x{idx}]")
+        };
+        out.push_str(&format!(
+            "{left_label}[{}:v]xfade=transition={transition}:duration={}:offset={}{out_label}",
+            idx + 1,
+            format_xfade_sec(duration_sec),
+            format_xfade_sec(step.offset_sec)
+        ));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2399,6 +2542,182 @@ mod tests {
         assert!(!arg.contains('[') && !arg.contains(']'), "{arg}");
         assert!(!arg.contains(|c: char| c.is_whitespace()), "{arg}");
         assert!(!arg.starts_with('-'), "{arg}");
+    }
+
+    // --- multi-clip xfade chain (T1218, compositing P3) ---------------------
+
+    #[test]
+    fn build_xfade_chain_filter_two_inputs_exact_string() {
+        let steps = [XfadeStep {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 1.0,
+            offset_sec: 4.5,
+        }];
+        assert_eq!(
+            build_xfade_chain_filter(2, &steps),
+            Ok("[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[v]".to_string())
+        );
+    }
+
+    #[test]
+    fn build_xfade_chain_filter_three_inputs_chain_labels() {
+        let steps = [
+            XfadeStep {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 1.0,
+                offset_sec: 4.5,
+            },
+            XfadeStep {
+                kind: TransitionKind::Wipe,
+                duration_sec: 0.75,
+                offset_sec: 9.25,
+            },
+        ];
+        assert_eq!(
+            build_xfade_chain_filter(3, &steps),
+            Ok(concat!(
+                "[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[x0];",
+                "[x0][2:v]xfade=transition=wipeleft:duration=0.75:offset=9.25[v]",
+            )
+            .to_string())
+        );
+
+        // A fourth input extends the same labelling: [x1] intermediate,
+        // only the last step lands on [v].
+        let steps4 = [
+            steps[0],
+            steps[1],
+            XfadeStep {
+                kind: TransitionKind::FilmDissolve,
+                duration_sec: 2.0,
+                offset_sec: 13.0,
+            },
+        ];
+        assert_eq!(
+            build_xfade_chain_filter(4, &steps4),
+            Ok(concat!(
+                "[0:v][1:v]xfade=transition=fade:duration=1:offset=4.5[x0];",
+                "[x0][2:v]xfade=transition=wipeleft:duration=0.75:offset=9.25[x1];",
+                "[x1][3:v]xfade=transition=dissolve:duration=2:offset=13[v]",
+            )
+            .to_string())
+        );
+    }
+
+    #[test]
+    fn build_xfade_chain_filter_unmapped_kind_err_names_kind() {
+        // Glitch has no direct xfade equivalent: rejected by name
+        // (wire string and Debug variant), never coerced to a substitute.
+        let steps = [XfadeStep {
+            kind: TransitionKind::Glitch,
+            duration_sec: 1.0,
+            offset_sec: 0.0,
+        }];
+        let err = build_xfade_chain_filter(2, &steps).expect_err("glitch is unmapped");
+        assert!(err.contains("glitch"), "{err}");
+        assert!(err.contains("Glitch"), "{err}");
+        assert!(err.contains(TransitionKind::Glitch.as_str()), "{err}");
+
+        // Same when the unmapped kind is a later step of a longer chain.
+        let steps3 = [
+            XfadeStep {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 1.0,
+                offset_sec: 4.5,
+            },
+            XfadeStep {
+                kind: TransitionKind::MorphCut,
+                duration_sec: 1.0,
+                offset_sec: 9.0,
+            },
+        ];
+        let err = build_xfade_chain_filter(3, &steps3).expect_err("morphCut is unmapped");
+        assert!(err.contains("morphCut"), "{err}");
+        assert!(err.contains("step 1"), "{err}");
+    }
+
+    #[test]
+    fn build_xfade_chain_filter_count_mismatch_err() {
+        let one = [XfadeStep {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 1.0,
+            offset_sec: 0.0,
+        }];
+        let two = [one[0], one[0]];
+
+        // Too few / too many steps for the input count.
+        assert!(build_xfade_chain_filter(3, &one).is_err());
+        assert!(build_xfade_chain_filter(2, &[]).is_err());
+        assert!(build_xfade_chain_filter(2, &two).is_err());
+        assert!(build_xfade_chain_filter(4, &two).is_err());
+
+        // Fewer than two inputs can never form a chain.
+        assert!(build_xfade_chain_filter(0, &[]).is_err());
+        assert!(build_xfade_chain_filter(1, &[]).is_err());
+        assert!(build_xfade_chain_filter(1, &one).is_err());
+
+        // The mismatch message reports both counts.
+        let err = build_xfade_chain_filter(3, &one).expect_err("count mismatch");
+        assert!(err.contains("3") && err.contains('1'), "{err}");
+    }
+
+    #[test]
+    fn build_xfade_chain_filter_clamps_duration_and_rejects_bad_numbers() {
+        // Finite durations clamp into the kind's own range via
+        // clamp_duration_for (T872): DipToWhite caps at its 1.5s max,
+        // Crossfade floors at its 0.1s min.
+        let steps = [XfadeStep {
+            kind: TransitionKind::DipToWhite,
+            duration_sec: 99.0,
+            offset_sec: 0.0,
+        }];
+        assert_eq!(
+            build_xfade_chain_filter(2, &steps),
+            Ok("[0:v][1:v]xfade=transition=fadewhite:duration=1.5:offset=0[v]".to_string())
+        );
+        let steps = [XfadeStep {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 0.0,
+            offset_sec: 1.0,
+        }];
+        assert_eq!(
+            build_xfade_chain_filter(2, &steps),
+            Ok("[0:v][1:v]xfade=transition=fade:duration=0.1:offset=1[v]".to_string())
+        );
+
+        // Negative / non-finite offsets are caller bugs: Err, not clamped.
+        for bad_offset in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let steps = [XfadeStep {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 1.0,
+                offset_sec: bad_offset,
+            }];
+            let err = build_xfade_chain_filter(2, &steps)
+                .expect_err(&format!("offset {bad_offset}"));
+            assert!(err.contains("offset_sec"), "{err}");
+        }
+        // -0.0 is a valid zero offset and renders as `0`.
+        let steps = [XfadeStep {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 1.0,
+            offset_sec: -0.0,
+        }];
+        assert_eq!(
+            build_xfade_chain_filter(2, &steps),
+            Ok("[0:v][1:v]xfade=transition=fade:duration=1:offset=0[v]".to_string())
+        );
+
+        // Non-finite durations are likewise rejected, not defaulted.
+        for bad_duration in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let steps = [XfadeStep {
+                kind: TransitionKind::Crossfade,
+                duration_sec: bad_duration,
+                offset_sec: 0.0,
+            }];
+            let err = build_xfade_chain_filter(2, &steps)
+                .expect_err(&format!("duration {bad_duration}"));
+            assert!(err.contains("duration_sec"), "{err}");
+        }
     }
 
     // --- clip-edge windows + progress + model read-back (T735)--------------

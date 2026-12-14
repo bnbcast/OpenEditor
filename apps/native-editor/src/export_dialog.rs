@@ -1325,7 +1325,7 @@ mod tests {
         assert!(err.contains("format"), "{err}");
         assert!(err.contains("mov"), "{err}");
 
-        // The one supported container is matched case-insensitively.
+        // Supported containers are matched case-insensitively.
         let settings = settings_from_json_value(&serde_json::json!({ "format": "MP4" }))
             .expect("mp4 (any case) must parse");
         assert_eq!(settings.format, ExportFormat::Mp4);
@@ -1464,6 +1464,23 @@ mod tests {
         assert_eq!(state.settings, settings);
         assert!(!state.started);
         assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn dialog_reset_keeps_settings_including_mkv_format() {
+        // The documented default format stays MP4...
+        let mut state = ExportDialogState::default();
+        assert_eq!(state.settings.format, ExportFormat::Mp4);
+        // ...but once MKV is selected, `reset()` (run state only, per
+        // its contract) does not clobber it back to MP4.
+        state.settings.format = ExportFormat::Mkv;
+        state.started = true;
+        state.finish(Ok("out.mkv".to_string()));
+        state.reset();
+        assert!(!state.started);
+        assert_eq!(state.progress, None);
+        assert_eq!(state.result, None);
+        assert_eq!(state.settings.format, ExportFormat::Mkv);
     }
 
     #[test]
@@ -1793,6 +1810,27 @@ mod tests {
         assert!(open, "rendering without a close click keeps the window open");
         assert!(!window_clicked);
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_preserves_mkv_format() {
+        // Regression guard for the removed `format = Mp4` forcing in
+        // `ui()`: rendering with a no-click headless pass must not
+        // rewrite a selected MKV format back to MP4.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        state.settings.format = ExportFormat::Mkv;
+        state.settings.output_path = PathBuf::from("render.mkv");
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!(state.settings.format, ExportFormat::Mkv);
     }
 
     #[test]

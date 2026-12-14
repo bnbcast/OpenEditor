@@ -26,6 +26,16 @@
 //!   and [`autosave_path_for`] (the canonical autosave sibling path;
 //!   `autosave.rs` owns only scheduling state and defines no path
 //!   convention, so this module is the single source for it).
+//! * Advisory single-instance project lock ([`lock_path_for`],
+//!   [`try_acquire_project_lock`], [`refresh_project_lock`],
+//!   [`release_project_lock`], [`read_project_lock`],
+//!   [`lock_is_stale`], over [`ProjectLockInfo`]): per
+//!   `PROJECT-LOCK-DESIGN.md` §§2–3, the lock file is the desktop
+//!   spelling `.<basename>.lock` beside the project, created
+//!   exclusively at open, kept fresh by caller-driven heartbeat
+//!   refreshes, and takeover-able once its heartbeat is over
+//!   [`PROJECT_LOCK_STALE_S`] old. It is a cooperating-instance
+//!   convention only, not an OS-level mandatory lock.
 //! * Non-mutating validation ([`validate_project_file`] /
 //!   [`validate_project_path`]) reporting structural problems as
 //!   errors and recoverable oddities as warnings in a
@@ -73,6 +83,7 @@
 //! source of truth there.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -80,6 +91,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model;
@@ -980,6 +992,327 @@ pub fn autosave_path_for(project_path: &Path) -> PathBuf {
     }
 }
 
+/// Seconds without a heartbeat before a project-lock holder is
+/// considered stale and its lock may be taken over (`PROJECT-LOCK-DESIGN.md`
+/// §3.1: heartbeat every 30 s, so this is 4 missed beats).
+pub const PROJECT_LOCK_STALE_S: i64 = 120;
+
+/// On-disk body and in-memory identity of a project-lock holder: who
+/// holds the lock beside a project file, since when, and when it last
+/// beat. Serialized as JSON with the field names below (the brief's
+/// 4-field shape plus `heartbeat_unix`); all fields are required for a
+/// lock body to parse (see [`read_project_lock`]).
+///
+/// Ownership checks ([`refresh_project_lock`] / [`release_project_lock`])
+/// key on the `(pid, started_at_unix)` pair only, so a refresh or
+/// release can never rewrite or delete a successor's lock: after a
+/// takeover the file names the successor's pair. `heartbeat_unix` is
+/// caller-maintained: acquire writes the supplied body as-is, and a
+/// heartbeat beat refreshes by passing a body whose `heartbeat_unix`
+/// is the beat time (identity fields unchanged).
+///
+/// `pid == 0` is reserved: real holders pass `std::process::id()`
+/// (non-zero), so a `HeldBy` carrying `pid == 0` from
+/// [`try_acquire_project_lock`] is the synthetic holder for a young but
+/// unreadable lock file (see there), never a real process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLockInfo {
+    /// Process id of the holding instance.
+    pub pid: u32,
+    /// Host name of the holding machine (display only; staleness here
+    /// is heartbeat-based, never host-based).
+    pub hostname: String,
+    /// Unix seconds when the holding process started (ownership key,
+    /// paired with `pid`).
+    pub started_at_unix: i64,
+    /// Holding app's version string (display/diagnostics only).
+    pub app_version: String,
+    /// Unix seconds of the holder's last heartbeat beat.
+    pub heartbeat_unix: i64,
+}
+
+/// Failure to acquire a project lock (see [`try_acquire_project_lock`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockAcquireError {
+    /// Another instance holds the lock. Carries the holder's info:
+    /// either parsed from the existing lock file (fresh heartbeat), or
+    /// a synthetic holder with `pid == 0`, empty
+    /// `hostname`/`app_version`, and
+    /// `started_at_unix == heartbeat_unix == <lock file mtime>` when
+    /// the existing lock file is young but unreadable/corrupt (a
+    /// writer may be mid-write; see [`try_acquire_project_lock`]).
+    HeldBy(ProjectLockInfo),
+    /// Filesystem (or serialization) failure, as a message. The lock
+    /// path's parent directory must already exist: there is no
+    /// permission to create it, so a missing parent is an `Io` here.
+    Io(String),
+}
+
+impl fmt::Display for LockAcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LockAcquireError::HeldBy(info) => write!(
+                f,
+                "project is locked by pid {} on {} (started {}, heartbeat {})",
+                info.pid, info.hostname, info.started_at_unix, info.heartbeat_unix
+            ),
+            LockAcquireError::Io(message) => write!(f, "project lock error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LockAcquireError {}
+
+/// Lock-file sibling path for `project_path`: `.<basename>.lock` in
+/// the same directory — `movie.oreel` -> `.movie.oreel.lock`,
+/// `w5.openreel.json` -> `.w5.openreel.json.lock`, extensionless
+/// `movie` -> `.movie.lock`, bare `movie.oreel` -> `.movie.oreel.lock`.
+///
+/// Spelling decision (design §2.1, option B — desktop parity): the
+/// leading dot plus the *full* basename (not `Path::file_stem`, so
+/// `movie.oreel` and `movie.json` never share a lock) matches Electron
+/// (`lockPathFor` in `apps/desktop/src/main/project-lock.ts`) and Tauri
+/// (`lock_path_for` in `apps/desktop-tauri/.../commands/fs.rs`), so
+/// instances of any shell conflict on the same physical file. Writing
+/// the brief-literal `movie.oreel.lock` instead would make native
+/// locks invisible to the other shells. Paths with no usable file
+/// name (empty, `..`, trailing root) fall back to the stem `project`
+/// (`.project.lock` beside the parent, mirroring
+/// [`autosave_path_for`]'s fallback), since this signature returns a
+/// plain `PathBuf` and cannot report "unresolvable".
+pub fn lock_path_for(project_path: &Path) -> PathBuf {
+    let mut file_name = OsString::from(".");
+    match project_path.file_name() {
+        Some(name) => file_name.push(name),
+        None => file_name.push("project"),
+    }
+    file_name.push(".lock");
+    if project_path.file_name().is_some() {
+        project_path.with_file_name(file_name)
+    } else {
+        match project_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+            _ => PathBuf::from(file_name),
+        }
+    }
+}
+
+/// Whether the holder described by `info` is stale at `now_unix`: its
+/// last heartbeat is more than [`PROJECT_LOCK_STALE_S`] seconds in the
+/// past (age `> 120`; exactly 120 s is still held). Pure and
+/// saturating: extreme timestamps never panic or wrap.
+///
+/// A heartbeat in the *future* is never stale — the age saturates to
+/// 0 (design §3.1: "stealing on future dates" is worse than waiting;
+/// a fast-clock holder's lock blocks takeover until real time passes
+/// its heartbeat + 120 s, §10.3 there). There is deliberately no
+/// "future by more than 300 s is stale" rule.
+pub fn lock_is_stale(info: &ProjectLockInfo, now_unix: i64) -> bool {
+    now_unix.saturating_sub(info.heartbeat_unix) > PROJECT_LOCK_STALE_S
+}
+
+/// Read and parse the lock file at `lock_path`. Returns `None` on any
+/// failure — missing file, unreadable, non-UTF8, invalid JSON, or JSON
+/// whose fields are missing/wrongly typed for [`ProjectLockInfo`].
+/// Never panics on I/O.
+pub fn read_project_lock(lock_path: &Path) -> Option<ProjectLockInfo> {
+    let text = fs::read_to_string(lock_path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Acquire the project lock for `project_path` exclusively for the
+/// holder described by `info`, returning the lock path written
+/// ([`lock_path_for`]). Advisory only: cooperating OpenReel instances
+/// honour it, other tools ignore it. This core spawns no heartbeat
+/// thread — the caller beats via [`refresh_project_lock`].
+///
+/// `now_unix` is injected (production: current Unix seconds) so
+/// staleness decisions are deterministically testable; it is compared
+/// against the *existing* holder's `heartbeat_unix` (and, for an
+/// unreadable existing lock, the lock file's mtime). `info` is
+/// written as-is, so callers should pass their current heartbeat.
+///
+/// Algorithm:
+///
+/// * `create_new` (O_EXCL) the lock file and write `info` as JSON in
+///   one write. Success -> `Ok(lock_path)`. A write failure removes
+///   the partial file we just created before reporting the error.
+/// * `AlreadyExists` -> read the existing lock:
+///   * readable and fresh ([`lock_is_stale`] false, future heartbeats
+///     included) -> `Err(HeldBy(existing))`, file untouched. This
+///     includes a re-entrant acquire with the same `info` (the core
+///     is stateless; beat with [`refresh_project_lock`] instead).
+///   * readable and stale -> remove it and retry the exclusive
+///     create exactly once. Losing that race to a third instance
+///     reports `HeldBy` the new holder (or `Io` contention when the
+///     new file is unreadable at that instant).
+///   * unreadable/corrupt ( [`read_project_lock`] is `None`): the
+///     file's mtime decides, per design §3.1's unreadable rule. Age
+///     `> [`PROJECT_LOCK_STALE_S`]` by mtime -> stale, same
+///     remove + retry-once takeover. Age `<= 120` (future mtimes
+///     included) -> `Err(HeldBy(synthetic))` with `pid == 0`, empty
+///     `hostname`/`app_version`, and `started_at_unix ==
+///     heartbeat_unix == mtime`; file untouched. This grace covers a
+///     holder caught mid-write (create or heartbeat truncate-rewrite).
+///     If the file instead vanished between the failed create and
+///     the read (holder released just then), the retry create
+///     proceeds. A lock path that exists but is not a regular file
+///     (e.g. a directory) is `Err(Io(..))`.
+/// * Any other I/O failure (missing/read-only parent directory,
+///   permission, ...) -> `Err(Io(message))`. The parent directory is
+///   *not* created.
+///
+/// Never panics on I/O or serialization failure.
+pub fn try_acquire_project_lock(
+    project_path: &Path,
+    info: &ProjectLockInfo,
+    now_unix: i64,
+) -> std::result::Result<PathBuf, LockAcquireError> {
+    let lock_path = lock_path_for(project_path);
+    let text =
+        serde_json::to_string(info).map_err(|err| LockAcquireError::Io(err.to_string()))?;
+    for attempt in 0..2 {
+        match create_new_lock_file(&lock_path, &text) {
+            Ok(()) => return Ok(lock_path),
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(LockAcquireError::Io(err.to_string()));
+            }
+            Err(_) => {}
+        }
+        if attempt == 1 {
+            // Lost the takeover retry to a racer: report whoever
+            // holds it now (or contention when unreadable right now).
+            return Err(match read_project_lock(&lock_path) {
+                Some(existing) => LockAcquireError::HeldBy(existing),
+                None => LockAcquireError::Io(format!(
+                    "project lock contention at {}",
+                    lock_path.display()
+                )),
+            });
+        }
+        match read_project_lock(&lock_path) {
+            Some(existing) if !lock_is_stale(&existing, now_unix) => {
+                return Err(LockAcquireError::HeldBy(existing));
+            }
+            Some(_) => {}
+            None => match fs::metadata(&lock_path) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(LockAcquireError::Io(format!(
+                        "project lock path is not a regular file: {}",
+                        lock_path.display()
+                    )));
+                }
+                Ok(metadata) => match metadata.modified() {
+                    Ok(modified) => {
+                        let mtime_unix = unix_secs_from_system_time(modified);
+                        if now_unix.saturating_sub(mtime_unix) <= PROJECT_LOCK_STALE_S {
+                            return Err(LockAcquireError::HeldBy(ProjectLockInfo {
+                                pid: 0,
+                                hostname: String::new(),
+                                started_at_unix: mtime_unix,
+                                app_version: String::new(),
+                                heartbeat_unix: mtime_unix,
+                            }));
+                        }
+                        // Older than the stale threshold: fall through
+                        // to the remove + retry below.
+                    }
+                    Err(err) => return Err(LockAcquireError::Io(err.to_string())),
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Vanished between create and read (just released):
+                    // fall through to the retry create below.
+                }
+                Err(err) => return Err(LockAcquireError::Io(err.to_string())),
+            },
+        }
+        // Stale holder (readable or unreadable-by-mtime) or vanished:
+        // remove and retry the exclusive create once (loop attempt 1).
+        if let Err(err) = fs::remove_file(&lock_path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(LockAcquireError::Io(err.to_string()));
+            }
+        }
+    }
+    Err(LockAcquireError::Io(format!(
+        "project lock contention at {}",
+        lock_path.display()
+    )))
+}
+
+/// Heartbeat-refresh the lock at `lock_path` with `info`: rewrite the
+/// file with `info` as JSON (callers pass their identity fields
+/// unchanged with a fresh `heartbeat_unix`) and return `true`.
+///
+/// Safety: the existing file is read first and rewritten only when
+/// its `(pid, started_at_unix)` pair equals `info`'s. On mismatch —
+/// a successor's lock after a takeover, a foreign pid/started, or a
+/// missing/corrupt file — returns `false` and leaves the file (or its
+/// absence) untouched, so a beaten-down holder stands down instead of
+/// fighting its successor. I/O and serialization failures also return
+/// `false`. The rewrite truncates-then-writes like the desktop
+/// heartbeat; concurrent acquirers tolerate the momentary empty file
+/// via the young-unreadable rule in [`try_acquire_project_lock`].
+pub fn refresh_project_lock(lock_path: &Path, info: &ProjectLockInfo) -> bool {
+    let existing = match read_project_lock(lock_path) {
+        Some(existing) => existing,
+        None => return false,
+    };
+    if existing.pid != info.pid || existing.started_at_unix != info.started_at_unix {
+        return false;
+    }
+    let text = match serde_json::to_string(info) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    fs::write(lock_path, text.as_bytes()).is_ok()
+}
+
+/// Release the lock at `lock_path`: delete the file and return `true`
+/// only when its `(pid, started_at_unix)` pair equals the supplied
+/// pair (the caller's own identity from acquire time).
+///
+/// On mismatch — a successor's lock after a takeover, a foreign
+/// file, or a missing/corrupt lock — returns `false` and deletes
+/// nothing, so quitting never removes another holder's lock. Any
+/// I/O failure on the delete itself also returns `false`.
+pub fn release_project_lock(lock_path: &Path, pid: u32, started_at_unix: i64) -> bool {
+    let existing = match read_project_lock(lock_path) {
+        Some(existing) => existing,
+        None => return false,
+    };
+    if existing.pid != pid || existing.started_at_unix != started_at_unix {
+        return false;
+    }
+    fs::remove_file(lock_path).is_ok()
+}
+
+/// Create `lock_path` exclusively (`create_new`) and write `text` in
+/// one write. On a write failure the just-created partial file is
+/// removed best-effort before the error is returned, so a failed
+/// acquire leaves no corrupt lock of our own behind.
+fn create_new_lock_file(lock_path: &Path, text: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)?;
+    if let Err(err) = file.write_all(text.as_bytes()) {
+        let _ = fs::remove_file(lock_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Unix seconds for `time` (negative before the epoch), saturating at
+/// the `i64` extremes instead of panicking.
+fn unix_secs_from_system_time(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(err) => i64::try_from(err.duration().as_secs())
+            .map_or(i64::MIN, |secs| secs.checked_neg().unwrap_or(i64::MIN)),
+    }
+}
+
 /// A minimal valid [`model::ProjectFile`] for a new project with the
 /// given welcome-screen `spec`: settings take `spec.width` /
 /// `spec.height` / `spec.fps` plus the usual 48 kHz stereo audio
@@ -1099,7 +1432,14 @@ static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A process-unique id like `"project-<pid>-<nanos>-<counter>"` (this
 /// crate has no uuid dependency; ids only need to be unique strings).
-fn fresh_id(prefix: &str) -> String {
+///
+/// `pub(crate)` so other crate modules mint ids through this single
+/// implementation instead of duplicating it — e.g. the markers
+/// integrator calls `crate::project_io::fresh_id("marker")` (T1203).
+/// Uniqueness rests on pid + wall-clock nanos + a process-wide atomic
+/// counter: unique within a process even within one clock tick, and
+/// across processes via the pid. Not cryptographic and not a secret.
+pub(crate) fn fresh_id(prefix: &str) -> String {
     let counter = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2374,4 +2714,5 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
+
+ 

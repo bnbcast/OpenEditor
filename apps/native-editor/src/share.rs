@@ -49,6 +49,22 @@
 //! history; [`ShareState::reset`] clears it along with everything
 //! else (back to the default state).
 //!
+//! Cloud upload worker (T1130, P0 per `SHARE-CLOUD-DESIGN.md` §5/§6):
+//! [`spawn_share_upload`] runs a std-only HTTP/1.1 `POST /shares`
+//! multipart upload (`file`, plus optional `expiresAt` in ms) on a
+//! named worker thread and reports through an mpsc channel;
+//! [`build_multipart_upload_body`] and
+//! [`parse_share_upload_response`] are its pure body/response halves.
+//! [`ShareState::generate_async`]/[`ShareState::poll_upload`] own that
+//! channel, and [`ShareState::store_server_link`] stores a server URL
+//! directly, bypassing the T784 role funnel in `set_link`. Only
+//! `http://` bases are supported (the P0 loopback deployment); an
+//! `https://` base yields the honest error
+//! "https share upload requires TLS backend" via the channel. The
+//! existing synchronous panel Generate button still uses the pure
+//! placeholder builders above -- wiring it to this worker is the
+//! integrator's step, not part of T1130.
+//!
 //! Reverse parsing (T886, pure; extended by T999): [`parse_share_link`]
 //! inverts [`build_share_link_with_role`] (and the T999 expiry
 //! variant) -- it splits a built (or legacy bare) link at its last
@@ -77,6 +93,11 @@
 //! ```
 
 use egui::{Button, Context, TextEdit, Ui, Window};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Base URL used by [`default_share_link`] / the panel's default
 /// Generate behaviour. [`build_share_link`] appends `/p/{id}` to it.
@@ -780,15 +801,700 @@ fn truncate_link_for_display(link: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Cloud share upload (T1130, P0 per SHARE-CLOUD-DESIGN.md)
+// ---------------------------------------------------------------------------
+
+/// Sanitized "sharing unavailable" message (design §6, mirroring the
+/// web `ShareUnavailableError` default in
+/// `apps/web/src/services/share-service.ts:18-26`): used for HTML
+/// fallbacks, unparseable/non-JSON bodies, malformed responses, and
+/// transport failures. Raw upstream/transport text is never surfaced
+/// (design §6).
+pub const SHARE_UNAVAILABLE_MESSAGE: &str =
+    "Sharing is not available on this deployment/server.";
+
+/// Sanitized expired message (design §6, mirroring the web 410 error
+/// `Error("This share link has expired")` in
+/// `apps/web/src/services/share-service.ts:51-53`).
+pub const SHARE_EXPIRED_MESSAGE: &str = "This share link has expired";
+
+/// Human-readable form of the server's `invalid_expiry` 400 (design
+/// §3.1/§5.1: a past/over-TTL `expiresAt` is rejected with
+/// `400 {error:'invalid_expiry'}` -- a server change the design
+/// proposes; today's server ignores the field and answers 24h).
+pub const SHARE_INVALID_EXPIRY_MESSAGE: &str = "Invalid expiry (invalid_expiry)";
+
+/// Honest error for `https://` upload bases (prompt/T1130): this
+/// worker is std-only HTTP/1.1 and has no TLS backend (cf. the T923
+/// `https requires TLS backend` note cited in design §4.1).
+pub const SHARE_HTTPS_REQUIRES_TLS_MESSAGE: &str =
+    "https share upload requires TLS backend";
+
+/// One cloud share upload (T1130): which cloud base to POST to, which
+/// local file to upload as the multipart `file` part, and how long
+/// the share should live.
+///
+/// Deviation from the design's field naming, documented: the wire
+/// field is `expiresAt` (milliseconds since the Unix epoch, design
+/// §3.1/§5.1), while this struct carries `expires_hours` (a duration,
+/// per the T1130 brief). The worker converts it at send time to
+/// `expiresAt = now_ms + expires_hours * 3_600_000` and omits the
+/// field entirely when `None` (server default: 24h, design §3.1/S4).
+/// There is deliberately no token field: P0 loopback is keyless
+/// (design §4.2.4) and the separate cloud token is P1 (§4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareUploadRequest {
+    /// Cloud base URL, `http://host[:port][/path-prefix]` (P0
+    /// default in the design: `http://localhost:8787`, §4.2.4). The
+    /// upload path is `{path-prefix}/shares` (design §5.1
+    /// `POST {cloudBase}/shares`). `https://` bases are rejected via
+    /// the result channel (see [`SHARE_HTTPS_REQUIRES_TLS_MESSAGE`]).
+    pub base_url: String,
+    /// Local file whose bytes are sent as the multipart `file` part
+    /// (design §2: rendered media, not project JSON). Its leaf name
+    /// becomes the part's `filename`.
+    pub file_path: PathBuf,
+    /// Requested lifetime in hours, converted to the wire
+    /// `expiresAt` (ms epoch) by the worker; `None` omits the field
+    /// (server 24h default). `Some(0)` sends `expiresAt = now`,
+    /// which a design-conformant server rejects as `invalid_expiry`.
+    pub expires_hours: Option<u64>,
+}
+
+/// MIME type for an upload filename, mirroring the cloud server's
+/// media map (`apps/cloud/src/shared-file.ts:1-6`): the server
+/// derives the stored extension/type from the part's MIME, and
+/// anything outside the map becomes `.bin`/`application/octet-stream`
+/// server-side. Extension matching is case-insensitive; `webm` maps
+/// to `video/webm` (the map also lists `audio/webm`, which an
+/// extension alone cannot distinguish -- P0 payloads are rendered
+/// video, design §2).
+fn share_upload_mime_for_file_name(file_name: &str) -> &'static str {
+    let leaf = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file_name)
+        .to_ascii_lowercase();
+    let extension = leaf.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    match extension {
+        "webm" => "video/webm",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Filename for the multipart `file` part: the leaf name (text after
+/// the last `/` or `\`), with `"`, CR, and LF replaced by `_` so the
+/// header cannot be broken or split, trimmed; an empty result falls
+/// back to `"file.bin"`. The server re-sanitizes the name itself
+/// (`shared-file.ts:9-16`); this is only header safety.
+fn sanitize_upload_file_name(file_name: &str) -> String {
+    let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c == '"' || c == '\r' || c == '\n' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "file.bin".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Build the exact `multipart/form-data` body for `POST /shares`
+/// (design §5.1): one required `file` part -- the field name
+/// `"file"` is the server's (`apps/cloud/src/index.ts:202-207`; a
+/// missing/string `file` is `400 {error:'No file provided'}`) --
+/// closed by the final boundary. Pure: no expiry field (see
+/// [`build_multipart_upload_body_with_expiry`]).
+///
+/// Byte layout (boundary is caller-supplied and assumed free of
+/// CR/LF/`"` and of occurring inside `file_bytes`):
+/// `--{boundary}\r\n`, the `Content-Disposition` header
+/// (`name="file"`, sanitized `filename`), a `Content-Type` header
+/// inferred from the filename extension, a blank line, the raw file
+/// bytes, `\r\n`, then `--{boundary}--\r\n`.
+pub fn build_multipart_upload_body(
+    file_bytes: &[u8],
+    file_name: &str,
+    boundary: &str,
+) -> Vec<u8> {
+    build_multipart_upload_body_with_expiry(file_bytes, file_name, boundary, None)
+}
+
+/// [`build_multipart_upload_body`] plus the optional `expiresAt`
+/// part (design §3.1/§5.1, field name exactly `"expiresAt"`, value
+/// in milliseconds since the Unix epoch): when `expires_at_ms` is
+/// `Some`, a second text part follows the `file` part; when `None`
+/// the result is byte-identical to [`build_multipart_upload_body`]
+/// (absent field -> server 24h default).
+pub fn build_multipart_upload_body_with_expiry(
+    file_bytes: &[u8],
+    file_name: &str,
+    boundary: &str,
+    expires_at_ms: Option<i64>,
+) -> Vec<u8> {
+    let safe_name = sanitize_upload_file_name(file_name);
+    let mime = share_upload_mime_for_file_name(file_name);
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(file_bytes);
+    out.extend_from_slice(b"\r\n");
+    if let Some(expires_at_ms) = expires_at_ms {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"expiresAt\"\r\n\r\n{expires_at_ms}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// Parse one JSON string at the start of `input` (which must begin
+/// with `"` after optional leading whitespace has been consumed by
+/// the caller): handles the standard escapes (`\"`, `\\`, `\/`,
+/// `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` including surrogate pairs).
+/// `None` on any malformed input (unterminated, bad escape, raw
+/// control character). Std-only helper for
+/// [`extract_json_string_field`]; it validates escapes but is not a
+/// general JSON parser.
+fn parse_json_string_at(input: &str) -> Option<String> {
+    let mut chars = input.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some((_, c)) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?.1;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut code: u32 = 0;
+                        for _ in 0..4 {
+                            code = code * 16 + chars.next()?.1.to_digit(16)?;
+                        }
+                        if (0xD800..0xDC00).contains(&code) {
+                            // High surrogate: consume a following
+                            // `\uDC00`-`\uDFFF` escape if present.
+                            let mut peek = chars.clone();
+                            let combined = (|| -> Option<char> {
+                                if peek.next()?.1 != '\\' {
+                                    return None;
+                                }
+                                if peek.next()?.1 != 'u' {
+                                    return None;
+                                }
+                                let mut low: u32 = 0;
+                                for _ in 0..4 {
+                                    low = low * 16 + peek.next()?.1.to_digit(16)?;
+                                }
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return None;
+                                }
+                                char::from_u32(
+                                    0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00),
+                                )
+                            })();
+                            match combined {
+                                Some(ch) => {
+                                    chars = peek;
+                                    out.push(ch);
+                                }
+                                None => out.push('\u{FFFD}'),
+                            }
+                        } else {
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// String value of the first `"key"` field in a JSON object body
+/// (std-only extraction, no JSON dependency): finds `"key"`, a
+/// following `:`, and a JSON string (see [`parse_json_string_at`]).
+/// Non-string values and absent keys yield `None`; a later duplicate
+/// string field is still considered. Keys are matched exactly
+/// (case-sensitive), like the server's `shareId`/`shareUrl`/
+/// `expiresAt`/`error` (design §5.1).
+fn extract_json_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(rel) = body[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        let rest = body[after_key..].trim_start();
+        if let Some(value) = rest.strip_prefix(':') {
+            if let Some(parsed) = parse_json_string_at(value.trim_start()) {
+                return Some(parsed);
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+/// Classify a `POST /shares` response (T1130), mirroring the web
+/// share-service taxonomy (design §6, adapted from GET-info to the
+/// upload POST): on success returns the share URL string; on failure
+/// a sanitized taxonomy message (never raw body text, except a 400's
+/// allowlisted server `{error}` string per design §6).
+///
+/// Order (web parity, `apps/web/src/services/share-service.ts`):
+/// 1. `410` -> [`SHARE_EXPIRED_MESSAGE`] (web:51-53), whatever the
+///    body -- checked first, even for HTML.
+/// 2. HTML body (first non-whitespace byte `<`: a static host's SPA
+///    fallback is the `index.html` page, not JSON) ->
+///    [`SHARE_UNAVAILABLE_MESSAGE`] (web:58-60), any status. The
+///    signature carries no `Content-Type`, so the body is sniffed.
+/// 3. `400` -> the server `{error}` string verbatim when it is a
+///    non-empty JSON string (design §6 "Rejected"; the in-tree
+///    messages `No file provided`/`invalid_expiry`-class are safe),
+///    except `invalid_expiry` (design §3.1), which maps to
+///    [`SHARE_INVALID_EXPIRY_MESSAGE`]. A 400 without a usable
+///    `{error}` -> unavailable.
+/// 4. Any other non-2xx -> unavailable (web:80-82 `!response.ok`).
+///    Deviation, documented: the GET-info JSON-404 "no such share"
+///    branch (web:71-78) has no upload analogue, so a POST 404 is
+///    also unavailable here.
+/// 5. 2xx carrying a non-empty `{error}` string -> unavailable
+///    (web:84-87, 2xx-with-error-body).
+/// 6. 2xx success: the first non-empty string among `shareUrl`,
+///    `url`, `shareId`, `id` -- the design keys are
+///    `shareId`/`shareUrl` (design §5.1, `201 {shareId, shareUrl,
+///    expiresAt}`); `url`/`id` are documented fallbacks only. A
+///    `shareId`-only body therefore yields the bare id (the caller
+///    composes the landing URL; see the deviation note on
+///    [`ShareUploadRequest`]/module docs -- this pure function has
+///    no base URL to compose with, and design §1.1 warns the
+///    server's hard-coded `shareUrl` host must not be trusted for
+///    non-localhost deployments).
+/// Anything else (non-JSON, empty, no usable field) -> unavailable.
+pub fn parse_share_upload_response(status: u16, body: &str) -> Result<String, String> {
+    if status == 410 {
+        return Err(SHARE_EXPIRED_MESSAGE.to_string());
+    }
+    if body.trim_start().starts_with('<') {
+        return Err(SHARE_UNAVAILABLE_MESSAGE.to_string());
+    }
+    if status == 400 {
+        if let Some(error) = extract_json_string_field(body, "error") {
+            let error = error.trim();
+            if !error.is_empty() {
+                if error == "invalid_expiry" {
+                    return Err(SHARE_INVALID_EXPIRY_MESSAGE.to_string());
+                }
+                return Err(error.to_string());
+            }
+        }
+        return Err(SHARE_UNAVAILABLE_MESSAGE.to_string());
+    }
+    if !(200..300).contains(&status) {
+        return Err(SHARE_UNAVAILABLE_MESSAGE.to_string());
+    }
+    if extract_json_string_field(body, "error")
+        .is_some_and(|error| !error.trim().is_empty())
+    {
+        return Err(SHARE_UNAVAILABLE_MESSAGE.to_string());
+    }
+    for key in ["shareUrl", "url", "shareId", "id"] {
+        if let Some(value) = extract_json_string_field(body, key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Ok(value.to_string());
+            }
+        }
+    }
+    Err(SHARE_UNAVAILABLE_MESSAGE.to_string())
+}
+
+/// `now_ms + hours` in milliseconds (the `expiresAt` wire value,
+/// design §3.1), `None` on overflow.
+fn expires_at_ms_after_hours(now_ms: i64, expires_hours: u64) -> Option<i64> {
+    const MS_PER_HOUR: u64 = 3_600_000;
+    let delta_ms = i64::try_from(expires_hours.checked_mul(MS_PER_HOUR)?).ok()?;
+    now_ms.checked_add(delta_ms)
+}
+
+/// Current Unix time in milliseconds, `None` before the epoch / on
+/// clock failure / beyond `i64` milliseconds.
+fn current_unix_ms() -> Option<i64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(elapsed.as_millis()).ok()
+}
+
+/// Whether `needle` occurs in `haystack` (boundary collision check).
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Worker-side multipart boundary: pid + current time + nonce,
+/// bumped until it does not occur in the file bytes (std-only -- no
+/// randomness source; collision-freedom is verified, not assumed).
+fn make_share_upload_boundary(file_bytes: &[u8]) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut nonce: u64 = 0;
+    loop {
+        let candidate = format!(
+            "openreel-share-{}-{nanos}-{nonce}",
+            std::process::id()
+        );
+        if !bytes_contain(file_bytes, candidate.as_bytes()) || nonce > 1_000 {
+            return candidate;
+        }
+        nonce += 1;
+    }
+}
+
+/// A parsed `http://` upload base (see `parse_share_upload_base`).
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedShareUploadBase {
+    /// Host for connecting (IPv6 brackets stripped).
+    host: String,
+    /// Port (80 when the base carries none).
+    port: u16,
+    /// Authority verbatim, for the `Host` header.
+    authority: String,
+    /// Request path: `{path-prefix}/shares` (design §5.1).
+    path: String,
+}
+
+/// Parse an `http://host[:port][/prefix]` base (T1130: the
+/// `http://host[:port]` prefix only, path prefix joined to the
+/// design endpoint `/shares`). `https://` yields
+/// [`SHARE_HTTPS_REQUIRES_TLS_MESSAGE`]; any other/missing scheme,
+/// empty host, userinfo (`@`), a bad port, or a bare multi-colon
+/// authority yields an "invalid share upload base_url" error.
+/// Query/fragment parts of the base are dropped (they cannot be
+/// part of the upload path). Never panics on odd input.
+fn parse_share_upload_base(base_url: &str) -> Result<ParsedShareUploadBase, String> {
+    let base = base_url.trim();
+    if base.is_empty() {
+        return Err("invalid share upload base_url: empty".to_string());
+    }
+    if base
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return Err(SHARE_HTTPS_REQUIRES_TLS_MESSAGE.to_string());
+    }
+    if !base
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return Err(format!(
+            "invalid share upload base_url (http:// required): {base}"
+        ));
+    }
+    let rest = &base["http://".len()..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let raw_path = &rest[authority_end..];
+    let raw_path = &raw_path[..raw_path
+        .find(['?', '#'])
+        .unwrap_or(raw_path.len())];
+    if authority.is_empty() {
+        return Err("invalid share upload base_url: empty host".to_string());
+    }
+    if authority.contains('@') {
+        return Err(
+            "invalid share upload base_url: userinfo is not supported".to_string(),
+        );
+    }
+    let parse_port = |text: &str| -> Result<u16, String> {
+        text.parse::<u16>().map_err(|_| {
+            format!("invalid share upload base_url: bad port {text:?}")
+        })
+    };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']').ok_or_else(|| {
+            "invalid share upload base_url: unterminated IPv6 host".to_string()
+        })?;
+        let host = &bracketed[..close];
+        if host.is_empty() {
+            return Err("invalid share upload base_url: empty host".to_string());
+        }
+        let after = &bracketed[close + 1..];
+        if after.is_empty() {
+            (host.to_string(), 80)
+        } else if let Some(port_text) = after.strip_prefix(':') {
+            (host.to_string(), parse_port(port_text)?)
+        } else {
+            return Err(format!(
+                "invalid share upload base_url: bad authority {authority:?}"
+            ));
+        }
+    } else if authority.matches(':').count() > 1 {
+        return Err(format!(
+            "invalid share upload base_url: bad authority {authority:?}"
+        ));
+    } else if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err("invalid share upload base_url: empty host".to_string());
+        }
+        (host.to_string(), parse_port(port_text)?)
+    } else {
+        (authority.to_string(), 80)
+    };
+    let prefix = raw_path.trim_end_matches('/');
+    let path = if prefix.is_empty() {
+        "/shares".to_string()
+    } else {
+        format!("{prefix}/shares")
+    };
+    Ok(ParsedShareUploadBase {
+        host,
+        port,
+        authority: authority.to_string(),
+        path,
+    })
+}
+
+/// Value of header `name` (case-insensitive) in a response head, as
+/// trimmed text.
+fn response_header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Index of the `\r\n\r\n` header terminator in `raw`.
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Read one HTTP/1.1 response from `stream`: status line plus body,
+/// delimited by `Content-Length` when present, else by EOF (every
+/// request here sends `Connection: close`). A `chunked`
+/// `Transfer-Encoding` is an error by design (documented
+/// limitation: no chunked decoder in this std-only worker; P0
+/// loopback servers answer with `Content-Length`). Malformed heads,
+/// early EOF, and I/O errors (including the read timeout) all map
+/// to [`SHARE_UNAVAILABLE_MESSAGE`] (design §6: transport failures
+/// are `Unavailable`).
+fn read_share_upload_response(stream: &mut TcpStream) -> Result<(u16, String), String> {
+    let unavailable = || SHARE_UNAVAILABLE_MESSAGE.to_string();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some(header_end) = find_header_end(&raw) {
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            if response_header_value(&head, "transfer-encoding")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+            {
+                return Err(
+                    "chunked transfer encoding not supported for share upload"
+                        .to_string(),
+                );
+            }
+            if let Some(len) = response_header_value(&head, "content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                if raw.len() >= header_end.saturating_add(4).saturating_add(len) {
+                    break;
+                }
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    let header_end = find_header_end(&raw).ok_or_else(unavailable)?;
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let content_length = response_header_value(&head, "content-length")
+        .and_then(|value| value.parse::<usize>().ok());
+    let status_line = head.lines().next().ok_or_else(unavailable)?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    let body_start = header_end + 4;
+    if let Some(len) = content_length {
+        if raw.len() < body_start.saturating_add(len) {
+            return Err(unavailable());
+        }
+    }
+    let body_end = match content_length {
+        Some(len) => body_start + len,
+        None => raw.len(),
+    };
+    let body = String::from_utf8_lossy(&raw[body_start..body_end]).into_owned();
+    Ok((status, body))
+}
+
+/// The blocking half of [`spawn_share_upload`] (worker thread only):
+/// read the file, build the multipart body (with the converted
+/// `expiresAt` when requested), POST it over plain HTTP/1.1 with
+/// `Connection: close`, and classify the response with
+/// [`parse_share_upload_response`]. Every failure is an `Err(String)`
+/// -- transport failures collapse to the sanitized unavailable
+/// message (design §6); local failures (bad base, unreadable file,
+/// expiry overflow) carry their own message. Never panics on
+/// network/file error paths.
+fn perform_share_upload(req: &ShareUploadRequest) -> Result<String, String> {
+    let parsed = parse_share_upload_base(&req.base_url)?;
+    let file_bytes = std::fs::read(&req.file_path).map_err(|error| {
+        format!(
+            "failed to read upload file {}: {error}",
+            req.file_path.display()
+        )
+    })?;
+    let expires_at_ms = match req.expires_hours {
+        Some(hours) => Some(
+            current_unix_ms()
+                .and_then(|now| expires_at_ms_after_hours(now, hours))
+                .ok_or_else(|| SHARE_INVALID_EXPIRY_MESSAGE.to_string())?,
+        ),
+        None => None,
+    };
+    let file_name = req
+        .file_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let boundary = make_share_upload_boundary(&file_bytes);
+    let body = build_multipart_upload_body_with_expiry(
+        &file_bytes,
+        &file_name,
+        &boundary,
+        expires_at_ms,
+    );
+    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .map_err(|_| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        parsed.path,
+        parsed.authority,
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| stream.flush())
+        .map_err(|_| SHARE_UNAVAILABLE_MESSAGE.to_string())?;
+    // Half-close so a Content-Length-less peer still terminates our
+    // read at EOF promptly; the request is already fully sent.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let (status, response_body) = read_share_upload_response(&mut stream)?;
+    parse_share_upload_response(status, &response_body)
+}
+
+/// Spawn the async share-upload worker (T1130): a thread named
+/// `"openreel-share-upload"` performs [`perform_share_upload`] and
+/// sends its `Result` (the server-issued share URL/id, or a
+/// sanitized taxonomy message) exactly once on the returned channel.
+/// `https://` bases are not dialled: the worker sends
+/// [`SHARE_HTTPS_REQUIRES_TLS_MESSAGE`] (this worker is std-only
+/// HTTP/1.1; a TLS backend is the T923 `ureq`+rustls follow-up, design
+/// §4/§7). The worker never panics on expected failure paths: file,
+/// parse, transport, protocol, and thread-spawn failures all reach
+/// the caller as `Err(String)` on the channel.
+pub fn spawn_share_upload(
+    req: ShareUploadRequest,
+) -> (
+    mpsc::Receiver<Result<String, String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let tx_fallback = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("openreel-share-upload".to_owned())
+        .spawn(move || {
+            let result = perform_share_upload(&req);
+            let _ = tx.send(result);
+        });
+    match spawned {
+        Ok(handle) => (rx, handle),
+        Err(error) => {
+            let _ = tx_fallback.send(Err(format!(
+                "failed to start share upload worker: {error}"
+            )));
+            // A handle is part of the signature even on this
+            // (practically unreachable) path; the error above is
+            // already queued for the receiver.
+            (rx, std::thread::spawn(|| {}))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Panel state + UI
 // ---------------------------------------------------------------------------
 
 /// State for the share panel: the last generated link, if any, whether
 /// it has been copied to the clipboard since, the project id it was
 /// generated for, its access [`role`](Self::role), its optional
-/// expiry ([`expires_at_unix`](Self::expires_at_unix), T784), and its
-/// recent-links history ([`history`](Self::history), T1077).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// expiry ([`expires_at_unix`](Self::expires_at_unix), T784), its
+/// recent-links history ([`history`](Self::history), T1077), and its
+/// cloud-upload state ([`last_error`](Self::last_error) /
+/// [`upload_rx`](Self::upload_rx), T1130).
+///
+/// `Clone`/`PartialEq` are manual (T1130): an mpsc receiver cannot be
+/// cloned or compared, so a clone starts with no upload in flight and
+/// equality ignores `upload_rx` (the in-flight channel is transport
+/// plumbing, not logical panel state; every other field, including
+/// `last_error`, is compared). `Default` still yields the idle state
+/// (no receiver, no error), which is what `app.rs` constructs.
+#[derive(Debug, Default)]
 pub struct ShareState {
     /// The generated share link (`None` until Generate is clicked).
     pub link: Option<String>,
@@ -841,7 +1547,57 @@ pub struct ShareState {
     /// default. (This state has no serde derive, so the field needs
     /// no `#[serde(default)]` compat attribute.)
     pub history: Vec<ShareHistoryEntry>,
+    /// Last cloud-upload failure (T1130), sanitized per design §6
+    /// (a taxonomy message or, for a 400, the server's allowlisted
+    /// `{error}` string): set by [`Self::poll_upload`] when the
+    /// worker reports `Err`, cleared when a new upload starts, when
+    /// one succeeds, by [`Self::store_server_link`], and by
+    /// [`Self::reset`]. `None` by default and after any success.
+    /// (There was no pre-existing error field on this state, so this
+    /// is the field `poll_upload` reports through.)
+    pub last_error: Option<String>,
+    /// Receiver of the in-flight cloud upload (T1130): `Some` while
+    /// [`Self::generate_async`] has a worker running (its detached
+    /// `JoinHandle` is dropped -- the channel is the completion
+    /// signal), drained by [`Self::poll_upload`], dropped by
+    /// [`Self::reset`]. `None` when idle. Excluded from `Clone` (a
+    /// clone starts idle) and from `PartialEq` (see the type docs).
+    pub upload_rx: Option<mpsc::Receiver<Result<String, String>>>,
 }
+
+impl Clone for ShareState {
+    /// Clone every logical field; `upload_rx` clones as `None` (a
+    /// receiver cannot be cloned, and a cloned panel must not steal
+    /// the original's pending result).
+    fn clone(&self) -> Self {
+        Self {
+            link: self.link.clone(),
+            copied: self.copied,
+            role: self.role,
+            expires_at_unix: self.expires_at_unix,
+            generated_for_project_id: self.generated_for_project_id.clone(),
+            history: self.history.clone(),
+            last_error: self.last_error.clone(),
+            upload_rx: None,
+        }
+    }
+}
+
+impl PartialEq for ShareState {
+    /// Logical-state equality: every field except `upload_rx` (see
+    /// the type docs).
+    fn eq(&self, other: &Self) -> bool {
+        self.link == other.link
+            && self.copied == other.copied
+            && self.role == other.role
+            && self.expires_at_unix == other.expires_at_unix
+            && self.generated_for_project_id == other.generated_for_project_id
+            && self.history == other.history
+            && self.last_error == other.last_error
+    }
+}
+
+impl Eq for ShareState {}
 
 impl ShareState {
     /// A fresh state: no link generated, nothing copied.
@@ -1065,6 +1821,121 @@ impl ShareState {
         self.link.as_deref().unwrap_or_default()
     }
 
+    /// Store a server-issued share URL directly (T1130): sets
+    /// [`Self::link`] and clears [`Self::copied`]/[`Self::last_error`]
+    /// *without* the `set_link` funnel, so no `?role=editor` is
+    /// appended even when [`Self::role`] is Editor -- the role funnel
+    /// would insert the parameter before the `#` of a hash-routed
+    /// server URL (`…/#/share/{id}`), silently losing it, and media
+    /// shares are viewer-only server-side anyway (design §3.2/§5.2).
+    /// [`Self::generated_for_project_id`] is set to `None` (the URL
+    /// carries no project: the T1130 request/channel carry no project
+    /// id), so the panel's stale-project auto-clear does not apply to
+    /// a link stored here -- the same hand-assigned caveat as writing
+    /// [`Self::link`] directly (documented deviation from design
+    /// §5.2, whose `store_server_link` also takes a project id; see
+    /// [`Self::store_server_link_for`]).
+    pub fn store_server_link(&mut self, url: &str) {
+        self.link = Some(url.to_owned());
+        self.generated_for_project_id = None;
+        self.copied = false;
+        self.last_error = None;
+    }
+
+    /// [`Self::store_server_link`] with provenance (T1130, the
+    /// design §5.2 shape): additionally records `project_id` in
+    /// [`Self::generated_for_project_id`] (so the panel auto-clears
+    /// the link on a project switch, design §8/S9) and adopts
+    /// `expires_at_unix` verbatim as the server's expiry in seconds
+    /// (design §3.1: the authoritative expiry is the server's, not
+    /// the locally picked one). Role bypass is identical to
+    /// [`Self::store_server_link`].
+    pub fn store_server_link_for(
+        &mut self,
+        url: &str,
+        project_id: &str,
+        expires_at_unix: Option<i64>,
+    ) {
+        self.link = Some(url.to_owned());
+        self.generated_for_project_id = Some(project_id.to_owned());
+        self.expires_at_unix = expires_at_unix;
+        self.copied = false;
+        self.last_error = None;
+    }
+
+    /// Whether a cloud upload started by [`Self::generate_async`] is
+    /// still in flight (its result has not been drained by
+    /// [`Self::poll_upload`] yet).
+    pub fn is_upload_pending(&self) -> bool {
+        self.upload_rx.is_some()
+    }
+
+    /// Start a cloud upload on the worker thread (T1130, design
+    /// §5.2's async path): spawns [`spawn_share_upload`], stores the
+    /// receiver in [`Self::upload_rx`], detaches the worker (the
+    /// channel is the completion signal), clears
+    /// [`Self::last_error`], and returns `true`. Returns `false`
+    /// without spawning when an upload is already pending (the
+    /// panel's pending state disables Generate, design §6). Even an
+    /// `https://` request returns `true`: its rejection arrives via
+    /// [`Self::poll_upload`] as [`Self::last_error`].
+    pub fn generate_async(&mut self, req: ShareUploadRequest) -> bool {
+        if self.upload_rx.is_some() {
+            return false;
+        }
+        self.last_error = None;
+        let (rx, handle) = spawn_share_upload(req);
+        self.upload_rx = Some(rx);
+        drop(handle);
+        true
+    }
+
+    /// Drain a finished cloud upload (T1130), non-blocking: calls
+    /// `try_recv` on [`Self::upload_rx`].
+    ///
+    /// * Still running (or no upload ever started): `None`, state
+    ///   unchanged.
+    /// * Worker sent `Ok(url)`: the receiver is taken,
+    ///   [`Self::store_server_link`] stores `url` verbatim (role
+    ///   funnel bypassed; provenance `None` -- see that method), and
+    ///   `Some(url)` is returned.
+    /// * Worker sent `Err(msg)`: the receiver is taken,
+    ///   [`Self::last_error`] is set to `msg`, an expired-share
+    ///   error additionally clears the stored link (design §6
+    ///   "Expired"), and `None` is returned. Other errors leave any
+    ///   existing link untouched.
+    /// * Worker gone without sending (disconnected): treated as
+    ///   [`SHARE_UNAVAILABLE_MESSAGE`], as above.
+    pub fn poll_upload(&mut self) -> Option<String> {
+        let received = {
+            let rx = self.upload_rx.as_ref()?;
+            rx.try_recv()
+        };
+        match received {
+            Ok(Ok(url)) => {
+                self.upload_rx = None;
+                self.store_server_link(&url);
+                Some(url)
+            }
+            Ok(Err(error)) => {
+                self.upload_rx = None;
+                if error == SHARE_EXPIRED_MESSAGE {
+                    self.link = None;
+                    self.copied = false;
+                    self.generated_for_project_id = None;
+                }
+                self.last_error = Some(error);
+                None
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.upload_rx = None;
+                self.last_error = Some(SHARE_UNAVAILABLE_MESSAGE.to_string());
+                None
+            }
+        }
+    }
+
     /// The stored link with this state's expiry encoded (T999):
     /// `exp={t}` appended (via `append_expiry_query`) to
     /// [`Self::link`] when [`Self::expires_at_unix`] is `Some`,
@@ -1147,6 +2018,12 @@ impl ShareState {
         self.expires_at_unix = None;
         self.generated_for_project_id = None;
         self.history.clear();
+        // T1130: forget any in-flight upload (dropping the receiver;
+        // the detached worker's send then simply goes nowhere) and
+        // any stored upload error, so reset keeps its
+        // returns-to-`default()` guarantee.
+        self.last_error = None;
+        self.upload_rx = None;
     }
 
     /// Draw the share panel with the default placeholder link builder.
@@ -1721,6 +2598,8 @@ mod tests {
             expires_at_unix: None,
             generated_for_project_id: Some("old-project".to_string()),
             history: Vec::new(),
+            last_error: None,
+            upload_rx: None,
         };
 
         let stored = state.generate_with("proj-1", &|id: &str| {
@@ -1838,6 +2717,8 @@ mod tests {
             expires_at_unix: None,
             generated_for_project_id: Some("abc".to_string()),
             history: Vec::new(),
+            last_error: None,
+            upload_rx: None,
         };
         state.reset();
         assert_eq!(state, ShareState::default());
@@ -3179,4 +4060,711 @@ mod tests {
         assert!(open, "rendering without a close click keeps the window open");
         assert_eq!(state, ShareState::default());
     }
-}
+
+    // -- cloud upload (T1130, design SHARE-CLOUD-DESIGN P0) -------------------
+
+    fn temp_upload_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // The leaf `name` comes last so the extension stays the
+        // final extension (the worker derives filename MIME from it).
+        let path = std::env::temp_dir().join(format!(
+            "openreel-share-test-{}-{nanos}-{name}",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("write temp upload file");
+        path
+    }
+
+    /// One-shot loopback test server: accepts one connection, reads
+    /// the request head + `Content-Length` body, reports
+    /// `(head, body)` on the returned channel, then replies with the
+    /// canned raw `response`. Returns `(port, join_handle, observed_rx)`.
+    fn spawn_loopback_server(
+        response: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<()>, mpsc::Receiver<(String, Vec<u8>)>) {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("loopback addr").port();
+        let (obs_tx, obs_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept one upload");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("server read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("server write timeout");
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = find_header_end(&raw) {
+                    break pos;
+                }
+                let n = stream.read(&mut buf).expect("server reads head");
+                assert!(n > 0, "client closed before sending head");
+                raw.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_length: usize = response_header_value(&head, "content-length")
+                .expect("client sends content-length")
+                .parse()
+                .expect("content-length parses");
+            let mut body = raw[header_end + 4..].to_vec();
+            while body.len() < content_length {
+                let want = (content_length - body.len()).min(buf.len());
+                let n = stream.read(&mut buf[..want]).expect("server reads body");
+                assert!(n > 0, "client closed mid-body");
+                body.extend_from_slice(&buf[..n]);
+            }
+            body.truncate(content_length);
+            let _ = obs_tx.send((head, body));
+            stream.write_all(&response).expect("server writes response");
+            let _ = stream.flush();
+        });
+        (port, handle, obs_rx)
+    }
+
+    /// Full loopback round-trip through [`spawn_share_upload`]:
+    /// returns the worker result plus the observed request head/body.
+    fn loopback_exchange<F>(
+        make_req: F,
+        response: Vec<u8>,
+    ) -> (Result<String, String>, String, Vec<u8>)
+    where
+        F: FnOnce(u16) -> ShareUploadRequest,
+    {
+        let (port, server, obs_rx) = spawn_loopback_server(response);
+        let (rx, handle) = spawn_share_upload(make_req(port));
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("upload worker result within timeout");
+        handle.join().expect("upload worker thread panicked");
+        let (head, body) = obs_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server observed the request");
+        server.join().expect("loopback server thread panicked");
+        (result, head, body)
+    }
+
+    fn boundary_from_head(head: &str) -> String {
+        head.lines()
+            .find_map(|line| line.split("boundary=").nth(1))
+            .expect("head carries a boundary")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn multipart_body_exact_bytes_for_fixed_boundary() {
+        let body = build_multipart_upload_body(b"abc", "video.mp4", "BOUNDARY");
+        let expected: &[u8] = b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"video.mp4\"\r\nContent-Type: video/mp4\r\n\r\nabc\r\n--BOUNDARY--\r\n";
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn multipart_body_preserves_binary_bytes_and_infers_mime() {
+        // Binary payload (NUL/0xFF/CR/LF) passes through verbatim
+        // between the blank line and the closing boundary CRLF.
+        let payload: &[u8] = &[0, 255, 10, 13, b'A'];
+        let body = build_multipart_upload_body(payload, "clip.bin", "B");
+        let prefix: &[u8] = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+        let suffix: &[u8] = b"\r\n--B--\r\n";
+        assert!(body.starts_with(prefix), "prefix: {:?}", body);
+        assert!(body.ends_with(suffix), "suffix: {:?}", body);
+        assert_eq!(
+            &body[prefix.len()..body.len() - suffix.len()],
+            payload,
+            "file bytes must be verbatim"
+        );
+
+        // MIME inference mirrors the server map (shared-file.ts):
+        // extension match is case-insensitive, unknown -> octet-stream.
+        for (name, mime) in [
+            ("movie.MP4", "video/mp4"),
+            ("clip.webm", "video/webm"),
+            ("a.mov", "video/quicktime"),
+            ("a.mp3", "audio/mpeg"),
+            ("a.m4a", "audio/mp4"),
+            ("a.wav", "audio/wav"),
+            ("a.ogg", "audio/ogg"),
+            ("a.jpg", "image/jpeg"),
+            ("a.jpeg", "image/jpeg"),
+            ("a.png", "image/png"),
+            ("a.webp", "image/webp"),
+            ("a.bin", "application/octet-stream"),
+            ("noext", "application/octet-stream"),
+            ("archive.tar.gz", "application/octet-stream"),
+        ] {
+            let text =
+                String::from_utf8_lossy(&build_multipart_upload_body(b"x", name, "B"))
+                    .into_owned();
+            assert!(
+                text.contains(&format!("Content-Type: {mime}\r\n")),
+                "{name} must map to {mime}: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_body_sanitizes_filename_and_adds_expiry_part() {
+        // Leaf only, quote/CR/LF neutralized so the header cannot break.
+        let text = String::from_utf8_lossy(&build_multipart_upload_body(
+            b"x",
+            "dir\\evil\"name\r\n.mp4",
+            "B",
+        ))
+        .into_owned();
+        assert!(
+            text.contains("filename=\"evil_name__.mp4\""),
+            "sanitized filename: {text:?}"
+        );
+        let text = String::from_utf8_lossy(&build_multipart_upload_body(b"x", "  ", "B"))
+            .into_owned();
+        assert!(text.contains("filename=\"file.bin\""), "fallback name: {text:?}");
+
+        // With-expiry exact bytes: expiresAt (ms) part after file.
+        let body = build_multipart_upload_body_with_expiry(
+            b"abc",
+            "video.mp4",
+            "BOUNDARY",
+            Some(1_700_000_000_000),
+        );
+        let expected: &[u8] = b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"video.mp4\"\r\nContent-Type: video/mp4\r\n\r\nabc\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"expiresAt\"\r\n\r\n1700000000000\r\n--BOUNDARY--\r\n";
+        assert_eq!(body, expected);
+        // None is byte-identical to the three-argument builder.
+        assert_eq!(
+            build_multipart_upload_body_with_expiry(b"abc", "video.mp4", "BOUNDARY", None),
+            build_multipart_upload_body(b"abc", "video.mp4", "BOUNDARY")
+        );
+    }
+
+    #[test]
+    fn parse_share_upload_response_success_id_and_url_shapes() {
+        // Design §5.1 shapes: 201 {shareId, shareUrl, expiresAt} --
+        // shareUrl wins over shareId (documented priority).
+        assert_eq!(
+            parse_share_upload_response(
+                201,
+                r#"{"shareId":"uuid-1","shareUrl":"https://openreel-3pq.pages.dev/#/share/uuid-1","expiresAt":1700000000000}"#
+            ),
+            Ok("https://openreel-3pq.pages.dev/#/share/uuid-1".to_string())
+        );
+        // shareId-only shape yields the bare id (documented).
+        assert_eq!(
+            parse_share_upload_response(201, r#"{"shareId":"uuid-2","expiresAt":1}"#),
+            Ok("uuid-2".to_string())
+        );
+        // Documented generic fallbacks url/id.
+        assert_eq!(
+            parse_share_upload_response(200, r#"{"url":"https://x.test/s/1"}"#),
+            Ok("https://x.test/s/1".to_string())
+        );
+        assert_eq!(
+            parse_share_upload_response(200, r#"{"id":"abc-3"}"#),
+            Ok("abc-3".to_string())
+        );
+        // Empty shareUrl is skipped for the next usable field.
+        assert_eq!(
+            parse_share_upload_response(200, r#"{"shareUrl":"","shareId":"uuid-9"}"#),
+            Ok("uuid-9".to_string())
+        );
+        // ShareUrl beats the generic url fallback too.
+        assert_eq!(
+            parse_share_upload_response(
+                200,
+                r#"{"url":"https://wrong.test/","shareUrl":"https://right.test/#/share/u"}"#
+            ),
+            Ok("https://right.test/#/share/u".to_string())
+        );
+        // JSON escapes are decoded (\/, \", \uXXXX).
+        assert_eq!(
+            parse_share_upload_response(
+                200,
+                r#"{"shareUrl":"https:\/\/example.test\/a\"b"}"#
+            ),
+            Ok("https://example.test/a\"b".to_string())
+        );
+        assert_eq!(
+            parse_share_upload_response(200, r#"{"shareId":"caf\u00e9"}"#),
+            Ok("café".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_share_upload_response_error_taxonomy() {
+        // 410 -> expired (web exact), whatever the body, checked first.
+        for body in [
+            r#"{"error":"Share link has expired"}"#,
+            "<html>gone</html>",
+            "",
+        ] {
+            assert_eq!(
+                parse_share_upload_response(410, body),
+                Err(SHARE_EXPIRED_MESSAGE.to_string()),
+                "410 body={body:?}"
+            );
+        }
+        // 400 invalid_expiry (design §3.1) -> human taxonomy message.
+        assert_eq!(
+            parse_share_upload_response(400, r#"{"error":"invalid_expiry"}"#),
+            Err(SHARE_INVALID_EXPIRY_MESSAGE.to_string())
+        );
+        assert!(SHARE_INVALID_EXPIRY_MESSAGE.contains("invalid_expiry"));
+        // 400 with the server's allowlisted {error} -> verbatim (§6).
+        assert_eq!(
+            parse_share_upload_response(400, r#"{"error":"No file provided"}"#),
+            Err("No file provided".to_string())
+        );
+        // 400 without a usable {error} -> unavailable (no raw text).
+        for body in ["plain bad request", r#"{"detail":"nope"}"#, ""] {
+            assert_eq!(
+                parse_share_upload_response(400, body),
+                Err(SHARE_UNAVAILABLE_MESSAGE.to_string()),
+                "400 body={body:?}"
+            );
+        }
+        // HTML fallback (SPA index) -> unavailable, any status
+        // (200 included: a static host answering the upload POST).
+        for (status, body) in [
+            (200, "<!DOCTYPE html><html><body>app</body></html>"),
+            (404, "<html>not found</html>"),
+            (500, "  <html>oops</html>"),
+            (400, "<html>bad</html>"),
+        ] {
+            assert_eq!(
+                parse_share_upload_response(status, body),
+                Err(SHARE_UNAVAILABLE_MESSAGE.to_string()),
+                "html status={status} body={body:?}"
+            );
+        }
+        // 2xx with an {error} body -> unavailable (web parity).
+        assert_eq!(
+            parse_share_upload_response(200, r#"{"error":"weird"}"#),
+            Err(SHARE_UNAVAILABLE_MESSAGE.to_string())
+        );
+        // Other non-2xx -> unavailable, even with a JSON {error}
+        // (POST has no GET-style JSON-404 "not found" branch here).
+        for (status, body) in [
+            (404, r#"{"error":"Share not found"}"#),
+            (500, r#"{"error":"Failed to upload file for sharing"}"#),
+            (401, r#"{"error":"unauthorized"}"#),
+        ] {
+            assert_eq!(
+                parse_share_upload_response(status, body),
+                Err(SHARE_UNAVAILABLE_MESSAGE.to_string()),
+                "status={status} body={body:?}"
+            );
+        }
+        // Unparseable / fieldless 2xx -> unavailable.
+        for body in ["hello", "", "{}", r#"{"expiresAt":123}"#, "[]"] {
+            assert_eq!(
+                parse_share_upload_response(200, body),
+                Err(SHARE_UNAVAILABLE_MESSAGE.to_string()),
+                "2xx body={body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_upload_base_parsing_and_expiry_conversion() {
+        let parsed = parse_share_upload_base("http://127.0.0.1:8787").expect("loopback base");
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8787);
+        assert_eq!(parsed.path, "/shares");
+
+        let parsed =
+            parse_share_upload_base("http://example.test/prefix/").expect("prefix base");
+        assert_eq!(parsed.port, 80, "default http port");
+        assert_eq!(parsed.path, "/prefix/shares");
+
+        let parsed = parse_share_upload_base("http://[::1]:9000/x").expect("ipv6 base");
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 9000);
+        assert_eq!(parsed.path, "/x/shares");
+
+        // Query/fragment on the base cannot enter the upload path.
+        let parsed =
+            parse_share_upload_base("http://example.test?x=1#frag").expect("query base");
+        assert_eq!(parsed.path, "/shares");
+
+        assert_eq!(
+            parse_share_upload_base("https://example.test"),
+            Err(SHARE_HTTPS_REQUIRES_TLS_MESSAGE.to_string())
+        );
+        assert_eq!(
+            parse_share_upload_base("HTTPS://example.test"),
+            Err(SHARE_HTTPS_REQUIRES_TLS_MESSAGE.to_string())
+        );
+        for bad in [
+            "ftp://example.test",
+            "localhost:8787",
+            "example.test",
+            "http://user@example.test",
+            "http://example.test:bad",
+            "http://example.test:99999",
+            "http://",
+            "",
+        ] {
+            assert!(
+                parse_share_upload_base(bad).is_err(),
+                "must reject {bad:?}: {:?}",
+                parse_share_upload_base(bad).map(|p| p.path)
+            );
+        }
+
+        // expires_hours -> expiresAt ms conversion (design §3.1).
+        assert_eq!(expires_at_ms_after_hours(1_000, 2), Some(1_000 + 7_200_000));
+        assert_eq!(expires_at_ms_after_hours(-5_000, 0), Some(-5_000));
+        assert_eq!(expires_at_ms_after_hours(0, u64::MAX), None, "overflow -> None");
+    }
+
+    #[test]
+    fn spawn_share_upload_posts_to_loopback_and_parses_201() {
+        let file_bytes: &[u8] = b"fake-video-bytes\x00\xff";
+        let path = temp_upload_file("clip.mp4", file_bytes);
+        let json = r#"{"shareId":"uuid-loop","shareUrl":"https://example.test/#/share/uuid-loop","expiresAt":1700000000000}"#;
+        let response = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let req_path = path.clone();
+        let (result, head, body) = loopback_exchange(
+            move |port| ShareUploadRequest {
+                base_url: format!("http://127.0.0.1:{port}"),
+                file_path: req_path,
+                expires_hours: None,
+            },
+            response,
+        );
+        assert_eq!(
+            result,
+            Ok("https://example.test/#/share/uuid-loop".to_string())
+        );
+        assert!(
+            head.starts_with("POST /shares HTTP/1.1\r\n"),
+            "request line: {head:?}"
+        );
+        assert!(head.contains("\r\nConnection: close\r\n"), "head: {head:?}");
+        let declared: usize = response_header_value(&head, "content-length")
+            .expect("content-length present")
+            .parse()
+            .expect("content-length parses");
+        assert_eq!(declared, body.len(), "declared length must match sent body");
+        // Exact body reconstruction from the observed boundary.
+        let boundary = boundary_from_head(&head);
+        let expected_name = path
+            .file_name()
+            .expect("temp file name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            body,
+            build_multipart_upload_body(file_bytes, &expected_name, &boundary),
+            "posted body must be the pure builder output for its boundary"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spawn_share_upload_joins_path_prefix_and_sends_expiry() {
+        let path = temp_upload_file("clip.webm", b"webm-bytes");
+        let json = r#"{"shareId":"uuid-2","expiresAt":123}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let before_ms = current_unix_ms().expect("clock");
+        let req_path = path.clone();
+        let (result, head, body) = loopback_exchange(
+            move |port| ShareUploadRequest {
+                base_url: format!("http://127.0.0.1:{port}/prefix/"),
+                file_path: req_path,
+                expires_hours: Some(2),
+            },
+            response,
+        );
+        let after_ms = current_unix_ms().expect("clock");
+        assert_eq!(result, Ok("uuid-2".to_string()), "shareId-only shape");
+        assert!(
+            head.starts_with("POST /prefix/shares HTTP/1.1\r\n"),
+            "prefix-joined path: {head:?}"
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let file_at = text.find("name=\"file\"").expect("file part first");
+        let marker = "name=\"expiresAt\"\r\n\r\n";
+        let expiry_at = text.find(marker).expect("expiresAt part present");
+        assert!(file_at < expiry_at, "file part precedes expiresAt");
+        let rest = &text[expiry_at + marker.len()..];
+        let sent_ms: i64 = rest[..rest.find("\r\n").expect("expiry CRLF")]
+            .parse()
+            .expect("expiresAt is ms epoch");
+        let expected_min = before_ms + 2 * 3_600_000;
+        let expected_max = after_ms + 2 * 3_600_000;
+        assert!(
+            (expected_min..=expected_max).contains(&sent_ms),
+            "expiresAt {sent_ms} must be now+2h within [{expected_min}, {expected_max}]"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spawn_share_upload_rejects_chunked_response() {
+        let path = temp_upload_file("chunk.mp4", b"data");
+        let response: Vec<u8> =
+            b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec();
+        let req_path = path.clone();
+        let (result, head, _body) = loopback_exchange(
+            move |port| ShareUploadRequest {
+                base_url: format!("http://127.0.0.1:{port}"),
+                file_path: req_path,
+                expires_hours: None,
+            },
+            response,
+        );
+        assert!(
+            head.starts_with("POST /shares"),
+            "request still posted: {head:?}"
+        );
+        match result {
+            Err(msg) => assert!(msg.contains("chunked"), "chunked error: {msg}"),
+            Ok(url) => panic!("chunked response must be an error, got Ok({url})"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spawn_share_upload_rejects_https_without_network() {
+        // No listener anywhere: the https error must arrive purely
+        // from base parsing, before any dial/file access.
+        let (rx, handle) = spawn_share_upload(ShareUploadRequest {
+            base_url: "https://127.0.0.1:1".to_string(),
+            file_path: PathBuf::from("does-not-need-to-exist.mp4"),
+            expires_hours: None,
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("https rejection within timeout");
+        handle.join().expect("worker thread panicked");
+        assert_eq!(result, Err(SHARE_HTTPS_REQUIRES_TLS_MESSAGE.to_string()));
+        assert_eq!(
+            SHARE_HTTPS_REQUIRES_TLS_MESSAGE,
+            "https share upload requires TLS backend"
+        );
+    }
+
+    #[test]
+    fn spawn_share_upload_missing_file_errors_via_channel() {
+        let missing = std::env::temp_dir().join(format!(
+            "openreel-share-test-missing-{}-{}.mp4",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let (rx, handle) = spawn_share_upload(ShareUploadRequest {
+            base_url: "http://127.0.0.1:1".to_string(),
+            file_path: missing.clone(),
+            expires_hours: None,
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("missing-file error within timeout");
+        handle.join().expect("worker thread panicked");
+        match result {
+            Err(msg) => assert!(
+                msg.starts_with("failed to read upload file"),
+                "missing file error: {msg}"
+            ),
+            Ok(url) => panic!("missing file must error, got Ok({url})"),
+        }
+    }
+
+    #[test]
+    fn store_server_link_bypasses_role_funnel() {
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(42));
+        state.copied = true;
+        state.last_error = Some("old error".to_string());
+        state.link = Some("https://old.test/p/x".to_string());
+        state.generated_for_project_id = Some("proj1".to_string());
+
+        // Server URL stored verbatim: Editor must NOT add ?role=editor
+        // (it would land before the # fragment and be lost, §5.2).
+        state.store_server_link("https://host.test/#/share/uuid-1");
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://host.test/#/share/uuid-1")
+        );
+        assert!(!state.link.as_deref().unwrap_or("").contains("role="));
+        assert_eq!(state.generated_for_project_id, None, "provenance None");
+        assert!(!state.copied);
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.role, ShareRole::Editor, "role selection untouched");
+        assert_eq!(state.expires_at_unix, Some(42), "expiry untouched");
+
+        // Design-shaped variant: provenance + adopted server expiry.
+        state.store_server_link_for(
+            "https://host.test/#/share/uuid-2",
+            "proj-9",
+            Some(1_700_000_000),
+        );
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://host.test/#/share/uuid-2")
+        );
+        assert_eq!(state.generated_for_project_id.as_deref(), Some("proj-9"));
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn generate_async_and_poll_upload_against_loopback() {
+        let path = temp_upload_file("state-clip.mp4", b"state-bytes");
+        let json = r#"{"shareId":"uuid-state","shareUrl":"https://example.test/#/share/uuid-state","expiresAt":1700000000000}"#;
+        let response = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let (port, server, obs_rx) = spawn_loopback_server(response);
+
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        let req = ShareUploadRequest {
+            base_url: format!("http://127.0.0.1:{port}"),
+            file_path: path.clone(),
+            expires_hours: None,
+        };
+        assert!(state.generate_async(req.clone()), "first start spawns");
+        assert!(state.is_upload_pending());
+        assert!(
+            !state.generate_async(req),
+            "second start while pending must refuse"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(url) = state.poll_upload() {
+                got = Some(url);
+                break;
+            }
+            assert!(state.last_error.is_none(), "no error expected en route");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, Some("https://example.test/#/share/uuid-state".to_string()));
+        // Stored via the bypass: exact server URL, no role parameter,
+        // provenance None (prompt channel shape), upload drained.
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://example.test/#/share/uuid-state")
+        );
+        assert!(!state.link.as_deref().unwrap_or("").contains("role="));
+        assert_eq!(state.generated_for_project_id, None);
+        assert!(!state.copied);
+        assert_eq!(state.last_error, None);
+        assert!(!state.is_upload_pending());
+
+        let (head, _body) = obs_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server observed request");
+        assert!(head.starts_with("POST /shares HTTP/1.1\r\n"), "{head:?}");
+        server.join().expect("loopback server thread panicked");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poll_upload_surfaces_https_error_into_last_error() {
+        let mut state = ShareState::default();
+        state.link = Some("https://old.test/p/keep".to_string());
+        assert!(state.generate_async(ShareUploadRequest {
+            base_url: "https://example.test".to_string(),
+            file_path: PathBuf::from("never-read.mp4"),
+            expires_hours: None,
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.last_error.is_none() && std::time::Instant::now() < deadline {
+            assert_eq!(state.poll_upload(), None, "error path returns None");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            state.last_error,
+            Some(SHARE_HTTPS_REQUIRES_TLS_MESSAGE.to_string())
+        );
+        assert!(!state.is_upload_pending());
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://old.test/p/keep"),
+            "a non-expired upload error keeps the existing link"
+        );
+    }
+
+    #[test]
+    fn poll_upload_expired_clears_link_generic_error_keeps_it() {
+        let mut state = ShareState::default();
+        state.generate("proj1");
+        state.copied = true;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(SHARE_EXPIRED_MESSAGE.to_string())).expect("send");
+        state.upload_rx = Some(rx);
+        assert_eq!(state.poll_upload(), None);
+        assert_eq!(state.link, None, "410/expired clears the stored link");
+        assert!(!state.copied);
+        assert_eq!(state.generated_for_project_id, None);
+        assert_eq!(state.last_error, Some(SHARE_EXPIRED_MESSAGE.to_string()));
+        assert!(!state.is_upload_pending());
+
+        state.generate("proj2");
+        let kept = state.link.clone();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(SHARE_UNAVAILABLE_MESSAGE.to_string()))
+            .expect("send");
+        state.upload_rx = Some(rx);
+        assert_eq!(state.poll_upload(), None);
+        assert_eq!(state.link, kept, "generic error keeps the existing link");
+        assert_eq!(
+            state.last_error,
+            Some(SHARE_UNAVAILABLE_MESSAGE.to_string())
+        );
+    }
+
+    #[test]
+    fn poll_upload_without_upload_is_none_and_reset_clears_upload_state() {
+        let mut state = ShareState::default();
+        assert_eq!(state.poll_upload(), None);
+        assert_eq!(state, ShareState::default(), "idle poll mutates nothing");
+
+        assert!(state.generate_async(ShareUploadRequest {
+            base_url: "https://example.test".to_string(),
+            file_path: PathBuf::from("never-read.mp4"),
+            expires_hours: None,
+        }));
+        assert!(state.is_upload_pending());
+        state.last_error = Some("stale".to_string());
+        state.reset();
+        assert!(!state.is_upload_pending());
+        assert_eq!(state.last_error, None);
+        assert_eq!(state, ShareState::default());
+    }
+
+    #[test]
+    fn clone_and_equality_ignore_the_upload_receiver() {
+        // Manual Clone/PartialEq (T1130): the receiver cannot be
+        // cloned or compared, so a clone starts idle and compares
+        // equal on logical state.
+        let mut state = ShareState::default();
+        assert!(state.upload_rx.is_none());
+        assert_eq!(state.last_error, None);
+        assert!(!state.is_upload_pending());
+
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        state.upload_rx = Some(rx);
+        let cloned = state.clone();
+        assert

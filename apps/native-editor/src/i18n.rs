@@ -117,6 +117,49 @@ pub fn languages() -> &'static [(&'static str, &'static str)] {
     LANGUAGE_NAMES
 }
 
+/// Locale codes available in this build, in language-select order: the
+/// six codes embedded at compile time (see [`embedded_locales`]), in
+/// [`LOCALES`] / `EMBEDDED_DICTIONARIES` table order. This is a catalogue
+/// of exact shipped codes (`"zh-CN"`, not the `"zh"` alias accepted by
+/// [`normalize_locale`]).
+pub fn available_locales() -> &'static [&'static str] {
+    LOCALES
+}
+
+/// Number of locales in [`available_locales`] (currently six).
+pub fn locale_count() -> usize {
+    available_locales().len()
+}
+
+/// Whether `code` denotes a shipped locale, following
+/// [`try_normalize_locale`] / [`normalize_locale`] semantics: surrounding
+/// whitespace and `_` are ignored, matching is ASCII case-insensitive,
+/// a base language present in [`LOCALES`] suffices (`"fr-FR"`), and any
+/// `zh` base maps to `"zh-CN"` (`"zh"`, `"zh-TW"`). Empty or unsupported
+/// codes (`"de"`, `"es"`, `"ja"`, `"pt"`, ...) are not available.
+pub fn is_available_locale(code: &str) -> bool {
+    try_normalize_locale(code).is_some()
+}
+
+/// Native (endo)name of a shipped locale from [`LANGUAGE_NAMES`]
+/// (`"en"` -> `"English"`, `"zh-CN"` -> `"简体中文"`, `"cs"` -> `"Čeština"`,
+/// `"fr"` -> `"Français"`, `"tr"` -> `"Türkçe"`, `"vi"` -> `"Tiếng Việt"`),
+/// or `"Unknown"` when `code` does not denote one. Lookup follows the
+/// same normalization as [`is_available_locale`] (so `"zh"` and
+/// `"FR_fr"` resolve), hence the result is `"Unknown"` exactly when
+/// `is_available_locale(code)` is `false`.
+pub fn locale_display_name(code: &str) -> &'static str {
+    let normalized = match try_normalize_locale(code) {
+        Some(normalized) => normalized,
+        None => return "Unknown",
+    };
+    LANGUAGE_NAMES
+        .iter()
+        .find(|(locale, _)| *locale == normalized.as_str())
+        .map(|&(_, name)| name)
+        .unwrap_or("Unknown")
+}
+
 /// Fallible twin of [`normalize_locale`]: normalize `raw` to a shipped
 /// locale, or `None` when unsupported (instead of the `"en"` fallback).
 ///
@@ -1180,5 +1223,101 @@ mod tests {
         assert_eq!(i18n.t("File", &[]), "File");
         // English-then-key fallback chain still intact after switching.
         assert_eq!(i18n.t("No such string", &[]), "No such string");
+    }
+
+    #[test]
+    fn available_locales_match_embedded_codes_and_count() {
+        // Exactly the six compile-time embedded locale codes (verified
+        // against the EMBEDDED_* constants / EMBEDDED_DICTIONARIES table),
+        // in table order.
+        let expected: &[&str] = &["en", "zh-CN", "cs", "fr", "tr", "vi"];
+        assert_eq!(available_locales().len(), expected.len());
+        for (actual, want) in available_locales().iter().zip(expected.iter()) {
+            assert_eq!(*actual, *want);
+        }
+        assert_eq!(locale_count(), 6);
+        assert_eq!(locale_count(), available_locales().len());
+        assert_eq!(locale_count(), embedded_locales().len());
+        assert_eq!(locale_count(), EMBEDDED_DICTIONARIES.len());
+        assert_eq!(locale_count(), LANGUAGE_NAMES.len());
+        for (index, (code, _json)) in EMBEDDED_DICTIONARIES.iter().enumerate() {
+            assert_eq!(available_locales()[index], *code);
+            assert_eq!(available_locales()[index], LANGUAGE_NAMES[index].0);
+        }
+    }
+
+    #[test]
+    fn locale_display_name_for_each_available_locale() {
+        // Autonyms for every shipped locale, matching LANGUAGE_NAMES.
+        let expected: &[(&str, &str)] = &[
+            ("en", "English"),
+            ("zh-CN", "简体中文"),
+            ("cs", "Čeština"),
+            ("fr", "Français"),
+            ("tr", "Türkçe"),
+            ("vi", "Tiếng Việt"),
+        ];
+        assert_eq!(expected.len(), locale_count());
+        for &(code, name) in expected.iter() {
+            assert!(available_locales().contains(&code), "not available: {code}");
+            assert_eq!(locale_display_name(code), name, "display name for {code}");
+        }
+        // Normalized variants resolve too (try_normalize_locale semantics).
+        assert_eq!(locale_display_name("EN"), "English");
+        assert_eq!(locale_display_name("zh"), "简体中文");
+        assert_eq!(locale_display_name("ZH_cn"), "简体中文");
+        assert_eq!(locale_display_name("FR_fr"), "Français");
+        assert_eq!(locale_display_name("fr-FR"), "Français");
+    }
+
+    #[test]
+    fn locale_display_name_unknown_for_unavailable_codes() {
+        // Plausible but not shipped (absent from LOCALES / the embeds).
+        for code in [
+            "", "  ", "de", "de-DE", "es", "ja", "pt", "xx", "xx-YY", "C", "POSIX",
+        ] {
+            assert_eq!(locale_display_name(code), "Unknown", "{code:?}");
+            assert!(!is_available_locale(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn is_available_locale_case_and_normalized_variants() {
+        for &code in available_locales() {
+            assert!(is_available_locale(code), "{code}");
+        }
+        // ASCII case-insensitive exact codes.
+        for code in ["EN", "Zh-Cn", "CS", "FR", "TR", "VI"] {
+            assert!(is_available_locale(code), "{code:?}");
+        }
+        // normalize_locale semantics: trim, `_` -> `-`, base-language
+        // match, and any `zh` base -> `zh-CN`.
+        for code in [
+            "en-US",
+            "EN_us",
+            "fr-FR",
+            "FR_fr",
+            "cs-CZ",
+            "tr-TR",
+            "vi-VN",
+            "zh",
+            "zh-TW",
+            "zh-Hant-TW",
+            "  fr  ",
+        ] {
+            assert!(is_available_locale(code), "{code:?}");
+        }
+        // Plausible but unavailable codes are not available.
+        for code in ["de", "de-DE", "es", "es-ES", "ja", "ja-JP", "pt", "pt-BR"] {
+            assert!(!is_available_locale(code), "{code:?}");
+        }
+        // Availability and a non-"Unknown" display name agree.
+        for code in ["en", "FR_fr", "zh", "de", ""] {
+            assert_eq!(
+                is_available_locale(code),
+                locale_display_name(code) != "Unknown",
+                "{code:?}"
+            );
+        }
     }
 }

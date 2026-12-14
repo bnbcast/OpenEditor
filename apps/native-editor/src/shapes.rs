@@ -69,7 +69,11 @@
 //! `Project.shape_clips` directly; the graphics `track_id` is
 //! chosen app-side (the overlay carries none) and stamped onto
 //! every clip written — see those fns for the replace-all /
-//! unknown-kind caveats.
+//! unknown-kind caveats. [`shapes_snapshot_from_project`] reads the
+//! whole vec back as overlays, and [`apply_shapes_to_project`]
+//! (the preferred write-back) upserts each overlay in place by id
+//! or appends it — never deleting model clips — preserving the
+//! model-only fields of a matched clip.
 //!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
@@ -1135,8 +1139,8 @@ pub fn overlay_clips_from_model(clips: &[model::ShapeClip]) -> Vec<ShapeOverlayC
 // Project-level shape clips: Project.shape_clips helpers (T987)
 // ---------------------------------------------------------------------------
 //
-// The bridge above is pure per-clip; these three helpers are the
-// integrator step that owns the `Project.shape_clips` vec itself
+// The bridge above is pure per-clip; the helpers below are the
+// integrator steps that own the `Project.shape_clips` vec itself
 // (T779 step 2). The one input the overlay never carries is a
 // track id (T873): every clip written here gets the caller's
 // `track_id` verbatim — picking the graphics track is app-side.
@@ -1210,6 +1214,140 @@ pub fn sync_shape_clips_from_overlays(
         .map(|overlay| overlay_clip_to_model(overlay, track_id))
         .collect();
     project.shape_clips = Some(synced);
+}
+
+/// Snapshot `project.shape_clips` as preview overlays, in vec
+/// order — the read half of a project-level round-trip, via
+/// [`overlay_clips_from_model`]. A `None` vec (and `Some(vec![])`)
+/// snapshots to an empty `Vec`. Pure: `project` is only read.
+///
+/// Caveats inherited from [`model_to_overlay_clip`]: an unknown
+/// future `shape_type` previews as [`ShapeKind::Rect`] (its wire
+/// string does not survive a snapshot -> [`apply_shapes_to_project`]
+/// write-back — see that fn), and a legacy clip with the panel
+/// defaults `scale = (1, 1)`, `position = anchor = (0.5, 0.5)`
+/// imports as the full-frame rect `[0, 0, 1, 1]` (documented,
+/// intentional — pinned by
+/// `legacy_unit_scale_imports_as_full_frame` in the tests).
+/// `track_id` has no overlay counterpart and is dropped.
+pub fn shapes_snapshot_from_project(project: &model::Project) -> Vec<ShapeOverlayClip> {
+    overlay_clips_from_model(project.shape_clips.as_deref().unwrap_or(&[]))
+}
+
+/// Write `overlays` into `project.shape_clips` immediately, one
+/// overlay at a time in slice order, and return how many were
+/// written (updated + appended; `overlays.len()` when non-empty).
+/// This is the write-back preferred over the replace-all
+/// [`sync_shape_clips_from_overlays`] (whose lossiness caveats
+/// apply there in full): it never deletes a model clip.
+///
+/// Per overlay:
+/// - **Matched** — a non-empty `overlay.id` equal to the first
+///   existing clip's `id`: that clip is updated *in place* (vec
+///   position preserved) from `overlay_clip_to_model(overlay,
+///   track_id)` — i.e. id, times, `shape_type`, style, and the
+///   bridge `transform` position/scale/anchor (rect centre/size/
+///   `0.5` anchor), with `track_id` stamped from the argument —
+///   while the model-only fields the overlay cannot represent
+///   are carried over from the matched clip: `extra`,
+///   `keyframes`, `effects`, `blend_mode`, `blend_opacity`,
+///   `emphasis_animation`, `metadata`, `extent`, and the
+///   transform's `rotation`, `opacity`, `border_radius`,
+///   `fit_mode`, `perspective`, `transform_style`, `crop` and
+///   `extra`. Kind-specific geometry (`points`, `closed`,
+///   `path_data`, and an existing `rotate_3d`) is likewise
+///   carried over only when the `shape_type` is unchanged; a
+///   kind change takes the fresh defaults `overlay_clip_to_model`
+///   regenerates for the new kind instead. Remaining lossiness
+///   even for a match: a non-solid (e.g. gradient) style is
+///   replaced by the overlay's solid fill/stroke, and converted
+///   times/colours/rect go through the bridge sanitisers.
+/// - **New** — no match (including an empty overlay id, which
+///   never matches): appended at the end via
+///   [`add_shape_to_project`] (`overlay_clip_to_model` verbatim,
+///   so `extra` starts empty and `polygon`/`path`/`mesh-*`
+///   defaults are generated as on a panel insert).
+///
+/// Add-only semantics: model clips whose ids are absent from
+/// `overlays` are left untouched, in place — including unknown
+/// future kinds that were never snapshotted. In particular an
+/// empty `overlays` slice is a **no-op**: it returns `0`, deletes
+/// nothing, and does not turn `None` into `Some(vec![])` (the
+/// opposite of [`sync_shape_clips_from_overlays`], where empty
+/// clears). Deletion stays the caller's job, via
+/// [`remove_shape_from_project`]. Duplicate ids within one call:
+/// the later overlay matches the clip the earlier one just wrote
+/// and updates it in place (still counted as written).
+///
+/// Unknown kinds: feeding back an overlay that
+/// [`shapes_snapshot_from_project`] coerced from an unknown
+/// `shape_type` to [`ShapeKind::Rect`] rewrites that clip as
+/// `"rectangle"` (and, the kind having changed, regenerates its
+/// geometry) — gate the snapshot step with
+/// [`model_to_overlay_clip_strict`] where unknown clips must not
+/// be rewritten, or simply do not include them in `overlays`
+/// (unmatched clips survive untouched, unlike under replace-all).
+pub fn apply_shapes_to_project(
+    project: &mut model::Project,
+    overlays: &[ShapeOverlayClip],
+    track_id: &str,
+) -> usize {
+    let mut written = 0;
+    for overlay in overlays {
+        let matched_index = if overlay.id.is_empty() {
+            None
+        } else {
+            project
+                .shape_clips
+                .as_ref()
+                .and_then(|clips| clips.iter().position(|clip| clip.id == overlay.id))
+        };
+        match matched_index {
+            Some(index) => {
+                let existing = project
+                    .shape_clips
+                    .as_ref()
+                    .expect("matched index implies shape_clips is Some")[index]
+                    .clone();
+                let mut fresh = overlay_clip_to_model(overlay, track_id);
+                // Model-only fields: carry over from the matched
+                // clip; overlay-representable fields stay fresh.
+                fresh.keyframes = existing.keyframes;
+                fresh.effects = existing.effects;
+                fresh.blend_mode = existing.blend_mode;
+                fresh.blend_opacity = existing.blend_opacity;
+                fresh.emphasis_animation = existing.emphasis_animation;
+                fresh.metadata = existing.metadata;
+                fresh.extent = existing.extent;
+                fresh.extra = existing.extra;
+                fresh.transform.rotation = existing.transform.rotation;
+                fresh.transform.opacity = existing.transform.opacity;
+                fresh.transform.border_radius = existing.transform.border_radius;
+                fresh.transform.fit_mode = existing.transform.fit_mode;
+                fresh.transform.perspective = existing.transform.perspective;
+                fresh.transform.transform_style = existing.transform.transform_style;
+                fresh.transform.crop = existing.transform.crop;
+                fresh.transform.extra = existing.transform.extra;
+                if fresh.shape_type == existing.shape_type {
+                    fresh.points = existing.points;
+                    fresh.path_data = existing.path_data;
+                    fresh.closed = existing.closed;
+                    if existing.transform.rotate_3d.is_some() {
+                        fresh.transform.rotate_3d = existing.transform.rotate_3d;
+                    }
+                }
+                project
+                    .shape_clips
+                    .as_mut()
+                    .expect("matched index implies shape_clips is Some")[index] = fresh;
+            }
+            None => {
+                add_shape_to_project(project, overlay, track_id);
+            }
+        }
+        written += 1;
+    }
+    written
 }
 
 /// The clips visible at `time_sec`, in slice order. Pure.
@@ -2637,5 +2775,194 @@ mod tests {
         sync_shape_clips_from_overlays(&mut project, &[], "track-gfx");
         let clips = project.shape_clips.as_ref().expect("shape_clips still Some");
         assert!(clips.is_empty());
+    }
+
+    // --- snapshot / apply (add-only upsert write-back) -----------------------
+
+    #[test]
+    fn legacy_unit_scale_imports_as_full_frame() {
+        // Pins the documented legacy semantics of
+        // `model_to_overlay_clip` (see its docs): a clip written by
+        // `ShapeClipView::to_model` before this bridge existed
+        // carries the default transform position (0.5, 0.5),
+        // scale (1, 1), anchor (0.5, 0.5) and `extent = None`.
+        // Under the bridge mapping `scale` is the box *size*, so
+        // it imports as the full-frame rect [0, 0, 1, 1] — this is
+        // intentional, not a bug to "fix" to half-size here. (The
+        // centred half-size rect is only the fallback for an
+        // *invalid* scale, covered by
+        // `model_to_overlay_sanitizes_on_import`.) Only clips
+        // written through this bridge round-trip their rect.
+        for kind in [ShapeKind::Rect, ShapeKind::Circle, ShapeKind::Star, ShapeKind::MeshCube] {
+            let legacy = make_shape_clip(kind, 1.0).to_model("legacy-1", "track-gfx");
+            assert_eq!(legacy.transform.position, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(legacy.transform.scale, model::Point { x: 1.0, y: 1.0 }, "{kind:?}");
+            assert_eq!(legacy.transform.anchor, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(legacy.extent, None, "{kind:?}");
+
+            let overlays = overlay_clips_from_model(std::slice::from_ref(&legacy));
+            assert_eq!(overlays.len(), 1, "{kind:?}");
+            assert_eq!(overlays[0].id, "legacy-1", "{kind:?}");
+            assert_eq!(overlays[0].kind, kind, "{kind:?}");
+            assert_eq!(overlays[0].rect_frac, [0.0, 0.0, 1.0, 1.0], "{kind:?}");
+
+            // The project-level snapshot path agrees.
+            let mut project = test_project();
+            project.shape_clips = Some(vec![legacy]);
+            let snapshot = shapes_snapshot_from_project(&project);
+            assert_eq!(snapshot.len(), 1, "{kind:?}");
+            assert_eq!(snapshot[0].rect_frac, [0.0, 0.0, 1.0, 1.0], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn shapes_snapshot_from_project_none_empty_and_order() {
+        let mut project = test_project();
+        assert!(project.shape_clips.is_none());
+        assert!(shapes_snapshot_from_project(&project).is_empty(), "None -> empty");
+
+        project.shape_clips = Some(Vec::new());
+        assert!(shapes_snapshot_from_project(&project).is_empty(), "Some([]) -> empty");
+
+        let first = rect_overlay("shape-1");
+        let mut second = rect_overlay("shape-2");
+        second.kind = ShapeKind::Circle;
+        second.start_sec = 4.0;
+        add_shape_to_project(&mut project, &first, "track-gfx");
+        add_shape_to_project(&mut project, &second, "track-gfx");
+
+        let snapshot = shapes_snapshot_from_project(&project);
+        assert_eq!(snapshot, vec![first, second], "vec order preserved");
+    }
+
+    #[test]
+    fn apply_shapes_roundtrip_preserves_sentinel_extra_and_updates_in_place() {
+        let mut project = test_project();
+        add_shape_to_project(&mut project, &rect_overlay("shape-1"), "track-old");
+
+        // Model-only sentinel fields the overlay cannot represent.
+        {
+            let clip = &mut project.shape_clips.as_mut().expect("shape_clips")[0];
+            clip.extra
+                .insert("sentinel".to_string(), serde_json::json!("keep-me"));
+            clip.transform
+                .extra
+                .insert("transform-sentinel".to_string(), serde_json::json!(42));
+            clip.metadata = Some(serde_json::json!({"sentinel": true}));
+            clip.blend_mode = Some("multiply".to_string());
+            clip.emphasis_animation = Some(serde_json::json!("sentinel-emphasis"));
+            clip.extent = Some(model::Extent { width: 640.0, height: 360.0 });
+            clip.points = Some(serde_json::json!([{"x": 0.0, "y": 0.0}]));
+            clip.transform.rotation = 0.7;
+            clip.transform.opacity = 0.5;
+        }
+
+        // model -> snapshot -> apply -> model: no duplicate, the
+        // sentinel (and the other model-only fields) survive, and
+        // the caller's track id is stamped.
+        let snapshot = shapes_snapshot_from_project(&project);
+        assert_eq!(snapshot, vec![rect_overlay("shape-1")]);
+        assert_eq!(apply_shapes_to_project(&mut project, &snapshot, "track-gfx"), 1);
+        let clips = project.shape_clips.as_ref().expect("shape_clips kept");
+        assert_eq!(clips.len(), 1, "matched id updates in place, no duplicate");
+        assert_eq!(clips[0].extra["sentinel"], serde_json::json!("keep-me"));
+        assert_eq!(
+            clips[0].transform.extra["transform-sentinel"],
+            serde_json::json!(42)
+        );
+        assert_eq!(clips[0].metadata, Some(serde_json::json!({"sentinel": true})));
+        assert_eq!(clips[0].blend_mode.as_deref(), Some("multiply"));
+        assert_eq!(
+            clips[0].emphasis_animation,
+            Some(serde_json::json!("sentinel-emphasis"))
+        );
+        assert_eq!(
+            clips[0].extent,
+            Some(model::Extent { width: 640.0, height: 360.0 })
+        );
+        assert_eq!(clips[0].points, Some(serde_json::json!([{"x": 0.0, "y": 0.0}])));
+        assert_eq!(clips[0].transform.rotation, 0.7);
+        assert_eq!(clips[0].transform.opacity, 0.5);
+        assert_eq!(clips[0].track_id, "track-gfx");
+        assert_eq!(model_to_overlay_clip(&clips[0]), rect_overlay("shape-1"));
+
+        // An edited overlay updates the representable fields of the
+        // same clip — still without losing the sentinel.
+        let mut edited = snapshot.into_iter().next().expect("one snapshot clip");
+        edited.start_sec = 9.0;
+        edited.rect_frac = [0.125, 0.375, 0.25, 0.5];
+        assert_eq!(
+            apply_shapes_to_project(&mut project, &[edited.clone()], "track-gfx"),
+            1
+        );
+        let clips = project.shape_clips.as_ref().expect("shape_clips kept");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].extra["sentinel"], serde_json::json!("keep-me"));
+        assert_eq!(clips[0].start_time, 9.0);
+        assert_eq!(clips[0].transform.position, model::Point { x: 0.25, y: 0.625 });
+        assert_eq!(clips[0].transform.scale, model::Point { x: 0.25, y: 0.5 });
+        assert_eq!(model_to_overlay_clip(&clips[0]), edited);
+    }
+
+    #[test]
+    fn apply_shapes_appends_new_and_preserves_unmatched_clips() {
+        let mut project = test_project();
+        // From `None`: creates the vec, appended clip stamped.
+        assert_eq!(
+            apply_shapes_to_project(&mut project, &[rect_overlay("shape-1")], "track-gfx"),
+            1
+        );
+        let clips = project.shape_clips.as_ref().expect("shape_clips created");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].track_id, "track-gfx");
+        assert!(clips[0].extra.is_empty(), "new clip: regenerated defaults");
+
+        // An unmatched model clip (unknown future kind + sentinel):
+        // apply must leave it verbatim — no deletion, unlike
+        // `sync_shape_clips_from_overlays` replace-all.
+        let mut unknown =
+            make_shape_clip(ShapeKind::Circle, 0.0).to_model("future-1", "track-orig");
+        unknown.shape_type = "future-kind".to_string();
+        unknown
+            .extra
+            .insert("sentinel".to_string(), serde_json::json!("keep-me"));
+        project
+            .shape_clips
+            .as_mut()
+            .expect("shape_clips present")
+            .push(unknown.clone());
+
+        let written = apply_shapes_to_project(
+            &mut project,
+            &[rect_overlay("shape-1"), rect_overlay("shape-2"), rect_overlay("shape-3")],
+            "track-gfx",
+        );
+        assert_eq!(written, 3, "1 matched update + 2 appends");
+        let clips = project.shape_clips.as_ref().expect("shape_clips present");
+        let ids: Vec<&str> = clips.iter().map(|clip| clip.id.as_str()).collect();
+        assert_eq!(ids, ["shape-1", "future-1", "shape-2", "shape-3"]);
+        assert_eq!(clips[1], unknown, "unmatched clip untouched verbatim");
+        assert!(
+            clips[2].extra.is_empty() && clips[3].extra.is_empty(),
+            "appended clips: regenerated defaults, no sentinel invented"
+        );
+        assert_eq!(clips[2].track_id, "track-gfx");
+        assert_eq!(clips[3].shape_type, "rectangle");
+    }
+
+    #[test]
+    fn apply_shapes_empty_is_noop_and_never_clears() {
+        // `None` stays `None` (no `Some(vec![])` initialisation).
+        let mut project = test_project();
+        assert_eq!(apply_shapes_to_project(&mut project, &[], "track-gfx"), 0);
+        assert!(project.shape_clips.is_none());
+
+        // Populated: returns 0 and changes nothing — deletions are
+        // the caller's job (`remove_shape_from_project`), unlike
+        // `sync_shape_clips_from_overlays(&[])` which clears.
+        add_shape_to_project(&mut project, &rect_overlay("shape-1"), "track-gfx");
+        let before = project.shape_clips.clone();
+        assert_eq!(apply_shapes_to_project(&mut project, &[], "track-gfx"), 0);
+        assert_eq!(project.shape_clips, before);
     }
 }

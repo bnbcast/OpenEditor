@@ -28,6 +28,12 @@
 //! shells. The native copy stays until the integrator migrates its
 //! callers -- avoids breakage in this change, same pattern as above.
 //!
+//! [`parse_filter_names`] / [`has_filter`] / [`missing_filters`]
+//! (T1277) are the pure `ffmpeg -filters` output parsers for runtime
+//! filter-availability checks (caption burn-in T1110, stabilization
+//! T1266): callers spawn `ffmpeg -filters` themselves and pass its
+//! stdout here -- still no process spawn in this module.
+//!
 //! ONLY pure text/env-getter logic here: no process spawn, no I/O beyond
 //! the caller's injected env getter ([`find_program_from_env`] wraps
 //! `std::env::var`).
@@ -407,6 +413,82 @@ impl FfmpegFailure {
             },
         }
     }
+}
+
+/// Parse the filter names listed in `ffmpeg -filters` output (T1277):
+/// the pure parser behind runtime filter-availability checks for
+/// caption burn-in (T1110, which needs e.g. `subtitles` / `ass` /
+/// `drawtext`) and stabilization (T1266, which needs e.g.
+/// `vidstabdetect` / `vidstabtransform`). Callers spawn `ffmpeg
+/// -filters` themselves and pass its stdout here; there is no spawn,
+/// I/O, or environment access in this function.
+///
+/// Assumed (real) line format: leading spaces, a flags token, the
+/// filter name, then the input->output direction and a description --
+/// e.g. `" TSC subtitles  V->V       Burn subtitles into the video."`
+/// or `" T.. afade         A->A       Fade audio in/out."`. Per line,
+/// the name (`fields[1]`) is taken when the line has at least two
+/// whitespace-separated fields and `fields[0]` is flags-like:
+///
+/// - at most 5 characters long,
+/// - made up only of ASCII uppercase letters, `.`, and `-`, and
+/// - containing at least one of `A`, `V`, `S`, `T`, `C`, or `N`.
+///
+/// Every other line is skipped, which covers the header/banner junk
+/// around the real list: the `Filters:` line, blank lines, `---`
+/// separator/legend lines (no qualifying letter), version banners
+/// (lowercase first token), and direction-token lines such as
+/// `A->A ...` (`>` is not a flags character). Names are returned
+/// verbatim, in output order, one per matching line -- no case
+/// folding and no de-duplication, so callers apply their own policy
+/// via [`has_filter`] / [`missing_filters`].
+pub fn parse_filter_names(ffmpeg_filters_output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in ffmpeg_filters_output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let flags = fields[0];
+        if flags.len() > 5
+            || !flags
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '.' || c == '-')
+        {
+            continue;
+        }
+        if !flags
+            .chars()
+            .any(|c| matches!(c, 'A' | 'V' | 'S' | 'T' | 'C' | 'N'))
+        {
+            continue;
+        }
+        names.push(fields[1].to_string());
+    }
+    names
+}
+
+/// Whether `name` is among the filter names from
+/// [`parse_filter_names`]: an exact, case-sensitive equality check
+/// (T1277) -- `"Subtitles"`, `"subtitle"`, and `"subtitles "` do not
+/// match a listed `"subtitles"`. Empty `names` never matches.
+pub fn has_filter(names: &[String], name: &str) -> bool {
+    names.iter().any(|candidate| candidate == name)
+}
+
+/// The subset of `wanted` filter names absent from `names` (from
+/// [`parse_filter_names`]), via [`has_filter`]'s exact check (T1277):
+/// callers pass the filters a feature needs (e.g. T1110 burn-in or
+/// T1266 stabilization) and get back what this ffmpeg build lacks.
+/// `wanted` order and duplicates are preserved -- each wanted entry
+/// is reported independently -- and an empty `wanted` (or a fully
+/// satisfied one) yields an empty vector.
+pub fn missing_filters(names: &[String], wanted: &[&str]) -> Vec<String> {
+    wanted
+        .iter()
+        .filter(|want| !has_filter(names, want))
+        .map(|want| (*want).to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -836,6 +918,125 @@ mod tests {
         assert_eq!(
             FfmpegFailure::PermissionDenied.user_message(Some("   ")),
             FfmpegFailure::PermissionDenied.user_message(None)
+        );
+    }
+
+    /// Golden `ffmpeg -filters` sample (T1277), flags-token format:
+    /// first token is flags, second is the filter name, third is the
+    /// input->output direction. Includes the T1110 burn-in filters
+    /// (`subtitles`, `ass`, `drawtext`), the T1266 stabilization
+    /// filter (`vidstabdetect`), and `loudnorm`, amid header junk.
+    fn sample_filters_output() -> &'static str {
+        "Filters:\n\
+         \n\
+         ffmpeg version 6.1.1-full_build Copyright (c) the FFmpeg developers\n\
+         --- -------------------------------------------------------------\n\
+          TSC subtitles     V->V       Burn subtitles into the video.\n\
+          TSC ass           V->V       Render ASS subtitles into the video.\n\
+          T.. afade         A->A       Fade audio in/out.\n\
+          TS. vidstabdetect V->V       Extract motion vectors for stabilization.\n\
+          ..C loudnorm      A->A       EBU R128 loudness normalization.\n\
+          .SC drawtext      V->V       Draw text on top of the video.\n\
+           A->A      V->V      Direction header junk, not a flags-token line.\n\
+         Legend:\n"
+    }
+
+    #[test]
+    fn parse_filter_names_golden_fixture_exact_list() {
+        let expected: Vec<String> = [
+            "subtitles",
+            "ass",
+            "afade",
+            "vidstabdetect",
+            "loudnorm",
+            "drawtext",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        assert_eq!(parse_filter_names(sample_filters_output()), expected);
+    }
+
+    #[test]
+    fn parse_filter_names_skips_header_and_junk_lines() {
+        assert_eq!(parse_filter_names(""), Vec::<String>::new());
+        assert_eq!(
+            parse_filter_names("Filters:\n\n   \n"),
+            Vec::<String>::new()
+        );
+        // Every junk shape is skipped: banners and legends (not
+        // flags-like), `---` separators and all-dot flags (no
+        // A/V/S/T/C/N letter), direction tokens (`>` is not a flags
+        // char), over-long / lowercase / digit-bearing flags tokens,
+        // and single-token lines.
+        let junk = "Filters:\n\
+                    ffmpeg version 6.1.1\n\
+                    --- separator legend junk\n\
+                    ... noflagsfilter V->V not counted\n\
+                    A->A arrowfilter V->V not a flags token\n\
+                    TSCTOOLONG toolongfilter V->V flags field too long\n\
+                    tsc lowercasefilter V->V flags must be uppercase\n\
+                    TSC1 digitfilter V->V digit in flags\n\
+                    single\n";
+        assert_eq!(parse_filter_names(junk), Vec::<String>::new());
+
+        // A minimal flags + name line (no direction/description) is
+        // still a listed filter: two fields are enough.
+        assert_eq!(
+            parse_filter_names(" TSC drawtext\n .SC loudnorm"),
+            vec!["drawtext".to_string(), "loudnorm".to_string()]
+        );
+    }
+
+    #[test]
+    fn has_filter_is_exact_and_case_sensitive() {
+        let names = parse_filter_names(sample_filters_output());
+        // The T1110 / T1266 / loudness filters in the fixture.
+        assert!(has_filter(&names, "subtitles"));
+        assert!(has_filter(&names, "ass"));
+        assert!(has_filter(&names, "vidstabdetect"));
+        assert!(has_filter(&names, "loudnorm"));
+        assert!(has_filter(&names, "drawtext"));
+        // Exact equality only: no case folding, prefixes, or padding.
+        assert!(!has_filter(&names, "Subtitles"));
+        assert!(!has_filter(&names, "subtitle"));
+        assert!(!has_filter(&names, "subtitles "));
+        assert!(!has_filter(&names, ""));
+        assert!(!has_filter(&names, "scale"));
+        assert!(!has_filter(&[], "subtitles"));
+    }
+
+    #[test]
+    fn missing_filters_preserves_wanted_order_and_duplicates() {
+        let names = parse_filter_names(sample_filters_output());
+        assert_eq!(
+            missing_filters(
+                &names,
+                &["subtitles", "scale", "drawtext", "vidstabtransform", "loudnorm"]
+            ),
+            vec!["scale".to_string(), "vidstabtransform".to_string()]
+        );
+        // Stabilization (T1266) needs both vidstab filters; the
+        // fixture build has only the detect half.
+        assert_eq!(
+            missing_filters(&names, &["vidstabdetect", "vidstabtransform"]),
+            vec!["vidstabtransform".to_string()]
+        );
+        // Fully satisfied and empty wants yield nothing missing.
+        assert_eq!(
+            missing_filters(&names, &["subtitles", "ass", "drawtext"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(missing_filters(&names, &[]), Vec::<String>::new());
+        // No parsed names at all: every wanted filter is missing.
+        assert_eq!(
+            missing_filters(&[], &["subtitles", "drawtext"]),
+            vec!["subtitles".to_string(), "drawtext".to_string()]
+        );
+        // Duplicates in `wanted` are reported per entry.
+        assert_eq!(
+            missing_filters(&names, &["scale", "scale"]),
+            vec!["scale".to_string(), "scale".to_string()]
         );
     }
 

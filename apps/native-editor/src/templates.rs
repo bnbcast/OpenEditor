@@ -98,8 +98,15 @@
 //! `TemplateThumb` thumbnail stops only — web template `settings`
 //! carry no colour palette, and [`model::ProjectSettings`] has no
 //! background field to apply one to — so no background colour is set.
+//!
+//! The append-only counterpart [`apply_template_to_project`] instead
+//! adds a template's clips to an existing [`model::Project`] in place:
+//! one new video track (name-suffixed on collision), its placeholder
+//! media clips/items and its text clips, all with reminted ids — see
+//! its docs for the exact field mapping and how it differs from the
+//! replace-style [`apply_template`] above.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
@@ -282,6 +289,12 @@ pub struct TemplateSpec {
     /// Two-letter monogram painted over the gradient (web `initialsFor`).
     pub initials: &'static str,
 }
+
+/// Short alias for [`TemplateSpec`]: the template DTO the gallery and
+/// [`apply_template_to_project`] operate on. (`TemplateSpec` carries no
+/// stored [`model::Track`]/[`model::Clip`] values — see the field
+/// mapping on [`apply_template_to_project`].)
+pub type Template = TemplateSpec;
 
 impl TemplateSpec {
     /// Duration badge, formatted like the web `TemplateCard`:
@@ -1257,6 +1270,371 @@ pub fn apply_template(
 
     base_project_file.project.timeline.tracks[video_index].clips = clips;
     base_project_file
+}
+
+// ---------------------------------------------------------------------------
+// Appending a template to an existing project (pure, append-only)
+// ---------------------------------------------------------------------------
+
+/// Number of clips `template` would add via
+/// [`apply_template_to_project`]: its media placeholder slots
+/// ([`TemplateSpec::media_placeholder_count`]: one timeline
+/// [`model::Clip`] each) plus its non-blank text/copy slots (one
+/// [`model::TextClip`] each; blank slots are skipped, exactly as in
+/// `template_text_clips`).
+///
+/// For the nine built-ins this is the `placeholder_count` (slideshow:
+/// 5 media + 1 caption = 6; every all-text builtin: its text-slot
+/// count). A template with a count of 0 is "empty" and
+/// [`apply_template_to_project`] rejects it.
+pub fn template_clip_count(template: &Template) -> usize {
+    let non_blank_text = template
+        .text_slots
+        .iter()
+        .filter(|slot| !slot.default_text.trim().is_empty())
+        .count();
+    template
+        .media_placeholder_count()
+        .saturating_add(non_blank_text)
+}
+
+/// Remint one appended id from its deterministic base id.
+///
+/// Integrator note: `crate::project_io::fresh_id` is a private `fn`
+/// (not `pub(crate)`), so it cannot be reused here. This local scheme
+/// is deterministic and pure (no clock, no randomness — like the rest
+/// of this module): the candidate is always `"{base}-template"` (so it
+/// differs from the template's original base id even in an empty
+/// project), escalating to `"{base}-template-2"`, `"-3"`, ... while
+/// the candidate is already taken. The chosen id is inserted into
+/// `used`, so ids minted within one batch are unique too. If
+/// `fresh_id` ever becomes `pub(crate)`, swapping this helper's body
+/// for it is the only change needed.
+fn remint_template_id(base: &str, used: &mut BTreeSet<String>) -> String {
+    let first = format!("{base}-template");
+    if used.insert(first.clone()) {
+        return first;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-template-{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Every id already present in `project`: track and timeline-clip ids
+/// of the main timeline and of every sequence timeline, text-clip ids,
+/// and media-library item ids. Appended ids are reminted against this
+/// set (see `remint_template_id`).
+fn project_id_set(project: &model::Project) -> BTreeSet<String> {
+    fn collect_timeline(timeline: &model::Timeline, used: &mut BTreeSet<String>) {
+        for track in &timeline.tracks {
+            used.insert(track.id.clone());
+            for clip in &track.clips {
+                used.insert(clip.id.clone());
+            }
+        }
+    }
+    let mut used = BTreeSet::new();
+    collect_timeline(&project.timeline, &mut used);
+    if let Some(sequences) = &project.sequences {
+        for sequence in sequences {
+            collect_timeline(&sequence.timeline, &mut used);
+        }
+    }
+    if let Some(text_clips) = &project.text_clips {
+        for clip in text_clips {
+            used.insert(clip.id.clone());
+        }
+    }
+    for item in &project.media_library.items {
+        used.insert(item.id.clone());
+    }
+    used
+}
+
+/// `base` if no existing track in `project` is named exactly `base`
+/// (case-sensitive), else `"{base} (2)"`, `"{base} (3)"`, ... — the
+/// first suffixed variant not already taken.
+fn unique_template_track_name(base: &str, project: &model::Project) -> String {
+    let name_taken = |candidate: &str| {
+        project
+            .timeline
+            .tracks
+            .iter()
+            .any(|track| track.name == candidate)
+    };
+    if !name_taken(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base} ({suffix})");
+        if !name_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Append `template`'s clips to `project` in place and return how many
+/// clips were added. Pure and deterministic (no I/O, no clock, no
+/// random ids — see the integrator note on `remint_template_id`).
+///
+/// Unlike the replace-style [`apply_template`] (whole
+/// [`model::ProjectFile`], first video track replaced, settings and
+/// duration overwritten, idempotent), this variant is append-only:
+///
+/// * **Empty templates are rejected**: when
+///   [`template_clip_count`] is 0 (no media placeholders and no
+///   non-blank text slots) this returns `Err` before touching
+///   `project`, so a failed call never mutates anything.
+/// * **Exactly one new video track** is appended to
+///   `project.timeline.tracks` on success — named after the template
+///   (see the mapping table), with `" (2)"`, `" (3)"`, ... suffixed
+///   while that exact name is already taken by an existing track. It
+///   holds the template's media placeholder clips; for an all-text
+///   template it holds no timeline clips and instead anchors the
+///   text clips (their `track_id` is this track's id).
+/// * Placeholder [`model::MediaItem`]s for the media clips are
+///   appended to `project.media_library.items`, and the text clips to
+///   `project.text_clips` (created when absent; left untouched when
+///   the template has no non-blank copy slots).
+/// * Everything already in `project` is preserved: existing tracks,
+///   clips, media items, text clips and `project.settings`
+///   (width/height are *not* overwritten). The only other change is
+///   `project.timeline.duration`, raised to
+///   `max(existing, template.duration_secs)` so the appended clips
+///   are covered.
+/// * **Every appended id is reminted** (track, timeline clips, media
+///   items and text clips) against all ids already in `project`, so
+///   applying the same template twice appends a second,
+///   `(2)`-suffixed track whose ids carry the next suffix
+///   (`-template-2`, ...) — appends are deliberately *not*
+///   idempotent.
+/// * On success returns `Ok(n)` where `n` is the number of clips
+///   added — timeline placeholder clips plus text clips, i.e.
+///   exactly [`template_clip_count`] (the appended-track count is
+///   always 1).
+///
+/// # Field mapping
+///
+/// [`TemplateSpec`] stores no [`model::Track`]/[`model::Clip`] values,
+/// so its DTO fields map onto the appended model values as follows
+/// (mirroring `apply_template`'s instantiation, minus its replacing
+/// and settings/duration overwriting):
+///
+/// | `TemplateSpec` field | Appended model destination |
+/// |---|---|
+/// | `id` | Base of every reminted id: track `{id}-track-video-1`, media item `{id}-placeholder-media-{n}`, timeline clip `{id}-placeholder-{n}`, text clip via `template_text_clips` (`{id}-text-{placeholder_id}`); each then passed through the `-template` reminting. |
+/// | `name` | New track's base name (suffixed `" (2)"`, ... on collision); falls back to `id`, then `"Template"`, when blank. |
+/// | `placeholder_count` + `text_slots.len()` (via [`TemplateSpec::media_placeholder_count`]) | Number of timeline placeholder clips (and matching media items), tiling `[0, duration_secs)` back to back like `apply_template`. |
+/// | `duration_secs` | Tiling span above, and `timeline.duration = max(existing, duration_secs)`. |
+/// | `description` | Placeholder clip `label` / media item `name` (via `placeholder_name`) and media item `description` (`None` when blank). |
+/// | `text_slots[].default_text` / `start_time` / `duration` / `position` / `placeholder_id` / `label` | [`model::TextClip`] `text` / `start_time` / `duration` / `transform.position` / id base / font-size rule, via `template_text_clips`; `track_id` is the new track's reminted id. |
+/// | `dimensions()` (aspect) + target `project.settings` | Placeholder media item `metadata`: width/height from the template, frame/sample rate and channels preserved from the target project. |
+/// | `category`, `source_category`, `tags`, `from_color`, `to_color`, `initials` | Not applied: gallery/thumbnail metadata only (no model destination). |
+pub fn apply_template_to_project(
+    template: &Template,
+    project: &mut model::Project,
+) -> Result<usize, String> {
+    let media_count = template.media_placeholder_count();
+    if template_clip_count(template) == 0 {
+        return Err(format!(
+            "cannot apply empty template '{}': no media placeholders and no non-blank text slots",
+            template.id
+        ));
+    }
+
+    // Build everything before mutating `project` (the empty check
+    // above is the only failure path, so a failed call is atomic).
+    let mut used_ids = project_id_set(project);
+    let track_id = remint_template_id(
+        &format!("{}-track-video-1", template.id),
+        &mut used_ids,
+    );
+    let track_name_base = {
+        let name = template.name.trim();
+        if !name.is_empty() {
+            name.to_string()
+        } else if !template.id.trim().is_empty() {
+            template.id.trim().to_string()
+        } else {
+            "Template".to_string()
+        }
+    };
+    let track_name = unique_template_track_name(&track_name_base, project);
+
+    let (width, height) = template.dimensions();
+    let frame_rate = project.settings.frame_rate;
+    let sample_rate = project.settings.sample_rate;
+    let channels = project.settings.channels;
+    let total_duration = f64::from(template.duration_secs);
+    let clip_duration = if media_count > 0 {
+        total_duration / (media_count as f64)
+    } else {
+        0.0
+    };
+
+    let mut clips = Vec::with_capacity(media_count);
+    let mut media_items = Vec::with_capacity(media_count);
+    for index in 0..media_count {
+        let number = index + 1;
+        let name = placeholder_name(template, index);
+        let media_id = remint_template_id(
+            &format!("{}-placeholder-media-{number}", template.id),
+            &mut used_ids,
+        );
+        let clip_id = remint_template_id(
+            &format!("{}-placeholder-{number}", template.id),
+            &mut used_ids,
+        );
+        let start_time = clip_duration * (index as f64);
+        clips.push(model::Clip {
+            id: clip_id,
+            media_id: media_id.clone(),
+            track_id: track_id.clone(),
+            start_time,
+            duration: clip_duration,
+            in_point: 0.0,
+            out_point: clip_duration,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: placeholder_transform(),
+            blend_mode: None,
+            blend_opacity: None,
+            color_grading: None,
+            volume: 1.0,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: Some(name.clone()),
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: BTreeMap::new(),
+        });
+        media_items.push(model::MediaItem {
+            id: media_id,
+            name,
+            media_type: model::MediaType::Video,
+            file_handle: None,
+            blob: None,
+            metadata: model::MediaMetadata {
+                duration: clip_duration,
+                width,
+                height,
+                frame_rate,
+                sample_rate,
+                channels,
+                ..Default::default()
+            },
+            thumbnail_url: None,
+            waveform_data: None,
+            channel_preset: None,
+            channel_layout: None,
+            filmstrip_thumbnails: None,
+            is_placeholder: Some(true),
+            original_url: None,
+            native_source: None,
+            source_file: None,
+            copied_from: None,
+            is_pending: None,
+            kieai_error: None,
+            kieai_task_id: None,
+            markers: None,
+            color_interpretation: None,
+            interpretation: None,
+            vr_properties: None,
+            thumbnail_pixel_aspect: None,
+            raw: None,
+            bin_id: None,
+            label: None,
+            comment: None,
+            description: if template.description.trim().is_empty() {
+                None
+            } else {
+                Some(template.description.to_string())
+            },
+            scene: None,
+            shot: None,
+            take: None,
+            good_take: None,
+            keywords: None,
+            log_comment: None,
+            reel: None,
+            xmp_source: None,
+            imported_at: None,
+            subclip: None,
+            proxy: None,
+            extra: BTreeMap::new(),
+        });
+    }
+
+    // Text clips anchored to the new track, with ids reminted from
+    // `template_text_clips`' deterministic bases.
+    let mut new_text_clips = template_text_clips(template, &track_id);
+    for text_clip in &mut new_text_clips {
+        let base_id = text_clip.id.clone();
+        text_clip.id = remint_template_id(&base_id, &mut used_ids);
+    }
+
+    let added = clips.len() + new_text_clips.len();
+    let new_track = model::Track {
+        id: track_id,
+        track_type: model::TrackType::Video,
+        mode: Some("standard".to_string()),
+        role: None,
+        name: track_name,
+        clips,
+        transitions: Vec::new(),
+        locked: false,
+        hidden: false,
+        muted: false,
+        solo: false,
+        sync_lock: None,
+        solo_safe: None,
+        group_id: None,
+        audio_rack: None,
+        plugin_rack: None,
+        output: None,
+        automation: None,
+        automation_mode: None,
+        sends: None,
+        surround_pan: None,
+        extra: BTreeMap::new(),
+    };
+
+    project.media_library.items.extend(media_items);
+    project.timeline.tracks.push(new_track);
+    if !new_text_clips.is_empty() {
+        let mut existing = project.text_clips.take().unwrap_or_default();
+        existing.extend(new_text_clips);
+        project.text_clips = Some(existing);
+    }
+    project.timeline.duration = project.timeline.duration.max(total_duration);
+    Ok(added)
 }
 
 // ---------------------------------------------------------------------------
@@ -2920,6 +3298,252 @@ mod tests {
                 "builtin-lower-third-text-title"
             ]
         );
+    }
+
+    // -- apply_template_to_project (append-only) --------------------------------
+
+    /// Every track/clip/media/text id in `project`, for uniqueness checks.
+    fn all_project_ids(project: &model::Project) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for track in &project.timeline.tracks {
+            ids.push(track.id.clone());
+            for clip in &track.clips {
+                ids.push(clip.id.clone());
+            }
+        }
+        for clip in project.text_clips.as_deref().unwrap_or(&[]) {
+            ids.push(clip.id.clone());
+        }
+        for item in &project.media_library.items {
+            ids.push(item.id.clone());
+        }
+        ids
+    }
+
+    fn assert_ids_unique(project: &model::Project) {
+        let ids = all_project_ids(project);
+        let unique: BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate ids in {ids:?}");
+    }
+
+    fn blank_text_slot() -> TemplateTextSlot {
+        TemplateTextSlot {
+            placeholder_id: "blank",
+            label: "Blank",
+            default_text: "   ",
+            start_time: 0.0,
+            duration: 1.0,
+            position: model::Point { x: 0.5, y: 0.5 },
+        }
+    }
+
+    #[test]
+    fn template_clip_count_counts_media_and_nonblank_text_slots() {
+        // Slideshow: 5 media placeholders + 1 non-blank caption.
+        assert_eq!(template_clip_count(spec("builtin-slideshow")), 6);
+        // All-text builtins: no media, every copy slot counts.
+        assert_eq!(template_clip_count(spec("builtin-lower-third")), 2);
+        assert_eq!(template_clip_count(spec("builtin-countdown")), 3);
+
+        // Blank copy slots do not count (mirroring `template_text_clips`).
+        let blank = blank_text_slot();
+        let mut blank_only = *spec("builtin-countdown");
+        blank_only.placeholder_count = 1; // 1 slot - 1 text slot = 0 media
+        blank_only.text_slots = &[blank];
+        assert_eq!(template_clip_count(&blank_only), 0);
+
+        // Copy slots outnumbering the editable count saturate media at 0.
+        let mut saturated = *spec("builtin-countdown");
+        saturated.placeholder_count = 1;
+        assert_eq!(template_clip_count(&saturated), 3);
+
+        let mut empty = *spec("builtin-countdown");
+        empty.placeholder_count = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_clip_count(&empty), 0);
+    }
+
+    #[test]
+    fn apply_template_to_project_appends_track_clips_media_and_text() {
+        let template = spec("builtin-slideshow");
+        let mut project = base_project_file().project;
+        project.timeline.duration = 5.0;
+        let tracks_before = project.timeline.tracks.len();
+        assert_eq!(template_clip_count(template), 6);
+
+        let added = apply_template_to_project(template, &mut project)
+            .expect("slideshow is not empty");
+        assert_eq!(added, 6, "5 timeline clips + 1 text clip");
+
+        // One new track appended at the end, named after the template.
+        assert_eq!(project.timeline.tracks.len(), tracks_before + 1);
+        let new_track = project.timeline.tracks.last().expect("appended track");
+        assert_eq!(new_track.track_type, model::TrackType::Video);
+        assert_eq!(new_track.name, "Photo Slideshow");
+        assert_eq!(new_track.clips.len(), 5);
+        for (index, clip) in new_track.clips.iter().enumerate() {
+            assert_eq!(clip.track_id, new_track.id, "clip {index}");
+            assert_eq!(clip.start_time, 6.0 * index as f64, "clip {index}");
+            assert_eq!(clip.duration, 6.0, "clip {index}");
+            // Reminted: never the deterministic original id.
+            assert_ne!(
+                clip.id,
+                format!("{}-placeholder-{}", template.id, index + 1),
+                "clip {index}"
+            );
+            assert!(clip.id.ends_with("-template"), "clip {index}: {}", clip.id);
+            // The referenced placeholder media item was appended too.
+            let media = project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == clip.media_id)
+                .expect("placeholder media item");
+            assert_eq!(media.name, clip.label.as_deref().expect("label"));
+            assert_eq!((media.metadata.width, media.metadata.height), (1920, 1080));
+            // Target settings preserved for the media metadata.
+            assert_eq!(media.metadata.frame_rate, 24.0);
+        }
+        assert_eq!(project.media_library.items.len(), 5);
+
+        // The caption copy slot became a text clip anchored to the new
+        // track, with a reminted id.
+        let text_clips = project.text_clips.as_deref().expect("text clips");
+        assert_eq!(text_clips.len(), 1);
+        assert_eq!(text_clips[0].text, "My Photo Album");
+        assert_eq!(text_clips[0].track_id, new_track.id);
+        assert_ne!(text_clips[0].id, "builtin-slideshow-text-caption");
+        assert!(text_clips[0].id.ends_with("-template"));
+
+        // Append-only: existing tracks/settings preserved, duration
+        // only raised to cover the template.
+        assert_eq!(project.timeline.tracks[0].id, "video-1");
+        assert_eq!(project.settings.width, 640);
+        assert_eq!(project.settings.height, 480);
+        assert_eq!(project.timeline.duration, 30.0);
+        assert_ids_unique(&project);
+    }
+
+    #[test]
+    fn apply_template_to_project_all_text_template_appends_track_and_text_clips() {
+        let template = spec("builtin-lower-third");
+        let mut project = base_project_file().project;
+        let tracks_before = project.timeline.tracks.len();
+
+        let added = apply_template_to_project(template, &mut project)
+            .expect("lower third is not empty");
+        assert_eq!(added, 2, "0 timeline clips + 2 text clips");
+        assert_eq!(added, template_clip_count(template));
+        assert!(project.media_library.items.is_empty());
+
+        assert_eq!(project.timeline.tracks.len(), tracks_before + 1);
+        let new_track = project.timeline.tracks.last().expect("appended track");
+        assert_eq!(new_track.name, "Lower Third");
+        assert!(new_track.clips.is_empty());
+
+        let text_clips = project.text_clips.as_deref().expect("text clips");
+        assert_eq!(text_clips.len(), 2);
+        assert_eq!(text_clips[0].text, "John Smith");
+        assert!(text_clips
+            .iter()
+            .all(|clip| clip.track_id == new_track.id));
+        assert_ids_unique(&project);
+    }
+
+    #[test]
+    fn apply_template_to_project_reapply_remints_ids_and_suffixes_name() {
+        let template = spec("builtin-slideshow");
+        let mut project = base_project_file().project;
+
+        apply_template_to_project(template, &mut project).expect("first apply");
+        let first_ids: BTreeSet<String> = all_project_ids(&project).into_iter().collect();
+        let tracks_after_first = project.timeline.tracks.len();
+
+        let added = apply_template_to_project(template, &mut project).expect("reapply");
+        assert_eq!(added, 6);
+        assert_eq!(project.timeline.tracks.len(), tracks_after_first + 1);
+
+        // Second appended track: name suffix and `-template-2` ids,
+        // disjoint from every id minted by the first apply.
+        let second_track = project.timeline.tracks.last().expect("second track");
+        assert_eq!(second_track.name, "Photo Slideshow (2)");
+        assert!(second_track.id.ends_with("-template-2"), "{}", second_track.id);
+        assert!(!first_ids.contains(&second_track.id));
+        assert!(second_track
+            .clips
+            .iter()
+            .all(|clip| clip.id.ends_with("-template-2") && !first_ids.contains(&clip.id)));
+        // The second batch's media items and text clip are fresh too.
+        assert!(second_track.clips.iter().all(|clip| project
+            .media_library
+            .items
+            .iter()
+            .any(|item| item.id == clip.media_id && !first_ids.contains(&item.id))));
+        let text_clips = project.text_clips.as_deref().expect("text clips");
+        assert_eq!(text_clips.len(), 2);
+        assert!(text_clips[1].id.ends_with("-template-2"));
+        assert!(!first_ids.contains(&text_clips[1].id));
+        assert_ids_unique(&project);
+    }
+
+    #[test]
+    fn apply_template_to_project_suffixes_colliding_track_names() {
+        // "(2)" when the base name is taken, "(3)" once "(2)" is too.
+        let mut project = base_project_file().project;
+        project
+            .timeline
+            .tracks
+            .push(track("existing-1", model::TrackType::Video, "Photo Slideshow"));
+        project.timeline.tracks.push(track(
+            "existing-2",
+            model::TrackType::Video,
+            "Photo Slideshow (2)",
+        ));
+        apply_template_to_project(spec("builtin-slideshow"), &mut project)
+            .expect("apply with colliding names");
+        let new_track = project.timeline.tracks.last().expect("appended track");
+        assert_eq!(new_track.name, "Photo Slideshow (3)");
+        assert_ids_unique(&project);
+
+        // And the plain collision stops at "(2)".
+        let mut project = base_project_file().project;
+        project
+            .timeline
+            .tracks
+            .push(track("existing-1", model::TrackType::Video, "Lower Third"));
+        apply_template_to_project(spec("builtin-lower-third"), &mut project)
+            .expect("apply with colliding name");
+        assert_eq!(
+            project.timeline.tracks.last().expect("appended track").name,
+            "Lower Third (2)"
+        );
+    }
+
+    #[test]
+    fn apply_template_to_project_rejects_empty_template_without_mutating() {
+        let mut empty = *spec("builtin-countdown");
+        empty.placeholder_count = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_clip_count(&empty), 0);
+
+        let mut project = base_project_file().project;
+        let before = project.clone();
+        let error = apply_template_to_project(&empty, &mut project)
+            .expect_err("empty template must be rejected");
+        assert!(error.contains("empty"), "{error}");
+        assert!(error.contains("builtin-countdown"), "{error}");
+        assert_eq!(project, before, "failed apply must not mutate");
+
+        // A template whose only slot is blank copy is empty too.
+        let blank = blank_text_slot();
+        let mut blank_only = *spec("builtin-countdown");
+        blank_only.placeholder_count = 1;
+        blank_only.text_slots = &[blank];
+        assert_eq!(template_clip_count(&blank_only), 0);
+        let error = apply_template_to_project(&blank_only, &mut project)
+            .expect_err("blank-only template must be rejected");
+        assert!(error.contains("empty"), "{error}");
+        assert_eq!(project, before);
     }
 
     // -- template summaries and detail text ------------------------------------

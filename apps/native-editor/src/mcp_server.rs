@@ -66,7 +66,8 @@
 //!
 //! JSON-RPC surface: `initialize`, `notifications/initialized` +
 //! `notifications/cancelled` (202 empty), `ping`, `tools/list`,
-//! `tools/call`, `resources/list`, `resources/read`; anything else is
+//! `tools/call`, `resources/list`, `resources/read`, `prompts/list`,
+//! `prompts/get`; anything else is
 //! `-32601` (unknown notifications are dropped with 202). Batch arrays
 //! are handled sequentially, as in
 //! desktop-tauri. `tools/call` is served in-process from the
@@ -166,6 +167,13 @@ pub const PROJECT_INFO_RESOURCE_URI: &str = "openeditor://project-info";
 /// `mimeType` of the `resources/read` contents for
 /// [`PROJECT_INFO_RESOURCE_URI`] (the contents text is JSON).
 pub const PROJECT_INFO_RESOURCE_MIME_TYPE: &str = "application/json";
+/// `name` of the sole static prompt served by `prompts/list` and
+/// `prompts/get`: summarize the current project from its snapshot.
+pub const SUMMARIZE_PROJECT_PROMPT_NAME: &str = "summarize_project";
+/// `description` of [`SUMMARIZE_PROJECT_PROMPT_NAME`], reported by both
+/// `prompts/list` and `prompts/get`.
+pub const SUMMARIZE_PROJECT_PROMPT_DESCRIPTION: &str =
+    "Summarize the current project structure";
 /// Maximum number of concurrent MCP connection threads (audit F4
 /// remainder): slots are try-acquired non-blocking at accept time; a
 /// connection arriving while this many are in flight gets an immediate
@@ -1177,7 +1185,7 @@ fn handle_rpc_message(
             &id,
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
+                "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}, "prompts": {"listChanged": false}},
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION,
@@ -1224,6 +1232,40 @@ fn handle_rpc_message(
                         "uri": uri,
                         "mimeType": PROJECT_INFO_RESOURCE_MIME_TYPE,
                         "text": text,
+                    }],
+                }),
+            ))
+        }
+        "prompts/list" => Some(rpc_reply(
+            &id,
+            json!({"prompts": prompts_list_value()}),
+        )),
+        "prompts/get" => {
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    "Invalid params: missing prompt name",
+                ));
+            }
+            if name != SUMMARIZE_PROJECT_PROMPT_NAME {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    &format!("Invalid params: unknown prompt: {name}"),
+                ));
+            }
+            let snapshot = project_info_snapshot(state).to_string();
+            let text = format!("Summarize this OpenEditor project: {snapshot}");
+            Some(rpc_reply(
+                &id,
+                json!({
+                    "description": SUMMARIZE_PROJECT_PROMPT_DESCRIPTION,
+                    "messages": [{
+                        "role": "user",
+                        "content": {"type": "text", "text": text},
                     }],
                 }),
             ))
@@ -1348,6 +1390,19 @@ pub fn resources_list_value() -> Value {
         "name": "Project info",
         "description": "Current project info from the native editor snapshot: projectName (null when no project is open) and route. Read-only.",
         "mimeType": PROJECT_INFO_RESOURCE_MIME_TYPE,
+    })])
+}
+
+/// `prompts/list` result array (2025-11-25): the sole static prompt this
+/// host serves, [`SUMMARIZE_PROJECT_PROMPT_NAME`]. It takes no arguments;
+/// `prompts/get` embeds the [`project_info_snapshot`] object (the same
+/// `projectName`/`route` fields as the `get_project_info` tool and the
+/// project-info resource) as compact JSON in its user message.
+pub fn prompts_list_value() -> Value {
+    Value::Array(vec![json!({
+        "name": SUMMARIZE_PROJECT_PROMPT_NAME,
+        "description": SUMMARIZE_PROJECT_PROMPT_DESCRIPTION,
+        "arguments": [],
     })])
 }
 
@@ -2034,6 +2089,10 @@ mod tests {
         assert_eq!(reply["result"]["capabilities"]["tools"]["listChanged"], json!(false));
         assert_eq!(
             reply["result"]["capabilities"]["resources"],
+            json!({"listChanged": false})
+        );
+        assert_eq!(
+            reply["result"]["capabilities"]["prompts"],
             json!({"listChanged": false})
         );
     }

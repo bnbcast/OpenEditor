@@ -23,11 +23,14 @@
 //! inside [`PresenceState`]: [`CollabTransport`] is the trait,
 //! [`LoopbackTransport`] is a working in-process transport (a shared
 //! bus keyed by URL, also exposed as [`loopback_pair`] for tests /
-//! demos), and [`WebSocketTransport`] (alias [`WebSocketStub`]) is
-//! the honest stub for real servers -- its `connect` returns
-//! [`CollabError::NotConfigured`], so the "cloud not configured"
-//! semantics above are preserved for real URLs until a websocket
-//! implementation lands. [`CollabSession`] owns a transport plus a
+//! demos), [`WebSocketTransport`] is the real blocking-tungstenite
+//! transport for real servers (T922 P1: one worker thread owns the
+//! socket, `ws://` only, no auto-reconnect -- see its docs), and
+//! [`WebSocketStub`] remains the honest stub beside it -- its
+//! `connect` always returns [`CollabError::NotConfigured`], so the
+//! "cloud not configured" semantics above are preserved for any
+//! session still wired to the stub ([`CollabSession::default`]
+//! uses the stub). [`CollabSession`] owns a transport plus a
 //! [`PresenceState`] and keeps them in sync ([`CollabSession::pump`]
 //! applies transport events to the participant list,
 //! [`CollabSession::sync_from_state`] pushes the local participant's
@@ -71,9 +74,11 @@
 //! default). [`CollabIdentity`] sanitises caller-supplied hello
 //! identity (blank `client_id` -> `"anon"`, blank `key` stays blank so
 //! the server's `forbidden` rejection stays honest, name/colour via
-//! the T718 sanitisers); its `Debug` redacts the key. A tungstenite
-//! transport (follow-up, no new deps here) can consume this layer
-//! unchanged.
+//! the T718 sanitisers); its `Debug` redacts the key. The P1
+//! [`WebSocketTransport`] consumes this layer unchanged: hello first,
+//! welcome/peers diffed into T718 events, presence flushed once
+//! joined, app ping every 25s; auto-reconnect, `wss://` and rename
+//! handling are P2 (design §12).
 //!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
@@ -106,7 +111,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::frame::CloseFrame;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::Message;
 
 /// Error recorded when connecting with no server URL configured. The
 /// native editor ships with no collaboration server configured, so
@@ -1032,22 +1044,24 @@ pub fn loopback_session(room: &str) -> CollabSession {
     CollabSession::loopback_session(room)
 }
 
-// -- WebSocketTransport: the honest stub for real servers -----------
+// -- WebSocketStub (honest stub) + WebSocketTransport (real, T922 P1) --
 
-/// Stub [`CollabTransport`] for real (network) servers: there is no
-/// websocket implementation in this crate yet, so `connect` always
+/// Stub [`CollabTransport`] for real (network) servers, kept beside
+/// the real [`WebSocketTransport`] (T922 P1 split it out: it was
+/// formerly a type alias of `WebSocketTransport`). `connect` always
 /// returns [`CollabError::NotConfigured`] (message
 /// [`CLOUD_NOT_CONFIGURED`]) -- for blank and real URLs alike -- and
 /// the transport never reports connected. This preserves the
 /// pre-T718 stub semantics: the UI must not claim a cloud
-/// connection that does not exist. Replace its `connect` body when
-/// the websocket transport lands.
+/// connection that does not exist. [`CollabSession::default`] /
+/// [`CollabSession::websocket_stub`] use this stub, so an unwired
+/// session keeps failing honestly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WebSocketTransport {
+pub struct WebSocketStub {
     attempted_url: Option<String>,
 }
 
-impl WebSocketTransport {
+impl WebSocketStub {
     pub fn new() -> Self {
         Self::default()
     }
@@ -1059,10 +1073,7 @@ impl WebSocketTransport {
     }
 }
 
-/// Alias for [`WebSocketTransport`]: the default stub transport.
-pub type WebSocketStub = WebSocketTransport;
-
-impl CollabTransport for WebSocketTransport {
+impl CollabTransport for WebSocketStub {
     fn connect(&mut self, url: &str) -> Result<(), CollabError> {
         let url = url.trim();
         self.attempted_url = if url.is_empty() {
@@ -1087,6 +1098,604 @@ impl CollabTransport for WebSocketTransport {
 
     fn is_connected(&self) -> bool {
         false
+    }
+}
+
+/// App-level ping cadence (design §6): the worker sends
+/// [`ping_frame`] this often while joined; the server's `pong`
+/// produces no native event.
+pub const COLLAB_WS_PING_INTERVAL_SECS: u64 = 25;
+
+/// Worker read-poll tick: the underlying `TcpStream` read timeout
+/// bounding every worker loop iteration (command drain, presence
+/// flush, ping check, socket read).
+const WS_READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Command channel (UI thread -> worker thread) for
+/// [`WebSocketTransport`].
+enum WsCmd {
+    /// Latest sanitized presence (coalesced; presence is ephemeral).
+    Presence(PresenceUpdate),
+    /// Stop: worker sends close 1000 `"left"` (best effort) and exits.
+    Disconnect,
+}
+
+/// Live worker state owned by [`WebSocketTransport`]: the command
+/// sender, the event receiver drained by `poll_events`, the
+/// joined/live flag set by the worker after `welcome`, and the
+/// worker handle.
+struct WebSocketInner {
+    cmd_tx: mpsc::Sender<WsCmd>,
+    event_rx: mpsc::Receiver<CollabEvent>,
+    live: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    /// Canonical URL this worker was spawned for.
+    url: String,
+}
+
+/// Real blocking [`CollabTransport`] over a websocket (T922 P1,
+/// design §9/§12): one dedicated worker thread owns the tungstenite
+/// socket exclusively (blocking `tungstenite::connect` in the
+/// worker, `hello` first, then the pure wire layer above); the
+/// caller thread talks only through mpsc channels and an atomic
+/// live flag, so no network IO ever blocks the UI. Phase 1 is
+/// `ws://` only and single-attempt: no TLS features are enabled
+/// (`wss://` is P2) and there is no auto-reconnect (P2).
+///
+/// Identity: the [`CollabTransport::connect`] trait carries only a
+/// URL, but `hello` must be the first frame, so the hello identity
+/// is set on this struct before connecting via
+/// [`Self::with_identity`]. Without one, the hello uses
+/// [`CollabIdentity::default`] (`client_id` `"anon"`, name
+/// `"Unknown"`). The invite `key` is held in memory only and is
+/// redacted in `Debug` (via [`CollabIdentity`]); it is never logged
+/// and never enters the URL.
+///
+/// `connect` semantics:
+///
+/// * Synchronous validation only: blank URL or a bare origin with
+///   no room path -> [`CollabError::NotConfigured`]; malformed URL
+///   or a non-`ws`/`wss`/`http`/`https` scheme (including
+///   `loopback://`, which only [`LoopbackTransport`] accepts) ->
+///   [`CollabError::InvalidUrl`]; `wss://`/`https://` ->
+///   [`CollabError::Transport`] (no TLS feature in P1). Pass a full
+///   canonical `ws://host/v1/collab/rooms/{room}/ws` URL (see
+///   [`ws_url_for_room`]).
+/// * A valid `ws://` URL spawns the worker and returns `Ok(())`
+///   immediately; the handshake happens in the worker.
+///   [`Self::is_connected`] is `false` until `welcome` arrives.
+///   Handshake/network failures surface asynchronously as
+///   [`CollabEvent::Error`] carrying the HTTP status or IO text
+///   (e.g. `collaboration handshake failed (HTTP 403 ...)`) and
+///   mark the transport disconnected -- no reconnect in P1; the
+///   caller reconnects by calling `connect` again. Inbound wire
+///   `error` frames become `Error("{code}: {message}")`, and socket
+///   close frames map by code (4403 = forbidden, 4409 =
+///   client-id-in-use/replaced) into `Error` events.
+/// * Connecting to the URL already live is an idempotent `Ok(())`;
+///   connecting elsewhere first disconnects the old worker (close
+///   1000 `"left"`).
+///
+/// Presence: [`Self::send_presence`] sanitizes and posts to the
+/// worker, which keeps only the latest (coalescing bursts), holds
+/// it until `welcome`, then flushes it and dedupes identical
+/// consecutive frames. Before any `connect` it goes nowhere (stub
+/// parity). Name/colour are not in the wire presence frame (they
+/// live only in `hello`): changing them takes effect on the next
+/// connect via a new [`Self::with_identity`] -- the automatic
+/// rename-reconnect is P2.
+///
+/// `disconnect` signals the worker (best-effort close 1000
+/// `"left"`), then joins it with a bounded wait (so dropping or
+/// disconnecting during a still-blocking handshake detaches
+/// instead of hanging the caller). Dropping a connected transport
+/// does the same.
+///
+/// Unlike the stub this type cannot derive `Clone`/`PartialEq`/
+/// `Eq` (it owns channels and a thread handle); `Default` is
+/// `new()`. [`WebSocketStub`] keeps the old stub behaviour and
+/// derives for any wiring that wants them.
+pub struct WebSocketTransport {
+    inner: Option<WebSocketInner>,
+    identity: Option<CollabIdentity>,
+    attempted_url: Option<String>,
+}
+
+impl WebSocketTransport {
+    /// A fresh, disconnected transport with no identity (hello
+    /// falls back to anonymous/`"Unknown"`; see the type docs).
+    pub fn new() -> Self {
+        Self {
+            inner: None,
+            identity: None,
+            attempted_url: None,
+        }
+    }
+
+    /// Builder: set the [`CollabIdentity`] whose sanitized fields
+    /// are sent in the `hello` frame at the next `connect`. Calling
+    /// this while connected stores the identity for the *next*
+    /// connect only; the live socket keeps the hello it was joined
+    /// with (rename-reconnect is P2).
+    pub fn with_identity(mut self, identity: CollabIdentity) -> Self {
+        self.identity = Some(identity.sanitized());
+        self
+    }
+
+    /// The identity set via [`Self::with_identity`], if any.
+    pub fn identity(&self) -> Option<&CollabIdentity> {
+        self.identity.as_ref()
+    }
+
+    /// The last non-blank URL a `connect` attempt was made with
+    /// (cleared by `disconnect`, and by a blank attempt while
+    /// disconnected).
+    pub fn attempted_url(&self) -> Option<&str> {
+        self.attempted_url.as_deref()
+    }
+}
+
+impl Default for WebSocketTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for WebSocketTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketTransport")
+            .field("attempted_url", &self.attempted_url)
+            .field("url", &self.inner.as_ref().map(|inner| inner.url.as_str()))
+            .field("connected", &self.is_connected())
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+/// Canonicalize a `connect` URL for [`WebSocketTransport`] (see its
+/// docs for the error mapping). Accepted inputs: full canonical
+/// `ws(s)://host[:port]/path...` URLs and their `http(s)://`
+/// spellings (scheme remapped like [`ws_url_for_room`]); any query
+/// or fragment is dropped so no key-like token can reach the wire
+/// URL from here.
+fn normalize_ws_connect_url(url: &str) -> Result<String, CollabError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(CollabError::NotConfigured);
+    }
+    if url.chars().any(|c| c.is_control()) {
+        return Err(CollabError::InvalidUrl(url.to_string()));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(CollabError::InvalidUrl(url.to_string()));
+    };
+    let ws_scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return Err(CollabError::InvalidUrl(url.to_string())),
+    };
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = clean_ws_authority(&rest[..authority_end])
+        .ok_or_else(|| CollabError::InvalidUrl(url.to_string()))?;
+    if ws_scheme == "wss" {
+        // No TLS features are enabled in P1 (ws:// only); the rustls
+        // `wss://` path is P2 (design §11.3/§12).
+        return Err(CollabError::Transport(
+            "wss:// collaboration requires TLS support (rustls), \
+             which is not enabled in P1; use ws://"
+                .to_string(),
+        ));
+    }
+    let raw_path = &rest[authority_end..];
+    let path_end = raw_path
+        .find(|c| c == '?' || c == '#')
+        .unwrap_or(raw_path.len());
+    let path = &raw_path[..path_end];
+    if path.is_empty() || path == "/" {
+        // Bare origin: no room is configured on the transport in
+        // P1, so there is no canonical room URL to build -- fail
+        // honestly instead of inventing a room.
+        return Err(CollabError::NotConfigured);
+    }
+    Ok(format!("{ws_scheme}://{authority}{path}"))
+}
+
+/// Whether a tungstenite error is just a read-timeout poll tick (no
+/// frame yet): the underlying stream timeout surfaces as
+/// `WouldBlock` (Windows) or `TimedOut` (Unix); `Interrupted` is
+/// treated the same way.
+fn ws_err_is_would_block(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            )
+    )
+}
+
+/// Send one text frame, retrying would-block flushes briefly. Any
+/// other error is returned to the caller (which maps it to a
+/// terminal `Error` event -- no reconnect in P1).
+fn ws_send_text<S: std::io::Read + std::io::Write>(
+    socket: &mut tungstenite::WebSocket<S>,
+    text: String,
+) -> Result<(), tungstenite::Error> {
+    let mut attempt = 0u32;
+    loop {
+        match socket.send(Message::Text(text.clone())) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if attempt < 50 && ws_err_is_would_block(&error) {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Worker-side text for a failed `connect` handshake: the HTTP
+/// status for a non-101 handshake reply (403 forbidden origin,
+/// 404 room, ...), else the transport error's own text (which names
+/// e.g. the disabled-TLS case for `wss://`).
+fn ws_connect_error_message(error: &tungstenite::Error) -> String {
+    match error {
+        tungstenite::Error::Http(response) => {
+            format!("collaboration handshake failed (HTTP {})", response.status())
+        }
+        _ => format!("collaboration connection failed: {error}"),
+    }
+}
+
+/// Map a peer close frame to the `Error` event text (design §5.5):
+/// 4403 is the server's bad-key `forbidden`, 4409 a clientId
+/// clash/replacement; both are terminal in P1 (no reconnect).
+fn ws_close_error_message(frame: Option<CloseFrame>) -> String {
+    match frame {
+        Some(frame) => {
+            let code = u16::from(frame.code);
+            let reason = frame.reason.to_string();
+            let suffix = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            };
+            match code {
+                4403 => format!("forbidden: connection closed with code 4403{suffix}"),
+                4409 => {
+                    format!("client-id-in-use/replaced: connection closed with code 4409{suffix}")
+                }
+                _ => format!("connection closed with code {code}{suffix}"),
+            }
+        }
+        None => "connection closed".to_string(),
+    }
+}
+
+/// `peers` with our own client ids removed (the transport-side
+/// half of `diff_peers`' no-self-filter contract, mirroring
+/// loopback's no-self-echo).
+fn wire_peers_excluding_self(peers: &[WirePeer], own_ids: &[String]) -> Vec<WirePeer> {
+    peers
+        .iter()
+        .filter(|peer| {
+            let id = sanitize_collab_id(&peer.client_id);
+            !own_ids.iter().any(|own| own == &id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Diff a fresh full peer list against `prev` (both self-filtered),
+/// update `prev`, and forward the synthesized events. Returns
+/// `false` when the event receiver is gone (transport dropped).
+fn ws_emit_peers_diff(
+    peers: &[WirePeer],
+    prev: &mut Vec<WirePeer>,
+    own_ids: &[String],
+    event_tx: &mpsc::Sender<CollabEvent>,
+) -> bool {
+    let next = wire_peers_excluding_self(peers, own_ids);
+    let events = diff_peers(prev, &next);
+    *prev = next;
+    for event in events {
+        if event_tx.send(event).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Join a worker handle, waiting at most ~2s: an established worker
+/// exits within one read-poll tick of a disconnect command, but a
+/// worker still blocked in the initial `connect` handshake must
+/// not hang the caller -- then the handle is detached (dropped)
+/// and the worker exits on its own once the socket resolves (it
+/// re-checks the queued disconnect command; a handshake timeout is
+/// P2 polish).
+fn ws_join_bounded(handle: JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+/// Send one (sanitized) `Error` event; a gone receiver just means
+/// the transport was dropped, which the worker treats as exit.
+fn ws_emit_error(event_tx: &mpsc::Sender<CollabEvent>, message: String) {
+    let _ = event_tx.send(CollabEvent::Error(sanitize_error_message(&message)));
+}
+
+/// Terminal worker failure: clear the live flag and emit one
+/// `Error` event (the caller then returns, ending the thread --
+/// no reconnect in P1).
+fn ws_fail(event_tx: &mpsc::Sender<CollabEvent>, live: &AtomicBool, message: String) {
+    live.store(false, Ordering::SeqCst);
+    ws_emit_error(event_tx, message);
+}
+
+/// The [`WebSocketTransport`] worker thread: connect, hello, then a
+/// poll loop (command drain -> presence flush -> ping check ->
+/// socket read with a short read timeout). Owns the socket
+/// exclusively; failures emit one terminal `Error` event, clear
+/// `live`, and exit the thread (NO auto-reconnect in P1 -- P2 wraps
+/// this loop in the backoff policy, reusing the tracked last seq).
+fn ws_worker(
+    url: String,
+    identity: CollabIdentity,
+    cmd_rx: mpsc::Receiver<WsCmd>,
+    event_tx: mpsc::Sender<CollabEvent>,
+    live: Arc<AtomicBool>,
+) {
+    let mut socket = match tungstenite::connect(url.as_str()) {
+        Ok((socket, _response)) => socket,
+        Err(error) => {
+            ws_fail(&event_tx, &live, ws_connect_error_message(&error));
+            return;
+        }
+    };
+    // Bound every read so the loop stays responsive to commands and
+    // the ping timer. A TLS stream (P2) has no plain TcpStream to
+    // set this on here; the `ws://`-only P1 socket is always Plain.
+    if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+        let _ = tcp.set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
+    }
+    // Hello is always the first frame (server rejects anything else).
+    if let Err(error) = ws_send_text(&mut socket, hello_frame(&identity)) {
+        ws_fail(&event_tx, &live, format!("collaboration connection failed: {error}"));
+        return;
+    }
+
+    let mut joined = false;
+    let mut own_ids: Vec<String> = vec![identity.client_id.clone()];
+    let mut prev_peers: Vec<WirePeer> = Vec::new();
+    let mut latest_presence: Option<PresenceUpdate> = None;
+    let mut last_sent_presence: Option<String> = None;
+    // Room head from `welcome`, tracked for the P2 reconnect hello
+    // (`hello_frame_with_last_seq`); unused while P1 is single-attempt.
+    let mut _last_seq: u64 = 0;
+    let mut last_ping = Instant::now();
+
+    loop {
+        // 1. Drain commands (latest presence wins; disconnect stops).
+        let mut stop = false;
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(WsCmd::Presence(update)) => latest_presence = Some(update.sanitized()),
+                Ok(WsCmd::Disconnect) => {
+                    stop = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if stop {
+            // Local disconnect = WS close 1000 "left" (design D6:
+            // there is no wire leave message). Best effort only.
+            let _ = socket.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "left".into(),
+            })));
+            live.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        // 2. Flush the latest queued presence once joined (held
+        // from before `welcome`), skipping exact repeats.
+        if joined {
+            if let Some(update) = latest_presence.take() {
+                let frame = presence_frame(&update, &identity.client_id);
+                if last_sent_presence.as_deref() != Some(frame.as_str()) {
+                    if let Err(error) = ws_send_text(&mut socket, frame.clone()) {
+                        ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
+                        return;
+                    }
+                    last_sent_presence = Some(frame);
+                }
+            }
+        }
+
+        // 3. App-level ping every COLLAB_WS_PING_INTERVAL_SECS.
+        if joined && last_ping.elapsed() >= Duration::from_secs(COLLAB_WS_PING_INTERVAL_SECS) {
+            if let Err(error) = ws_send_text(&mut socket, ping_frame()) {
+                ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
+                return;
+            }
+            last_ping = Instant::now();
+        }
+
+        // 4. One socket read (bounded by the read timeout above).
+        let incoming: Option<String> = match socket.read() {
+            Ok(Message::Text(text)) => Some(text),
+            Ok(Message::Binary(bytes)) => String::from_utf8(bytes).ok(),
+            Ok(Message::Close(frame)) => {
+                ws_fail(&event_tx, &live, ws_close_error_message(frame));
+                return;
+            }
+            // Ping frames are auto-ponged by tungstenite on read;
+            // pong/frame messages carry nothing for phase 1.
+            Ok(_) => None,
+            Err(error) if ws_err_is_would_block(&error) => None,
+            Err(error) => {
+                if matches!(error, tungstenite::Error::ConnectionClosed) {
+                    ws_fail(&event_tx, &live, "collaboration connection closed by server".to_string());
+                } else {
+                    ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
+                }
+                return;
+            }
+        };
+        let Some(text) = incoming else {
+            continue;
+        };
+
+        match parse_wire_message(&text) {
+            CollabWireEvent::Welcome {
+                client_id,
+                seq,
+                peers,
+                ..
+            } => {
+                joined = true;
+                _last_seq = seq;
+                last_ping = Instant::now();
+                if !own_ids.contains(&client_id) {
+                    own_ids.push(client_id);
+                }
+                if !ws_emit_peers_diff(&peers, &mut prev_peers, &own_ids, &event_tx) {
+                    live.store(false, Ordering::SeqCst);
+                    return;
+                }
+                live.store(true, Ordering::SeqCst);
+            }
+            CollabWireEvent::Peers { peers } => {
+                if !ws_emit_peers_diff(&peers, &mut prev_peers, &own_ids, &event_tx) {
+                    live.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+            CollabWireEvent::Error { code, message } => {
+                let text = match (code.is_empty(), message.is_empty()) {
+                    (true, true) => "collaboration server error".to_string(),
+                    (true, false) => message,
+                    (false, true) => code,
+                    (false, false) => format!("{code}: {message}"),
+                };
+                ws_emit_error(&event_tx, text);
+            }
+            // Pong only refreshes liveness (no timer in P1);
+            // unknown/phase-2 frames are dropped here (the pure
+            // parser preserves them as Unknown for other callers).
+            CollabWireEvent::Pong | CollabWireEvent::Unknown(_) => {}
+        }
+        // Read here so the P2 seq bookkeeping above is not dead
+        // state; P1 single-attempt never sends it back yet.
+        let _ = _last_seq;
+    }
+}
+
+impl CollabTransport for WebSocketTransport {
+    fn connect(&mut self, url: &str) -> Result<(), CollabError> {
+        let url = url.trim();
+        if url.is_empty() {
+            if self.inner.is_none() {
+                self.attempted_url = None;
+            }
+            return Err(CollabError::NotConfigured);
+        }
+        self.attempted_url = Some(url.to_string());
+        let canonical = normalize_ws_connect_url(url)?;
+        if let Some(inner) = &self.inner {
+            let worker_done = inner
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished());
+            if inner.url == canonical && !worker_done {
+                return Ok(()); // already live/connecting to this URL
+            }
+        }
+        // Different URL (or a finished worker): leave the old room
+        // first, exactly like LoopbackTransport moving rooms. This
+        // clears attempted_url, so restore it below.
+        self.disconnect();
+        self.attempted_url = Some(url.to_string());
+
+        let identity = self.identity.clone().unwrap_or_default().sanitized();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let live = Arc::new(AtomicBool::new(false));
+        let worker_live = Arc::clone(&live);
+        let worker_url = canonical.clone();
+        let handle = std::thread::spawn(move || {
+            ws_worker(worker_url, identity, cmd_rx, event_tx, worker_live)
+        });
+        self.inner = Some(WebSocketInner {
+            cmd_tx,
+            event_rx,
+            live,
+            handle: Some(handle),
+            url: canonical,
+        });
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            self.attempted_url = None;
+            return;
+        };
+        let _ = inner.cmd_tx.send(WsCmd::Disconnect);
+        if let Some(handle) = inner.handle.take() {
+            ws_join_bounded(handle);
+        }
+        self.attempted_url = None;
+    }
+
+    fn poll_events(&mut self) -> Vec<CollabEvent> {
+        let Some(inner) = &self.inner else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        loop {
+            match inner.event_rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        events
+    }
+
+    fn send_presence(&mut self, p: &PresenceUpdate) {
+        let Some(inner) = &self.inner else {
+            return; // never connected: goes nowhere (stub parity)
+        };
+        let _ = inner.cmd_tx.send(WsCmd::Presence(p.sanitized()));
+    }
+
+    fn is_connected(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.live.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for WebSocketTransport {
+    /// A connected transport dropped without `disconnect` still
+    /// signals the worker (close 1000 `"left"`, bounded join) --
+    /// mirroring `LoopbackTransport`'s drop-notifies-peers.
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -1249,9 +1858,11 @@ impl SmoothedPlayheads {
 ///   factory guarantees a [`LoopbackTransport`].
 ///
 /// The default session ([`CollabSession::websocket_stub`] /
-/// `CollabSession::default()`) uses [`WebSocketTransport`], so an
+/// `CollabSession::default()`) uses [`WebSocketStub`], so an
 /// unwired session fails honestly with
 /// [`CollabError::NotConfigured`] instead of faking a connection.
+/// Wire a real [`WebSocketTransport`] explicitly via
+/// [`Self::from_transport`] to reach a server.
 pub struct CollabSession {
     pub transport: Box<dyn CollabTransport>,
     pub state: PresenceState,
@@ -1325,10 +1936,12 @@ impl CollabSession {
         session
     }
 
-    /// Session on the [`WebSocketTransport`] stub: every connect
-    /// fails with [`CollabError::NotConfigured`].
+    /// Session on the [`WebSocketStub`] stub: every connect
+    /// fails with [`CollabError::NotConfigured`]. (The real
+    /// [`WebSocketTransport`] is wired explicitly via
+    /// [`Self::from_transport`].)
     pub fn websocket_stub() -> Self {
-        Self::from_transport(WebSocketTransport::new())
+        Self::from_transport(WebSocketStub::new())
     }
 
     /// Whether the underlying transport is connected.

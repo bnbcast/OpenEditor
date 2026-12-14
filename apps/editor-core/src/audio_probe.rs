@@ -4,7 +4,10 @@
 //! helpers `read_word` / `skip_ws` / `find_depth0_comma` /
 //! `parse_stream_bitrate_kbps` and `ParsedAudioStream`).
 //!
-//! ONLY pure text functions here: no process spawn, no `AppHandle`, no I/O.
+//! Pure text functions, plus the two loudnorm spawn runners
+//! ([`measure_loudnorm`] / [`apply_loudnorm`]) at the end of the
+//! builder section: the runners are the only process-spawn code here.
+//! No `AppHandle` anywhere.
 //! The desktop-tauri copy in `export_probe.rs` is intentionally untouched
 //! this wave (wiring deferred); this duplication is tracked and should be
 //! collapsed when desktop-tauri delegates to this crate.
@@ -13,6 +16,10 @@
 //! fields), `parse_audio_stream_line` and `channel_count` are `pub` here
 //! (private `fn`/`struct` in export_probe.rs) so shells and tests can call
 //! the named parsers directly; all helper bodies are identical.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 fn read_word(bytes: &[u8], mut i: usize) -> (String, usize) {
     let start = i;
@@ -394,6 +401,139 @@ pub fn build_loudnorm_apply_args(
     ]
 }
 
+/// First loudnorm pass, run as a subprocess: measure `input` with
+/// `ffmpeg` and return the parsed [`LoudnormStats`].
+///
+/// The argv comes verbatim from [`build_loudnorm_measure_args`] (its
+/// exact shape is pinned by the builder tests): the owned `Vec<String>`
+/// is converted to `OsString`s and passed as `OsStr` arguments to
+/// `Command::new(ffmpeg)`, so paths with spaces need no quoting here.
+/// `ffmpeg` is checked with `ffmpeg.exists()` before spawning, so a
+/// missing binary deterministically yields
+/// `Err("ffmpeg not found: {path}")` instead of a platform spawn-error
+/// string; callers must therefore pass a path that exists (a bare
+/// `"ffmpeg"` resolved only via `PATH` fails this check). A spawn or
+/// wait failure maps to `Err("failed to run ffmpeg at ...")`, a nonzero
+/// exit maps to an error carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`] (empty stderr keeps the exit status
+/// in the message), and a zero exit whose stderr holds no parseable
+/// summary (see [`parse_loudnorm_json`]) is likewise an `Err` carrying
+/// that tail. The builders take `&str`, so a non-UTF-8 `input` path is
+/// an `Err` before any spawn rather than a lossy conversion. No path
+/// through this function panics.
+pub fn measure_loudnorm(ffmpeg: &Path, input: &Path) -> Result<LoudnormStats, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let args = build_loudnorm_measure_args(input_str);
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let output = Command::new(ffmpeg)
+        .args(os_args.iter().map(|a| a.as_os_str()))
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg loudnorm measure failed with {}", output.status)
+        } else {
+            format!(
+                "ffmpeg loudnorm measure failed with {}: {tail}",
+                output.status
+            )
+        });
+    }
+    parse_loudnorm_json(&stderr).ok_or_else(|| {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        if tail.is_empty() {
+            "ffmpeg loudnorm measure succeeded but produced no loudnorm JSON summary".to_string()
+        } else {
+            format!(
+                "ffmpeg loudnorm measure succeeded but produced no loudnorm JSON summary in stderr: {tail}"
+            )
+        }
+    })
+}
+
+/// Second loudnorm pass, run as a subprocess: apply the normalization
+/// `measured` by a first pass ([`measure_loudnorm`]) to `input`,
+/// writing `output`.
+///
+/// The argv comes verbatim from [`build_loudnorm_apply_args`] (its
+/// exact shape is pinned by the builder tests), converted from
+/// `Vec<String>` to `OsString` / `OsStr` arguments as in
+/// [`measure_loudnorm`], including the same deterministic
+/// `ffmpeg.exists()` pre-check (`Err("ffmpeg not found: {path}")`)
+/// and non-UTF-8 `input` / `output` rejection before spawning. The
+/// child is spawned with stdin and stdout nulled (so an overwrite
+/// prompt from ffmpeg gets EOF instead of hanging on a terminal) and
+/// stderr piped, then waited on via `wait_with_output`; a spawn
+/// failure maps to `Err("failed to run ffmpeg at ...")`, a wait
+/// failure to `Err("failed to wait for ffmpeg at ...")`, and a
+/// nonzero exit to an error carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`]. A zero exit is only `Ok(())` when
+/// `output` now exists as a non-empty file: a missing, empty, or
+/// non-file output is an `Err` naming the path. No path through this
+/// function panics.
+pub fn apply_loudnorm(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    measured: &LoudnormStats,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let output_str = output
+        .to_str()
+        .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
+    let args = build_loudnorm_apply_args(input_str, output_str, measured);
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let mut child = Command::new(ffmpeg)
+        .args(os_args.iter().map(|a| a.as_os_str()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let waited = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let stderr = String::from_utf8_lossy(&waited.stderr).into_owned();
+    if !waited.status.success() {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg loudnorm apply failed with {}", waited.status)
+        } else {
+            format!(
+                "ffmpeg loudnorm apply failed with {}: {tail}",
+                waited.status
+            )
+        });
+    }
+    match std::fs::metadata(output) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() => Err(format!(
+            "ffmpeg loudnorm apply produced empty output: {}",
+            output.display()
+        )),
+        Ok(_) => Err(format!(
+            "ffmpeg loudnorm apply output is not a file: {}",
+            output.display()
+        )),
+        Err(e) => Err(format!(
+            "ffmpeg loudnorm apply did not produce output {}: {e}",
+            output.display()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +889,94 @@ trailing progress line without braces\n";
             args[af_pos + 1],
             "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-20.25:measured_TP=-2.75:\
              measured_LRA=9.5:measured_thresh=-31.25:offset=-1.5:linear=true"
+        );
+    }
+
+    // Runner tests cover only deterministic offline error paths: the
+    // argv each runner spawns with is pinned by the builder tests
+    // above (`build_loudnorm_measure_args_exact_argv` /
+    // `build_loudnorm_apply_args_exact_argv_for_sample_stats`), and no
+    // test here needs a real ffmpeg binary or media file.
+
+    #[test]
+    fn measure_loudnorm_missing_ffmpeg_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1230");
+        let err = measure_loudnorm(missing, std::path::Path::new("input.wav"))
+            .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1230"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn apply_loudnorm_missing_ffmpeg_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1230");
+        let err = apply_loudnorm(
+            missing,
+            std::path::Path::new("input.wav"),
+            std::path::Path::new("output.wav"),
+            &sample_stats(),
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1230"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn loudnorm_runners_directory_as_ffmpeg_is_spawn_error() {
+        // "." exists, so it passes the `exists()` pre-check, but a
+        // directory cannot be spawned as a program on any platform:
+        // both runners must map that to a spawn error, not panic.
+        let not_a_binary = std::path::Path::new(".");
+        let measure_err = measure_loudnorm(not_a_binary, std::path::Path::new("input.wav"))
+            .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            measure_err.contains("failed to run ffmpeg"),
+            "error was: {measure_err}"
+        );
+        let apply_err = apply_loudnorm(
+            not_a_binary,
+            std::path::Path::new("input.wav"),
+            std::path::Path::new("output.wav"),
+            &sample_stats(),
+        )
+        .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            apply_err.contains("failed to run ffmpeg"),
+            "error was: {apply_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loudnorm_runners_non_utf8_paths_are_errors_not_panics() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'x']));
+        // "." exists, so the runners get past the ffmpeg pre-check
+        // and must reject the non-UTF-8 path before spawning (the
+        // builders take `&str`).
+        let ffmpeg = std::path::Path::new(".");
+        let measure_err =
+            measure_loudnorm(ffmpeg, &bad).expect_err("non-UTF-8 input must fail");
+        assert!(
+            measure_err.contains("not valid UTF-8"),
+            "error was: {measure_err}"
+        );
+        let apply_err = apply_loudnorm(
+            ffmpeg,
+            std::path::Path::new("input.wav"),
+            &bad,
+            &sample_stats(),
+        )
+        .expect_err("non-UTF-8 output must fail");
+        assert!(
+            apply_err.contains("output path is not valid UTF-8"),
+            "error was: {apply_err}"
         );
     }
 }

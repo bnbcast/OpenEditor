@@ -253,6 +253,26 @@ jobs:
           RUST_BACKTRACE: "1"
         run: |
           $ErrorActionPreference = "Stop"
+          # DPI awareness (best-effort, non-gating): set at step start,
+          # before any rect reads below, so GetWindowRect/GetClientRect
+          # are not virtualized against the per-monitor-aware app.
+          # Guarded try/catch: a failure only warns and capture continues.
+          try {
+            if (-not ([System.Management.Automation.PSTypeName]'NativeSmokeDpi').Type) {
+              Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class NativeSmokeDpi {
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool SetProcessDPIAware();
+}
+"@
+            }
+            $dpiAware = [NativeSmokeDpi]::SetProcessDPIAware()
+            Write-Host "SetProcessDPIAware returned $dpiAware (best-effort DPI awareness before rect reads; non-gating)"
+          } catch {
+            Write-Warning "SetProcessDPIAware failed (non-gating, continuing DPI-unaware): $($_.Exception.Message)"
+          }
           $releaseDir = "apps/native-editor/target/release"
           # The native crate produces openeditor-native.exe directly under
           # target/release/. Discover it recursively under $releaseDir,
@@ -275,6 +295,7 @@ jobs:
           $smokeStdout = "$env:RUNNER_TEMP\smoke-stdout.log"
           $smokeStderr = "$env:RUNNER_TEMP\smoke-stderr.log"
           $smokeScreenshot = "$env:RUNNER_TEMP\smoke-welcome.png"
+          $smokeScreenshotFallback = "$env:RUNNER_TEMP\native-smoke-fallback.png"
           $crashLog = "$env:APPDATA\OpenEditorNative\crashes\crash.log"
           $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr
           Write-Host "Started process Id=$($proc.Id)"
@@ -371,32 +392,60 @@ jobs:
                 throw "GetClientRect returned empty size ${clientWidth}x${clientHeight}"
               }
               $printOk = $false
-              $bitmap = [System.Drawing.Bitmap]::new($clientWidth, $clientHeight)
-              try {
-                $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $screenshotValid = $false
+              $screenshotAttempt = 0
+              # P1 settle+retry: MainWindowTitle can appear before the
+              # first frame presents (slow on Lavapipe), so retry
+              # PrintWindow up to 3 attempts with a 2s sleep between
+              # attempts until the PNG is >8192 bytes or attempts end.
+              # Still inside the outer non-gating try/catch below.
+              while (($screenshotAttempt -lt 3) -and (-not $screenshotValid)) {
+                $screenshotAttempt++
+                $bitmap = [System.Drawing.Bitmap]::new($clientWidth, $clientHeight)
                 try {
-                  $hdc = $graphics.GetHdc()
+                  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
                   try {
-                    # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
-                    $printOk = [NativeSmokeCapture]::PrintWindow($hwnd, $hdc, 3)
+                    $hdc = $graphics.GetHdc()
+                    try {
+                      # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
+                      $printOk = [NativeSmokeCapture]::PrintWindow($hwnd, $hdc, 3)
+                    } finally {
+                      $graphics.ReleaseHdc($hdc)
+                    }
                   } finally {
-                    $graphics.ReleaseHdc($hdc)
+                    $graphics.Dispose()
+                  }
+                  if ($printOk) {
+                    $bitmap.Save($smokeScreenshot, [System.Drawing.Imaging.ImageFormat]::Png)
                   }
                 } finally {
-                  $graphics.Dispose()
+                  $bitmap.Dispose()
                 }
-                if ($printOk) {
-                  $bitmap.Save($smokeScreenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                if ((Test-Path $smokeScreenshot) -and ((Get-Item $smokeScreenshot).Length -gt 8192)) {
+                  $screenshotValid = $true
+                  Write-Host "PrintWindow capture attempt $screenshotAttempt/3 valid: $smokeScreenshot ($((Get-Item $smokeScreenshot).Length) bytes)"
+                } else {
+                  $attemptSize = if (Test-Path $smokeScreenshot) { (Get-Item $smokeScreenshot).Length } else { 0 }
+                  Write-Host "PrintWindow capture attempt $screenshotAttempt/3 invalid (PrintWindow=$printOk, size=$attemptSize bytes, threshold 8192)"
+                  if ($screenshotAttempt -lt 3) { Start-Sleep -Seconds 2 }
                 }
-              } finally {
-                $bitmap.Dispose()
-              }
-              $screenshotValid = $false
-              if ((Test-Path $smokeScreenshot) -and ((Get-Item $smokeScreenshot).Length -gt 8192)) {
-                $screenshotValid = $true
               }
               if (-not $screenshotValid) {
-                Write-Host "PrintWindow capture invalid (PrintWindow=$printOk); falling back to CopyFromScreen of window rect ..."
+                Write-Host "PrintWindow capture invalid after $screenshotAttempt attempt(s) (PrintWindow=$printOk); falling back to CopyFromScreen of window rect (labelled fallback, primary PNG not overwritten) ..."
+                try {
+                  $processSessionId = (Get-Process -Id $proc.Id).SessionId
+                } catch {
+                  $processSessionId = "unknown ($($_.Exception.Message))"
+                }
+                $screenBoundsText = "unavailable"
+                try {
+                  Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+                  $screenBounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+                  $screenBoundsText = "Left=$($screenBounds.Left) Top=$($screenBounds.Top) Width=$($screenBounds.Width) Height=$($screenBounds.Height)"
+                } catch {
+                  Write-Warning "Screen-bounds probe failed (non-gating): $($_.Exception.Message)"
+                }
+                Write-Host "Fallback CopyFromScreen: rect Left=$($windowRect.Left) Top=$($windowRect.Top) Right=$($windowRect.Right) Bottom=$($windowRect.Bottom) Width=$windowWidth Height=$windowHeight; process Id=$($proc.Id) SessionId=$processSessionId; screen bounds: $screenBoundsText; fallback file: $smokeScreenshotFallback (separate from primary $smokeScreenshot)"
                 $fallbackBitmap = [System.Drawing.Bitmap]::new($windowWidth, $windowHeight)
                 try {
                   $fallbackGraphics = [System.Drawing.Graphics]::FromImage($fallbackBitmap)
@@ -406,7 +455,7 @@ jobs:
                   } finally {
                     $fallbackGraphics.Dispose()
                   }
-                  $fallbackBitmap.Save($smokeScreenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                  $fallbackBitmap.Save($smokeScreenshotFallback, [System.Drawing.Imaging.ImageFormat]::Png)
                 } finally {
                   $fallbackBitmap.Dispose()
                 }
@@ -415,6 +464,9 @@ jobs:
                 Write-Host "Smoke screenshot saved: $smokeScreenshot ($((Get-Item $smokeScreenshot).Length) bytes)"
               } else {
                 Write-Warning "Smoke screenshot capture produced no file at $smokeScreenshot (diagnostics only, non-gating)"
+              }
+              if (Test-Path $smokeScreenshotFallback) {
+                Write-Host "Smoke fallback screenshot (CopyFromScreen, separate labelled file, primary not overwritten) saved: $smokeScreenshotFallback ($((Get-Item $smokeScreenshotFallback).Length) bytes)"
               }
             } catch {
               Write-Warning "Smoke screenshot capture failed (diagnostics only, non-gating): $($_.Exception.Message)"
@@ -476,6 +528,7 @@ jobs:
           if (Test-Path $crashLog) { Copy-Item -Path $crashLog -Destination (Join-Path $diagDir "crash.log") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $mcpEndpoint) { Copy-Item -Path $mcpEndpoint -Destination (Join-Path $diagDir "mcp-endpoint.json") -Force -ErrorAction SilentlyContinue }
           if (Test-Path $smokeScreenshot) { Copy-Item -Path $smokeScreenshot -Destination (Join-Path $diagDir "smoke-welcome.png") -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $smokeScreenshotFallback) { Copy-Item -Path $smokeScreenshotFallback -Destination (Join-Path $diagDir "native-smoke-fallback.png") -Force -ErrorAction SilentlyContinue }
           if ($failure) {
             Write-Host "::error::$failure"
             exit 1

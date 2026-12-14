@@ -15,8 +15,10 @@
 //! 3. Spawn `whisper-cli` directly (no shell) with a unique temp output
 //!    prefix under `std::env::temp_dir()`, so whisper.cpp writes
 //!    `<prefix>.json` there instead of `<wav>.json` next to the input.
-//! 4. Parse that JSON ([`parse_whisper_json`]) into segments, then remove
-//!    the temp JSON best-effort on every path after the spawn attempt.
+//! 4. Parse that JSON ([`parse_whisper_json`], or
+//!    [`parse_whisper_json_with_words`] in word-timings mode) into
+//!    segments, then remove the temp JSON best-effort on every path
+//!    after the spawn attempt.
 //!
 //! Flag sourcing (research §3.2, CLI traps + JSON contract):
 //! - `-m <model> -f <wav>`: model and input file.
@@ -25,14 +27,30 @@
 //!   language string is passed through trimmed (ISO-639-1 expected by the
 //!   CLI; see gap G4 for the BCP-47 caveat).
 //! - `-oj`: JSON output; offsets are integer milliseconds in the
-//!   `transcription[].offsets` `{from,to}` fields (research §3.2).
+//!   `transcription[].offsets` `{from,to}` fields (research §3.2). This
+//!   is the default (`word_timings: false`), byte-identical to the
+//!   pre-word-timings argv.
+//! - `-ojf`: full JSON output with per-token entries (research §3.2:
+//!   "`-ojf` adds per-token entries"). Used *instead of* `-oj`, in the
+//!   same argv position, only when the backend's `word_timings` is
+//!   `true` (see [`WhisperSidecarBackend::with_word_timings`]).
 //! - `-of <prefix>`: output prefix; whisper-cli appends `.json`.
 //! Omitted on purpose (Phase 1): `-t` threads (expose later; upstream
 //! default applies, research §3.2), `-pp` progress (stderr progress
 //! parsing is Phase-1.5, research §3.2/§7), `-nt` (keep the default so
-//! timestamps/offsets are preserved), `-p` (not in the research arg list;
-//! `-t` is the threads flag there), and `-ojf` token output (segments
-//! carry no word timings — gap G3).
+//! timestamps/offsets are preserved), and `-p` (not in the research arg
+//! list; `-t` is the threads flag there).
+//!
+//! Word timings (T1229, research gap G3): research §3.2 quotes only the
+//! `-oj` segment shape and says `-ojf` "adds per-token entries" — it
+//! does **not** quote the per-word key names (nor does §7 G3), so
+//! [`parse_whisper_json_with_words`] is a documented tolerant parser
+//! (per-segment `result` or `words` arrays; see its docs for the exact
+//! accepted shapes). [`TranscriptSegment`] carries no `words` field
+//! (`transcript.rs`), so the [`Transcriber`] path parses and validates
+//! word timings in word mode and then drops them; callers that need
+//! them use [`WhisperSidecarBackend::transcribe_with_words`], which
+//! returns [`SegmentWithWords`].
 //!
 //! Honest limits: there is **no timeout and no cancellation** in v1 —
 //! `transcribe()` blocks until the child exits (gap G1: the trait has no
@@ -109,6 +127,12 @@ pub struct WhisperSidecarBackend {
     /// Fallback ggml model file; requests override it via
     /// `TranscribeRequest::model_path`.
     pub model_path: Option<PathBuf>,
+    /// Request per-word timings: `false` (default) spawns with `-oj`
+    /// exactly as before this field existed; `true` spawns with `-ojf`
+    /// in the same argv position and parses word timings (kept only by
+    /// [`Self::transcribe_with_words`]; the [`Transcriber`] path drops
+    /// them — see the module docs).
+    pub word_timings: bool,
 }
 
 impl WhisperSidecarBackend {
@@ -118,6 +142,7 @@ impl WhisperSidecarBackend {
         Self {
             program: resolve_program(),
             model_path: None,
+            word_timings: false,
         }
     }
 
@@ -131,6 +156,19 @@ impl WhisperSidecarBackend {
     /// name one.
     pub fn with_model(mut self, model_path: impl Into<PathBuf>) -> Self {
         self.model_path = Some(model_path.into());
+        self
+    }
+
+    /// Builder: toggle word-timings mode. `true` switches the spawned
+    /// argv from `-oj` to `-ojf` (same position) and makes
+    /// [`Self::transcribe_with_words`] return measured per-word times;
+    /// `false` (the default) keeps the plain `-oj` argv byte-identical
+    /// to the pre-word-timings behavior. Note the [`Transcriber`]
+    /// `transcribe` path always returns plain [`TranscriptSegment`]s
+    /// (which carry no words), so in word mode it parses and validates
+    /// the word timings and then drops them.
+    pub fn with_word_timings(mut self, word_timings: bool) -> Self {
+        self.word_timings = word_timings;
         self
     }
 
@@ -187,14 +225,15 @@ impl Default for WhisperSidecarBackend {
     }
 }
 
-/// Build the exact `whisper-cli` argv for `req` + `model` *without* an
-/// output prefix: `-m <model> -f <wav> -l <lang|auto> -oj` (see the
-/// module docs for each flag). Without `-of`, whisper-cli writes
-/// `<wav>.json` next to the input — a side effect spawned runs must
-/// avoid, so [`Transcriber::transcribe`] uses
-/// [`build_whisper_args_with_output`], which appends
-/// `-of <output_prefix>`; prefer that for any real spawn.
-pub fn build_whisper_args(req: &TranscribeRequest, model: &Path) -> Vec<OsString> {
+/// Shared core of the `build_whisper_args*` builders: `-m <model> -f
+/// <wav> -l <lang|auto>` plus the JSON-mode flag — `-oj`, or `-ojf` in
+/// the *same position* when `word_timings` is set (see the module
+/// docs). Pure; `req` is sanitized internally.
+fn build_whisper_args_inner(
+    req: &TranscribeRequest,
+    model: &Path,
+    word_timings: bool,
+) -> Vec<OsString> {
     let req = req.sanitized();
     let language = req
         .language
@@ -209,91 +248,327 @@ pub fn build_whisper_args(req: &TranscribeRequest, model: &Path) -> Vec<OsString
         OsString::from(req.wav_path.as_str()),
         OsString::from("-l"),
         OsString::from(language),
-        OsString::from("-oj"),
+        OsString::from(if word_timings { "-ojf" } else { "-oj" }),
     ]
+}
+
+/// Build the exact `whisper-cli` argv for `req` + `model` *without* an
+/// output prefix: `-m <model> -f <wav> -l <lang|auto> -oj` (see the
+/// module docs for each flag). Without `-of`, whisper-cli writes
+/// `<wav>.json` next to the input — a side effect spawned runs must
+/// avoid, so [`Transcriber::transcribe`] uses
+/// [`build_whisper_args_with_output`], which appends
+/// `-of <output_prefix>`; prefer that for any real spawn. This is the
+/// plain (`-oj`) form; for the word-timings (`-ojf`) form see
+/// [`build_whisper_args_with_word_timings`].
+pub fn build_whisper_args(req: &TranscribeRequest, model: &Path) -> Vec<OsString> {
+    build_whisper_args_inner(req, model, false)
+}
+
+/// [`build_whisper_args`] with the JSON-mode flag chosen by
+/// `word_timings`: `-ojf` instead of `-oj` (same position, immediately
+/// after `-l <lang|auto>`) when set, `-oj` otherwise. Pure.
+pub fn build_whisper_args_with_word_timings(
+    req: &TranscribeRequest,
+    model: &Path,
+    word_timings: bool,
+) -> Vec<OsString> {
+    build_whisper_args_inner(req, model, word_timings)
 }
 
 /// [`build_whisper_args`] plus `-of <output_prefix>` (whisper-cli appends
 /// `.json` to the prefix) — the full argv [`Transcriber::transcribe`]
-/// spawns, in this order: `-m <model> -f <wav> -l <lang|auto> -oj -of
-/// <prefix>` (research §3.2 arg list; `-l auto` because the CLI defaults
-/// to `en`). Pure; `req` is sanitized internally, so padded/blank
-/// struct-literal fields behave like constructor-built ones.
+/// spawns in plain mode, in this order: `-m <model> -f <wav> -l
+/// <lang|auto> -oj -of <prefix>` (research §3.2 arg list; `-l auto`
+/// because the CLI defaults to `en`). Pure; `req` is sanitized
+/// internally, so padded/blank struct-literal fields behave like
+/// constructor-built ones.
 pub fn build_whisper_args_with_output(
     req: &TranscribeRequest,
     model: &Path,
     output_prefix: &Path,
 ) -> Vec<OsString> {
-    let mut args = build_whisper_args(req, model);
+    build_whisper_args_with_output_and_word_timings(req, model, output_prefix, false)
+}
+
+/// [`build_whisper_args_with_output`] with the JSON-mode flag chosen by
+/// `word_timings` (`-ojf` in place of `-oj`, same position, when set)
+/// — the full argv the backend spawns, including
+/// [`WhisperSidecarBackend::transcribe_with_words`]. Pure.
+pub fn build_whisper_args_with_output_and_word_timings(
+    req: &TranscribeRequest,
+    model: &Path,
+    output_prefix: &Path,
+    word_timings: bool,
+) -> Vec<OsString> {
+    let mut args = build_whisper_args_inner(req, model, word_timings);
     args.push(OsString::from("-of"));
     args.push(output_prefix.as_os_str().to_os_string());
     args
+}
+
+/// One parsed whisper-cli segment together with its measured word
+/// timings (word-timings mode, T1229): the segment itself plus one
+/// `(text, start_sec, end_sec)` tuple per surviving word, in output
+/// order. This shape exists because [`TranscriptSegment`] carries no
+/// `words` field (`transcript.rs`; research gap G3), so this is how
+/// `-ojf` word timings leave this module — see
+/// [`WhisperSidecarBackend::transcribe_with_words`]. Segment
+/// times/text are already sanitized by [`TranscriptSegment::new`];
+/// word text is trimmed and word times are in seconds (converted from
+/// the JSON shapes documented on [`parse_whisper_json_with_words`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentWithWords {
+    /// The segment this entry's words belong to.
+    pub segment: TranscriptSegment,
+    /// `(text, start_sec, end_sec)` per surviving word, in output
+    /// order.
+    pub words: Vec<(String, f64, f64)>,
+}
+
+impl SegmentWithWords {
+    /// Faithful constructor: fields are stored as given.
+    pub fn new(segment: TranscriptSegment, words: Vec<(String, f64, f64)>) -> Self {
+        Self { segment, words }
+    }
+}
+
+fn invalid_whisper_json(detail: impl Into<String>) -> TranscribeError {
+    TranscribeError::Failed(format!("invalid whisper-cli JSON: {}", detail.into()))
+}
+
+/// Same sanitize rule as `transcript.rs::sanitize_sec` (private
+/// there): non-finite or non-positive times become `0.0`.
+fn sanitize_word_sec(sec: f64) -> f64 {
+    if sec.is_finite() && sec > 0.0 {
+        sec
+    } else {
+        0.0
+    }
+}
+
+/// Word times, in seconds, for one word entry: `offsets: {from, to}`
+/// in milliseconds (preferred, `/ 1000.0`), else numeric `start`/`end`
+/// already in seconds. Missing/non-numeric times are
+/// `Err(Failed(..))`.
+fn word_times_sec(
+    word: &serde_json::Value,
+    key: &str,
+) -> Result<(f64, f64), TranscribeError> {
+    if let Some(offsets) = word.get("offsets") {
+        let offsets = offsets.as_object().ok_or_else(|| {
+            invalid_whisper_json(format!(
+                "transcription entry {key} word offsets is not an object"
+            ))
+        })?;
+        let from_ms = offsets
+            .get("from")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word offsets.from is missing or not a number"
+                ))
+            })?;
+        let to_ms = offsets
+            .get("to")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word offsets.to is missing or not a number"
+                ))
+            })?;
+        return Ok((from_ms / 1000.0, to_ms / 1000.0));
+    }
+    if word.get("start").is_some() || word.get("end").is_some() {
+        let start = word
+            .get("start")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|sec| sec.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word start is missing or not a number"
+                ))
+            })?;
+        let end = word
+            .get("end")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|sec| sec.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word end is missing or not a number"
+                ))
+            })?;
+        return Ok((start, end));
+    }
+    Err(invalid_whisper_json(format!(
+        "transcription entry {key} word is missing offsets"
+    )))
+}
+
+/// Parse one transcription entry's word timings. The research does
+/// not quote the `-ojf` word shape (see the module docs), so this is
+/// deliberately tolerant:
+///
+/// - container: the entry's `result` array when the key is present,
+///   else its `words` array; neither key yields an empty vec (so
+///   plain `-oj` output parses). A present-but-non-array container is
+///   `Err(Failed(..))`. Only the per-segment containers are read —
+///   the top-level `result` object (`{"language": …}`) is untouched.
+/// - word text: `word` when present, else `text`; missing or
+///   non-string is `Err(Failed(..))`. Text is trimmed; blank words
+///   are skipped.
+/// - word times: see [`word_times_sec`]. Times go through the
+///   `sanitize_word_sec` rule; words whose sanitized end is not after
+///   their start are skipped.
+fn parse_segment_words(
+    entry: &serde_json::Value,
+) -> Result<Vec<(String, f64, f64)>, TranscribeError> {
+    let (key, raw) = if let Some(raw) = entry.get("result") {
+        ("result", raw)
+    } else if let Some(raw) = entry.get("words") {
+        ("words", raw)
+    } else {
+        return Ok(Vec::new());
+    };
+    let words = raw.as_array().ok_or_else(|| {
+        invalid_whisper_json(format!("transcription entry {key} is not an array"))
+    })?;
+    let mut parsed = Vec::new();
+    for word in words {
+        let text = word
+            .get("word")
+            .or_else(|| word.get("text"))
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word is missing word/text"
+                ))
+            })?
+            .as_str()
+            .ok_or_else(|| {
+                invalid_whisper_json(format!(
+                    "transcription entry {key} word text is not a string"
+                ))
+            })?;
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let (start_sec, end_sec) = word_times_sec(word, key)?;
+        let start_sec = sanitize_word_sec(start_sec);
+        let end_sec = sanitize_word_sec(end_sec);
+        if end_sec <= start_sec {
+            continue;
+        }
+        parsed.push((text.to_string(), start_sec, end_sec));
+    }
+    Ok(parsed)
+}
+
+/// Parse whisper-cli JSON into segments with their word timings.
+///
+/// Segment shape and errors are exactly [`parse_whisper_json`]'s
+/// (research §3.2): an object with a `transcription` array whose
+/// entries carry `offsets: {from, to}` in integer milliseconds plus a
+/// `text` string; times convert as `ms / 1000.0`, text is trimmed,
+/// `speaker` is always `None`, and blank-text / end<=start entries
+/// are dropped via [`TranscriptSegment::new`] (their words drop with
+/// them). Word timings follow the tolerant rules on
+/// `parse_segment_words` — research §3.2 only says `-ojf` "adds
+/// per-token entries" without quoting key names, so both the
+/// per-segment `result` and `words` containers (and `word`/`text`
+/// word-text keys, and `offsets` or `start`/`end` word times) are
+/// accepted. Plain `-oj` JSON (no word containers) parses with empty
+/// word lists. Every other shape violation is `Err(Failed(..))`; an
+/// empty `transcription` array is `Ok(vec![])`. Pure.
+pub fn parse_whisper_json_with_words(
+    json: &str,
+) -> Result<Vec<SegmentWithWords>, TranscribeError> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| invalid_whisper_json(error.to_string()))?;
+    let entries = value
+        .get("transcription")
+        .ok_or_else(|| invalid_whisper_json("missing transcription array"))?
+        .as_array()
+        .ok_or_else(|| invalid_whisper_json("transcription is not an array"))?;
+    let mut segments = Vec::new();
+    for entry in entries {
+        let text = entry
+            .get("text")
+            .ok_or_else(|| invalid_whisper_json("transcription entry is missing text"))?
+            .as_str()
+            .ok_or_else(|| invalid_whisper_json("transcription entry text is not a string"))?;
+        let offsets = entry
+            .get("offsets")
+            .ok_or_else(|| invalid_whisper_json("transcription entry is missing offsets"))?
+            .as_object()
+            .ok_or_else(|| {
+                invalid_whisper_json("transcription entry offsets is not an object")
+            })?;
+        let from_ms = offsets
+            .get("from")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json("transcription offsets.from is missing or not a number")
+            })?;
+        let to_ms = offsets
+            .get("to")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .ok_or_else(|| {
+                invalid_whisper_json("transcription offsets.to is missing or not a number")
+            })?;
+        // Word shape errors fail the parse even for a segment that
+        // `new` would drop, mirroring the offsets handling above.
+        let words = parse_segment_words(entry)?;
+        // `new` trims the text and drops blank / end<=start segments.
+        if let Some(segment) = TranscriptSegment::new(from_ms / 1000.0, to_ms / 1000.0, text, None)
+        {
+            segments.push(SegmentWithWords { segment, words });
+        }
+    }
+    Ok(segments)
 }
 
 /// Parse whisper-cli `-oj` JSON into segments.
 ///
 /// Expected shape (research §3.2): an object with a `transcription`
 /// array whose entries carry `offsets: {from, to}` in integer
-/// milliseconds plus a `text` string; extra fields (`result`,
-/// `timestamps`, …) are ignored. Times convert as `ms / 1000.0`, text is
-/// trimmed, and `speaker` is always `None` (the sidecar path does no
+/// milliseconds plus a `text` string; other fields (`timestamps`, …)
+/// are ignored. Times convert as `ms / 1000.0`, text is trimmed, and
+/// `speaker` is always `None` (the sidecar path does no
 /// diarization). Blank-text entries and entries whose sanitized end is
 /// not after their start are skipped via [`TranscriptSegment::new`];
 /// every other shape violation (malformed JSON, missing/non-array
 /// `transcription`, missing/non-string `text`, missing/non-numeric
 /// `offsets.from`/`offsets.to`) is `Err(Failed(..))`. An empty
 /// `transcription` array is `Ok(vec![])`. Pure.
+///
+/// Implemented via [`parse_whisper_json_with_words`] with the word
+/// timings dropped, so `-ojf`-shaped input parses here too (a
+/// malformed word array then fails the parse) and callers that need
+/// the words should use that function (or
+/// [`WhisperSidecarBackend::transcribe_with_words`]) directly.
 pub fn parse_whisper_json(json: &str) -> Result<Vec<TranscriptSegment>, TranscribeError> {
-    fn invalid(detail: impl Into<String>) -> TranscribeError {
-        TranscribeError::Failed(format!("invalid whisper-cli JSON: {}", detail.into()))
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|error| invalid(error.to_string()))?;
-    let entries = value
-        .get("transcription")
-        .ok_or_else(|| invalid("missing transcription array"))?
-        .as_array()
-        .ok_or_else(|| invalid("transcription is not an array"))?;
-    let mut segments = Vec::new();
-    for entry in entries {
-        let text = entry
-            .get("text")
-            .ok_or_else(|| invalid("transcription entry is missing text"))?
-            .as_str()
-            .ok_or_else(|| invalid("transcription entry text is not a string"))?;
-        let offsets = entry
-            .get("offsets")
-            .ok_or_else(|| invalid("transcription entry is missing offsets"))?
-            .as_object()
-            .ok_or_else(|| invalid("transcription entry offsets is not an object"))?;
-        let from_ms = offsets
-            .get("from")
-            .and_then(serde_json::Value::as_f64)
-            .filter(|ms| ms.is_finite())
-            .ok_or_else(|| invalid("transcription offsets.from is missing or not a number"))?;
-        let to_ms = offsets
-            .get("to")
-            .and_then(serde_json::Value::as_f64)
-            .filter(|ms| ms.is_finite())
-            .ok_or_else(|| invalid("transcription offsets.to is missing or not a number"))?;
-        // `new` trims the text and drops blank / end<=start segments.
-        if let Some(segment) = TranscriptSegment::new(from_ms / 1000.0, to_ms / 1000.0, text, None)
-        {
-            segments.push(segment);
-        }
-    }
-    Ok(segments)
+    Ok(parse_whisper_json_with_words(json)?
+        .into_iter()
+        .map(|segment| segment.segment)
+        .collect())
 }
 
-impl Transcriber for WhisperSidecarBackend {
-    fn name(&self) -> &str {
-        "whisper-cli (sidecar)"
-    }
-
+impl WhisperSidecarBackend {
     /// Transcribe `req.wav_path` by spawning `whisper-cli` (see the
-    /// module docs for the full flow). Failure mapping, checked in
-    /// order: no/unusable model -> `ModelMissing` (before any spawn);
-    /// no/unusable WAV -> `AudioMissing`; spawn `NotFound` ->
+    /// module docs for the full flow) and keep the measured word
+    /// timings. The spawned argv follows this backend's
+    /// `word_timings` flag ([`Self::with_word_timings`]): `false`
+    /// (default) spawns with `-oj` and every returned word list is
+    /// empty; `true` spawns with `-ojf` in the same argv position and
+    /// parses per-word times via [`parse_whisper_json_with_words`].
+    /// Failure mapping, checked in order: no/unusable model ->
+    /// `ModelMissing` (before any spawn); no/unusable WAV ->
+    /// `AudioMissing`; spawn `NotFound` ->
     /// `Failed("whisper-cli not found; set OPENREEL_WHISPER_CLI")`;
     /// other spawn errors / unreadable output JSON / malformed JSON ->
     /// `Failed` naming the cause; nonzero exit ->
@@ -303,10 +578,10 @@ impl Transcriber for WhisperSidecarBackend {
     /// including parse failure. No timeout/cancellation in v1 (gap G1):
     /// this blocks until the child exits, so callers must not run it on
     /// the UI thread.
-    fn transcribe(
+    pub fn transcribe_with_words(
         &self,
         req: &TranscribeRequest,
-    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+    ) -> Result<Vec<SegmentWithWords>, TranscribeError> {
         let req = req.sanitized();
         let model = self.resolve_model(&req)?;
         if req.wav_path.is_empty() {
@@ -324,7 +599,12 @@ impl Transcriber for WhisperSidecarBackend {
         let program = self.effective_program();
         let output_prefix = unique_output_prefix();
         let json_path = json_path_for_prefix(&output_prefix);
-        let args = build_whisper_args_with_output(&req, &model, &output_prefix);
+        let args = build_whisper_args_with_output_and_word_timings(
+            &req,
+            &model,
+            &output_prefix,
+            self.word_timings,
+        );
 
         let mut command = Command::new(&program);
         command.args(&args).stdin(Stdio::null());
@@ -362,7 +642,16 @@ impl Transcriber for WhisperSidecarBackend {
                 }))
             }
             Ok(_) => match fs::read_to_string(&json_path) {
-                Ok(text) => parse_whisper_json(&text),
+                Ok(text) if self.word_timings => parse_whisper_json_with_words(&text),
+                Ok(text) => parse_whisper_json(&text).map(|segments| {
+                    segments
+                        .into_iter()
+                        .map(|segment| SegmentWithWords {
+                            segment,
+                            words: Vec::new(),
+                        })
+                        .collect()
+                }),
                 Err(error) => Err(TranscribeError::Failed(format!(
                     "whisper-cli succeeded but its JSON output was not readable at {}: {error}",
                     json_path.display()
@@ -374,6 +663,33 @@ impl Transcriber for WhisperSidecarBackend {
         // parse failure, nonzero exit, unreadable output alike).
         let _ = fs::remove_file(&json_path);
         result
+    }
+}
+
+impl Transcriber for WhisperSidecarBackend {
+    fn name(&self) -> &str {
+        "whisper-cli (sidecar)"
+    }
+
+    /// Transcribe via [`WhisperSidecarBackend::transcribe_with_words`],
+    /// dropping the word timings: [`TranscriptSegment`] carries no
+    /// `words` field, so in word-timings mode the words are parsed and
+    /// validated (a malformed word array still fails the call) and
+    /// then discarded. Callers that need the measured word times —
+    /// e.g. a future panel wiring — should call
+    /// [`WhisperSidecarBackend::transcribe_with_words`] on the
+    /// concrete backend instead of going through this trait. In the
+    /// default (`word_timings: false`) mode this is exactly the
+    /// pre-word-timings behavior, argv included.
+    fn transcribe(
+        &self,
+        req: &TranscribeRequest,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+        Ok(self
+            .transcribe_with_words(req)?
+            .into_iter()
+            .map(|segment| segment.segment)
+            .collect())
     }
 }
 
@@ -421,7 +737,21 @@ mod tests {
         let fresh = WhisperSidecarBackend::new();
         assert_eq!(fresh.program, resolve_program());
         assert_eq!(fresh.model_path, None);
+        assert!(!fresh.word_timings);
         assert_eq!(WhisperSidecarBackend::default(), fresh);
+    }
+
+    #[test]
+    fn word_timings_builder_defaults_false_and_toggles() {
+        assert!(!WhisperSidecarBackend::new().word_timings);
+        assert!(WhisperSidecarBackend::new()
+            .with_word_timings(true)
+            .word_timings);
+        // Toggling back off restores the plain mode.
+        assert!(!WhisperSidecarBackend::new()
+            .with_word_timings(true)
+            .with_word_timings(false)
+            .word_timings);
     }
 
     #[test]
@@ -450,6 +780,47 @@ mod tests {
         assert_eq!(
             args,
             os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj", "-of", "out-prefix"])
+        );
+    }
+
+    #[test]
+    fn build_args_word_timings_toggle_swaps_oj_for_ojf_same_position() {
+        let req = TranscribeRequest::new("clip.wav", Some("de".to_string()), None);
+        // Off: `-oj`, identical to the pre-word-timings argv.
+        assert_eq!(
+            build_whisper_args_with_word_timings(&req, Path::new("ggml-base.bin"), false),
+            os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj"])
+        );
+        // On: `-ojf` replaces `-oj` immediately after `-l <lang>`.
+        assert_eq!(
+            build_whisper_args_with_word_timings(&req, Path::new("ggml-base.bin"), true),
+            os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-ojf"])
+        );
+        // With an output prefix the flag stays in the same position,
+        // before `-of`.
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                true,
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-ojf", "-of",
+                "out-prefix"
+            ])
+        );
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                false,
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj", "-of",
+                "out-prefix"
+            ])
         );
     }
 
@@ -527,6 +898,131 @@ mod tests {
     }
 
     #[test]
+    fn parse_ojf_fixture_reads_exact_word_times_and_text() {
+        // `-ojf` shape per the tolerant contract in
+        // `parse_whisper_json_with_words` docs (research §3.2 quotes
+        // only the `-oj` segment shape and notes `-ojf` "adds
+        // per-token entries"): segment 1 carries words under
+        // `result` with `word` keys, segment 2 under `words` with a
+        // `text` key — both containers/keys must parse. All times are
+        // binary-exact fractions so the comparisons are exact.
+        let json = r#"{
+            "result": {"language": "en"},
+            "transcription": [
+                {
+                    "timestamps": {"from": "00:00:00.000", "to": "00:00:01.500"},
+                    "offsets": {"from": 0, "to": 1500},
+                    "text": " Hello world ",
+                    "result": [
+                        {"word": " Hello", "offsets": {"from": 0, "to": 500}},
+                        {"word": "world", "offsets": {"from": 500, "to": 1500}}
+                    ]
+                },
+                {
+                    "timestamps": {"from": "00:00:01.500", "to": "00:00:03.000"},
+                    "offsets": {"from": 1500, "to": 3000},
+                    "text": "second segment",
+                    "words": [
+                        {"text": " second", "offsets": {"from": 1500, "to": 2000}},
+                        {"word": "segment", "offsets": {"from": 2000, "to": 3000}}
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_whisper_json_with_words(json).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                SegmentWithWords {
+                    segment: TranscriptSegment::new(0.0, 1.5, "Hello world", None).unwrap(),
+                    words: vec![
+                        ("Hello".to_string(), 0.0, 0.5),
+                        ("world".to_string(), 0.5, 1.5),
+                    ],
+                },
+                SegmentWithWords {
+                    segment: TranscriptSegment::new(1.5, 3.0, "second segment", None).unwrap(),
+                    words: vec![
+                        ("second".to_string(), 1.5, 2.0),
+                        ("segment".to_string(), 2.0, 3.0),
+                    ],
+                },
+            ]
+        );
+        // The plain `-oj` parser still works on the same `-ojf`
+        // fixture, returning just the segments (words dropped).
+        assert_eq!(
+            parse_whisper_json(json).unwrap(),
+            vec![
+                TranscriptSegment::new(0.0, 1.5, "Hello world", None).unwrap(),
+                TranscriptSegment::new(1.5, 3.0, "second segment", None).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_with_words_plain_oj_yields_empty_word_lists() {
+        // Plain `-oj` output (no per-segment word containers) parses
+        // through the word parser with an empty word list per segment.
+        let json = r#"{
+            "result": {"language": "en"},
+            "transcription": [
+                {"offsets": {"from": 0, "to": 1500}, "text": " Hello world "}
+            ]
+        }"#;
+        let parsed = parse_whisper_json_with_words(json).unwrap();
+        assert_eq!(
+            parsed,
+            vec![SegmentWithWords {
+                segment: TranscriptSegment::new(0.0, 1.5, "Hello world", None).unwrap(),
+                words: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_with_words_accepts_start_end_seconds_fallback() {
+        // Tolerant fallback: word entries with numeric `start`/`end`
+        // (already seconds) and no `offsets`.
+        let json = r#"{"transcription": [
+            {
+                "offsets": {"from": 0, "to": 1000},
+                "text": "fallback",
+                "words": [{"word": "fallback", "start": 0.25, "end": 0.75}]
+            }
+        ]}"#;
+        let parsed = parse_whisper_json_with_words(json).unwrap();
+        assert_eq!(
+            parsed,
+            vec![SegmentWithWords {
+                segment: TranscriptSegment::new(0.0, 1.0, "fallback", None).unwrap(),
+                words: vec![("fallback".to_string(), 0.25, 0.75)],
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_with_words_malformed_word_entries_are_failed() {
+        // A word carrying no times at all is a shape violation.
+        let json = r#"{"transcription": [
+            {"offsets": {"from": 0, "to": 1000}, "text": "hi",
+             "result": [{"word": "hi"}]}
+        ]}"#;
+        let error = parse_whisper_json_with_words(json).unwrap_err();
+        assert!(matches!(error, TranscribeError::Failed(_)));
+        assert!(error.message().contains("result"));
+
+        // A present-but-non-array word container is a shape violation.
+        let json = r#"{"transcription": [
+            {"offsets": {"from": 0, "to": 1000}, "text": "hi",
+             "words": {"word": "hi", "offsets": {"from": 0, "to": 1000}}}
+        ]}"#;
+        let error = parse_whisper_json_with_words(json).unwrap_err();
+        assert!(matches!(error, TranscribeError::Failed(_)));
+        assert!(error.message().contains("words"));
+    }
+
+    #[test]
     fn parse_malformed_json_is_failed() {
         let error = parse_whisper_json("{not json").unwrap_err();
         assert!(matches!(error, TranscribeError::Failed(_)));
@@ -557,6 +1053,17 @@ mod tests {
         let backend = WhisperSidecarBackend::new();
         let req = TranscribeRequest::new(missing_wav_path().display().to_string(), None, None);
         let error = backend.transcribe(&req).unwrap_err();
+        assert!(matches!(error, TranscribeError::ModelMissing(_)));
+        assert_eq!(error.code(), "model-missing");
+    }
+
+    #[test]
+    fn transcribe_with_words_missing_model_fails_before_spawn() {
+        // Word mode shares the trait path's pre-spawn validation: no
+        // model anywhere (and no WAV either) is ModelMissing first.
+        let backend = WhisperSidecarBackend::new().with_word_timings(true);
+        let req = TranscribeRequest::new(missing_wav_path().display().to_string(), None, None);
+        let error = backend.transcribe_with_words(&req).unwrap_err();
         assert!(matches!(error, TranscribeError::ModelMissing(_)));
         assert_eq!(error.code(), "model-missing");
     }

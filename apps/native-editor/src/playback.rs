@@ -170,6 +170,30 @@ fn sanitize_dim(dim: u32) -> u32 {
     dim.clamp(1, MAX_DIMENSION)
 }
 
+/// Sanitised `-vf` chain: `'\n'`/`'\r'` characters are stripped and the
+/// result is trimmed; an empty result (blank/whitespace/newline-only
+/// input) becomes `None`, expressing "no extra filter". The chain is
+/// expected to come from internal filter builders (e.g.
+/// `effects::ffmpeg_filter_chain`), not free-form user text, so no
+/// other characters are rejected — stripping only the line-break
+/// characters keeps a stray newline from ever splitting the filter
+/// description or a log line, while commas/colons/parens that make up
+/// a real ffmpeg filter graph pass through untouched.
+fn sanitize_vf_chain(chain: &str) -> Option<String> {
+    let cleaned: String = chain.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// [`sanitize_vf_chain`] for an optional chain: `None` stays `None`.
+fn sanitize_vf_chain_opt(chain: Option<&str>) -> Option<String> {
+    chain.and_then(sanitize_vf_chain)
+}
+
 /// Whether a pump that reaches EOF should be restarted so the stream
 /// loops. [`Off`](PumpLoopMode::Off) is the default (and the only
 /// behaviour before this field existed): EOF just ends the pump.
@@ -193,7 +217,13 @@ pub enum PumpLoopMode {
 /// the [`sanitized`](FramePumpConfig::sanitized) copy. `loop_mode` is
 /// appended after the original fields, so existing field order/meaning
 /// is unchanged; external struct-literal constructions must now name it
-/// (e.g. `loop_mode: PumpLoopMode::Off`).
+/// (e.g. `loop_mode: PumpLoopMode::Off`). `vf_chain` is appended after
+/// `loop_mode` likewise: external literals must name it too (e.g.
+/// `vf_chain: None` — the default from the `config_for_source*`
+/// constructors, which reproduces the baseline decode argv exactly),
+/// while `Some(chain)` appends the chain after the `scale=...` segment
+/// inside the single `-vf` element (see [`build_decode_args`] /
+/// [`with_vf_chain`](FramePumpConfig::with_vf_chain)).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FramePumpConfig {
     pub source: PathBuf,
@@ -202,12 +232,15 @@ pub struct FramePumpConfig {
     pub fps: f64,
     pub start_sec: f64,
     pub loop_mode: PumpLoopMode,
+    pub vf_chain: Option<String>,
 }
 
 impl FramePumpConfig {
     /// A copy with clamped dimensions (`1..=8192`), a sane frame rate
-    /// (finite, `0.0 < fps <= 240.0`, else 30), and a finite
-    /// non-negative start. The source path is unchanged — an empty path
+    /// (finite, `0.0 < fps <= 240.0`, else 30), a finite
+    /// non-negative start, and a sanitised `vf_chain` (see
+    /// `sanitize_vf_chain`: `'\n'`/`'\r'` stripped, trimmed, blank
+    /// becomes `None`). The source path is unchanged — an empty path
     /// is rejected by [`FramePump::start`] instead, since there is no
     /// sensible replacement value for it.
     pub fn sanitized(&self) -> Self {
@@ -219,6 +252,7 @@ impl FramePumpConfig {
             start_sec: sanitize_start(self.start_sec),
             // No sanitising needed: the enum has no invalid values.
             loop_mode: self.loop_mode,
+            vf_chain: sanitize_vf_chain_opt(self.vf_chain.as_deref()),
         }
     }
 
@@ -233,6 +267,44 @@ impl FramePumpConfig {
         let mut config = self.sanitized();
         config.start_sec = sanitize_start(start_sec);
         config
+    }
+
+    /// A sanitised copy with `vf_chain` set from `chain` (consuming
+    /// builder form): the chain is sanitised with the same rule as
+    /// [`sanitized`](Self::sanitized) — `'\n'`/`'\r'` stripped and the
+    /// result trimmed, with an empty/blank result becoming `None` so
+    /// the baseline decode argv is reproduced exactly — and every
+    /// other field comes from the sanitised copy too. `source`,
+    /// dimensions, `fps`, `start_sec` and `loop_mode` are preserved.
+    /// The chain is expected from internal filter builders, not
+    /// free-form user text (see `sanitize_vf_chain`).
+    pub fn with_vf_chain(self, chain: impl Into<String>) -> Self {
+        let mut config = self.sanitized();
+        config.vf_chain = sanitize_vf_chain(&chain.into());
+        config
+    }
+
+    /// Stable fingerprint of the sanitised `vf_chain` for restart
+    /// debouncing: `0` when there is no chain (`None`, or a blank
+    /// chain that sanitises to `None`), otherwise a 64-bit FNV-1a
+    /// hash (offset basis `0xcbf29ce484222325`, prime
+    /// `0x100000001b3`) over the sanitised chain's bytes. Equal
+    /// (sanitised) chains always fingerprint equal — across repeated
+    /// calls and process restarts — and different chains in practice
+    /// fingerprint differently, so an integrator can cheaply skip a
+    /// pump restart when only this is unchanged. It is a hash, not an
+    /// equality proof: pair it with exact comparison if a collision
+    /// must be ruled out.
+    pub fn vf_chain_fingerprint(&self) -> u64 {
+        let Some(chain) = sanitize_vf_chain_opt(self.vf_chain.as_deref()) else {
+            return 0;
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in chain.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
     }
 
     /// Non-looping config for `source` at `width`x`height`: associated
@@ -305,6 +377,7 @@ fn config_for_source_with_loop_mode(
         fps,
         start_sec,
         loop_mode,
+        vf_chain: None,
     }
     .sanitized()
 }
@@ -462,9 +535,22 @@ pub fn frame_bytes(width: u32, height: u32) -> Option<usize> {
 /// scaled to exactly `width`x`height` and written as raw `rgba` to
 /// stdout, indefinitely: there is deliberately **no** `-frames:v`
 /// limit, so the pump streams until EOF (end of media) or it is stopped.
+///
+/// When the sanitised config carries a `vf_chain`
+/// ([`FramePumpConfig::with_vf_chain`]), it is appended after the
+/// `scale=...` segment inside that same single `-vf` element
+/// (`scale=W:H,<chain>`; mirroring `preview.rs`'s T1055 composition),
+/// so commas inside the chain stay within one argv element and there
+/// is never a second `-vf`. `None`/blank yields the baseline argv
+/// byte-for-byte.
 pub fn build_decode_args(config: &FramePumpConfig) -> Vec<OsString> {
     let config = config.sanitized();
     let s = |v: &str| OsString::from(v);
+    let scale = format!("scale={}:{}", config.width, config.height);
+    let vf = match config.vf_chain.as_deref() {
+        Some(chain) if !chain.is_empty() => format!("{scale},{chain}"),
+        _ => scale,
+    };
     vec![
         s("-hide_banner"),
         s("-loglevel"),
@@ -482,7 +568,7 @@ pub fn build_decode_args(config: &FramePumpConfig) -> Vec<OsString> {
         s("-sn"),
         s("-dn"),
         s("-vf"),
-        OsString::from(format!("scale={}:{}", config.width, config.height)),
+        OsString::from(vf),
         s("-f"),
         s("rawvideo"),
         s("-pix_fmt"),
@@ -1189,6 +1275,7 @@ mod tests {
             fps,
             start_sec,
             loop_mode: PumpLoopMode::Off,
+            vf_chain: None,
         }
     }
 
@@ -1530,6 +1617,125 @@ mod tests {
         assert!(args.iter().any(|a| a == "scale=1:8192"), "{args:?}");
         let ss = args.iter().position(|a| a == "-ss").expect("-ss present");
         assert_eq!(args[ss + 1], "0.000000");
+    }
+
+    // --- vf_chain -----------------------------------------------------------
+
+    #[test]
+    fn build_decode_args_with_vf_chain_appends_after_scale_exact_argv() {
+        let chained = config("clip.mp4", 640, 360, 25.0, 2.5)
+            .with_vf_chain("eq=brightness=0.25:contrast=1.2,gblur=sigma=4");
+        assert_eq!(
+            chained.vf_chain.as_deref(),
+            Some("eq=brightness=0.25:contrast=1.2,gblur=sigma=4")
+        );
+        let args = args_strings(&chained);
+        // Exact golden: identical to the baseline
+        // `build_decode_args_shape_and_seek_before_input` argv except
+        // the single `-vf` element gains `,<chain>` after `scale=...`.
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist",
+                "file,pipe", "-ss", "2.500000", "-i", "clip.mp4", "-map", "0:v:0", "-an", "-sn",
+                "-dn", "-vf", "scale=640:360,eq=brightness=0.25:contrast=1.2,gblur=sigma=4", "-f",
+                "rawvideo", "-pix_fmt", "rgba", "-",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(args.iter().filter(|a| *a == "-vf").count(), 1, "{args:?}");
+
+        // A raw (unsanitised) field is sanitised on the way into argv:
+        // surrounding whitespace and a trailing newline are dropped.
+        let mut raw = config("clip.mp4", 640, 360, 25.0, 2.5);
+        raw.vf_chain = Some("  eq=brightness=0.25\n".to_string());
+        let raw_args = args_strings(&raw);
+        let vf = raw_args.iter().position(|a| a == "-vf").expect("-vf present");
+        assert_eq!(raw_args[vf + 1], "scale=640:360,eq=brightness=0.25");
+    }
+
+    #[test]
+    fn vf_chain_blank_sanitizes_to_none_and_matches_baseline_argv() {
+        // Baseline golden is pinned by
+        // `build_decode_args_shape_and_seek_before_input` (the `config`
+        // helper above now carries `vf_chain: None`); blank chains must
+        // reproduce it byte-for-byte via both entry points.
+        let baseline = args_strings(&config("clip.mp4", 640, 360, 25.0, 2.5));
+        for blank in ["", "   ", "\n\r", " \t\n "] {
+            let chained = config("clip.mp4", 640, 360, 25.0, 2.5).with_vf_chain(blank);
+            assert_eq!(chained.vf_chain, None, "chain {blank:?}");
+            assert_eq!(args_strings(&chained), baseline, "chain {blank:?}");
+
+            let mut raw = config("clip.mp4", 640, 360, 25.0, 2.5);
+            raw.vf_chain = Some(blank.to_string());
+            assert_eq!(raw.sanitized().vf_chain, None, "raw chain {blank:?}");
+            assert_eq!(args_strings(&raw), baseline, "raw chain {blank:?}");
+        }
+    }
+
+    #[test]
+    fn with_vf_chain_sanitizes_and_preserves_other_fields() {
+        let mut base = config("dir/a.mp4", 0, 999_999, f64::NAN, -3.0);
+        base.loop_mode = PumpLoopMode::Repeat;
+        let chained = base.with_vf_chain("  eq=brightness=0.25\r\n,gblur=sigma=2\n");
+        // '\r'/'\n' stripped, surrounding whitespace trimmed.
+        assert_eq!(chained.vf_chain.as_deref(), Some("eq=brightness=0.25,gblur=sigma=2"));
+        // Every other field comes from the sanitised copy.
+        assert_eq!(chained.source, PathBuf::from("dir/a.mp4"));
+        assert_eq!(
+            (chained.width, chained.height, chained.fps, chained.start_sec),
+            (1, MAX_DIMENSION, DEFAULT_FPS, 0.0)
+        );
+        assert_eq!(chained.loop_mode, PumpLoopMode::Repeat);
+
+        // `sanitized()` likewise preserves the sanitised chain without
+        // mutating the raw original.
+        let mut raw = config("a.mp4", 2, 2, 25.0, 0.0);
+        raw.vf_chain = Some("  eq=brightness=0.25\n".to_string());
+        assert_eq!(raw.sanitized().vf_chain.as_deref(), Some("eq=brightness=0.25"));
+        assert_eq!(raw.vf_chain.as_deref(), Some("  eq=brightness=0.25\n"));
+        assert_eq!(config("a.mp4", 2, 2, 25.0, 0.0).sanitized().vf_chain, None);
+
+        // T1066 round-trip: `with_start_sec` preserves the chain and
+        // `with_vf_chain` (accepting an owned `String` too) preserves
+        // a previously-set start.
+        let started = chained.with_start_sec(12.5);
+        assert_eq!(started.start_sec, 12.5);
+        assert_eq!(started.vf_chain.as_deref(), Some("eq=brightness=0.25,gblur=sigma=2"));
+        let rechained = started.with_vf_chain("gblur=sigma=4".to_string());
+        assert_eq!(rechained.start_sec, 12.5);
+        assert_eq!(rechained.vf_chain.as_deref(), Some("gblur=sigma=4"));
+        assert_eq!(rechained.loop_mode, PumpLoopMode::Repeat);
+    }
+
+    #[test]
+    fn vf_chain_fingerprint_none_blank_stability_and_change() {
+        assert_eq!(config("a.mp4", 2, 2, 25.0, 0.0).vf_chain_fingerprint(), 0);
+        let mut blank = config("a.mp4", 2, 2, 25.0, 0.0);
+        blank.vf_chain = Some("  \n".to_string());
+        assert_eq!(blank.vf_chain_fingerprint(), 0, "blank sanitises to None");
+
+        let chained = config("a.mp4", 2, 2, 25.0, 0.0).with_vf_chain("eq=brightness=0.25");
+        // Pinned FNV-1a-64 of "eq=brightness=0.25" (offset basis
+        // 14695981039346656037, prime 1099511628211).
+        assert_eq!(chained.vf_chain_fingerprint(), 3_115_031_188_360_197_947);
+        assert_eq!(
+            chained.vf_chain_fingerprint(),
+            chained.vf_chain_fingerprint(),
+            "stable across calls"
+        );
+        // Sanitised-equivalent forms (raw field or builder) agree.
+        let equivalent = config("a.mp4", 2, 2, 25.0, 0.0).with_vf_chain(" eq=brightness=0.25\r\n");
+        assert_eq!(chained.vf_chain_fingerprint(), equivalent.vf_chain_fingerprint());
+        let mut raw = config("a.mp4", 2, 2, 25.0, 0.0);
+        raw.vf_chain = Some("eq=brightness=0.25".to_string());
+        assert_eq!(chained.vf_chain_fingerprint(), raw.vf_chain_fingerprint());
+
+        let different = config("a.mp4", 2, 2, 25.0, 0.0).with_vf_chain("eq=brightness=0.5");
+        assert_ne!(chained.vf_chain_fingerprint(), different.vf_chain_fingerprint());
+        assert_ne!(chained.vf_chain_fingerprint(), 0);
     }
 
     // --- frame_bytes --------------------------------------------------------

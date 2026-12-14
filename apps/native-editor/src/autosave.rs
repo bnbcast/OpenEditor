@@ -37,6 +37,8 @@
 //! apps that would rather not poll `due` themselves: it spawns a named
 //! background thread owning a private [`AutosaveState`], driven only
 //! through [`AutosaveWorkerHandle`] (`mark_dirty` on edits,
+//! `mark_saved`/`clear_pending` after a manual save or when abandoning
+//! a pending demand, `needs_autosave` to mirror the dirty flag,
 //! `set_enabled` from settings, `state_snapshot` to observe), and calls
 //! the app's write closure whenever [`should_autosave_now`] fires. The
 //! pure poll-driven core above remains authoritative and unchanged.
@@ -355,6 +357,34 @@ fn publish_state(shared: &Mutex<AutosaveState>, state: AutosaveState) {
     *lock_state(shared) = state;
 }
 
+/// A manual-save instruction queued by [`AutosaveWorkerHandle`] for
+/// the worker thread, in a single slot (latest wins — there is no
+/// command channel or pending-snapshot queue to drain: the worker's
+/// write closure reads app state live, so all it needs to know is
+/// "a manual save happened / drop the demand"). The worker takes it
+/// at the top of each poll — before mirroring the dirty flag and
+/// before its due check — so a queued mark always suppresses the
+/// pending write, while edits made after the mark was queued still
+/// re-dirty via the flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSaveMark {
+    /// A manual save succeeded at this millisecond timestamp: apply
+    /// [`AutosaveState::mark_saved`] (never moving `last_saved`
+    /// backwards past a worker write that raced it).
+    MarkSaved(u64),
+    /// Drop the pending autosave demand without recording a save:
+    /// clear dirty only, keeping `last_saved`.
+    ClearPending,
+}
+
+/// Lock the shared save-mark slot, recovering the inner value if a
+/// holder panicked while holding it (same rationale as [`lock_state`]).
+fn lock_save_mark(
+    shared: &Mutex<Option<WorkerSaveMark>>,
+) -> MutexGuard<'_, Option<WorkerSaveMark>> {
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Handle to a background autosave worker spawned by
 /// [`spawn_autosave_worker`]: the app's only control surface over the
 /// thread. The worker thread is named `"openreel-autosave"`, owns its
@@ -362,6 +392,11 @@ fn publish_state(shared: &Mutex<AutosaveState>, state: AutosaveState) {
 /// this handle into that state on every poll:
 ///
 /// - [`mark_dirty`](Self::mark_dirty) — call on every edit.
+/// - [`mark_saved`](Self::mark_saved) — record a manual save so the
+///   worker drops its pending demand instead of rewriting the project.
+/// - [`clear_pending`](Self::clear_pending) — drop the pending demand
+///   without recording a save (interval clock untouched).
+/// - [`needs_autosave`](Self::needs_autosave) — mirror of the dirty flag.
 /// - [`set_enabled`](Self::set_enabled) — mirror the autosave setting.
 /// - [`state_snapshot`](Self::state_snapshot) — observe the worker's
 ///   state (a point-in-time clone; used e.g. to show "saved HH:MM:SS").
@@ -390,6 +425,13 @@ pub struct AutosaveWorkerHandle {
     /// [`set_enabled`](Self::set_enabled)); also passed as the caller
     /// gate to [`should_autosave_now`] each poll.
     enabled: Arc<AtomicBool>,
+    /// Queued manual-save instruction for the worker (single slot,
+    /// latest wins; see [`WorkerSaveMark`]). Set by
+    /// [`mark_saved`](Self::mark_saved) /
+    /// [`clear_pending`](Self::clear_pending) under the slot lock
+    /// together with clearing `dirty`; taken by the worker at the top
+    /// of each poll, before it re-mirrors `dirty`.
+    save_mark: Arc<Mutex<Option<WorkerSaveMark>>>,
     /// Latest published copy of the worker's private state, for
     /// [`state_snapshot`](Self::state_snapshot). `AutosaveState` is
     /// `Clone`+`Copy`, so snapshotting is a plain clone of this slot —
@@ -411,6 +453,63 @@ impl AutosaveWorkerHandle {
         // worker publishing post-write state can only delay the
         // snapshot by one poll, never lose the dirty signal.
         lock_state(&self.shared_state).dirty = true;
+    }
+
+    /// Record a successful manual save (at the current system time):
+    /// the worker's pending autosave demand is dropped so it does not
+    /// redundantly rewrite what was just saved, and its interval
+    /// restarts from now — the worker-thread form of
+    /// [`AutosaveState::mark_saved`]. The dirty flag clears immediately
+    /// (see [`needs_autosave`](Self::needs_autosave)); the worker
+    /// applies the queued mark on its next poll, before re-mirroring
+    /// edits, so an edit made after this call re-dirties normally.
+    /// Applies even while disabled, like `AutosaveState::mark_saved`.
+    pub fn mark_saved(&self) {
+        let now_ms = system_now_ms();
+        {
+            // Clear dirty while holding the slot lock so a worker
+            // write failing concurrently cannot resurrect it after
+            // this mark is queued (its Err branch checks the slot
+            // under the same lock before restoring the flag).
+            let mut slot = lock_save_mark(&self.save_mark);
+            self.dirty.store(false, Ordering::SeqCst);
+            *slot = Some(WorkerSaveMark::MarkSaved(now_ms));
+        }
+        // Reflect immediately in the snapshot slot, like mark_dirty.
+        lock_state(&self.shared_state).mark_saved(now_ms);
+    }
+
+    /// Drop the pending autosave demand without recording a save: the
+    /// worker clears its dirty flag on its next poll but keeps its
+    /// `last_saved`, so the interval still measures from the previous
+    /// save (and a never-saved worker stays immediately due on the
+    /// next edit). Use when there is nothing left to protect and no
+    /// save to record — rather than [`mark_saved`](Self::mark_saved),
+    /// which restarts the interval clock. Also cancels any
+    /// failure-retry pacing. If both are queued before a poll, the
+    /// latest wins (single slot).
+    pub fn clear_pending(&self) {
+        {
+            let mut slot = lock_save_mark(&self.save_mark);
+            self.dirty.store(false, Ordering::SeqCst);
+            *slot = Some(WorkerSaveMark::ClearPending);
+        }
+        // Reflect immediately in the snapshot slot, like mark_dirty.
+        lock_state(&self.shared_state).dirty = false;
+    }
+
+    /// Whether unsaved changes are pending autosave: the handle-side
+    /// mirror of [`AutosaveState::dirty`] (set by
+    /// [`mark_dirty`](Self::mark_dirty); cleared when the worker
+    /// starts a write attempt and on success, and immediately by
+    /// [`mark_saved`](Self::mark_saved) /
+    /// [`clear_pending`](Self::clear_pending); restored if a write
+    /// fails). Says nothing about *due*-ness — `enabled` and the
+    /// interval still gate the actual write; pair with
+    /// [`state_snapshot`](Self::state_snapshot) +
+    /// [`should_autosave_now`] for that.
+    pub fn needs_autosave(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
     }
 
     /// Enable or disable autosave without touching dirty/last-saved —
@@ -468,8 +567,14 @@ impl Drop for AutosaveWorkerHandle {
 /// `WORKER_POLL_MS` chunks and re-checking stop/dirty/enabled after
 /// each:
 ///
-/// 1. Mirror the handle's flags into its state
-///    (`set_enabled` + `mark_dirty`) and publish a snapshot.
+/// 1. Take any queued [`AutosaveWorkerHandle::mark_saved`] /
+///    [`clear_pending`](AutosaveWorkerHandle::clear_pending)
+///    instruction and apply it (clearing dirty; `mark_saved` also
+///    restarts the interval and cancels failure-retry pacing), then
+///    mirror the handle's flags into its state (`set_enabled` +
+///    `mark_dirty`) and publish a snapshot. Applying the mark before
+///    mirroring dirty means edits made after a manual save survive
+///    it, and a queued mark suppresses the due check below.
 /// 2. If `should_autosave_now(&state, now_unix, enabled)` — with
 ///    now-from-`SystemTime` — call `write_fn()`. The never-saved seed
 ///    makes the *first* dirty save due immediately (that function's
@@ -504,6 +609,7 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(false));
     let enabled = Arc::new(AtomicBool::new(true));
+    let save_mark: Arc<Mutex<Option<WorkerSaveMark>>> = Arc::new(Mutex::new(None));
     let initial_state = AutosaveState {
         last_saved: 0,
         dirty: false,
@@ -515,6 +621,7 @@ where
     let thread_stop = Arc::clone(&stop);
     let thread_dirty = Arc::clone(&dirty);
     let thread_enabled = Arc::clone(&enabled);
+    let thread_save_mark = Arc::clone(&save_mark);
     let thread_shared = Arc::clone(&shared_state);
     let handle = thread::Builder::new()
         .name("openreel-autosave".to_string())

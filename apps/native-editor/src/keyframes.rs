@@ -115,6 +115,21 @@
 //! inserts, and [`shift_keyframes_dropping_negative`] shifts every
 //! entry by a delta, dropping entries that would go negative. All are
 //! pure list operations on the integrator-owned vec.
+//!
+//! Lane unification (T1204, `KEYFRAME-LANES-DESIGN.md` §5–§6):
+//! `model::Clip.keyframes` is the canonical store and
+//! `TimelineClip::keyframe_secs` a derived cache — the sorted,
+//! de-duplicated union of lane times from [`derived_keyframe_secs`] /
+//! [`derived_keyframe_secs_from_model`]. Synchronized lane writes
+//! ([`add_keyframe_time_synchronized`] /
+//! [`add_keyframe_time_synchronized_for_property`] /
+//! [`remove_keyframe_time_synchronized`]) operate on `model::Clip`
+//! directly, [`apply_panel_views_to_clip`] merges panel views back by
+//! [`KeyframeView::id`] without touching untouched lanes' easing or
+//! handles (and never rewrites non-numeric baseline values), and the
+//! bare-secs helpers above remain the transition/test surface. The
+//! integrator rebuilds timeline clips with the derived secs and
+//! re-derives them after every lane write.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -626,12 +641,21 @@ impl KeyframeProperty {
 /// but also `"rotation"` or effect channels from existing projects),
 /// and `value` is the numeric model value ([`numeric_value`]).
 ///
-/// Deliberately carries no id/easing/handles: those stay on
-/// [`model::Keyframe`] and survive an edit via
+/// Carries the model key's identity in [`Self::id`] (captured by
+/// [`Self::from_model`]; `None` = newly added, no identity yet — see
+/// [`apply_panel_views_to_clip`]), but no easing/handles: those stay
+/// on [`model::Keyframe`] and survive an edit via
 /// [`Self::apply_to_model`]; interpolation for *new* keys is panel
 /// state ([`KeyframesPanelState::interpolation`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeyframeView {
+    /// Model keyframe identity captured by [`Self::from_model`]
+    /// (`Some(id)`; an empty model placeholder id normalizes to
+    /// `None`). `None` (also the serde default for old JSON without
+    /// an `id` field, and omitted when serializing `None`) marks a
+    /// newly added key with no baseline identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Clip-local seconds; `0` is the clip's first instant.
     pub at_sec: f64,
     pub property: String,
@@ -639,34 +663,48 @@ pub struct KeyframeView {
 }
 
 impl KeyframeView {
-    /// Faithful constructor: fields are stored as given (no sanitizing),
-    /// so a view built from a model value converts back unchanged. Use
+    /// Faithful constructor: fields are stored as given (no sanitizing)
+    /// and `id` is `None` (a newly added key with no baseline
+    /// identity), so a view built from a model value converts back
+    /// unchanged apart from identity. Use
     /// [`make_keyframe_views_at_playhead`] for playhead-based creation.
     pub fn new(at_sec: f64, property: impl Into<String>, value: f64) -> Self {
         Self {
+            id: None,
             at_sec,
             property: property.into(),
             value,
         }
     }
 
-    /// View from a persistence-model keyframe (reads `time`, `property`
-    /// and the numeric `value`; see [`numeric_value`] for non-numbers).
+    /// View from a persistence-model keyframe (reads `id`, `time`,
+    /// `property` and the numeric `value`; see [`numeric_value`] for
+    /// non-numbers). An empty placeholder model `id` normalizes to
+    /// `id: None` — it is not a usable identity for write-back
+    /// matching (see [`apply_panel_views_to_clip`]).
     pub fn from_model(keyframe: &model::Keyframe) -> Self {
         Self {
+            id: if keyframe.id.is_empty() {
+                None
+            } else {
+                Some(keyframe.id.clone())
+            },
             at_sec: keyframe.time,
             property: keyframe.property.clone(),
             value: numeric_value(&keyframe.value),
         }
     }
 
-    /// Fresh persistence-model keyframe for this key with a placeholder
-    /// empty `id` and the default [`Interpolation::Linear`] easing. At
-    /// the persistence boundary prefer [`Self::to_model_with_id`] (new
-    /// key) or [`Self::apply_to_model`] (editing an existing key) so
+    /// Fresh persistence-model keyframe for this key carrying this
+    /// view's `id` if present (otherwise the placeholder empty `id` of
+    /// the historical behaviour) and the default
+    /// [`Interpolation::Linear`] easing. At the persistence boundary
+    /// prefer [`Self::to_model_with_id`] (new key),
+    /// [`Self::apply_to_model`] (editing an existing key), or
+    /// [`apply_panel_views_to_clip`] (whole panel) so
     /// ids/easings/handles are not lost.
     pub fn to_model(&self) -> model::Keyframe {
-        self.to_model_with_id(String::new(), Interpolation::Linear)
+        self.to_model_with_id(self.id.clone().unwrap_or_default(), Interpolation::Linear)
     }
 
     /// Fresh persistence-model keyframe for this key under `id`, with
@@ -871,6 +909,411 @@ pub fn value_at(
     // Unreachable for finite sorted times strictly between first and
     // last; only degenerate/non-finite key times land here.
     Some(f32_value_or_zero(last.value))
+}
+
+// ---------------------------------------------------------------------------
+// Keyframe lanes unification (T1204; KEYFRAME-LANES-DESIGN.md §5–§6)
+// ---------------------------------------------------------------------------
+//
+// `model::Clip.keyframes` is the canonical store; a timeline clip's bare
+// `keyframe_secs` is a derived cache (sorted, de-duplicated union of lane
+// times), never authoritative state. The helpers below are the write
+// paths the integrator wires in `app.rs`: derivation for rebuilds, and
+// synchronized add/remove plus identity-preserving panel write-back for
+// edits. The legacy bare-secs helpers further down are retained unchanged
+// (transition/test surface) — see the module docs.
+
+/// Shared projection behind [`derived_keyframe_secs`] /
+/// [`derived_keyframe_secs_from_model`]: cast each time `f64 -> f32`
+/// first (the timeline's native unit), drop non-finite or negative
+/// *results* (a huge finite `f64` casting to `+inf` drops too; a tiny
+/// negative casting to `-0.0` normalizes to `0.0` and is kept), sort
+/// ascending, de-duplicate exact `f32` equality. No duration filter:
+/// times past the clip's current duration stay in the vec and are
+/// filtered by the painting/row predicates, so lengthening a trimmed
+/// clip resurfaces them. Pure.
+fn derived_secs_from_times(times: impl Iterator<Item = f64>) -> Vec<f32> {
+    let mut secs: Vec<f32> = times
+        .filter_map(|time| {
+            if !time.is_finite() {
+                return None;
+            }
+            let sec = time as f32;
+            if !sec.is_finite() || sec < 0.0 {
+                return None;
+            }
+            Some(if sec == 0.0 { 0.0 } else { sec })
+        })
+        .collect();
+    secs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    secs.dedup();
+    secs
+}
+
+/// Sorted, de-duplicated union of every lane time in `lanes`, as
+/// `f32` clip-local seconds for `TimelineClip::keyframe_secs` /
+/// `TimelineClip::with_keyframes` — see the sanitize/sort/dedupe rule
+/// on the projection above (non-finite and negative results dropped,
+/// no duration filter, duplicates across lanes collapse to one
+/// entry). Pure view projection: `lanes` is never mutated, and model
+/// keys are not touched (a dropped time here still exists on its
+/// lane). For model lanes directly use
+/// [`derived_keyframe_secs_from_model`].
+pub fn derived_keyframe_secs(lanes: &[KeyframeView]) -> Vec<f32> {
+    derived_secs_from_times(lanes.iter().map(|view| view.at_sec))
+}
+
+/// [`derived_keyframe_secs`] over persistence-model lanes
+/// (`clip.keyframes`): the rebuild projection
+/// (`TimelineClip::new(..).with_keyframes(derived_keyframe_secs_from_model(&clip.keyframes))`
+/// in `app.rs`). Only `time` is read, so non-numeric lane values
+/// still contribute their times. Pure.
+pub fn derived_keyframe_secs_from_model(keyframes: &[model::Keyframe]) -> Vec<f32> {
+    derived_secs_from_times(keyframes.iter().map(|keyframe| keyframe.time))
+}
+
+/// Property lanes present in `keyframes` (properties with at least
+/// one key), in first-appearance order, duplicates removed — the
+/// synchronized-add default lane set (see
+/// [`add_keyframe_time_synchronized`]). Pure.
+pub fn lane_properties(keyframes: &[model::Keyframe]) -> Vec<String> {
+    lane_properties_from_iters(keyframes.iter().map(|keyframe| keyframe.property.as_str()))
+}
+
+/// [`lane_properties`] over panel views (e.g. a
+/// `KeyframesPanelState` list not yet written back). Pure.
+pub fn lane_properties_from_views(keyframes: &[KeyframeView]) -> Vec<String> {
+    lane_properties_from_iters(keyframes.iter().map(|view| view.property.as_str()))
+}
+
+fn lane_properties_from_iters<'a>(properties: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut lanes: Vec<String> = Vec::new();
+    for property in properties {
+        if !lanes.iter().any(|lane| lane == property) {
+            lanes.push(property.to_string());
+        }
+    }
+    lanes
+}
+
+/// Interpolated `f64` value of one arbitrary property lane at
+/// clip-local `at_sec` among `keyframes` — the string-keyed
+/// generalisation of [`value_at`] (typed to `KeyframeProperty`'s
+/// primary channel, `f32` result), for lanes this panel cannot add
+/// (`"rotation"`, effect/plugin channels) as well as known ones.
+/// `None` when no view carries `property`.
+///
+/// Semantics mirror `value_at`: matching views are sorted by
+/// `at_sec` on a copy (input untouched); a non-finite `at_sec`
+/// sanitizes to `0.0`; before/at the first key the first value
+/// answers, at/after the last the last value answers; between keys
+/// the segment parameter is eased with `curve` ([`ease`]) and
+/// blended in `f64`. Non-finite view values sanitize to `0.0`; a
+/// non-finite blend likewise yields `0.0`. Note views have already
+/// coerced non-numeric model values to `0.0` (see [`numeric_value`])
+/// — callers seeding *model* lanes should apply the numeric guard
+/// first, as [`add_keyframe_time_synchronized`] does. Pure.
+pub fn lane_value_at(
+    keyframes: &[KeyframeView],
+    property: &str,
+    at_sec: f64,
+    curve: EasingCurve,
+) -> Option<f64> {
+    let mut matching: Vec<&KeyframeView> = keyframes
+        .iter()
+        .filter(|view| view.property == property)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    matching.sort_by(|a, b| {
+        a.at_sec
+            .partial_cmp(&b.at_sec)
+            .unwrap_or(Ordering::Equal)
+    });
+    let query = if at_sec.is_finite() { at_sec } else { 0.0 };
+    let first = matching[0];
+    let last = matching[matching.len() - 1];
+    if query <= first.at_sec {
+        return Some(finite_or(first.value, 0.0));
+    }
+    if query >= last.at_sec {
+        return Some(finite_or(last.value, 0.0));
+    }
+    for segment in matching.windows(2) {
+        let (prev, next) = (segment[0], segment[1]);
+        if query >= prev.at_sec && query < next.at_sec {
+            let span = next.at_sec - prev.at_sec;
+            if !(span.is_finite() && span > 0.0) {
+                continue;
+            }
+            let eased = f64::from(ease(curve, ((query - prev.at_sec) / span) as f32));
+            let from = finite_or(prev.value, 0.0);
+            let to = finite_or(next.value, 0.0);
+            if eased == 0.0 {
+                return Some(from);
+            }
+            if eased == 1.0 {
+                return Some(to);
+            }
+            return Some(finite_or(from + (to - from) * eased, 0.0));
+        }
+    }
+    Some(finite_or(last.value, 0.0))
+}
+
+/// Sort model keyframes by `(time, property)` (stable; non-finite
+/// times compare equal and fall through to the property key) — the
+/// write-back order of the lane helpers below. Private: views sort
+/// with [`sort_keyframes`].
+fn sort_model_keyframes(keyframes: &mut [model::Keyframe]) {
+    keyframes.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.property.cmp(&b.property))
+    });
+}
+
+/// Synchronized add (design §5.2/§6.1): seed a keyframe at
+/// clip-local `at_sec` on every lane in `seed_lanes` that does not
+/// already hold a key at exactly `at_sec`, and return how many keys
+/// were inserted. Existing keys at `at_sec` on *other* lanes are
+/// preserved untouched, as is an existing key on a seeded lane
+/// (exact-time duplicate guard per lane — `mint_id` is not called
+/// for skipped lanes).
+///
+/// Seed value per lane:
+///
+/// - lane already present: its interpolated value at `at_sec`
+///   ([`lane_value_at`] over the lane's views, evaluated with
+///   `interpolation`'s curve), so a mid-segment key lies on the
+///   existing curve and does not distort it — unless any key on
+///   the lane holds a non-numeric model value, in which case the
+///   lane is skipped (a numeric seed would fabricate data; see the
+///   non-numeric guard on [`apply_panel_views_to_clip`]);
+/// - lane absent but a known [`KeyframeProperty`] channel: the
+///   clip's current field value
+///   ([`KeyframeProperty::values_for_clip`]);
+/// - lane absent and unknown (`"rotation"`, effect/plugin
+///   channels): skipped — this helper has no caller-supplied
+///   fallback for such lanes, and fabricating `0.0` would be wrong.
+///
+/// New keys get `easing = interpolation`, no handles/spatial/`extra`,
+/// and `id = mint_id(property, at_sec)` (called once per inserted
+/// key, in `seed_lanes` order with duplicates/empties dropped; the
+/// caller owns id uniqueness). `clip.keyframes` is re-sorted by
+/// `(time, property)` when anything was inserted. A non-finite or
+/// negative `at_sec` inserts nothing (`0`, clip and mint untouched;
+/// `-0.0` normalizes to `0.0`). No duration check — the caller
+/// gates `at_sec` to the clip span (the panel playhead does).
+pub fn add_keyframe_time_synchronized(
+    clip: &mut model::Clip,
+    at_sec: f64,
+    seed_lanes: &[String],
+    interpolation: Interpolation,
+    mint_id: &mut dyn FnMut(&str, f64) -> String,
+) -> usize {
+    if !at_sec.is_finite() || at_sec < 0.0 {
+        return 0;
+    }
+    let at_sec = if at_sec == 0.0 { 0.0 } else { at_sec };
+    let mut inserted = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    for lane in seed_lanes {
+        if lane.is_empty() || seen.iter().any(|existing| existing == lane) {
+            continue;
+        }
+        seen.push(lane.clone());
+        if clip
+            .keyframes
+            .iter()
+            .any(|keyframe| keyframe.property == *lane && keyframe.time == at_sec)
+        {
+            continue;
+        }
+        let present = clip
+            .keyframes
+            .iter()
+            .any(|keyframe| keyframe.property == *lane);
+        let seed_value = if present {
+            if clip
+                .keyframes
+                .iter()
+                .filter(|keyframe| keyframe.property == *lane)
+                .any(|keyframe| keyframe.value.as_f64().is_none())
+            {
+                None
+            } else {
+                let lane_model: Vec<model::Keyframe> = clip
+                    .keyframes
+                    .iter()
+                    .filter(|keyframe| keyframe.property == *lane)
+                    .cloned()
+                    .collect();
+                let lane_views = views_from_model(&lane_model);
+                lane_value_at(&lane_views, lane, at_sec, interpolation.to_easing_curve())
+            }
+        } else {
+            match KeyframeProperty::from_wire_str(lane) {
+                Some(property) => property
+                    .values_for_clip(clip)
+                    .into_iter()
+                    .find(|(channel, _)| *channel == lane.as_str())
+                    .map(|(_, value)| value),
+                None => None,
+            }
+        };
+        let Some(value) = seed_value else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        let id = mint_id(lane, at_sec);
+        clip.keyframes.push(
+            KeyframeView::new(at_sec, lane.clone(), value)
+                .to_model_with_id(id, interpolation),
+        );
+        inserted += 1;
+    }
+    if inserted > 0 {
+        sort_model_keyframes(&mut clip.keyframes);
+    }
+    inserted
+}
+
+/// [`add_keyframe_time_synchronized`] seeded with one chosen panel
+/// property's lane(s) ([`KeyframeProperty::wire_strs`] — the
+/// `scale.x`/`scale.y` pair for [`KeyframeProperty::Scale`]): the
+/// bridge-panel "add at playhead" for the currently chosen
+/// property. Existing lanes at `at_sec` (seeded or not) are
+/// preserved per that fn's rules. Returns the inserted count.
+/// Pure model write; re-deriving timeline secs is the caller's job
+/// ([`derived_keyframe_secs_from_model`]).
+pub fn add_keyframe_time_synchronized_for_property(
+    clip: &mut model::Clip,
+    at_sec: f64,
+    property: KeyframeProperty,
+    interpolation: Interpolation,
+    mint_id: &mut dyn FnMut(&str, f64) -> String,
+) -> usize {
+    let seed_lanes: Vec<String> = property
+        .wire_strs()
+        .iter()
+        .map(|channel| (*channel).to_string())
+        .collect();
+    add_keyframe_time_synchronized(clip, at_sec, &seed_lanes, interpolation, mint_id)
+}
+
+/// Synchronized remove (design §5.2/§6.1): remove *every* lane key
+/// whose finite model time lies within [`KEYFRAME_SECS_EPS`] of
+/// clip-local `at_sec`, returning how many keys were removed. Keys
+/// with non-finite times are retained (they are not "at" any time),
+/// and a non-finite `at_sec` removes nothing (`0`) — the predicate
+/// is guarded so `NaN` can never wipe a lane list. A finite
+/// negative `at_sec` removes matching negative-time keys (derived
+/// secs never surface such rows; this is the model escape hatch).
+/// Pure model write; re-deriving timeline secs and re-seeding the
+/// panel are the caller's job.
+pub fn remove_keyframe_time_synchronized(clip: &mut model::Clip, at_sec: f64) -> usize {
+    if !at_sec.is_finite() {
+        return 0;
+    }
+    let before = clip.keyframes.len();
+    clip.keyframes.retain(|keyframe| {
+        !(keyframe.time.is_finite()
+            && (keyframe.time - at_sec).abs() <= f64::from(KEYFRAME_SECS_EPS))
+    });
+    before - clip.keyframes.len()
+}
+
+/// Identity-preserving panel write-back (design §5.3): merge
+/// `state.keyframes` into `clip.keyframes` by keyframe id.
+///
+/// Matching is by [`KeyframeView::id`] against a snapshot of
+/// `clip.keyframes` taken at entry:
+///
+/// - view with `Some(id)` matching an unused baseline key whose
+///   model value is numeric and whose view value is finite:
+///   `view.apply_to_model(baseline)` — only `time`/`property`/
+///   `value` change; baseline `id`, `easing`, bezier handles,
+///   roving, interpolation/spatial modes and `extra` carry over
+///   untouched (so untouched lanes keep their original easing —
+///   including easings this panel cannot name — and handles);
+/// - view with `Some(id)` matching a baseline key with a
+///   *non-numeric* model value (colour/point/bool/…): the baseline
+///   key is carried over untouched and view edits to it are
+///   ignored (its view value is the coerced `0.0` placeholder —
+///   writing it back would silently corrupt the lane). The same
+///   carry-over applies when the view value itself is non-finite;
+/// - view with `id = None`/empty, or `Some(id)` matching no unused
+///   baseline key: a new key via
+///   `view.to_model_with_id(id, state.interpolation)`. An unmatched
+///   non-empty `Some(id)` is carried as the new key's id
+///   (pre-minted identity) unless that id is already present in
+///   the output, in which case `mint_id(view)` supplies a fresh
+///   one. New keys with a non-finite view value are skipped (never
+///   written as JSON `null`); `mint_id` is called once per minted
+///   key, in view order, and must return unique ids;
+/// - baseline keys whose ids do not appear in any view are dropped
+///   (panel deletions) — including non-numeric keys: present in
+///   views they are carried untouched, absent they are deleted.
+///   Duplicate baseline ids / duplicate view ids are consumed
+///   one-for-one in order. Baseline keys with empty placeholder
+///   ids cannot be matched (`Some("")` views are new keys) and are
+///   dropped unless re-created as new keys by the views.
+///
+/// Afterwards `clip.keyframes` is sorted by `(time, property)`.
+///
+/// Contract: call only on the clip `state` was seeded from
+/// ([`KeyframesPanelState::sync_from_clip`]) and only after panel
+/// edits; an empty `state.keyframes` therefore deletes every lane
+/// key. Baseline numeric-ness is read from `clip` at entry (not a
+/// snapshot taken at seed time), so external model edits between
+/// seeding and write-back are re-judged — re-seed
+/// (`sync_from_clip`) after external lane edits instead of writing
+/// back stale views. Pure model write: timeline secs/panel rows
+/// are re-derived by the caller
+/// ([`derived_keyframe_secs_from_model`]).
+pub fn apply_panel_views_to_clip(
+    state: &KeyframesPanelState,
+    clip: &mut model::Clip,
+    mint_id: &mut dyn FnMut(&KeyframeView) -> String,
+) {
+    let baseline = clip.keyframes.clone();
+    let mut used = vec![false; baseline.len()];
+    let mut merged: Vec<model::Keyframe> = Vec::with_capacity(state.keyframes.len());
+    for view in &state.keyframes {
+        let view_id = view.id.as_deref().filter(|id| !id.is_empty());
+        let matched = view_id.and_then(|id| {
+            baseline
+                .iter()
+                .enumerate()
+                .find(|(index, keyframe)| !used[*index] && keyframe.id == id)
+                .map(|(index, _)| index)
+        });
+        if let Some(index) = matched {
+            used[index] = true;
+            let base = &baseline[index];
+            if base.value.as_f64().is_some() && view.value.is_finite() {
+                merged.push(view.apply_to_model(base));
+            } else {
+                merged.push(base.clone());
+            }
+            continue;
+        }
+        if !view.value.is_finite() {
+            continue;
+        }
+        let id = match view_id {
+            Some(id) if !merged.iter().any(|keyframe| keyframe.id == id) => id.to_string(),
+            _ => mint_id(view),
+        };
+        merged.push(view.to_model_with_id(id, state.interpolation));
+    }
+    sort_model_keyframes(&mut merged);
+    clip.keyframes = merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -2193,13 +2636,19 @@ mod tests {
         KeyframeView::new(at_sec, property, value)
     }
 
+    fn view_with_id(at_sec: f64, property: &str, value: f64, id: &str) -> KeyframeView {
+        let mut view = view(at_sec, property, value);
+        view.id = Some(id.to_string());
+        view
+    }
+
     // -- conversion: model -> view ----------------------------------------
 
     #[test]
     fn from_model_reads_time_property_and_numeric_value() {
         let model = model_keyframe("k1", 1.5, "position.x", serde_json::json!(42.5), "linear");
         let converted = KeyframeView::from_model(&model);
-        assert_eq!(converted, view(1.5, "position.x", 42.5));
+        assert_eq!(converted, view_with_id(1.5, "position.x", 42.5, "k1"));
         // Trait forms agree.
         assert_eq!(KeyframeView::from(&model), converted);
         assert_eq!(KeyframeView::from(model.clone()), converted);
@@ -2300,8 +2749,12 @@ mod tests {
         assert!(json.contains("\"easing\":\"hold\""), "{json}");
         assert!(!json.contains("bezierHandles"), "{json}");
 
-        // View -> model -> view round trip (fresh-key semantics).
-        assert_eq!(KeyframeView::from_model(&model), view);
+        // View -> model -> view round trip (fresh-key semantics, plus
+        // the identity the model key now carries back into the view).
+        assert_eq!(
+            KeyframeView::from_model(&model),
+            view_with_id(2.0, "scale.x", 1.5, "kf-9")
+        );
     }
 
     #[test]
@@ -2576,8 +3029,12 @@ mod tests {
         let from_model = views_from_model(&clip.keyframes);
         assert_eq!(from_model[0].at_sec, 3.0, "slice order preserved");
         let from_clip = views_from_clip(&clip);
-        assert_eq!(from_clip[0], view(1.0, "volume", 0.6), "clip views sorted");
-        assert_eq!(from_clip[1], view(3.0, "opacity", 0.5));
+        assert_eq!(
+            from_clip[0],
+            view_with_id(1.0, "volume", 0.6, "early"),
+            "clip views sorted"
+        );
+        assert_eq!(from_clip[1], view_with_id(3.0, "opacity", 0.5, "late"));
     }
 
     // -- panel state ------------------------------------------------------------
@@ -2592,10 +3049,13 @@ mod tests {
         ];
         let state = KeyframesPanelState::from_clip(&clip);
         assert_eq!(state.len(), 3);
-        assert_eq!(state.keyframes[0], view(1.0, "position.x", 10.0));
+        assert_eq!(
+            state.keyframes[0],
+            view_with_id(1.0, "position.x", 10.0, "early")
+        );
         // Channels outside the five choices still list by raw string.
-        assert_eq!(state.keyframes[1], view(2.0, "rotation", 45.0));
-        assert_eq!(state.keyframes[2], view(3.0, "opacity", 0.5));
+        assert_eq!(state.keyframes[1], view_with_id(2.0, "rotation", 45.0, "rot"));
+        assert_eq!(state.keyframes[2], view_with_id(3.0, "opacity", 0.5, "late"));
         assert_eq!(state.selected, None);
         assert_eq!(state.chosen_property, KeyframeProperty::PositionX);
         assert_eq!(state.interpolation, Interpolation::Linear);
@@ -2865,7 +3325,7 @@ mod tests {
             ..KeyframesPanelState::default()
         };
         state.sync_from_clip(&clip);
-        assert_eq!(state.keyframes, vec![view(1.0, "opacity", 0.5)]);
+        assert_eq!(state.keyframes, vec![view_with_id(1.0, "opacity", 0.5, "a")]);
         assert_eq!(state.selected, None, "stale selection dropped");
         assert_eq!(state.chosen_property, KeyframeProperty::Volume);
         assert_eq!(state.interpolation, Interpolation::Hold);

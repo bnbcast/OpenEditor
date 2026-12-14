@@ -1019,20 +1019,22 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// (`crate::export::build_ffmpeg_args`) remains the validated path for
 /// the dialog's own pipe runner.
 ///
-/// Container (T1059): `settings.format` in the ctx is now
+/// Container (T1059/T1129): `settings.format` in the ctx is now
 /// `settings.format.as_str()` (`"mp4"` -- byte-identical to the former
 /// hardcoded value for MP4 settings -- or `"mkv"` for
 /// [`ExportFormat::Mkv`]) instead of ignoring `settings.format`.
-/// Downstream verdict (editor-core `export_args.rs`, read-only here):
-/// `build_args` currently REJECTS every non-`"mp4"` whole-file container
-/// (`unsupported container 'mkv' yet`, before any argv is built), so a
-/// queued MKV job fails pre-spawn via [`build_editor_core_ffmpeg_args`]
-/// -- it does NOT silently fall through to ffmpeg's `.mkv`-extension
-/// muxer inference, and that builder's whole-file tail also emits the
-/// MP4-only `-movflags +faststart` unconditionally. Queued MKV needs
-/// editor-core to accept `"mkv"` (and skip `faststart` / emit the
-/// matroska muxer) before it can encode; until then the honest outcome
-/// is the named editor-core error, pinned by a test below.
+/// Downstream verdict (editor-core `export_args.rs`, read-only here,
+/// T1129): `build_args` ACCEPTS `"mkv"` whole-file -- it emits
+/// `-f matroska` explicitly (no `-movflags +faststart` / MP4-only tail,
+/// no `-tag:v hvc1`), so a queued MKV job encodes via
+/// [`build_editor_core_ffmpeg_args`]. Segment mode still REJECTS mkv
+/// (`unsupported container 'mkv' yet: ... segment mode supports only
+/// mp4 (and mov) finals; mkv is whole-file only`), and a caption
+/// sidecar with mkv is likewise rejected (`unsupported
+/// captionSidecarPath for mkv yet`) rather than muxed silently. This
+/// ctx helper always builds whole-file ctxs (no `segment` /
+/// `captionSidecarPath` keys), so those two rejections are pinned by
+/// direct-ctx asserts in the test below.
 ///
 /// This is the no-effects form: it delegates to
 /// [`editor_core_ctx_for_settings_with_effects`] with an empty slice, so
@@ -2486,24 +2488,48 @@ mod tests {
     }
 
     #[test]
-    fn editor_core_args_reject_mkv_until_editor_core_accepts_it() {
-        // T1059 verdict, pinned: editor-core `export_args::build_args`
-        // (read-only for this task) rejects every non-"mp4" whole-file
-        // container before building argv, so a queued MKV job fails
-        // pre-spawn with this named error -- it does not reach ffmpeg
-        // for `.mkv`-extension muxer inference. When editor-core learns
-        // "mkv", this test is the one to flip.
+    fn editor_core_args_accept_mkv_whole_file() {
+        // T1129 verdict, flipped from the T1059 pin: editor-core
+        // `export_args::build_args` now ACCEPTS "mkv" whole-file,
+        // emitting `-f matroska` explicitly with no MP4-only
+        // `-movflags +faststart` tail, so a queued MKV job encodes
+        // instead of failing pre-spawn.
         let mut mkv = settings("render/final.mkv");
         mkv.format = ExportFormat::Mkv;
-        let err = build_editor_core_ffmpeg_args(&mkv, None, 48)
-            .expect_err("editor-core must reject mkv today");
-        assert!(err.contains("unsupported container 'mkv'"), "{err}");
+        let args = build_editor_core_ffmpeg_args(&mkv, None, 48)
+            .expect("editor-core must accept mkv whole-file");
+        let a: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(
-            err.contains("editor-core export_args rejected export settings"),
-            "{err}"
+            a.windows(2).any(|w| w[0] == "-f" && w[1] == "matroska"),
+            "{}",
+            a.join(" ")
         );
+        assert!(!a.iter().any(|arg| arg == "+faststart"), "{}", a.join(" "));
         // MP4 settings are unaffected and still build.
         assert!(build_editor_core_ffmpeg_args(&settings("render/final.mp4"), None, 48).is_ok());
+
+        // Segment mode + mkv is still rejected by editor-core. The
+        // ctx helper builds whole-file ctxs only (no `segment` key),
+        // so a segment object is injected directly into its ctx and
+        // fed to editor-core's builder.
+        let mut segment_ctx = editor_core_ctx_for_settings(&mkv, None, 48);
+        segment_ctx["segment"] = serde_json::json!({
+            "index": 0, "startFrame": 0, "endFrame": 48,
+        });
+        let err = editor_core::export_args::build_args(&segment_ctx)
+            .expect_err("editor-core must reject segment + mkv");
+        assert!(err.contains("unsupported container 'mkv' yet"), "{err}");
+        assert!(err.contains("segment mode supports only mp4"), "{err}");
+        assert!(err.contains("whole-file only"), "{err}");
+
+        // Caption sidecar + mkv is likewise rejected (the helper never
+        // sets `captionSidecarPath`, so it is injected directly too).
+        let mut sidecar_ctx = editor_core_ctx_for_settings(&mkv, None, 48);
+        sidecar_ctx["captionSidecarPath"] = serde_json::json!("render/captions.srt");
+        let err = editor_core::export_args::build_args(&sidecar_ctx)
+            .expect_err("editor-core must reject mkv + caption sidecar");
+        assert!(err.contains("unsupported captionSidecarPath for mkv yet"), "{err}");
+        assert!(err.contains("caption sidecar requires mp4"), "{err}");
     }
 
     #[test]

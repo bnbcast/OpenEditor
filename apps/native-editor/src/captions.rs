@@ -37,6 +37,15 @@
 //! });
 //! ```
 //!
+//! Change tracking (T1247): the mutating panel methods and the
+//! selected-cue text edit in [`render_captions_panel`] set
+//! [`CaptionsPanelState::changed`] only when a cue value actually
+//! differs, while [`CaptionsPanelState::from_model`] seeding and
+//! `Default` start clean. After rendering, the integrator polls
+//! [`CaptionsPanelState::take_changed`]; on `true` it writes the cues
+//! back with [`apply_captions_to_model`] and marks the project dirty
+//! (the `app.rs` captions window is that integrator).
+//!
 //! Times are `f64` seconds throughout, matching `model::Subtitle` and
 //! `preview::TransportState`. New caption cues span
 //! [`DEFAULT_CUE_DURATION_SEC`] (**3.0s** — this module's caption-cue
@@ -444,6 +453,24 @@ fn sorted_order(cues: &[CaptionCueView]) -> Vec<usize> {
 fn apply_order(cues: &mut Vec<CaptionCueView>, order: &[usize]) {
     let old = std::mem::take(cues);
     *cues = order.iter().map(|&idx| old[idx].clone()).collect();
+}
+
+/// Whether two cues carry identical panel values. Times compare by
+/// `to_bits` rather than `==` so a pre-existing non-finite time (where
+/// `NaN != NaN`) does not make an unchanged snapshot look different —
+/// used for the [`CaptionsPanelState::changed`] snapshot compares in
+/// the sort / trim / replace-all wrappers.
+fn same_cue_values(a: &CaptionCueView, b: &CaptionCueView) -> bool {
+    a.start_sec.to_bits() == b.start_sec.to_bits()
+        && a.end_sec.to_bits() == b.end_sec.to_bits()
+        && a.text == b.text
+        && a.speaker == b.speaker
+}
+
+/// Whether two cue slices carry identical panel values, element-wise
+/// (see [`same_cue_values`]).
+fn same_cues(a: &[CaptionCueView], b: &[CaptionCueView]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_cue_values(x, y))
 }
 
 /// Whether `order` is a valid permutation of `0..len`: its length matches
@@ -1576,6 +1603,18 @@ pub struct CaptionsPanelState {
     /// untouched panel copies byte-identical output to the old
     /// `build_ass`. The export row edits `font_size` only.
     pub ass_style: AssStyle,
+    /// Whether `cues` was actually mutated through this panel's
+    /// methods or render edits since seeding ([`Self::from_model`] /
+    /// `Default` start clean) or the last [`Self::take_changed`] /
+    /// [`Self::mark_clean`]. Set only on an actual value change:
+    /// successful add/delete/split/merge, a shift/nudge that moved a
+    /// time, a sort/trim/replace whose snapshot differs, and a text
+    /// edit to a different string. Selection-only moves and panel-only
+    /// fields (`draft_text`, find/replacement, `style_preset`,
+    /// `ass_style`) never set it. `pub` like the other fields here, but
+    /// prefer [`Self::has_changed`] / [`Self::take_changed`]; direct
+    /// mutation of the pub `cues` vec bypasses this flag by design.
+    pub changed: bool,
 }
 
 impl CaptionsPanelState {
@@ -1592,7 +1631,29 @@ impl CaptionsPanelState {
             caption_search: CaptionSearchOptions::default(),
             replacement: String::new(),
             ass_style: AssStyle::default(),
+            changed: false,
         }
+    }
+
+    /// Whether `cues` actually changed since seeding or the last
+    /// [`Self::take_changed`] / [`Self::mark_clean`] (see the `changed`
+    /// field docs for exactly which ops set it).
+    pub fn has_changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Return the [`Self::has_changed`] flag and clear it, so the
+    /// integrator can poll once per frame after rendering: on `true`,
+    /// write back via [`apply_captions_to_model`] and mark the project
+    /// dirty; the flag stays clean until the next actual cue edit.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Clear the [`Self::has_changed`] flag without reporting it (e.g.
+    /// after an integrator-side write-back done some other way).
+    pub fn mark_clean(&mut self) {
+        self.changed = false;
     }
 
     /// The selected cue, if the selection is in bounds.
@@ -1625,15 +1686,25 @@ impl CaptionsPanelState {
 
     /// Replace the selected cue's text (the panel's edit field writes
     /// straight into the cue). Returns `false` when nothing valid is
-    /// selected.
+    /// selected. Sets [`Self::changed`] only when the new text actually
+    /// differs from the cue's current text; re-committing the same
+    /// text returns `true` (valid selection) but stays clean.
     pub fn update_selected_text(&mut self, text: impl Into<String>) -> bool {
-        match self.selected.and_then(|idx| self.cues.get_mut(idx)) {
+        let text = text.into();
+        let differs = match self.selected.and_then(|idx| self.cues.get_mut(idx)) {
             Some(cue) => {
-                cue.text = text.into();
-                true
+                let differs = cue.text != text;
+                if differs {
+                    cue.text = text;
+                }
+                differs
             }
-            None => false,
+            None => return false,
+        };
+        if differs {
+            self.changed = true;
         }
+        true
     }
 
     /// Add a cue at the playhead using `draft_text` (or
@@ -2091,6 +2162,199 @@ mod tests {
         assert_eq!(edited.language, original.language);
         assert_eq!(edited.caption_track_id, original.caption_track_id);
         assert_eq!(edited.extra, original.extra);
+    }
+
+    // -- project-level write-back: apply_captions_to_model (T1133) -----------
+
+    /// `model_subtitle()` plus sentinel `words` (with per-word `extra`),
+    /// a sentinel subtitle-level `extra` entry, and a `speaker_base`.
+    fn model_subtitle_with_words(
+        id: &str,
+        text: &str,
+        start_time: f64,
+        end_time: f64,
+    ) -> model::Subtitle {
+        let mut subtitle = model_subtitle();
+        subtitle.id = id.to_string();
+        subtitle.text = text.to_string();
+        subtitle.start_time = start_time;
+        subtitle.end_time = end_time;
+        subtitle.words = Some(vec![
+            model::SubtitleWord {
+                text: "Hello".to_string(),
+                start_time,
+                end_time: start_time + 0.5,
+                extra: Map::from([(
+                    "confidence".to_string(),
+                    serde_json::json!(0.9),
+                )]),
+            },
+            model::SubtitleWord {
+                text: "world".to_string(),
+                start_time: start_time + 0.5,
+                end_time,
+                extra: Map::from([(
+                    "confidence".to_string(),
+                    serde_json::json!(0.8),
+                )]),
+            },
+        ]);
+        subtitle.speaker_base = Some(serde_json::json!({"profile": id}));
+        subtitle.extra.insert(
+            "sentinel".to_string(),
+            serde_json::json!({"subtitleId": id}),
+        );
+        subtitle
+    }
+
+    /// Minimal `Project` (via serde, as in `shapes.rs` tests) with
+    /// `timeline.subtitles` replaced by `subtitles`.
+    fn project_with_subtitles(subtitles: Vec<model::Subtitle>) -> model::Project {
+        let mut project: model::Project = serde_json::from_value(serde_json::json!({
+            "id": "p1",
+            "name": "Captions Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {
+                "width": 1920,
+                "height": 1080,
+                "frameRate": 30.0,
+                "sampleRate": 48000,
+                "channels": 2,
+            },
+            "mediaLibrary": {},
+            "timeline": {},
+        }))
+        .expect("minimal project JSON");
+        project.timeline.subtitles = subtitles;
+        project
+    }
+
+    #[test]
+    fn apply_captions_to_model_preserves_words_and_extra_at_matched_index() {
+        let first = model_subtitle_with_words("sub-1", "Hello world", 1.5, 4.5);
+        let second = model_subtitle_with_words("sub-2", "Second cue", 5.0, 8.0);
+        let mut project =
+            project_with_subtitles(vec![first.clone(), second.clone()]);
+
+        let mut cues = captions_from_project(&project);
+        assert_eq!(cues.len(), 2);
+        cues[0].text = "Edited text".to_string();
+        cues[0].start_sec = 1.0;
+        cues[0].end_sec = 3.0;
+        cues[0].speaker = None;
+        cues[1].text = "Second edited".to_string();
+
+        apply_captions_to_model(&mut project, &cues);
+
+        let subtitles = &project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 2);
+        // Panel fields overwritten from the cues.
+        assert_eq!(subtitles[0].text, "Edited text");
+        assert_eq!(subtitles[0].start_time, 1.0);
+        assert_eq!(subtitles[0].end_time, 3.0);
+        assert_eq!(subtitles[0].speaker, None);
+        assert_eq!(subtitles[1].text, "Second edited");
+        // Model-only fields preserved verbatim at the same index: words
+        // (incl. per-word extra), subtitle extra, id, and the optional
+        // offsets the view does not carry.
+        assert_eq!(subtitles[0].words, first.words);
+        assert_eq!(subtitles[0].extra, first.extra);
+        assert_eq!(subtitles[0].id, first.id);
+        assert_eq!(subtitles[0].language, first.language);
+        assert_eq!(subtitles[0].caption_track_id, first.caption_track_id);
+        assert_eq!(subtitles[0].animation_style, first.animation_style);
+        assert_eq!(subtitles[0].speaker_base, first.speaker_base);
+        assert_eq!(subtitles[0].hidden, first.hidden);
+        // Second index kept its own words/extra (index pairing, no crosstalk).
+        assert_eq!(subtitles[1].words, second.words);
+        assert_eq!(subtitles[1].extra, second.extra);
+        assert_eq!(subtitles[1].id, "sub-2");
+    }
+
+    #[test]
+    fn apply_captions_to_model_appends_new_cues_with_words_none() {
+        let existing = model_subtitle_with_words("sub-1", "Hello world", 1.5, 4.5);
+        let mut project = project_with_subtitles(vec![existing.clone()]);
+
+        let mut cues = captions_from_project(&project);
+        cues.push(CaptionCueView::new(
+            9.0,
+            12.0,
+            "Brand new",
+            Some("Bob".to_string()),
+        ));
+
+        apply_captions_to_model(&mut project, &cues);
+
+        let subtitles = &project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 2);
+        // Matched index 0 is preserved, not re-minted.
+        assert_eq!(subtitles[0].words, existing.words);
+        assert_eq!(subtitles[0].id, "sub-1");
+        // Appended cue is a fresh `to_model`: words None, empty extra,
+        // placeholder empty id, other optionals None (documented).
+        assert_eq!(subtitles[1].text, "Brand new");
+        assert_eq!(subtitles[1].start_time, 9.0);
+        assert_eq!(subtitles[1].end_time, 12.0);
+        assert_eq!(subtitles[1].speaker, Some("Bob".to_string()));
+        assert_eq!(subtitles[1].words, None);
+        assert!(subtitles[1].extra.is_empty());
+        assert_eq!(subtitles[1].id, String::new());
+        assert!(subtitles[1].style.is_none());
+        assert!(subtitles[1].language.is_none());
+    }
+
+    #[test]
+    fn apply_captions_to_model_truncates_when_cues_shorter() {
+        let first = model_subtitle_with_words("sub-1", "Hello world", 1.5, 4.5);
+        let second = model_subtitle_with_words("sub-2", "Second cue", 5.0, 8.0);
+        let mut project =
+            project_with_subtitles(vec![first.clone(), second]);
+
+        let mut cues = captions_from_project(&project);
+        cues.pop();
+        cues[0].text = "Only cue".to_string();
+
+        apply_captions_to_model(&mut project, &cues);
+
+        let subtitles = &project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 1);
+        assert_eq!(subtitles[0].text, "Only cue");
+        assert_eq!(subtitles[0].words, first.words);
+        assert_eq!(subtitles[0].id, "sub-1");
+
+        // Empty cues truncate everything (the deletion path taken to zero).
+        apply_captions_to_model(&mut project, &[]);
+        assert!(project.timeline.subtitles.is_empty());
+    }
+
+    #[test]
+    fn captions_from_project_roundtrips_unedited_subtitles_exactly() {
+        let subtitles = vec![
+            model_subtitle_with_words("sub-1", "Hello world", 1.5, 4.5),
+            model_subtitle_with_words("sub-2", "Second cue", 5.0, 8.0),
+        ];
+        let mut project = project_with_subtitles(subtitles.clone());
+
+        let cues = captions_from_project(&project);
+        assert_eq!(cues, views_from_model(&project.timeline.subtitles));
+
+        apply_captions_to_model(&mut project, &cues);
+        assert_eq!(project.timeline.subtitles, subtitles);
+    }
+
+    #[test]
+    fn to_model_words_limitation_view_carries_no_words() {
+        // Documented limitation: CaptionCueView has no words field, so a
+        // fresh `to_model` conversion cannot preserve words (words: None
+        // is inherent there, not a silent drop on the preserving path).
+        let original = model_subtitle_with_words("sub-1", "Hello world", 1.5, 4.5);
+        let view = CaptionCueView::from_model(&original);
+        assert_eq!(view.to_model().words, None);
+        assert_eq!(view.to_model_with_id("sub-1").words, None);
+        // Applying onto the existing subtitle preserves them verbatim.
+        assert_eq!(view.apply_to_model(&original).words, original.words);
     }
 
     // -- add at playhead: default duration + next-cue clamp -----------------

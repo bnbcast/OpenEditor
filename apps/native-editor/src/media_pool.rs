@@ -55,6 +55,19 @@
 //! header reads are short-lived); a failed probe leaves the probed
 //! fields at `None` and records why in [`MediaItem::probe_error`]
 //! (never panics, never blocks the UI; see [`probe_status_label`]).
+//!
+//! Async work carries a generation (see [`next_generation`] /
+//! [`GenerationToken`]): probes capture the pool's current generation
+//! when requested ([`MediaPool::request_probes`]) and
+//! [`MediaPool::poll_probe_results`] drops results from an older
+//! generation (after [`MediaPool::advance_generation`] or
+//! [`MediaPool::clear`] -- e.g. a welcome/media switch -- while the
+//! probe was in flight), instead of applying them to a replacement
+//! item that merely shares the same path-derived [`MediaId`]. The
+//! synchronous [`generate_thumbnail_sidecar`] has a
+//! [`generate_thumbnail_sidecar_with_generation`] fail-fast variant;
+//! thumbnail application in the app shell must likewise re-check the
+//! captured token before using a result.
 
 use crate::timeline;
 use editor_core::probe::MediaProbe;
@@ -283,6 +296,64 @@ pub fn media_id_for_path(path: &Path) -> MediaId {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     MediaId(hash)
+}
+
+// ---------------------------------------------------------------------------
+// Async work generation (generation-cancel for probe/thumbnail work)
+// ---------------------------------------------------------------------------
+
+/// Next generation value after `current`: `current.wrapping_add(1)`,
+/// except that `0` is skipped -- `next_generation(0) == 1` and
+/// `next_generation(u64::MAX) == 1` -- so the values increase strictly
+/// (monotonic) through every value except the single wrap, and no
+/// generation is ever `0`. `0` is reserved as the initial /
+/// ungenerationed generation ([`GenerationToken::default()`], a fresh
+/// [`MediaPool`]) and is never re-issued after a wrap, so a post-wrap
+/// generation can never collide with the pre-first-advance one. Pure.
+///
+/// This mirrors the `wrapping_add(1)` scan counter in
+/// `crate::welcome` (`scan_generation`), with the skip-`0` guard added
+/// so the reserved initial value stays unambiguous.
+pub fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// Capture of one [`MediaPool`] work generation, taken when async
+/// work (a background probe, or a thumbnail grab issued by the app
+/// shell) is requested and re-checked when its result lands: a token
+/// whose value no longer equals the pool's current generation is
+/// *stale* (the pool was switched/cleared meanwhile -- see
+/// [`MediaPool::advance_generation`] / [`MediaPool::clear`]) and its
+/// result must be dropped instead of applied to whatever item
+/// happens to carry the same id now. `Copy`: capture it freely at
+/// request time. The default token (value `0`) is a fresh pool's
+/// generation; [`next_generation`] never re-issues `0` after the
+/// first advance, so `0` unambiguously means "before any switch".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct GenerationToken {
+    value: u64,
+}
+
+impl GenerationToken {
+    /// Wrap a raw generation value (e.g. [`MediaPool::work_generation`]
+    /// at request time). Used as-is: `0` is the initial generation.
+    pub const fn new(value: u64) -> Self {
+        Self { value }
+    }
+
+    /// The raw generation value this token captured.
+    pub const fn value(self) -> u64 {
+        self.value
+    }
+
+    /// Whether this token still matches `current` (typically
+    /// [`MediaPool::work_generation`]): `false` once the generation
+    /// has advanced past the capture (`next_generation` never returns
+    /// to a previous value, short of a full `u64` wrap cycle).
+    pub fn matches(self, current: u64) -> bool {
+        self.value == current
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -669,7 +740,10 @@ pub fn load_thumbnail_rgba(sidecar_path: &Path, width: u32, height: u32) -> Opti
 /// grab's exact scale. Blocking (one ffmpeg spawn via
 /// `crate::preview::grab_frame_rgba_with` at
 /// `crate::preview::ffmpeg_path()`, with that grab's own timeout):
-/// call from a worker thread, never the UI thread. Does not touch any
+/// call from a worker thread, never the UI thread. For a request
+/// captured before a pool switch, prefer
+/// [`generate_thumbnail_sidecar_with_generation`] (fail-fast stale
+/// check). Does not touch any
 /// [`MediaItem`]: filling `MediaItem::thumb` needs an
 /// `egui::Context` texture upload, which the app shell owns (it can
 /// gate on [`has_thumbnail_sidecar`] and read via
@@ -736,6 +810,42 @@ pub fn generate_thumbnail_sidecar(
         )
     })?;
     Ok(out_path)
+}
+
+/// [`generate_thumbnail_sidecar`] gated on a captured
+/// [`GenerationToken`]: if `generation` does not match
+/// `current_generation` (typically [`MediaPool::generation_token`]
+/// captured at request time versus [`MediaPool::work_generation`]
+/// re-read when the request is about to run), returns `Err` naming
+/// the mismatch
+/// *before* any argument validation or ffmpeg spawn, so a request
+/// superseded by a welcome/media switch ([`MediaPool::advance_generation`]
+/// / [`MediaPool::clear`]) costs nothing. A matching generation runs
+/// the plain synchronous generate unchanged.
+///
+/// Honest scope: this is a fail-fast check at request time only.
+/// The grab is blocking, so the generation may still advance *while
+/// it runs*; the caller that applies the result (texture upload in
+/// the app shell -- this file has no async thumbnail poll; the pool
+/// panel's `thumb` slot stays `None`) must re-check
+/// `generation.matches(pool.work_generation())` /
+/// [`MediaPool::is_generation_current`] before using the sidecar,
+/// exactly as [`MediaPool::poll_probe_results`] drops stale probes.
+pub fn generate_thumbnail_sidecar_with_generation(
+    media_path: &Path,
+    at_sec: f64,
+    max_w: u32,
+    generation: GenerationToken,
+    current_generation: u64,
+) -> Result<PathBuf, String> {
+    if !generation.matches(current_generation) {
+        return Err(format!(
+            "stale thumbnail generation {} (current {current_generation}); \
+             refusing to generate a thumbnail superseded by a pool switch",
+            generation.value()
+        ));
+    }
+    generate_thumbnail_sidecar(media_path, at_sec, max_w)
 }
 
 // ---------------------------------------------------------------------------
@@ -983,6 +1093,20 @@ pub struct ProbeResult {
     pub error: Option<String>,
 }
 
+/// Channel envelope pairing one [`ProbeResult`] with the
+/// [`GenerationToken`] captured when its probe was requested (see
+/// [`MediaPool::request_probes_with`]). Deliberately private: the
+/// probe channel fields are private, so this wrapper is invisible
+/// outside the pool, and [`ProbeResult`]'s public shape stays
+/// unchanged (no new field for external literal constructors to
+/// supply). [`MediaPool::poll_probe_results`] drops envelopes whose
+/// generation no longer matches the pool's current one.
+#[derive(Debug, Clone)]
+struct ProbeEnvelope {
+    generation: GenerationToken,
+    result: ProbeResult,
+}
+
 /// Spawn a named background thread that probes `programs` in order for
 /// `id`/`path` and reports exactly one [`ProbeResult`] on `tx`. On
 /// failure the result carries a reason in [`ProbeResult::error`]
@@ -994,9 +1118,13 @@ pub struct ProbeResult {
 /// spawn failure surface. Success reports `error: None`. A
 /// thread-spawn failure reports `probe: None` with a
 /// `"could not start probe thread: …"` reason instead (a send on a
-/// disconnected channel is simply dropped, as before).
+/// disconnected channel is simply dropped, as before). Every report
+/// is wrapped in a [`ProbeEnvelope`] tagged with `generation` (the
+/// pool generation captured at request time), so the poll can drop
+/// it if the generation has since advanced.
 fn spawn_probe_thread(
-    tx: Sender<ProbeResult>,
+    tx: Sender<ProbeEnvelope>,
+    generation: GenerationToken,
     id: MediaId,
     path: PathBuf,
     programs: Vec<String>,
@@ -1032,19 +1160,25 @@ fn spawn_probe_thread(
             } else {
                 Some("no probe programs configured".to_string())
             };
-            let _ = thread_tx.send(ProbeResult {
-                id,
-                path: thread_path,
-                probe,
-                error,
+            let _ = thread_tx.send(ProbeEnvelope {
+                generation,
+                result: ProbeResult {
+                    id,
+                    path: thread_path,
+                    probe,
+                    error,
+                },
             });
         });
     if let Err(error) = spawned {
-        let _ = tx.send(ProbeResult {
-            id,
-            path,
-            probe: None,
-            error: Some(format!("could not start probe thread: {error}")),
+        let _ = tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id,
+                path,
+                probe: None,
+                error: Some(format!("could not start probe thread: {error}")),
+            },
         });
     }
 }
@@ -1128,12 +1262,23 @@ pub fn pick_files_stub() -> Vec<PathBuf> {
 #[derive(Default)]
 pub struct MediaPool {
     items: Vec<MediaItem>,
-    probe_tx: Option<Sender<ProbeResult>>,
-    probe_rx: Option<Receiver<ProbeResult>>,
+    probe_tx: Option<Sender<ProbeEnvelope>>,
+    probe_rx: Option<Receiver<ProbeEnvelope>>,
     probe_pending: HashSet<MediaId>,
     /// Ids whose probe has reported back (successfully or not), so a
     /// failed probe is not retried every frame.
     probe_done: HashSet<MediaId>,
+    /// Current async-work generation (see [`GenerationToken`]):
+    /// captured by every probe/thumbnail request and compared at poll
+    /// time, so results issued before a welcome/media switch
+    /// ([`Self::advance_generation`] / [`Self::clear`]) are dropped
+    /// as stale instead of landing on a replacement item. Starts at
+    /// `0` ([`GenerationToken::default()`]'s value); only ever moves
+    /// via [`next_generation`]. Private like every other field here:
+    /// pools are built via [`Self::new`] / `Default` (the app shell
+    /// uses `MediaPool::new()`), so adding this field breaks no
+    /// struct literal anywhere.
+    work_generation: u64,
 }
 
 /// Sort order for [`MediaPool::sorted_items`].
@@ -1156,6 +1301,59 @@ pub enum PoolSort {
 impl MediaPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current async-work generation: the value a new probe/thumbnail
+    /// request would capture (see [`GenerationToken`]). `0` on a
+    /// fresh pool; changes only via [`Self::advance_generation`] /
+    /// [`Self::clear`].
+    pub fn work_generation(&self) -> u64 {
+        self.work_generation
+    }
+
+    /// Capture the current generation for one async request (a probe
+    /// spawned by [`Self::request_probes`], or a thumbnail grab the
+    /// app shell issues): hand the token to the worker and, when its
+    /// result lands, apply it only if it still matches -- probes do
+    /// this inside [`Self::poll_probe_results`]; thumbnail texture
+    /// application (app-shell side, see
+    /// [`generate_thumbnail_sidecar`]) must likewise check it before
+    /// applying, e.g. via [`Self::is_generation_current`].
+    pub fn generation_token(&self) -> GenerationToken {
+        GenerationToken::new(self.work_generation)
+    }
+
+    /// Whether `token` was captured at the pool's *current*
+    /// generation (see [`GenerationToken::matches`]); `false` for
+    /// work requested before the last [`Self::advance_generation`] /
+    /// [`Self::clear`]. The app shell's thumbnail-apply gate.
+    pub fn is_generation_current(&self, token: GenerationToken) -> bool {
+        token.matches(self.work_generation)
+    }
+
+    /// Advance the work generation ([`next_generation`]), cancelling
+    /// every in-flight probe: `probe_pending`/`probe_done` are
+    /// cleared and any result still on its way back carries the old
+    /// generation, so [`Self::poll_probe_results`] drops it as stale
+    /// (unapplied, and not marked done -- the item becomes
+    /// re-probeable at the new generation). Pooled items and their
+    /// already-probed fields are kept. Call on a welcome/media
+    /// switch (project load/switch comments aside, anything that
+    /// conceptually replaces the pool's contents) that does not go
+    /// through [`Self::clear`]; `clear` advances implicitly. Returns
+    /// the new generation's token.
+    ///
+    /// Cancelling is cooperative, not a thread kill: an in-flight
+    /// probe thread runs to completion and its report is simply
+    /// discarded on arrival (the same drop a removed item's late
+    /// result already got, now keyed on generation instead of mere
+    /// id presence -- which matters when a same-path item, hence the
+    /// same [`MediaId`], is re-added after the switch).
+    pub fn advance_generation(&mut self) -> GenerationToken {
+        self.work_generation = next_generation(self.work_generation);
+        self.probe_pending.clear();
+        self.probe_done.clear();
+        self.generation_token()
     }
 
     pub fn items(&self) -> &[MediaItem] {
@@ -1349,11 +1547,18 @@ impl MediaPool {
     }
 
     /// Drop all items and probe bookkeeping (a late probe result for a
-    /// dropped id is ignored on arrival).
+    /// dropped id is ignored on arrival). Also advances the work
+    /// generation ([`next_generation`], like
+    /// [`Self::advance_generation`]): contents replaced after a clear
+    /// -- the usual welcome/media-switch path -- must not inherit a
+    /// pre-clear probe result just because a re-added item shares its
+    /// path-derived [`MediaId`]; the stale result is dropped at poll
+    /// time instead.
     pub fn clear(&mut self) {
         self.items.clear();
         self.probe_pending.clear();
         self.probe_done.clear();
+        self.work_generation = next_generation(self.work_generation);
     }
 
     /// Number of duration probes currently in flight.
@@ -1363,8 +1568,11 @@ impl MediaPool {
 
     /// Spawn background probes (via [`duration_probe_programs`]) for
     /// pooled video/audio items whose duration is still unknown and
-    /// whose probe has not already reported. Returns how many probes
-    /// were started.
+    /// whose probe has not already reported. Every probe spawned
+    /// captures the pool's current [`GenerationToken`]; a result that
+    /// arrives after the generation advanced is dropped by
+    /// [`Self::poll_probe_results`]. Returns how many probes were
+    /// started.
     pub fn request_probes(&mut self) -> usize {
         self.request_probes_with(&duration_probe_programs())
     }
@@ -1387,39 +1595,66 @@ impl MediaPool {
             return 0;
         }
         if self.probe_rx.is_none() || self.probe_tx.is_none() {
-            let (tx, rx) = channel::<ProbeResult>();
+            let (tx, rx) = channel::<ProbeEnvelope>();
             self.probe_tx = Some(tx);
             self.probe_rx = Some(rx);
         }
         let Some(tx) = self.probe_tx.clone() else {
             return 0;
         };
+        // Capture once per batch: every probe spawned here reports
+        // back tagged with this generation, and the poll drops the
+        // whole batch if the generation advances while it is in
+        // flight (welcome/media switch, `clear`).
+        let generation = self.generation_token();
         let programs = programs.to_vec();
         let mut started = 0;
         for (id, path) in needed {
             self.probe_pending.insert(id);
-            spawn_probe_thread(tx.clone(), id, path, programs.clone());
+            spawn_probe_thread(tx.clone(), generation, id, path, programs.clone());
             started += 1;
         }
         started
     }
 
     /// Drain any completed probe results into the pooled items
-    /// (non-blocking). Returns how many results were applied.
+    /// (non-blocking). Returns how many results were consumed from
+    /// the channel: applied ones, plus results dropped without
+    /// applying (unknown/removed id, as before, and
+    /// stale-generation ones -- see below). A result whose captured
+    /// [`GenerationToken`] no longer matches [`Self::work_generation`]
+    /// (the pool advanced/cleared while its probe was in flight) is
+    /// dropped: the item is left untouched, the id is *not* marked
+    /// `probe_done` (so it can be re-probed at the new generation),
+    /// and only its `probe_pending` entry is cleared, settling the
+    /// in-flight state exactly as an applied result would.
     pub fn poll_probe_results(&mut self) -> usize {
         // Collect first: applying results needs `&mut self.items` while
         // the receiver is borrowed from `self`.
-        let mut results: Vec<ProbeResult> = Vec::new();
+        let mut envelopes: Vec<ProbeEnvelope> = Vec::new();
         if let Some(rx) = &self.probe_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(result) => results.push(result),
+                    Ok(envelope) => envelopes.push(envelope),
                     Err(_) => break,
                 }
             }
         }
-        let applied = results.len();
-        for result in results {
+        let drained = envelopes.len();
+        for envelope in envelopes {
+            let result = envelope.result;
+            if !envelope.generation.matches(self.work_generation) {
+                // Stale generation: a welcome/media switch (or
+                // `clear`) superseded this probe while it was in
+                // flight. Drop the result wholesale -- do not apply
+                // it (not even its `probe_error`), and do not mark
+                // the id done, or the replacement item (possibly the
+                // same path/`MediaId`, re-added after the switch)
+                // would be stuck unprobed-but-done. Clearing pending
+                // settles the bookkeeping either way.
+                self.probe_pending.remove(&result.id);
+                continue;
+            }
             self.probe_pending.remove(&result.id);
             self.probe_done.insert(result.id);
             if let Some(item) = self.items.iter_mut().find(|item| item.id == result.id) {
@@ -1447,7 +1682,7 @@ impl MediaPool {
                 }
             }
         }
-        applied
+        drained
     }
 
     /// Render the media pool panel into `ui`: an "Import media" button
@@ -2135,9 +2370,13 @@ mod tests {
     fn pool_poll_applies_probe_results() {
         let mut pool = MediaPool::new();
         let id = pool.add_path("/media/clip.mp4");
-        let (tx, rx) = channel::<ProbeResult>();
+        let (tx, rx) = channel::<ProbeEnvelope>();
         pool.probe_rx = Some(rx);
         pool.probe_pending.insert(id);
+        // Results are injected at the pool's current generation, as
+        // `request_probes_with` would tag them: they apply exactly as
+        // the pre-generation results did.
+        let generation = pool.generation_token();
         // The channel now carries the whole probe, not just a duration.
         let mut probe = MediaProbe::default();
         probe.duration = Some(12.5);
@@ -2145,11 +2384,14 @@ mod tests {
         probe.height = Some(1080);
         probe.has_video = true;
         probe.has_audio = true;
-        tx.send(ProbeResult {
-            id,
-            path: PathBuf::from("/media/clip.mp4"),
-            probe: Some(probe),
-            error: None,
+        tx.send(ProbeEnvelope {
+            generation,
+            result: ProbeResult {
+                id,
+                path: PathBuf::from("/media/clip.mp4"),
+                probe: Some(probe),
+                error: None,
+            },
         })
         .expect("send probe result");
         assert_eq!(pool.poll_probe_results(), 1);

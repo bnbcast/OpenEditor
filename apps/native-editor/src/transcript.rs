@@ -68,6 +68,21 @@
 //! prefix, search behaviour is unchanged (legacy substring /
 //! speaker-name search plus phrase search).
 //!
+//! Multi-clip search (T1134, T1119 design Phase 1 / Option A): native
+//! subtitles are timeline-global (one list per timeline, no per-media
+//! store), so [`search_multi_clip`] reuses the phrase/speaker matcher
+//! above and derives per-hit clip/media attribution from the timeline
+//! overlap between matched-word spans and clip spans. Attribution is
+//! derived at index-build time, never persisted; hits over gaps stay
+//! unattributed (`media_id: None`) instead of being dropped.
+//! [`build_multi_clip_index`] builds the build-once attribution that
+//! many searches reuse, and [`TranscriptIndex`] /
+//! [`search_project_transcripts`] are the project-level convenience
+//! wrappers over `project.timeline` only (per-sequence timelines are
+//! not included). Per-media source transcripts (Option B in the
+//! design) are not implemented: there is no per-asset transcript
+//! store or source monitor in the native app.
+//!
 //! [`matching_cue_count`] counts the visible set (all cues for an empty
 //! query); [`highlighted_cue_count`] counts only cues highlighted by a
 //! non-empty query, so the two differ exactly for the empty query.
@@ -115,6 +130,7 @@
 //! the same selectable-cue selection and speaker/text sanitizers as SRT.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -856,6 +872,634 @@ pub fn search_transcript_words_filtered(
         }
     }
     matches
+}
+
+// ---------------------------------------------------------------------------
+// Multi-clip search (T1134): clip/media attribution over the existing
+// timeline-global cue list (T1119 design, Phase 1 / Option A)
+// ---------------------------------------------------------------------------
+
+/// One multi-clip search hit (T1134): a [`TranscriptMatch`] expanded
+/// with the clip/media attribution derived for its cue (see
+/// [`build_multi_clip_index`]). One row is emitted per (cue,
+/// overlapping clip) attribution, in clip-slice order for that cue.
+///
+/// - `media_id` / `media_name` / `clip_id` are `None` for a hit whose
+///   cue overlaps no clip (a gap/title-card cue): the hit is kept, not
+///   dropped — only [`MultiClipScope::PlacedOnly`] drops it.
+/// - `cue_index` indexes the cue slice passed to [`search_multi_clip`]
+///   (the same slice the index was built from); `cue_id` is its stable
+///   companion, since panels sort cues and indices alone go stale.
+/// - `word_range` is end-exclusive, following [`TranscriptMatch`]
+///   (not the web matcher's inclusive `wordEnd`).
+/// - `timeline_*_sec` are the matched words' programme/timeline span
+///   clamped to this clip's overlap with the cue, in sanitized seconds
+///   (see [`sanitize_sec`]); always `Some` for hits produced by
+///   [`search_multi_clip`].
+/// - `source_*_sec` are derived source-media seconds for that clamped
+///   span (§2.2 of the T1119 design: forward
+///   `in_point + fraction * (out_point - in_point)`, reversed
+///   `out_point - fraction * span`, `fraction` over the clip's
+///   timeline duration). They are `None` when unattributed, or when
+///   the clip carries non-empty `speed_keyframes` — the linear map
+///   would be wrong there and the hit type has no "estimated" flag,
+///   so timeline attribution is kept and source attribution skipped.
+///   For a reversed clip `source_start_sec > source_end_sec`.
+/// - `speaker` is the cue's sanitized speaker; `score` is `0` (there
+///   is no native fuzzy scoring in phase 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiClipHit {
+    /// Owning asset; `None` = hit not under any clip.
+    pub media_id: Option<String>,
+    /// Display snapshot resolved from the media library at index-build
+    /// time; `None` when unattributed or the media id is unresolved.
+    pub media_name: Option<String>,
+    /// Specific placement: one media can be placed repeatedly with
+    /// different in/out windows, so media alone is not an attribution.
+    pub clip_id: Option<String>,
+    /// Index into the searched cue slice the hit came from.
+    pub cue_index: usize,
+    /// Stable companion to `cue_index` (the subtitle id).
+    pub cue_id: String,
+    /// Word tokens inside the cue, end-exclusive.
+    pub word_range: Range<usize>,
+    /// Matched-word timeline seconds, clamped to the clip overlap.
+    pub timeline_start_sec: Option<f64>,
+    pub timeline_end_sec: Option<f64>,
+    /// Derived source-media seconds (see the struct docs).
+    pub source_start_sec: Option<f64>,
+    pub source_end_sec: Option<f64>,
+    pub speaker: Option<String>,
+    /// `0` = exact/phrase hit in phase 1 (no fuzzy scoring yet).
+    pub score: u32,
+}
+
+impl MultiClipHit {
+    /// Seek destination for the existing transport-seek path:
+    /// the hit's timeline start. Programme cues always carry one
+    /// (placed or not), so this is `Some` for [`search_multi_clip`]
+    /// hits. Pure.
+    pub fn seek_target(&self) -> Option<f64> {
+        self.timeline_start_sec
+    }
+
+    /// Number of word tokens in this hit (`end - start`, saturating
+    /// for a hand-built reversed range). Pure.
+    pub fn word_count(&self) -> usize {
+        self.word_range.end.saturating_sub(self.word_range.start)
+    }
+}
+
+/// Build-once clip/media attribution for one cue slice (T1134).
+///
+/// `by_media` maps a media id to the coalesced `cue_index` ranges in
+/// the searched cue slice whose cues overlap at least one placement
+/// of that media. `hits_by_cue[i]` holds the attribution templates
+/// for cue `i` — one per overlapping clip, or a single unattributed
+/// template (`media_id`/`clip_id` `None`) when the cue overlaps no
+/// clip. Templates carry the cue-level overlap bounds and a
+/// full-cue `word_range` placeholder; [`search_multi_clip`] replaces
+/// the word range and clamps the time bounds to the actual match.
+/// Bare ranges alone are insufficient (one range can span several
+/// placements of the same media), hence the parallel per-cue vec.
+///
+/// Rebuild whenever the cues or clips change: attribution is derived,
+/// never persisted, so a stale index silently misattributes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MultiClipIndex {
+    pub by_media: HashMap<String, Vec<Range<usize>>>,
+    pub hits_by_cue: Vec<Vec<MultiClipHit>>,
+}
+
+impl MultiClipIndex {
+    /// [`search_multi_clip`] through this index. Pure.
+    pub fn search(
+        &self,
+        cues: &[TranscriptCueView],
+        query: &str,
+        opts: &MultiClipSearchOptions<'_>,
+    ) -> Vec<MultiClipHit> {
+        search_multi_clip(cues, self, query, opts)
+    }
+}
+
+/// Which hits a multi-clip search keeps (T1134), mirroring the web
+/// source-transcript panel's "This clip / All clips" scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiClipScope<'a> {
+    /// Every cue / every media.
+    All,
+    /// Only hits attributed to this media id (web "This clip").
+    Media(&'a str),
+    /// Only hits attributed to this one clip placement.
+    Clip(&'a str),
+    /// Drop unattributed hits (`media_id == None`).
+    PlacedOnly,
+}
+
+/// Search controls for [`search_multi_clip`] (T1134). `context_words`
+/// mirrors the web default (4) and is reserved for future snippet
+/// rendering: phase-1 hits carry `word_range` + `cue_index` for the
+/// caller to slice context itself, so it does not affect results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiClipSearchOptions<'a> {
+    pub scope: MultiClipScope<'a>,
+    pub context_words: usize,
+    pub limit: usize,
+}
+
+impl Default for MultiClipSearchOptions<'_> {
+    /// Web defaults: all media, 4 context words, limit 200.
+    fn default() -> Self {
+        Self {
+            scope: MultiClipScope::All,
+            context_words: 4,
+            limit: 200,
+        }
+    }
+}
+
+/// Sanitized `[start, end]` timeline span of a cue; a cue whose
+/// sanitized end is not after its start collapses to a point at its
+/// start. Pure.
+fn multi_clip_cue_span(cue: &TranscriptCueView) -> (f64, f64) {
+    let start = sanitize_sec(cue.start_sec);
+    (start, sanitize_sec(cue.end_sec).max(start))
+}
+
+/// Sanitized `[start, end]` timeline span of a clip, or `None` when
+/// the clip has no usable span (non-finite start/in/out points, or a
+/// non-positive/non-finite effective duration). Pure.
+fn multi_clip_clip_span(clip: &model::Clip) -> Option<(f64, f64)> {
+    let duration = clip.effective_duration();
+    if duration <= 0.0
+        || !clip.start_time.is_finite()
+        || !clip.in_point.is_finite()
+        || !clip.out_point.is_finite()
+    {
+        return None;
+    }
+    let start = sanitize_sec(clip.start_time);
+    let end = start + duration;
+    end.is_finite().then_some((start, end))
+}
+
+/// Map a timeline time inside `clip` (starting at sanitized
+/// `clip_start`, lasting `duration`) to source-media seconds, per
+/// the design's linear rule. Returns `None` for speed-keyframed
+/// clips (non-empty `speed_keyframes`): the linear map does not
+/// apply and presenting it as exact would be wrong. Pure.
+fn multi_clip_timeline_to_source(
+    clip: &model::Clip,
+    clip_start: f64,
+    duration: f64,
+    timeline_sec: f64,
+) -> Option<f64> {
+    if clip
+        .speed_keyframes
+        .as_ref()
+        .is_some_and(|keyframes| !keyframes.is_empty())
+    {
+        return None;
+    }
+    if duration <= 0.0 || !clip.in_point.is_finite() || !clip.out_point.is_finite() {
+        return None;
+    }
+    let mut fraction = (timeline_sec - clip_start) / duration;
+    if fraction < 0.0 {
+        fraction = 0.0;
+    } else if fraction > 1.0 {
+        fraction = 1.0;
+    }
+    let span = clip.out_point - clip.in_point;
+    let reversed = clip.reversed.unwrap_or(false) || clip.speed.is_some_and(|s| s < 0.0);
+    let source = if reversed {
+        clip.out_point - fraction * span
+    } else {
+        clip.in_point + fraction * span
+    };
+    source.is_finite().then_some(source)
+}
+
+/// The single unattributed template for a cue overlapping no clip
+/// (or for a stale/missing index entry at search time). Pure.
+fn multi_clip_unattributed_template(cue: &TranscriptCueView, cue_index: usize) -> MultiClipHit {
+    let (start, end) = multi_clip_cue_span(cue);
+    MultiClipHit {
+        media_id: None,
+        media_name: None,
+        clip_id: None,
+        cue_index,
+        cue_id: cue.id.clone(),
+        word_range: 0..cue_word_count(cue),
+        timeline_start_sec: Some(start),
+        timeline_end_sec: Some(end),
+        source_start_sec: None,
+        source_end_sec: None,
+        speaker: cue_sanitized_speaker(cue),
+        score: 0,
+    }
+}
+
+/// Coalesce ascending cue indices into contiguous end-exclusive
+/// ranges. Pure.
+fn coalesce_cue_ranges(indices: &[usize]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for &index in indices {
+        match ranges.last_mut() {
+            Some(range) if range.end == index => range.end = index + 1,
+            _ => ranges.push(index..index + 1),
+        }
+    }
+    ranges
+}
+
+/// Build the [`MultiClipIndex`] for `cues` from timeline `clips`
+/// (T1134, Option A): for each cue, find the clips whose timeline
+/// span overlaps the cue span, across all clips in slice order.
+/// `media_names` resolves display names by media id (unresolved ids
+/// yield `None`). Pure; attribution is derived, never persisted.
+///
+/// Overlap uses sanitized times ([`sanitize_sec`]). A cue overlaps a
+/// clip when the cue span and clip span share a positive-length
+/// interval, or when the cue is a degenerate point inside the clip.
+/// Clips with no usable span (see `multi_clip_clip_span`) attribute
+/// nothing. A cue overlapping nothing gets one unattributed
+/// template — programme hits over gaps are never dropped here.
+pub fn build_multi_clip_index(
+    cues: &[TranscriptCueView],
+    clips: &[model::Clip],
+    media_names: &HashMap<String, String>,
+) -> MultiClipIndex {
+    let mut hits_by_cue: Vec<Vec<MultiClipHit>> = Vec::with_capacity(cues.len());
+    let mut indices_by_media: HashMap<String, Vec<usize>> = HashMap::new();
+    for (cue_index, cue) in cues.iter().enumerate() {
+        let (cue_start, cue_end) = multi_clip_cue_span(cue);
+        let mut templates: Vec<MultiClipHit> = Vec::new();
+        for clip in clips {
+            let Some((clip_start, clip_end)) = multi_clip_clip_span(clip) else {
+                continue;
+            };
+            let overlap_start = cue_start.max(clip_start);
+            let overlap_end = cue_end.min(clip_end);
+            let point_cue_inside = cue_start == cue_end
+                && overlap_start == overlap_end
+                && cue_start >= clip_start
+                && cue_start < clip_end;
+            if overlap_start >= overlap_end && !point_cue_inside {
+                continue;
+            }
+            let duration = clip.effective_duration();
+            templates.push(MultiClipHit {
+                media_id: Some(clip.media_id.clone()),
+                media_name: media_names.get(&clip.media_id).cloned(),
+                clip_id: Some(clip.id.clone()),
+                cue_index,
+                cue_id: cue.id.clone(),
+                word_range: 0..cue_word_count(cue),
+                timeline_start_sec: Some(overlap_start),
+                timeline_end_sec: Some(overlap_end),
+                source_start_sec: multi_clip_timeline_to_source(
+                    clip,
+                    clip_start,
+                    duration,
+                    overlap_start,
+                ),
+                source_end_sec: multi_clip_timeline_to_source(
+                    clip,
+                    clip_start,
+                    duration,
+                    overlap_end,
+                ),
+                speaker: cue_sanitized_speaker(cue),
+                score: 0,
+            });
+        }
+        if templates.is_empty() {
+            templates.push(multi_clip_unattributed_template(cue, cue_index));
+        }
+        // Index each media once per cue, even when the cue overlaps
+        // several placements of it.
+        let mut seen_media: Vec<&str> = Vec::new();
+        for template in &templates {
+            if let Some(media_id) = template.media_id.as_deref() {
+                if !seen_media.contains(&media_id) {
+                    seen_media.push(media_id);
+                    indices_by_media
+                        .entry(media_id.to_string())
+                        .or_default()
+                        .push(cue_index);
+                }
+            }
+        }
+        hits_by_cue.push(templates);
+    }
+    let by_media = indices_by_media
+        .into_iter()
+        .map(|(media_id, indices)| (media_id, coalesce_cue_ranges(&indices)))
+        .collect();
+    MultiClipIndex {
+        by_media,
+        hits_by_cue,
+    }
+}
+
+/// Whether `template` passes `scope`. Pure.
+fn multi_clip_scope_allows(scope: &MultiClipScope<'_>, template: &MultiClipHit) -> bool {
+    match scope {
+        MultiClipScope::All => true,
+        MultiClipScope::Media(media_id) => template.media_id.as_deref() == Some(*media_id),
+        MultiClipScope::Clip(clip_id) => template.clip_id.as_deref() == Some(*clip_id),
+        MultiClipScope::PlacedOnly => template.media_id.is_some(),
+    }
+}
+
+/// Timeline `[start, end]` span of the words in `word_range` inside
+/// `cue`: measured/synthetic word times when the cue carries a
+/// `words` vec, otherwise proportionally derived over the cue span
+/// from the text-token fallback positions the matcher uses. An
+/// empty range (or a token-less cue) yields the whole cue span.
+/// Pure.
+fn matched_word_timeline_span(cue: &TranscriptCueView, word_range: &Range<usize>) -> (f64, f64) {
+    let (cue_start, cue_end) = multi_clip_cue_span(cue);
+    if !cue.words.is_empty() {
+        if word_range.is_empty() {
+            return (cue_start, cue_end);
+        }
+        let last = cue.words.len() - 1;
+        let start_index = word_range.start.min(last);
+        let end_index = (word_range.end.saturating_sub(1)).min(last).max(start_index);
+        let start = sanitize_sec(cue.words[start_index].start_sec);
+        let end = sanitize_sec(cue.words[end_index].end_sec).max(start);
+        return (start, end);
+    }
+    let token_count = cue_word_count(cue);
+    if token_count == 0 || word_range.is_empty() {
+        return (cue_start, cue_end);
+    }
+    let span = cue_end - cue_start;
+    let count = token_count as f64;
+    let start_index = word_range.start.min(token_count) as f64;
+    let end_index = word_range.end.min(token_count).max(word_range.start) as f64;
+    let start = cue_start + span * start_index / count;
+    (start, cue_start + span * end_index / count)
+}
+
+/// Whether timeline intervals `[a_start, a_end]` and
+/// `[b_start, b_end]` overlap. A shared endpoint of two
+/// positive-length intervals does not overlap; a degenerate point
+/// inside the other interval does. Pure.
+fn timeline_intervals_overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> bool {
+    let overlap_start = a_start.max(b_start);
+    let overlap_end = a_end.min(b_end);
+    overlap_start < overlap_end
+        || (overlap_start == overlap_end && (a_start == a_end || b_start == b_end))
+}
+
+/// Clamp `value` into `[lo, hi]` (callers guarantee finite bounds
+/// with `lo <= hi`). Pure.
+fn clamp_timeline_sec(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+/// Source-media seconds for `timeline_sec` interpolated through a
+/// template's endpoint mapping (its source bounds correspond to its
+/// timeline bounds; for a reversed clip they descend). `None` when
+/// the template carries no usable mapping. Pure.
+fn multi_clip_source_at(template: &MultiClipHit, timeline_sec: f64) -> Option<f64> {
+    let (timeline_start, timeline_end, source_start, source_end) = (
+        template.timeline_start_sec?,
+        template.timeline_end_sec?,
+        template.source_start_sec?,
+        template.source_end_sec?,
+    );
+    if !timeline_start.is_finite()
+        || !timeline_end.is_finite()
+        || !source_start.is_finite()
+        || !source_end.is_finite()
+    {
+        return None;
+    }
+    let fraction = if timeline_end == timeline_start {
+        0.0
+    } else {
+        clamp_timeline_sec(
+            (timeline_sec - timeline_start) / (timeline_end - timeline_start),
+            0.0,
+            1.0,
+        )
+    };
+    let source = source_start + fraction * (source_end - source_start);
+    source.is_finite().then_some(source)
+}
+
+/// Search `cues` across clips/media (T1134): the existing matcher
+/// plus index expansion — no new matcher.
+///
+/// Pipeline: [`parse_speaker_query`] splits any `speaker:` prefix,
+/// [`search_transcript_words_filtered`] finds the cue-anchored word
+/// matches (T840 phrase rules, T982 speaker prefilter), and each
+/// match is expanded through `index.hits_by_cue` into one
+/// [`MultiClipHit`] per attribution template passing `opts.scope`.
+/// A speaker-only query (`speaker:Ann`, empty text) has no phrase
+/// matches, so that case additionally enumerates the speaker's cues
+/// (via [`cue_speaker_matches`]) as full-cue hits. An empty or
+/// punctuation-only query yields no hits, exactly like
+/// [`search_transcript_words`].
+///
+/// Per hit, `word_range` is the match's own range; the timeline
+/// bounds are the matched words' span clamped to the template's
+/// clip overlap, and the source bounds are interpolated through the
+/// template's endpoint mapping. An attributed template whose clip
+/// overlap does not touch the matched words (a phrase in the other
+/// half of a cue straddling a cut) is dropped for that match; a
+/// phrase straddling the cut keeps both rows, clamped per side.
+///
+/// Ordering is timeline order: match order (cue order, then word
+/// order), then template (clip-slice) order — the list is truncated
+/// to `opts.limit` in that order (`limit == 0` yields no hits).
+///
+/// `index` must have been built from the same `cues` slice (see
+/// [`build_multi_clip_index`]); a missing or cue-id-mismatched entry
+/// degrades to a synthesized unattributed hit for that cue rather
+/// than misattributing. Pure.
+pub fn search_multi_clip(
+    cues: &[TranscriptCueView],
+    index: &MultiClipIndex,
+    query: &str,
+    opts: &MultiClipSearchOptions<'_>,
+) -> Vec<MultiClipHit> {
+    if opts.limit == 0 {
+        return Vec::new();
+    }
+    let (speaker_filter, text_query) = parse_speaker_query(query);
+    let mut matches = search_transcript_words_filtered(cues, &text_query, speaker_filter.as_deref());
+    if speaker_filter.is_some() && text_query.trim().is_empty() {
+        for (cue_index, cue) in cues.iter().enumerate() {
+            if cue_speaker_matches(cue, speaker_filter.as_deref()) {
+                matches.push(TranscriptMatch {
+                    cue_index,
+                    word_range: 0..cue_word_count(cue),
+                });
+            }
+        }
+    }
+    let mut hits: Vec<MultiClipHit> = Vec::new();
+    for matched in &matches {
+        let Some(cue) = cues.get(matched.cue_index) else {
+            continue;
+        };
+        let synthesized;
+        let templates: &[MultiClipHit] = match index.hits_by_cue.get(matched.cue_index) {
+            Some(templates) if !templates.is_empty() && templates[0].cue_id == cue.id => {
+                templates.as_slice()
+            }
+            _ => {
+                synthesized = vec![multi_clip_unattributed_template(cue, matched.cue_index)];
+                synthesized.as_slice()
+            }
+        };
+        let (word_start, word_end) = matched_word_timeline_span(cue, &matched.word_range);
+        for template in templates {
+            if !multi_clip_scope_allows(&opts.scope, template) {
+                continue;
+            }
+            let (timeline_start, timeline_end, source_start, source_end) =
+                match (template.timeline_start_sec, template.timeline_end_sec) {
+                    (Some(raw_start), Some(raw_end))
+                        if raw_start.is_finite() && raw_end.is_finite() =>
+                    {
+                        let overlap_start = sanitize_sec(raw_start);
+                        let overlap_end = sanitize_sec(raw_end).max(overlap_start);
+                        if template.media_id.is_some()
+                            && !timeline_intervals_overlap(
+                                word_start,
+                                word_end,
+                                overlap_start,
+                                overlap_end,
+                            )
+                        {
+                            continue;
+                        }
+                        let hit_start = clamp_timeline_sec(word_start, overlap_start, overlap_end);
+                        let hit_end =
+                            clamp_timeline_sec(word_end, overlap_start, overlap_end).max(hit_start);
+                        (
+                            Some(hit_start),
+                            Some(hit_end),
+                            multi_clip_source_at(template, hit_start),
+                            multi_clip_source_at(template, hit_end),
+                        )
+                    }
+                    _ => (Some(word_start), Some(word_end), None, None),
+                };
+            hits.push(MultiClipHit {
+                media_id: template.media_id.clone(),
+                media_name: template.media_name.clone(),
+                clip_id: template.clip_id.clone(),
+                cue_index: matched.cue_index,
+                cue_id: cue.id.clone(),
+                word_range: matched.word_range.clone(),
+                timeline_start_sec: timeline_start,
+                timeline_end_sec: timeline_end,
+                source_start_sec: source_start,
+                source_end_sec: source_end,
+                speaker: cue_sanitized_speaker(cue),
+                score: 0,
+            });
+            if hits.len() >= opts.limit {
+                return hits;
+            }
+        }
+    }
+    hits
+}
+
+/// Build-once project transcript index (T1134): owns the sorted cue
+/// views and the [`MultiClipIndex`] built from a whole
+/// [`model::Project`], so many searches reuse one attribution build.
+///
+/// Scope is `project.timeline` only — the seeded programme timeline
+/// whose subtitles the transcript panel already searches. Clips and
+/// subtitles living in `project.sequences[].timeline` are not
+/// included (design open question 6); media names are resolved from
+/// `project.media_library`. Rebuild (call [`Self::new`] again) when
+/// the project cues/clips change — the index is derived state.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TranscriptIndex {
+    /// Cue views from `project.timeline.subtitles`, sorted by start
+    /// (the panel's seeding order); hit `cue_index`es address this vec.
+    pub cues: Vec<TranscriptCueView>,
+    pub multi_clip_index: MultiClipIndex,
+}
+
+impl TranscriptIndex {
+    /// Build from `project.timeline` + `project.media_library`
+    /// (see the struct docs for scope). Clips are collected across
+    /// all tracks in track order, then clip order. Pure.
+    pub fn new(project: &model::Project) -> Self {
+        let mut cues = views_from_model(&project.timeline.subtitles);
+        sort_cues(&mut cues);
+        let clips: Vec<model::Clip> = project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .cloned()
+            .collect();
+        let media_names: HashMap<String, String> = project
+            .media_library
+            .items
+            .iter()
+            .map(|item| (item.id.clone(), item.name.clone()))
+            .collect();
+        let multi_clip_index = build_multi_clip_index(&cues, &clips, &media_names);
+        Self {
+            cues,
+            multi_clip_index,
+        }
+    }
+
+    /// Search with default options ([`MultiClipSearchOptions::default`]:
+    /// all media, limit 200). Pure.
+    pub fn search(&self, query: &str) -> Vec<MultiClipHit> {
+        self.search_with_options(query, &MultiClipSearchOptions::default())
+    }
+
+    /// Search with explicit scope/limit options (see
+    /// [`search_multi_clip`]). Pure.
+    pub fn search_with_options(
+        &self,
+        query: &str,
+        opts: &MultiClipSearchOptions<'_>,
+    ) -> Vec<MultiClipHit> {
+        search_multi_clip(&self.cues, &self.multi_clip_index, query, opts)
+    }
+}
+
+/// Search a whole project's timeline transcripts across clips/media
+/// (T1134): builds a [`TranscriptIndex`] from `project` and searches
+/// it with default options. Prefer holding a [`TranscriptIndex`] for
+/// repeated queries; this one-shot form builds attribution per call.
+/// Pure.
+pub fn search_project_transcripts(project: &model::Project, query: &str) -> Vec<MultiClipHit> {
+    TranscriptIndex::new(project).search(query)
+}
+
+/// [`search_project_transcripts`] with explicit scope/limit options.
+/// Pure.
+pub fn search_project_transcripts_with_options(
+    project: &model::Project,
+    query: &str,
+    opts: &MultiClipSearchOptions<'_>,
+) -> Vec<MultiClipHit> {
+    TranscriptIndex::new(project).search_with_options(query, opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -3954,5 +4598,473 @@ mod tests {
         state.set_search_text("nomatch");
         assert_eq!(state.matching_cue_count(), 0);
         assert_eq!(state.runs(), runs);
+    }
+
+    // -- T1134: multi-clip search (T1119 design, Option A) ------------------
+
+    fn mc_clip(
+        id: &str,
+        media_id: &str,
+        start_time: f64,
+        duration: f64,
+        in_point: f64,
+        out_point: f64,
+    ) -> model::Clip {
+        let mut clip: model::Clip = serde_json::from_str(
+            r#"{"id":"x","mediaId":"m","trackId":"t1","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+        )
+        .expect("minimal clip JSON must parse");
+        clip.id = id.to_string();
+        clip.media_id = media_id.to_string();
+        clip.start_time = start_time;
+        clip.duration = duration;
+        clip.in_point = in_point;
+        clip.out_point = out_point;
+        clip
+    }
+
+    fn mc_cue(
+        id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        speaker: Option<&str>,
+        words: &[(&str, f64, f64)],
+    ) -> TranscriptCueView {
+        TranscriptCueView::new(
+            id,
+            start_sec,
+            end_sec,
+            words
+                .iter()
+                .map(|(text, _, _)| *text)
+                .collect::<Vec<_>>()
+                .join(" "),
+            speaker.map(str::to_string),
+            words
+                .iter()
+                .map(|(text, start, end)| view_word(text, *start, *end))
+                .collect(),
+        )
+    }
+
+    /// clip1 (m1) spans timeline 0..4 in 10..20; clip2 (m2) and a
+    /// second m1 placement (clip3) overlap on 4..8; cue c3 sits over
+    /// a gap at 10..12 with no clip under it.
+    fn mc_fixture() -> (
+        Vec<TranscriptCueView>,
+        Vec<model::Clip>,
+        std::collections::HashMap<String, String>,
+    ) {
+        let cues = vec![
+            mc_cue("c1", 0.0, 2.0, Some("Ada"), &[("hello", 0.0, 1.0), ("world", 1.0, 2.0)]),
+            mc_cue("c2", 3.0, 5.0, Some("Bob"), &[("honey", 3.0, 4.0), ("pot", 4.0, 5.0)]),
+            mc_cue("c3", 10.0, 12.0, None, &[("gap", 10.0, 11.0), ("words", 11.0, 12.0)]),
+        ];
+        let clips = vec![
+            mc_clip("clip1", "m1", 0.0, 4.0, 10.0, 20.0),
+            mc_clip("clip2", "m2", 4.0, 4.0, 0.0, 8.0),
+            mc_clip("clip3", "m1", 4.0, 4.0, 100.0, 108.0),
+        ];
+        let media_names = std::collections::HashMap::from([
+            ("m1".to_string(), "A.mov".to_string()),
+            ("m2".to_string(), "B.mov".to_string()),
+        ]);
+        (cues, clips, media_names)
+    }
+
+    fn mc_opts<'a>(scope: MultiClipScope<'a>, limit: usize) -> MultiClipSearchOptions<'a> {
+        MultiClipSearchOptions {
+            scope,
+            context_words: 4,
+            limit,
+        }
+    }
+
+    #[test]
+    fn multi_clip_index_attributes_overlaps_multiplicity_and_gaps() {
+        let (cues, clips, media_names) = mc_fixture();
+        let index = build_multi_clip_index(&cues, &clips, &media_names);
+
+        // c1 is wholly under clip1: one template, source 10..15.
+        assert_eq!(index.hits_by_cue.len(), 3);
+        assert_eq!(index.hits_by_cue[0].len(), 1);
+        let first = &index.hits_by_cue[0][0];
+        assert_eq!(first.media_id.as_deref(), Some("m1"));
+        assert_eq!(first.media_name.as_deref(), Some("A.mov"));
+        assert_eq!(first.clip_id.as_deref(), Some("clip1"));
+        assert_eq!(first.cue_index, 0);
+        assert_eq!(first.cue_id, "c1");
+        assert_eq!(first.word_range, 0..2);
+        assert_eq!(first.timeline_start_sec, Some(0.0));
+        assert_eq!(first.timeline_end_sec, Some(2.0));
+        assert_eq!(first.source_start_sec, Some(10.0));
+        assert_eq!(first.source_end_sec, Some(15.0));
+        assert_eq!(first.speaker.as_deref(), Some("Ada"));
+        assert_eq!(first.score, 0);
+        assert_eq!(first.seek_target(), Some(0.0));
+
+        // c2 straddles the cut at t=4 and sits under three
+        // placements: one row per (cue, clip) overlap, in clip order.
+        let c2 = &index.hits_by_cue[1];
+        assert_eq!(c2.len(), 3);
+        assert_eq!(
+            c2.iter().map(|hit| hit.clip_id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("clip1"), Some("clip2"), Some("clip3")]
+        );
+        assert_eq!(
+            c2.iter().map(|hit| hit.media_id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("m1"), Some("m2"), Some("m1")]
+        );
+        assert_eq!(
+            c2.iter()
+                .map(|hit| (hit.timeline_start_sec, hit.timeline_end_sec))
+                .collect::<Vec<_>>(),
+            vec![(Some(3.0), Some(4.0)), (Some(4.0), Some(5.0)), (Some(4.0), Some(5.0))]
+        );
+        assert_eq!(
+            c2.iter()
+                .map(|hit| (hit.source_start_sec, hit.source_end_sec))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(17.5), Some(20.0)),
+                (Some(0.0), Some(2.0)),
+                (Some(100.0), Some(102.0)),
+            ]
+        );
+
+        // c3 overlaps no clip: kept, unattributed, never dropped.
+        assert_eq!(index.hits_by_cue[2].len(), 1);
+        let gap = &index.hits_by_cue[2][0];
+        assert_eq!(gap.media_id, None);
+        assert_eq!(gap.media_name, None);
+        assert_eq!(gap.clip_id, None);
+        assert_eq!(gap.source_start_sec, None);
+        assert_eq!(gap.source_end_sec, None);
+        assert_eq!(gap.timeline_start_sec, Some(10.0));
+        assert_eq!(gap.timeline_end_sec, Some(12.0));
+
+        // Coalesced cue ranges per media (c2 counts once for m1 even
+        // though it overlaps two m1 placements).
+        assert_eq!(index.by_media.len(), 2);
+        assert_eq!(index.by_media.get("m1"), Some(&vec![0..2]));
+        assert_eq!(index.by_media.get("m2"), Some(&vec![1..2]));
+    }
+
+    #[test]
+    fn multi_clip_search_expands_phrase_per_clip_with_clamped_word_bounds() {
+        let (cues, clips, media_names) = mc_fixture();
+        let index = build_multi_clip_index(&cues, &clips, &media_names);
+        let all = MultiClipSearchOptions::default();
+
+        // A phrase straddling the cut at t=4 keeps one row per side,
+        // word bounds clamped per overlap.
+        let hits = search_multi_clip(&cues, &index, "honey pot", &all);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits.iter().map(|hit| hit.clip_id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("clip1"), Some("clip2"), Some("clip3")]
+        );
+        assert!(hits.iter().all(|hit| hit.cue_index == 1 && hit.cue_id == "c2"));
+        assert!(hits.iter().all(|hit| hit.word_range == 0..2));
+        assert!(hits.iter().all(|hit| hit.speaker.as_deref() == Some("Bob")));
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.timeline_start_sec, hit.timeline_end_sec))
+                .collect::<Vec<_>>(),
+            vec![(Some(3.0), Some(4.0)), (Some(4.0), Some(5.0)), (Some(4.0), Some(5.0))]
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.source_start_sec, hit.source_end_sec))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(17.5), Some(20.0)),
+                (Some(0.0), Some(2.0)),
+                (Some(100.0), Some(102.0)),
+            ]
+        );
+
+        // "honey" lies wholly left of the cut: only clip1's row
+        // survives (the 4..5 rows touch it at a boundary point).
+        let hits = search_multi_clip(&cues, &index, "honey", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].clip_id.as_deref(), Some("clip1"));
+        assert_eq!(hits[0].word_range, 0..1);
+        assert_eq!(hits[0].timeline_start_sec, Some(3.0));
+        assert_eq!(hits[0].source_start_sec, Some(17.5));
+        assert_eq!(hits[0].source_end_sec, Some(20.0));
+
+        // Single-word hit uses that word's own times, not the cue's.
+        let hits = index.search(&cues, "hello", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_name.as_deref(), Some("A.mov"));
+        assert_eq!(hits[0].timeline_start_sec, Some(0.0));
+        assert_eq!(hits[0].timeline_end_sec, Some(1.0));
+        assert_eq!(hits[0].source_start_sec, Some(10.0));
+        assert_eq!(hits[0].source_end_sec, Some(12.5));
+        assert_eq!(hits[0].seek_target(), Some(0.0));
+
+        // Unattributed programme hits are kept under All.
+        let hits = search_multi_clip(&cues, &index, "gap", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id, None);
+        assert_eq!(hits[0].clip_id, None);
+        assert_eq!(hits[0].source_start_sec, None);
+        assert_eq!(hits[0].timeline_start_sec, Some(10.0));
+        assert_eq!(hits[0].timeline_end_sec, Some(11.0));
+        assert_eq!(hits[0].seek_target(), Some(10.0));
+    }
+
+    #[test]
+    fn multi_clip_source_mapping_reversed_negative_speed_and_keyframed() {
+        let cues = vec![
+            mc_cue("r1", 0.0, 4.0, None, &[("reversed", 0.0, 2.0), ("words", 2.0, 4.0)]),
+            mc_cue("r2", 4.0, 8.0, None, &[("negative", 4.0, 6.0), ("speed", 6.0, 8.0)]),
+            mc_cue("k1", 8.0, 12.0, None, &[("keyframed", 8.0, 10.0), ("clip", 10.0, 12.0)]),
+        ];
+        let mut keyframed = mc_clip("clipK", "m2", 8.0, 4.0, 0.0, 12.0);
+        keyframed.speed_keyframes = Some(vec![model::SpeedKeyframe {
+            id: "sk1".to_string(),
+            time: 0.0,
+            speed: 2.0,
+            easing: "linear".to_string(),
+            extra: Map::new(),
+        }]);
+        let mut reversed = mc_clip("clipR", "m1", 0.0, 4.0, 10.0, 20.0);
+        reversed.reversed = Some(true);
+        let mut negative = mc_clip("clipS", "m1", 4.0, 4.0, 0.0, 8.0);
+        negative.speed = Some(-1.0);
+        let clips = vec![reversed, negative, keyframed];
+        let index = build_multi_clip_index(&cues, &clips, &std::collections::HashMap::new());
+        let all = MultiClipSearchOptions::default();
+
+        // Reversed: source bounds descend (20 -> 15 for t=0..2).
+        let hits = search_multi_clip(&cues, &index, "reversed", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_start_sec, Some(20.0));
+        assert_eq!(hits[0].source_end_sec, Some(15.0));
+
+        // Negative speed without the reversed flag maps backwards too.
+        let hits = search_multi_clip(&cues, &index, "negative", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_start_sec, Some(8.0));
+        assert_eq!(hits[0].source_end_sec, Some(4.0));
+
+        // Speed-keyframed: timeline attribution kept, source skipped
+        // rather than presented as an exact linear derivation.
+        let hits = search_multi_clip(&cues, &index, "keyframed", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id.as_deref(), Some("m2"));
+        assert_eq!(hits[0].clip_id.as_deref(), Some("clipK"));
+        assert_eq!(hits[0].timeline_start_sec, Some(8.0));
+        assert_eq!(hits[0].timeline_end_sec, Some(10.0));
+        assert_eq!(hits[0].source_start_sec, None);
+        assert_eq!(hits[0].source_end_sec, None);
+    }
+
+    #[test]
+    fn multi_clip_search_scopes_and_limit() {
+        let (cues, clips, media_names) = mc_fixture();
+        let index = build_multi_clip_index(&cues, &clips, &media_names);
+
+        let defaults = MultiClipSearchOptions::default();
+        assert_eq!(defaults.scope, MultiClipScope::All);
+        assert_eq!(defaults.context_words, 4);
+        assert_eq!(defaults.limit, 200);
+
+        let hits = search_multi_clip(
+            &cues,
+            &index,
+            "honey pot",
+            &mc_opts(MultiClipScope::Media("m1"), 200),
+        );
+        assert_eq!(
+            hits.iter().map(|hit| hit.clip_id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("clip1"), Some("clip3")]
+        );
+        let hits = search_multi_clip(
+            &cues,
+            &index,
+            "honey pot",
+            &mc_opts(MultiClipScope::Media("m2"), 200),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].clip_id.as_deref(), Some("clip2"));
+        assert!(search_multi_clip(
+            &cues,
+            &index,
+            "honey pot",
+            &mc_opts(MultiClipScope::Media("nope"), 200),
+        )
+        .is_empty());
+
+        let hits = search_multi_clip(
+            &cues,
+            &index,
+            "honey pot",
+            &mc_opts(MultiClipScope::Clip("clip2"), 200),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id.as_deref(), Some("m2"));
+
+        // PlacedOnly drops the gap hit; All keeps it.
+        assert_eq!(
+            search_multi_clip(&cues, &index, "honey pot", &mc_opts(MultiClipScope::PlacedOnly, 200))
+                .len(),
+            3
+        );
+        assert!(search_multi_clip(
+            &cues,
+            &index,
+            "gap",
+            &mc_opts(MultiClipScope::PlacedOnly, 200),
+        )
+        .is_empty());
+        assert_eq!(
+            search_multi_clip(&cues, &index, "gap", &mc_opts(MultiClipScope::All, 200)).len(),
+            1
+        );
+
+        // Limit truncates in timeline/template order; 0 yields none.
+        let hits = search_multi_clip(&cues, &index, "honey pot", &mc_opts(MultiClipScope::All, 1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].clip_id.as_deref(), Some("clip1"));
+        assert!(search_multi_clip(&cues, &index, "honey pot", &mc_opts(MultiClipScope::All, 0))
+            .is_empty());
+    }
+
+    #[test]
+    fn multi_clip_speaker_only_enumerates_and_prefix_filters() {
+        let (cues, clips, media_names) = mc_fixture();
+        let index = build_multi_clip_index(&cues, &clips, &media_names);
+        let all = MultiClipSearchOptions::default();
+
+        // Speaker-only: the speaker's cues listed as full-cue hits.
+        let hits = search_multi_clip(&cues, &index, "speaker:Ada", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].cue_index, 0);
+        assert_eq!(hits[0].word_range, 0..2);
+        assert_eq!(hits[0].speaker.as_deref(), Some("Ada"));
+        assert_eq!(hits[0].media_id.as_deref(), Some("m1"));
+        assert_eq!(hits[0].timeline_start_sec, Some(0.0));
+        assert_eq!(hits[0].timeline_end_sec, Some(2.0));
+        assert_eq!(hits[0].source_start_sec, Some(10.0));
+        assert_eq!(hits[0].source_end_sec, Some(15.0));
+
+        // Prefix + text: T982 prefilter applies before expansion.
+        let hits = search_multi_clip(&cues, &index, "speaker:ada hello", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].word_range, 0..1);
+        assert!(search_multi_clip(&cues, &index, "speaker:Bob hello", &all).is_empty());
+        assert!(search_multi_clip(&cues, &index, "speaker:Ada honey", &all).is_empty());
+
+        // Bare prefix and empty queries match nothing (phrase rules).
+        assert!(search_multi_clip(&cues, &index, "speaker:", &all).is_empty());
+        assert!(search_multi_clip(&cues, &index, "", &all).is_empty());
+
+        // A stale/empty index degrades to unattributed hits, never
+        // to a misattribution.
+        let hits = search_multi_clip(&cues, &MultiClipIndex::default(), "hello", &all);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id, None);
+        assert_eq!(hits[0].cue_id, "c1");
+        assert_eq!(hits[0].timeline_start_sec, Some(0.0));
+        assert_eq!(hits[0].source_start_sec, None);
+    }
+
+    #[test]
+    fn multi_clip_index_without_clips_leaves_every_hit_unattributed() {
+        let (cues, _, _) = mc_fixture();
+        let index = build_multi_clip_index(&cues, &[], &std::collections::HashMap::new());
+        assert!(index.by_media.is_empty());
+        assert_eq!(index.hits_by_cue.len(), cues.len());
+        assert!(index
+            .hits_by_cue
+            .iter()
+            .all(|templates| templates.len() == 1 && templates[0].media_id.is_none()));
+        let hits = search_multi_clip(
+            &cues,
+            &index,
+            "hello",
+            &MultiClipSearchOptions::default(),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].clip_id, None);
+        assert_eq!(hits[0].timeline_start_sec, Some(0.0));
+        assert_eq!(hits[0].timeline_end_sec, Some(1.0));
+    }
+
+    #[test]
+    fn transcript_index_from_project_searches_across_clips() {
+        // Subtitles are deliberately out of order: the index sorts
+        // cues by start, like the panel seeding it mirrors.
+        let project: model::Project = serde_json::from_str(
+            r#"{
+              "id": "p1", "name": "Proj", "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30, "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": [
+                {"id": "m1", "name": "A.mov", "type": "video"},
+                {"id": "m2", "name": "B.mov", "type": "video"}
+              ]},
+              "timeline": {
+                "tracks": [{"id": "t1", "type": "video", "name": "V1", "clips": [
+                  {"id": "clip1", "mediaId": "m1", "trackId": "t1", "startTime": 0, "duration": 4, "inPoint": 10, "outPoint": 20, "transform": {"position": {"x": 0.5, "y": 0.5}, "scale": {"x": 1, "y": 1}, "rotation": 0, "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1}},
+                  {"id": "clip2", "mediaId": "m2", "trackId": "t1", "startTime": 4, "duration": 4, "inPoint": 0, "outPoint": 8, "transform": {"position": {"x": 0.5, "y": 0.5}, "scale": {"x": 1, "y": 1}, "rotation": 0, "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1}}
+                ]}],
+                "subtitles": [
+                  {"id": "c2", "text": "honey pot", "startTime": 3, "endTime": 5, "speaker": "Bob",
+                   "words": [{"text": "honey", "startTime": 3, "endTime": 4}, {"text": "pot", "startTime": 4, "endTime": 5}]},
+                  {"id": "c1", "text": "hello world", "startTime": 0, "endTime": 2, "speaker": "Ada",
+                   "words": [{"text": "hello", "startTime": 0, "endTime": 1}, {"text": "world", "startTime": 1, "endTime": 2}]}
+                ],
+                "duration": 8, "markers": []
+              }
+            }"#,
+        )
+        .expect("minimal project JSON must parse");
+
+        let index = TranscriptIndex::new(&project);
+        assert_eq!(
+            index.cues.iter().map(|cue| cue.id.as_str()).collect::<Vec<_>>(),
+            vec!["c1", "c2"]
+        );
+        assert_eq!(index.multi_clip_index.by_media.get("m1"), Some(&vec![0..2]));
+        assert_eq!(index.multi_clip_index.by_media.get("m2"), Some(&vec![1..2]));
+
+        // Build once, query many: the same index serves every search.
+        let hits = index.search("honey pot");
+        assert_eq!(
+            hits.iter().map(|hit| hit.media_id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("m1"), Some("m2")]
+        );
+        assert_eq!(
+            hits.iter().map(|hit| hit.media_name.as_deref()).collect::<Vec<_>>(),
+            vec![Some("A.mov"), Some("B.mov")]
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.source_start_sec, hit.source_end_sec))
+                .collect::<Vec<_>>(),
+            vec![(Some(17.5), Some(20.0)), (Some(0.0), Some(2.0))]
+        );
+        assert_eq!(index.search("hello"), search_project_transcripts(&project, "hello"));
+        assert_eq!(index.search("hello").len(), 1);
+        assert_eq!(index.search("hello")[0].source_start_sec, Some(10.0));
+        assert_eq!(index.search("hello")[0].source_end_sec, Some(12.5));
+
+        let hits = index.search_with_options(
+            "pot",
+            &mc_opts(MultiClipScope::Media("m2"), 200),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_name.as_deref(), Some("B.mov"));
+        assert_eq!(hits[0].source_start_sec, Some(0.0));
+        assert_eq!(hits[0].source_end_sec, Some(2.0));
+        assert!(search_project_transcripts_with_options(
+            &project,
+            "pot",
+            &mc_opts(MultiClipScope::Clip("clip1"), 200),
+        )
+        .is_empty());
     }
 }

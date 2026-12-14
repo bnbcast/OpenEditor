@@ -55,6 +55,22 @@ pub const SHUTTLE_RATE_TIERS: [f64; 3] = [1.0, 2.0, 4.0];
 /// documented native addition: it keeps a press made long after the
 /// previous one from unexpectedly jumping to a high tier.
 pub const ESCALATION_WINDOW_MS: u64 = 500;
+/// Full J/K/L shuttle ladder (T1282), slowest to fastest:
+///
+/// `[-8, -4, -2, -1, 0, 1, 2, 4, 8]` — L moves one rung up, J one rung
+/// down, K to `0` (see [`shuttle_rate_after`]). Unlike the windowed
+/// T901 tiers ([`SHUTTLE_RATE_TIERS`], magnitudes 1/2/4 only), this
+/// ladder is stateless and continuous through zero: repeated L from
+/// `-8` walks `-4, -2, -1, 0, 1, 2, 4, 8`, and repeated J mirrors it,
+/// instead of an opposite-direction press restarting at tier 1. The
+/// `8` rung is above [`MAX_SHUTTLE_RATE`]: [`TransportState::tick`] /
+/// [`TransportState::set_rate`] still clamp to 4 (`MAX_SHUTTLE_RATE`),
+/// so an 8 stored by [`TransportState::apply_shuttle`] is clamped on
+/// the next tick/set_rate until the integrator raises that cap.
+pub const SHUTTLE_LADDER: [f64; 9] = [-8.0, -4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0, 8.0];
+/// Largest magnitude on [`SHUTTLE_LADDER`] (its last rung), as opposed
+/// to the T901 windowed cap [`MAX_SHUTTLE_RATE`] (4.0).
+pub const MAX_LADDER_SHUTTLE_RATE: f64 = 8.0;
 
 /// Smallest zoom kept by [`TimelineViewState`], matching `timeline.rs`.
 pub const MIN_PX_PER_SEC: f32 = 1.0;
@@ -113,6 +129,87 @@ fn sanitize_scroll_x(x: f32) -> f32 {
         x
     } else {
         0.0
+    }
+}
+
+/// One J/K/L shuttle key press (T1282): `J` reverses, `K` pauses, `L`
+/// forwards. Passed to [`shuttle_rate_after`] (pure) and
+/// [`TransportState::apply_shuttle`] (stateful).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShuttleKey {
+    /// `J`: move one rung down [`SHUTTLE_LADDER`].
+    Reverse,
+    /// `K`: pause — the ladder rate `0.0`.
+    Pause,
+    /// `L`: move one rung up [`SHUTTLE_LADDER`].
+    Forward,
+}
+
+impl Default for ShuttleKey {
+    /// `Pause` (rate `0.0`): stopped is the neutral shuttle state.
+    fn default() -> Self {
+        Self::Pause
+    }
+}
+
+/// Sanitize a current rate for [`shuttle_rate_after`] (T1282): a
+/// non-finite value (NaN/±∞) reads as `0.0` first, then a finite value
+/// is clamped to the ladder range `[-8, 8]`
+/// ([`MAX_LADDER_SHUTTLE_RATE`]). Keeping this separate from the snap
+/// search makes the off-ladder rule below exact.
+fn sanitize_shuttle_current(current: f64) -> f64 {
+    if current.is_finite() {
+        current.clamp(-MAX_LADDER_SHUTTLE_RATE, MAX_LADDER_SHUTTLE_RATE)
+    } else {
+        0.0
+    }
+}
+
+/// Pure J/K/L shuttle step on [`SHUTTLE_LADDER`] (T1282; web parity:
+/// J reverse, K pause, L forward): the rate after one key press from
+/// `current`, with no timing window and no memory of earlier presses.
+///
+/// Defined precisely, in order:
+///
+/// 1. *Sanitize*: a non-finite `current` (NaN/±∞) becomes `0.0`; a
+///    finite `current` is clamped to `[-8, 8]` (so `100.0` reads as
+///    `8.0`, `-100.0` as `-8.0`, but `f64::INFINITY` reads as `0.0`,
+///    *not* `8.0`).
+/// 2. *K* ([`ShuttleKey::Pause`]) returns `0.0` from any current.
+/// 3. *L* ([`ShuttleKey::Forward`]) returns the smallest ladder rung
+///    strictly greater than the sanitized current, or `8.0` when
+///    there is none (sanitized current `8.0`: the top rung clamps).
+/// 4. *J* ([`ShuttleKey::Reverse`]) returns the largest ladder rung
+///    strictly less than the sanitized current, or `-8.0` when there
+///    is none (sanitized current `-8.0`: the bottom rung clamps).
+///
+/// Consequences: on a rung, J/L move exactly one rung (`0 -> 1 -> 2 ->
+/// 4 -> 8 -> 8` for repeated L; `0 -> -1` for J); off a rung, the
+/// strict comparison snaps in the direction of travel (`2.5`: L ->
+/// `4.0`, J -> `2.0`; `-0.5`: L -> `0.0`, J -> `-1.0`); and the ladder
+/// walks through zero changing direction gradually (L from `-4.0` ->
+/// `-2.0`, not a restart at `+1.0` — that restart-at-tier-1 behaviour
+/// is the separate windowed path in [`next_shuttle_rate`]).
+pub fn shuttle_rate_after(current: f64, key: ShuttleKey) -> f64 {
+    if matches!(key, ShuttleKey::Pause) {
+        return 0.0;
+    }
+    let current = sanitize_shuttle_current(current);
+    match key {
+        ShuttleKey::Forward => SHUTTLE_LADDER
+            .iter()
+            .copied()
+            .find(|&rung| rung > current)
+            .unwrap_or(MAX_LADDER_SHUTTLE_RATE),
+        ShuttleKey::Reverse => SHUTTLE_LADDER
+            .iter()
+            .copied()
+            .rev()
+            .find(|&rung| rung < current)
+            .unwrap_or(-MAX_LADDER_SHUTTLE_RATE),
+        // Handled by the early return above; kept for exhaustiveness
+        // without a panic path.
+        ShuttleKey::Pause => 0.0,
     }
 }
 
@@ -228,7 +325,13 @@ pub struct LoopRangeDisplay {
 /// repeated same-direction J/L presses within
 /// [`ESCALATION_WINDOW_MS`] step through [`SHUTTLE_RATE_TIERS`]
 /// (magnitudes 1, 2, 4, capped at [`MAX_SHUTTLE_RATE`]; see
-/// [`next_shuttle_rate`]). Invariant maintained by the methods here:
+/// [`next_shuttle_rate`]). Separately, [`Self::apply_shuttle`] applies
+/// the stateless T1282 ladder ([`shuttle_rate_after`] /
+/// [`SHUTTLE_LADDER`], magnitudes up to 8 through `0`): it stores the
+/// ladder rate in `rate` (including `0.0`/`±8.0`) and derives
+/// `playing` from it — the rate representation is this existing
+/// `rate` field, no parallel rate field is kept. Invariant maintained
+/// by the methods here:
 /// `playing == false` after [`Self::shuttle_stop`] / [`Self::stop`], and
 /// reaching either end of a known duration stops playback (unless
 /// `loop_enabled`, in which case a valid marked loop range bounds the

@@ -60,6 +60,16 @@
 //! reports the finite floor [`MIN_GAIN_DB`] — use
 //! [`TrackMixerState::is_audible`] to tell the two apart.
 //!
+//! Playhead meter source (T1212): [`instant_level_at`] reads the
+//! peak bucket under the playhead — bucket
+//! `floor(time_sec * px_per_sec)`, i.e. one peak per pixel at the
+//! current zoom — and [`tick_meters_from_peaks`] feeds each track's
+//! bucket into [`TrackMixerState::tick_meter`] (attack/decay, see
+//! [`TrackMixerState::meter_db`] for display). Out-of-range or
+//! invalid times/zooms read as silence, so the meter decays;
+//! [`track_level_at`] is the single-track selector over a
+//! per-track peaks slice.
+//!
 //! Wire-up in the app crate: hold a [`MixerState`] field and, inside
 //! any panel/window, call [`render_mixer_panel`]:
 //!
@@ -144,7 +154,10 @@ pub fn clamp_pan(value: f32) -> f32 {
 /// `-inf`/negative saturate at `0.0`, and `-0.0` is normalised to
 /// `0.0`. Private: [`TrackMixerState::tick_meter`] checks the
 /// *instantaneous* level for finiteness separately (a non-finite
-/// sample decays the meter instead of attacking it).
+/// sample decays the meter instead of attacking it);
+/// [`instant_level_at`] reuses this clamp to sanitize peak
+/// magnitudes (mirroring `crate::waveform::level_at_time`'s
+/// `abs`-then-clamp handling).
 fn clamp_meter_level(level: f32) -> f32 {
     if level.is_nan() {
         0.0
@@ -596,6 +609,21 @@ impl MixerState {
         }
     }
 
+    /// Advance every track's peak meter from per-track waveform
+    /// peaks at the playhead (T1212): the method form of the free
+    /// [`crate::mixer::tick_meters_from_peaks`] helper — see it for
+    /// the bucket, zip and sanitizing rules. Only the tracks'
+    /// `meter_level`s change.
+    pub fn tick_meters_from_peaks(
+        &mut self,
+        track_peaks: &[&[f32]],
+        time_sec: f64,
+        px_per_sec: f64,
+        dt_sec: f32,
+    ) {
+        tick_meters_from_peaks(self, track_peaks, time_sec, px_per_sec, dt_sec);
+    }
+
     /// Master gain in dB, clamped on the fly via [`clamp_gain_db`].
     pub fn effective_master_gain_db(&self) -> f32 {
         clamp_gain_db(self.master_gain_db)
@@ -622,6 +650,110 @@ impl MixerState {
     /// changes; the per-track rows are untouched.
     pub fn apply_master_to_timeline(&self, timeline: &mut model::Timeline) {
         apply_master_gain_db(timeline, self.master_gain_db);
+    }
+}
+
+// --- Playhead level source (T1212) ---------------------------------------
+
+/// Instantaneous peak level of one track's waveform `peaks` at the
+/// playhead: the magnitude in bucket `floor(time_sec * px_per_sec)`.
+///
+/// Bucket geometry: `peaks` holds one bucket per pixel at the
+/// current zoom (the layout [`crate::waveform::render_waveform`]
+/// paints), so bucket `i` covers
+/// `[i / px_per_sec, (i + 1) / px_per_sec)` seconds and the slice
+/// spans `peaks.len() / px_per_sec` seconds. There is no
+/// interpolation between buckets and no smoothing/state — the same
+/// inputs always give the same level; decaying/holding is
+/// [`TrackMixerState::tick_meter`]'s job (see
+/// [`tick_meters_from_peaks`]).
+///
+/// Deliberately not delegating to
+/// [`crate::waveform::level_at_time`]: its signature takes a
+/// normalised `playhead01: f32`, not a time plus a zoom, and it
+/// *clamps* the ends (`>= 1.0` reads the last bucket) where a
+/// playhead source must read past-the-end as silence. The bucket
+/// is therefore indexed locally; the peak sanitizing mirrors
+/// `level_at_time`'s (`abs`, then clamp into `0..=1`) via
+/// `clamp_meter_level`.
+///
+/// Silence (`0.0`) — never a panic, a neighbouring bucket, or a
+/// non-finite result — for every unusable input: empty `peaks`, a
+/// negative or non-finite `time_sec`, a non-finite or
+/// non-positive `px_per_sec`, a `time_sec * px_per_sec` product
+/// that overflows to infinity, and any time at or past the end of
+/// the slice (bucket `>= peaks.len()`). A `NaN` peak reads as
+/// silence, `±inf` saturates at full scale (via the `abs`), a
+/// negative peak contributes its magnitude, and a finite peak
+/// above `1.0` saturates at `1.0`. Pure: `peaks` is not mutated.
+pub fn instant_level_at(peaks: &[f32], time_sec: f64, px_per_sec: f64) -> f32 {
+    if peaks.is_empty()
+        || !time_sec.is_finite()
+        || time_sec < 0.0
+        || !px_per_sec.is_finite()
+        || px_per_sec <= 0.0
+    {
+        return 0.0;
+    }
+    // Bucket position in `f64`, checked against the slice length
+    // before casting so a huge (but finite) product cannot wrap
+    // the `usize` cast; `pos >= len` is the past-the-end case.
+    let pos = time_sec * px_per_sec;
+    if !pos.is_finite() || pos >= peaks.len() as f64 {
+        return 0.0;
+    }
+    // `pos >= 0.0` here, so the cast floors it.
+    clamp_meter_level(peaks[pos as usize].abs())
+}
+
+/// Instantaneous playhead level of one track out of a per-track
+/// peaks slice: [`instant_level_at`] over
+/// `track_peaks[track_index]` (see it for the bucket and
+/// sanitizing rules).
+///
+/// A missing track — `track_index` at or past the end of
+/// `track_peaks` — reads as silence (`0.0`), exactly like a track
+/// whose peaks are empty, so callers can feed the result straight
+/// into [`TrackMixerState::tick_meter`] and get the decay path.
+/// Pure: nothing is mutated.
+pub fn track_level_at(
+    track_peaks: &[&[f32]],
+    track_index: usize,
+    time_sec: f64,
+    px_per_sec: f64,
+) -> f32 {
+    match track_peaks.get(track_index) {
+        Some(peaks) => instant_level_at(*peaks, time_sec, px_per_sec),
+        None => 0.0,
+    }
+}
+
+/// Advance every track's peak meter from per-track waveform peaks
+/// at the playhead (T1212): each track's instantaneous level is
+/// [`track_level_at`] over `track_peaks` in track order, fed into
+/// [`TrackMixerState::tick_meter`] with `dt_sec` (see it for the
+/// attack/decay and sanitizing rules — an attacking peak lands
+/// even for an invalid `dt_sec`, while a decay step holds).
+///
+/// Zip semantics mirror [`MixerState::tick_all_meters`]: tracks
+/// beyond the end of `track_peaks` (or with empty peaks) tick
+/// with an instantaneous level of `0.0` — i.e. they only decay —
+/// and extra peak slices beyond the track count are ignored, so
+/// a short/empty `track_peaks` slice (or an empty mixer) is safe.
+/// A playhead past the end of a track's peaks likewise reads as
+/// silence and decays. Only the tracks' `meter_level`s change;
+/// gains, pans, names and the master are untouched. The method
+/// form is [`MixerState::tick_meters_from_peaks`].
+pub fn tick_meters_from_peaks(
+    state: &mut MixerState,
+    track_peaks: &[&[f32]],
+    time_sec: f64,
+    px_per_sec: f64,
+    dt_sec: f32,
+) {
+    for (index, track) in state.tracks.iter_mut().enumerate() {
+        let instant = track_level_at(track_peaks, index, time_sec, px_per_sec);
+        track.tick_meter(instant, dt_sec);
     }
 }
 
@@ -1406,6 +1538,161 @@ mod tests {
         // An empty mixer ticks without panicking.
         let mut empty = MixerState::default();
         empty.tick_all_meters(&[1.0], 0.25);
+        assert!(empty.tracks.is_empty());
+    }
+
+    // --- playhead level source (T1212) -----------------------------------
+
+    #[test]
+    fn instant_level_at_known_peaks_and_bucket_boundaries() {
+        // px_per_sec = 4: each bucket spans 0.25 s, so the four
+        // peaks cover [0, 1) s. The bucket is
+        // floor(time_sec * px_per_sec); boundaries belong to the
+        // bucket they start.
+        let peaks = [0.1, 0.5, 0.9, 0.2];
+        assert_eq!(instant_level_at(&peaks, 0.0, 4.0), 0.1);
+        assert_eq!(instant_level_at(&peaks, 0.24, 4.0), 0.1);
+        assert_eq!(instant_level_at(&peaks, 0.25, 4.0), 0.5);
+        assert_eq!(instant_level_at(&peaks, 0.49, 4.0), 0.5);
+        assert_eq!(instant_level_at(&peaks, 0.5, 4.0), 0.9);
+        assert_eq!(instant_level_at(&peaks, 0.75, 4.0), 0.2);
+        assert_eq!(instant_level_at(&peaks, 0.99, 4.0), 0.2);
+
+        // The zoom remaps the same times: at 2 px/s each bucket
+        // spans 0.5 s, so 0.99 s is still bucket 1, not bucket 3.
+        assert_eq!(instant_level_at(&peaks, 0.49, 2.0), 0.1);
+        assert_eq!(instant_level_at(&peaks, 0.5, 2.0), 0.5);
+        assert_eq!(instant_level_at(&peaks, 0.99, 2.0), 0.5);
+
+        // Peaks are magnitudes: a negative peak reads by abs.
+        assert_eq!(instant_level_at(&[-0.5, 0.25], 0.05, 10.0), 0.5);
+        assert_eq!(instant_level_at(&[-0.5, 0.25], 0.15, 10.0), 0.25);
+    }
+
+    #[test]
+    fn instant_level_at_oob_and_invalid_inputs_are_silence() {
+        let peaks = [0.1, 0.5, 0.9, 0.2];
+        // At 4 px/s the slice spans exactly 1 s: a time at (or
+        // past) the end is out of bounds -> silence, so a meter
+        // fed from it decays instead of holding the last bucket.
+        for time in [1.0, 1.25, 100.0, f64::INFINITY] {
+            assert_eq!(instant_level_at(&peaks, time, 4.0), 0.0, "time {time}");
+        }
+        // Negative and non-finite times are silence too, as is a
+        // huge finite product that overflows the bucket position.
+        for time in [-0.001, -5.0, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(instant_level_at(&peaks, time, 4.0), 0.0, "time {time}");
+        }
+        assert_eq!(instant_level_at(&peaks, 1e308, 10.0), 0.0);
+        // An unusable zoom cannot map time to a bucket.
+        for px in [0.0, -4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(instant_level_at(&peaks, 0.25, px), 0.0, "px {px}");
+        }
+        // Empty peaks: silence at every time/zoom.
+        assert_eq!(instant_level_at(&[], 0.0, 4.0), 0.0);
+        assert_eq!(instant_level_at(&[], f64::NAN, f64::NAN), 0.0);
+        // -0.0 is the start of the timeline, not before it.
+        assert_eq!(instant_level_at(&peaks, -0.0, 4.0), 0.1);
+    }
+
+    #[test]
+    fn instant_level_at_sanitizes_peak_values() {
+        // One bucket per 0.1 s at 10 px/s; sample each bucket at
+        // its midpoint. NaN -> silence, ±inf and hot finite peaks
+        // saturate at full scale, -0.0 reads as +0.0.
+        let peaks = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25, 2.0, -0.0];
+        let expected = [0.0, 1.0, 1.0, 0.25, 1.0, 0.0];
+        for (i, &want) in expected.iter().enumerate() {
+            let time = i as f64 * 0.1 + 0.05;
+            let got = instant_level_at(&peaks, time, 10.0);
+            assert_eq!(got, want, "bucket {i}");
+            assert!(got.is_finite(), "bucket {i} must stay finite");
+        }
+        assert!(instant_level_at(&peaks, 0.55, 10.0).is_sign_positive());
+    }
+
+    #[test]
+    fn track_level_at_selects_one_track_and_missing_tracks_are_silence() {
+        let track_peaks: [&[f32]; 4] = [&[0.1, 0.9], &[0.3, 0.4], &[], &[0.8]];
+        // Bucket 1 at 10 px/s starts at 0.1 s.
+        assert_eq!(track_level_at(&track_peaks, 0, 0.05, 10.0), 0.1);
+        assert_eq!(track_level_at(&track_peaks, 0, 0.15, 10.0), 0.9);
+        assert_eq!(track_level_at(&track_peaks, 1, 0.05, 10.0), 0.3);
+        // An empty peaks slice is silence...
+        assert_eq!(track_level_at(&track_peaks, 2, 0.05, 10.0), 0.0);
+        // ...as is a single bucket read past its 0.1 s span...
+        assert_eq!(track_level_at(&track_peaks, 3, 0.05, 10.0), 0.8);
+        assert_eq!(track_level_at(&track_peaks, 3, 0.15, 10.0), 0.0);
+        // ...and a track index with no peaks slice at all.
+        assert_eq!(track_level_at(&track_peaks, 4, 0.05, 10.0), 0.0);
+        assert_eq!(track_level_at(&track_peaks, 99, 0.05, 10.0), 0.0);
+        assert_eq!(track_level_at(&track_peaks, 0, f64::NAN, 10.0), 0.0);
+        // Agrees with instant_level_at on the selected slice.
+        assert_eq!(
+            track_level_at(&track_peaks, 1, 0.15, 10.0),
+            instant_level_at(track_peaks[1], 0.15, 10.0)
+        );
+    }
+
+    #[test]
+    fn tick_meters_from_peaks_attacks_from_peaks_and_decays_oob() {
+        let mut mixer = MixerState::new(vec![
+            track(0.0, false, false),
+            track(-3.0, false, false),
+            track(3.0, true, false),
+        ]);
+        mixer.tracks[1].meter_level = 0.8;
+        mixer.tracks[2].meter_level = 0.5;
+        let gains_before: Vec<f32> = mixer.tracks.iter().map(|t| t.gain_db).collect();
+        // Two peak slices for three tracks; bucket 1 at 10 px/s.
+        let track_peaks: [&[f32]; 2] = [&[0.2, 0.9], &[0.4, 0.1]];
+
+        // Track 0 attacks straight to its peak, track 1 decays
+        // from its held level (0.8 * e^-1: its peak is lower),
+        // track 2 has no peaks and decays (0.5 * e^-1).
+        tick_meters_from_peaks(&mut mixer, &track_peaks, 0.15, 10.0, 0.25);
+        assert_eq!(mixer.tracks[0].meter_level, 0.9);
+        approx(mixer.tracks[1].meter_level, 0.294_303_6);
+        approx(mixer.tracks[2].meter_level, 0.183_939_7);
+        assert_eq!(
+            mixer.tracks.iter().map(|t| t.gain_db).collect::<Vec<_>>(),
+            gains_before,
+            "only meter levels move"
+        );
+
+        // A playhead past every slice reads silence everywhere,
+        // so a second tick decays each meter by another e^-1.
+        tick_meters_from_peaks(&mut mixer, &track_peaks, 10.0, 10.0, 0.25);
+        approx(mixer.tracks[0].meter_level, 0.9 * 0.367_879_4);
+        approx(mixer.tracks[1].meter_level, 0.8 * 0.367_879_4 * 0.367_879_4);
+        approx(mixer.tracks[2].meter_level, 0.5 * 0.367_879_4 * 0.367_879_4);
+
+        // An invalid time also reads as silence (decay only),
+        // while an invalid dt still lets an attacking peak land
+        // (both via tick_meter's own sanitizing).
+        let mut mixer = MixerState::new(vec![track_with_meter(0.8), track_with_meter(0.2)]);
+        let peaks: [&[f32]; 2] = [&[1.0], &[0.9]];
+        tick_meters_from_peaks(&mut mixer, &peaks, f64::NAN, 10.0, 0.25);
+        approx(mixer.tracks[0].meter_level, 0.8 * 0.367_879_4);
+        approx(mixer.tracks[1].meter_level, 0.2 * 0.367_879_4);
+        tick_meters_from_peaks(&mut mixer, &peaks, 0.05, 10.0, f32::NAN);
+        assert_eq!(mixer.tracks[0].meter_level, 1.0);
+        assert_eq!(mixer.tracks[1].meter_level, 0.9);
+
+        // The MixerState method form agrees; extra peak slices
+        // beyond the track count are ignored, and an empty
+        // track_peaks slice decays every track.
+        let mut single = MixerState::new(vec![track_with_meter(0.2)]);
+        let peaks: [&[f32]; 2] = [&[0.0, 0.6], &[1.0]];
+        single.tick_meters_from_peaks(&peaks, 0.15, 10.0, 0.25);
+        assert_eq!(single.tracks.len(), 1);
+        assert_eq!(single.tracks[0].meter_level, 0.6);
+        single.tick_meters_from_peaks(&[], 0.15, 10.0, 0.25);
+        approx(single.tracks[0].meter_level, 0.6 * 0.367_879_4);
+
+        // An empty mixer ticks without panicking.
+        let mut empty = MixerState::default();
+        tick_meters_from_peaks(&mut empty, &peaks, 0.0, 10.0, 0.25);
         assert!(empty.tracks.is_empty());
     }
 
