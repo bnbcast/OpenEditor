@@ -3126,6 +3126,75 @@ pub enum MediaPoolAction {
     AddToTimeline(MediaId),
 }
 
+// ---------------------------------------------------------------------------
+// Per-item context menu (T2290, audit T2206): pure gating + plumbing note
+// ---------------------------------------------------------------------------
+//
+// Action plumbing (verified read-only for T2290): [`MediaPool::show_panel`]
+// returns `Vec<MediaPoolAction>`; the app shell stores it and dispatches
+// only `AddToTimeline` (`app.rs`, the `pool_actions` loop calling
+// `add_pool_item`). The row/cell "Add to timeline" button and the context
+// menu therefore share that same returned-actions path (see
+// [`MediaPool::render_item_context_menu`]). Remove-from-pool and reveal
+// are deliberately *not* new `MediaPoolAction` variants: both backends
+// live in this file ([`MediaPool::remove`] / [`reveal_media_path`]), so
+// the panel collects them in pending vecs inside the scroll closure and
+// applies them after it returns -- the exact deferred pattern the list
+// rows already use for bin assignments (`pending_bin_assignments` ->
+// [`MediaPool::assign_to_bin`] after the scroll area) -- rather than
+// mutating the pool while `visible` borrows its items during render, and
+// rather than emitting actions the app's `if let AddToTimeline` loop
+// would silently drop. No confirmation step: removing a pool entry only
+// drops pool/probe/bin bookkeeping (the file on disk is untouched, the
+// same no-confirmation precedent as the bins row's "x" delete), and no
+// backend refuses it (see [`context_menu_actions_for`]).
+
+/// Which entries the per-item context menu
+/// ([`MediaPool::render_item_context_menu`]) shows for one item; see
+/// [`context_menu_actions_for`]. Pure value type: no egui, no I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaItemContextMenuActions {
+    /// "Add to timeline" -- always shown (mirrors the always-rendered
+    /// per-item button in both layouts).
+    pub add_to_timeline: bool,
+    /// "Remove from pool" -- always shown (the backend never refuses;
+    /// see [`context_menu_actions_for`]).
+    pub remove_from_pool: bool,
+    /// "Reveal in file explorer" -- shown only for a plausible local
+    /// file path; see [`context_menu_actions_for`].
+    pub reveal_in_explorer: bool,
+}
+
+/// Which context-menu entries to show for `item` (T2290). Pure: reads
+/// only `item`'s fields.
+///
+/// - Add to timeline: always. Both layouts always render the button
+///   for every kind/duration state, so the menu entry never gates.
+/// - Remove from pool: always. The backend [`MediaPool::remove`] only
+///   retains other items and prunes the removed id's probe/bin
+///   bookkeeping; it never refuses -- in particular it cannot refuse
+///   an item a timeline clip still uses, because the pool has no
+///   timeline knowledge and a clip made by the app's `add_pool_item`
+///   copies the item's path/name/duration at add time. Removing the
+///   pool entry therefore leaves existing clips (and the file on
+///   disk) intact, so there is no referenced-item gate to mirror.
+/// - Reveal in file explorer: only when `item.path` is a non-empty,
+///   non-URL-like local path (see [`is_url_like_path`]). The opener
+///   helper itself exists crate-wide (`pub fn reveal_media_path` in
+///   this file, delegating to `crate::render_cache_panel`), so the
+///   entry is offered and any runtime failure (missing file,
+///   unsupported platform/Android) is applied after the scroll area
+///   and surfaced verbatim in [`MediaPool::item_action_status`], the
+///   same status pattern as [`MediaPool::bin_status`].
+pub fn context_menu_actions_for(item: &MediaItem) -> MediaItemContextMenuActions {
+    MediaItemContextMenuActions {
+        add_to_timeline: true,
+        remove_from_pool: true,
+        reveal_in_explorer: !item.path.as_os_str().is_empty()
+            && !is_url_like_path(&item.path.to_string_lossy()),
+    }
+}
+
 /// Placeholder picker for the panel: imports nothing. Use it as the
 /// body of the dialog closure until a real multi-select picker is
 /// wired in.
@@ -3392,6 +3461,16 @@ pub struct MediaPool {
     /// the panel; [`Self::clear`] resets it together with the bins
     /// it describes.
     pub bin_status: String,
+    /// Transient panel feedback for the last per-item context-menu
+    /// remove/reveal (T2290): written by [`Self::show_panel`] when a
+    /// pending context-menu removal (via [`Self::remove`]) or reveal
+    /// (via [`reveal_media_path`], its error stored verbatim) is
+    /// applied after the scroll area, and shown under the bins row
+    /// while non-empty, mirroring [`Self::bin_status`]. Empty on a
+    /// fresh pool via `Default`; pub like `bin_status` above (same
+    /// no-exhaustive-`MediaPool`-literal construction argument);
+    /// [`Self::clear`] resets it.
+    pub item_action_status: String,
     /// Proxy generation queue (T2193; MIGRATION 3.17.2 groundwork):
     /// pure runtime state for pending/running proxy generations (see
     /// [`ProxyQueue`]); the ffmpeg spawn and panel UI that would
@@ -4381,8 +4460,9 @@ impl MediaPool {
     /// [`MediaPoolBinFilter::All`] because the bin it named no
     /// longer exists (`All`/`Unassigned`, the `new_bin_name` draft,
     /// and the filter query are untouched; the transient
-    /// [`Self::bin_status`] feedback describing the dropped bins is
-    /// reset). Also advances the work
+    /// [`Self::bin_status`] feedback describing the dropped bins and
+    /// the [`Self::item_action_status`] context-menu feedback (T2290)
+    /// are reset). Also advances the work
     /// generation ([`next_generation`], like
     /// [`Self::advance_generation`]): contents replaced after a clear
     /// -- the usual welcome/media-switch path -- must not inherit a
@@ -4396,6 +4476,7 @@ impl MediaPool {
         self.bins.clear();
         self.item_bin.clear();
         self.bin_status.clear();
+        self.item_action_status.clear();
         self.proxy_queue = ProxyQueue::new();
         if matches!(self.bin_filter, MediaPoolBinFilter::Bin(_)) {
             self.bin_filter = MediaPoolBinFilter::All;
@@ -4581,15 +4662,26 @@ impl MediaPool {
     /// blank (T2231, audit finding 5), so loading/missing thumbnails
     /// are distinguishable from a missing cell. The allocated
     /// response carries the item's name/path hover text
-    /// (`media_item_hover_text`, audit finding 9 partial). Purely
+    /// (`media_item_hover_text`, audit finding 9 partial) and is
+    /// returned: it senses clicks (`Sense::click`, T2290 -- egui's
+    /// `Response::context_menu` requires a click-sensing widget) so
+    /// the grid cell attaches its per-item context menu to this
+    /// largest cell target (see [`Self::render_item_context_menu`];
+    /// painting/hover behavior is unchanged). Purely
     /// presentational; filling the slot remains the app shell's
     /// texture-upload follow-up (see the T1741 thumbnail-cache
     /// backend above).
-    fn render_grid_thumb_box(ui: &mut egui::Ui, item: &MediaItem, cell: f32) {
+    fn render_grid_thumb_box(
+        ui: &mut egui::Ui,
+        item: &MediaItem,
+        cell: f32,
+    ) -> egui::Response {
         let size = egui::vec2(cell, cell * 9.0 / 16.0);
         let (rect, response) =
-            ui.allocate_exact_size(size, egui::Sense::hover());
-        response.on_hover_text(media_item_hover_text(item));
+            ui.allocate_exact_size(size, egui::Sense::click());
+        // `on_hover_text` consumes and returns the response (egui
+        // 0.29), so rebind it before returning it below (T2290).
+        let response = response.on_hover_text(media_item_hover_text(item));
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, egui::Color32::from_gray(36));
         if let Some(thumb) = &item.thumb {
@@ -4609,6 +4701,7 @@ impl MediaPool {
                 egui::Color32::from_gray(160),
             );
         }
+        response
     }
 
     /// The per-item "Add to timeline" button shared by the list row
@@ -4630,6 +4723,65 @@ impl MediaPool {
         {
             actions.push(MediaPoolAction::AddToTimeline(item.id));
         }
+    }
+
+    /// Per-item context menu (T2290) shared by the list row and the
+    /// grid cell: attaches `response.context_menu` showing the
+    /// entries [`context_menu_actions_for`] admits for `item` --
+    ///
+    /// - "Add to timeline": pushes [`MediaPoolAction::AddToTimeline`]
+    ///   onto the same `actions` vec the row/cell button uses (the
+    ///   app shell dispatches it to `add_pool_item`), so menu and
+    ///   button are the identical action path.
+    /// - "Remove from pool": pushes `item.id` onto `pending_removals`
+    ///   (applied by [`Self::show_panel`] via [`Self::remove`] after
+    ///   the scroll closure returns -- never a direct mutation while
+    ///   `visible` borrows the items, mirroring the pending
+    ///   bin-assignment pattern; see the plumbing note above
+    ///   [`context_menu_actions_for`]).
+    /// - "Reveal in file explorer": pushes `item.id` onto
+    ///   `pending_reveals` (applied the same deferred way via
+    ///   [`reveal_media_path`]; its outcome lands in
+    ///   [`Self::item_action_status`]).
+    ///
+    /// `response` must sense clicks (egui's `context_menu`
+    /// requirement): list rows pass the name label's response
+    /// (`Sense::click`), grid cells the thumb-box response from
+    /// [`Self::render_grid_thumb_box`] -- each layout's largest
+    /// always-present target, one menu registration per row/cell.
+    /// A chosen entry closes the menu explicitly
+    /// (`menu_ui.close_menu()`, the crate's timeline context-menu
+    /// pattern; egui also closes on outside click/Escape). Must be
+    /// called every frame for a row/cell while its menu is open
+    /// (egui keeps the popup alive only then).
+    fn render_item_context_menu(
+        response: &egui::Response,
+        item: &MediaItem,
+        actions: &mut Vec<MediaPoolAction>,
+        pending_removals: &mut Vec<MediaId>,
+        pending_reveals: &mut Vec<MediaId>,
+    ) {
+        let flags = context_menu_actions_for(item);
+        response.context_menu(|menu_ui| {
+            if flags.add_to_timeline
+                && menu_ui.button("Add to timeline").clicked()
+            {
+                actions.push(MediaPoolAction::AddToTimeline(item.id));
+                menu_ui.close_menu();
+            }
+            if flags.remove_from_pool
+                && menu_ui.button("Remove from pool").clicked()
+            {
+                pending_removals.push(item.id);
+                menu_ui.close_menu();
+            }
+            if flags.reveal_in_explorer
+                && menu_ui.button("Reveal in file explorer").clicked()
+            {
+                pending_reveals.push(item.id);
+                menu_ui.close_menu();
+            }
+        });
     }
 
     /// Render the media pool panel into `ui`: an "Import media" button
@@ -4666,7 +4818,14 @@ impl MediaPool {
     /// Thumb/name hover shows the item's name + path (T2231). An
     /// empty pool shows import/drop guidance instead of a bare
     /// label, and a search-filtered-empty pool offers a "Clear"
-    /// button for `filter_query` (T2231). Requests probes for
+    /// button for `filter_query` (T2231). Every row/cell also carries
+    /// a right-click context menu (T2290, see
+    /// [`Self::render_item_context_menu`] / [`context_menu_actions_for`]):
+    /// "Add to timeline" (same returned-action path as the button),
+    /// "Remove from pool" and "Reveal in file explorer" (pending ids
+    /// applied after the scroll area via [`Self::remove`] /
+    /// [`reveal_media_path`], outcomes in [`Self::item_action_status`],
+    /// shown under the bins row). Requests probes for
     /// unprobed items and polls results before drawing. Returns the
     /// actions clicked this frame
     /// (usually empty or one [`MediaPoolAction::AddToTimeline`]).
@@ -4794,6 +4953,14 @@ impl MediaPool {
         if !self.bin_status.is_empty() {
             ui.label(&self.bin_status);
         }
+        // T2290: outcome of the last context-menu remove/reveal
+        // (applied after the scroll area below, shown next frame),
+        // mirroring the `bin_status` label above; placed before the
+        // empty-pool early return so removing the last item still
+        // confirms.
+        if !self.item_action_status.is_empty() {
+            ui.label(&self.item_action_status);
+        }
         for (bin_id, bin_name) in &header_bins {
             ui.horizontal(|ui| {
                 let is_active_filter = self.bin_filter.bin_id() == Some(bin_id.as_str());
@@ -4893,8 +5060,15 @@ impl MediaPool {
         // after the borrowed `visible` refs are released -- the
         // same return-value pattern the grid arm uses for its
         // clicks. Each entry is `(item, target bin id)` where
-        // `None` means unassign.
-        let pending_bin_assignments: Vec<(MediaId, Option<String>)> =
+        // `None` means unassign. T2290: the same deferred pattern
+        // carries the context-menu pending removals/reveals (item
+        // ids, both layouts) out of the closure, applied below via
+        // [`Self::remove`] / [`reveal_media_path`].
+        let (pending_bin_assignments, pending_item_removals, pending_item_reveals): (
+            Vec<(MediaId, Option<String>)>,
+            Vec<MediaId>,
+            Vec<MediaId>,
+        ) =
             egui::ScrollArea::vertical()
                 .show(ui, |ui| {
                     match mode {
@@ -4902,6 +5076,11 @@ impl MediaPool {
                             let mut pending_bin_assignments: Vec<
                                 (MediaId, Option<String>),
                             > = Vec::new();
+                            // T2290 context-menu pendings (see the
+                            // outer destructure above): collected
+                            // here, applied after the scroll area.
+                            let mut pending_removals: Vec<MediaId> = Vec::new();
+                            let mut pending_reveals: Vec<MediaId> = Vec::new();
                             for (item, status_label) in
                                 visible.iter().zip(&status_labels)
                             {
@@ -4920,6 +5099,12 @@ impl MediaPool {
                                         .unwrap_or_else(|| bin_id.clone()),
                                 };
                                 let mut add_clicked = false;
+                                // T2290: the name label's response
+                                // (captured out of the row layout
+                                // like `add_clicked`) carries this
+                                // row's context menu; the label senses
+                                // clicks for it (egui requires that).
+                                let mut name_response: Option<egui::Response> = None;
                                 // T2231 (audit finding 2): two lines
                                 // per row instead of one non-wrapping
                                 // horizontal packing every widget --
@@ -4934,8 +5119,13 @@ impl MediaPool {
                                     ui.horizontal(|ui| {
                                         Self::render_thumb_placeholder(ui, *item);
                                         ui.label(format!("[{}]", item.kind.label()));
-                                        ui.label(&item.name)
-                                            .on_hover_text(media_item_hover_text(item));
+                                        name_response = Some(
+                                            ui.add(
+                                                egui::Label::new(&item.name)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(media_item_hover_text(item)),
+                                        );
                                         if item.proxy_path.is_some() {
                                             ui.label("Proxy");
                                         }
@@ -4989,8 +5179,26 @@ impl MediaPool {
                                     });
                                 });
                                 if add_clicked { actions.push(MediaPoolAction::AddToTimeline(item_id)); }
+                                // T2290: right-click menu on this row
+                                // (name-label response, above); Add
+                                // pushes onto the same outer `actions`
+                                // the button used, remove/reveal land
+                                // in the pendings returned below.
+                                if let Some(name_response) = &name_response {
+                                    Self::render_item_context_menu(
+                                        name_response,
+                                        *item,
+                                        &mut *actions,
+                                        &mut pending_removals,
+                                        &mut pending_reveals,
+                                    );
+                                }
                             }
-                            pending_bin_assignments
+                            (
+                                pending_bin_assignments,
+                                pending_removals,
+                                pending_reveals,
+                            )
                         }
                         MediaPoolViewMode::GridLarge | MediaPoolViewMode::GridSmall => {
                             // Collect clicks into a grid-local vec (returned
@@ -5000,45 +5208,73 @@ impl MediaPool {
                             // Grid cells deliberately skip the per-item
                             // bin assignment combo (list rows only), so
                             // this arm returns no pending assignments.
-                            let grid_actions = egui::Grid::new(grid_id)
-                                .num_columns(columns)
-                                .spacing([8.0, 8.0])
-                                .show(ui, |ui| {
-                                    let mut grid_actions: Vec<MediaPoolAction> =
-                                        Vec::new();
-                                    for (index, (item, status_label)) in visible
-                                        .iter()
-                                        .zip(&status_labels)
-                                        .enumerate()
-                                    {
-                                        ui.vertical(|ui| {
-                                            ui.set_width(cell);
-                                            Self::render_grid_thumb_box(ui, *item, cell);
-                                            ui.label(format!(
-                                                "[{}]",
-                                                item.kind.label()
-                                            ));
-                                            ui.label(&item.name)
-                                                .on_hover_text(media_item_hover_text(item));
-                                            if item.proxy_path.is_some() {
-                                                ui.label("Proxy");
+                            let (grid_actions, grid_removals, grid_reveals) =
+                                egui::Grid::new(grid_id)
+                                    .num_columns(columns)
+                                    .spacing([8.0, 8.0])
+                                    .show(ui, |ui| {
+                                        let mut grid_actions: Vec<MediaPoolAction> =
+                                            Vec::new();
+                                        // T2290 context-menu pendings,
+                                        // returned alongside
+                                        // `grid_actions` below.
+                                        let mut grid_removals: Vec<MediaId> = Vec::new();
+                                        let mut grid_reveals: Vec<MediaId> = Vec::new();
+                                        for (index, (item, status_label)) in visible
+                                            .iter()
+                                            .zip(&status_labels)
+                                            .enumerate()
+                                        {
+                                            // T2290: the thumb-box
+                                            // response (click-sensed,
+                                            // see `render_grid_thumb_box`)
+                                            // carries this cell's
+                                            // context menu.
+                                            let mut thumb_response: Option<
+                                                egui::Response,
+                                            > = None;
+                                            ui.vertical(|ui| {
+                                                ui.set_width(cell);
+                                                thumb_response = Some(
+                                                    Self::render_grid_thumb_box(
+                                                        ui, *item, cell,
+                                                    ),
+                                                );
+                                                ui.label(format!(
+                                                    "[{}]",
+                                                    item.kind.label()
+                                                ));
+                                                ui.label(&item.name)
+                                                    .on_hover_text(media_item_hover_text(item));
+                                                if item.proxy_path.is_some() {
+                                                    ui.label("Proxy");
+                                                }
+                                                ui.label(status_label.as_str());
+                                                Self::render_add_to_timeline_button(
+                                                    ui,
+                                                    *item,
+                                                    &mut grid_actions,
+                                                );
+                                            });
+                                            if let Some(thumb_response) = &thumb_response
+                                            {
+                                                Self::render_item_context_menu(
+                                                    thumb_response,
+                                                    *item,
+                                                    &mut grid_actions,
+                                                    &mut grid_removals,
+                                                    &mut grid_reveals,
+                                                );
                                             }
-                                            ui.label(status_label.as_str());
-                                            Self::render_add_to_timeline_button(
-                                                ui,
-                                                *item,
-                                                &mut grid_actions,
-                                            );
-                                        });
-                                        if (index + 1) % columns == 0 {
-                                            ui.end_row();
+                                            if (index + 1) % columns == 0 {
+                                                ui.end_row();
+                                            }
                                         }
-                                    }
-                                    grid_actions
-                                })
-                                .inner;
+                                        (grid_actions, grid_removals, grid_reveals)
+                                    })
+                                    .inner;
                             actions.extend(grid_actions);
-                            Vec::new()
+                            (Vec::new(), grid_removals, grid_reveals)
                         }
                     }
                 })
@@ -5050,6 +5286,42 @@ impl MediaPool {
         // no-op rather than a stale assignment.
         for (media_id, bin_id) in pending_bin_assignments {
             self.assign_to_bin(&media_id, bin_id.as_deref());
+        }
+        // T2290: apply this frame's context-menu pendings now that
+        // the scroll closure (and its borrowed `visible` refs) has
+        // returned -- the same deferred point as the bin assignments
+        // above, never during render. Removal goes through the
+        // backend [`Self::remove`] (pool entry + probe/bin
+        // bookkeeping only; the file and any timeline clips made
+        // from the item are untouched -- see
+        // [`context_menu_actions_for`]); an unknown id (already gone
+        // this frame) is a silent no-op, matching `assign_to_bin`.
+        // Reveal spawns via [`reveal_media_path`] with the path
+        // cloned out first (ending the `get` borrow), and its
+        // outcome -- success text, or the backend error verbatim
+        // (missing file, unsupported platform) -- replaces
+        // `item_action_status`, shown under the bins row next frame
+        // (the `bin_status` / render-cache `last_error` pattern).
+        for media_id in pending_item_removals {
+            let name = self.get(media_id).map(|item| item.name.clone());
+            if self.remove(media_id) {
+                if let Some(name) = name {
+                    self.item_action_status =
+                        format!("Removed \"{name}\" from the pool");
+                }
+            }
+        }
+        for media_id in pending_item_reveals {
+            let path = self.get(media_id).map(|item| item.path.clone());
+            self.item_action_status = match path {
+                Some(path) => match reveal_media_path(&path) {
+                    Ok(()) => {
+                        format!("Revealed {} in the file explorer.", path.display())
+                    }
+                    Err(error) => error,
+                },
+                None => "Reveal failed: item is no longer in the pool".to_string(),
+            };
         }
         actions
     }
@@ -10109,6 +10381,109 @@ mod tests {
             pool.bin_status, "",
             "clear drops the bins the status described"
         );
+    }
+
+    #[test]
+    fn t2290_context_menu_actions_for_gates_reveal_only() {
+        // Normal local items (any kind) get every entry: add mirrors
+        // the always-rendered button, and the remove backend never
+        // refuses -- not even for an item a timeline clip still uses
+        // (clips copy path/name/duration at add time; see
+        // `context_menu_actions_for` docs), so neither gates.
+        for path in ["/media/beach.mp4", "/media/song.wav", "/media/cover.png"] {
+            let item = MediaItem::new(path);
+            assert_eq!(
+                context_menu_actions_for(&item),
+                MediaItemContextMenuActions {
+                    add_to_timeline: true,
+                    remove_from_pool: true,
+                    reveal_in_explorer: true,
+                },
+                "all entries for {path}"
+            );
+        }
+        // Reveal gates only on a plausible local file path: an empty
+        // path and a URL-like path (T850/F1) cannot be revealed in a
+        // file explorer, while add/remove stay available.
+        let empty = MediaItem::new("");
+        assert_eq!(
+            context_menu_actions_for(&empty),
+            MediaItemContextMenuActions {
+                add_to_timeline: true,
+                remove_from_pool: true,
+                reveal_in_explorer: false,
+            },
+            "empty path: no reveal, add/remove remain"
+        );
+        let url_like = MediaItem::new("https://example.com/clip.mp4");
+        assert_eq!(
+            context_menu_actions_for(&url_like),
+            MediaItemContextMenuActions {
+                add_to_timeline: true,
+                remove_from_pool: true,
+                reveal_in_explorer: false,
+            },
+            "URL-like path: no reveal, add/remove remain"
+        );
+    }
+
+    #[test]
+    fn t2290_item_action_status_defaults_empty_and_clear_resets_it() {
+        let mut pool = MediaPool::new();
+        assert_eq!(MediaPool::default().item_action_status, "");
+        assert_eq!(pool.item_action_status, "");
+        pool.add_path("/media/beach.png");
+        pool.item_action_status =
+            "Removed \"beach.png\" from the pool".to_string();
+        pool.clear();
+        assert_eq!(
+            pool.item_action_status, "",
+            "clear drops the items the status described"
+        );
+    }
+
+    #[test]
+    fn t2290_show_panel_headless_context_menu_never_fires_without_input() {
+        // T2290 smoke companion (the `Context::default` + `ctx.run`
+        // pattern of `show_panel_headless_render_smoke_all_view_modes`):
+        // with no input events the per-item context menus (list-mode
+        // name label, grid-mode thumb box) never open, so they emit
+        // no actions, remove/reveal nothing, spawn no reveal, and
+        // leave the action status untouched in every view mode.
+        let mut pool = MediaPool::new();
+        pool.add_path("/media/beach.png");
+        pool.add_path("/media/city.png");
+        pool.add_path("/media/cover.png");
+        let ctx = egui::Context::default();
+        for mode in [
+            MediaPoolViewMode::List,
+            MediaPoolViewMode::GridSmall,
+            MediaPoolViewMode::GridLarge,
+        ] {
+            pool.set_view_mode(mode);
+            let mut actions: Vec<MediaPoolAction> = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pick_files = || Vec::<PathBuf>::new();
+                    actions = pool.show_panel(ui, &mut pick_files);
+                });
+            });
+            assert!(actions.is_empty(), "no menu click fires headless ({mode:?})");
+            assert_eq!(
+                pool.items.len(),
+                3,
+                "context menu removed nothing headless ({mode:?})"
+            );
+            assert_eq!(
+                pool.item_action_status, "",
+                "context menu set no status headless ({mode:?})"
+            );
+            assert_eq!(
+                visible_item_names(&pool),
+                vec!["beach.png", "city.png", "cover.png"],
+                "context menu reordered nothing headless ({mode:?})"
+            );
+        }
     }
 
     // -- reveal a media file in the OS file explorer (T2017) -----------

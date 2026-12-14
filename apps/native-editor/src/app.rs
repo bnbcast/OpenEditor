@@ -1109,6 +1109,40 @@ pub(crate) fn px_per_sec_for_t(t: f64, min_px_per_sec: f64, max_px_per_sec: f64)
         .clamp(min_px_per_sec, max_px_per_sec)
 }
 
+/// Whether the timeline-header tool button for `button` paints active
+/// (T2288): exactly when it is the current [`timeline::TimelineState::tool`].
+/// Pure, so the header's `selectable_label` highlight is headless-testable
+/// without a button-click simulation.
+pub(crate) fn tool_button_active(
+    tool: timeline::TimelineTool,
+    button: timeline::TimelineTool,
+) -> bool {
+    tool == button
+}
+
+/// Tool after a click on the timeline-header `button` tool button
+/// (T2288), reusing the widget's own keyboard setter path so a click and
+/// a key press can never diverge: `Blade` goes through
+/// [`timeline::tool_after_blade_key`] with a plain-`B` press (toggles
+/// `Select` <-> `Blade`, like the `B` key — so clicking `Blade` while it
+/// is active returns to `Select`), and `Select` goes through
+/// [`timeline::tool_after_escape_key`] with a plain-`Esc` press (returns
+/// to `Select`, like the `Esc` key). No `V` shortcut exists for Select;
+/// `Esc` is the verified select-tool key. Pure.
+pub(crate) fn tool_after_tool_button_click(
+    current: timeline::TimelineTool,
+    button: timeline::TimelineTool,
+) -> timeline::TimelineTool {
+    match button {
+        timeline::TimelineTool::Select => {
+            timeline::tool_after_escape_key(current, true, false, false, false)
+        }
+        timeline::TimelineTool::Blade => {
+            timeline::tool_after_blade_key(current, true, false, false, false)
+        }
+    }
+}
+
 /// App-level file/edit chord (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3),
 /// classified from one key press by [`app_shortcut_for`] and dispatched
 /// by [`NativeEditorApp::handle_app_shortcuts`] to the same fns the
@@ -1822,6 +1856,81 @@ pub(crate) fn lut_should_apply(
     !params_changed && Some(current_fp) != source_fp && Some(current_fp) != graded_fp
 }
 
+/// Preview header monitor tab (T2291, web `MonitorTab` parity): which
+/// transport the single native `PreviewPane` is bridged to in
+/// `central_preview_ui`. `Program` is the canonical timeline transport
+/// (the pre-T2291 behaviour, unchanged); `Source` puts the pane in its
+/// standalone pane-owned mode (`PreviewPane::load_source` resets its
+/// playhead to the selected clip's media start, its own transport bar
+/// then drives the pane only). There is deliberately no Multicam
+/// variant: the native editor has no multicam backend (web
+/// `MulticamMonitor.tsx` / multicam groups), so painting such a tab
+/// would be a dead control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewTab {
+    #[default]
+    Program,
+    Source,
+}
+
+/// Resolve the preview tab after a header click (T2291): the clicked
+/// tab wins (`None` keeps `current`), except a `Source` result with
+/// `source_enabled == false` (no selected visual clip with a media
+/// path) falls back to `Program` — so a stale `Source` selection can
+/// never outlive the selection that enabled it. Pure.
+pub(crate) fn preview_tab_after(
+    current: PreviewTab,
+    clicked: Option<PreviewTab>,
+    source_enabled: bool,
+) -> PreviewTab {
+    let tab = clicked.unwrap_or(current);
+    if tab == PreviewTab::Source && !source_enabled {
+        PreviewTab::Program
+    } else {
+        tab
+    }
+}
+
+/// Source-monitor duration for the selected clip's media (T2291): the
+/// pool item's probed duration when finite and positive, else the
+/// mirror clip's span when finite and positive, else `0.0` (unknown,
+/// like `PreviewPane`'s transport convention). Pure.
+pub(crate) fn preview_source_duration_sec(
+    pool_duration_sec: Option<f64>,
+    clip_duration_sec: f64,
+) -> f64 {
+    if let Some(d) = pool_duration_sec {
+        if d.is_finite() && d > 0.0 {
+            return d;
+        }
+    }
+    if clip_duration_sec.is_finite() && clip_duration_sec > 0.0 {
+        clip_duration_sec
+    } else {
+        0.0
+    }
+}
+
+/// Whether the pane's loaded source no longer matches the wanted
+/// Source-monitor target (T2291): no source loaded, or path / grab
+/// dimensions / duration differ (duration within `1e-6`s counts as
+/// matching). `Program` mode never consults this — its copy-in bridge
+/// overwrites duration/fps/playhead every frame regardless. Pure.
+pub(crate) fn preview_source_stale(
+    current: Option<&crate::preview::PreviewSource>,
+    want: &crate::preview::PreviewSource,
+) -> bool {
+    match current {
+        None => true,
+        Some(s) => {
+            s.path != want.path
+                || s.width != want.width
+                || s.height != want.height
+                || (s.duration_sec - want.duration_sec).abs() > 1e-6
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -1853,6 +1962,15 @@ pub struct NativeEditorApp {
     /// [`model::ProjectFile`].
     pub project_file: Option<model::ProjectFile>,
     pub preview: PreviewPane,
+    /// Preview header monitor tab (T2291): `Program` (blank seed) bridges
+    /// the pane to the canonical timeline transport; `Source` shows the
+    /// selected timeline clip's media from its start under the pane's own
+    /// transport (see `PreviewTab`). Not persisted.
+    pub preview_tab: PreviewTab,
+    /// Preview guides toggle (T2291): thirds + centre cross painted over
+    /// the fitted picture in `central_preview_ui` when on. Paint-only;
+    /// blank seed is off, so existing layout is unchanged until toggled.
+    pub preview_guides: bool,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -2321,6 +2439,10 @@ impl NativeEditorApp {
             project: None,
             project_file: None,
             preview: PreviewPane::default(),
+            // T2291: blank seed is Program (the pre-existing bridge) with
+            // guides off — construction stays behaviour-neutral.
+            preview_tab: PreviewTab::Program,
+            preview_guides: false,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -3479,6 +3601,60 @@ impl NativeEditorApp {
                 // transient action messages) — `Pump N.N fps` while the
                 // pump is active, else `Grab`.
                 ui.label(self.preview.pump_status_text());
+                // T2289 (parity audit #4, top-bar identity cluster):
+                // right-aligned project identity + Undo/Redo in this
+                // same single menu row (no extra panel). The RTL
+                // layout allocates from the right edge, so widgets
+                // are added right-to-left: Redo (far right), Undo,
+                // then the project name to their left. The name
+                // reuses `project_display_name` (the
+                // `sync_window_title` / T2245 status-bar derivation)
+                // but shows the name only — `"{name}*"` while dirty,
+                // no full `window_title` "— OpenEditor Native"
+                // suffix; `None` (no project, e.g. a fresh Welcome)
+                // shows nothing. Undo/Redo gating reuses the Edit
+                // menu's exact predicates
+                // (`undo_stack.can_undo()/can_redo()`) and actions
+                // (`do_undo`/`do_redo`); text labels (not arrow
+                // glyphs — font coverage unverified) with the
+                // verified chords as tooltips (`app_shortcut_for`:
+                // Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo, matching
+                // the Edit item hints).
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add_enabled(
+                                self.undo_stack.can_redo(),
+                                egui::Button::new(self.i18n.t("Redo", &[])),
+                            )
+                            .on_hover_text("Ctrl+Shift+Z / Ctrl+Y")
+                            .clicked()
+                        {
+                            self.do_redo();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.undo_stack.can_undo(),
+                                egui::Button::new(self.i18n.t("Undo", &[])),
+                            )
+                            .on_hover_text("Ctrl+Z")
+                            .clicked()
+                        {
+                            self.do_undo();
+                        }
+                        if let Some(name) = self.project_display_name() {
+                            let name = name.trim();
+                            if !name.is_empty() {
+                                ui.label(if self.dirty {
+                                    format!("{name}*")
+                                } else {
+                                    name.to_owned()
+                                });
+                            }
+                        }
+                    },
+                );
             });
         });
     }
@@ -8799,6 +8975,9 @@ impl NativeEditorApp {
             self.project_lock_readonly = None;
         }
         self.preview.clear_source();
+        // T2291: a rebuilt project starts on the Program monitor (the
+        // Source target belonged to the replaced project's selection).
+        self.preview_tab = PreviewTab::Program;
         self.waveform_peaks.clear();
         self.waveform_rx = None;
         self.waveform_for = None;
@@ -9381,6 +9560,53 @@ impl NativeEditorApp {
         self.preview.transport.duration_sec = self.transport.duration_sec;
         self.preview.transport.frame_rate = self.transport.frame_rate();
         self.preview.set_source(path, w, h);
+    }
+
+    /// Source-monitor target for the selected timeline clip (T2291):
+    /// its `clip_media` path/kind (the pool tracks no selection state —
+    /// `media_pool::MediaPool::remove_items` docs — so the selected
+    /// timeline clip is the only honest "selected media" the app has),
+    /// grab dimensions from `composition_dims` (the same rendition
+    /// `load_preview_for_selection` loads, so Program and Source show
+    /// identical pixels and only the playhead/transport ownership
+    /// differs), duration from the pool item matched by path
+    /// (`preview_source_duration_sec`, clip-span fallback), frame rate
+    /// from that pool item when usable else the canonical transport's.
+    /// `None` when nothing is selected or the selected clip is not a
+    /// visual clip with a media path — exactly when the header's Source
+    /// tab is disabled.
+    fn preview_source_target(&self) -> Option<crate::preview::PreviewSource> {
+        let idx = self.selected_clip?;
+        let meta = self.clip_media.get(idx)?;
+        let path = meta.path.clone()?;
+        if !matches!(
+            meta.kind,
+            inspector::ClipKind::Video | inspector::ClipKind::Image
+        ) {
+            return None;
+        }
+        let pooled = self
+            .media_pool
+            .items()
+            .iter()
+            .find(|item| item.path == path);
+        let pool_duration_sec = pooled.and_then(|item| item.duration_sec);
+        let pool_frame_rate = pooled.and_then(|item| item.frame_rate);
+        let clip_duration_sec = self
+            .timeline_clips
+            .get(idx)
+            .map(|clip| clip.duration_sec as f64)
+            .unwrap_or(0.0);
+        let (width, height) = self.composition_dims();
+        Some(crate::preview::PreviewSource {
+            path,
+            width,
+            height,
+            duration_sec: preview_source_duration_sec(pool_duration_sec, clip_duration_sec),
+            frame_rate: pool_frame_rate
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .unwrap_or_else(|| self.transport.frame_rate()),
+        })
     }
 
     /// Render-check plan extraction (PREVIEW-AUDIO-P1 D1): flush the
@@ -11379,6 +11605,53 @@ impl NativeEditorApp {
                             );
                         }
                     }
+                    // T2288: painted Select/Blade tool buttons (web
+                    // parity; the widget paints none itself — see
+                    // `timeline::TimelineTool`). App-side because the
+                    // tool state is `self.timeline.tool`, set here
+                    // before `timeline_ui` below consumes it this
+                    // frame, so no canvas/ruler offsets shift. Text
+                    // labels via `TimelineTool::label` (no icon glyphs);
+                    // `selectable_label` paints the active tool.
+                    // Clicks reuse the keyboard setter path via
+                    // `tool_after_tool_button_click`: `B` toggles
+                    // Blade, `Esc` returns to Select (no `V` binding).
+                    if ui
+                        .selectable_label(
+                            tool_button_active(
+                                self.timeline.tool,
+                                timeline::TimelineTool::Select,
+                            ),
+                            timeline::TimelineTool::Select.label(),
+                        )
+                        .on_hover_text(
+                            "Selection tool — click selects, drag moves/trims (Esc returns to Select)",
+                        )
+                        .clicked()
+                    {
+                        self.timeline.tool = tool_after_tool_button_click(
+                            self.timeline.tool,
+                            timeline::TimelineTool::Select,
+                        );
+                    }
+                    if ui
+                        .selectable_label(
+                            tool_button_active(
+                                self.timeline.tool,
+                                timeline::TimelineTool::Blade,
+                            ),
+                            timeline::TimelineTool::Blade.label(),
+                        )
+                        .on_hover_text(
+                            "Blade tool — click a clip to split it at the click point (B toggles)",
+                        )
+                        .clicked()
+                    {
+                        self.timeline.tool = tool_after_tool_button_click(
+                            self.timeline.tool,
+                            timeline::TimelineTool::Blade,
+                        );
+                    }
                     // T2278: add-track entry point (web parity: the
                     // timeline toolbar's "+ Track" / "Add track"
                     // menu). Gated on a typed project — unlike
@@ -11718,17 +11991,92 @@ impl NativeEditorApp {
     /// Note the pane's Play/Pause label therefore reads "Play" while
     /// canonically playing; the status line below carries the true
     /// canonical state.
+    ///
+    /// T2291 header tabs: in `Source` tab the bridge above is inverted —
+    /// no canonical copy-in, no external-playing mirror, no post-draw
+    /// reconcile — so the pane's own transport (bar Play/step/seek, its
+    /// 1x tick, grab/pump at its playhead) navigates the selected clip's
+    /// media independent of the timeline playhead, and the canonical
+    /// transport is forced paused each frame (the editor's shortcuts/
+    /// tick/audio sync already ran earlier this frame, so a spacebar
+    /// press in Source mode can advance the timeline cursor by one tick
+    /// before this pause lands — documented limitation; source playback
+    /// is video-only, preview audio stays slaved to the canonical
+    /// programme transport). Entering Source loads the clip's media
+    /// from its start (`load_source` resets the pane playhead);
+    /// `load_preview_for_selection` keeps the pane file following the
+    /// timeline selection in both tabs, and the stale check below
+    /// re-loads with the source duration when a selection change left
+    /// the loader's preserved timeline duration in place. Text/shape
+    /// overlays and the waveform strip are timeline-timed, so they
+    /// paint in Program only; scopes/LUT read the retained frame and
+    /// follow whatever the pane shows in either tab.
     fn central_preview_ui(&mut self, ctx: &egui::Context) {
+        let source_target = self.preview_source_target();
+        let source_enabled = source_target.is_some();
+        self.preview_tab = preview_tab_after(self.preview_tab, None, source_enabled);
         let mirrored_playhead = self.transport.playhead_sec;
-        self.preview.transport.playhead_sec = self.transport.playhead_sec;
-        self.preview.transport.duration_sec = self.transport.duration_sec;
-        self.preview.transport.frame_rate = self.transport.frame_rate();
-        self.preview.transport.playing = false;
-        self.preview
-            .set_external_playing(self.pump_mirror_playing());
+        if self.preview_tab == PreviewTab::Source {
+            self.transport.pause();
+            self.preview.set_external_playing(false);
+            if let Some(want) = source_target.clone() {
+                if preview_source_stale(self.preview.source(), &want) {
+                    self.preview.load_source(want);
+                }
+            }
+        } else {
+            self.preview.transport.playhead_sec = self.transport.playhead_sec;
+            self.preview.transport.duration_sec = self.transport.duration_sec;
+            self.preview.transport.frame_rate = self.transport.frame_rate();
+            self.preview.transport.playing = false;
+            self.preview
+                .set_external_playing(self.pump_mirror_playing());
+        }
         self.preview.set_effects(vec![self.effect_state.clone()]);
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // T2291 preview header row (web `MonitorTabs` parity):
+            // Program/Source tabs plus the Guides paint toggle, drawn
+            // before the picture allocation below so `preview_h`
+            // accounts for the row. Source is enabled iff a visual
+            // timeline clip with a media path is selected
+            // (`preview_source_target`); there is no Multicam tab (no
+            // native multicam backend) and no zoom/quality control
+            // (`PreviewPane` has no zoom state — it always fits — and
+            // its grab/pump size is fixed at load time to
+            // `composition_dims`; both need `preview.rs` seams, see
+            // the T2291 report — painting dead controls is not done).
+            let mut clicked_tab: Option<PreviewTab> = None;
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.preview_tab == PreviewTab::Program, "Program")
+                    .clicked()
+                {
+                    clicked_tab = Some(PreviewTab::Program);
+                }
+                if source_enabled {
+                    if ui
+                        .selectable_label(self.preview_tab == PreviewTab::Source, "Source")
+                        .clicked()
+                    {
+                        clicked_tab = Some(PreviewTab::Source);
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Source"))
+                        .on_hover_text("Select a video or image clip to view its source");
+                }
+                ui.checkbox(&mut self.preview_guides, "Guides");
+            });
+            let new_tab = preview_tab_after(self.preview_tab, clicked_tab, source_enabled);
+            if new_tab != self.preview_tab {
+                self.preview_tab = new_tab;
+                if new_tab == PreviewTab::Source {
+                    self.transport.pause();
+                    if let Some(want) = source_target.clone() {
+                        self.preview.load_source(want);
+                    }
+                }
+            }
             let avail = ui.available_size();
             let area = ui.available_rect_before_wrap();
             let reserve = if self.waveform_peaks.is_empty() {
@@ -11870,7 +12218,9 @@ impl NativeEditorApp {
                 }
             }
 
-            if !self.waveform_peaks.is_empty() {
+            // T2291: the waveform strip's progress is timeline-timed, so
+            // it paints in Program only (its reserve above is unchanged).
+            if self.preview_tab == PreviewTab::Program && !self.waveform_peaks.is_empty() {
                 let progress = if self.transport.duration_sec > 0.0 {
                     (self.transport.playhead_sec / self.transport.duration_sec) as f32
                 } else {
@@ -11878,22 +12228,32 @@ impl NativeEditorApp {
                 };
                 waveform::render_waveform(ui, &self.waveform_peaks, progress, 32.0);
             }
-            ui.label(format!(
-                "{} | {:.2}s / {:.2}s | rate {:.1}x{}",
-                if self.transport.playing {
-                    "Playing"
-                } else {
-                    "Paused"
-                },
-                self.transport.playhead_sec,
-                self.transport.duration_sec,
-                self.transport.rate,
-                if self.transport.loop_enabled {
-                    " | loop"
-                } else {
-                    ""
-                },
-            ));
+            if self.preview_tab == PreviewTab::Source {
+                // T2291: in Source the pane transport owns the times the
+                // status line reports (the canonical label would show
+                // the paused timeline transport instead).
+                ui.label(format!(
+                    "Source | {:.2}s / {:.2}s",
+                    self.preview.transport.playhead_sec, self.preview.transport.duration_sec,
+                ));
+            } else {
+                ui.label(format!(
+                    "{} | {:.2}s / {:.2}s | rate {:.1}x{}",
+                    if self.transport.playing {
+                        "Playing"
+                    } else {
+                        "Paused"
+                    },
+                    self.transport.playhead_sec,
+                    self.transport.duration_sec,
+                    self.transport.rate,
+                    if self.transport.loop_enabled {
+                        " | loop"
+                    } else {
+                        ""
+                    },
+                ));
+            }
 
             // Text overlay over the fitted picture rect (T3/T6): mirror
             // `PreviewPane::ui` (preview.rs) — its picture area is the
@@ -11923,7 +12283,11 @@ impl NativeEditorApp {
             } else {
                 None
             };
-            if picture_area.width() > 0.0
+            // T2291: text/shape overlays are timed against the canonical
+            // playhead, so they paint in Program only — in Source they
+            // would time against the wrong transport.
+            if self.preview_tab == PreviewTab::Program
+                && picture_area.width() > 0.0
                 && picture_area.height() > 0.0
                 && !self.text_clips.is_empty()
             {
@@ -11938,7 +12302,8 @@ impl NativeEditorApp {
 
             // Shapes overlay (T723): same fitted rect as the text
             // overlay, painted after it.
-            if picture_area.width() > 0.0
+            if self.preview_tab == PreviewTab::Program
+                && picture_area.width() > 0.0
                 && picture_area.height() > 0.0
                 && !self.shape_overlay_clips.is_empty()
             {
@@ -11949,11 +12314,72 @@ impl NativeEditorApp {
                     self.transport.playhead_sec,
                 );
             }
+
+            // T2291 guides (paint-only): rule-of-thirds + centre cross
+            // over the fitted picture, in either tab (both show the same
+            // pane texture). Uses the same reconstructed fitted rect as
+            // the overlays above; falls back to nothing when no texture
+            // has been fitted yet.
+            if self.preview_guides {
+                if let Some(rect) = picture_rect {
+                    if rect.width() > 0.0 && rect.height() > 0.0 {
+                        let painter = ui.painter();
+                        let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(170));
+                        for fraction in [1.0f32 / 3.0, 2.0 / 3.0] {
+                            painter.line_segment(
+                                [
+                                    egui::Pos2::new(
+                                        rect.left() + rect.width() * fraction,
+                                        rect.top(),
+                                    ),
+                                    egui::Pos2::new(
+                                        rect.left() + rect.width() * fraction,
+                                        rect.bottom(),
+                                    ),
+                                ],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::Pos2::new(
+                                        rect.left(),
+                                        rect.top() + rect.height() * fraction,
+                                    ),
+                                    egui::Pos2::new(
+                                        rect.right(),
+                                        rect.top() + rect.height() * fraction,
+                                    ),
+                                ],
+                                stroke,
+                            );
+                        }
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(rect.center().x, rect.top()),
+                                egui::Pos2::new(rect.center().x, rect.bottom()),
+                            ],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(rect.left(), rect.center().y),
+                                egui::Pos2::new(rect.right(), rect.center().y),
+                            ],
+                            stroke,
+                        );
+                    }
+                }
+            }
         });
 
-        if self.preview.transport.playing {
+        // T2291: the pane-to-canonical reconcile is Program-only; in
+        // Source the pane transport stays pane-owned (its bar already
+        // acted on `preview.transport` inside `preview.ui()`).
+        if self.preview_tab == PreviewTab::Program && self.preview.transport.playing {
             self.transport.play();
-        } else if (self.preview.transport.playhead_sec - mirrored_playhead).abs() > 1e-9 {
+        } else if self.preview_tab == PreviewTab::Program
+            && (self.preview.transport.playhead_sec - mirrored_playhead).abs() > 1e-9
+        {
             self.transport
                 .seek_clamped(self.preview.transport.playhead_sec);
             self.transport.pause();
@@ -16392,6 +16818,86 @@ mod tests {
     }
 
     #[test]
+    fn timeline_tool_header_buttons_reflect_and_set_tool_state() {
+        // T2288: the header Select/Blade buttons bind the existing
+        // `app.timeline.tool` state. Headless, so clicks are the pure
+        // `tool_after_tool_button_click` the header assigns from —
+        // assert it lands on exactly the state the keyboard setters
+        // (`tool_after_blade_key` for plain `B`, `tool_after_escape_key`
+        // for plain `Esc`, `timeline.rs` tests) produce.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Select);
+        assert_eq!(timeline::TimelineTool::Select.label(), "Select");
+        assert_eq!(timeline::TimelineTool::Blade.label(), "Blade");
+
+        // Active highlight: exactly one button active, following state.
+        for (tool, select_active, blade_active) in [
+            (timeline::TimelineTool::Select, true, false),
+            (timeline::TimelineTool::Blade, false, true),
+        ] {
+            assert_eq!(
+                tool_button_active(tool, timeline::TimelineTool::Select),
+                select_active,
+                "{tool:?}"
+            );
+            assert_eq!(
+                tool_button_active(tool, timeline::TimelineTool::Blade),
+                blade_active,
+                "{tool:?}"
+            );
+        }
+
+        // Click paths mirror the keys from both starting tools: Blade
+        // click == plain-B toggle, Select click == plain-Esc to Select.
+        for tool in [timeline::TimelineTool::Select, timeline::TimelineTool::Blade] {
+            assert_eq!(
+                tool_after_tool_button_click(tool, timeline::TimelineTool::Blade),
+                timeline::tool_after_blade_key(tool, true, false, false, false),
+                "{tool:?}"
+            );
+            assert_eq!(
+                tool_after_tool_button_click(tool, timeline::TimelineTool::Select),
+                timeline::tool_after_escape_key(tool, true, false, false, false),
+                "{tool:?}"
+            );
+        }
+
+        // As the header applies it to `self.timeline.tool`: Blade click
+        // enters Blade (and a second Blade click toggles back, like
+        // pressing `B` twice); Select click returns to Select.
+        app.timeline.tool = tool_after_tool_button_click(
+            app.timeline.tool,
+            timeline::TimelineTool::Blade,
+        );
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Blade);
+        assert!(tool_button_active(
+            app.timeline.tool,
+            timeline::TimelineTool::Blade
+        ));
+        app.timeline.tool = tool_after_tool_button_click(
+            app.timeline.tool,
+            timeline::TimelineTool::Blade,
+        );
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Select);
+        app.timeline.tool = tool_after_tool_button_click(
+            app.timeline.tool,
+            timeline::TimelineTool::Blade,
+        );
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Blade);
+        app.timeline.tool = tool_after_tool_button_click(
+            app.timeline.tool,
+            timeline::TimelineTool::Select,
+        );
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Select);
+        // Select click while already Select is a no-op.
+        app.timeline.tool = tool_after_tool_button_click(
+            app.timeline.tool,
+            timeline::TimelineTool::Select,
+        );
+        assert_eq!(app.timeline.tool, timeline::TimelineTool::Select);
+    }
+
+    #[test]
     fn add_shape_persists_to_model_immediately() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
@@ -16692,6 +17198,88 @@ mod tests {
         assert!(!lut_should_apply(10, Some(9), Some(11), true));
         assert!(!lut_should_apply(10, Some(10), Some(11), true));
         assert!(!lut_should_apply(10, Some(9), Some(10), true));
+    }
+
+    #[test]
+    fn preview_tab_after_table_and_blank_seed() {
+        // T2291: blank seed is Program (behaviour-neutral construction)
+        // with guides off, and the pure tab resolver honours clicks
+        // unless Source is disabled by the selection.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.preview_tab, PreviewTab::Program);
+        assert_eq!(PreviewTab::default(), PreviewTab::Program);
+        assert!(!app.preview_guides);
+        // No click keeps the current tab.
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, None, true),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, None, false),
+            PreviewTab::Program
+        );
+        // Enabled Source click switches; Program click switches back.
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), true),
+            PreviewTab::Source
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Program), true),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, None, true),
+            PreviewTab::Source
+        );
+        // Disabled Source can never be entered or retained.
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), false),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, None, false),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Source), false),
+            PreviewTab::Program
+        );
+    }
+
+    #[test]
+    fn preview_source_duration_and_stale_tables() {
+        // T2291 duration fallback: probed pool duration wins when
+        // usable, else the mirror clip span, else unknown (0.0).
+        assert_eq!(preview_source_duration_sec(Some(12.5), 4.0), 12.5);
+        assert_eq!(preview_source_duration_sec(None, 4.0), 4.0);
+        assert_eq!(preview_source_duration_sec(Some(f64::NAN), 4.0), 4.0);
+        assert_eq!(preview_source_duration_sec(Some(-1.0), 4.0), 4.0);
+        assert_eq!(preview_source_duration_sec(Some(0.0), 4.0), 4.0);
+        assert_eq!(preview_source_duration_sec(None, 0.0), 0.0);
+        assert_eq!(preview_source_duration_sec(None, f64::INFINITY), 0.0);
+
+        // Stale = missing, or path/dims/duration moved past tolerance.
+        let want = crate::preview::PreviewSource {
+            path: PathBuf::from("clip.mov"),
+            width: 1920,
+            height: 1080,
+            duration_sec: 12.5,
+            frame_rate: 30.0,
+        };
+        assert!(preview_source_stale(None, &want));
+        assert!(!preview_source_stale(Some(&want.clone()), &want));
+        let mut moved = want.clone();
+        moved.path = PathBuf::from("other.mov");
+        assert!(preview_source_stale(Some(&moved), &want));
+        let mut resized = want.clone();
+        resized.width = 640;
+        assert!(preview_source_stale(Some(&resized), &want));
+        let mut retimed = want.clone();
+        retimed.duration_sec = 99.0;
+        assert!(preview_source_stale(Some(&retimed), &want));
+        let mut nudged = want.clone();
+        nudged.duration_sec = 12.5 + 5e-7;
+        assert!(!preview_source_stale(Some(&nudged), &want));
     }
 
     #[test]
