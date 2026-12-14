@@ -4,7 +4,9 @@
 //! [`peaks_from_samples`] / [`peaks_from_stereo`] are pure slice-to-peaks
 //! helpers with clamped, finite-sanitized magnitudes for callers that
 //! already hold decoded samples (see their docs for how empty floor
-//! ranges differ from [`compute_peaks`]).
+//! ranges differ from [`compute_peaks`]). [`overview_columns`] /
+//! [`overview_columns_for_width`] downsample peaks to one min/max
+//! [`OverviewColumn`] per minimap pixel column (see their docs).
 //! [`decode_peaks_for_media`] runs `ffmpeg` on a background thread and
 //! sends the result over an [`std::sync::mpsc`] channel; any failure
 //! (spawn, read, non-zero exit) yields an empty `Vec` instead of an error
@@ -277,6 +279,135 @@ pub fn peaks_from_stereo(left: &[f32], right: &[f32], buckets: usize) -> Vec<f32
                 .max(channel_bucket_peak(right, bucket, buckets))
         })
         .collect()
+}
+
+/// Maximum number of columns [`overview_columns_for_width`] will
+/// produce (4096): a width-derived column count is capped here so a
+/// huge (but finite) pixel width cannot force an unbounded allocation
+/// for the minimap. [`overview_columns`] itself takes an explicit
+/// column count and is not capped.
+pub const MAX_OVERVIEW_COLUMNS: usize = 4096;
+
+/// One minimap/overview column: the smallest and largest sanitized
+/// peak magnitudes in that column's range of the peaks slice (see
+/// [`overview_columns`] for the partition and sanitizing rules).
+/// Columns produced by those functions always satisfy
+/// `0.0 <= min <= max <= 1.0`; this is a plain data struct, so a
+/// hand-constructed value is not validated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewColumn {
+    /// Smallest sanitized peak magnitude in the column's range.
+    pub min: f32,
+    /// Largest sanitized peak magnitude in the column's range.
+    pub max: f32,
+}
+
+/// Sanitized overview value of one peak: the file's
+/// `finite_sample_abs` convention (non-finite peaks — `NaN`, `±inf`
+/// — count as `0.0`, never saturating to `1.0`) clamped to
+/// `0.0..=1.0` via `clamp01`, exactly as in `channel_bucket_peak`.
+/// Peaks are unsigned magnitudes in `0.0..=1.0`, so the absolute value
+/// is the identity on well-formed input and only defensively folds
+/// any stray signed entry to its magnitude.
+fn overview_value(peak: f32) -> f32 {
+    clamp01(finite_sample_abs(peak))
+}
+
+/// Overview column for one column of the same floor partition
+/// [`peaks_from_samples`] uses: column `column` covers
+/// `[column * n / columns, (column + 1) * n / columns)` in integer
+/// math, where `n = peaks.len()` (u128 intermediates, as in
+/// `channel_bucket_peak`). An empty range (possible when
+/// `columns > n`) falls back to the single peak at
+/// `min(start, n - 1)`, so `min == max` is that peak's sanitized
+/// value. An empty `peaks`, or `columns == 0`, yields a zero column.
+fn overview_column_at(peaks: &[f32], column: usize, columns: usize) -> OverviewColumn {
+    if peaks.is_empty() || columns == 0 {
+        return OverviewColumn {
+            min: 0.0,
+            max: 0.0,
+        };
+    }
+    let total = peaks.len() as u128;
+    let columns = columns as u128;
+    let start = (column as u128 * total / columns) as usize;
+    let end = ((column as u128 + 1) * total / columns) as usize;
+    if start >= end {
+        let value = overview_value(peaks[start.min(peaks.len() - 1)]);
+        return OverviewColumn {
+            min: value,
+            max: value,
+        };
+    }
+    let mut min = overview_value(peaks[start]);
+    let mut max = min;
+    for &peak in &peaks[start + 1..end] {
+        let value = overview_value(peak);
+        min = min.min(value);
+        max = max.max(value);
+    }
+    OverviewColumn { min, max }
+}
+
+/// Pure minimap/overview data: splits `peaks` into `columns`
+/// contiguous floor-partition ranges — column `i` covers
+/// `[i * n / columns, (i + 1) * n / columns)` in integer math, where
+/// `n = peaks.len()`, the same partitioning as [`peaks_from_samples`]
+/// — and returns one [`OverviewColumn`] per column carrying the
+/// minimum and maximum sanitized peak in its range, so a renderer can
+/// draw each pixel column as a vertical span from `min` to `max`
+/// (a spike inside a column shows up as `min < max` even when it
+/// would be lost averaging or sampling a single peak).
+///
+/// The result always has exactly `columns` entries: `columns == 0`
+/// yields an empty vec, and empty `peaks` yields `vec!` of
+/// `columns` zero columns (`min == max == 0.0`). Each peak is
+/// sanitized as in `channel_bucket_peak` (see `overview_value`):
+/// non-finite peaks count as `0.0` — so a non-finite entry in a range
+/// pulls that column's `min` to `0.0` rather than being skipped —
+/// and finite magnitudes are clamped to `0.0..=1.0`, so every
+/// returned column satisfies `0.0 <= min <= max <= 1.0`.
+///
+/// When `columns > peaks.len()`, some floor ranges are empty; an
+/// empty range yields `min == max ==` the sanitized value of the
+/// single peak at `min(start, n - 1)`, the same fallback sample
+/// [`peaks_from_samples`] uses (rather than `0.0`).
+pub fn overview_columns(peaks: &[f32], columns: usize) -> Vec<OverviewColumn> {
+    if columns == 0 {
+        return Vec::new();
+    }
+    if peaks.is_empty() {
+        return vec![
+            OverviewColumn {
+                min: 0.0,
+                max: 0.0
+            };
+            columns
+        ];
+    }
+    (0..columns)
+        .map(|column| overview_column_at(peaks, column, columns))
+        .collect()
+}
+
+/// [`overview_columns`] sized to a pixel width: the column count is
+/// `ceil(width_px.max(0.0)) as usize`, capped at
+/// [`MAX_OVERVIEW_COLUMNS`] (4096), so fractional widths round up to
+/// a whole pixel column and any finite width — however large —
+/// yields at most 4096 columns. A non-finite width (`NaN`, `±inf`)
+/// yields an empty vec (never the cap), and a finite negative or
+/// zero width yields zero columns, hence also an empty vec; every
+/// finite width otherwise delegates to [`overview_columns`] with the
+/// computed count (including empty `peaks` -> zero columns).
+pub fn overview_columns_for_width(peaks: &[f32], width_px: f32) -> Vec<OverviewColumn> {
+    if !width_px.is_finite() {
+        return Vec::new();
+    }
+    // Float-to-int conversion saturates, so a huge finite width
+    // becomes `usize::MAX` here and is then brought down by the cap.
+    let columns = width_px.max(0.0).ceil() as usize;
+    let columns = columns.min(MAX_OVERVIEW_COLUMNS);
+    overview_columns(peaks, columns)
 }
 
 /// Current on-disk version of a [`PeaksCache`] sidecar. Bump when the
@@ -1232,6 +1363,210 @@ mod tests {
         // A missing channel contributes 0.0 to every bucket.
         assert_eq!(peaks_from_stereo(&left, &[], 2), vec![0.5, 0.75]);
         assert_eq!(peaks_from_stereo(&[], &right, 2), vec![0.125, 0.875]);
+    }
+
+    fn overview_col(min: f32, max: f32) -> OverviewColumn {
+        OverviewColumn { min, max }
+    }
+
+    #[test]
+    fn overview_columns_partitions_ranges_and_spike_column_has_min_lt_max() {
+        // 8 peaks into 4 columns of 2: min/max are per-range extremes.
+        assert_eq!(
+            overview_columns(&[0.1, 0.5, 0.2, 0.25, 0.75, 0.1, 0.0, 0.3], 4),
+            vec![
+                overview_col(0.1, 0.5),
+                overview_col(0.2, 0.25),
+                overview_col(0.1, 0.75),
+                overview_col(0.0, 0.3),
+            ]
+        );
+        // Uneven floor partition: n=10 into 4 columns gives ranges
+        // [0,2) [2,5) [5,7) [7,10).
+        let peaks = [0.0, 0.125, 0.25, 0.375, 0.5, 0.0625, 0.75, 0.875, 0.1875, 0.625];
+        assert_eq!(
+            overview_columns(&peaks, 4),
+            vec![
+                overview_col(0.0, 0.125),
+                overview_col(0.25, 0.5),
+                overview_col(0.0625, 0.75),
+                overview_col(0.1875, 0.875),
+            ]
+        );
+        // A lone spike in otherwise silent peaks: its column spans
+        // min < max and every other column stays at zero.
+        let spike = overview_columns(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 4);
+        assert_eq!(
+            spike,
+            vec![
+                overview_col(0.0, 0.0),
+                overview_col(0.0, 1.0),
+                overview_col(0.0, 0.0),
+                overview_col(0.0, 0.0),
+            ]
+        );
+        assert!(spike[1].min < spike[1].max);
+    }
+
+    #[test]
+    fn overview_columns_constant_single_column_and_empty_peaks() {
+        // Constant peaks: every column is min == max == the constant.
+        assert_eq!(
+            overview_columns(&[0.5; 8], 4),
+            vec![overview_col(0.5, 0.5); 4]
+        );
+        // One column over everything is the global min/max.
+        assert_eq!(
+            overview_columns(&[0.125, 0.875, 0.5], 1),
+            vec![overview_col(0.125, 0.875)]
+        );
+        // Zero columns is always empty, even for empty peaks.
+        assert!(overview_columns(&[0.5, 0.25], 0).is_empty());
+        assert!(overview_columns(&[], 0).is_empty());
+        // Empty peaks: one zero column per requested column.
+        assert_eq!(
+            overview_columns(&[], 4),
+            vec![overview_col(0.0, 0.0); 4]
+        );
+    }
+
+    #[test]
+    fn overview_columns_empty_ranges_fall_back_to_single_sample() {
+        // n=2, c=4: ranges [0,0) [0,1) [1,1) [1,2); the empty ranges
+        // fall back to the peak at min(start, n - 1), so min == max.
+        assert_eq!(
+            overview_columns(&[0.5, 0.25], 4),
+            vec![
+                overview_col(0.5, 0.5),
+                overview_col(0.5, 0.5),
+                overview_col(0.25, 0.25),
+                overview_col(0.25, 0.25),
+            ]
+        );
+        // n=3, c=5: ranges [0,0) [0,1) [1,1) [1,2) [2,3).
+        assert_eq!(
+            overview_columns(&[0.5, 0.25, 0.75], 5),
+            vec![
+                overview_col(0.5, 0.5),
+                overview_col(0.5, 0.5),
+                overview_col(0.25, 0.25),
+                overview_col(0.25, 0.25),
+                overview_col(0.75, 0.75),
+            ]
+        );
+        // n=1: every column resolves to the only peak.
+        assert_eq!(
+            overview_columns(&[0.375], 3),
+            vec![overview_col(0.375, 0.375); 3]
+        );
+    }
+
+    #[test]
+    fn overview_columns_sanitizes_values_and_clamps_magnitudes() {
+        // One peak per column: non-finite counts as 0.0 (including
+        // +inf, which clamp01 alone would saturate to 1.0), finite
+        // magnitudes clamp to 1.0, and a stray signed peak folds to
+        // its magnitude via finite_sample_abs.
+        assert_eq!(
+            overview_columns(
+                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0, -0.5, 0.25],
+                6
+            ),
+            vec![
+                overview_col(0.0, 0.0),
+                overview_col(0.0, 0.0),
+                overview_col(0.0, 0.0),
+                overview_col(1.0, 1.0),
+                overview_col(0.5, 0.5),
+                overview_col(0.25, 0.25),
+            ]
+        );
+        // A non-finite entry inside a multi-peak range counts as 0.0,
+        // so it pulls the column's min to 0.0 rather than being
+        // skipped; the max still sees the real peaks.
+        assert_eq!(
+            overview_columns(&[f32::NAN, 0.5, f32::INFINITY, 0.25], 1),
+            vec![overview_col(0.0, 0.5)]
+        );
+        // The empty-range fallback sample is sanitized the same way:
+        // n=2, c=4 over [inf, 0.5] -> fallback-inf, range-inf,
+        // fallback, range.
+        assert_eq!(
+            overview_columns(&[f32::INFINITY, 0.5], 4),
+            vec![
+                overview_col(0.0, 0.0),
+                overview_col(0.0, 0.0),
+                overview_col(0.5, 0.5),
+                overview_col(0.5, 0.5),
+            ]
+        );
+        // Invariant over mixed unsorted input: 0.0 <= min <= max <= 1.0.
+        for column in overview_columns(&[f32::NAN, 2.0, -0.25, 0.75], 3) {
+            assert!(
+                column.min >= 0.0 && column.min <= column.max && column.max <= 1.0,
+                "column out of invariant range: {column:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_columns_for_width_ceils_width_and_rejects_non_finite() {
+        let peaks = [0.125, 0.875, 0.5, 0.25];
+        // Zero and negative finite widths ask for zero columns.
+        assert!(overview_columns_for_width(&peaks, 0.0).is_empty());
+        assert!(overview_columns_for_width(&peaks, -3.5).is_empty());
+        // Fractional widths ceil up to a whole pixel column.
+        assert_eq!(
+            overview_columns_for_width(&peaks, 0.01),
+            overview_columns(&peaks, 1)
+        );
+        assert_eq!(
+            overview_columns_for_width(&peaks, 1.5),
+            overview_columns(&peaks, 2)
+        );
+        assert_eq!(
+            overview_columns_for_width(&peaks, 4.0),
+            overview_columns(&peaks, 4)
+        );
+        assert_eq!(
+            overview_columns_for_width(&peaks, 4.01),
+            vec![
+                overview_col(0.125, 0.125),
+                overview_col(0.125, 0.125),
+                overview_col(0.875, 0.875),
+                overview_col(0.5, 0.5),
+                overview_col(0.25, 0.25),
+            ]
+        );
+        // Non-finite widths are empty, never the 4096 cap.
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                overview_columns_for_width(&peaks, width).is_empty(),
+                "width={width} must yield no columns"
+            );
+        }
+        // Finite widths delegate for empty peaks too: zero columns.
+        assert_eq!(
+            overview_columns_for_width(&[], 3.0),
+            vec![overview_col(0.0, 0.0); 3]
+        );
+        assert!(overview_columns_for_width(&[], f32::NAN).is_empty());
+    }
+
+    #[test]
+    fn overview_columns_for_width_caps_columns_at_4096() {
+        assert_eq!(MAX_OVERVIEW_COLUMNS, 4096);
+        let peaks = [0.25, 0.75];
+        assert_eq!(overview_columns_for_width(&peaks, 4096.0).len(), 4096);
+        // 4095.1 ceils to exactly the cap.
+        assert_eq!(overview_columns_for_width(&peaks, 4095.1).len(), 4096);
+        // Anything wider is capped, not rounded up past it.
+        assert_eq!(overview_columns_for_width(&peaks, 4096.1).len(), 4096);
+        assert_eq!(overview_columns_for_width(&peaks, 100_000.0).len(), 4096);
+        // The largest finite width saturates the cast, then caps.
+        assert_eq!(overview_columns_for_width(&peaks, f32::MAX).len(), 4096);
+        // ...while just under the cap is not truncated.
+        assert_eq!(overview_columns_for_width(&peaks, 4000.0).len(), 4000);
     }
 
     #[test]

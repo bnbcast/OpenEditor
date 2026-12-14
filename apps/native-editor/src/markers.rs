@@ -1173,6 +1173,29 @@ mod tests {
         }
     }
 
+    /// A second model marker with distinct id/comment/extra, so tests
+    /// can tell whether unmapped fields travel with the id.
+    fn second_model_marker() -> model::Marker {
+        let mut marker = model_marker();
+        marker.id = "m-2".to_string();
+        marker.time = 20.0;
+        marker.label = "Second".to_string();
+        marker.comment = Some("second comment".to_string());
+        marker.extra.insert(
+            "reviewNote".to_string(),
+            serde_json::Value::String("second keep".to_string()),
+        );
+        marker
+    }
+
+    fn project_with_markers(markers: Vec<model::Marker>) -> model::Project {
+        let mut file = crate::project_io::default_project_file(
+            crate::welcome::NewProjectSpec::horizontal(),
+        );
+        file.project.timeline.markers = markers;
+        file.project
+    }
+
     // -- conversion round trips --------------------------------------------
 
     #[test]
@@ -1211,7 +1234,7 @@ mod tests {
         // the view id ("" only for id-less views).
         assert_eq!(MarkerView::from(model.clone()), view);
         assert_eq!(view.to_model().id, "m-9");
-        assert_eq!(view(4.0, "Middle", "#22c55e").to_model().id, "");
+        assert_eq!(MarkerView::new(4.0, "Middle", "#22c55e").to_model().id, "");
         assert_eq!(model::Marker::from(view.clone()).id, "m-9");
         assert_eq!(MarkerView::from_model(&model::Marker::from(&view)), view);
     }
@@ -1249,6 +1272,272 @@ mod tests {
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].label, "Late", "slice order, not sorted");
         assert_eq!(views[1].time_sec, 2.5);
+    }
+
+    // -- project snapshot / apply (MARKERS-APPLY-DESIGN §5 core subset)------
+
+    #[test]
+    fn snapshot_from_project_preserves_model_order_and_ids() {
+        let project = project_with_markers(vec![second_model_marker(), model_marker()]);
+        let snapshot = markers_snapshot_from_project(&project);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "m-2", "model order, not sorted");
+        assert_eq!(snapshot[0].time_sec, 20.0);
+        assert_eq!(snapshot[1].id, "m-1");
+        assert_eq!(snapshot[1].time_sec, 2.5);
+        let empty = project_with_markers(Vec::new());
+        assert!(markers_snapshot_from_project(&empty).is_empty());
+    }
+
+    #[test]
+    fn apply_snapshot_roundtrip_is_identity_and_preserves_unmapped_fields() {
+        let original_markers = vec![model_marker(), second_model_marker()];
+        let mut project = project_with_markers(original_markers.clone());
+        let before = project.clone();
+        let snapshot = markers_snapshot_from_project(&project);
+        apply_markers_to_project(&mut project, &snapshot);
+        assert_eq!(project.timeline.markers, original_markers);
+        // Whole-project equality also pins "touches only timeline.markers".
+        assert_eq!(project, before);
+        let first = &project.timeline.markers[0];
+        assert_eq!(first.duration, Some(1.25));
+        assert_eq!(first.comment.as_deref(), Some("check audio"));
+        assert_eq!(first.kind.as_deref(), Some("chapter"));
+        assert_eq!(first.author.as_deref(), Some("Ada"));
+        assert_eq!(first.status.as_deref(), Some("open"));
+        assert!(first.replies.is_some());
+        assert_eq!(first.created_at, Some(123));
+        assert_eq!(
+            first.extra.get("reviewNote").cloned(),
+            Some(serde_json::Value::String("keep me".to_string()))
+        );
+    }
+
+    #[test]
+    fn apply_edited_view_overwrites_only_time_label_color() {
+        let original = model_marker();
+        let mut project = project_with_markers(vec![original.clone()]);
+        let mut views = markers_snapshot_from_project(&project);
+        views[0].time_sec = 9.0;
+        views[0].label = "Edited".to_string();
+        views[0].color = "#facc15".to_string();
+        apply_markers_to_project(&mut project, &views);
+        let edited = &project.timeline.markers[0];
+        assert_eq!(
+            (edited.time, edited.label.as_str(), edited.color.as_str()),
+            (9.0, "Edited", "#facc15")
+        );
+        assert_eq!(edited.id, original.id);
+        assert_eq!(edited.duration, original.duration);
+        assert_eq!(edited.comment, original.comment);
+        assert_eq!(edited.kind, original.kind);
+        assert_eq!(edited.author, original.author);
+        assert_eq!(edited.status, original.status);
+        assert_eq!(edited.replies, original.replies);
+        assert_eq!(edited.created_at, original.created_at);
+        assert_eq!(edited.extra, original.extra);
+    }
+
+    #[test]
+    fn apply_matches_by_id_not_index_when_reordered() {
+        let first = model_marker();
+        let second = second_model_marker();
+        let mut project = project_with_markers(vec![first.clone(), second.clone()]);
+        let mut views = markers_snapshot_from_project(&project);
+        views.reverse();
+        views[0].label = "Second-edited".to_string(); // m-2, now first
+        apply_markers_to_project(&mut project, &views);
+        assert_eq!(project.timeline.markers.len(), 2);
+        assert_eq!(project.timeline.markers[0].id, "m-2");
+        assert_eq!(project.timeline.markers[0].label, "Second-edited");
+        assert_eq!(project.timeline.markers[0].comment, second.comment);
+        assert_eq!(project.timeline.markers[0].extra, second.extra);
+        assert_eq!(project.timeline.markers[1].id, "m-1");
+        assert_eq!(project.timeline.markers[1].label, "Intro");
+        assert_eq!(project.timeline.markers[1].comment, first.comment);
+        assert_eq!(project.timeline.markers[1].extra, first.extra);
+    }
+
+    #[test]
+    fn apply_new_empty_and_unknown_id_views_mint_fresh_unique_ids() {
+        let mut project = project_with_markers(Vec::new());
+        let views = vec![
+            view(1.0, "A", "#111111"),
+            MarkerView::new_with_id("ghost", 2.0, "B", "#222222"),
+            view(3.0, "C", "#333333"),
+        ];
+        apply_markers_to_project(&mut project, &views);
+        let markers = &project.timeline.markers;
+        assert_eq!(markers.len(), 3);
+        for marker in markers.iter() {
+            assert!(!marker.id.is_empty(), "minted id is non-empty");
+            assert!(
+                marker.id.starts_with("marker-"),
+                "minted id has marker- prefix: {}",
+                marker.id
+            );
+            assert_ne!(marker.id, "ghost", "supplied unknown id not preserved");
+            assert_eq!(marker.duration, None);
+            assert_eq!(marker.comment, None);
+            assert_eq!(marker.kind, None);
+            assert_eq!(marker.author, None);
+            assert_eq!(marker.status, None);
+            assert_eq!(marker.replies, None);
+            assert_eq!(marker.created_at, None);
+            assert!(marker.extra.is_empty());
+        }
+        assert_ne!(markers[0].id, markers[1].id);
+        assert_ne!(markers[0].id, markers[2].id);
+        assert_ne!(markers[1].id, markers[2].id);
+        // Second pass via snapshot keeps minted ids stable (no re-mint).
+        let minted = project.timeline.markers.clone();
+        let snapshot = markers_snapshot_from_project(&project);
+        apply_markers_to_project(&mut project, &snapshot);
+        assert_eq!(project.timeline.markers, minted);
+    }
+
+    #[test]
+    fn apply_deletion_removes_absent_markers_and_empty_clears() {
+        let mut project = project_with_markers(vec![model_marker(), second_model_marker()]);
+        let snapshot = markers_snapshot_from_project(&project);
+        let kept = vec![snapshot[0].clone()]; // m-1 only; m-2 deleted
+        apply_markers_to_project(&mut project, &kept);
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].id, "m-1");
+        apply_markers_to_project(&mut project, &[]);
+        assert!(project.timeline.markers.is_empty());
+    }
+
+    #[test]
+    fn apply_ordering_is_panel_order_not_sorted() {
+        let mut project = project_with_markers(Vec::new());
+        let views = vec![
+            view(9.0, "nine", "#111111"),
+            view(1.0, "one", "#222222"),
+            view(5.0, "five", "#333333"),
+        ];
+        apply_markers_to_project(&mut project, &views);
+        let times: Vec<f64> = project.timeline.markers.iter().map(|m| m.time).collect();
+        assert_eq!(times, vec![9.0, 1.0, 5.0], "apply never sorts");
+        let labels: Vec<&str> = project
+            .timeline
+            .markers
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect();
+        assert_eq!(labels, ["nine", "one", "five"]);
+    }
+
+    #[test]
+    fn apply_duplicate_model_ids_first_wins() {
+        let first = model_marker();
+        let mut dup = model_marker();
+        dup.label = "Duplicate".to_string();
+        dup.comment = Some("dup comment".to_string());
+        dup.extra.insert(
+            "reviewNote".to_string(),
+            serde_json::Value::String("dup keep".to_string()),
+        );
+        let mut project = project_with_markers(vec![first.clone(), dup]);
+        let views = vec![MarkerView::new_with_id("m-1", 2.5, "Edited", "#ef4444")];
+        apply_markers_to_project(&mut project, &views);
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].label, "Edited");
+        assert_eq!(project.timeline.markers[0].comment, first.comment);
+        assert_eq!(project.timeline.markers[0].extra, first.extra);
+    }
+
+    #[test]
+    fn apply_duplicate_view_ids_first_wins_unmatched_duplicates_mint() {
+        let mut project = project_with_markers(vec![model_marker()]);
+        let views = vec![
+            MarkerView::new_with_id("m-1", 2.5, "First", "#111111"),
+            MarkerView::new_with_id("m-1", 3.5, "Second", "#222222"),
+            MarkerView::new_with_id("ghost", 4.5, "G1", "#333333"),
+            MarkerView::new_with_id("ghost", 5.5, "G2", "#444444"),
+        ];
+        apply_markers_to_project(&mut project, &views);
+        let markers = &project.timeline.markers;
+        assert_eq!(markers.len(), 3);
+        assert_eq!(markers[0].id, "m-1");
+        assert_eq!(markers[0].label, "First", "first matched view wins");
+        assert_eq!(markers[1].label, "G1");
+        assert_eq!(markers[2].label, "G2");
+        assert_ne!(markers[1].id, "ghost");
+        assert_ne!(markers[2].id, "ghost");
+        assert_ne!(
+            markers[1].id, markers[2].id,
+            "duplicate unmatched ids each mint a distinct id"
+        );
+        assert!(markers[1].id.starts_with("marker-"));
+        assert!(markers[2].id.starts_with("marker-"));
+    }
+
+    #[test]
+    fn apply_invalid_times_skipped_minus_zero_normalized_and_consume_nothing() {
+        let first = model_marker();
+        let second = second_model_marker();
+        let mut project = project_with_markers(vec![first.clone(), second]);
+        let views = vec![
+            // Invalid m-1 views: skipped, consume nothing...
+            MarkerView::new_with_id("m-1", f64::NAN, "Bad", "#000000"),
+            MarkerView::new_with_id("m-1", f64::INFINITY, "Bad2", "#000000"),
+            // ...so this later valid m-1 view still matches.
+            MarkerView::new_with_id("m-1", 7.0, "Good", "#111111"),
+            // Invalid for m-2: no valid view consumes it, so it is dropped.
+            MarkerView::new_with_id("m-2", -1.0, "BadSecond", "#000000"),
+            view(f64::NEG_INFINITY, "BadNew", "#000000"),
+            view(-0.0, "Zero", "#222222"),
+        ];
+        apply_markers_to_project(&mut project, &views);
+        let markers = &project.timeline.markers;
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].id, "m-1");
+        assert_eq!(markers[0].label, "Good");
+        assert_eq!(markers[0].time, 7.0);
+        assert_eq!(markers[0].comment, first.comment);
+        assert_eq!(markers[0].extra, first.extra);
+        assert_eq!(markers[1].label, "Zero");
+        assert_eq!(markers[1].time, 0.0);
+        assert!(!markers[1].time.is_sign_negative(), "-0.0 normalized to +0.0");
+        assert!(markers[1].id.starts_with("marker-"));
+        assert!(markers.iter().all(|m| m.id != "m-2"));
+    }
+
+    #[test]
+    fn apply_legacy_empty_id_model_marker_is_not_matched() {
+        let mut legacy = model_marker();
+        legacy.id = String::new();
+        let mut project = project_with_markers(vec![legacy]);
+        apply_markers_to_project(&mut project, &[view(1.0, "New", "#111111")]);
+        let markers = &project.timeline.markers;
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0].id.starts_with("marker-"));
+        assert!(markers[0].extra.is_empty(), "legacy extras not inherited");
+        assert_eq!(markers[0].comment, None);
+    }
+
+    #[test]
+    fn marker_view_id_serde_defaults_for_legacy_json() {
+        let parsed: MarkerView =
+            serde_json::from_str(r##"{"time_sec":1.0,"label":"a","color":"#111111"}"##)
+                .expect("legacy MarkerView JSON parses");
+        assert_eq!(parsed.id, "");
+        assert_eq!(parsed, view(1.0, "a", "#111111"));
+    }
+
+    #[test]
+    fn panel_add_then_apply_mints_delete_then_apply_removes() {
+        let mut project = project_with_markers(Vec::new());
+        let mut state = MarkersPanelState::default();
+        state.add_marker_at_playhead(2.0, 60.0);
+        apply_markers_to_project(&mut project, &state.markers);
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].label, "Marker 1");
+        assert!(project.timeline.markers[0].id.starts_with("marker-"));
+        assert!(state.delete_selected().is_some());
+        apply_markers_to_project(&mut project, &state.markers);
+        assert!(project.timeline.markers.is_empty());
     }
 
     // -- sorting -------------------------------------------------------------

@@ -1136,7 +1136,7 @@ struct WebSocketInner {
 /// Real blocking [`CollabTransport`] over a websocket (T922 P1,
 /// design §9/§12): one dedicated worker thread owns the tungstenite
 /// socket exclusively (blocking `tungstenite::connect` in the
-/// worker, `hello` first, then the pure wire layer above); the
+/// worker, `hello` first, then the pure wire layer below); the
 /// caller thread talks only through mpsc channels and an atomic
 /// live flag, so no network IO ever blocks the UI. Phase 1 is
 /// `ws://` only and single-attempt: no TLS features are enabled
@@ -1244,9 +1244,10 @@ impl Default for WebSocketTransport {
 
 impl fmt::Debug for WebSocketTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = self.inner.as_ref().map(|inner| inner.url.as_str());
         f.debug_struct("WebSocketTransport")
             .field("attempted_url", &self.attempted_url)
-            .field("url", &self.inner.as_ref().map(|inner| inner.url.as_str()))
+            .field("url", &url)
             .field("connected", &self.is_connected())
             .field("identity", &self.identity)
             .finish()

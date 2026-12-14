@@ -115,6 +115,17 @@
 //! let mut frame = preview_rgba.clone();
 //! lut.apply(&mut frame);
 //! ```
+//!
+//! Combined grade pipeline (T1337): [`apply_color_grade`] is the
+//! single preview/export entry point composing white balance and an
+//! optional 3D LUT in WB-first order (LUTs are authored post-WB — see
+//! that function), [`grade_is_identity`] reports its exact no-op case
+//! (sanitized 6500 K / tint 0 with no LUT or an identity LUT), and
+//! [`Lut3d::is_identity`] detects an identity lattice. Wiring example:
+//!
+//! ```ignore
+//! color::apply_color_grade(&mut frame, 3200.0, 0.0, Some(&lut));
+//! ```
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
@@ -1680,6 +1691,31 @@ impl Lut3d {
         Self { size, data }
     }
 
+    /// Whether this lattice is exactly the pass-through identity
+    /// lattice of its own side length: the data byte-for-byte equals
+    /// `Lut3d::identity(size).data` for this value's `size`.
+    ///
+    /// Cost is O(`size^3`) lattice entries (`3 * size^3` bytes), plus
+    /// the reference lattice `identity(size)` allocates — acceptable
+    /// for a panel/preview identity check (worst case size 64), but
+    /// callers checking every frame should cache the result for a
+    /// given LUT instead of re-running it per frame.
+    ///
+    /// A malformed hand-built value — `size` outside `2..=64`, or
+    /// `data.len() != size^3 * 3` (checked) — is never identity and
+    /// returns `false` rather than panicking: the range/length
+    /// validation runs before [`Lut3d::identity`] is consulted, since
+    /// that constructor panics on an out-of-range size.
+    pub fn is_identity(&self) -> bool {
+        if !(LUT3D_MIN_SIZE..=LUT3D_MAX_SIZE).contains(&self.size) {
+            return false;
+        }
+        if lut3d_expected_len(self.size) != Some(self.data.len()) {
+            return false;
+        }
+        self.data == Lut3d::identity(self.size).data
+    }
+
     /// The lattice entry at `(r, g, b)` as floats (missing bytes of a
     /// hand-built malformed lattice read as `0`; see [`Lut3d::sample`]
     /// for the malformed-value fallback that keeps this unreachable
@@ -1893,6 +1929,93 @@ impl Lut3d {
             ));
         }
         Self::new(size, data)
+    }
+}
+
+// --- combined color-grade pipeline (T1337) ---------------------------------
+
+/// The single combined white-balance + LUT grade pipeline for packed
+/// RGBA bytes in place (stride 4, byte order R, G, B, A), shared by
+/// the preview and export paths so the two cannot drift apart:
+/// integrators must run this function (not an ad-hoc composition of
+/// their own) on both paths to keep preview/export parity.
+///
+/// Order (the pipeline convention): **white balance first, then the
+/// LUT**:
+///
+/// 1. [`apply_white_balance`] with (`kelvin`, `tint`), then
+/// 2. [`Lut3d::apply`] with `lut`, when `lut` is `Some`.
+///
+/// LUTs are authored **post-WB** under this convention: a LUT's input
+/// is assumed to be already white-balanced, so it is sampled on the
+/// WB output, never on the original pixels. Reversing the order
+/// gives different bytes in general and is not equivalent.
+///
+/// `lut == None` applies the white balance only. Alpha is untouched
+/// by both stages, a trailing incomplete pixel (a final 1–3 bytes)
+/// is left untouched, and an empty slice is a no-op.
+///
+/// Exact-identity shortcut: when [`grade_is_identity`] holds —
+/// sanitized `kelvin == 6500` ([`WHITE_BALANCE_DEFAULT_KELVIN`]),
+/// sanitized `tint == 0.0`, and `lut` is `None` or an identity LUT
+/// ([`Lut3d::is_identity`]) — this function returns without touching
+/// any byte. That is an exact identity by pipeline convention: it
+/// deliberately differs from standalone [`apply_white_balance`] at
+/// the same nominal parameters, which is only identity-*ish* because
+/// the Tanner Helland gains at 6500 K are ≈ `(1.004, 1.0, 0.984)`,
+/// not exactly `(1, 1, 1)` (a `128` grey becomes `(128, 128, 126)`
+/// there; see [`kelvin_to_rgb_gains`]). Outside that nominal case
+/// the function is exactly the sequential composition above: WB,
+/// then LUT. A malformed `lut` (see [`Lut3d::sample`]) never takes
+/// the shortcut; its `apply` samples as identity, so the net effect
+/// is WB-only, but no identity is claimed for it.
+///
+/// Non-finite and out-of-range `kelvin`/`tint` sanitize exactly as in
+/// [`kelvin_to_rgb_gains`] (and in [`grade_is_identity`], which this
+/// function consults first).
+pub fn apply_color_grade(rgba: &mut [u8], kelvin: f64, tint: f32, lut: Option<&Lut3d>) {
+    if grade_is_identity(kelvin, tint, lut) {
+        return;
+    }
+    apply_white_balance(rgba, kelvin, tint);
+    if let Some(lut) = lut {
+        lut.apply(rgba);
+    }
+}
+
+/// Whether [`apply_color_grade`] with these parameters is guaranteed
+/// to be an exact no-op (leave every byte untouched):
+/// `sanitize_white_balance_kelvin(kelvin) == 6500` (i.e.
+/// [`WHITE_BALANCE_DEFAULT_KELVIN`]) **and**
+/// `sanitize_white_balance_tint(tint) == 0.0` **and** the LUT is
+/// absent (`None`) or an identity lattice ([`Lut3d::is_identity`]).
+///
+/// "Sanitized" matters: non-finite `kelvin` falls back to 6500 K and
+/// non-finite `tint` to `0.0`, so e.g. `(NaN, NaN, None)` is identity;
+/// finite inputs clamp (`1000..=40000` K / `-1.0..=1.0`) and only an
+/// exact sanitized `6500` / `0.0` counts — a clamped `1000 K` is not.
+/// A malformed LUT is not identity ([`Lut3d::is_identity`] is `false`
+/// for it), so it never makes a grade identity here.
+///
+/// This is the pipeline's nominal-neutral definition, and it is
+/// truthful for [`apply_color_grade`] because that function
+/// short-circuits on it (see there for how standalone
+/// [`apply_white_balance`] at 6500 K / tint `0.0` differs by a
+/// rounding-level tint). The identity-LUT check is O(`size^3`) (see
+/// [`Lut3d::is_identity`]) and is only reached when the sanitized
+/// white balance is already nominal-neutral.
+pub fn grade_is_identity(kelvin: f64, tint: f32, lut: Option<&Lut3d>) -> bool {
+    // Early returns keep the O(size^3) LUT check unreachable unless
+    // the sanitized white balance is already nominal-neutral.
+    if sanitize_white_balance_kelvin(kelvin) != WHITE_BALANCE_DEFAULT_KELVIN {
+        return false;
+    }
+    if sanitize_white_balance_tint(tint) != 0.0 {
+        return false;
+    }
+    match lut {
+        None => true,
+        Some(lut) => lut.is_identity(),
     }
 }
 
@@ -3100,5 +3223,200 @@ DOMAIN_MAX 1.0 1.0 1.0
         assert!(err.contains("LUT_3D_SIZE 65"), "{err}");
         let err = Lut3d::from_cube_text("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n").unwrap_err();
         assert!(err.contains("duplicate"), "{err}");
+    }
+
+    // --- combined color-grade pipeline (T1337) -----------------------------
+
+    #[test]
+    fn lut3d_is_identity_true_only_for_the_exact_identity_lattice() {
+        for size in [2_usize, 3, 16] {
+            assert!(Lut3d::identity(size).is_identity(), "identity({size})");
+        }
+        // A hand-built clone of the identity data is identity too.
+        let cloned = Lut3d::new(2, Lut3d::identity(2).data.clone()).expect("identity data");
+        assert!(cloned.is_identity());
+
+        // One flipped byte at either end breaks identity.
+        let mut first_flipped = Lut3d::identity(2);
+        first_flipped.data[0] = 1;
+        assert!(!first_flipped.is_identity());
+        let mut last_flipped = Lut3d::identity(2);
+        let last = last_flipped.data.len() - 1;
+        last_flipped.data[last] = 254;
+        assert!(!last_flipped.is_identity());
+    }
+
+    #[test]
+    fn lut3d_is_identity_false_for_non_identity_and_malformed() {
+        assert!(!lut3d_pink().is_identity());
+        assert!(!Lut3d::new(2, vec![0_u8; 24]).expect("valid size").is_identity());
+
+        // Malformed hand-built values are false, never a panic from
+        // `Lut3d::identity(size)` on an out-of-range size.
+        for malformed in [
+            Lut3d { size: 0, data: Vec::new() },
+            Lut3d { size: 1, data: vec![0, 0, 0] },
+            Lut3d { size: 2, data: vec![1, 2, 3] },
+            Lut3d { size: 2, data: Vec::new() },
+            Lut3d { size: 65, data: Vec::new() },
+            Lut3d { size: usize::MAX, data: Vec::new() },
+        ] {
+            assert!(!malformed.is_identity(), "size {}", malformed.size);
+        }
+    }
+
+    #[test]
+    fn color_grade_none_lut_matches_apply_white_balance_byte_for_byte() {
+        // Non-nominal-neutral parameters only: the exact 6500 K / tint
+        // 0.0 + None case is the documented identity shortcut (next
+        // test), where the pipeline is an exact no-op instead.
+        let source: [u8; 19] = [
+            128, 128, 128, 255, 10, 20, 30, 40, 250, 240, 230, 220, 0, 255, 1, 0, 7, 8, 9,
+        ];
+        for (kelvin, tint) in [
+            (3200.0, 0.0),
+            (9000.0, -0.5),
+            (6500.0, 1.0),
+            (500.0, 0.0),
+            (f64::NAN, 0.5),
+            (40_000.0, -1.0),
+        ] {
+            let mut via_grade = source;
+            let mut via_wb = source;
+            apply_color_grade(&mut via_grade, kelvin, tint, None);
+            apply_white_balance(&mut via_wb, kelvin, tint);
+            assert_eq!(via_grade, via_wb, "kelvin {kelvin}, tint {tint}");
+            // Alpha and the trailing incomplete pixel are untouched.
+            assert_eq!(via_grade[3], source[3]);
+            assert_eq!(&via_grade[16..], &source[16..]);
+        }
+    }
+
+    #[test]
+    fn color_grade_default_white_balance_without_lut_is_exact_identity_clone() {
+        // Standalone apply_white_balance at 6500 K / 0 would turn the
+        // 128 grey into [128, 128, 126, ..]; the pipeline's nominal
+        // identity shortcut must leave every byte exactly as cloned.
+        let source: [u8; 15] = [
+            128, 128, 128, 255, 10, 20, 30, 40, 0, 255, 128, 0, 9, 9, 9,
+        ];
+        let identity2 = Lut3d::identity(2);
+        let identity16 = Lut3d::identity(16);
+        for (kelvin, tint, lut) in [
+            (6500.0, 0.0, None),
+            (6500.0, 0.0, Some(&identity2)),
+            (6500.0, 0.0, Some(&identity16)),
+            (f64::NAN, f32::NAN, None),
+            (f64::INFINITY, f32::INFINITY, Some(&identity2)),
+        ] {
+            let mut frame = source;
+            apply_color_grade(&mut frame, kelvin, tint, lut);
+            assert_eq!(frame, source, "kelvin {kelvin}, tint {tint}");
+        }
+
+        let mut empty: Vec<u8> = Vec::new();
+        apply_color_grade(&mut empty, 3200.0, 0.5, Some(&identity2));
+        apply_color_grade(&mut empty, 6500.0, 0.0, None);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn color_grade_pipeline_is_white_balance_then_lut_oracle() {
+        // WB first then LUT equals the sequential composition by the
+        // existing functions (the oracle), byte for byte.
+        let lut = lut3d_pink();
+        let source: [u8; 19] = [
+            128, 128, 128, 255, 255, 255, 0, 200, 0, 0, 0, 0, 12, 34, 56, 78, 10, 20, 30,
+        ];
+        let mut expected = source;
+        apply_white_balance(&mut expected, 3200.0, 0.0);
+        lut.apply(&mut expected);
+
+        let mut actual = source;
+        apply_color_grade(&mut actual, 3200.0, 0.0, Some(&lut));
+        assert_eq!(actual, expected);
+
+        // The documented order matters: LUT-then-WB differs (first
+        // pixel: pink(128 grey) = (144, 64, 144), warmed to
+        // (200, 64, 97), not the pipeline's (188, 64, 107)).
+        let mut reversed = source;
+        lut.apply(&mut reversed);
+        apply_white_balance(&mut reversed, 3200.0, 0.0);
+        assert_ne!(actual, reversed);
+        assert_eq!(&actual[0..3], &[188, 64, 107]);
+
+        // Alpha and the trailing incomplete pixel survive both stages.
+        for index in [3_usize, 7, 11, 15] {
+            assert_eq!(actual[index], source[index], "alpha at {index}");
+        }
+        assert_eq!(&actual[16..], &source[16..]);
+    }
+
+    #[test]
+    fn color_grade_hard_coded_wb_then_pink_lut_byte_case() {
+        // Hand-computed in two stages for the first/subject pixel:
+        //   WB 3200 K / tint 0 on 128 grey -> (178, 128, 86)
+        //     (128 * (1.3887, 1.0, 0.6705) rounded; see the
+        //     apply_white_balance golden test).
+        //   Pink size-2 LUT at (178, 128, 86), with
+        //   tr = 178/255, tg = 128/255, tb = 86/255:
+        //     R = 32 + (255 - 32) * tr ~= 187.66 -> 188
+        //     G = 128 * tg             ~=  64.25 ->  64
+        //     B = 32 + (255 - 32) * tb ~= 107.21 -> 107
+        // Alpha is untouched.
+        let lut = lut3d_pink();
+        let mut frame = [128_u8, 128, 128, 255];
+        apply_color_grade(&mut frame, 3200.0, 0.0, Some(&lut));
+        assert_eq!(frame, [188, 64, 107, 255]);
+
+        // The hard-coded bytes are also the sequential oracle's.
+        let mut oracle = [128_u8, 128, 128, 255];
+        apply_white_balance(&mut oracle, 3200.0, 0.0);
+        lut.apply(&mut oracle);
+        assert_eq!(frame, oracle);
+    }
+
+    #[test]
+    fn grade_is_identity_cases_agree_with_apply_color_grade_noop() {
+        let identity2 = Lut3d::identity(2);
+        let identity16 = Lut3d::identity(16);
+        let pink = lut3d_pink();
+        let malformed = Lut3d { size: 0, data: Vec::new() };
+        let short = Lut3d { size: 2, data: vec![1, 2, 3] };
+
+        let cases: [(f64, f32, Option<&Lut3d>, bool); 14] = [
+            (6500.0, 0.0, None, true),
+            (f64::NAN, f32::NAN, None, true),
+            (f64::NEG_INFINITY, f32::INFINITY, None, true),
+            (6500.0, -0.0, None, true),
+            (6500.0, 0.0, Some(&identity2), true),
+            (6500.0, 0.0, Some(&identity16), true),
+            (3200.0, 0.0, None, false),
+            (9000.0, 0.0, None, false),
+            (6499.9, 0.0, None, false),
+            (6500.1, 0.0, None, false),
+            (500.0, 0.0, None, false),
+            (6500.0, 0.5, None, false),
+            (6500.0, 0.0, Some(&pink), false),
+            (6500.0, 0.0, Some(&malformed), false),
+        ];
+        // (6500, 0, short) is malformed-false too, checked separately
+        // so the table above stays within its declared length.
+        assert!(!grade_is_identity(6500.0, 0.0, Some(&short)));
+        assert!(!grade_is_identity(3200.0, 0.0, Some(&identity2)));
+
+        let source: [u8; 11] = [128, 128, 128, 255, 10, 20, 30, 40, 1, 2, 3];
+        for &(kelvin, tint, lut, expected) in &cases {
+            assert_eq!(
+                grade_is_identity(kelvin, tint, lut),
+                expected,
+                "kelvin {kelvin}, tint {tint}"
+            );
+            if expected {
+                let mut frame = source;
+                apply_color_grade(&mut frame, kelvin, tint, lut);
+                assert_eq!(frame, source, "identity case {kelvin}/{tint} must be a no-op");
+            }
+        }
     }
 }

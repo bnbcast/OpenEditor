@@ -311,7 +311,11 @@ pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
 /// via [`load_backup`]) by tooling that only needs the raw document.
 /// Only the typed loader ([`load_project_model`]) enforces the
 /// current schema version, because it must interpret the document
-/// as the current typed model.
+/// as the current typed model. For the same reason this loader does
+/// NOT run [`model::sanitize_project`] either: the returned raw
+/// `Value` is the document verbatim, corrupt times included, so
+/// callers needing the repaired typed model must use
+/// [`load_project_model`] instead.
 ///
 /// The read is capped at [`MAX_PROJECT_FILE_BYTES`] via
 /// [`read_capped`]; a larger file fails with [`ProjectIoError::Io`]
@@ -537,6 +541,15 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
 /// skip the gate (it needs a parsed `Value`) and fail in the typed
 /// parse exactly as before. The raw loader ([`load_project`]) is
 /// not gated; see its docs for why.
+///
+/// Whatever shape parses is then repaired in place via
+/// [`model::sanitize_project`] before it is returned — on envelope
+/// documents that is `&mut file.project`, on bare documents the
+/// `Project` before `wrap_bare` wrapping — so corrupt timeline
+/// times (negative/non-finite durations and starts, inverted
+/// subtitle pairs) and non-finite gains are floored/fixed at load.
+/// Already-valid projects are unchanged by the repair. The raw
+/// loader ([`load_project`]) is not sanitized; see its docs.
 pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> {
     let bytes = read_capped(path.as_ref(), MAX_PROJECT_FILE_BYTES)?;
 
@@ -571,9 +584,15 @@ pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> 
                 ProjectIoError::Json(serde_json::Error::custom(err))
             })?;
             return match serde_json::from_value::<model::ProjectFile>(value) {
-                Ok(file) => Ok(file),
+                Ok(mut file) => {
+                    model::sanitize_project(&mut file.project);
+                    Ok(file)
+                }
                 Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
-                    Ok(project) => Ok(wrap_bare(project)),
+                    Ok(mut project) => {
+                        model::sanitize_project(&mut project);
+                        Ok(wrap_bare(project))
+                    }
                     Err(_) => Err(envelope_err.into()),
                 },
             };
@@ -581,9 +600,15 @@ pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> 
         _ => {}
     }
     match serde_json::from_slice::<model::ProjectFile>(&bytes) {
-        Ok(file) => Ok(file),
+        Ok(mut file) => {
+            model::sanitize_project(&mut file.project);
+            Ok(file)
+        }
         Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
-            Ok(project) => Ok(wrap_bare(project)),
+            Ok(mut project) => {
+                model::sanitize_project(&mut project);
+                Ok(wrap_bare(project))
+            }
             Err(_) => Err(envelope_err.into()),
         },
     }
@@ -1911,6 +1936,66 @@ mod tests {
         let loaded = load_project_model(&path).unwrap();
         assert_eq!(loaded.version, model::SCHEMA_VERSION);
         assert_eq!(loaded.project, bare);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_model_sanitizes_corrupt_times_on_envelope_and_bare_paths() {
+        let dir = temp_test_dir("t1321-corrupt-times");
+
+        // Corrupt-times fixture. JSON cannot spell NaN/infinity (or
+        // non-finite gains), so the corruption here is the finite
+        // kind JSON can spell, written to disk as serde JSON exactly
+        // like the envelope/bare fixtures above: timeline duration
+        // -5, a clip with start -1 and duration -5, and a subtitle
+        // with end < start.
+        let mut file = default_project_file(NewProjectSpec::horizontal());
+        file.project.timeline.duration = -5.0;
+        let mut clip: model::Clip = serde_json::from_str(
+            r#"{"id":"clip-corrupt","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+        )
+        .expect("minimal clip JSON must parse");
+        clip.start_time = -1.0;
+        clip.duration = -5.0;
+        clip.in_point = -1.0;
+        clip.out_point = -2.0;
+        file.project.timeline.tracks[0].clips.push(clip);
+        let subtitle: model::Subtitle = serde_json::from_str(
+            r#"{"id":"sub-corrupt","text":"Hi","startTime":5,"endTime":2}"#,
+        )
+        .expect("minimal subtitle JSON must parse");
+        file.project.timeline.subtitles.push(subtitle);
+
+        // Envelope path: `load_project_model` sanitizes `file.project`
+        // before returning (negative timeline duration -> 0.0, clip
+        // start -> 0.0, clip duration floored to the minimum,
+        // inverted subtitle end -> start + minimum).
+        let path = dir.join("corrupt.oreel");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let loaded = load_project_model(&path).unwrap();
+        assert_eq!(loaded.project.timeline.duration, 0.0);
+        let clip = &loaded.project.timeline.tracks[0].clips[0];
+        assert_eq!(clip.start_time, 0.0);
+        assert_eq!(clip.duration, model::MIN_CLIP_DURATION_SEC);
+        assert_eq!((clip.in_point, clip.out_point), (0.0, 0.0));
+        let subtitle = &loaded.project.timeline.subtitles[0];
+        assert_eq!(subtitle.start_time, 5.0);
+        assert_eq!(subtitle.end_time, 5.0 + model::MIN_CLIP_DURATION_SEC);
+
+        // Bare path: the same corrupt project without an envelope is
+        // sanitized before `wrap_bare` wraps it at the current
+        // schema version.
+        let bare_path = dir.join("corrupt-bare.json");
+        fs::write(&bare_path, serde_json::to_vec(&file.project).unwrap()).unwrap();
+        let loaded_bare = load_project_model(&bare_path).unwrap();
+        assert_eq!(loaded_bare.version, model::SCHEMA_VERSION);
+        assert_eq!(loaded_bare.project.timeline.duration, 0.0);
+        let clip = &loaded_bare.project.timeline.tracks[0].clips[0];
+        assert_eq!(clip.start_time, 0.0);
+        assert_eq!(clip.duration, model::MIN_CLIP_DURATION_SEC);
+        let subtitle = &loaded_bare.project.timeline.subtitles[0];
+        assert_eq!(subtitle.end_time, 5.0 + model::MIN_CLIP_DURATION_SEC);
 
         let _ = fs::remove_dir_all(&dir);
     }

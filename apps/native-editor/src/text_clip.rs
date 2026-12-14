@@ -61,7 +61,10 @@
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use crate::model;
 
 // ---------------------------------------------------------------------------
 // Constants / defaults

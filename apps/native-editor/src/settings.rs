@@ -24,9 +24,14 @@
 //! render_settings_raw(ctx, &mut settings, &mut open);
 //! ```
 //!
-//! The keys used are existing source strings in
-//! `packages/i18n/src/en.json`: `"Settings"`, `"Language"`, `"Theme"`,
-//! `"Dark"` and `"Automatically save projects"`.
+//! The keys used are English source strings: `"Settings"`,
+//! `"Language"`, `"Theme"`, `"Dark"` and
+//! `"Automatically save projects"` (in
+//! `packages/i18n/src/en.json`), plus the T1202 section keys
+//! (`"Export"`, `"Export quality"`, `"Export format"`, ...). Keys
+//! not yet in `en.json` fall back to the source string itself
+//! (`I18n::t` lookup ends at the key), so the window renders the
+//! English labels until the integrator adds the new entries.
 //!
 //! # Loading policy
 //!
@@ -109,6 +114,21 @@ pub const DEFAULT_EXPORT_FORMAT: &str = "mp4";
 /// Export container names accepted for the persisted
 /// [`Settings::export_format`] preference, in display order.
 pub const EXPORT_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm"];
+
+/// Export containers the settings window offers for
+/// [`Settings::export_format`], in display order.
+///
+/// Deliberately narrower than [`EXPORT_FORMATS`]: the export engine
+/// (`export.rs::ExportFormat`) supports only `Mp4`/`Mkv`, so the
+/// window offers only `"mp4"`/`"mkv"`. A stored `"mov"`/`"webm"`
+/// preference (valid per [`EXPORT_FORMATS`] /
+/// [`normalize_export_format`]) is still displayed as the current
+/// selection by the combo, but it is not an offered option until
+/// the engine supports it; picking either option replaces it. Do
+/// not widen this list without engine support.
+pub fn export_format_options() -> [&'static str; 2] {
+    ["mp4", "mkv"]
+}
 
 /// Maximum voiceover countdown/pre-roll, seconds. Mirrors
 /// `voiceover::MAX_PRE_ROLL_SECONDS` (`5.0`); duplicated here so this
@@ -284,10 +304,13 @@ pub struct Settings {
     /// older settings JSON -> a fresh
     /// `crate::onboarding::OnboardingState::new()` via serde's
     /// `default` (which uses `OnboardingState::default()`, delegating
-    /// to `new()`). No `sanitize_all` entry is needed: the value is
-    /// self-describing serde data with its own per-field defaults
-    /// (`current` -> `Welcome`, `completed` -> empty, bools ->
-    /// `false`), so it sanitizes itself on parse.
+    /// to `new()`). Its own per-field defaults (`current` ->
+    /// `Welcome`, `completed` -> empty, bools -> `false`) and the
+    /// `deserialize_with` on `completed` sanitize it on parse;
+    /// [`Settings::sanitize_all`] additionally re-runs
+    /// `OnboardingState::sanitized()` on load as belt-and-braces
+    /// (idempotent; also covers values assigned programmatically,
+    /// bypassing serde) — see that method.
     #[serde(default)]
     pub onboarding_state: crate::onboarding::OnboardingState,
 }
@@ -475,10 +498,12 @@ impl Settings {
     /// ([`clamp_window_width`] / [`clamp_window_height`]).
     /// `voiceover_muted_while_recording` and `window_maximized` are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
-    /// likewise a deliberate no-op here: it is self-describing serde
-    /// data whose own per-field defaults sanitize it on parse (see
-    /// the field docs), so this method enumerates no handling for it
-    /// and adding the field required no change to the logic below.
+    /// re-sanitized via `OnboardingState::sanitized()` (drop `Done`,
+    /// dedupe `completed` keeping first-occurrence order; no other
+    /// field touched) as belt-and-braces on top of its serde
+    /// per-field defaults / `deserialize_with` on parse: idempotent
+    /// for a valid state, and it also cleans values assigned
+    /// programmatically bypassing serde (see the field docs).
     /// Called by [`Settings::load_from_path`] on every successful parse;
     /// setters below apply the same rules so direct assignment is
     /// the only way to hold an unsanitized value.
@@ -496,8 +521,7 @@ impl Settings {
         self.window_width = clamp_window_width(self.window_width);
         self.window_height = clamp_window_height(self.window_height);
         self.last_open_dir = last_open_dir;
-        // `onboarding_state`: deliberately untouched (see doc above) —
-        // its serde per-field defaults already sanitize it on load.
+        self.onboarding_state = self.onboarding_state.sanitized();
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -908,6 +932,143 @@ fn show_settings_window(
             &mut settings.autosave,
             translate("Automatically save projects"),
         );
+
+        // --- Export (T1202) ---
+        ui.separator();
+        ui.label(translate("Export"));
+
+        // `export_quality` is a persisted `u8` percent (0..=100),
+        // not an enum with discrete values, so it gets a DragValue
+        // rather than a selectable-value combo (there are no presets
+        // to select); the widget range keeps the direct field
+        // binding inside the setter clamp (`set_export_quality`).
+        ui.horizontal(|ui| {
+            ui.label(translate("Export quality"));
+            ui.add(
+                egui::DragValue::new(&mut settings.export_quality)
+                    .range(0..=MAX_EXPORT_QUALITY)
+                    .suffix("%"),
+            );
+        });
+
+        // `export_format` is a String preference validated against
+        // EXPORT_FORMATS (mp4/mov/mkv/webm), but the engine only
+        // supports Mp4/Mkv today, so the combo offers only
+        // `export_format_options()`. A stored mov/webm value still
+        // shows as the current selection (`selected_text` below) —
+        // it just is not an offered option until the engine
+        // supports it.
+        let selected_format = settings.export_format.clone();
+        egui::ComboBox::from_label(translate("Export format"))
+            .selected_text(selected_format)
+            .show_ui(ui, |ui| {
+                for format in export_format_options() {
+                    ui.selectable_value(
+                        &mut settings.export_format,
+                        format.to_string(),
+                        format,
+                    );
+                }
+            });
+
+        // Display-only: `last_export_dir` is written by the export
+        // dialog's Browse flow, not typed here. Seeding that picker
+        // from (and writing back to) this field is app.rs/export
+        // wiring, out of scope for this window — hence no picker or
+        // editable control here. Same for `last_open_dir` (written
+        // by the open dialog flow).
+        ui.label(format!(
+            "{}: {}",
+            translate("Last export folder"),
+            settings.last_export_dir.as_deref().unwrap_or("None")
+        ));
+        ui.label(format!(
+            "{}: {}",
+            translate("Last open folder"),
+            settings.last_open_dir.as_deref().unwrap_or("None")
+        ));
+
+        // --- Voiceover (T1202) ---
+        ui.separator();
+        ui.label(translate("Voiceover"));
+
+        // Display-only: the recording device is chosen in the
+        // voiceover panel (its own `state.device_name`), not edited
+        // here; `None` means the system default microphone (see the
+        // field docs).
+        ui.label(format!(
+            "{}: {}",
+            translate("Voiceover device"),
+            settings
+                .voiceover_device
+                .as_deref()
+                .unwrap_or("System default")
+        ));
+
+        // Countdown DragValue bound directly to the Settings field.
+        // Range note: the T1202 task text said 0..=10, but the
+        // field's own clamp — MAX_VOICEOVER_COUNTDOWN_SEC (5.0),
+        // applied by `sanitize_all`/`set_voiceover_countdown_sec`
+        // and mirroring `voiceover::MAX_PRE_ROLL_SECONDS` — caps
+        // persisted values at 5.0, so the widget uses that bound
+        // instead of offering values that would silently clamp on
+        // reload.
+        ui.horizontal(|ui| {
+            ui.label(translate("Voiceover countdown (s)"));
+            ui.add(
+                egui::DragValue::new(&mut settings.voiceover_countdown_sec)
+                    .range(0.0..=MAX_VOICEOVER_COUNTDOWN_SEC)
+                    .speed(0.1),
+            );
+        });
+
+        ui.checkbox(
+            &mut settings.voiceover_muted_while_recording,
+            translate("Mute playback while recording"),
+        );
+
+        // Sync note (integrator work, app.rs): the controls above
+        // write the Settings fields directly and persist via the
+        // existing changed -> save() path in app.rs
+        // `settings_window`. The voiceover panel's twins
+        // (`VoiceoverPanelState.prefs` / `device_name` in
+        // voiceover.rs) are separate state and are NOT synced by
+        // this window; syncing Settings <-> panel is integrator
+        // work in app.rs `voiceover_window` (copy the Settings
+        // prefs in before render, clone-compare back + save()
+        // after, mirroring the mixer pattern).
+
+        // --- Window (T1202): display-only ---
+        ui.separator();
+        ui.label(translate("Window"));
+
+        // No editable controls for these fields (per the T1102
+        // audit): both app.rs viewport builders hardcode 1440x900
+        // today and nothing restores
+        // `window_width`/`window_height`/`window_maximized` into
+        // NativeOptions, so an editable control here would persist
+        // a value nothing applies (the dead-autosave pattern). Show
+        // the stored values until the builders are wired; then this
+        // group can gain DragValues via `set_window_size` /
+        // `set_window_maximized`.
+        ui.label(format!(
+            "{}: {:.0} x {:.0}",
+            translate("Window size"),
+            settings.window_width,
+            settings.window_height
+        ));
+        ui.label(format!(
+            "{}: {}",
+            translate("Window maximized"),
+            if settings.window_maximized {
+                "Yes"
+            } else {
+                "No"
+            }
+        ));
+
+        // `onboarding_state` intentionally has no control here: it
+        // is first-run progress state, not a user preference (T1102).
     });
 
     let changed = *settings != before;
@@ -1474,6 +1635,23 @@ mod tests {
     }
 
     #[test]
+    fn export_format_options_are_engine_supported_mp4_mkv_only() {
+        // T1202: the settings combo must offer only the containers
+        // the export engine supports (export.rs ExportFormat::Mp4 /
+        // Mkv), even though EXPORT_FORMATS also accepts mov/webm
+        // for the persisted preference. A stored mov/webm value is
+        // still displayed by the combo (selected_text), just not
+        // offered as a choice.
+        assert_eq!(export_format_options(), ["mp4", "mkv"]);
+        for option in export_format_options() {
+            assert!(EXPORT_FORMATS.contains(&option), "option: {option}");
+            assert_eq!(normalize_export_format(option), option);
+        }
+        assert!(!export_format_options().contains(&"mov"));
+        assert!(!export_format_options().contains(&"webm"));
+    }
+
+    #[test]
     fn voiceover_countdown_clamps_and_non_finite_becomes_zero() {
         // Prefs-struct semantics: non-finite -> 0.0 (mirrors
         // voiceover::clamp_countdown_sec), NOT clamp_pre_roll's
@@ -1686,9 +1864,10 @@ mod tests {
         assert!(text.contains("\"onboarding_state\""), "json: {text}");
         assert!(text.contains("\"current\": \"Templates\""), "json: {text}");
 
-        // Load runs `sanitize_all`, which deliberately leaves
-        // `onboarding_state` untouched; the progressed value must
-        // survive it (and the whole-settings equality) intact.
+        // Load runs `sanitize_all`, which re-sanitizes
+        // `onboarding_state` (idempotent for a valid state); the
+        // progressed value must survive it (and the
+        // whole-settings equality) intact.
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
         assert_eq!(loaded.onboarding_state, expected.onboarding_state);
@@ -1746,6 +1925,59 @@ mod tests {
             OnboardingState::new()
         );
         assert_eq!(Settings::load_from_path(&path), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_state_dirty_completed_sanitized_on_load_and_sanitize_all() {
+        use crate::onboarding::{OnboardingState, OnboardingStep};
+
+        let dir = temp_dir("onboarding-dirty");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        // Load path: dirty `completed` (duplicates + `Done`) is
+        // sanitized after load; other fields are untouched.
+        std::fs::write(
+            &path,
+            r#"{"onboarding_state":{"current":"Templates","completed":["Welcome","Welcome","Done","Format","Done"],"skip_on_startup":true}}"#,
+        )
+        .expect("write dirty onboarding file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.onboarding_state.current(), OnboardingStep::Templates);
+        assert_eq!(
+            loaded.onboarding_state.completed,
+            vec![OnboardingStep::Welcome, OnboardingStep::Format]
+        );
+        assert!(loaded.onboarding_state.skip_on_startup);
+        assert!(!loaded.onboarding_state.skipped);
+
+        // Belt-and-braces path (T1226): direct assignment bypasses
+        // serde's `deserialize_with`, so `sanitize_all` itself must
+        // clean the same dirty shape (and be idempotent).
+        let mut settings = Settings::default();
+        settings.onboarding_state = OnboardingState {
+            current: OnboardingStep::Templates,
+            completed: vec![
+                OnboardingStep::Shortcuts,
+                OnboardingStep::Done,
+                OnboardingStep::Welcome,
+                OnboardingStep::Shortcuts,
+            ],
+            skip_on_startup: true,
+            skipped: false,
+        };
+        settings.sanitize_all();
+        assert_eq!(
+            settings.onboarding_state.completed,
+            vec![OnboardingStep::Shortcuts, OnboardingStep::Welcome]
+        );
+        assert_eq!(settings.onboarding_state.current(), OnboardingStep::Templates);
+        assert!(settings.onboarding_state.skip_on_startup);
+        let once = settings.clone();
+        settings.sanitize_all();
+        assert_eq!(settings, once);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

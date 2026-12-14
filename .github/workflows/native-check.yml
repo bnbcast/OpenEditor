@@ -8,8 +8,9 @@ name: Native Check (Rust)
 # editor-core by path for probe-output parsing, and editor-core is
 # gated alongside it), plus manual workflow_dispatch. Setup below
 # deliberately mirrors the Rust job in tauri-check.yml (same
-# actions/checkout, Rust toolchain, and Cargo cache pins) so both gates
-# compile the same way.
+# actions/checkout and Rust toolchain) so both gates compile the same way.
+# Divergence: cache uses Swatinem/rust-cache (cache-on-failure), not
+# tauri-check's actions/cache — fixes failed-run save-starvation.
 
 on:
   push:
@@ -44,21 +45,15 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: clippy
 
-      # Includes Cargo.toml: apps/editor-core/Cargo.lock is not committed
-      # yet, so lock-only hashing would yield an empty hash that never
-      # changes (same rationale as tauri-check.yml; native-editor's lock
-      # is committed).
       - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            apps/native-editor/target
-            apps/editor-core/target
-          key: ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-${{ hashFiles('apps/native-editor/Cargo.lock', 'apps/native-editor/Cargo.toml', 'apps/editor-core/Cargo.lock', 'apps/editor-core/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
+          cache-on-failure: "true"
+          prefix-key: "${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor"
+          workspaces: |
+            apps/native-editor -> target
+            apps/editor-core -> target
+          cache-targets: "true"
 
       # Plain `cargo test` (no --offline/--locked): CI may reach the crates
       # registry; --locked is deferred until apps/editor-core/Cargo.lock

@@ -1298,6 +1298,123 @@ pub enum PoolSort {
     Duration,
 }
 
+// ---------------------------------------------------------------------------
+// Media list organization (sort/filter helpers for the pool UI)
+// ---------------------------------------------------------------------------
+//
+// Free-function counterparts to [`PoolSort`] / [`MediaPool::sorted_items`]
+// for callers holding a plain `Vec<MediaItem>`: [`sort_media_items`]
+// sorts in place and [`filter_media_items`] borrows matching items.
+// Unlike [`PoolSort`] (whose `Duration` puts `None` last and breaks
+// ties by name/`MediaId`), every [`MediaSort`] order below is a *stable*
+// sort with no secondary id tie-break: items whose keys compare equal
+// keep their relative insertion order. Name keys are case-insensitive
+// lexicographic on [`MediaItem::name`] (lowercased, matching
+// [`MediaPool::sorted_items`]); duration keys normalize `None` and any
+// non-finite value (`NaN`, `+/-inf`) to `0.0` (see `sort_duration_sec`).
+
+/// Sort order for [`sort_media_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MediaSort {
+    /// [`MediaItem::name`], case-insensitive lexicographic ascending.
+    #[default]
+    NameAsc,
+    /// [`MediaItem::name`], case-insensitive lexicographic descending.
+    /// Equal names keep their insertion order (the sort is stable; it
+    /// is not an ascending sort followed by a reversal).
+    NameDesc,
+    /// Probed duration ([`MediaItem::duration_sec`]) ascending, with
+    /// `None`/non-finite durations treated as `0.0`.
+    DurationAsc,
+    /// Probed duration descending; `None`/non-finite durations (treated
+    /// as `0.0`) sort after every positive duration.
+    DurationDesc,
+    /// Kind first ([`media_kind_rank`]: Video, then Audio, then Image,
+    /// then Unknown), then [`MediaItem::name`] case-insensitive
+    /// ascending within each kind.
+    KindThenName,
+}
+
+/// Rank of a [`MediaKind`] for [`MediaSort::KindThenName`]: `Video` (0)
+/// before `Audio` (1) before `Image` (2) before `Unknown` (3), i.e. the
+/// enum's declaration order. [`MediaKind`] derives no `Ord`, so this
+/// match is the single documented kind ordering for list organization;
+/// lower ranks sort first. Pure.
+pub fn media_kind_rank(kind: MediaKind) -> u8 {
+    match kind {
+        MediaKind::Video => 0,
+        MediaKind::Audio => 1,
+        MediaKind::Image => 2,
+        MediaKind::Unknown => 3,
+    }
+}
+
+/// Case-insensitive lexicographic comparison of two display names
+/// (both lowercased, as in [`MediaPool::sorted_items`]). Pure.
+fn compare_media_name_case_insensitive(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase().cmp(&right.to_lowercase())
+}
+
+/// Duration sort key for one item: its finite
+/// [`MediaItem::duration_sec`], or `0.0` when unprobed (`None`) or
+/// non-finite (`NaN`/`+/-inf`) -- so an unprobed or garbage duration
+/// sorts exactly like a zero-length item instead of poisoning the
+/// comparison (`partial_cmp` on `NaN` would yield `None`). Finite
+/// negative values (not producible by probing) are kept as-is. Pure.
+fn sort_duration_sec(item: &MediaItem) -> f64 {
+    item.duration_sec.filter(|duration| duration.is_finite()).unwrap_or(0.0)
+}
+
+/// Sort `items` in place by `sort` (see [`MediaSort`]). The sort is
+/// stable (`Vec::sort_by`): items whose keys compare equal -- duplicate
+/// or case-variant-equal names, identically-normalized durations, or
+/// same-kind/same-name pairs -- keep their relative input order.
+pub fn sort_media_items(items: &mut Vec<MediaItem>, sort: MediaSort) {
+    items.sort_by(|left, right| match sort {
+        MediaSort::NameAsc => {
+            compare_media_name_case_insensitive(&left.name, &right.name)
+        }
+        MediaSort::NameDesc => {
+            compare_media_name_case_insensitive(&right.name, &left.name)
+        }
+        MediaSort::DurationAsc => sort_duration_sec(left)
+            .partial_cmp(&sort_duration_sec(right))
+            .unwrap_or(std::cmp::Ordering::Equal),
+        MediaSort::DurationDesc => sort_duration_sec(right)
+            .partial_cmp(&sort_duration_sec(left))
+            .unwrap_or(std::cmp::Ordering::Equal),
+        MediaSort::KindThenName => media_kind_rank(left.kind)
+            .cmp(&media_kind_rank(right.kind))
+            .then_with(|| compare_media_name_case_insensitive(&left.name, &right.name)),
+    });
+}
+
+/// Keep the items whose display name ([`MediaItem::name`]) or path file
+/// name (`path.file_name()`, so a renamed item is still found by its
+/// original file name, and directory components never match) contains
+/// `query`, matched case-insensitively as a substring after trimming
+/// and lowercasing `query`. A blank query (empty or whitespace-only
+/// after trimming) matches everything. Input order is preserved in
+/// the returned references; the input slice is not modified. Pure.
+pub fn filter_media_items<'a>(items: &'a [MediaItem], query: &str) -> Vec<&'a MediaItem> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|item| {
+            if item.name.to_lowercase().contains(&needle) {
+                return true;
+            }
+            item.path
+                .file_name()
+                .map(|file_name| file_name.to_string_lossy().to_lowercase().contains(&needle))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 impl MediaPool {
     pub fn new() -> Self {
         Self::default()
@@ -3375,5 +3492,251 @@ mod tests {
 
         let err = generate_thumbnail_sidecar(clip, 0.0, 0).expect_err("zero width");
         assert!(err.contains("> 0"), "unexpected error: {err}");
+    }
+
+    // -- media list organization (sort/filter) -------------------------
+
+    #[test]
+    fn media_kind_rank_orders_video_audio_image_unknown() {
+        // `MediaKind` has no `Ord`: this rank fn is the documented
+        // ordering (declaration order) `KindThenName` sorts by.
+        assert_eq!(media_kind_rank(MediaKind::Video), 0);
+        assert_eq!(media_kind_rank(MediaKind::Audio), 1);
+        assert_eq!(media_kind_rank(MediaKind::Image), 2);
+        assert_eq!(media_kind_rank(MediaKind::Unknown), 3);
+        assert!(media_kind_rank(MediaKind::Video) < media_kind_rank(MediaKind::Audio));
+        assert!(media_kind_rank(MediaKind::Audio) < media_kind_rank(MediaKind::Image));
+        assert!(media_kind_rank(MediaKind::Image) < media_kind_rank(MediaKind::Unknown));
+    }
+
+    #[test]
+    fn sort_media_items_name_asc_and_desc_are_case_insensitive() {
+        let fixture = vec![
+            pooled_item("/media/banana.mp4", Some(30.0)),
+            pooled_item("/media/Apple.mp4", Some(10.0)),
+            pooled_item("/media/cherry.mp3", Some(20.0)),
+        ];
+        let names = |items: &[MediaItem]| -> Vec<&str> {
+            items.iter().map(|item| item.name.as_str()).collect()
+        };
+
+        let mut ascending = fixture.clone();
+        sort_media_items(&mut ascending, MediaSort::NameAsc);
+        assert_eq!(names(&ascending), vec!["Apple.mp4", "banana.mp4", "cherry.mp3"]);
+
+        let mut descending = fixture.clone();
+        sort_media_items(&mut descending, MediaSort::NameDesc);
+        assert_eq!(names(&descending), vec!["cherry.mp3", "banana.mp4", "Apple.mp4"]);
+
+        // Sorting in place never drops or duplicates items.
+        assert_eq!(ascending.len(), 3);
+        assert_eq!(descending.len(), 3);
+    }
+
+    #[test]
+    fn sort_media_items_duration_treats_none_and_non_finite_as_zero() {
+        // Insertion order interleaves the zero-normalized group (NaN,
+        // unprobed, +inf, -inf) with real durations so the expected
+        // orders below also pin stable order within that group.
+        let fixture = vec![
+            pooled_item("/media/long.mp4", Some(30.0)),
+            pooled_item("/media/short.mp4", Some(10.0)),
+            pooled_item("/media/nan.mp4", Some(f64::NAN)),
+            pooled_item("/media/mid.mp4", Some(20.0)),
+            pooled_item("/media/unprobed.mp4", None),
+            pooled_item("/media/positive-inf.mp4", Some(f64::INFINITY)),
+            pooled_item("/media/negative-inf.mp4", Some(f64::NEG_INFINITY)),
+        ];
+        let names = |items: &[MediaItem]| -> Vec<&str> {
+            items.iter().map(|item| item.name.as_str()).collect()
+        };
+
+        let mut ascending = fixture.clone();
+        sort_media_items(&mut ascending, MediaSort::DurationAsc);
+        assert_eq!(
+            names(&ascending),
+            vec![
+                "nan.mp4",
+                "unprobed.mp4",
+                "positive-inf.mp4",
+                "negative-inf.mp4",
+                "short.mp4",
+                "mid.mp4",
+                "long.mp4",
+            ]
+        );
+
+        let mut descending = fixture.clone();
+        sort_media_items(&mut descending, MediaSort::DurationDesc);
+        assert_eq!(
+            names(&descending),
+            vec![
+                "long.mp4",
+                "mid.mp4",
+                "short.mp4",
+                "nan.mp4",
+                "unprobed.mp4",
+                "positive-inf.mp4",
+                "negative-inf.mp4",
+            ]
+        );
+        assert_eq!(ascending.len(), 7);
+        assert_eq!(descending.len(), 7);
+    }
+
+    #[test]
+    fn sort_media_items_kind_then_name_groups_by_rank_then_name() {
+        let fixture = vec![
+            pooled_item("/media/zebra.png", None),
+            pooled_item("/media/banana.mp3", Some(1.0)),
+            pooled_item("/media/cherry.mp4", Some(2.0)),
+            pooled_item("/media/apple.png", None),
+            pooled_item("/media/Apple.mp3", Some(3.0)),
+            pooled_item("/media/Banana.mp4", Some(4.0)),
+            pooled_item("/media/notes.txt", None),
+        ];
+        let mut sorted = fixture;
+        sort_media_items(&mut sorted, MediaSort::KindThenName);
+        let names: Vec<&str> = sorted.iter().map(|item| item.name.as_str()).collect();
+        // Video (case-insensitive name), then Audio, then Image, then
+        // Unknown -- `media_kind_rank` order, name ascending per kind.
+        assert_eq!(
+            names,
+            vec![
+                "Banana.mp4",
+                "cherry.mp4",
+                "Apple.mp3",
+                "banana.mp3",
+                "apple.png",
+                "zebra.png",
+                "notes.txt",
+            ]
+        );
+        let kinds: Vec<MediaKind> = sorted.iter().map(|item| item.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                MediaKind::Video,
+                MediaKind::Video,
+                MediaKind::Audio,
+                MediaKind::Audio,
+                MediaKind::Image,
+                MediaKind::Image,
+                MediaKind::Unknown,
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_media_items_is_stable_for_equal_keys() {
+        // Three items share one case-insensitive name key (and one
+        // duration key); tags -- unused by every sort key -- identify
+        // them so insertion order can be asserted exactly.
+        let tagged = |path: &str, name: &str, tag: &str| {
+            let mut item = pooled_item(path, Some(5.0));
+            item.name = name.to_string();
+            item.tags = vec![tag.to_string()];
+            item
+        };
+        let fixture = vec![
+            tagged("/media/a/clip.mp4", "same.mp4", "first"),
+            tagged("/media/b/clip.mp4", "SAME.mp4", "second"),
+            tagged("/media/c/clip.mp4", "Same.mp4", "third"),
+            tagged("/media/d/aaa.mp4", "aaa.mp4", "distractor"),
+        ];
+        let tags = |items: &[MediaItem]| -> Vec<&str> {
+            items
+                .iter()
+                .map(|item| item.tags.first().map(|tag| tag.as_str()).unwrap_or(""))
+                .collect()
+        };
+
+        // Ascending name: the equal-name group keeps insertion order.
+        let mut by_name_asc = fixture.clone();
+        sort_media_items(&mut by_name_asc, MediaSort::NameAsc);
+        assert_eq!(tags(&by_name_asc), vec!["distractor", "first", "second", "third"]);
+
+        // Descending name must not reverse the equal group either
+        // (stable comparator, not sort-then-reverse).
+        let mut by_name_desc = fixture.clone();
+        sort_media_items(&mut by_name_desc, MediaSort::NameDesc);
+        assert_eq!(tags(&by_name_desc), vec!["first", "second", "third", "distractor"]);
+
+        // All durations equal (5.0): both directions keep input order.
+        let mut by_duration_asc = fixture.clone();
+        sort_media_items(&mut by_duration_asc, MediaSort::DurationAsc);
+        assert_eq!(tags(&by_duration_asc), vec!["first", "second", "third", "distractor"]);
+        let mut by_duration_desc = fixture.clone();
+        sort_media_items(&mut by_duration_desc, MediaSort::DurationDesc);
+        assert_eq!(tags(&by_duration_desc), vec!["first", "second", "third", "distractor"]);
+    }
+
+    #[test]
+    fn filter_media_items_blank_query_returns_all_refs_in_order() {
+        let fixture = vec![
+            pooled_item("/media/Beach Clip.mp4", Some(1.0)),
+            pooled_item("/media/song.mp3", Some(2.0)),
+            pooled_item("/other/photo.png", None),
+        ];
+        for query in ["", "   ", "\t\n"] {
+            let matched = filter_media_items(&fixture, query);
+            assert_eq!(matched.len(), 3, "query {query:?}");
+            assert_eq!(
+                matched.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+                vec!["Beach Clip.mp4", "song.mp3", "photo.png"],
+                "query {query:?}"
+            );
+            // The refs borrow the fixture items themselves, in order.
+            for (matched_item, fixture_item) in matched.iter().zip(fixture.iter()) {
+                assert!(std::ptr::eq(*matched_item, fixture_item));
+            }
+        }
+        // Blank query on an empty pool is just empty.
+        assert!(filter_media_items(&[], "  ").is_empty());
+    }
+
+    #[test]
+    fn filter_media_items_matches_name_and_path_file_name_case_insensitively() {
+        // The song item's display name is renamed away from its file
+        // name, so each match source can be pinned independently.
+        let mut renamed = pooled_item("/media/song.mp3", Some(2.0));
+        renamed.name = "Audio Theme".to_string();
+        let fixture = vec![
+            pooled_item("/media/Beach Clip.mp4", Some(1.0)),
+            renamed,
+            pooled_item("/other/photo.png", None),
+        ];
+        fn matched_names<'a>(items: &'a [MediaItem], query: &str) -> Vec<&'a str> {
+            filter_media_items(items, query)
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect()
+        }
+
+        // Trim + case-insensitive substring on the display/file name.
+        assert_eq!(matched_names(&fixture, "  BEACH "), vec!["Beach Clip.mp4"]);
+        assert_eq!(matched_names(&fixture, "clip.mp"), vec!["Beach Clip.mp4"]);
+        assert_eq!(matched_names(&fixture, "PHOTO"), vec!["photo.png"]);
+
+        // Display name only (the renamed item's file name has no
+        // "theme"), and path file name only (its display name has no
+        // "song.mp"), both match.
+        assert_eq!(matched_names(&fixture, "theme"), vec!["Audio Theme"]);
+        assert_eq!(matched_names(&fixture, "SONG.MP"), vec!["Audio Theme"]);
+
+        // Substring, not prefix: a middle fragment matches too.
+        assert_eq!(matched_names(&fixture, "each cl"), vec!["Beach Clip.mp4"]);
+
+        // Directory components are not searched (name + file name only).
+        assert!(matched_names(&fixture, "media").is_empty());
+        assert!(matched_names(&fixture, "other").is_empty());
+
+        // No match: empty; a blank query still yields every item.
+        assert!(matched_names(&fixture, "zzz-nope").is_empty());
+        assert_eq!(
+            matched_names(&fixture, ""),
+            vec!["Beach Clip.mp4", "Audio Theme", "photo.png"]
+        );
+        assert!(filter_media_items(&[], "clip").is_empty());
     }
 }

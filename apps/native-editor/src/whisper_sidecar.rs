@@ -81,7 +81,7 @@ static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// when set and non-blank, else the bare name `"whisper-cli"` (found on
 /// `PATH` by the OS). Unicode values are trimmed; a non-Unicode value is
 /// passed through verbatim when non-empty (mirrors the `var_os`-based
-/// resolvers in `export.rs` / `audio_out.rs`).
+/// resolver in `export.rs`).
 pub fn resolve_program() -> PathBuf {
     resolve_program_from(|key| std::env::var_os(key))
 }

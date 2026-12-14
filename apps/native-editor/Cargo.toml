@@ -42,6 +42,15 @@ eframe = { version = "0.29", features = ["wgpu"] }
 # dependencies) for WAV writing, which cpal does not provide itself.
 cpal = "0.15"
 hound = "3"
+# OS credential store for the AI connection key (`src/ai_keychain.rs`,
+# T1106 design pin, mirrored verbatim from the Tauri app's manifest):
+# `windows-native` = Windows Credential Manager (DPAPI), the analogue of
+# Electron `safeStorage`. Safe API only (`Entry::new` / `set_password` /
+# `get_password` / `delete_credential`) — the FFI stays inside the dep, so
+# `#![forbid(unsafe_code)]` (`lib.rs`) is preserved, cf. `sys-locale`
+# above. Other platforms need their own feature later; without a working
+# store, set/delete fail closed and no plaintext is ever written (T453).
+keyring = { version = "3", features = ["windows-native"] }
 # Direct wgpu dep for feature unification only (no code names the crate):
 # eframe/egui-wgpu depend on wgpu 22.1.0 with default features off
 # (eframe: metal+webgpu, egui-wgpu: wgsl), so the DX12 backend — including

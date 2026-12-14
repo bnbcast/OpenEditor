@@ -56,6 +56,16 @@
 //! — and unknown-kind entries, which `from_model` filters out — are
 //! dropped; see those functions for the data-loss caveat.
 //!
+//! Indexed transition cuts (T1307): [`apply_transition_cuts_to_track`] /
+//! [`transition_cuts_from_track`] upsert and read back pair transitions
+//! by cut index (cut `i` between clips `i` and `i + 1`) on
+//! `Track.transitions` — the actual storage, since `model::Clip` has
+//! no transition fields and `model::Timeline` has no transitions vec
+//! (it holds `tracks`) — with [`apply_transition_cuts_to_timeline`] /
+//! [`transition_cuts_from_timeline`] as first-track wrappers. Unlike
+//! T986's replace-all, indexed application upserts one pair in place
+//! and leaves every other entry untouched.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -1909,6 +1919,186 @@ pub fn transitions_from_track(track: &model::Track) -> Vec<CutTransition> {
 pub fn sync_track_transitions(track: &mut model::Track, cuts: &[CutTransition]) -> usize {
     apply_transitions_to_track(track, cuts);
     track.transitions.len()
+}
+
+// ---------------------------------------------------------------------------
+// Indexed transition cuts (T1307)
+// ---------------------------------------------------------------------------
+//
+// `model::Clip` has no transition-in kind/duration fields to set (nor
+// does `model::Timeline` carry a transitions vec — it holds `tracks`),
+// so indexed cuts are applied against the actual storage,
+// `model::Track::transitions` (`Vec<model::Transition>`): cut index
+// `i` is the pair transition between `track.clips[i]` and
+// `track.clips[i + 1]`, exactly as in [`apply_transitions_to_track`].
+// The timeline-level wrappers below delegate to the first track (see
+// their docs); use [`apply_transition_cuts_to_track`] directly to
+// address any other track.
+
+/// Apply indexed transition cuts to `track`: for each
+/// `(clip_index, kind, duration_sec)`, upsert the pair transition at
+/// cut `clip_index` (between `track.clips[clip_index]` and the
+/// following clip) in `track.transitions`, and return how many cut
+/// entries were applied.
+///
+/// This adapts the per-clip-field apply to the real storage: neither
+/// `model::Clip` nor `model::Timeline` carries transition fields/vec
+/// (see the section note above), so `clip_index` is a *cut* index —
+/// the clip-A position — into `track.clips`, and the kind/duration
+/// are written onto the matching `model::Transition` (`kind.as_str()`
+/// into `transition_type`, `duration` clamped per-kind via
+/// [`clamp_duration_for`]: finite values land in the kind's own
+/// `[min, max]`, non-finite values fall back to the kind's default).
+///
+/// Out-of-bounds entries are skipped and not counted: `clip_index`
+/// must have a following clip (the last clip, any larger index, and
+/// `usize::MAX` have no cut after them), and pairs whose either clip
+/// id is empty are skipped (mirroring [`transition_for_pair`]).
+///
+/// Upsert, not replace-all (contrast [`apply_transitions_to_track`]):
+/// if a pair transition (no `edge`, `clipAId`/`clipBId` matching)
+/// already exists, the first such entry is updated in place — its
+/// `id`, `params` and `extra` are preserved — otherwise a new entry
+/// is pushed with the deterministic id `"transition-{clip_index}"`
+/// (the same shape [`TransitionsState::to_models`] writes) and empty
+/// `params`/`extra`. Every other entry — other cuts, unknown-kind
+/// entries, and explicit edge (`"in"`/`"out"`) transitions, which a
+/// pair entry outranks in [`transition_for_pair`] — is left
+/// untouched; only `track.transitions` is mutated, `track.clips` is
+/// only read (for ids, in stored order).
+///
+/// Duplicate entries for one cut are applied in slice order (last
+/// wins) and each counts toward the returned total. An empty `cuts`
+/// slice therefore changes nothing and returns `0` (unlike T986's
+/// replace-all, which would clear the track).
+pub fn apply_transition_cuts_to_track(
+    track: &mut model::Track,
+    cuts: &[(usize, TransitionKind, f64)],
+) -> usize {
+    let mut applied = 0;
+    for &(clip_index, kind, duration_sec) in cuts {
+        let Some(next_index) = clip_index.checked_add(1) else {
+            continue;
+        };
+        let (Some(clip_a), Some(clip_b)) = (
+            track.clips.get(clip_index),
+            track.clips.get(next_index),
+        ) else {
+            continue;
+        };
+        if clip_a.id.is_empty() || clip_b.id.is_empty() {
+            continue;
+        }
+        let clip_a_id = clip_a.id.clone();
+        let clip_b_id = clip_b.id.clone();
+        let duration = clamp_duration_for(kind, duration_sec);
+        match track.transitions.iter().position(|transition| {
+            transition.edge.is_none()
+                && transition.clip_a_id == clip_a_id
+                && transition.clip_b_id.as_deref() == Some(clip_b_id.as_str())
+        }) {
+            Some(position) => {
+                let existing = &mut track.transitions[position];
+                existing.transition_type = kind.as_str().to_string();
+                existing.duration = duration;
+            }
+            None => track.transitions.push(model::Transition {
+                id: format!("transition-{clip_index}"),
+                clip_a_id,
+                clip_b_id: Some(clip_b_id),
+                edge: None,
+                transition_type: kind.as_str().to_string(),
+                duration,
+                params: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            }),
+        }
+        applied += 1;
+    }
+    applied
+}
+
+/// Read a track's indexed transition cuts back: one
+/// `(clip_index, kind, duration_sec)` per cut with a known-kind pair
+/// transition, in ascending cut-index order. Pure read — `track` is
+/// not mutated.
+///
+/// This is the inverse of [`apply_transition_cuts_to_track`]: for
+/// each consecutive clip pair (in stored order) the first pair entry
+/// (no `edge`, matching `clipAId`/`clipBId`) whose `transition_type`
+/// parses via [`TransitionKind::from_wire_str`] wins.
+///
+/// Skipped, never coerced (mirroring [`CutTransition::from_model`]):
+/// pair entries whose `transition_type` is not a known core wire
+/// string (an unknown entry does not block a later known entry for
+/// the same cut), explicit edge transitions (read those per-clip via
+/// [`transition_for_clip`]), cuts touching an empty clip id, and
+/// duplicate pair entries past the first known one. The returned
+/// duration is normalised per-kind ([`clamp_duration_for`]: finite
+/// values into the kind's `[min, max]`, non-finite to the kind's
+/// default), so a cut written by [`apply_transition_cuts_to_track`]
+/// round-trips exactly, while a stored out-of-range duration is
+/// reported clamped.
+pub fn transition_cuts_from_track(
+    track: &model::Track,
+) -> Vec<(usize, TransitionKind, f64)> {
+    let mut cuts = Vec::new();
+    for (clip_index, pair) in track.clips.windows(2).enumerate() {
+        if pair[0].id.is_empty() || pair[1].id.is_empty() {
+            continue;
+        }
+        let cut = track
+            .transitions
+            .iter()
+            .filter(|transition| {
+                transition.edge.is_none()
+                    && transition.clip_a_id == pair[0].id
+                    && transition.clip_b_id.as_deref() == Some(pair[1].id.as_str())
+            })
+            .find_map(|transition| {
+                let kind = TransitionKind::from_wire_str(&transition.transition_type)?;
+                Some((
+                    clip_index,
+                    kind,
+                    clamp_duration_for(kind, transition.duration),
+                ))
+            });
+        if let Some(cut) = cut {
+            cuts.push(cut);
+        }
+    }
+    cuts
+}
+
+/// [`apply_transition_cuts_to_track`] on the timeline's first track:
+/// `model::Timeline` has no transitions vec of its own (transitions
+/// live on each `model::Track`), and the requested signature carries
+/// no track selector, so `cuts` address `timeline.tracks[0]` only —
+/// later tracks are left untouched. Returns the applied count, or
+/// `0` when the timeline has no tracks (or every entry is
+/// out-of-bounds for the first track). Prefer
+/// [`apply_transition_cuts_to_track`] when a specific track is meant.
+pub fn apply_transition_cuts_to_timeline(
+    timeline: &mut model::Timeline,
+    cuts: &[(usize, TransitionKind, f64)],
+) -> usize {
+    match timeline.tracks.first_mut() {
+        Some(track) => apply_transition_cuts_to_track(track, cuts),
+        None => 0,
+    }
+}
+
+/// [`transition_cuts_from_track`] on the timeline's first track (see
+/// [`apply_transition_cuts_to_timeline`] for why first-track): the
+/// inverse of that wrapper. Returns an empty vec for a timeline with
+/// no tracks. Pure read.
+pub fn transition_cuts_from_timeline(
+    timeline: &model::Timeline,
+) -> Vec<(usize, TransitionKind, f64)> {
+    match timeline.tracks.first() {
+        Some(track) => transition_cuts_from_track(track),
+        None => Vec::new(),
+    }
 }
 
 /// Render the transitions panel into `ui`: cut selector (prev/next buttons
@@ -3918,5 +4108,233 @@ mod tests {
         assert_eq!(sync_track_transitions(&mut no_clips, &cuts), 0);
         assert!(no_clips.transitions.is_empty());
         assert!(transitions_from_track(&no_clips).is_empty());
+    }
+
+    // --- indexed transition cuts (T1307) -----------------------------------
+    //
+    // `model::Clip` has no transition fields and `model::Timeline` no
+    // transitions vec, so these apply/read on `Track.transitions`
+    // (cut index i = pair between clips i and i + 1).
+
+    /// `model::Timeline` holding exactly `tracks` (other fields inert).
+    fn timeline_with_tracks(
+        tracks: Vec<crate::model::Track>,
+    ) -> crate::model::Timeline {
+        crate::model::Timeline {
+            tracks,
+            subtitles: Vec::new(),
+            duration: 0.0,
+            markers: Vec::new(),
+            beat_markers: None,
+            beat_analysis: None,
+            background_fill_mode: None,
+            layout_background_color: None,
+            master_audio_rack: None,
+            master_plugin_rack: None,
+            audio_buses: None,
+            mixer_snapshots: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn apply_transition_cuts_to_track_roundtrips_via_from_track() {
+        let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
+        let cuts = vec![
+            (0, TransitionKind::Wipe, 0.75),
+            (1, TransitionKind::Crossfade, 1.0),
+        ];
+        assert_eq!(apply_transition_cuts_to_track(&mut track, &cuts), 2);
+
+        // Written as pair transitions on clips i / i + 1: wire kind,
+        // clamped duration, deterministic id, no edge.
+        assert_eq!(track.transitions.len(), 2);
+        assert_eq!(track.transitions[0].id, "transition-0");
+        assert_eq!(track.transitions[0].clip_a_id, "a");
+        assert_eq!(track.transitions[0].clip_b_id.as_deref(), Some("b"));
+        assert_eq!(track.transitions[0].edge, None);
+        assert_eq!(track.transitions[0].transition_type, "wipe");
+        assert_eq!(track.transitions[0].duration, 0.75);
+        assert_eq!(track.transitions[1].clip_a_id, "b");
+        assert_eq!(track.transitions[1].clip_b_id.as_deref(), Some("c"));
+        assert_eq!(track.transitions[1].transition_type, "crossfade");
+        assert_eq!(track.transitions[1].duration, 1.0);
+
+        assert_eq!(transition_cuts_from_track(&track), cuts);
+    }
+
+    #[test]
+    fn apply_transition_cuts_to_track_skips_oob_and_last_clip() {
+        let mut track = track_with_clip_ids(&["a", "b"], Vec::new());
+        // Only cut 0 has a following clip: 1 is the last clip, and
+        // 99 / usize::MAX are out of bounds (checked_add must not
+        // overflow). Skipped entries are not counted.
+        let applied = apply_transition_cuts_to_track(
+            &mut track,
+            &[
+                (0, TransitionKind::Wipe, 0.5),
+                (1, TransitionKind::Zoom, 0.5),
+                (99, TransitionKind::Glitch, 0.5),
+                (usize::MAX, TransitionKind::Flash, 0.5),
+            ],
+        );
+        assert_eq!(applied, 1);
+        assert_eq!(track.transitions.len(), 1);
+        assert_eq!(
+            transition_cuts_from_track(&track),
+            vec![(0, TransitionKind::Wipe, 0.5)]
+        );
+
+        // Single-clip and empty tracks have no cuts at all.
+        let mut single = track_with_clip_ids(&["only"], Vec::new());
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut single,
+                &[(0, TransitionKind::Wipe, 0.5)]
+            ),
+            0
+        );
+        assert!(single.transitions.is_empty());
+        let mut no_clips = track_with_clip_ids(&[], Vec::new());
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut no_clips,
+                &[(0, TransitionKind::Wipe, 0.5)]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn apply_transition_cuts_to_track_clamps_duration_per_kind() {
+        // Flash range is 0.1..=1.0 (default 0.3), narrower than the
+        // global panel range, so clamping is the per-kind one.
+        let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut track,
+                &[
+                    (0, TransitionKind::Flash, 99.0),
+                    (1, TransitionKind::Flash, 0.0),
+                ],
+            ),
+            2
+        );
+        assert_eq!(track.transitions[0].transition_type, "flash");
+        assert_eq!(track.transitions[0].duration, 1.0, "clamped to Flash max");
+        assert_eq!(track.transitions[1].duration, 0.1, "clamped to Flash min");
+        assert_eq!(
+            transition_cuts_from_track(&track),
+            vec![(0, TransitionKind::Flash, 1.0), (1, TransitionKind::Flash, 0.1)]
+        );
+
+        // Non-finite falls back to the kind's own default (0.3 for
+        // Flash), upserting the existing cut-0 entry in place.
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut track,
+                &[(0, TransitionKind::Flash, f64::NAN)]
+            ),
+            1
+        );
+        assert_eq!(track.transitions.len(), 2, "upsert, not append");
+        assert_eq!(track.transitions[0].duration, 0.3);
+    }
+
+    #[test]
+    fn apply_transition_cuts_to_track_upserts_and_preserves_other_entries() {
+        let mut existing =
+            model_transition("keep-me", "a", Some("b"), None, "crossfade", 1.0);
+        existing.params.insert(
+            "direction".to_string(),
+            serde_json::Value::String("left".to_string()),
+        );
+        let mut track = track_with_clip_ids(
+            &["a", "b", "c"],
+            vec![
+                existing,
+                model_transition("edge-c", "c", None, Some("out"), "glitch", 1.25),
+            ],
+        );
+
+        // Upsert cut 0: kind/duration change in place; id, params and
+        // the unrelated edge entry survive (unlike T986 replace-all).
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut track,
+                &[(0, TransitionKind::Wipe, 0.75)],
+            ),
+            1
+        );
+        assert_eq!(track.transitions.len(), 2);
+        assert_eq!(track.transitions[0].id, "keep-me");
+        assert_eq!(track.transitions[0].transition_type, "wipe");
+        assert_eq!(track.transitions[0].duration, 0.75);
+        assert_eq!(
+            track.transitions[0].params.get("direction"),
+            Some(&serde_json::Value::String("left".to_string()))
+        );
+        assert_eq!(track.transitions[1].id, "edge-c");
+
+        // Empty cuts change nothing (no replace-all clearing).
+        assert_eq!(apply_transition_cuts_to_track(&mut track, &[]), 0);
+        assert_eq!(track.transitions.len(), 2);
+    }
+
+    #[test]
+    fn transition_cuts_from_track_skips_unknown_wire_and_edge_entries() {
+        let track = track_with_clip_ids(
+            &["a", "b", "c"],
+            vec![
+                // Unknown wire ("dissolve" is not a core type): skipped,
+                // not coerced, and not blocking the known entry below.
+                model_transition("bad", "a", Some("b"), None, "dissolve", 1.0),
+                model_transition("good", "a", Some("b"), None, "zoom", 0.5),
+                model_transition("pair-bc", "b", Some("c"), None, "crossfade", 1.0),
+                // Edge entry: not a pair cut, ignored here.
+                model_transition("edge-c", "c", None, Some("out"), "wipe", 1.25),
+            ],
+        );
+        assert_eq!(
+            transition_cuts_from_track(&track),
+            vec![
+                (0, TransitionKind::Zoom, 0.5),
+                (1, TransitionKind::Crossfade, 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_transition_cuts_to_timeline_targets_first_track_only() {
+        // No tracks: nothing applied, nothing read.
+        let mut empty = timeline_with_tracks(Vec::new());
+        assert_eq!(
+            apply_transition_cuts_to_timeline(
+                &mut empty,
+                &[(0, TransitionKind::Wipe, 0.75)],
+            ),
+            0
+        );
+        assert!(transition_cuts_from_timeline(&empty).is_empty());
+
+        // First track only: the second track is untouched, and the
+        // timeline read-back is the first track's inverse.
+        let mut timeline = timeline_with_tracks(vec![
+            track_with_clip_ids(&["a", "b", "c"], Vec::new()),
+            track_with_clip_ids(&["x", "y"], Vec::new()),
+        ]);
+        assert_eq!(
+            apply_transition_cuts_to_timeline(
+                &mut timeline,
+                &[(0, TransitionKind::Wipe, 0.75)],
+            ),
+            1
+        );
+        assert_eq!(timeline.tracks[0].transitions.len(), 1);
+        assert!(timeline.tracks[1].transitions.is_empty());
+        assert_eq!(
+            transition_cuts_from_timeline(&timeline),
+            vec![(0, TransitionKind::Wipe, 0.75)]
+        );
     }
 }

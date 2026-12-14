@@ -153,53 +153,6 @@ fn export_source_time_sec(
     (in_point + frame_index as f64 / fps - clip_start).max(in_point)
 }
 
-/// Preview-overlay view of one typed shape clip (T723): kind parsed
-/// from the model's wire `shape_type` (unknown kinds paint as
-/// `Rect`), timing/id copied, and fill/stroke colours and stroke
-/// width read from the opaque style value when they carry the
-/// `default_shape_style` shape (`fill.color` / `stroke.color` hex,
-/// `stroke.width`); everything else keeps the overlay defaults.
-/// TODO: no transform-to-`rect_frac` mapping is defined by the
-/// shapes module, so the centred half-size rect (and full opacity)
-/// is used for every shape.
-fn shape_overlay_clip_from_model(clip: &model::ShapeClip) -> crate::shapes::ShapeOverlayClip {
-    let mut overlay = crate::shapes::ShapeOverlayClip::default();
-    overlay.id = clip.id.clone();
-    overlay.start_sec = clip.start_time;
-    overlay.duration_sec = clip.duration;
-    overlay.kind = crate::shapes::ShapeKind::from_wire_str(&clip.shape_type)
-        .unwrap_or(crate::shapes::ShapeKind::Rect);
-    if let Some(fill) = clip
-        .style
-        .get("fill")
-        .and_then(|fill| fill.get("color"))
-        .and_then(|color| color.as_str())
-        .and_then(parse_hex_color)
-    {
-        overlay.fill_rgba = fill;
-    }
-    if let Some(stroke) = clip
-        .style
-        .get("stroke")
-        .and_then(|stroke| stroke.get("color"))
-        .and_then(|color| color.as_str())
-        .and_then(parse_hex_color)
-    {
-        overlay.stroke_rgba = stroke;
-    }
-    if let Some(width) = clip
-        .style
-        .get("stroke")
-        .and_then(|stroke| stroke.get("width"))
-        .and_then(|width| width.as_f64())
-    {
-        if width.is_finite() && width > 0.0 {
-            overlay.stroke_width_px = width as f32;
-        }
-    }
-    overlay
-}
-
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested below)
 // ---------------------------------------------------------------------------
@@ -1290,15 +1243,17 @@ impl NativeEditorApp {
     /// so a finished take is detected by `takes` growing across the
     /// render and reported on `status_line`; take click-to-seek does
     /// not exist upstream yet (placement wave), so no seek is wired.
-    /// The meter sampler is silence: honest while no capture backend
-    /// exists (`backend_wired` stays false; `fake_mic_level` is
-    /// dev-only and must not pose as a microphone).
+    /// The meter sampler is silence: honest while no capture stream is
+    /// held (`fake_mic_level` is dev-only and must not pose as a
+    /// microphone). The `backend_wired` flag is the T1208 probe
+    /// ([`crate::voiceover::backend_wired`]: a usable default input
+    /// device is present) — device presence is not record success, so
+    /// capture errors from the backend still surface in the panel.
     fn voiceover_window(&mut self, ctx: &egui::Context) {
         // Per-frame sync before rendering: canonical transport
-        // playhead, timeline content duration (transport duration —
+        // playhead and timeline content duration (transport duration —
         // set from the project in `rebuild_from_project` — widened by
-        // the furthest clip end, as in `sync_typed_from_mirror`), and
-        // honest not-wired backend state.
+        // the furthest clip end, as in `sync_typed_from_mirror`).
         self.voiceover.playhead_sec = self.transport.playhead_sec;
         let content_end = self
             .timeline_clips
@@ -1311,15 +1266,19 @@ impl NativeEditorApp {
         } else {
             0.0
         };
-        self.voiceover.backend_wired = false;
         if !self.voiceover_open {
+            // T1208: probe (device enumeration) only while the window
+            // is open; closed, `backend_wired` keeps its last probed
+            // value instead of re-enumerating every frame.
             return;
         }
+        self.voiceover.backend_wired = crate::voiceover::backend_wired();
         let takes_before = self.voiceover.takes.len();
         let mut open = self.voiceover_open;
         egui::Window::new(self.i18n.t("Voiceover", &[]))
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.label(crate::voiceover::default_device_summary());
                 crate::voiceover::render_voiceover_panel(
                     ui,
                     &mut self.voiceover,
@@ -2383,13 +2342,22 @@ impl NativeEditorApp {
                         media.map(|m| m.media_type),
                         track.track_type,
                     );
-                    self.timeline_clips.push(timeline::TimelineClip::new(
-                        track_idx,
-                        clip.start_time as f32,
-                        clip.duration as f32,
-                        label,
-                        color_for_kind(kind),
-                    ));
+                    // T1081 H1: seed the mirror's bare `keyframe_secs`
+                    // from the model lanes (sorted deduped union of lane
+                    // times; `derived_keyframe_secs` over
+                    // `model::Clip::keyframes`).
+                    self.timeline_clips.push(
+                        timeline::TimelineClip::new(
+                            track_idx,
+                            clip.start_time as f32,
+                            clip.duration as f32,
+                            label,
+                            color_for_kind(kind),
+                        )
+                        .with_keyframes(crate::keyframes::derived_keyframe_secs_from_model(
+                            &clip.keyframes,
+                        )),
+                    );
                     self.clip_media.push(ClipMediaRef {
                         model_clip_id: Some(clip.id.clone()),
                         model_media_id: Some(clip.media_id.clone()),
@@ -2435,13 +2403,18 @@ impl NativeEditorApp {
                         .iter()
                         .position(|t| t.id == tc.track_id)
                         .unwrap_or(0);
-                    self.timeline_clips.push(timeline::TimelineClip::new(
-                        track_idx,
-                        tc.start_time as f32,
-                        tc.duration as f32,
-                        tc.text.clone(),
-                        color_for_kind(inspector::ClipKind::Text),
-                    ));
+                    self.timeline_clips.push(
+                        timeline::TimelineClip::new(
+                            track_idx,
+                            tc.start_time as f32,
+                            tc.duration as f32,
+                            tc.text.clone(),
+                            color_for_kind(inspector::ClipKind::Text),
+                        )
+                        .with_keyframes(crate::keyframes::derived_keyframe_secs_from_model(
+                            &tc.keyframes,
+                        )),
+                    );
                     self.clip_media.push(ClipMediaRef {
                         model_clip_id: Some(tc.id.clone()),
                         model_media_id: None,
@@ -2466,14 +2439,11 @@ impl NativeEditorApp {
             mixer_state.sync_master_from_timeline(&f.project.timeline);
             self.mixer_state = mixer_state;
             self.mixer_bindings = mixer_bindings;
-            self.shape_overlay_clips = f
-                .project
-                .shape_clips
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(shape_overlay_clip_from_model)
-                .collect();
+            // T1114/T1211: the shapes module's project snapshot is the
+            // mapper (its legacy full-frame rect for unit-scale clips
+            // is intentional and pinned there); no private mapper here.
+            self.shape_overlay_clips =
+                crate::shapes::shapes_snapshot_from_project(&f.project);
             if f.project.timeline.duration.is_finite() && f.project.timeline.duration > 0.0 {
                 duration = f.project.timeline.duration;
             }
@@ -2506,9 +2476,10 @@ impl NativeEditorApp {
     }
 
     /// Push mirror start/duration edits back into the typed project by
-    /// model clip id (loaded clips and pool-added clips), and refresh
-    /// `modifiedAt` / timeline duration. Native text clips are not
-    /// written back yet (known stub).
+    /// model clip id (loaded clips and pool-added clips), sync mirror
+    /// `keyframe_secs` edits into the model lanes (see the write-back
+    /// block below), and refresh `modifiedAt` / timeline duration.
+    /// Native text clips are not written back yet (known stub).
     fn sync_typed_from_mirror(&mut self) {
         let Some(f) = &mut self.project_file else {
             return;

@@ -1943,11 +1943,17 @@ impl CaptionsPanelState {
     /// [`Self::trim_cues_to_range`] pattern). An empty query replaces
     /// nothing and returns `0`.
     pub fn replace_all_matches(&mut self) -> usize {
+        let before = self.cues.clone();
         let selected = self.selected.filter(|idx| *idx < self.cues.len());
         let opts = self.caption_search.sanitized();
         let replacement = self.replacement.clone();
         let replaced = replace_caption_matches(&mut self.cues, &opts, &replacement);
         self.selected = selected;
+        // `replaced > 0` with replacement == query leaves every text
+        // identical, so gate on the snapshot, not the count alone.
+        if !same_cues(&self.cues, &before) {
+            self.changed = true;
+        }
         replaced
     }
 
@@ -2069,7 +2075,15 @@ pub fn render_captions_panel(
     match state.selected.filter(|idx| *idx < state.cues.len()) {
         Some(idx) => {
             ui.label("Selected caption");
-            ui.add(egui::TextEdit::multiline(&mut state.cues[idx].text));
+            // The only direct cue-field edit in this panel (there are
+            // no time/speaker widgets here; time edits go through the
+            // wrappers above). Snapshot-compare so a re-commit of the
+            // same text does not dirty the panel.
+            let text_before = state.cues[idx].text.clone();
+            let response = ui.add(egui::TextEdit::multiline(&mut state.cues[idx].text));
+            if response.changed() && state.cues[idx].text != text_before {
+                state.changed = true;
+            }
             if ui.button("Delete cue").clicked() {
                 state.delete_selected();
             }
@@ -4174,5 +4188,197 @@ mod tests {
         assert_eq!(state.replace_all_matches(), 0);
         assert_eq!(state.cues[0].text, "hi hi");
         assert_eq!(state.cues[1].text, "say hi");
+    }
+
+    // -- change tracking (T1247): `changed` / take / has / mark_clean ---------
+
+    #[test]
+    fn changed_flag_default_and_from_model_seed_clean_take_and_mark_clean_clear() {
+        // Both constructors start clean, field and accessor alike.
+        assert!(!CaptionsPanelState::default().changed);
+        assert!(!CaptionsPanelState::default().has_changed());
+        let seeded = CaptionsPanelState::from_model(&[model_subtitle()]);
+        assert!(!seeded.changed);
+        assert!(!seeded.has_changed());
+        assert!(!CaptionsPanelState::from_model(&[]).has_changed());
+
+        // A real edit sets the flag; take_changed reports then clears
+        // it, and a second take finds nothing.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 2.0, "a"), cue(3.0, 5.0, "b")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        assert!(!state.has_changed());
+        assert!(state.update_selected_text("a-edited"));
+        assert!(state.changed);
+        assert!(state.has_changed());
+        assert!(state.take_changed(), "take returns the previous value");
+        assert!(!state.has_changed());
+        assert!(!state.take_changed(), "second take finds nothing to report");
+
+        // mark_clean clears without reporting.
+        assert!(state.update_selected_text("a-again"));
+        assert!(state.has_changed());
+        state.mark_clean();
+        assert!(!state.has_changed());
+        assert!(!state.take_changed());
+    }
+
+    #[test]
+    fn changed_flag_noop_text_edit_and_missing_selection_do_not_set() {
+        // Re-committing the same text is a valid edit (returns true)
+        // but not an actual change, so the flag stays clean. The
+        // render multiline edit uses the same snapshot-diff gate (the
+        // egui widget itself needs a live Context to exercise, so the
+        // differs check is the testable seam here).
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 2.0, "a")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.update_selected_text("a"));
+        assert!(!state.has_changed(), "same-text re-commit must not dirty");
+        assert_eq!(state.cues[0].text, "a");
+
+        // No selection / out-of-bounds selection: false and clean.
+        state.selected = None;
+        assert!(!state.update_selected_text("b"));
+        assert!(!state.has_changed());
+        state.selected = Some(99);
+        assert!(!state.update_selected_text("b"));
+        assert!(!state.has_changed());
+        assert_eq!(state.cues[0].text, "a", "failed edits never touch the cue");
+    }
+
+    #[test]
+    fn changed_flag_add_delete_split_merge_set_only_on_success() {
+        // Add always inserts a cue -> dirty; take clears it.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(10.0, 12.0, "later")],
+            draft_text: "new".to_string(),
+            ..CaptionsPanelState::default()
+        };
+        assert!(!state.has_changed());
+        state.add_caption_at_playhead(0.0);
+        assert!(state.has_changed());
+        assert!(state.take_changed());
+
+        // Delete with no selection is a clean no-op; a real delete
+        // dirties.
+        state.selected = None;
+        assert!(state.delete_selected().is_none());
+        assert!(!state.has_changed());
+        state.selected = Some(0);
+        assert!(state.delete_selected().is_some());
+        assert!(state.has_changed());
+        state.mark_clean();
+
+        // Split: a playhead on the cue edge rejects and stays clean;
+        // a strictly interior split dirties. Merge back dirties too,
+        // and merging the resulting last cue (no next) stays clean.
+        let mut state = CaptionsPanelState {
+            cues: vec![CaptionCueView::new(
+                0.0,
+                4.0,
+                "hello world",
+                Some("Ada".to_string()),
+            )],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        assert!(!state.split_selected_at_playhead(0.0));
+        assert!(!state.has_changed());
+        assert!(state.split_selected_at_playhead(2.0));
+        assert!(state.has_changed());
+        assert!(state.take_changed());
+
+        assert!(state.merge_selected_with_next());
+        assert!(state.has_changed());
+        state.mark_clean();
+        assert!(!state.merge_selected_with_next(), "only cue has no next");
+        assert!(!state.has_changed());
+        state.selected = None;
+        assert!(!state.split_selected_at_playhead(1.0));
+        assert!(!state.has_changed());
+    }
+
+    #[test]
+    fn changed_flag_shift_nudge_trim_replace_sort_set_only_on_actual_change() {
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(1.0, 3.0, "a"), cue(5.0, 7.0, "b")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        // Shift wrappers: zero/invalid deltas stay clean, a real move
+        // dirties.
+        assert!(!state.shift_selected(0.0));
+        assert!(!state.has_changed());
+        assert!(state.shift_selected(1.0));
+        assert!(state.has_changed());
+        state.mark_clean();
+        assert_eq!(state.shift_cues(0.0), 0);
+        assert!(!state.has_changed());
+        assert_eq!(state.shift_cues(1.0), 2);
+        assert!(state.has_changed());
+        state.mark_clean();
+
+        // Nudge: a min-duration rejection stays clean; a real edge
+        // move dirties. Cues are now "a" (3.0, 5.0), "b" (6.0, 8.0).
+        assert!(!state.nudge_selected_edge(CueEdge::Start, 10.0));
+        assert!(!state.has_changed());
+        assert!(state.nudge_selected_edge(CueEdge::End, 1.0));
+        assert!(state.has_changed());
+        state.mark_clean();
+
+        // Selection-only moves never dirty.
+        assert_eq!(state.click_cue(1), Some(6.0));
+        assert!(!state.has_changed());
+
+        // Trim: a range covering every cue unchanged stays clean, an
+        // invalid range stays clean, but a clamp-only trim (removed
+        // == 0, cue times changed) dirties.
+        assert_eq!(state.trim_cues_to_range(0.0, 100.0), 0);
+        assert!(!state.has_changed());
+        assert_eq!(state.trim_cues_to_range(5.0, 5.0), 0);
+        assert!(!state.has_changed());
+        assert_eq!(state.trim_cues_to_range(4.0, 100.0), 0);
+        assert!(state.has_changed(), "clamped start is an actual change");
+        state.mark_clean();
+
+        // Sort: already-sorted is clean; actually reordering dirties,
+        // and re-sorting the sorted list stays clean.
+        state.sort_cues();
+        assert!(!state.has_changed());
+        let mut unsorted = CaptionsPanelState {
+            cues: vec![cue(5.0, 7.0, "b"), cue(0.0, 2.0, "a")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        unsorted.sort_cues();
+        assert!(unsorted.has_changed());
+        unsorted.mark_clean();
+        unsorted.sort_cues();
+        assert!(!unsorted.has_changed());
+
+        // Replace-all: replacing text with itself replaces matches but
+        // changes nothing, so it stays clean; a different replacement
+        // dirties, and a no-match replace stays clean.
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "hello hello"), cue(2.0, 3.0, "nothing")],
+            selected: Some(0),
+            caption_search: search_opts("hello", false, false),
+            replacement: "hello".to_string(),
+            ..CaptionsPanelState::default()
+        };
+        assert_eq!(state.replace_all_matches(), 2);
+        assert!(!state.has_changed(), "identical replacement is a no-op");
+        state.replacement = "bye".to_string();
+        assert_eq!(state.replace_all_matches(), 2);
+        assert!(state.has_changed());
+        state.mark_clean();
+        state.caption_search.query = "zzz".to_string();
+        assert_eq!(state.replace_all_matches(), 0);
+        assert!(!state.has_changed());
     }
 }

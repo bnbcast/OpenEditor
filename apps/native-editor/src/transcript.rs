@@ -68,6 +68,24 @@
 //! prefix, search behaviour is unchanged (legacy substring /
 //! speaker-name search plus phrase search).
 //!
+//! Optional fuzzy search (T1302, FUZZY-SEARCH-DESIGN.md T1118): when the
+//! panel's `Fuzzy` toggle is on (default off), phrase search also accepts
+//! normalized tokens within a small char-Levenshtein distance of the query
+//! (budget in [`fuzzy_token_budget`]: <=1 edit for query tokens of <=4
+//! chars, <=2 for longer; decision D1). A lone query token still matches
+//! by substring at score 0; multi-token queries use whole-token fuzzy
+//! comparison over consecutive windows within one cue, scores summed.
+//! Enumeration is occurrence-complete and non-overlapping per cue
+//! (decision D3) — toggling fuzzy on never drops an exact occurrence in
+//! the ordinary scan, and exact hits carry `score: 0` on
+//! [`TranscriptMatch`]. Guardrails (D4): fuzzy scanning covers at most
+//! [`MAX_FUZZY_CUES_SCANNED`] cues and queries of at most
+//! [`MAX_FUZZY_QUERY_TOKENS`] tokens; beyond those caps — or for tokens
+//! over [`MAX_FUZZY_TOKEN_CHARS`] chars — it falls back to exact matching
+//! for the affected cue/query/candidate (exact and legacy paths are never
+//! capped). With fuzzy off (the default) search behaviour is byte-for-byte
+//! the pre-fuzzy behaviour.
+//!
 //! Multi-clip search (T1134, T1119 design Phase 1 / Option A): native
 //! subtitles are timeline-global (one list per timeline, no per-media
 //! store), so [`search_multi_clip`] reuses the phrase/speaker matcher
@@ -722,14 +740,29 @@ pub fn matching_word_count(cues: &[TranscriptCueView], query: &str) -> usize {
 pub struct TranscriptMatch {
     pub cue_index: usize,
     pub word_range: Range<usize>,
+    /// Total edit distance of the match: `0` for an exact/substring hit,
+    /// otherwise the summed per-token Levenshtein distance from a fuzzy
+    /// hit (see [`fuzzy_phrase_match`]). Exact search always yields `0`.
+    pub score: usize,
 }
 
 impl TranscriptMatch {
-    /// Faithful constructor: indices are stored as given.
+    /// Faithful constructor: indices are stored as given, `score` is `0`
+    /// (an exact hit).
     pub fn new(cue_index: usize, word_range: Range<usize>) -> Self {
         Self {
             cue_index,
             word_range,
+            score: 0,
+        }
+    }
+
+    /// Constructor with an explicit fuzzy `score` (see the `score` field).
+    pub fn with_score(cue_index: usize, word_range: Range<usize>, score: usize) -> Self {
+        Self {
+            cue_index,
+            word_range,
+            score,
         }
     }
 
@@ -828,6 +861,238 @@ pub fn search_transcript_words_filtered(
     query: &str,
     speaker: Option<&str>,
 ) -> Vec<TranscriptMatch> {
+    // Exact entry point: delegates with `fuzzy: false`, so the exact
+    // result set (and every match's `score: 0`) is unchanged.
+    search_transcript_words_fuzzy_filtered(cues, query, speaker, false)
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzy search (T1302, FUZZY-SEARCH-DESIGN.md T1118): opt-in Levenshtein
+// token matching over the exact phrase scanner above.
+// ---------------------------------------------------------------------------
+
+/// Fuzzy scan cue cap (T1118 §3.7): with fuzzy on, at most the first
+/// `MAX_FUZZY_CUES_SCANNED` cues of the input slice are scanned for
+/// fuzzy-only hits. Cues past the cap still match exactly (the exact
+/// scan is uncapped) — the documented asymmetry of decision D4.
+pub const MAX_FUZZY_CUES_SCANNED: usize = 10_000;
+
+/// Fuzzy query-token cap (T1118 §3.7): a query with more than
+/// `MAX_FUZZY_QUERY_TOKENS` normalized tokens gets no fuzzy matching at
+/// all — fuzzy search falls back to exact matching for the whole query
+/// (never a truncated query, which would fabricate phrase matches).
+pub const MAX_FUZZY_QUERY_TOKENS: usize = 8;
+
+/// Fuzzy token char cap (T1118 §3.7): fuzzy distance is skipped (the
+/// candidate is rejected) when either token exceeds this many chars.
+/// Exact equality and the lone-token substring rule are unaffected.
+pub const MAX_FUZZY_TOKEN_CHARS: usize = 64;
+
+/// Exact Levenshtein distance over chars (insert/delete/substitute,
+/// cost 1), computed with a two-row DP in O(min(len)) space. Char-based,
+/// not byte-based, so `edit_distance("café", "cafe") == 1`. Delegates to
+/// the bounded core with `max = max(char_len(a), char_len(b))` (an upper
+/// bound on any true distance, so the bounded core's sentinel is
+/// unreachable here). Pure.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let max = a_chars.len().max(b_chars.len());
+    edit_distance_bounded(&a_chars, &b_chars, max)
+}
+
+/// Bounded Levenshtein core over chars: returns the exact distance when
+/// it is `<= max`, otherwise the sentinel `max + 1`. Exits early when
+/// `|len_a - len_b| > max` and as soon as a completed DP row's minimum
+/// exceeds `max` (the row-minimum test mirrors the web `editDistance`).
+/// Pure.
+fn edit_distance_bounded(a: &[char], b: &[char], max: usize) -> usize {
+    if a == b {
+        return 0;
+    }
+    if a.len().abs_diff(b.len()) > max {
+        return max + 1;
+    }
+    // Keep the shorter string on the row axis: O(min(n, m)) space.
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() {
+        // `|long| - 0 <= max` was checked above, so this is the distance.
+        return long.len();
+    }
+    let mut previous: Vec<usize> = (0..=short.len()).collect();
+    let mut current = vec![0usize; short.len() + 1];
+    for (i, &long_char) in long.iter().enumerate() {
+        current[0] = i + 1;
+        let mut row_min = current[0];
+        for (j, &short_char) in short.iter().enumerate() {
+            let cost = if long_char == short_char { 0 } else { 1 };
+            let value = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+            current[j + 1] = value;
+            if value < row_min {
+                row_min = value;
+            }
+        }
+        if row_min > max {
+            return max + 1;
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[short.len()]
+}
+
+/// Allowed fuzzy edits for a normalized query token, by its **char**
+/// length (T1118 §3.2, decision D1): `0` for an empty token, `<= 1` for
+/// 1–4 chars, `<= 2` for 5+ chars. (Deliberately looser than the web
+/// source-transcript budget `len <= 3 -> 0, len <= 7 -> 1, else 2`;
+/// isolated here so flipping the rule is a one-function change.) Pure.
+pub fn fuzzy_token_budget(query_token: &str) -> usize {
+    match query_token.chars().count() {
+        0 => 0,
+        len if len <= 4 => 1,
+        _ => 2,
+    }
+}
+
+/// Per-token comparison shared by the fuzzy primitives and the panel
+/// scanner: `Some(score)` when `cue_token` matches `query_token`, where
+/// score `0` is an exact hit (equality, or — when `allow_substring` —
+/// cue-contains-query, the lone-token rule) and any other score is the
+/// bounded Levenshtein distance. With `use_fuzzy` false only the exact
+/// rules apply (this is the pre-fuzzy token comparison, unchanged).
+/// Fuzzy distance is skipped when either token exceeds
+/// [`MAX_FUZZY_TOKEN_CHARS`] chars or the length difference alone
+/// exceeds [`fuzzy_token_budget`]. Tokens are assumed already
+/// normalized (see [`normalize_search_token`]). Pure.
+fn token_match_score(
+    query_token: &str,
+    cue_token: &str,
+    allow_substring: bool,
+    use_fuzzy: bool,
+) -> Option<usize> {
+    if query_token.is_empty() {
+        return None;
+    }
+    if allow_substring && cue_token.contains(query_token) {
+        return Some(0);
+    }
+    if cue_token == query_token {
+        return Some(0);
+    }
+    if !use_fuzzy {
+        return None;
+    }
+    let query_len = query_token.chars().count();
+    let cue_len = cue_token.chars().count();
+    if query_len > MAX_FUZZY_TOKEN_CHARS || cue_len > MAX_FUZZY_TOKEN_CHARS {
+        return None;
+    }
+    let budget = fuzzy_token_budget(query_token);
+    if budget == 0 || query_len.abs_diff(cue_len) > budget {
+        return None;
+    }
+    let query_chars: Vec<char> = query_token.chars().collect();
+    let cue_chars: Vec<char> = cue_token.chars().collect();
+    let distance = edit_distance_bounded(&query_chars, &cue_chars, budget);
+    (distance <= budget).then_some(distance)
+}
+
+/// Best single-token fuzzy match within one cue's normalized tokens:
+/// `(word_range, score)` with `word_range = i..i+1` and score `0` for an
+/// exact/substring hit (a cue token containing the query token beats any
+/// edit distance), else the edit distance when within
+/// [`fuzzy_token_budget`]. Lowest score wins; ties go to the earliest
+/// token index. An empty query token or empty `cue_tokens` yields
+/// `None`. Tokens are assumed already normalized. Pure.
+pub fn fuzzy_token_match(
+    query_token: &str,
+    cue_tokens: &[String],
+) -> Option<(Range<usize>, usize)> {
+    if query_token.is_empty() || cue_tokens.is_empty() {
+        return None;
+    }
+    let mut best: Option<(Range<usize>, usize)> = None;
+    for (index, cue_token) in cue_tokens.iter().enumerate() {
+        let Some(score) = token_match_score(query_token, cue_token, true, true) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, best_score)| score < *best_score) {
+            best = Some((index..index + 1, score));
+            if score == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Best consecutive-window fuzzy phrase match within one cue's
+/// normalized tokens: every query token must be within its own
+/// [`fuzzy_token_budget`] of the aligned cue token (whole-token
+/// comparison — the lone-token substring rule does not apply inside a
+/// multi-token window), and the score is the summed edit distance.
+/// Lowest total wins; ties go to the earliest start. A single query
+/// token defers to [`fuzzy_token_match`] scoring (substring = score 0).
+/// An empty query, or a query longer than the cue, yields `None`.
+/// Tokens are assumed already normalized. Pure.
+pub fn fuzzy_phrase_match(
+    query_tokens: &[String],
+    cue_tokens: &[String],
+) -> Option<(Range<usize>, usize)> {
+    if query_tokens.is_empty() || cue_tokens.len() < query_tokens.len() {
+        return None;
+    }
+    if query_tokens.len() == 1 {
+        return fuzzy_token_match(&query_tokens[0], cue_tokens);
+    }
+    let mut best: Option<(Range<usize>, usize)> = None;
+    for start in 0..=(cue_tokens.len() - query_tokens.len()) {
+        let mut total = 0usize;
+        let mut qualifies = true;
+        for (offset, query_token) in query_tokens.iter().enumerate() {
+            match token_match_score(query_token, &cue_tokens[start + offset], false, true) {
+                Some(score) => total += score,
+                None => {
+                    qualifies = false;
+                    break;
+                }
+            }
+        }
+        if qualifies && best.as_ref().is_none_or(|(_, best_score)| total < *best_score) {
+            best = Some((start..start + query_tokens.len(), total));
+            if total == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// [`search_transcript_words_filtered`] with a `fuzzy` flag (T1118 §4):
+/// `fuzzy: false` is identical to [`search_transcript_words_filtered`]
+/// (every match scores `0`). With `fuzzy: true` the same scanner —
+/// query/cue normalization and the sanitized-equality speaker prefilter
+/// of T840/T982, within-cue consecutive windows, non-overlapping
+/// left-to-right enumeration (decision D3: every occurrence, not just
+/// the best per cue) — compares tokens with [`token_match_score`]'s
+/// fuzzy rule plugged into the token-comparison step, recording the
+/// summed distance as each match's `score`.
+///
+/// Guardrails (T1118 §3.7, applied here so every caller is safe): fuzzy
+/// scanning covers at most the first [`MAX_FUZZY_CUES_SCANNED`] cues —
+/// later cues are still scanned exactly, so an exact hit past the cap
+/// is found while a fuzzy-only hit there is not; a query with more than
+/// [`MAX_FUZZY_QUERY_TOKENS`] tokens falls back to exact matching for
+/// the whole query (never truncated); tokens over
+/// [`MAX_FUZZY_TOKEN_CHARS`] chars never fuzzy-match (exact/substring
+/// still apply). Pure.
+pub fn search_transcript_words_fuzzy_filtered(
+    cues: &[TranscriptCueView],
+    query: &str,
+    speaker: Option<&str>,
+    fuzzy: bool,
+) -> Vec<TranscriptMatch> {
     let needle = search_query_tokens(query);
     if needle.is_empty() {
         return Vec::new();
@@ -837,6 +1102,9 @@ pub fn search_transcript_words_filtered(
     let wanted = speaker
         .and_then(sanitized_speaker_name)
         .map(|name| name.to_lowercase());
+    // Over the query-token cap fuzzy is disabled entirely (exact
+    // fallback for every cue, uncapped) — see the fn docs.
+    let fuzzy_active = fuzzy && needle.len() <= MAX_FUZZY_QUERY_TOKENS;
     let mut matches = Vec::new();
     for (cue_index, cue) in cues.iter().enumerate() {
         if let Some(wanted) = &wanted {
@@ -846,24 +1114,35 @@ pub fn search_transcript_words_filtered(
                 continue;
             }
         }
+        // Past the cue cap this cue is scanned exactly (see fn docs).
+        let use_fuzzy = fuzzy_active && cue_index < MAX_FUZZY_CUES_SCANNED;
         let hay = cue_word_tokens(cue);
         if hay.len() < needle.len() {
             continue;
         }
         let mut start = 0;
         while start + needle.len() <= hay.len() {
-            let hit = if needle.len() == 1 {
-                hay[start].contains(needle[0].as_str())
+            let score = if needle.len() == 1 {
+                token_match_score(&needle[0], &hay[start], true, use_fuzzy)
             } else {
-                hay[start..start + needle.len()]
-                    .iter()
-                    .zip(&needle)
-                    .all(|(here, target)| here == target)
+                let mut total = 0usize;
+                let mut qualifies = true;
+                for (offset, target) in needle.iter().enumerate() {
+                    match token_match_score(target, &hay[start + offset], false, use_fuzzy) {
+                        Some(distance) => total += distance,
+                        None => {
+                            qualifies = false;
+                            break;
+                        }
+                    }
+                }
+                qualifies.then_some(total)
             };
-            if hit {
+            if let Some(score) = score {
                 matches.push(TranscriptMatch {
                     cue_index,
                     word_range: start..start + needle.len(),
+                    score,
                 });
                 start += needle.len();
             } else {
@@ -872,6 +1151,21 @@ pub fn search_transcript_words_filtered(
         }
     }
     matches
+}
+
+/// [`search_transcript_words_filtered`] with fuzzy matching always on
+/// (T1118): the speaker-prefiltered fuzzy variant of
+/// [`search_transcript_words`]. See
+/// [`search_transcript_words_fuzzy_filtered`] for the scoring,
+/// enumeration (D3), and guardrail semantics; pass
+/// `search_transcript_words_fuzzy_filtered(..., false)` for the exact
+/// scanner. Pure.
+pub fn search_transcript_words_fuzzy(
+    cues: &[TranscriptCueView],
+    query: &str,
+    speaker: Option<&str>,
+) -> Vec<TranscriptMatch> {
+    search_transcript_words_fuzzy_filtered(cues, query, speaker, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1346,6 +1640,7 @@ pub fn search_multi_clip(
                 matches.push(TranscriptMatch {
                     cue_index,
                     word_range: 0..cue_word_count(cue),
+                    score: 0,
                 });
             }
         }
@@ -2211,6 +2506,16 @@ pub struct TranscriptPanelState {
     /// Raw search field text (normalization happens on use, see
     /// [`normalize_search_query`]).
     pub search_text: String,
+    /// Opt-in fuzzy phrase matching (T1118): `false` (the default in
+    /// [`Self::new`] / [`Self::from_model`] / `Default`) is the exact
+    /// pre-fuzzy search, unchanged; `true` also accepts tokens within
+    /// [`fuzzy_token_budget`] edits (see
+    /// [`search_transcript_words_fuzzy_filtered`]). Ephemeral like
+    /// `search_text`: not persisted. Prefer [`Self::set_fuzzy`], which
+    /// invalidates the match cursor/cache; direct assignment is still
+    /// honoured by [`Self::search_matches`] (the cache key includes this
+    /// flag, so a stale cursor is reset on the next refresh).
+    pub fuzzy: bool,
     /// Cursor into the current phrase matches: `Some(i)` indexes
     /// [`Self::search_matches`] (the match [`Self::current_match`] returns).
     /// `None` until `next_match`/`prev_match` runs, and reset to `None`
@@ -2226,6 +2531,11 @@ pub struct TranscriptPanelState {
     /// a mismatch on refresh means the query changed behind the setters'
     /// back (direct field edit) and also resets the cursor.
     pub cached_matches_query: String,
+    /// `fuzzy` snapshot `cached_matches` were computed with; part of the
+    /// cache key alongside `cached_matches_query` — a mismatch on
+    /// refresh (direct `fuzzy` assignment bypassing
+    /// [`Self::set_fuzzy`]) also resets the cursor.
+    pub cached_matches_fuzzy: bool,
     /// The word most recently clicked, if any. Kept across searches; the
     /// panel highlights it whenever its cue is visible.
     pub selected_word: Option<(usize, usize)>,
@@ -2257,9 +2567,11 @@ impl TranscriptPanelState {
         Self {
             cues,
             search_text: String::new(),
+            fuzzy: false,
             match_cursor: None,
             cached_matches: Vec::new(),
             cached_matches_query: String::new(),
+            cached_matches_fuzzy: false,
             selected_word: None,
             whisper_model_path: None,
             whisper_language: None,
@@ -2274,9 +2586,11 @@ impl TranscriptPanelState {
         Self {
             cues,
             search_text: String::new(),
+            fuzzy: false,
             match_cursor: None,
             cached_matches: Vec::new(),
             cached_matches_query: String::new(),
+            cached_matches_fuzzy: false,
             selected_word: None,
             whisper_model_path: None,
             whisper_language: None,
@@ -2310,6 +2624,16 @@ impl TranscriptPanelState {
         self.invalidate_search_matches();
     }
 
+    /// Set the opt-in fuzzy toggle (see [`Self::fuzzy`]). Any
+    /// phrase-match cursor/cache is invalidated, mirroring
+    /// [`Self::set_search_text`]: a cursor into the exact-only match
+    /// list must never carry into the fuzzy list, and vice versa. Pure
+    /// state update.
+    pub fn set_fuzzy(&mut self, fuzzy: bool) {
+        self.fuzzy = fuzzy;
+        self.invalidate_search_matches();
+    }
+
     /// Clear the search field (all cues visible again, nothing highlighted;
     /// the match cursor resets to `None` and there are no matches).
     pub fn clear_search(&mut self) {
@@ -2326,6 +2650,7 @@ impl TranscriptPanelState {
         self.match_cursor = None;
         self.cached_matches.clear();
         self.cached_matches_query.clear();
+        self.cached_matches_fuzzy = false;
     }
 
     /// Recompute the phrase matches for the current search text, store
@@ -2336,8 +2661,13 @@ impl TranscriptPanelState {
         // Parse the `speaker:` prefix fresh each refresh so the cache
         // follows the raw search text however it was edited.
         let (speaker, text) = parse_speaker_query(&self.search_text);
-        let matches = search_transcript_words_filtered(&self.cues, &text, speaker.as_deref());
-        if self.cached_matches_query != self.search_text {
+        let matches =
+            search_transcript_words_fuzzy_filtered(&self.cues, &text, speaker.as_deref(), self.fuzzy);
+        // The cache key is (query text, fuzzy flag): a change to either
+        // behind the setters' back (direct field assignment) resets the
+        // cursor, exactly as a query change does.
+        if self.cached_matches_query != self.search_text || self.cached_matches_fuzzy != self.fuzzy
+        {
             self.match_cursor = None;
         }
         if self
@@ -2348,6 +2678,7 @@ impl TranscriptPanelState {
         }
         self.cached_matches = matches.clone();
         self.cached_matches_query = self.search_text.clone();
+        self.cached_matches_fuzzy = self.fuzzy;
         matches
     }
 
@@ -2359,12 +2690,17 @@ impl TranscriptPanelState {
     /// [`search_transcript_words_filtered`]); a speaker-only query
     /// (`speaker:Ann`) has an empty text part and therefore no phrase
     /// matches, though its cues still show via
-    /// [`Self::visible_cue_indices`]. Recomputed fresh on each call —
+    /// [`Self::visible_cue_indices`]. With [`Self::fuzzy`] on, the fuzzy
+    /// scanner ([`search_transcript_words_fuzzy_filtered`]) is used
+    /// instead, under the same speaker prefilter. Recomputed fresh on each call —
     /// the panel is small, and this keeps the result correct even if
     /// `cues`/`search_text` were assigned directly. Pure.
     pub fn search_matches(&self) -> Vec<TranscriptMatch> {
         let (speaker, text) = parse_speaker_query(&self.search_text);
-        search_transcript_words_filtered(&self.cues, &text, speaker.as_deref())
+        // Dispatch on the `fuzzy` field itself (not only the setter), so
+        // direct assignment behaves like direct `search_text` assignment;
+        // with `fuzzy: false` this is the exact pre-fuzzy result.
+        search_transcript_words_fuzzy_filtered(&self.cues, &text, speaker.as_deref(), self.fuzzy)
     }
 
     /// The match the cursor currently points at, or `None` when no match
@@ -2667,6 +3003,7 @@ pub fn render_transcript_panel(
 
     let has_matches = !state.search_matches().is_empty();
     let search_before = state.search_text.clone();
+    let fuzzy_before = state.fuzzy;
     ui.horizontal(|ui| {
         ui.label("Search:");
         let search_response = ui.add(
@@ -2676,6 +3013,15 @@ pub fn render_transcript_panel(
         // The TextEdit binds `search_text` directly, bypassing
         // `set_search_text`; a changed value invalidates the match cursor.
         if state.search_text != search_before {
+            state.invalidate_search_matches();
+        }
+        // Opt-in fuzzy toggle (T1118), mirroring the web source-transcript
+        // checkbox. It binds `fuzzy` directly, bypassing `set_fuzzy`; a
+        // changed value invalidates the match cursor/cache like the
+        // TextEdit change above.
+        ui.checkbox(&mut state.fuzzy, "Fuzzy")
+            .on_hover_text("Match words with small spelling differences");
+        if state.fuzzy != fuzzy_before {
             state.invalidate_search_matches();
         }
         // Enter = next match, Shift+Enter = prev (mirrors the web panel),
@@ -2766,6 +3112,7 @@ pub fn render_transcript_panel(
     let phrase_matches = state.search_matches();
     state.cached_matches = phrase_matches.clone();
     state.cached_matches_query = state.search_text.clone();
+    state.cached_matches_fuzzy = state.fuzzy;
     let active_match = state
         .match_cursor
         .and_then(|index| phrase_matches.get(index).cloned());

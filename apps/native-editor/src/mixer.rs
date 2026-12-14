@@ -543,8 +543,9 @@ impl Default for MixerState {
 
 impl MixerState {
     /// Create a mixer from `tracks` (each sanitized) with unity
-    /// master gain and the master limiter enabled. `track_names` starts as blank placeholders
-    /// parallel to `tracks` (one `""` per track, rendered as
+    /// master gain and the master limiter enabled. `track_names`
+    /// starts as blank placeholders parallel to `tracks` (one `""`
+    /// per track, rendered as
     /// `Track {i+1}`); supply real names via
     /// [`MixerState::sync_track_names`] or build the state with
     /// `mixer_state_from_tracks`, which reads `Track.name`.
@@ -1214,7 +1215,10 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     }
 
     ui.separator();
+    // Checkbox first so it claims its desired width before the
+    // slider takes the remaining row width.
     ui.horizontal(|ui| {
+        ui.checkbox(&mut state.master_limiter_enabled, "Master limiter");
         ui.add(
             Slider::new(&mut state.master_gain_db, MIN_GAIN_DB..=MAX_GAIN_DB)
                 .text("Master")
@@ -1222,7 +1226,6 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
                 .show_value(true)
                 .custom_formatter(|v, _| format!("{v:+.1} dB")),
         );
-        ui.checkbox(&mut state.master_limiter_enabled, "Master limiter");
     });
 
     state.sanitize();
@@ -2768,12 +2771,17 @@ mod tests {
         mixer.sync_master_from_timeline(&tl);
         assert_eq!(mixer.master_gain_db, 0.0);
         assert_eq!(mixer.tracks, tracks_before, "sync leaves tracks alone");
+        assert!(
+            !mixer.master_limiter_enabled,
+            "state-only limiter flag survives sync untouched"
+        );
 
         // Sync reads the timeline-level master rack.
         let tl = model_timeline(Some(model_rack(Some(0.5), Some(-0.375))));
         mixer.sync_master_from_timeline(&tl);
         approx(mixer.master_gain_db, -6.020_6);
         assert_eq!(mixer.tracks, tracks_before, "sync leaves tracks alone");
+        assert!(!mixer.master_limiter_enabled, "sync leaves limiter alone");
 
         // Apply writes the (sanitized) master back, preserving pan.
         mixer.master_gain_db = 3.0;
@@ -2786,6 +2794,10 @@ mod tests {
         approx(master_gain_db_from_timeline(&tl), 3.0);
         assert_eq!(master_pan(&tl), Some(-0.375), "wrapper leaves pan alone");
         assert_eq!(mixer.tracks, tracks_before, "apply leaves tracks alone");
+        assert!(
+            !mixer.master_limiter_enabled,
+            "apply neither writes nor alters the state-only limiter flag"
+        );
 
         // A dirty (NaN) master sanitizes to unity on apply.
         mixer.master_gain_db = f32::NAN;
@@ -2793,6 +2805,119 @@ mod tests {
         assert_eq!(master_volume(&tl), Some(1.0));
         assert_eq!(master_gain_db_from_timeline(&tl), 0.0);
         assert_eq!(master_pan(&tl), Some(-0.375), "pan still untouched");
+        assert!(!mixer.master_limiter_enabled, "limiter still untouched");
+    }
+
+    // --- master limiter (state-only; T1290) ------------------------------
+    //
+    // The model (`Timeline` / `AudioRack`) has no limiter-enabled
+    // field, so there is no sync channel to round-trip through:
+    // the flag lives only in `MixerState`, defaults to `true`, and
+    // the master sync/apply wrappers must leave it untouched while
+    // syncing the gain around it.
+
+    #[test]
+    fn master_limiter_enabled_defaults_to_true_in_every_constructor() {
+        assert!(MixerState::default().master_limiter_enabled);
+        assert!(MixerState::new(Vec::new()).master_limiter_enabled);
+        assert!(
+            MixerState::new(vec![track(0.0, false, false)]).master_limiter_enabled
+        );
+        // The tracks-only bridge constructors cannot read a timeline
+        // (and the flag is state-only anyway): they start enabled.
+        assert!(mixer_state_from_tracks(&[]).master_limiter_enabled);
+        let tracks = [model_track(
+            "a",
+            model::TrackType::Audio,
+            false,
+            false,
+            None,
+        )];
+        assert!(mixer_state_from_tracks(&tracks).master_limiter_enabled);
+        let (mixer, _) = mixer_state_and_bindings_from_tracks(&tracks);
+        assert!(mixer.master_limiter_enabled);
+        // The manual Default (not derived, which would be `false`)
+        // agrees with the from-tracks empty case.
+        assert_eq!(mixer_state_from_tracks(&[]), MixerState::default());
+    }
+
+    #[test]
+    fn master_limiter_enabled_sanitize_preserves_and_reset_restores() {
+        for enabled in [true, false] {
+            let mut mixer = MixerState {
+                tracks: vec![track(999.0, true, false)],
+                track_names: vec![String::new()],
+                master_gain_db: f32::NAN,
+                master_limiter_enabled: enabled,
+            };
+            mixer.sanitize();
+            assert_eq!(
+                mixer.master_limiter_enabled, enabled,
+                "sanitize preserves limiter = {enabled} while clamping gains"
+            );
+            assert_eq!(mixer.master_gain_db, 0.0);
+            assert_eq!(mixer.tracks[0].gain_db, MAX_GAIN_DB);
+
+            // Reset (via Default) restores the enabled default no
+            // matter which way the flag was left.
+            mixer.reset();
+            assert!(mixer.master_limiter_enabled);
+            assert_eq!(mixer, MixerState::default());
+        }
+    }
+
+    #[test]
+    fn master_limiter_enabled_is_state_only_across_sync_and_apply() {
+        for enabled in [true, false] {
+            let mut mixer = MixerState::default();
+            mixer.master_limiter_enabled = enabled;
+
+            // Sync from an absent rack: gain reads unity, the
+            // state-only flag is left exactly as-is.
+            mixer.sync_master_from_timeline(&model_timeline(None));
+            assert_eq!(mixer.master_gain_db, 0.0);
+            assert_eq!(mixer.master_limiter_enabled, enabled);
+
+            // Sync from a present rack + apply back: the gain moves
+            // in both directions, the flag never does, and the
+            // model's pan (the untouched sentinel) is preserved.
+            let mut tl = model_timeline(Some(model_rack(Some(0.5), Some(-0.375))));
+            mixer.sync_master_from_timeline(&tl);
+            approx(mixer.master_gain_db, -6.020_6);
+            assert_eq!(mixer.master_limiter_enabled, enabled);
+
+            mixer.master_gain_db = 3.0;
+            mixer.apply_master_to_timeline(&mut tl);
+            approx(
+                master_volume(&tl).expect("volume") as f32,
+                gain_db_to_linear(3.0),
+            );
+            assert_eq!(master_pan(&tl), Some(-0.375), "pan untouched");
+            assert_eq!(mixer.master_limiter_enabled, enabled);
+
+            // State-only roundtrip within one mixer: apply then sync
+            // back round-trips the gain and preserves the flag.
+            mixer.sync_master_from_timeline(&tl);
+            approx(mixer.master_gain_db, 3.0);
+            assert_eq!(mixer.master_limiter_enabled, enabled);
+
+            // No model channel exists: a *different* mixer synced
+            // from that timeline picks up the gain but keeps its own
+            // (default-enabled) flag — `false` does not transfer,
+            // because there is no field to transfer it through.
+            let mut other = MixerState::default();
+            other.sync_master_from_timeline(&tl);
+            approx(other.master_gain_db, 3.0);
+            assert!(
+                other.master_limiter_enabled,
+                "sync cannot read a limiter the model does not store \
+                 (source mixer had limiter = {enabled})"
+            );
+
+            // Clone (the only persistence the flag has today)
+            // round-trips the value itself.
+            assert_eq!(mixer.clone().master_limiter_enabled, enabled);
+        }
     }
 
     // --- panel smoke (headless egui) -------------------------------------
@@ -2816,6 +2941,7 @@ mod tests {
             // whitespace-only, row 2 has no stored name at all.
             track_names: vec!["  Vox  ".to_string(), "   ".to_string()],
             master_gain_db: 999.0,
+            master_limiter_enabled: false,
         };
         // Logical (non-egui-text) label checks for the rows below.
         assert_eq!(mixer.track_display_name(0), "Vox");
@@ -2842,6 +2968,10 @@ mod tests {
             vec!["  Vox  ".to_string(), "   ".to_string()],
             "rendering sanitizes gains/pans, never the stored names"
         );
+        assert!(
+            !mixer.master_limiter_enabled,
+            "limiter checkbox value preserved without input"
+        );
 
         // An empty mixer still renders (placeholder + master slider)
         // and sanitizes the master.
@@ -2849,6 +2979,7 @@ mod tests {
             tracks: Vec::new(),
             track_names: Vec::new(),
             master_gain_db: f32::INFINITY,
+            master_limiter_enabled: true,
         };
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -2856,6 +2987,7 @@ mod tests {
             });
         });
         assert_eq!(empty.master_gain_db, 0.0);
+        assert!(empty.master_limiter_enabled, "enabled limiter preserved");
 
         // The named row renderer alone sanitizes pan the same way.
         let mut row = track_with_pan(0.0, false, false, -999.0);

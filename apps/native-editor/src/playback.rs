@@ -261,8 +261,7 @@ impl FramePumpConfig {
     /// (finite and positive passes through, everything else — negative,
     /// `NaN`, infinite, `-0.0` — becomes `0.0`), and every other field
     /// comes from the sanitised copy too. `source` and `loop_mode` are
-    /// preserved; `self` is unchanged. Mirrors
-    /// `audio_out::AudioPreviewConfig::with_start_sec`.
+    /// preserved; `self` is unchanged.
     pub fn with_start_sec(&self, start_sec: f64) -> Self {
         let mut config = self.sanitized();
         config.start_sec = sanitize_start(start_sec);

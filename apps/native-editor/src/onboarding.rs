@@ -354,6 +354,69 @@ impl OnboardingState {
     }
 }
 
+// -- Wizard UI helpers (T1332) ---------------------------------------
+//
+// Free-function centralizations of the arithmetic / title lookups the
+// `app.rs` wizard spells inline (the step heading via
+// [`OnboardingStep::label`], Finish-vs-Next at the last content step).
+// Only the real content steps are counted: `Done` is terminal (never
+// recorded in `completed`) and excluded from [`step_count`].
+
+/// Zero-based index of `step` in [`ONBOARDING_STEPS`] (delegates to
+/// [`OnboardingStep::index`]): `Welcome` 0 .. `Shortcuts` 3, and the
+/// terminal `Done` 4 — i.e. [`step_count`] (one past the last real
+/// step), since `Done` is excluded from the real-step count.
+pub const fn step_index(step: OnboardingStep) -> usize {
+    step.index()
+}
+
+/// Number of real content steps, excluding the terminal `Done`:
+/// `Welcome..=Shortcuts` (4) — [`ONBOARDING_STEPS`] length minus the
+/// trailing `Done`, the same slicing as [`OnboardingState::skip`].
+pub const fn step_count() -> usize {
+    ONBOARDING_STEPS.len() - 1
+}
+
+/// Wizard progress as a fraction in `0.0..=1.0`: distinct real
+/// content steps recorded in `completed` divided by [`step_count`].
+/// A `Done` state is `1.0` regardless of `completed`. Counting only
+/// the canonical real steps (rather than `completed.len()`) means
+/// duplicate or `Done` entries in a programmatically assigned,
+/// unsanitized `completed` cannot inflate the fraction; the result
+/// is clamped to `0.0..=1.0` regardless.
+pub fn progress_fraction(state: &OnboardingState) -> f32 {
+    if state.current() == OnboardingStep::Done {
+        return 1.0;
+    }
+    let total = step_count();
+    if total == 0 {
+        return 0.0;
+    }
+    let completed_real = ONBOARDING_STEPS[..total]
+        .iter()
+        .filter(|&step| state.completed.contains(&step))
+        .count();
+    (completed_real as f32 / total as f32).clamp(0.0, 1.0)
+}
+
+/// Title of the step following `step` ([`OnboardingStep::next`]),
+/// reusing the canonical [`OnboardingStep::label`] strings already in
+/// this file (no new copy): `Welcome` -> `"Format"`, `Format` ->
+/// `"Templates"`, `Templates` -> `"Shortcuts"`, `Shortcuts` ->
+/// `"Done"`. At the terminal `Done`, `next()` maps to itself, so
+/// this also returns `"Done"`.
+pub const fn next_step_title(step: OnboardingStep) -> &'static str {
+    step.next().label()
+}
+
+/// Whether `step` is the last real content step (`Shortcuts`): the
+/// step whose advance finishes the flow, where a wizard shows
+/// Finish instead of Next. `Done` is terminal and excluded from the
+/// real steps, so it (and every earlier step) is not the last step.
+pub const fn is_last_step(step: OnboardingStep) -> bool {
+    step_index(step) + 1 == step_count()
+}
+
 /// The `completed` sanitizing rules (T908 semantics, unchanged):
 /// drop `Done` (never recorded as completed) and dedupe, keeping
 /// first-occurrence order. Nothing else is clamped or reordered.
@@ -922,6 +985,115 @@ mod tests {
         let mut valid = OnboardingState::new();
         valid.advance();
         assert_eq!(sanitize_loaded_state(&valid), valid);
+    }
+
+    #[test]
+    fn t1332_step_index_count_last_step_and_next_step_title() {
+        // Real steps exclude the terminal Done.
+        assert_eq!(step_count(), 4);
+        assert_eq!(OnboardingStep::total(), ONBOARDING_STEPS.len());
+        assert_eq!(step_index(Welcome), 0);
+        assert_eq!(step_index(Format), 1);
+        assert_eq!(step_index(Templates), 2);
+        assert_eq!(step_index(Shortcuts), 3);
+        // Done sits one past the last real step (== step_count()).
+        assert_eq!(step_index(Done), step_count());
+
+        // Only the last content step is last; Done is terminal.
+        assert!(!is_last_step(Welcome));
+        assert!(!is_last_step(Format));
+        assert!(!is_last_step(Templates));
+        assert!(is_last_step(Shortcuts));
+        assert!(!is_last_step(Done));
+
+        // Next-step titles reuse the canonical `label()` strings.
+        assert_eq!(next_step_title(Welcome), "Format");
+        assert_eq!(next_step_title(Format), "Templates");
+        assert_eq!(next_step_title(Templates), "Shortcuts");
+        assert_eq!(next_step_title(Shortcuts), "Done");
+        // Terminal: `next()` maps Done to itself.
+        assert_eq!(next_step_title(Done), "Done");
+        for step in ONBOARDING_STEPS.iter() {
+            assert_eq!(next_step_title(*step), step.next().label());
+        }
+    }
+
+    #[test]
+    fn t1332_progress_fraction_empty_half_and_done() {
+        // Empty progress.
+        let mut state = OnboardingState::new();
+        assert_eq!(progress_fraction(&state), 0.0);
+
+        state.advance();
+        assert_eq!(progress_fraction(&state), 0.25);
+
+        // Half: 2 of the 4 real steps completed.
+        state.advance();
+        assert_eq!(state.completed, vec![Welcome, Format]);
+        assert_eq!(progress_fraction(&state), 0.5);
+
+        state.advance();
+        assert_eq!(progress_fraction(&state), 0.75);
+
+        // Genuinely reaching Done (all real steps completed).
+        state.advance();
+        assert_eq!(state.current(), Done);
+        assert!(state.is_complete());
+        assert_eq!(progress_fraction(&state), 1.0);
+
+        // Skipping to Done is also full progress.
+        let mut skipped = OnboardingState::new();
+        skipped.skip();
+        assert_eq!(progress_fraction(&skipped), 1.0);
+
+        // A Done state is 1.0 even if `completed` is empty (e.g.
+        // loaded JSON pinning `current` to Done).
+        let done_bare =
+            state_from_json(r#"{"current":"Done","completed":[]}"#).expect("parses");
+        assert_eq!(done_bare.current(), Done);
+        assert!(done_bare.completed.is_empty());
+        assert_eq!(progress_fraction(&done_bare), 1.0);
+    }
+
+    #[test]
+    fn t1332_progress_fraction_duplicates_sanitized_via_json() {
+        // T1226 sanitized path: duplicates (and Done) are dropped on
+        // load, so the fraction counts each real step once.
+        let loaded = state_from_json(
+            r#"{"current":"Templates","completed":["Welcome","Welcome","Format","Done","Format"]}"#,
+        )
+        .expect("parses");
+        assert_eq!(loaded.completed, vec![Welcome, Format]);
+        assert_eq!(progress_fraction(&loaded), 0.5);
+
+        // Only Done entries sanitize away to no progress.
+        let loaded =
+            state_from_json(r#"{"current":"Welcome","completed":["Done","Done"]}"#)
+                .expect("parses");
+        assert!(loaded.completed.is_empty());
+        assert_eq!(progress_fraction(&loaded), 0.0);
+
+        // Even a programmatically assigned unsanitized `completed`
+        // (direct struct literal, bypassing serde) cannot inflate
+        // or overflow the fraction: distinct real steps only,
+        // clamped to 1.0.
+        let dirty = OnboardingState {
+            current: Templates,
+            completed: vec![Welcome, Welcome, Format, Format, Done],
+            skip_on_startup: false,
+            skipped: false,
+        };
+        assert_eq!(progress_fraction(&dirty), 0.5);
+
+        let overfull = OnboardingState {
+            current: Templates,
+            completed: vec![
+                Welcome, Format, Templates, Shortcuts, Welcome, Format, Templates, Shortcuts,
+            ],
+            skip_on_startup: false,
+            skipped: false,
+        };
+        assert_eq!(progress_fraction(&overfull), 1.0);
     }
 
     #[test]

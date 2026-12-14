@@ -51,7 +51,8 @@
 //!
 //! Searching/filtering is pure: [`filter_templates`] matches a
 //! trimmed, Unicode-lowercased substring against the name,
-//! description, id and each tag (a blank query matches all),
+//! description, id, category (pill label and raw source category)
+//! and each tag (a blank query matches all),
 //! optionally restricted to a [`TemplateCategory`], preserving
 //! input order; [`search_templates`] is the [`BUILTIN_TEMPLATES`]
 //! convenience. The gallery above filters by pill only; for a
@@ -761,11 +762,13 @@ pub fn category_counts() -> [(TemplateCategory, usize); 5] {
 /// `str::to_lowercase`), then matched as a single substring
 /// (internal spaces are preserved, so `"youtube intro"` only
 /// matches text containing that phrase) against each template's
-/// name, description and id, and against each tag individually
-/// (also lowercased, so `"short"` matches the `"shorts"` tag). A
-/// blank query (empty or all whitespace) matches every template,
-/// subject to `category`. Matching is case-insensitive for the
-/// full Unicode range, not just ASCII.
+/// name, description, id and category — both the pill label
+/// ([`TemplateCategory::label`], so `"general"` matches every
+/// General template) and the raw `source_category` — and against
+/// each tag individually (also lowercased, so `"short"` matches
+/// the `"shorts"` tag). A blank query (empty or all whitespace)
+/// matches every template, subject to `category`. Matching is
+/// case-insensitive for the full Unicode range, not just ASCII.
 ///
 /// `category` restricts the result with
 /// `TemplateCategory::matches` semantics: `None` and
@@ -793,6 +796,8 @@ pub fn filter_templates<'a>(
                     || template.name.to_lowercase().contains(&needle)
                     || template.description.to_lowercase().contains(&needle)
                     || template.id.to_lowercase().contains(&needle)
+                    || template.category.label().to_lowercase().contains(&needle)
+                    || template.source_category.to_lowercase().contains(&needle)
                     || template
                         .tags
                         .iter()
@@ -1951,7 +1956,7 @@ fn show_templates_gallery_inner(
             ui.label("Search:");
             ui.add(
                 egui::TextEdit::singleline(&mut **query)
-                    .hint_text("Search by name, tag or description…")
+                    .hint_text("Search by name, description, category or tag…")
                     .desired_width(240.0),
             );
             if !query.is_empty() && ui.button("Clear").clicked() {
@@ -2298,6 +2303,51 @@ mod tests {
             filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "builtin-product", None)),
             ["builtin-product-promo"]
         );
+    }
+
+    #[test]
+    fn filter_templates_matches_category_label_and_source_category() {
+        // Category-only terms: no built-in General template carries
+        // "general" in its name/description/id/tags, so these hits
+        // come from the category pill label alone.
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "general", None)),
+            ["builtin-lower-third", "builtin-slideshow"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(BUILTIN_TEMPLATES, "GENERAL", None)),
+            ["builtin-lower-third", "builtin-slideshow"]
+        );
+
+        // Isolated custom spec: name/description/id/tags carry none
+        // of the needle, so label and raw source-category matching
+        // are the only routes to a hit (and a different category
+        // word does not hit).
+        let mut custom = *spec("builtin-quote-card");
+        custom.id = "custom-plain";
+        custom.name = "Plain";
+        custom.description = "Plain description";
+        custom.tags = &["plain"];
+        custom.category = TemplateCategory::General;
+        custom.source_category = "misc-source";
+        let templates = [custom];
+
+        assert_eq!(
+            filtered_ids(&filter_templates(&templates, "general", None)),
+            ["custom-plain"]
+        );
+        assert_eq!(
+            filtered_ids(&filter_templates(&templates, "misc-source", None)),
+            ["custom-plain"]
+        );
+        assert!(filter_templates(&templates, "tiktok", None).is_empty());
+        // The pill restriction still applies on top of category text.
+        assert!(filter_templates(
+            BUILTIN_TEMPLATES,
+            "general",
+            Some(TemplateCategory::TikTok)
+        )
+        .is_empty());
     }
 
     #[test]

@@ -42,7 +42,15 @@
 //! [`WelcomeState::check_recovery`] asks
 //! [`crate::autosave::recovery_decision`] (against the sibling path
 //! from [`crate::project_io::autosave_path_for`]) and stores an
-//! offer in [`WelcomeState::recovery`]. `show_welcome*` renders a
+//! offer in [`WelcomeState::recovery`]. [`WelcomeState::with_dir`]
+//! (and thus [`WelcomeState::new`]) primes that check once and
+//! [`WelcomeState::refresh`] re-runs it — both via the private
+//! `refresh_recovery`, over the `*.autosave.oreel` files in
+//! [`WelcomeState::projects_dir`] with the newest promptable
+//! autosave winning — so the first render can show the banner
+//! without a manual refresh (T1310; see [`WelcomeState::refresh`]
+//! for why that one check is synchronous while the recents scan
+//! stays asynchronous, T1132). `show_welcome*` renders a
 //! dismissible banner for an offer; its Recover button calls
 //! [`WelcomeState::accept_recovery`] and stashes the autosave path
 //! in the pending slot drained by
@@ -1338,8 +1346,9 @@ pub struct WelcomeState {
     /// Templates gallery state (the active category pill).
     pub templates_state: TemplatesState,
     /// Crash-recovery offer for a project (see [`RecoveryPrompt`]);
-    /// [`Self::check_recovery`] (re)sets it, the banner in
-    /// `show_welcome*` renders an offer, and
+    /// `refresh_recovery` (run by [`Self::with_dir`] and
+    /// [`Self::refresh`]) and [`Self::check_recovery`] (re)set it,
+    /// the banner in `show_welcome*` renders an offer, and
     /// [`Self::dismiss_recovery`] / [`Self::accept_recovery`] settle it.
     pub recovery: RecoveryPrompt,
     /// Autosave path accepted via the recovery banner's Recover
@@ -1439,7 +1448,12 @@ impl WelcomeState {
     /// before reading `recent` / [`Self::selected`]. The one
     /// exception is the documented spawn-failure fallback, where
     /// the scan runs inline and the list is populated on return
-    /// (see the module docs).
+    /// (see the module docs). Crash recovery is the deliberate
+    /// exception to that asynchrony: `refresh_recovery` runs
+    /// synchronously before the scan spawns, so a promptable
+    /// autosave in `dir` is already in [`Self::recovery`] on
+    /// return and the first render can show the banner before the
+    /// recents land (see [`Self::refresh`]).
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
         let mut state = Self {
             recent: Vec::new(),
@@ -1454,6 +1468,7 @@ impl WelcomeState {
             scan_generation: 0,
             scan_pending: false,
         };
+        state.refresh_recovery();
         state.begin_scan();
         state
     }
@@ -1469,7 +1484,20 @@ impl WelcomeState {
     /// selection is clamped exactly as the old synchronous rescan
     /// clamped it (empty → `None`; `Some(i)` → `min(i, len - 1)`;
     /// `None` → `Some(0)` when non-empty).
+    ///
+    /// Also re-derives the crash-recovery offer synchronously
+    /// (`refresh_recovery`, the same prime [`Self::with_dir`]
+    /// runs): the recents scan stays on its background thread
+    /// (T1132), but recovery is only a bounded `projects_dir`
+    /// listing plus [`autosave::recovery_decision`] metadata
+    /// reads (mtimes only — no file contents are read), paid
+    /// inline here and at prime time rather than per frame, so a
+    /// newly appeared autosave is offered on return without
+    /// waiting for the respawned scan to poll in. A dismissed
+    /// offer is therefore re-offered by a refresh while its
+    /// autosave is still promptable.
     pub fn refresh(&mut self) {
+        self.refresh_recovery();
         self.begin_scan();
     }
 
@@ -1678,14 +1706,106 @@ impl WelcomeState {
     ///
     /// Best-effort and non-panicking: filesystem errors degrade
     /// inside `recovery_decision` exactly as documented there.
-    /// Call this when the project/scan changes (e.g. after
-    /// [`Self::refresh`] or a selection change), not once per
-    /// frame: re-checking would resurrect an offer the user just
-    /// dismissed via [`Self::dismiss_recovery`].
+    /// [`Self::with_dir`] (prime) and [`Self::refresh`] already
+    /// run the directory-wide version of this check via
+    /// `refresh_recovery`; call this directly when a specific
+    /// project's recoverability should be (re)checked, not once
+    /// per frame: re-checking would resurrect an offer the user
+    /// just dismissed via [`Self::dismiss_recovery`] (a later
+    /// `refresh` likewise re-offers a still-promptable autosave).
     pub fn check_recovery(&mut self, project_path: &Path) {
         let autosave_path = project_io::autosave_path_for(project_path);
         let decision = autosave::recovery_decision(project_path, &autosave_path);
         self.recovery = recovery_prompt_for_decision(project_path, decision);
+    }
+
+    /// Re-derive [`Self::recovery`] from the autosaves currently
+    /// in [`Self::projects_dir`] — the shared prime behind
+    /// [`Self::with_dir`] and [`Self::refresh`] (T1310). Lists
+    /// that one directory for `*.autosave.oreel` files (matched
+    /// case-insensitively, files only, mirroring
+    /// [`scan_recent_projects_in_dir`]), reconstructs each
+    /// autosave's project (`<stem>` + `PROJECT_EXTENSION`, next
+    /// to it; `autosave_path_for` writes exactly that suffix, so
+    /// [`Self::check_recovery`] re-derives the same autosave
+    /// path), and runs [`Self::check_recovery`] for it. The
+    /// single [`Self::recovery`] slot can hold only one offer, so
+    /// the promptable autosave with the newest mtime wins (ties
+    /// broken by autosave path, for determinism); when none
+    /// prompts — no autosave files, every autosave stale or
+    /// equal, or the directory missing/unreadable —
+    /// [`Self::recovery`] becomes [`RecoveryPrompt::None`],
+    /// replacing any previous offer. Enumerating autosaves
+    /// (rather than checking the scanned recents) also finds the
+    /// autosave-only case where the project file itself is gone,
+    /// and does not depend on the T1132 scan having landed.
+    ///
+    /// Synchronous by design: it runs once at prime time and on
+    /// each [`Self::refresh`], never per frame — one directory
+    /// listing plus `recovery_decision` metadata reads (mtimes
+    /// only; no file contents are read), acceptable inline next
+    /// to the background recents scan in exchange for the banner
+    /// being available on the first render / immediately after a
+    /// refresh. Never touches [`Self::pending_recovery_accept`].
+    fn refresh_recovery(&mut self) {
+        const AUTOSAVE_SUFFIX: &str = ".autosave.oreel";
+        let entries = match std::fs::read_dir(&self.projects_dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                self.recovery = RecoveryPrompt::None;
+                return;
+            }
+        };
+        let mut best: Option<RecoveryPrompt> = None;
+        for entry in entries.flatten() {
+            let is_file = entry
+                .file_type()
+                .map(|file_type| file_type.is_file())
+                .unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let autosave_path = entry.path();
+            let Some(file_name) = autosave_path.file_name().and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            if file_name.len() <= AUTOSAVE_SUFFIX.len()
+                || !file_name.to_lowercase().ends_with(AUTOSAVE_SUFFIX)
+            {
+                continue;
+            }
+            // The suffix is ASCII, so byte-slicing at its start
+            // is a char boundary and preserves the stem's case.
+            let stem = &file_name[..file_name.len() - AUTOSAVE_SUFFIX.len()];
+            let project_path =
+                autosave_path.with_file_name(format!("{stem}.{PROJECT_EXTENSION}"));
+            self.check_recovery(&project_path);
+            let RecoveryPrompt::Offer {
+                autosave_path: offered_path,
+                autosave_mtime,
+                ..
+            } = &self.recovery
+            else {
+                continue;
+            };
+            let is_newest = match &best {
+                None => true,
+                Some(RecoveryPrompt::Offer {
+                    autosave_path: best_path,
+                    autosave_mtime: best_mtime,
+                    ..
+                }) => {
+                    *autosave_mtime > *best_mtime
+                        || (*autosave_mtime == *best_mtime && *offered_path > *best_path)
+                }
+                Some(RecoveryPrompt::None) => true,
+            };
+            if is_newest {
+                best = Some(self.recovery.clone());
+            }
+        }
+        self.recovery = best.unwrap_or(RecoveryPrompt::None);
     }
 
     /// Whether [`Self::recovery`] currently holds an offer.
@@ -1694,8 +1814,10 @@ impl WelcomeState {
     }
 
     /// Dismiss the current recovery offer, if any: [`Self::recovery`]
-    /// becomes [`RecoveryPrompt::None`] (idempotent). The autosave
-    /// file itself is never deleted or modified, and a still-pending
+    /// becomes [`RecoveryPrompt::None`] (idempotent; a later
+    /// [`Self::refresh`] re-derives the offer and may re-offer a
+    /// still-promptable autosave). The autosave file itself is
+    /// never deleted or modified, and a still-pending
     /// [`Self::pending_recovery_accept`] from an earlier Recover
     /// click is left for [`Self::take_recovery_accept`] to drain.
     pub fn dismiss_recovery(&mut self) {
@@ -1704,7 +1826,9 @@ impl WelcomeState {
 
     /// Accept the current recovery offer: clears [`Self::recovery`]
     /// and returns the autosave path for the caller (app shell) to
-    /// load, or `None` when there was no offer. Does not fill
+    /// load, or `None` when there was no offer. Offers primed by
+    /// [`Self::with_dir`] / re-derived by [`Self::refresh`] accept
+    /// exactly like a [`Self::check_recovery`] offer. Does not fill
     /// [`Self::pending_recovery_accept`] — direct callers get the
     /// path from this return value; the welcome banner stashes it
     /// there instead (see [`Self::take_recovery_accept`]) because
@@ -3797,6 +3921,176 @@ mod tests {
         // Accepting through the state machine returns the canonical
         // autosave sibling and clears the offer.
         assert_eq!(state.accept_recovery(), Some(autosave_path.clone()));
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- recovery prime / refresh wiring (T1310) ---------------------
+    // `with_dir` and `refresh` run `refresh_recovery` synchronously
+    // over `projects_dir` (see the T842 tests above for the explicit
+    // `check_recovery` path); these cover that production wiring.
+
+    #[test]
+    fn with_dir_primes_recovery_prompt_and_accept_clears() {
+        let dir = temp_fixture_dir("recovery-prime");
+        let project = dir.join("movie.oreel");
+        let autosave_path = crate::project_io::autosave_path_for(&project);
+        std::fs::write(&project, b"{}").expect("write project fixture");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&autosave_path, b"{\"recovered\": true}")
+            .expect("write autosave fixture");
+
+        // Primed synchronously by `with_dir`: the offer is there
+        // before any `poll_scan` lands the async recents result,
+        // so the first render can show the banner.
+        let mut state = WelcomeState::with_dir(&dir);
+        match &state.recovery {
+            RecoveryPrompt::Offer {
+                project_path,
+                autosave_path: offered_path,
+                autosave_mtime,
+            } => {
+                assert_eq!(project_path, &project);
+                assert_eq!(offered_path, &autosave_path);
+                assert!(*autosave_mtime > 0, "offer carries the autosave mtime");
+            }
+            other => panic!("with_dir must prime a recovery offer, got {other:?}"),
+        }
+        assert!(state.has_recovery_offer());
+
+        // Accepting the primed offer returns the autosave path
+        // exactly once and clears it.
+        assert_eq!(state.accept_recovery(), Some(autosave_path.clone()));
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+        assert!(!state.has_recovery_offer());
+        assert_eq!(state.accept_recovery(), None);
+
+        // Settling the async scan does not resurrect the offer:
+        // `poll_scan` never re-derives recovery.
+        poll_until_scanned(&mut state);
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_picks_up_newly_appeared_autosave() {
+        let dir = temp_fixture_dir("recovery-refresh");
+        let project = dir.join("movie.oreel");
+        let autosave_path = crate::project_io::autosave_path_for(&project);
+        std::fs::write(&project, b"{}").expect("write project fixture");
+
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+        assert!(!state.has_recovery_offer());
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&autosave_path, b"{\"recovered\": true}")
+            .expect("write autosave fixture");
+
+        // `refresh` re-derives recovery synchronously, before the
+        // respawned background scan polls in.
+        state.refresh();
+        match &state.recovery {
+            RecoveryPrompt::Offer {
+                project_path,
+                autosave_path: offered_path,
+                autosave_mtime,
+            } => {
+                assert_eq!(project_path, &project);
+                assert_eq!(offered_path, &autosave_path);
+                assert!(*autosave_mtime > 0, "offer carries the autosave mtime");
+            }
+            other => panic!("refresh must pick up the new autosave, got {other:?}"),
+        }
+        assert!(state.has_recovery_offer());
+
+        poll_until_scanned(&mut state);
+        assert!(
+            state.has_recovery_offer(),
+            "polling the scan keeps the offer"
+        );
+        assert_eq!(state.accept_recovery(), Some(autosave_path));
+        assert_eq!(state.recovery, RecoveryPrompt::None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_dir_primes_autosave_only_but_not_stale_autosave() {
+        // Autosave-only: the project file is gone, so the autosave
+        // (found by enumerating `*.autosave.oreel`, not the
+        // recents list) is the only copy and must be offered.
+        {
+            let dir = temp_fixture_dir("recovery-prime-autosave-only");
+            let project = dir.join("movie.oreel");
+            let autosave_path = crate::project_io::autosave_path_for(&project);
+            std::fs::write(&autosave_path, b"{}").expect("write autosave fixture");
+            let mut state = WelcomeState::with_dir(&dir);
+            assert_eq!(
+                state.recovery.autosave_path(),
+                Some(autosave_path.as_path())
+            );
+            match &state.recovery {
+                RecoveryPrompt::Offer { project_path, .. } => {
+                    assert_eq!(project_path, &project);
+                }
+                other => panic!("autosave-only must offer recovery, got {other:?}"),
+            }
+            poll_until_scanned(&mut state);
+            assert!(state.has_recovery_offer());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Stale autosave (project written after it): the prime
+        // check maps UseProject to None, like `check_recovery`.
+        {
+            let dir = temp_fixture_dir("recovery-prime-stale");
+            let project = dir.join("movie.oreel");
+            let autosave_path = crate::project_io::autosave_path_for(&project);
+            std::fs::write(&autosave_path, b"{}").expect("write autosave fixture");
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&project, b"{}").expect("write project fixture");
+            let mut state = WelcomeState::with_dir(&dir);
+            assert_eq!(state.recovery, RecoveryPrompt::None);
+            assert!(!state.has_recovery_offer());
+            poll_until_scanned(&mut state);
+            assert_eq!(state.recovery, RecoveryPrompt::None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn with_dir_primes_newest_promptable_autosave() {
+        let dir = temp_fixture_dir("recovery-prime-newest");
+        let project_a = dir.join("a.oreel");
+        let project_b = dir.join("b.oreel");
+        let autosave_a = crate::project_io::autosave_path_for(&project_a);
+        let autosave_b = crate::project_io::autosave_path_for(&project_b);
+        std::fs::write(&project_a, b"{}").expect("write project fixture");
+        std::fs::write(&project_b, b"{}").expect("write project fixture");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&autosave_b, b"{}").expect("write autosave fixture");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&autosave_a, b"{}").expect("write newest autosave fixture");
+
+        // Both autosaves prompt; the single offer slot takes the
+        // newest autosave.
+        let mut state = WelcomeState::with_dir(&dir);
+        assert_eq!(
+            state.recovery.autosave_path(),
+            Some(autosave_a.as_path())
+        );
+        match &state.recovery {
+            RecoveryPrompt::Offer { project_path, .. } => {
+                assert_eq!(project_path, &project_a);
+            }
+            other => panic!("newest autosave must win the offer, got {other:?}"),
+        }
+        poll_until_scanned(&mut state);
+        assert_eq!(state.accept_recovery(), Some(autosave_a));
         assert_eq!(state.recovery, RecoveryPrompt::None);
 
         let _ = std::fs::remove_dir_all(&dir);

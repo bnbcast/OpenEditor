@@ -96,7 +96,7 @@
 use std::collections::BTreeMap;
 
 use egui::epaint::{EllipseShape, PathShape};
-use egui::{Grid, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
+use egui::{Button, Grid, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -477,7 +477,9 @@ impl ShapesAction {
 /// buttons. Clicking a button returns [`ShapesAction::Add`] with that
 /// button's kind (the first click in a frame wins); otherwise the
 /// action is [`ShapesAction::None`]. Stateless — the caller owns
-/// inserting the clip (see [`make_shape_clip`]).
+/// inserting the clip (see [`make_shape_clip`]). For this catalog
+/// plus the per-selected-shape z-order row over caller-owned clips
+/// and selection, see [`render_shapes_panel_with_zorder`].
 pub fn render_shapes_panel(ui: &mut Ui) -> ShapesAction {
     let mut pending: Option<ShapeKind> = None;
 

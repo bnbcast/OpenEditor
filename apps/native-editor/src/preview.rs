@@ -52,7 +52,13 @@
 //! pane instead keeps one long-lived [`crate::playback::FramePump`]
 //! running (started at the playhead; see `sync_pump`/`pump_config_for`)
 //! and uploads its newest frame each frame via `poll_latest`, reusing the
-//! texture handle (`set`) exactly like the grab path. Pausing stops the
+//! texture handle (`set`) exactly like the grab path. The pump is built
+//! effects-aware ([`pump_config_for_with_effects`]): when the pane's
+//! [`PreviewPane::effects`] yield a chain, it threads through
+//! [`crate::playback::FramePumpConfig::with_vf_chain`] so pumped frames
+//! are effected exactly like grabbed stills, and `sync_pump` restarts a
+//! running pump when the wanted config (source/size/fps/`vf_chain`
+//! fingerprint) no longer matches the running one. Pausing stops the
 //! pump and keeps the last texture; a seek/step (detected as a playhead
 //! jump beyond the expected tick advance, see [`pump_seek_detected`])
 //! stops and restarts it at the new time; pump start failure/EOF-end
@@ -678,15 +684,83 @@ pub fn pump_frame_timing(frame_pts_sec: f64, playhead_sec: f64, fps: f64) -> Pum
 /// `1` internally, and callers gate on non-zero dims before starting),
 /// frame rate through [`effective_fps`] (absurd rates fall back to
 /// 30), and a sanitised (finite, non-negative) start. Pure.
+///
+/// This is the plain (no-effects) builder, preserved with its original
+/// signature for existing callers: it delegates to
+/// [`pump_config_for_with_effects`] with an empty effects slice, so it
+/// always yields `vf_chain: None` (the baseline decode argv).
 pub fn pump_config_for(source: &PreviewSource, playhead_sec: f64, fps: f64) -> FramePumpConfig {
-    FramePumpConfig {
+    pump_config_for_with_effects(source, playhead_sec, fps, &[])
+}
+
+/// Like [`pump_config_for`], but threading the effects chain from
+/// [`crate::effects::ffmpeg_filter_chain`] into the pump config
+/// (T1301, on top of T1222's `FramePumpConfig::vf_chain`): when the
+/// chain is `Some`, the plain config is passed through
+/// [`FramePumpConfig::with_vf_chain`] so `build_decode_args` appends
+/// it after the `scale=...` segment in the single `-vf` element —
+/// exactly the composition the grabbed-still path uses — and pumped
+/// frames are effected like grabbed stills. An empty slice, or one
+/// whose states are all disabled/neutral (`None` chain), returns the
+/// plain [`pump_config_for`] config unchanged (`vf_chain: None`).
+/// Pure. Note the `Some` path goes through `with_vf_chain`'s
+/// sanitised copy, so its other fields are playback-sanitised (e.g.
+/// an `fps` above the pump's 240 cap falls back to 30 there, while the
+/// plain path keeps [`effective_fps`]'s wider band — the pump
+/// sanitises again at start either way; see
+/// [`pump_config_needs_restart`]).
+pub fn pump_config_for_with_effects(
+    source: &PreviewSource,
+    playhead_sec: f64,
+    fps: f64,
+    effects: &[crate::effects::EffectState],
+) -> FramePumpConfig {
+    let plain = FramePumpConfig {
         source: source.path.clone(),
         width: source.width.min(PUMP_MAX_DIMENSION),
         height: source.height.min(PUMP_MAX_DIMENSION),
         fps: effective_fps(fps),
         start_sec: sanitize_sec(playhead_sec),
         loop_mode: crate::playback::PumpLoopMode::Off,
+        vf_chain: None,
+    };
+    match crate::effects::ffmpeg_filter_chain(effects) {
+        Some(chain) => plain.with_vf_chain(chain),
+        None => plain,
     }
+}
+
+/// Whether a running pump must be restarted (stopped and started
+/// fresh) because the *wanted* config `want` no longer matches the
+/// *running* config `cur` (T1301). Compares, on sanitised copies of
+/// both (so a raw want built by [`pump_config_for`] — e.g. an `fps`
+/// in the pane's wider band, or a blank `vf_chain` — compares equal
+/// to the pump's stored sanitised config instead of restarting every
+/// frame): source path, width, height, fps, loop mode, and the
+/// effects fingerprint
+/// ([`FramePumpConfig::vf_chain_fingerprint`]). Any difference —
+/// notably a fingerprint change after [`PreviewPane::set_effects`] —
+/// needs a restart; identical configs (including equal fingerprints)
+/// do not.
+///
+/// `start_sec` is deliberately *excluded*: the wanted config is built
+/// at the current playhead on every sync, so it differs from the
+/// running pump's start on essentially every tick. Start-position
+/// (seek/step) restarts remain the separate job of the existing
+/// seek-based [`pump_needs_restart`]; `sync_pump` combines both. Pure.
+///
+/// Named distinctly from that existing pub seek helper
+/// ([`pump_needs_restart`]) — Rust has no overloading, and its
+/// signature is preserved for existing callers.
+pub(crate) fn pump_config_needs_restart(want: &FramePumpConfig, cur: &FramePumpConfig) -> bool {
+    let want = want.sanitized();
+    let cur = cur.sanitized();
+    want.source != cur.source
+        || want.width != cur.width
+        || want.height != cur.height
+        || want.fps != cur.fps
+        || want.loop_mode != cur.loop_mode
+        || want.vf_chain_fingerprint() != cur.vf_chain_fingerprint()
 }
 
 /// Delay (in playhead seconds) before a failed/dead pump is retried at
@@ -789,8 +863,10 @@ pub fn grab_frame_rgba_with_crop(
 /// there), so an app holding a [`crate::effects::EffectState`] only
 /// needs to mirror it into the pane via
 /// [`PreviewPane::set_effects`] for stills to show it before export.
-/// The continuous decode pump does not apply effects yet (it has no
-/// filter-chain config field — T1222).
+/// The continuous decode pump applies the same chain too (T1301, on
+/// top of T1222's `FramePumpConfig::vf_chain`): the pane starts it
+/// via [`pump_config_for_with_effects`], whose `with_vf_chain` config
+/// makes the pump append the chain after its `scale=...` segment.
 ///
 /// [`crate::effects::EffectState`]: crate::effects::EffectState
 pub fn grab_frame_rgba_with_effects(
@@ -1035,6 +1111,29 @@ pub(crate) fn effects_fingerprint_local(effects: &[crate::effects::EffectState])
     hash
 }
 
+/// The effects fingerprint a pumped frame may honestly be stamped
+/// with (T1301): `Some(effects_fingerprint)` only when the running
+/// pump's own vf fingerprint
+/// ([`FramePumpConfig::vf_chain_fingerprint`] of the config the pump
+/// was started with) *equals* [`effects_fingerprint_local`] of the
+/// pane's current effects — both hash the same
+/// [`crate::effects::ffmpeg_filter_chain`] string with the same
+/// FNV-1a, and both are `0` for no chain, so an uneffected pump with
+/// uneffected pane effects honestly stamps `Some(0)`. On any mismatch
+/// (the pump was started under a different chain than the pane's
+/// current effects — e.g. effects changed underneath a running pump,
+/// or the kept texture across a pause predates the change) returns
+/// `None`: the pumped texture is *not* a frame under the current
+/// effects and must not be stamped as one, or the grab dedupe would
+/// suppress the effected re-grab it still needs. Pure.
+pub(crate) fn honest_pumped_effects_fingerprint(
+    pump_vf_fingerprint: u64,
+    effects: &[crate::effects::EffectState],
+) -> Option<u64> {
+    let effects_fingerprint = effects_fingerprint_local(effects);
+    (pump_vf_fingerprint == effects_fingerprint).then_some(effects_fingerprint)
+}
+
 fn request_key(
     source: &PreviewSource,
     playhead_sec: f64,
@@ -1105,19 +1204,22 @@ pub struct PreviewPane {
     /// filters remain available as free functions
     /// ([`grab_frame_with_crop`]).
     pub crop: Option<CropRect>,
-    /// Effects applied to grabbed preview stills (T1223): when
+    /// Effects applied to grabbed preview stills and pumped frames
+    /// (T1223; pump threading T1301): when
     /// [`crate::effects::ffmpeg_filter_chain`] yields a chain for this
     /// slice, `spawn_grab` grabs through the effects-aware path
-    /// ([`grab_frame_rgba_with_effects`]'s timed implementation);
+    /// ([`grab_frame_rgba_with_effects`]'s timed implementation) and
+    /// the continuous decode pump is started with the same chain via
+    /// [`pump_config_for_with_effects`] (`FramePumpConfig::with_vf_chain`);
     /// empty / disabled-only / fully-neutral effects yield no chain
-    /// and take the exact pre-effects grab path. Defaults to empty.
-    /// Set it via [`Self::set_effects`] (not by writing this field
-    /// directly) so a visible-chain change also invalidates the
+    /// and take the exact pre-effects grab/pump paths. Defaults to
+    /// empty. Set it via [`Self::set_effects`] (not by writing this
+    /// field directly) so a visible-chain change also invalidates the
     /// current grab. Caller-owned like `crop`: `load_source` /
-    /// `clear_source` do not reset it. The continuous decode pump
-    /// does not apply these yet — `FramePumpConfig` has no
-    /// filter-chain field (T1222 pending), so pump frames are
-    /// uneffected until that lands.
+    /// `clear_source` do not reset it. A running pump keeps the chain
+    /// it was started with until `sync_pump` notices the wanted
+    /// config's fingerprint differs and restarts it (see
+    /// [`pump_config_needs_restart`]).
     pub effects: Vec<crate::effects::EffectState>,
     /// External-playing mirror (T860): the embedder's canonical
     /// playing state, mirrored in via [`Self::set_external_playing`]
@@ -1218,8 +1320,15 @@ impl PreviewPane {
     /// clip's effects every frame) invalidates nothing. An in-flight
     /// grab is not cancelled: it may land one stale-effects frame,
     /// which the cleared trackers then supersede with a fresh grab.
-    /// Does not restart the decode pump (see the field docs: pump
-    /// frames stay uneffected until T1222).
+    /// Does not itself restart the decode pump — this setter has no
+    /// egui `Context`, which `sync_pump` needs — but none is needed
+    /// here: `sync_pump` is called on every [`Self::tick`] and twice
+    /// per [`Self::ui`] (once via `tick`, once after the transport
+    /// bar), so the next one compares the wanted config (built with
+    /// the new effects) against the running pump's and restarts it
+    /// when the vf fingerprint changed (see
+    /// [`pump_config_needs_restart`]); while paused, the cleared
+    /// trackers let the effected still grab instead.
     pub fn set_effects(&mut self, effects: Vec<crate::effects::EffectState>) {
         let changed = effects_fingerprint_local(&effects)
             != effects_fingerprint_local(&self.effects);
@@ -1342,18 +1451,42 @@ impl PreviewPane {
     /// immediately re-grab (and potentially replace/clear) a frame the
     /// pump just supplied at this playhead — e.g. the texture kept
     /// across a pause.
-    fn align_grab_trackers_to_current(&mut self) {
-        if let Some(source) = self.source.clone() {
-            self.last_grabbed_frame = Some(frame_index(
-                self.transport.playhead_sec,
-                self.transport.frame_rate,
-            ));
-            self.last_attempted_key = Some(request_key(
-                &source,
-                self.transport.playhead_sec,
-                self.transport.frame_rate,
-                effects_fingerprint_local(&self.effects),
-            ));
+    ///
+    /// Honesty (T1301): `pumped_vf_fingerprint` is the vf fingerprint
+    /// of the config the texture's pump was started with (callers
+    /// capture it from `pump.config()` — in the pause branch, before
+    /// `stop_pump` drops the pump). The trackers are stamped with the
+    /// current effects fingerprint *only* when
+    /// [`honest_pumped_effects_fingerprint`] confirms the two match
+    /// (since T1301 a pump started under the current effects really
+    /// was effected via its vf chain, so the stamp is true). On a
+    /// mismatch the texture is not a frame under the current effects:
+    /// both trackers are cleared instead of stamped, so the next grab
+    /// re-grabs the still under the current chain rather than being
+    /// deduped against a stale-effects pumped frame. (Previously this
+    /// stamped the current effects fingerprint unconditionally, which
+    /// claimed uneffected/old-chain pumped frames were current —
+    /// the T1223 dishonesty bug T1301 fixes.)
+    fn align_grab_trackers_to_current(&mut self, pumped_vf_fingerprint: u64) {
+        match honest_pumped_effects_fingerprint(pumped_vf_fingerprint, &self.effects) {
+            Some(effects_fingerprint) => {
+                if let Some(source) = self.source.clone() {
+                    self.last_grabbed_frame = Some(frame_index(
+                        self.transport.playhead_sec,
+                        self.transport.frame_rate,
+                    ));
+                    self.last_attempted_key = Some(request_key(
+                        &source,
+                        self.transport.playhead_sec,
+                        self.transport.frame_rate,
+                        effects_fingerprint,
+                    ));
+                }
+            }
+            None => {
+                self.last_grabbed_frame = None;
+                self.last_attempted_key = None;
+            }
         }
     }
 
@@ -1591,8 +1724,11 @@ impl PreviewPane {
     }
 
     /// Start a pump for the current source at the current playhead
-    /// (config from [`pump_config_for`]: source path, pane/source dims
-    /// capped, `fps` = transport frame rate, start at the playhead),
+    /// (config from [`pump_config_for_with_effects`] over the pane's
+    /// current [`Self::effects`]: source path, pane/source dims
+    /// capped, `fps` = transport frame rate, start at the playhead,
+    /// and the effects `vf_chain` when the pane's effects yield one,
+    /// so pumped frames are effected like grabbed stills),
     /// using [`ffmpeg_path`]. On success records the pacing start
     /// tracking (start playhead + wall-clock instant, T760) and clears
     /// any held frame; on failure records the error and
@@ -1606,7 +1742,12 @@ impl PreviewPane {
         if source.width == 0 || source.height == 0 || source.path.as_os_str().is_empty() {
             return false;
         }
-        let config = pump_config_for(&source, self.transport.playhead_sec, self.transport.frame_rate);
+        let config = pump_config_for_with_effects(
+            &source,
+            self.transport.playhead_sec,
+            self.transport.frame_rate,
+            &self.effects,
+        );
         // Timeline origin for pacing (T760): frames from this pump get
         // timeline pts = this start playhead + frame.pts_sec.
         let pump_start_sec = sanitize_sec(config.start_sec);
@@ -1659,18 +1800,30 @@ impl PreviewPane {
     /// still at the current playhead. A delivered frame aligns the grab
     /// trackers to the current playhead, so a pump that dies right after
     /// delivering does not trigger a redundant grab that could clear
-    /// its frame. Death (EOF/error) reaps the pump, clears the pacing
+    /// its frame — but only honestly (T1301): the alignment stamps the
+    /// current effects fingerprint only when this pump's vf
+    /// fingerprint matches it (see
+    /// [`PreviewPane::align_grab_trackers_to_current`]), and clears the
+    /// trackers on a mismatch so an effected re-grab can still fire.
+    /// Death (EOF/error) reaps the pump, clears the pacing
     /// state, suppresses restarts briefly, and surfaces ffmpeg's stderr
     /// tail when no frame arrived to show.
     fn poll_pump(&mut self, ctx: &Context) -> bool {
-        let (fresh_frame, alive, width, height, config_start_sec) = {
+        let (fresh_frame, alive, width, height, config_start_sec, pump_vf_fingerprint) = {
             let Some(pump) = self.pump.as_mut() else {
                 return false;
             };
             let frame = pump.poll_latest();
             let alive = pump.is_alive();
             let config = pump.config();
-            (frame, alive, config.width, config.height, config.start_sec)
+            (
+                frame,
+                alive,
+                config.width,
+                config.height,
+                config.start_sec,
+                config.vf_chain_fingerprint(),
+            )
         };
         let had_frame = fresh_frame.is_some();
         let playhead_sec = sanitize_sec(self.transport.playhead_sec);
@@ -1753,7 +1906,7 @@ impl PreviewPane {
                 }
             }
             if delivered {
-                self.align_grab_trackers_to_current();
+                self.align_grab_trackers_to_current(pump_vf_fingerprint);
             }
         }
         if !alive {
@@ -1808,6 +1961,17 @@ impl PreviewPane {
     /// - Playing with a pump and a seek/step jump: stop + restart at
     ///   the new playhead (also re-arms a suppressed/dead pump), clearing
     ///   any pacing-held frame for the old position (T760).
+    /// - Playing with a pump whose running config no longer matches
+    ///   the wanted config — source path, size, fps, loop mode, or the
+    ///   effects `vf_chain` fingerprint (T1301; see
+    ///   [`pump_config_needs_restart`], e.g. after
+    ///   [`PreviewPane::set_effects`] changed the visible chain):
+    ///   stop + restart at the playhead under the new config (also
+    ///   re-arms a suppressed pump, like a seek). Source *replacement*
+    ///   itself is already handled by `load_source`/`clear_source`
+    ///   stopping the pump; this covers in-place drift of the wanted
+    ///   config while a pump is running. `start_sec` is excluded from
+    ///   the comparison, so normal playhead advance never restarts.
     /// - Playing without a (live) pump: start one at the playhead,
     ///   unless retry-suppressed (see `PUMP_RETRY_SEC`).
     fn sync_pump(&mut self, ctx: &Context, expected_advance_sec: f64) -> bool {
@@ -1821,11 +1985,18 @@ impl PreviewPane {
         );
 
         if !self.effective_playing() || !self.has_valid_source() {
-            let had_pump = self.pump.is_some();
-            if had_pump {
+            // Capture the kept texture's pump fingerprint *before*
+            // stopping it: `stop_pump` drops the config, and the
+            // alignment below may only stamp the current effects
+            // fingerprint when this pump really ran under it (T1301).
+            let pumped_vf_fingerprint = self
+                .pump
+                .as_ref()
+                .map(|pump| pump.config().vf_chain_fingerprint());
+            if let Some(pumped_vf_fingerprint) = pumped_vf_fingerprint {
                 self.stop_pump();
                 if !seek_detected {
-                    self.align_grab_trackers_to_current();
+                    self.align_grab_trackers_to_current(pumped_vf_fingerprint);
                 }
             }
             // Pause (or losing the source) drops any pacing-held frame.
@@ -1835,19 +2006,36 @@ impl PreviewPane {
             return false;
         }
 
+        // T1301: a running pump whose config no longer matches the
+        // wanted one (built at the current playhead with the pane's
+        // current effects) must restart too — most importantly when
+        // `set_effects` changed the visible chain, which changes the
+        // wanted `vf_chain_fingerprint` vs the running pump's, while
+        // `start_sec` (excluded in `pump_config_needs_restart`) keeps
+        // normal playhead advance from restarting every tick.
+        let config_changed = self.pump.as_ref().is_some_and(|pump| {
+            self.source.as_ref().is_some_and(|source| {
+                let want = pump_config_for_with_effects(source, playhead, fps, &self.effects);
+                pump_config_needs_restart(&want, pump.config())
+            })
+        });
         if pump_needs_restart(
             self.pump.is_some(),
             self.last_seen_playhead,
             playhead,
             expected_advance_sec,
             fps,
-        ) {
+        ) || config_changed
+        {
             self.stop_pump();
         }
-        if seek_detected {
-            // A fresh position re-arms even a suppressed pump, and drops
-            // any pacing-held frame timed for the old position (T760);
-            // `start_pump` below re-tracks pacing for the new pump.
+        if seek_detected || config_changed {
+            // A fresh position (or a fresh wanted config, T1301)
+            // re-arms even a suppressed pump, and drops any
+            // pacing-held frame timed for the old position/config
+            // (T760); `start_pump` below re-tracks pacing for the new
+            // pump. (`stop_pump` above already cleared pacing when it
+            // ran; this also covers a seek with no pump present.)
             self.clear_pump_pacing_state();
             self.pump_suppress_until_sec = None;
         }
@@ -3697,6 +3885,8 @@ mod tests {
         assert_eq!(config.height, PUMP_MAX_DIMENSION, "height capped");
         assert_eq!(config.fps, 24.0, "transport fps passes through");
         assert_eq!(config.start_sec, 2.5, "starts at the playhead");
+        assert_eq!(config.vf_chain, None, "plain delegate carries no chain");
+        assert_eq!(config.vf_chain_fingerprint(), 0);
 
         let small = PreviewSource::new("a.mp4", 640, 360);
         let config = pump_config_for(&small, -3.0, f64::NAN);
@@ -3707,6 +3897,238 @@ mod tests {
         let config = pump_config_for(&small, f64::INFINITY, 2000.0);
         assert_eq!(config.start_sec, 0.0, "non-finite start clamps to 0");
         assert_eq!(config.fps, 30.0, "absurd fps falls back to 30");
+    }
+
+    // --- pump effects threading (T1301) ------------------------------------
+
+    #[test]
+    fn pump_config_for_with_effects_threads_exact_chain_and_plain_delegate_matches_baseline() {
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 20.0,
+            saturation: -30.0,
+            blur_px: 4.0,
+            enabled: true,
+        }];
+        // The exact chain for this visible state (same value the
+        // grabbed-still path asserts for it in
+        // `pane_empty_effects_match_baseline_argv_and_visible_effects_append_chain`).
+        let chain = "eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4";
+
+        let config = pump_config_for_with_effects(&source, 2.5, 24.0, &visible);
+        assert_eq!(config.vf_chain.as_deref(), Some(chain), "exact chain threaded");
+        assert_eq!(
+            config.vf_chain_fingerprint(),
+            effects_fingerprint_local(&visible),
+            "pump vf fingerprint matches the local effects fingerprint"
+        );
+        assert_ne!(config.vf_chain_fingerprint(), 0);
+        // Every other plain field is preserved through `with_vf_chain`.
+        assert_eq!(config.source, PathBuf::from("clip.mov"));
+        assert_eq!((config.width, config.height), (640, 360));
+        assert_eq!(config.fps, 24.0);
+        assert_eq!(config.start_sec, 2.5);
+        assert_eq!(config.loop_mode, crate::playback::PumpLoopMode::Off);
+
+        // The chain reaches the pump's decode argv as the single
+        // `-vf` element `scale=W:H,<chain>` (playback's T1222
+        // composition), never a second `-vf`.
+        let args = crate::playback::build_decode_args(&config);
+        let vf_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.to_str() == Some("-vf"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(vf_positions.len(), 1, "exactly one -vf in {args:?}");
+        assert_eq!(
+            args[vf_positions[0] + 1].to_str(),
+            Some("scale=640:360,eq=brightness=0.25:contrast=1.2:saturation=0.7,gblur=sigma=4"),
+            "{args:?}"
+        );
+
+        // Old delegate baseline: the preserved-signature
+        // `pump_config_for` is exactly the effects-aware builder over
+        // `&[]` — no chain, fingerprint 0, baseline decode argv.
+        let baseline = pump_config_for(&source, 2.5, 24.0);
+        assert_eq!(baseline.vf_chain, None);
+        assert_eq!(baseline.vf_chain_fingerprint(), 0);
+        assert_eq!(
+            baseline,
+            pump_config_for_with_effects(&source, 2.5, 24.0, &[]),
+            "plain delegate == with_effects(&[])"
+        );
+        assert_eq!(
+            crate::playback::build_decode_args(&baseline),
+            crate::playback::build_decode_args(&config.with_vf_chain("")),
+            "baseline argv is the plain scale=... argv"
+        );
+
+        // No-chain slices (neutral default, disabled-but-visible
+        // params) also take the exact plain path.
+        let mut disabled = crate::effects::EffectState::default();
+        disabled.brightness = 50.0;
+        disabled.enabled = false;
+        let neutral = [crate::effects::EffectState::default()];
+        let disabled_slice = [disabled];
+        for effects in [&neutral[..], &disabled_slice[..]] {
+            let config = pump_config_for_with_effects(&source, 2.5, 24.0, effects);
+            assert_eq!(config, baseline, "no visible chain takes the plain path");
+        }
+    }
+
+    #[test]
+    fn pump_config_needs_restart_on_fingerprint_and_config_change_not_on_start_advance() {
+        let source = PreviewSource::new("clip.mov", 640, 360);
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let plain = pump_config_for(&source, 0.0, 30.0);
+        let effected = pump_config_for_with_effects(&source, 0.0, 30.0, &visible);
+
+        // Identical configs (and independently rebuilt equal ones):
+        // keep streaming.
+        assert!(!pump_config_needs_restart(&plain, &plain.clone()));
+        assert!(!pump_config_needs_restart(&effected, &effected.clone()));
+
+        // `start_sec` excluded: the wanted config is rebuilt at the
+        // advancing playhead every sync, which alone never restarts
+        // (seek restarts are the existing `pump_needs_restart`'s job).
+        let advanced = pump_config_for_with_effects(&source, 12.5, 30.0, &visible);
+        assert!(!pump_config_needs_restart(&advanced, &effected));
+        assert!(!pump_config_needs_restart(&effected, &advanced));
+
+        // Fingerprint change in either direction restarts — this is
+        // what picks up `set_effects` on the next `sync_pump`.
+        assert!(pump_config_needs_restart(&effected, &plain));
+        assert!(pump_config_needs_restart(&plain, &effected));
+        let mut brighter = visible[0].clone();
+        brighter.brightness = 26.0;
+        let other_chain =
+            pump_config_for_with_effects(&source, 0.0, 30.0, &[brighter]);
+        assert!(pump_config_needs_restart(&other_chain, &effected));
+
+        // Source/size/fps/loop-mode drift restarts too.
+        let mut want = plain.clone();
+        want.source = PathBuf::from("other.mov");
+        assert!(pump_config_needs_restart(&want, &plain), "source changed");
+        let mut want = plain.clone();
+        want.width += 1;
+        assert!(pump_config_needs_restart(&want, &plain), "width changed");
+        let mut want = plain.clone();
+        want.height += 1;
+        assert!(pump_config_needs_restart(&want, &plain), "height changed");
+        let mut want = plain.clone();
+        want.fps = 24.0;
+        assert!(pump_config_needs_restart(&want, &plain), "fps changed");
+        let mut want = plain.clone();
+        want.loop_mode = crate::playback::PumpLoopMode::Repeat;
+        assert!(pump_config_needs_restart(&want, &plain), "loop mode changed");
+
+        // Sanitised equivalence (no perpetual restart against the
+        // pump's stored sanitised config): a want at pane-band fps
+        // 300 and a running fps 30 both sanitise to 30; a blank raw
+        // vf chain sanitises to `None` like the plain config.
+        let wide_band = pump_config_for(&source, 0.0, 300.0);
+        let mut sanitised_running = plain.clone();
+        sanitised_running.fps = 30.0;
+        assert!(
+            !pump_config_needs_restart(&wide_band, &sanitised_running),
+            "300 and 30 both sanitise to 30"
+        );
+        let mut blank_chain = plain.clone();
+        blank_chain.vf_chain = Some("  \n".to_string());
+        assert!(
+            !pump_config_needs_restart(&blank_chain, &plain),
+            "blank chain sanitises to no chain"
+        );
+    }
+
+    #[test]
+    fn honest_pumped_effects_fingerprint_stamps_only_on_match() {
+        let visible = [crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        let fp = effects_fingerprint_local(&visible);
+        assert_ne!(fp, 0);
+
+        // Match (pump ran under the current effects): stamp it.
+        assert_eq!(honest_pumped_effects_fingerprint(fp, &visible), Some(fp));
+        // Uneffected pump under visible effects: no stamp.
+        assert_eq!(honest_pumped_effects_fingerprint(0, &visible), None);
+        // Effected pump whose effects were since removed: no stamp.
+        assert_eq!(honest_pumped_effects_fingerprint(fp, &[]), None);
+        assert_eq!(honest_pumped_effects_fingerprint(fp, &[crate::effects::EffectState::default()]), None);
+        // A different chain's fingerprint: no stamp.
+        let mut other = visible[0].clone();
+        other.blur_px = 4.0;
+        assert_eq!(
+            honest_pumped_effects_fingerprint(
+                effects_fingerprint_local(&[other]),
+                &visible
+            ),
+            None
+        );
+        // Neither side effected: honestly stamps 0 (baseline).
+        assert_eq!(honest_pumped_effects_fingerprint(0, &[]), Some(0));
+        assert_eq!(
+            honest_pumped_effects_fingerprint(
+                0,
+                &[crate::effects::EffectState::default()]
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn align_grab_trackers_stamps_matching_pumped_frame_and_clears_on_mismatch() {
+        let mut pane = PreviewPane::default();
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        pane.transport.playhead_sec = 1.0; // frame 30 at the default 30 fps
+        let visible = vec![crate::effects::EffectState {
+            brightness: 25.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }];
+        pane.set_effects(visible.clone());
+        let fp = effects_fingerprint_local(&visible);
+
+        // Pump ran under the current effects: stamped, so the grab
+        // dedupe does not immediately re-grab this frame.
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some((PathBuf::from("stale.mov"), 7, 1, 1, 99));
+        pane.align_grab_trackers_to_current(fp);
+        assert_eq!(pane.last_grabbed_frame(), Some(30));
+        let key = pane.last_attempted_key.clone().expect("stamped key");
+        assert_eq!(key.0, PathBuf::from("clip.mov"));
+        assert_eq!(key.1, 30);
+        assert_eq!(key.4, fp, "stamp carries the honest effects fingerprint");
+
+        // Pump ran uneffected (fingerprint 0) under visible effects:
+        // both trackers cleared, never stamped as current-effects, so
+        // the effected still grab can still fire at this frame.
+        pane.last_grabbed_frame = Some(30);
+        pane.last_attempted_key = Some(key.clone());
+        pane.align_grab_trackers_to_current(0);
+        assert_eq!(pane.last_grabbed_frame(), None, "mismatch clears grabbed tracker");
+        assert!(pane.last_attempted_key.is_none(), "mismatch clears attempted key");
+
+        // No effects anywhere: baseline stamp with fingerprint 0.
+        pane.set_effects(Vec::new());
+        pane.align_grab_trackers_to_current(0);
+        assert_eq!(pane.last_grabbed_frame(), Some(30));
+        assert_eq!(pane.last_attempted_key.as_ref().map(|k| k.4), Some(0));
     }
 
     #[test]

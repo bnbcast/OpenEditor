@@ -14,7 +14,48 @@ Sources this skeleton is built from:
   parent `ci-logs/` directory.
 - **T924** `ci-logs/ANDROID-NDK-READINESS.md` — same directory (NDK pinning,
   toolchain prerequisites).
-- Pins copied read-only from `apps/mobile/android/` (the Capacitor project).
+- Pins copied read-only from `apps/mobile/android/` (the Capacitor project),
+  except the deliberate `applicationId` divergence below (T1312).
+
+## App identity — alpha `applicationId` (T1312 collision warning)
+
+> **Warning (T1312, per `ci-logs/ANDROID-GAP-AUDIT.md` T1236 §3.1):** this
+> skeleton must not ship under the Capacitor app's `applicationId`
+> `video.openeditor.android`. Copied verbatim (as originally skeletoned), the
+> native APK is indistinguishable from an update of the shipped app: signed
+> with the same release key it **silently replaces it in-place** (a skeleton
+> with no editor over a working app); signed with any other key `adb install -r`
+> fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` (uninstall-first destroys
+> the Capacitor app's data). Co-installation / A-B testing is impossible
+> under a single id.
+
+The fix in `app/build.gradle` splits the two identities that mobile conflates:
+
+| | Value here | Value in shipped Capacitor app |
+|---|---|---|
+| `namespace` (AGP code package / R class) | `video.openeditor.android` (**unchanged**) | `video.openeditor.android` |
+| `applicationId` (installed-package identity) | `video.openeditor.android.alpha` | `video.openeditor.android` |
+| Kotlin `package` declarations | `video.openeditor.android` (**unchanged** — namespace != applicationId) | n/a |
+| Launch component | `video.openeditor.android.alpha/video.openeditor.android.MainActivity` | `video.openeditor.android/.MainActivity` |
+
+- The alpha package **co-installs side-by-side** with the shipped app; the
+  mirrored signing contract (below) does not turn it into that app's update
+  while the package differs. It is retained so the eventual swapped-back
+  release can satisfy the identical-key requirement.
+- No manifest change was needed and none was made: `AndroidManifest.xml`
+  declares no `package` attribute and names the activity relatively
+  (`.MainActivity`), which AGP resolves against the `namespace`, not the
+  `applicationId`. (Verified T1312: manifest L2/L39.)
+- The future FileProvider authority is written `${applicationId}.fileprovider`
+  (manifest TODO), so the alpha build derives
+  `video.openeditor.android.alpha.fileprovider` automatically once declared.
+- **Keep the alpha id until replacement gates G0–G6 all pass**
+  (`ANDROID-GAP-AUDIT.md` §4). The final swap is the one-line `applicationId`
+  change back to `video.openeditor.android` **plus** gate G0's data-migration
+  plan (Capacitor WebView OPFS/IndexedDB projects → native file dirs; none
+  exists yet — a bare id swap makes the user's project list silently appear
+  empty) and a `versionCode` strictly greater than the shipped build.
+  Do not swap on the id change alone.
 
 ## Pins mirrored from `apps/mobile/android/`
 
@@ -25,7 +66,8 @@ Sources this skeleton is built from:
 | compileSdk / targetSdk | 36 / 36 | `variables.gradle:3-4` |
 | minSdk | 24 | `variables.gradle:2` |
 | Gradle wrapper | 8.14.3 (not generated yet — see below) | `gradle/wrapper/gradle-wrapper.properties:3` |
-| `namespace` / `applicationId` | `video.openeditor.android` | `app/build.gradle:29,32` |
+| `namespace` | `video.openeditor.android` (unchanged) | `app/build.gradle:29` |
+| `applicationId` | `video.openeditor.android.alpha` — **deliberately divergent** (T1312, see identity warning above) | `app/build.gradle:32` (do not copy verbatim) |
 | Java | 21 | `app/capacitor.build.gradle:4-7` (kept "verbatim", T937 §1) |
 | Signing contract | optional `android/keystore.properties`, PKCS12, debug keyless | `app/build.gradle:9-26,44-63` (guarded block mirrored in `app/build.gradle`) |
 | `org.gradle.jvmargs` / `android.useAndroidX` | `-Xmx1536m` / `true` | `gradle.properties:12,22` |
@@ -42,7 +84,7 @@ filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
 | `settings.gradle` | `include ':app'` only (no Capacitor/Cordova). |
 | `build.gradle` (root) | AGP 8.13.0 classpath + SDK `ext` pins above; Kotlin plugin placeholder (see TODO in-file: mobile is Java-only, there is no in-repo Kotlin pin to mirror — verify compatibility at P0). |
 | `gradle.properties` | AndroidX/JVM flags mirroring mobile. |
-| `app/build.gradle` | `video.openeditor.android`, `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **commented-out `ndkVersion` placeholder**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
+| `app/build.gradle` | `namespace "video.openeditor.android"` with alpha `applicationId "video.openeditor.android.alpha"` (T1312 — see identity warning above), `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **commented-out `ndkVersion` placeholder**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
 | `app/src/main/AndroidManifest.xml` | `NativeActivity` path (see Activities), `.MainActivity` `exported=true`, label `OpenEditor`, `android.app.lib_name=main`, LAUNCHER filter only. |
 | `…/video/openeditor/android/MainActivity.kt` | Empty `NativeActivity` subclass stub (zero-Java P0 path). |
 | `…/video/openeditor/android/IntakeBridge.kt` | **Sketch only** (T937 B4): signatures + porting notes from `IntakePlugin.java`; every method throws `NotImplementedError`. |
@@ -102,7 +144,9 @@ background/foreground (suspend/resume).
    shape and reuses the signing contract above.
 6. **Build/install/smoke:** `assembleDebug` → `adb install` on emulator +
    one physical arm64 device. Launch component is
-   `video.openeditor.android/.MainActivity`. Evidence = screenshot + logcat +
+   `video.openeditor.android.alpha/video.openeditor.android.MainActivity`
+   (alpha `applicationId` / namespace-qualified activity — T1312 identity
+   section above). Evidence = screenshot + logcat +
    process-alive (uiautomator text dumps do not work for egui, T736 §5.2.6).
 7. **Record in the spike log:** wgpu adapter/backend actually selected
    (SwiftShader Vulkan vs GLES on emulator; Adreno/Mali on device), whether
@@ -193,6 +237,10 @@ None of these were made by T1063. Current state verified read-only against
 
 Signing for release reuses the mobile contract above (four CI secrets →
 `keystore.properties`; tag builds fail without them, debug builds work
-keyless) and the same `applicationId` — but note the T736 §8 warning: do not
-replace the shipped Capacitor app under this id until native parity + the
-P2 media backend exist.
+keyless), but **not** the same `applicationId`: this skeleton installs as
+`video.openeditor.android.alpha` (T1312). Per the T736 §8 / T1236 warning at
+the top of this file, do not replace the shipped Capacitor app under
+`video.openeditor.android` until replacement gates G0–G6 all pass (native
+parity + the P2 media backend + gate G0's data-migration plan + identical
+signing key + strictly greater `versionCode`); the swap itself is then a
+one-line `applicationId` change back.

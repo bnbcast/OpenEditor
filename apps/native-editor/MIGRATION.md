@@ -140,8 +140,7 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 > summary totals differ by one row — recount above follows the §5
 > per-row verdicts). Post-T689 landings now reflected: T716 playback
 > pump wiring (`preview.rs` `sync_pump`/`start_pump`/`poll_pump`),
-> T709 export app wiring (`app.rs::start_export`), T717 `audio_out`
-> module (standalone — no `app.rs` caller yet), T718 collab loopback
+> T709 export app wiring (`app.rs::start_export`), T718 collab loopback
 > transport (no `app.rs` hosting yet).
 >
 > Deltas vs `ci-logs/M2-AUDIT-t630.md` (T630): fixture-diff harness
@@ -515,7 +514,7 @@ Electron `main/ipc/microphone.ts`, Tauri `system.rs` mic consent.
 | 3.9.2 | [MISSING] TTS voices browser + generate (ElevenLabs) — `VoiceBrowser.tsx`, `TextToSpeechPanel.tsx`, `useElevenLabsApi.ts`, `stores/tts-store.ts` | M6 | §4.11 API keys; network | I (mocked API fixtures) + G |
 | 3.9.3 | [MISSING] Enhance speech / separate audio (stems) — `EnhanceSpeechSection.tsx`, `services/enhance-speech.ts`, `separate-audio.ts`, `audio-stems.ts` | M6 | T503/audio | F + G |
 | 3.9.4 | [MISSING] Screen/webcam recorder — `ScreenRecorder.tsx`, `Recording*.tsx`, `services/screen-recorder.ts` (451) | M7 (Windows.Graphics.Capture, §3.1) | T503/media-probe | I: record fixture capture; G permission denial path |
-| 3.9.5 | [PARTIAL] Audio output device selection + preview routing — `settings/AudioOutputSelect.tsx` (89), `services/audio-output-service.ts`, `stores/settings-store.ts` `audioOutputDeviceId` — **T745:** ffplay preview module landed (T717, `audio_out::AudioPreviewHandle`/`build_ffplay_args`) — standalone, not yet called from `app.rs`, no sync with video pump; device selection/enumeration (MMDevice/WASAPI) still MISSING. | M6 | WASAPI/MMDevice (§3.1) | G: unplug device mid-session |
+| 3.9.5 | [PARTIAL] Audio output device selection + preview routing — `settings/AudioOutputSelect.tsx` (89), `services/audio-output-service.ts`, `stores/settings-store.ts` `audioOutputDeviceId` — **T745:** no sync with video pump; device selection/enumeration (MMDevice/WASAPI) still MISSING. | M6 | WASAPI/MMDevice (§3.1) | G: unplug device mid-session |
 
 ## 4.10 Export — serial / parallel / segments (+ render cache, compress)
 

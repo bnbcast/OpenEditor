@@ -39,6 +39,21 @@
 //! runner spawns editor-core-built argv, not this builder, so effects
 //! do not reach queued exports through here.
 //!
+//! [`build_ffmpeg_args_with_caption_burnin`] is the caption-burn-in
+//! variant of the effects builder: with `burn_in_ass` present it
+//! appends `,subtitles=<escaped-path>` LAST inside the same single
+//! `-vf` element (after `scale=` and any effects chain), using
+//! [`escape_subtitles_filter_path`] for the filter-argument path
+//! (CAPTION-BURNIN-DESIGN §5.2 rule); `None`/empty leaves the argv
+//! identical to [`build_ffmpeg_args_with_effects`].
+//! [`ffmpeg_has_subtitles_filter`] is the pure `-filters` probe
+//! predicate (delegating to editor-core's parser, T1277) a spawn-layer
+//! caller uses to decide whether burn-in is available before building
+//! with it. Integrator note: no queue/app wiring lives here -- the
+//! export-queue ctx should set `captionBurnIn=true` plus the sidecar
+//! path only when the probe passes (editor-core T1264), degrading to
+//! the existing mux/omission behaviour otherwise.
+//!
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
@@ -751,6 +766,139 @@ pub fn build_ffmpeg_args_with_effects(
     let existing = args[value_index].to_string_lossy().into_owned();
     args[value_index] = OsString::from(format!("{existing},{chain}"));
     Ok(args)
+}
+
+/// Escape one caption sidecar `path` for embedding in an ffmpeg
+/// `subtitles` filter argument (CAPTION-BURNIN-DESIGN §5.2, the rule
+/// probed against the bundled win32-x64 ffmpeg):
+///
+/// 1. `\` -> `/` (forward slashes; quoted backslash separators are
+///    mangled by the filtergraph parser), then
+/// 2. every `:` -> `\:` (the drive colon in `C:/...` would otherwise
+///    split filter options, yielding the `C\:/...` form), then
+/// 3. wrap the result in single quotes.
+///
+/// The returned string is the quoted path only -- suitable directly
+/// after `subtitles=` in a `-vf` element, e.g.
+/// `subtitles='C\:/Users/A B/cap,test/captions.ass'`. Spaces, commas,
+/// brackets and semicolons inside the quotes need no further escaping
+/// (all probed PASS in the design).
+///
+/// Rejected with a named `Err` (never a guessed/mangled filtergraph):
+/// an empty path, a non-UTF-8 path, and any path containing `'`
+/// (no working `\'` escape exists inside the quotes), a control
+/// character (incl. CR/LF/NUL/tab), or the substring `://` (which
+/// would let the filter open a remote protocol instead of the local
+/// sidecar file).
+pub fn escape_subtitles_filter_path(path: &Path) -> Result<String, String> {
+    let raw = path.to_str().ok_or_else(|| {
+        format!(
+            "caption burn-in path {} cannot be used for burn-in: path must be \
+             valid UTF-8 to be represented in the subtitles filter argument",
+            path.display()
+        )
+    })?;
+    if raw.is_empty() {
+        return Err("caption burn-in path must not be empty".to_string());
+    }
+    if raw.contains('\'') {
+        return Err(format!(
+            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
+             containing a single quote (') cannot be represented safely in \
+             the subtitles filter argument"
+        ));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
+             containing a control character cannot be represented safely in \
+             the subtitles filter argument"
+        ));
+    }
+    if raw.contains("://") {
+        return Err(format!(
+            "caption burn-in path {raw:?} cannot be used for burn-in: paths \
+             containing '://' cannot be represented safely in the subtitles \
+             filter argument (a remote protocol must never be opened by the \
+             burn-in filter)"
+        ));
+    }
+    // Order matters: forward slashes first, then escape the colon --
+    // reversing them would turn the inserted `\:` backslash into `/`.
+    let escaped = raw.replace('\\', "/").replace(':', "\\:");
+    Ok(format!("'{escaped}'"))
+}
+
+/// Build the ffmpeg argv for one serial export, with an optional
+/// effects chain plus optional caption burn-in appended to the video
+/// filter.
+///
+/// Caption-burn-in variant of [`build_ffmpeg_args_with_effects`]: an
+/// identical signature plus `burn_in_ass`. When `burn_in_ass` is
+/// `Some` non-empty, its path is escaped by
+/// [`escape_subtitles_filter_path`] (errors propagate verbatim, before
+/// any argv is built) and `,subtitles=<escaped>` is appended LAST
+/// inside the same single `-vf` element -- after the pinned
+/// `scale=` segment and any effects chain
+/// (`-vf scale=out_color_matrix=bt709:out_range=tv[,<effects>],subtitles='<path>'`),
+/// so captions draw over the scaled/graded picture, there is never a
+/// second `-vf`, and no `-i` input is added for the sidecar (the
+/// filter opens the file itself). When `burn_in_ass` is `None` or an
+/// empty path, this delegates to [`build_ffmpeg_args_with_effects`]
+/// and returns its argv byte-identically. Settings validation errors
+/// are exactly [`build_ffmpeg_args_with_effects`]'s.
+///
+/// [`ExportSettings`] intentionally carries no caption field (adding
+/// one would break struct literals elsewhere), so callers holding a
+/// sidecar path thread it through here. Integrator note: this builder
+/// is pure and assumes the caller has already decided burn-in is
+/// available (see [`ffmpeg_has_subtitles_filter`]); the export-queue
+/// runner does not spawn argv from this builder, so queued exports
+/// wire burn-in through the editor-core ctx instead.
+pub fn build_ffmpeg_args_with_caption_burnin(
+    settings: &ExportSettings,
+    input: &VideoInputSpec,
+    wav_path: Option<&Path>,
+    effects: &[EffectState],
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let burn_in_ass = match burn_in_ass {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        _ => return build_ffmpeg_args_with_effects(settings, input, wav_path, effects),
+    };
+    // Escape before building any argv: an unrepresentable path is a
+    // named Err here, never a corrupt filtergraph at spawn time.
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let mut args = build_ffmpeg_args_with_effects(settings, input, wav_path, effects)?;
+    let Some(vf_index) = args.iter().position(|arg| arg.to_str() == Some("-vf")) else {
+        return Err(
+            "internal error: ffmpeg args are missing the -vf scale filter".to_string(),
+        );
+    };
+    let value_index = vf_index + 1;
+    if value_index >= args.len() {
+        return Err("internal error: ffmpeg -vf filter value is missing".to_string());
+    }
+    let existing = args[value_index].to_string_lossy().into_owned();
+    args[value_index] = OsString::from(format!("{existing},subtitles={escaped}"));
+    Ok(args)
+}
+
+/// Whether an `ffmpeg -filters` listing (`filters_output`, the stdout
+/// of `<program> -hide_banner -filters`) contains the `subtitles`
+/// filter needed for caption burn-in.
+///
+/// Pure predicate for the spawn-layer probe (CAPTION-BURNIN-DESIGN
+/// §6.2): a caller probes once, then builds with burn-in only when
+/// this returns `true`, degrading to the sidecar-mux/omission
+/// behaviour otherwise. Delegates to editor-core's parser
+/// (`editor_core::ffmpeg::parse_filter_names` + `has_filter`, T1277)
+/// -- exact, case-sensitive name matching, so an `ass`-only build, a
+/// description merely mentioning "subtitles", and empty/garbage
+/// output all return `false`.
+pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
+    let names = editor_core::ffmpeg::parse_filter_names(filters_output);
+    editor_core::ffmpeg::has_filter(&names, "subtitles")
 }
 
 /// Build the exact `-filter_complex` graph that concatenates `inputs`
@@ -2336,6 +2484,289 @@ mod tests {
         .expect_err("invalid settings must fail before spawn");
         assert!(err.contains("width"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn escape_subtitles_filter_path_table_pass_and_reject() {
+        // Design §5.2 verified shapes: forward slashes, escaped drive
+        // colon, single-quoted wrapping. Spaces/comma/brackets/
+        // semicolon inside the quotes pass through unchanged.
+        let pass: Vec<(&str, &str)> = vec![
+            (
+                r"C:\Users\A B\cap,test\captions.ass",
+                r"'C\:/Users/A B/cap,test/captions.ass'",
+            ),
+            (
+                "C:/Users/A B/captions.ass",
+                r"'C\:/Users/A B/captions.ass'",
+            ),
+            ("/tmp/captions.ass", "'/tmp/captions.ass'"),
+            ("captions.ass", "'captions.ass'"),
+            (
+                "/tmp/cap test/captions.ass",
+                "'/tmp/cap test/captions.ass'",
+            ),
+            (
+                "/tmp/cap,test/captions.ass",
+                "'/tmp/cap,test/captions.ass'",
+            ),
+            (
+                "/tmp/cap[test]/captions.ass",
+                "'/tmp/cap[test]/captions.ass'",
+            ),
+            (
+                "/tmp/cap;test/captions.ass",
+                "'/tmp/cap;test/captions.ass'",
+            ),
+        ];
+        for (path, expected) in &pass {
+            assert_eq!(
+                escape_subtitles_filter_path(Path::new(path))
+                    .expect("path must escape"),
+                *expected,
+                "path={path:?}"
+            );
+        }
+
+        // Apostrophe: no working escape inside the quotes -- reject.
+        for path in [
+            r"C:\Users\O'Brien\captions.ass",
+            "/tmp/cap'test/captions.ass",
+        ] {
+            let err = escape_subtitles_filter_path(Path::new(path))
+                .expect_err("apostrophe path must be rejected");
+            assert!(err.contains("single quote"), "{path:?}: {err}");
+        }
+
+        // Control characters (incl. CR/LF/tab/DEL) -- reject.
+        for control in ['\n', '\r', '\t', '\u{1}', '\u{7f}'] {
+            let path = format!("/tmp/cap{control}test/captions.ass");
+            let err = escape_subtitles_filter_path(Path::new(&path))
+                .expect_err("control-char path must be rejected");
+            assert!(err.contains("control"), "{path:?}: {err}");
+        }
+
+        // Remote-protocol shapes -- reject before the filter can open one.
+        for path in [
+            "https://example.com/captions.ass",
+            "file:///tmp/captions.ass",
+            "http://x/captions.ass",
+        ] {
+            let err = escape_subtitles_filter_path(Path::new(path))
+                .expect_err("URL path must be rejected");
+            assert!(err.contains("://"), "{path:?}: {err}");
+        }
+
+        let err = escape_subtitles_filter_path(Path::new(""))
+            .expect_err("empty path must be rejected");
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn caption_burnin_golden_exact_single_vf_argv() {
+        // Golden argv with burn-in on, no effects: exactly one `-vf`
+        // element ending `,subtitles='/tmp/captions.ass'`, no extra
+        // `-i` for the sidecar, output last.
+        let args = build_ffmpeg_args_with_caption_burnin(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            None,
+            &[],
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("burn-in settings build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "1920x1080",
+            "-r",
+            "30",
+            "-thread_queue_size",
+            "64",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,subtitles='/tmp/captions.ass'",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "0",
+            "-b:v",
+            "5000k",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "/tmp/out.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 1);
+    }
+
+    #[test]
+    fn caption_burnin_appends_last_after_effects_chain_in_single_vf() {
+        let effects = [effect_state(25.0, 0.0, 0.0, 0.0)];
+        let baseline = build_ffmpeg_args_with_effects(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            None,
+            &effects,
+        )
+        .expect("effects baseline build");
+        let args = build_ffmpeg_args_with_caption_burnin(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            None,
+            &effects,
+            Some(Path::new(r"C:\Users\A B\cap,test\captions.ass")),
+        )
+        .expect("burn-in effects build");
+        let a = str_args(&args);
+
+        // Subtitles LAST: after scale and the effects chain, inside
+        // the one `-vf` element, with the Windows drive path escaped.
+        let baseline_vf = "scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.25";
+        let expected_vf = r"scale=out_color_matrix=bt709:out_range=tv,eq=brightness=0.25,subtitles='C\:/Users/A B/cap,test/captions.ass'";
+        assert!(pair(&a, "-vf", expected_vf), "{}", a.join(" "));
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 1);
+        // Nothing else in the argv changed.
+        assert_eq!(args.len(), baseline.len());
+        for (got, expected) in args.iter().zip(baseline.iter()) {
+            if expected.to_str() == Some(baseline_vf) {
+                assert_eq!(got.to_str(), Some(expected_vf));
+            } else {
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn caption_burnin_none_and_empty_match_with_effects_baseline() {
+        // None (and Some(empty)) must be byte-identical to the
+        // `with_effects` baseline for inert and active effects alike.
+        let s = settings();
+        let input = VideoInputSpec::PngSequence(PathBuf::from("frame-%06d.png"));
+        let wav = Path::new("/tmp/audio.wav");
+        let cases: Vec<Vec<EffectState>> = vec![
+            Vec::new(),
+            vec![EffectState::default()],
+            vec![effect_state(25.0, 20.0, -30.0, 4.0)],
+        ];
+        for effects in &cases {
+            let expected =
+                build_ffmpeg_args_with_effects(&s, &input, Some(wav), effects)
+                    .expect("with_effects baseline build");
+            assert_eq!(
+                build_ffmpeg_args_with_caption_burnin(
+                    &s,
+                    &input,
+                    Some(wav),
+                    effects,
+                    None,
+                )
+                .expect("burn-in None build"),
+                expected,
+                "None effects={effects:?}"
+            );
+            assert_eq!(
+                build_ffmpeg_args_with_caption_burnin(
+                    &s,
+                    &input,
+                    Some(wav),
+                    effects,
+                    Some(Path::new("")),
+                )
+                .expect("burn-in empty build"),
+                expected,
+                "empty effects={effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caption_burnin_builder_propagates_escape_errors() {
+        for (path, needle) in [
+            ("/tmp/cap'test/captions.ass", "single quote"),
+            ("https://example.com/captions.ass", "://"),
+        ] {
+            let err = build_ffmpeg_args_with_caption_burnin(
+                &settings(),
+                &VideoInputSpec::Pipe,
+                None,
+                &[],
+                Some(Path::new(path)),
+            )
+            .expect_err("unrepresentable burn-in path must fail the builder");
+            assert!(err.contains(needle), "{path:?}: {err}");
+            assert!(err.contains("caption burn-in path"), "{path:?}: {err}");
+        }
+        let err = build_ffmpeg_args_with_caption_burnin(
+            &settings(),
+            &VideoInputSpec::Pipe,
+            None,
+            &[],
+            Some(Path::new("/tmp/cap\ntest/captions.ass")),
+        )
+        .expect_err("control-char burn-in path must fail the builder");
+        assert!(err.contains("control"), "{err}");
+    }
+
+    #[test]
+    fn ffmpeg_has_subtitles_filter_true_and_false_fixtures() {
+        // Present: bundled-style `ffmpeg -filters` excerpt (flags
+        // token first, filter name second) -- editor-core T1277 shape.
+        let present = "Filters:\n\
+                       \n\
+                        TSC subtitles     V->V       Render text subtitles onto input video using the libass library.\n\
+                        TSC ass           V->V       Render ASS subtitles onto input video using the libass library.\n\
+                        .SC drawtext      V->V       Draw text on top of the video.\n\
+                        ..C loudnorm      A->A       EBU R128 loudness normalization.\n";
+        assert!(ffmpeg_has_subtitles_filter(present));
+        // Flags variants still list the filter by name.
+        assert!(ffmpeg_has_subtitles_filter(" TS. subtitles V->V x"));
+        assert!(ffmpeg_has_subtitles_filter(" T.. subtitles V->V x"));
+
+        // Absent name: an `ass`-only build counts as unavailable in
+        // v1 (the builder emits the fixed `subtitles` filter name).
+        assert!(!ffmpeg_has_subtitles_filter(
+            " TSC ass V->V Render ASS subtitles onto input video."
+        ));
+        // Description-only mention must not false-positive.
+        assert!(!ffmpeg_has_subtitles_filter(
+            " TSC drawtext V->V Render subtitles onto input video."
+        ));
+        // Exact matching: case and singular/plural differ.
+        assert!(!ffmpeg_has_subtitles_filter(" TSC Subtitles V->V x"));
+        assert!(!ffmpeg_has_subtitles_filter(" TSC subtitle V->V x"));
+        // Empty / garbage / header-only output.
+        for output in ["", "Filters:\n", "garbage output\nno filters here"] {
+            assert!(!ffmpeg_has_subtitles_filter(output), "{output:?}");
+        }
     }
 
     #[test]

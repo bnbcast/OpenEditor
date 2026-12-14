@@ -455,10 +455,11 @@ pub struct ClipPropsView {
     /// (see [`clamp_start_sec`]). Model-backed: maps to
     /// `model::Clip::start_time`.
     ///
-    /// Plain-trim semantics: moving the start shifts this clip's end
-    /// (`start_sec + duration_sec`) by the same amount and performs no
-    /// ripple — neighbouring clips are untouched (see
-    /// [`TIMING_PLAIN_TRIM_NOTE`]). Shown for every kind (audio clips
+    /// Plain-trim semantics (the default, while
+    /// [`preserve_end`](Self::preserve_end) is off): moving the start
+    /// shifts this clip's end (`start_sec + duration_sec`) by the same
+    /// amount and performs no ripple — neighbouring clips are untouched
+    /// (see [`TIMING_PLAIN_TRIM_NOTE`]). Shown for every kind (audio clips
     /// occupy timeline time too, unlike the visual-only Transform
     /// section), as a numeric DragValue so keyboard users can trim
     /// without dragging clip edges.
@@ -471,6 +472,21 @@ pub struct ClipPropsView {
     /// clip's end; no neighbouring clip is pushed or pulled (see
     /// [`start_sec`](Self::start_sec)).
     pub duration_sec: f64,
+    /// Whether Start-row edits preserve this clip's end time
+    /// (`start_sec + duration_sec`) instead of plain-trim shifting it.
+    ///
+    /// View-only routing flag for the Timing section's Start row (see
+    /// [`ClipPropsView::apply_start_edit`] /
+    /// [`set_start_preserving_end`](Self::set_start_preserving_end)):
+    /// `model::Clip` has no such field, so it is neither read from nor
+    /// written to the model clip and resets to `false` when the view is
+    /// rebuilt (like [`pan`](Self::pan)). The start/duration pair it
+    /// produces *is* model-backed via
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip). The Duration
+    /// row needs no counterpart flag:
+    /// [`set_duration_sec`](Self::set_duration_sec) preserves the start
+    /// by construction (it touches only the duration).
+    pub preserve_end: bool,
     /// Horizontal position on the canvas.
     pub position_x: f32,
     /// Vertical position on the canvas.
@@ -581,6 +597,7 @@ impl ClipPropsView {
             kind,
             start_sec: DEFAULT_START_SEC,
             duration_sec: DEFAULT_DURATION_SEC,
+            preserve_end: false,
             position_x: 0.0,
             position_y: 0.0,
             scale_percent: 100.0,
@@ -694,9 +711,11 @@ impl ClipPropsView {
     ///
     /// Plain trim: the end (`start + duration`) shifts along and no
     /// neighbouring clip moves — there is deliberately no ripple.
-    /// The Timing rows call this setter (via a `changed()` check, like
-    /// the T771 scale sliders) instead of binding the field directly;
-    /// direct writes are still repaired by
+    /// The Timing Start row reaches this setter via
+    /// [`apply_start_edit`](Self::apply_start_edit) (via a `changed()`
+    /// check, like the T771 scale sliders) while
+    /// [`preserve_end`](Self::preserve_end) is off, instead of binding
+    /// the field directly; direct writes are still repaired by
     /// [`sanitize`](Self::sanitize) / [`apply_to_model_clip`](Self::apply_to_model_clip).
     pub fn set_start_sec(&mut self, value: f64) {
         self.start_sec = clamp_start_sec(value);
@@ -706,7 +725,10 @@ impl ClipPropsView {
     /// [`clamp_duration_sec`] (floor [`MIN_CLIP_DURATION_SEC`]).
     ///
     /// Plain trim: only this clip's end moves; the start and every
-    /// neighbouring clip are left untouched (no ripple). See
+    /// neighbouring clip are left untouched (no ripple) — i.e. this
+    /// edit preserves the start by construction (it touches only the
+    /// duration), so the Duration row needs no preserve-start
+    /// counterpart to [`preserve_end`](Self::preserve_end). See
     /// [`set_start_sec`](Self::set_start_sec) for the UI pattern.
     pub fn set_duration_sec(&mut self, value: f64) {
         self.duration_sec = clamp_duration_sec(value);
@@ -744,13 +766,16 @@ impl ClipPropsView {
     /// [`apply_to_model_clip`](Self::apply_to_model_clip) still writes
     /// them out unchanged, and reaching the model clip still goes
     /// through that call. No neighbouring clip moves (plain trim, no
-    /// ripple: see [`TIMING_PLAIN_TRIM_NOTE`]). Function-only for now:
-    /// the Timing UI exposes no "preserve end" toggle yet; a future UI
-    /// integrator can gate the Start row on such a flag and call this
-    /// setter instead of `set_start_sec`. The symmetric
-    /// preserving-start edit needs no new fn:
+    /// ripple: see [`TIMING_PLAIN_TRIM_NOTE`]). UI wiring: the Timing
+    /// section's "Preserve end time" checkbox binds
+    /// [`preserve_end`](Self::preserve_end), and its Start row routes
+    /// through [`apply_start_edit`](Self::apply_start_edit), which
+    /// calls this setter while the flag is set (plain
+    /// [`set_start_sec`](Self::set_start_sec) while it is off). The
+    /// symmetric preserving-start edit needs no new fn and no flag:
     /// [`set_duration_sec`](Self::set_duration_sec) already preserves
-    /// the start by construction (it touches only the duration).
+    /// the start by construction (it touches only the duration), so
+    /// the Duration row is unchanged.
     pub fn set_start_preserving_end(&mut self, new_start: f64) {
         let end_sec = clamp_start_sec(self.start_sec) + clamp_duration_sec(self.duration_sec);
         let mut new_start_sec = clamp_start_sec(new_start);
@@ -759,6 +784,27 @@ impl ClipPropsView {
         }
         self.start_sec = new_start_sec;
         self.duration_sec = clamp_duration_sec(end_sec - new_start_sec);
+    }
+
+    /// Apply a Timing Start-row edit, routing by
+    /// [`preserve_end`](Self::preserve_end).
+    ///
+    /// While the flag is on this delegates to
+    /// [`set_start_preserving_end`](Self::set_start_preserving_end)
+    /// (the duration is recomputed so the end time stands); while it
+    /// is off (the default) it delegates to the plain-trim
+    /// [`set_start_sec`](Self::set_start_sec) (the duration is
+    /// untouched and the end shifts along). Duration edits do not go
+    /// through here: [`set_duration_sec`](Self::set_duration_sec)
+    /// preserves the start by construction. The free helper
+    /// [`apply_start_edit`](crate::inspector::apply_start_edit) is
+    /// this fn in `(view, new_start)` form.
+    pub fn apply_start_edit(&mut self, new_start: f64) {
+        if self.preserve_end {
+            self.set_start_preserving_end(new_start);
+        } else {
+            self.set_start_sec(new_start);
+        }
     }
 
     /// Toggle the aspect-ratio lock.
@@ -819,7 +865,9 @@ impl ClipPropsView {
     /// [`duration_sec`](Self::duration_sec) from `clip.start_time` /
     /// `clip.duration`. `lock_aspect`/`lock_ratio` start unlocked at
     /// [`DEFAULT_LOCK_RATIO`] because `model::Transform` has no lock
-    /// field to read (see [`lock_aspect`](Self::lock_aspect)). `pan`/`muted`
+    /// field to read (see [`lock_aspect`](Self::lock_aspect)), and
+    /// [`preserve_end`](Self::preserve_end) likewise starts off because
+    /// `model::Clip` has no such routing flag to read. `pan`/`muted`
     /// start from their neutral defaults
     /// (center, unmuted) because `model::Clip` has no scalar pan or
     /// muted field to read (see [`pan`](Self::pan) /
@@ -861,6 +909,10 @@ impl ClipPropsView {
             kind,
             start_sec: clip.start_time,
             duration_sec: clip.duration,
+            // `model::Clip` has no preserve-end routing flag to read,
+            // so the Timing Start row starts in plain-trim mode —
+            // like `lock_aspect` below.
+            preserve_end: false,
             position_x: clip.transform.position.x as f32,
             position_y: clip.transform.position.y as f32,
             scale_percent: clip.transform.scale.x as f32 * 100.0,
@@ -949,7 +1001,11 @@ impl ClipPropsView {
     /// is written as-is (the UI merely disables the volume slider while
     /// muted).
     ///
-    /// `name`, `kind`, and the text fields (`text_content`, `font_size`,
+    /// `preserve_end` is likewise view-only: `model::Clip` has no such
+    /// Start-row routing flag, so it is written nowhere (rebuilding the
+    /// view resets it to off) — only the start/duration pair it
+    /// produced is written, like any other timing edit. `name`,
+    /// `kind`, and the text fields (`text_content`, `font_size`,
     /// `align`, `show_background`, `background_color`) have no
     /// [`model::Clip`] field to write to (name/kind come from the
     /// media/track context, text style lives on [`model::TextClip`] /
@@ -1010,7 +1066,9 @@ impl ClipPropsView {
         clip.transform.scale.y = scale_y as f64;
         // `lock_aspect`/`lock_ratio` are deliberately not written:
         // `model::Transform` has no lock field to write them to (see
-        // the doc comment above).
+        // the doc comment above). `preserve_end` is likewise not
+        // written: `model::Clip` has no such routing flag — only the
+        // start/duration pair it produced, written above.
         clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
     }
 }
@@ -1019,6 +1077,23 @@ impl Default for ClipPropsView {
     fn default() -> Self {
         Self::new(ClipKind::Video, String::new())
     }
+}
+
+/// Apply a Timing Start-row edit to `view`, routing by
+/// [`ClipPropsView::preserve_end`].
+///
+/// Free-helper form of
+/// [`ClipPropsView::apply_start_edit`]: while `preserve_end` is set the
+/// edit goes through [`ClipPropsView::set_start_preserving_end`] (the
+/// end time stands, the duration is recomputed); while it is off (the
+/// default) it goes through the plain-trim
+/// [`ClipPropsView::set_start_sec`] (the duration is untouched). The
+/// Timing section's Start row calls this helper on DragValue
+/// `changed()`; the Duration row is unchanged because
+/// [`ClipPropsView::set_duration_sec`] preserves the start by
+/// construction.
+pub fn apply_start_edit(view: &mut ClipPropsView, new_start: f64) {
+    view.apply_start_edit(new_start);
 }
 
 /// Sanitize one canvas-position component as in
@@ -1044,7 +1119,9 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// model value to compare against and are never reported: `name` /
 /// `kind` (media/track context), the legacy `scale_percent` mirror
 /// (ignored on write-back, derived from `scale_x_percent` by
-/// [`ClipPropsView::sanitize`]), `lock_aspect` / `lock_ratio`, `pan` /
+/// [`ClipPropsView::sanitize`]), `lock_aspect` / `lock_ratio`,
+/// `preserve_end` (the Timing Start-row routing flag; only the
+/// start/duration pair it produces is model-backed), `pan` /
 /// `muted`, `text_content` / `font_size` / `align` / `show_background`
 /// / `background_color`, and `stabilization`.
 ///
@@ -1135,7 +1212,8 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// never overwrites a differing value either way; picking up
 /// external model changes would need baseline-snapshot tracking by
 /// the caller, beyond this helper. Context and view-only
-/// state (`name`, `kind`, `lock_aspect` / `lock_ratio`, `pan` /
+/// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
+/// `preserve_end`, `pan` /
 /// `muted`, text fields, `stabilization`) is preserved — a wholesale
 /// rebuild would silently lose it. This fn is model-to-view only:
 /// `clip` is never written; writing view edits back still goes
@@ -1174,7 +1252,7 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
 ///   T902 fields; see [`props_from_json`] for accepted input aliases).
 ///
 /// Nothing else is included — no `name`, `kind`, volume/pan/mute, text,
-/// stabilization, or aspect-lock state.
+/// stabilization, aspect-lock, or preserve-end state.
 ///
 /// The view is cloned and [`sanitize`](ClipPropsView::sanitize)d first
 /// (the input is never mutated), so out-of-range values are clamped and
@@ -1456,7 +1534,13 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
             // scale-slider pattern) so values sanitize immediately;
             // there is no upper bound here (timeline length is not
             // known to the inspector) and no ripple/refusal based on
-            // neighbours: plain trim, neighbours untouched.
+            // neighbours: plain trim, neighbours untouched. The Start
+            // row routes through `apply_start_edit`, which honours the
+            // "Preserve end time" checkbox below `preserve_end`:
+            // on, the end stands and the duration is recomputed; off
+            // (the default), plain trim. The Duration row is unchanged
+            // behind the checkbox — `set_duration_sec` preserves the
+            // start by construction.
             let _ = egui::CollapsingHeader::new("Timing")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -1470,20 +1554,28 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 .add(DragValue::new(&mut start_sec).speed(0.1))
                                 .changed()
                             {
-                                clip.set_start_sec(start_sec);
+                                // Routes by `preserve_end`: on ->
+                                // `set_start_preserving_end`, off ->
+                                // plain-trim `set_start_sec`.
+                                apply_start_edit(clip, start_sec);
                             }
                             ui.end_row();
 
                             ui.label("Duration (s)");
                             let mut duration_sec = clip.duration_sec;
-                            if ui
-                                .add(DragValue::new(&mut duration_sec).speed(0.1))
-                                .changed()
-                            {
+                            let duration_response =
+                                ui.add(DragValue::new(&mut duration_sec).speed(0.1));
+                            // Duration edits preserve the start by
+                            // construction (only the end moves), so
+                            // this row needs no preserve-start toggle.
+                            duration_response
+                                .on_hover_text("Preserves start time — only the end moves");
+                            if duration_response.changed() {
                                 clip.set_duration_sec(duration_sec);
                             }
                             ui.end_row();
                         });
+                    ui.checkbox(&mut clip.preserve_end, "Preserve end time");
                     ui.label(TIMING_PLAIN_TRIM_NOTE);
                 });
             ui.add_space(8.0);
@@ -2353,6 +2445,7 @@ mod tests {
         assert_eq!(clip.start_sec, 0.0);
         assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC);
         assert_eq!(clip.duration_sec, 1.0);
+        assert!(!clip.preserve_end);
         assert_eq!(clip.scale_percent, 100.0);
         assert_eq!(clip.scale_x_percent, 100.0);
         assert_eq!(clip.scale_y_percent, 100.0);
@@ -2409,10 +2502,12 @@ mod tests {
         let clip = ClipPropsView::default();
         assert_eq!(clip.start_sec, 0.0);
         assert_eq!(clip.duration_sec, 1.0);
+        assert!(!clip.preserve_end);
 
         let audio = ClipPropsView::new(ClipKind::Audio, "take.wav");
         assert_eq!(audio.start_sec, DEFAULT_START_SEC);
         assert_eq!(audio.duration_sec, DEFAULT_DURATION_SEC);
+        assert!(!audio.preserve_end);
     }
 
     #[test]
@@ -2640,6 +2735,160 @@ mod tests {
             TIMING_PLAIN_TRIM_NOTE,
             "Trimming does not move neighbouring clips"
         );
+    }
+
+    #[test]
+    fn preserve_end_defaults_to_false_everywhere() {
+        assert!(!ClipPropsView::default().preserve_end);
+        for kind in [
+            ClipKind::Video,
+            ClipKind::Audio,
+            ClipKind::Image,
+            ClipKind::Text,
+        ] {
+            assert!(
+                !ClipPropsView::new(kind, "clip").preserve_end,
+                "kind = {:?}",
+                kind
+            );
+        }
+        // `model::Clip` has no such flag to read, so every
+        // from-model constructor also starts in plain-trim mode.
+        let clip = sample_model_clip();
+        assert!(!ClipPropsView::from_model_clip(&clip).preserve_end);
+        assert!(
+            !ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio).preserve_end
+        );
+        assert!(
+            !ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav")
+                .preserve_end
+        );
+        // Preset loading goes through `::new` defaults too.
+        assert!(!props_from_json(r#"{"start_sec": 1.0}"#)
+            .expect("preset parses")
+            .preserve_end);
+    }
+
+    #[test]
+    fn apply_start_edit_routes_by_preserve_end_flag() {
+        // Flag off (default): plain trim via the free helper — the
+        // start moves, the duration (and therefore the shift) is
+        // untouched, so the end shifts along.
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        assert!(!clip.preserve_end);
+        apply_start_edit(&mut clip, 3.5);
+        assert_eq!(clip.start_sec, 3.5);
+        assert_eq!(clip.duration_sec, 4.0);
+        assert_eq!(clip.start_sec + clip.duration_sec, 7.5);
+
+        // Flag on: preserve-end — the same Start edit recomputes the
+        // duration so the (shifted) end stands at 6.0.
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        clip.preserve_end = true;
+        apply_start_edit(&mut clip, 3.5);
+        assert_eq!(clip.start_sec, 3.5);
+        assert_eq!(clip.duration_sec, 2.5);
+        assert_eq!(clip.start_sec + clip.duration_sec, 6.0);
+
+        // The method form routes identically, both ways.
+        clip.apply_start_edit(1.0);
+        assert_eq!(clip.start_sec, 1.0);
+        assert_eq!(clip.duration_sec, 5.0);
+        assert_eq!(clip.start_sec + clip.duration_sec, 6.0);
+        clip.preserve_end = false;
+        clip.apply_start_edit(2.0);
+        assert_eq!(clip.start_sec, 2.0);
+        assert_eq!(clip.duration_sec, 5.0);
+
+        // Sanitizing follows the routed setter: a negative Start
+        // clamps to the origin either way, but only the
+        // preserve-end route stretches the duration to the full end.
+        let mut clip = ClipPropsView::new(ClipKind::Video, "clip");
+        clip.set_start_sec(2.0);
+        clip.set_duration_sec(4.0); // end 6.0
+        apply_start_edit(&mut clip, -5.0);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 4.0);
+        clip.preserve_end = true;
+        apply_start_edit(&mut clip, -5.0);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 6.0);
+
+        // The Duration row is unchanged by the flag: it preserves
+        // the start by construction (only the end moves).
+        clip.set_duration_sec(9.0);
+        assert_eq!(clip.start_sec, 0.0);
+        assert_eq!(clip.duration_sec, 9.0);
+    }
+
+    #[test]
+    fn preserve_end_is_view_only_and_refresh_preserves_it() {
+        let mut clip = sample_model_clip(); // start 1.0, duration 4.0, end 5.0
+        let mut view = ClipPropsView::from_model_clip(&clip);
+
+        // The flag alone is not a model-backed change (T1252 scope):
+        // `changed_fields` never reports it.
+        view.preserve_end = true;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        // A clean refresh canonicalizes model-backed fields but
+        // preserves the view-only flag (no wholesale rebuild).
+        assert!(refreshed_from_model(&mut view, &clip));
+        assert!(view.preserve_end);
+
+        // The pair the flag produces IS model-backed: write it back
+        // through `apply_to_model_clip` and rebuild.
+        apply_start_edit(&mut view, 2.5);
+        assert_eq!(view.start_sec, 2.5);
+        assert_eq!(view.duration_sec, 2.5); // end preserved at 5.0
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.start_time, 2.5);
+        assert_eq!(clip.duration, 2.5);
+
+        // Rebuilding from the model resets the flag to off (honest
+        // non-persistence, like `pan`/`lock_aspect`).
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert!(!view2.preserve_end);
+        assert_eq!(view2.start_sec, 2.5);
+        assert_eq!(view2.duration_sec, 2.5);
+    }
+
+    #[test]
+    fn timing_panel_smoke_renders_preserve_end_path() {
+        // Headless render of the full inspector (Timing section with
+        // the "Preserve end time" checkbox) — logic smoke only: no
+        // interaction is simulated, and rendering alone must not move
+        // any timing value or drop the selection.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.set_start_sec(2.0);
+        view.set_duration_sec(4.0);
+        view.preserve_end = true;
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.start_sec, 2.0);
+        assert_eq!(view.duration_sec, 4.0);
+        assert!(view.preserve_end);
+
+        // The no-selection placeholder renders without panic too.
+        let mut none: Option<ClipProps> = None;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut none);
+            });
+        });
+        assert!(none.is_none());
     }
 
     #[test]
@@ -3169,6 +3418,7 @@ mod tests {
         view.kind = ClipKind::Audio;
         view.lock_aspect = true;
         view.lock_ratio = 2.0;
+        view.preserve_end = true;
         view.pan = -0.5;
         view.muted = true;
         view.text_content = "hello".to_string();

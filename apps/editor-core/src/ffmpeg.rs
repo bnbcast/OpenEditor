@@ -2,11 +2,11 @@
 //! (T844): the single home for two helpers previously duplicated across
 //! the native shell with slightly different env chains.
 //!
-//! Program resolution consolidates four native variants:
+//! Program resolution consolidates the native variants:
 //! `export.rs::ffmpeg_program` (`OPENREEL_FFMPEG` ->
 //! `OPENREEL_FFMPEG_PATH` -> bare), `preview.rs::ffmpeg_path` (the same
-//! plus `OPENEDITOR_FFMPEG_PATH`), `audio_out.rs::ffplay_program`
-//! (`OPENREEL_FFPLAY` -> bare) and the ffprobe-first sub-chain of
+//! plus `OPENEDITOR_FFMPEG_PATH`), the `OPENREEL_FFPLAY` -> bare ffplay
+//! chain and the ffprobe-first sub-chain of
 //! `media_pool.rs::duration_probe_programs` (`OPENREEL_FFPROBE` ->
 //! `OPENREEL_FFPROBE_PATH` -> ...). Existing callers are intentionally
 //! untouched by this change; they migrate to these helpers separately
@@ -31,12 +31,17 @@
 //! [`parse_filter_names`] / [`has_filter`] / [`missing_filters`]
 //! (T1277) are the pure `ffmpeg -filters` output parsers for runtime
 //! filter-availability checks (caption burn-in T1110, stabilization
-//! T1266): callers spawn `ffmpeg -filters` themselves and pass its
-//! stdout here -- still no process spawn in this module.
+//! T1266). [`probe_filter_names`] (T1334) is the spawn runner over
+//! them: it runs `ffmpeg -hide_banner -filters` and feeds stdout to
+//! [`parse_filter_names`].
 //!
-//! ONLY pure text/env-getter logic here: no process spawn, no I/O beyond
-//! the caller's injected env getter ([`find_program_from_env`] wraps
-//! `std::env::var`).
+//! Pure text/env-getter logic here, plus that single `-filters`
+//! runner: no I/O beyond the caller's injected env getter
+//! ([`find_program_from_env`] wraps `std::env::var`) and the runner's
+//! one subprocess.
+
+use std::path::Path;
+use std::process::Command;
 
 /// Which ffmpeg-family program to resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,8 +69,7 @@ pub fn program_name(kind: FfmpegKind) -> &'static str {
 /// (`OPENREEL_FFMPEG_PATH` in export/preview/media_pool,
 /// `OPENREEL_FFPROBE_PATH` in media_pool); `OPENEDITOR_FFMPEG_PATH`
 /// (preview's third tier) applies to ffmpeg only. `ffplay` never had a
-/// legacy second variable (`audio_out` mirrors export minus it), so
-/// none is invented for it here.
+/// legacy second variable, so none is invented for it here.
 fn env_keys(kind: FfmpegKind) -> &'static [&'static str] {
     match kind {
         FfmpegKind::Ffmpeg => &[
@@ -94,8 +98,8 @@ fn env_keys(kind: FfmpegKind) -> &'static [&'static str] {
 /// policy built on top of this single-kind resolution, not part of
 /// it). Values are trimmed; empty or whitespace-only values count as
 /// unset and the next tier is tried. (Trimming matches
-/// `preview::ffmpeg_path` / media_pool's candidate push; export and
-/// audio_out returned their `OsString` values untrimmed -- a canonical
+/// `preview::ffmpeg_path` / media_pool's candidate push; export
+/// returned its `OsString` values untrimmed -- a canonical
 /// `String` API trims instead.) `env_getter` is injectable so tests
 /// pin the precedence without mutating the process environment.
 pub fn find_program<F: Fn(&str) -> Option<String>>(kind: FfmpegKind, env_getter: F) -> String {
@@ -113,7 +117,7 @@ pub fn find_program<F: Fn(&str) -> Option<String>>(kind: FfmpegKind, env_getter:
 /// Resolve the program to spawn for `kind` from the process
 /// environment (`std::env::var`); see [`find_program`] for precedence.
 /// A variable that is unset or not valid Unicode counts as unset
-/// (unlike the `OsString` variants in export/audio_out, which could
+/// (unlike the `OsString` variant in export, which could
 /// pass non-Unicode values through).
 pub fn find_program_from_env(kind: FfmpegKind) -> String {
     find_program(kind, |key| std::env::var(key).ok())
@@ -419,29 +423,39 @@ impl FfmpegFailure {
 /// the pure parser behind runtime filter-availability checks for
 /// caption burn-in (T1110, which needs e.g. `subtitles` / `ass` /
 /// `drawtext`) and stabilization (T1266, which needs e.g.
-/// `vidstabdetect` / `vidstabtransform`). Callers spawn `ffmpeg
-/// -filters` themselves and pass its stdout here; there is no spawn,
-/// I/O, or environment access in this function.
+/// `vidstabdetect` / `vidstabtransform`). [`probe_filter_names`]
+/// spawns `ffmpeg -filters` and passes its stdout here; this
+/// function itself does no spawn, I/O, or environment access.
 ///
 /// Assumed (real) line format: leading spaces, a flags token, the
 /// filter name, then the input->output direction and a description --
-/// e.g. `" TSC subtitles  V->V       Burn subtitles into the video."`
-/// or `" T.. afade         A->A       Fade audio in/out."`. Per line,
-/// the name (`fields[1]`) is taken when the line has at least two
-/// whitespace-separated fields and `fields[0]` is flags-like:
+/// e.g. `" TSC subtitles  V->V       Burn subtitles into the video."`,
+/// `" T.. afade         A->A       Fade audio in/out."`, or an
+/// all-dot flags token such as
+/// `" ... subtitles V->V      Burn-in subtitles from ASS"` (T1343:
+/// builds with no letter flag set can list burn-in filters with
+/// `...` flags). Per line, the name (`fields[1]`) is taken when the
+/// line has at least two whitespace-separated fields and `fields[0]`
+/// is flags-like:
 ///
 /// - at most 5 characters long,
-/// - made up only of ASCII uppercase letters, `.`, and `-`, and
-/// - containing at least one of `A`, `V`, `S`, `T`, `C`, or `N`.
+/// - made up only of ASCII uppercase letters, `.`, and `-`
+///   (characters in `[A-Z.-]`), and
+/// - either containing at least one of `A`, `V`, `S`, `T`, `C`, or
+///   `N`, **or** consisting solely of dots (`.`, `..`, `...`, ... --
+///   any length up to 5) on a line with at least three fields.
 ///
-/// Every other line is skipped, which covers the header/banner junk
+/// The three-field floor for the all-dot arm keeps a stray
+/// two-field `... noflagsfilter` junk line skipped, while a real
+/// all-dot line carries at least flags + name + direction. Every
+/// other line is skipped, which covers the header/banner junk
 /// around the real list: the `Filters:` line, blank lines, `---`
-/// separator/legend lines (no qualifying letter), version banners
-/// (lowercase first token), and direction-token lines such as
-/// `A->A ...` (`>` is not a flags character). Names are returned
-/// verbatim, in output order, one per matching line -- no case
-/// folding and no de-duplication, so callers apply their own policy
-/// via [`has_filter`] / [`missing_filters`].
+/// separator/legend lines (no qualifying letter and not all dots),
+/// version banners (lowercase first token), and direction-token
+/// lines such as `A->A ...` (`>` is not a flags character). Names
+/// are returned verbatim, in output order, one per matching line --
+/// no case folding and no de-duplication, so callers apply their
+/// own policy via [`has_filter`] / [`missing_filters`].
 pub fn parse_filter_names(ffmpeg_filters_output: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in ffmpeg_filters_output.lines() {
@@ -457,10 +471,15 @@ pub fn parse_filter_names(ffmpeg_filters_output: &str) -> Vec<String> {
         {
             continue;
         }
-        if !flags
+        // T1343: letter flags always qualify; an all-dots token
+        // (`.`, `..`, `...`, ... -- any len <= 5, already checked
+        // above) qualifies only on a >= 3-field line, so a stray
+        // two-field `... name` junk line stays skipped.
+        let has_flag_letter = flags
             .chars()
-            .any(|c| matches!(c, 'A' | 'V' | 'S' | 'T' | 'C' | 'N'))
-        {
+            .any(|c| matches!(c, 'A' | 'V' | 'S' | 'T' | 'C' | 'N'));
+        let is_all_dots = flags.chars().all(|c| c == '.');
+        if !has_flag_letter && !(is_all_dots && fields.len() >= 3) {
             continue;
         }
         names.push(fields[1].to_string());
@@ -489,6 +508,49 @@ pub fn missing_filters(names: &[String], wanted: &[&str]) -> Vec<String> {
         .filter(|want| !has_filter(names, want))
         .map(|want| (*want).to_string())
         .collect()
+}
+
+/// Run `ffmpeg -hide_banner -filters` and return the parsed filter
+/// names (T1334): the spawn runner over [`parse_filter_names`]
+/// (T1277) for runtime filter-availability checks.
+///
+/// `ffmpeg` is checked with `ffmpeg.exists()` before spawning, so a
+/// missing binary deterministically yields
+/// `Err("ffmpeg not found: {path}")` instead of a platform spawn-error
+/// string (the loudnorm runner convention in `audio_probe.rs`);
+/// callers must therefore pass a path that exists (a bare `"ffmpeg"`
+/// resolved only via `PATH` fails this check). A spawn or I/O failure
+/// maps to `Err("failed to run ffmpeg at {path}: {e}")`; a nonzero
+/// exit maps to an error carrying the last 500 bytes of stderr via
+/// [`stderr_tail`] (empty stderr keeps the exit status in the
+/// message). On success stdout is lossy-decoded and parsed with
+/// [`parse_filter_names`]. No path through this function panics.
+pub fn probe_filter_names(ffmpeg: &Path) -> Result<Vec<String>, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let output = Command::new(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let tail = stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg -filters failed with {}", output.status)
+        } else {
+            format!("ffmpeg -filters failed with {}: {tail}", output.status)
+        });
+    }
+    Ok(parse_filter_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Whether `name` is listed by the ffmpeg at `ffmpeg` (T1334):
+/// convenience over [`probe_filter_names`] + [`has_filter`], with
+/// the same error mapping. The check is exact and case-sensitive,
+/// as in [`has_filter`].
+pub fn filter_available(ffmpeg: &Path, name: &str) -> Result<bool, String> {
+    Ok(has_filter(&probe_filter_names(ffmpeg)?, name))
 }
 
 #[cfg(test)]
@@ -564,7 +626,7 @@ mod tests {
 
     #[test]
     fn ffplay_precedence_and_no_cross_kind_fallback() {
-        // audio_out semantics: OPENREEL_FFPLAY only, no legacy tier.
+        // ffplay semantics: OPENREEL_FFPLAY only, no legacy tier.
         let env = getter(&[("OPENREEL_FFPLAY", "/opt/fplay-a")]);
         assert_eq!(find_program(FfmpegKind::Ffplay, env), "/opt/fplay-a");
 
@@ -925,7 +987,8 @@ mod tests {
     /// first token is flags, second is the filter name, third is the
     /// input->output direction. Includes the T1110 burn-in filters
     /// (`subtitles`, `ass`, `drawtext`), the T1266 stabilization
-    /// filter (`vidstabdetect`), and `loudnorm`, amid header junk.
+    /// filter (`vidstabdetect`), and `loudnorm`, amid header junk,
+    /// plus the T1343 all-dot (`...`) variants of `subtitles`/`ass`.
     fn sample_filters_output() -> &'static str {
         "Filters:\n\
          \n\
@@ -937,6 +1000,8 @@ mod tests {
           TS. vidstabdetect V->V       Extract motion vectors for stabilization.\n\
           ..C loudnorm      A->A       EBU R128 loudness normalization.\n\
           .SC drawtext      V->V       Draw text on top of the video.\n\
+           ... subtitles V->V      Burn-in subtitles from ASS\n\
+           ... ass V->V             Render ASS subtitles into the video.\n\
            A->A      V->V      Direction header junk, not a flags-token line.\n\
          Legend:\n"
     }
@@ -950,6 +1015,9 @@ mod tests {
             "vidstabdetect",
             "loudnorm",
             "drawtext",
+            // T1343 all-dot (`...`) variants, in fixture order.
+            "subtitles",
+            "ass",
         ]
         .iter()
         .map(|name| name.to_string())
@@ -972,7 +1040,7 @@ mod tests {
         let junk = "Filters:\n\
                     ffmpeg version 6.1.1\n\
                     --- separator legend junk\n\
-                    ... noflagsfilter V->V not counted\n\
+                    ... noflagsfilter\n\
                     A->A arrowfilter V->V not a flags token\n\
                     TSCTOOLONG toolongfilter V->V flags field too long\n\
                     tsc lowercasefilter V->V flags must be uppercase\n\
@@ -1038,6 +1106,90 @@ mod tests {
             missing_filters(&names, &["scale", "scale"]),
             vec!["scale".to_string(), "scale".to_string()]
         );
+    }
+
+    #[test]
+    fn probe_filter_names_missing_ffmpeg_is_not_found_error() {
+        // Deterministic: the `exists()` pre-check fires before any
+        // spawn, so the error shape does not depend on the host.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1334");
+        let err = probe_filter_names(missing).expect_err("missing ffmpeg must fail");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+        // The convenience wrapper propagates the same error.
+        let err = filter_available(missing, "scale").expect_err("missing ffmpeg must fail");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+    }
+
+    #[test]
+    fn probe_filter_names_directory_as_ffmpeg_is_spawn_error() {
+        // "." exists, so it passes the `exists()` pre-check, but a
+        // directory cannot be spawned as a program on any platform:
+        // the runner must map that to a spawn error, not panic
+        // (mirrors the audio_probe T1230 directory test).
+        let not_a_binary = std::path::Path::new(".");
+        let err = probe_filter_names(not_a_binary)
+            .expect_err("directory ffmpeg must fail to spawn");
+        assert!(err.contains("failed to run ffmpeg"), "error was: {err}");
+        let err = filter_available(not_a_binary, "scale")
+            .expect_err("directory ffmpeg must fail to spawn");
+        assert!(err.contains("failed to run ffmpeg"), "error was: {err}");
+    }
+
+    /// Locate an actual ffmpeg file for the bounded host-dependent
+    /// probe test below: the env-resolved program when it names an
+    /// existing file, else the first `ffmpeg` found on `PATH`. A
+    /// bare resolved name (not a file path) is not enough, because
+    /// `probe_filter_names` requires `ffmpeg.exists()` -- relative
+    /// to the working directory -- which a `PATH`-only binary fails.
+    fn located_ffmpeg() -> Option<std::path::PathBuf> {
+        let resolved = std::path::PathBuf::from(find_program_from_env(FfmpegKind::Ffmpeg));
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+        let exe_names: &[&str] = if cfg!(windows) {
+            &["ffmpeg.exe", "ffmpeg"]
+        } else {
+            &["ffmpeg"]
+        };
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            for exe_name in exe_names {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn probe_filter_names_bounded_when_ffmpeg_located() {
+        // Bounded host-dependent success path (the parser itself is
+        // already pinned by the T1277 tests above): when no ffmpeg
+        // file can be located on this host there is nothing to
+        // assert -- the missing-binary shape is covered
+        // deterministically above. When one is located, a usable
+        // ffmpeg build must list the universal `scale` filter;
+        // anything else must fail with an error naming the failure.
+        let Some(ffmpeg) = located_ffmpeg() else {
+            return;
+        };
+        match probe_filter_names(&ffmpeg) {
+            Ok(names) => {
+                assert!(
+                    names.iter().any(|name| name == "scale"),
+                    "`scale` missing from ffmpeg -filters output: {:?}",
+                    &names[..names.len().min(5)]
+                );
+                assert_eq!(
+                    filter_available(&ffmpeg, "scale")
+                        .expect("filter_available must succeed when probe_filter_names did"),
+                    true
+                );
+            }
+            Err(e) => assert!(e.contains("failed"), "error was: {e}"),
+        }
     }
 
     #[test]

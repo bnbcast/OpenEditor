@@ -15,7 +15,7 @@ on:
       tag:
         description: "Release tag to download the APK from"
         required: true
-        default: "android-v2.0.1"
+        default: ""
         type: string
 
 concurrency:
@@ -40,6 +40,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require release tag input
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::tag input required - pass exact android-vX.Y.Z candidate"
+            exit 1
+          fi
+
       - name: Download release APK
         env:
           GH_TOKEN: ${{ github.token }}

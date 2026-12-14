@@ -44,7 +44,24 @@ android {
     // ndkVersion = "<PINNED_NDK_VERSION>"
 
     defaultConfig {
-        applicationId "video.openeditor.android"
+        // T1312 (ANDROID-GAP-AUDIT.md / T1236 section 3.1): alpha applicationId.
+        // `namespace` above stays `video.openeditor.android` (== Kotlin code
+        // package); namespace != applicationId, so the code package is unchanged.
+        // This alpha id differs from the shipped Capacitor app's id
+        // (`video.openeditor.android`), so the native build co-installs
+        // side-by-side instead of acting as its update: under the colliding
+        // id, the same signing key would silently replace the shipped app
+        // in-place, and a different key would fail with
+        // INSTALL_FAILED_UPDATE_INCOMPATIBLE. Keep the alpha id until the
+        // replacement gates G0-G6 all pass (ANDROID-GAP-AUDIT.md section 4).
+        // Final swap = one-line applicationId change back to
+        // `video.openeditor.android` PLUS a data-migration plan (gate G0:
+        // WebView OPFS/IndexedDB projects -> native file dirs; none exists
+        // yet) and versionCode strictly greater than the shipped build —
+        // do not swap on the id change alone. The mirrored signing contract
+        // above is retained for that eventual swap; under the alpha id it
+        // does not make this an update of the Capacitor app (package differs).
+        applicationId "video.openeditor.android.alpha"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode openReelVersionCode

@@ -3,9 +3,12 @@
 //! (`DecodeSpec`, `build_decode_args`, and its pure helper
 //! `rotation_filters`).
 //!
-//! ONLY pure argv construction here: no process spawn, no `AppHandle`, no
-//! cache/stats state and no `SourceInfo` coupling. The parameters are the
-//! plain [`DecodeSpec`] scalars (source path, start frame, frame rate,
+//! Pure argv construction, plus the two whisper-WAV spawn runners
+//! ([`decode_whisper_wav`] / [`decode_whisper_wav_range`]) after the
+//! builder section: the runners are the only process-spawn code here.
+//! No `AppHandle`, no cache/stats state and no `SourceInfo` coupling.
+//! The parameters are the plain [`DecodeSpec`] scalars (source path,
+//! start frame, frame rate,
 //! output size, rotation, quality, bit depth, colour matrix); a shell
 //! that holds richer source info extracts those scalars itself -- exactly
 //! what desktop-tauri's `decode_one_frame` does at its `build_decode_args`
@@ -33,6 +36,10 @@
 //! `fast_bilinear`), `-pix_fmt rgba64le` iff `bit_depth == 16` (else
 //! `rgba`), and the `-fps_mode passthrough -frames:v 1 -f rawvideo -`
 //! tail that writes exactly one raw frame to stdout.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
 
 /// Parameters of [`build_decode_args`], grouped so the adjacent `u64`s
 /// (`width`/`height`) and scalar tail cannot be swapped positionally.
@@ -210,8 +217,126 @@ fn build_whisper_wav_args_inner(
     args
 }
 
+/// Whole-input whisper WAV extraction, run as a subprocess: decode
+/// `input` to the 16 kHz mono WAV at `output` using `ffmpeg`.
+///
+/// The argv comes verbatim from [`build_whisper_wav_args`] (its exact
+/// shape is pinned by the builder tests), converted from `Vec<String>`
+/// to `OsString` / `OsStr` arguments and passed to
+/// `Command::new(ffmpeg)`, so paths with spaces need no quoting here.
+/// `ffmpeg` is checked with `ffmpeg.exists()` before anything else, so
+/// a missing binary deterministically yields
+/// `Err("ffmpeg not found: {path}")` instead of a platform spawn-error
+/// string; callers must therefore pass a path that exists (a bare
+/// `"ffmpeg"` resolved only via `PATH` fails this check). The builders
+/// take `&str`, so a non-UTF-8 `input` / `output` path is an `Err`
+/// before any spawn rather than a lossy conversion. Output is captured
+/// via `Command::output`; a spawn failure maps to
+/// `Err("failed to run ffmpeg at ...")` and a nonzero exit to an error
+/// carrying the last 500 bytes of stderr via
+/// [`crate::ffmpeg::stderr_tail`] (empty stderr keeps the exit status
+/// in the message). A zero exit is only `Ok(())` when `output` now
+/// exists as a non-empty file: a missing, empty, or non-file output is
+/// an `Err` naming the path. No path through this function panics.
+pub fn decode_whisper_wav(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    let output_str = output
+        .to_str()
+        .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
+    let args = build_whisper_wav_args(input_str, output_str);
+    run_decode_whisper_wav(ffmpeg, output, args)
+}
+
+/// Ranged whisper WAV extraction, run as a subprocess: decode
+/// `[start_sec, start_sec + duration_sec)` of `input` (to end of input
+/// when `duration_sec == 0`) to `output`, as in [`decode_whisper_wav`]
+/// but with the argv from [`build_whisper_wav_args_for_range`].
+///
+/// Builder errors are propagated first: when both paths are UTF-8 (the
+/// only case the builder can be consulted) an invalid range yields the
+/// builder's `Err` before the ffmpeg exists-check or any spawn. A
+/// non-UTF-8 path cannot reach the builder, so those cases mirror
+/// [`decode_whisper_wav`]'s ordering instead (exists-check, then the
+/// UTF-8 rejection naming the first offending path). Spawn, nonzero
+/// exit, and missing/empty output handling are [`decode_whisper_wav`]'s.
+pub fn decode_whisper_wav_range(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if let (Some(input_str), Some(output_str)) = (input.to_str(), output.to_str()) {
+        let args =
+            build_whisper_wav_args_for_range(input_str, output_str, start_sec, duration_sec)?;
+        return run_decode_whisper_wav(ffmpeg, output, args);
+    }
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    if input.to_str().is_none() {
+        return Err(format!(
+            "input path is not valid UTF-8: {}",
+            input.display()
+        ));
+    }
+    Err(format!(
+        "output path is not valid UTF-8: {}",
+        output.display()
+    ))
+}
+
+/// Shared spawn/output-check core of [`decode_whisper_wav`] and
+/// [`decode_whisper_wav_range`], given the builder argv: exists-check,
+/// capture `Command::output`, map spawn/nonzero failures as documented
+/// on [`decode_whisper_wav`], and require `output` to exist as a
+/// non-empty file on a zero exit.
+fn run_decode_whisper_wav(ffmpeg: &Path, output: &Path, args: Vec<String>) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let spawned = Command::new(ffmpeg)
+        .args(os_args.iter().map(|a| a.as_os_str()))
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg at {}: {e}", ffmpeg.display()))?;
+    let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+    if !spawned.status.success() {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg whisper wav decode failed with {}", spawned.status)
+        } else {
+            format!(
+                "ffmpeg whisper wav decode failed with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    match std::fs::metadata(output) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() => Err(format!(
+            "ffmpeg whisper wav decode produced empty output: {}",
+            output.display()
+        )),
+        Ok(_) => Err(format!(
+            "ffmpeg whisper wav decode output is not a file: {}",
+            output.display()
+        )),
+        Err(e) => Err(format!(
+            "ffmpeg whisper wav decode did not produce output {}: {e}",
+            output.display()
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Tests (pure builder/helpers; ffmpeg itself is not spawned here). Ported
+// Tests (pure builders/helpers plus the runners' deterministic offline
+// error paths; no real ffmpeg binary or media file is needed). Ported
 // from media_ops.rs: `decode_args_mirror_build_decode_args_one_shot` and
 // the `rotation_filters` assertions of `frame_index_and_sizing_helpers`
 // (the frame-index/sizing helpers themselves are caller-side derivations,
@@ -390,5 +515,142 @@ mod tests {
         let neg_zero =
             build_whisper_wav_args_for_range("in.mov", "whisper.wav", -0.0, -0.0).unwrap();
         assert!(joined(&neg_zero).contains("-ss 0 -i in.mov"), "{neg_zero:?}");
+    }
+
+    // Runner tests cover only deterministic offline error paths: the
+    // argv each runner spawns with is pinned by the builder tests
+    // above (`whisper_wav_args_exact_argv` /
+    // `whisper_wav_args_for_range_exact_argv`), and no test here needs
+    // a real ffmpeg binary or media file.
+
+    #[test]
+    fn decode_whisper_wav_missing_ffmpeg_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1341");
+        let err = decode_whisper_wav(
+            missing,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1341"),
+            "error was: {err}"
+        );
+        // The ranged runner with a valid range reports the same.
+        let err = decode_whisper_wav_range(
+            missing,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+            1.5,
+            2.5,
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert!(err.contains("not found"), "error was: {err}");
+        assert!(
+            err.contains("definitely-missing-ffmpeg-t1341"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_whisper_wav_range_builder_error_precedes_missing_ffmpeg() {
+        // Builder errors propagate first: an invalid range yields the
+        // builder's error even though ffmpeg is also missing.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1341");
+        let err = decode_whisper_wav_range(
+            missing,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+            -1.0,
+            1.0,
+        )
+        .expect_err("invalid range must fail");
+        assert_eq!(err, "start_sec must be finite and >= 0, got -1".to_string());
+    }
+
+    #[test]
+    fn whisper_wav_runners_directory_as_ffmpeg_is_spawn_error() {
+        // "." exists, so it passes the `exists()` pre-check, but a
+        // directory cannot be spawned as a program on any platform:
+        // both runners must map that to a spawn error, not panic.
+        let not_a_binary = std::path::Path::new(".");
+        let plain_err = decode_whisper_wav(
+            not_a_binary,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+        )
+        .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            plain_err.contains("failed to run ffmpeg"),
+            "error was: {plain_err}"
+        );
+        let range_err = decode_whisper_wav_range(
+            not_a_binary,
+            std::path::Path::new("in.mov"),
+            std::path::Path::new("whisper.wav"),
+            1.5,
+            2.5,
+        )
+        .expect_err("directory ffmpeg must fail to spawn");
+        assert!(
+            range_err.contains("failed to run ffmpeg"),
+            "error was: {range_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_wav_runners_non_utf8_paths_are_errors_not_panics() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'x']));
+        // "." exists, so the runners get past the ffmpeg pre-check
+        // and must reject the non-UTF-8 path before spawning (the
+        // builders take `&str`).
+        let ffmpeg = std::path::Path::new(".");
+        let plain_input_err = decode_whisper_wav(
+            ffmpeg,
+            &bad,
+            std::path::Path::new("whisper.wav"),
+        )
+        .expect_err("non-UTF-8 input must fail");
+        assert!(
+            plain_input_err.contains("input path is not valid UTF-8"),
+            "error was: {plain_input_err}"
+        );
+        let plain_output_err = decode_whisper_wav(
+            ffmpeg,
+            std::path::Path::new("in.mov"),
+            &bad,
+        )
+        .expect_err("non-UTF-8 output must fail");
+        assert!(
+            plain_output_err.contains("output path is not valid UTF-8"),
+            "error was: {plain_output_err}"
+        );
+        let range_input_err = decode_whisper_wav_range(
+            ffmpeg,
+            &bad,
+            std::path::Path::new("whisper.wav"),
+            1.5,
+            2.5,
+        )
+        .expect_err("non-UTF-8 input must fail");
+        assert!(
+            range_input_err.contains("input path is not valid UTF-8"),
+            "error was: {range_input_err}"
+        );
+        let range_output_err = decode_whisper_wav_range(
+            ffmpeg,
+            std::path::Path::new("in.mov"),
+            &bad,
+            1.5,
+            2.5,
+        )
+        .expect_err("non-UTF-8 output must fail");
+        assert!(
+            range_output_err.contains("output path is not valid UTF-8"),
+            "error was: {range_output_err}"
+        );
     }
 }

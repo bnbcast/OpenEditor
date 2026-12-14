@@ -173,10 +173,10 @@ pub const MAX_JOB_ATTEMPTS: u32 = 3;
 
 /// One export waiting in (or finished in) an [`ExportQueue`].
 ///
-/// `attempts` was added in T1294: a grep for `ExportJob {` literals
-/// found none outside this module (the export dialog enqueues via
-/// [`ExportQueue::enqueue`]), so the new field breaks no in-workspace
-/// literal construction.
+/// `attempts` was added in T1294: a grep for struct-literal
+/// constructions of this type found none outside this module (the
+/// export dialog enqueues via [`ExportQueue::enqueue`]), so the new
+/// field breaks no in-workspace literal construction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {
     /// Queue-allocated identity (see [`ExportJobId`]).
@@ -752,6 +752,10 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// [`queue_to_json`] / [`save_queue_to_path`] and required by
 /// [`queue_from_json`] / [`load_queue_from_path`]. Bump when the DTO
 /// shape changes incompatibly; loaders reject any other version.
+/// The T1294 `attempts` field on [`ExportJobSnapshot`] is a
+/// compatible extension (older snapshots load it as `0` via
+/// `#[serde(default)]`, and older loaders ignore the extra key), so
+/// it does not bump this version.
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -889,7 +893,7 @@ impl JobStateSnapshot {
 }
 
 /// Persisted shadow of one [`ExportJob`]: id, label, settings snapshot,
-/// and state snapshot. Mapped both ways by
+/// state snapshot, and retry count. Mapped both ways by
 /// [`ExportJobSnapshot::from_job`] / [`ExportJobSnapshot::to_job`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportJobSnapshot {
@@ -901,6 +905,11 @@ pub struct ExportJobSnapshot {
     pub settings: ExportSettingsSnapshot,
     /// State snapshot (see [`JobStateSnapshot`]).
     pub state: JobStateSnapshot,
+    /// Successful `retry_job` re-queues so far ([`ExportJob::attempts`]).
+    /// `0` in snapshots written before T1294; `#[serde(default)]`
+    /// keeps those loading.
+    #[serde(default)]
+    pub attempts: u32,
 }
 
 impl ExportJobSnapshot {
@@ -911,6 +920,7 @@ impl ExportJobSnapshot {
             label: job.label.clone(),
             settings: ExportSettingsSnapshot::from_settings(&job.settings),
             state: JobStateSnapshot::from_state(&job.state),
+            attempts: job.attempts,
         }
     }
 
@@ -923,6 +933,7 @@ impl ExportJobSnapshot {
             settings: self.settings.to_settings()?,
             label: self.label.clone(),
             state: self.state.to_state(),
+            attempts: self.attempts,
         })
     }
 }
@@ -1203,6 +1214,120 @@ pub fn editor_core_ctx_for_settings_with_effects(
         if let Some(object) = ctx.as_object_mut() {
             object.insert("videoFilter".to_string(), serde_json::Value::String(chain));
         }
+    }
+    ctx
+}
+
+/// Return a copy of ctx with caption burn-in enabled (T1314): the
+/// owned `ctx` with `"captionBurnIn": true` and `"captionSidecarPath":
+/// <sidecar_path.display() string>` inserted (overwriting any existing
+/// values for those two keys; every other key -- e.g. a `videoFilter`
+/// from [`editor_core_ctx_for_settings_with_effects`] -- is preserved
+/// verbatim). The caller's original ctx is untouched when they pass a
+/// clone, as `ctx` is taken by value and only that owned copy is
+/// mutated.
+///
+/// This is the only way queued exports should gain the burn-in keys:
+/// editor-core (T1264) accepts them as strict keys -- `ctx.captionBurnIn`
+/// must be a boolean when present, and `true` requires a present,
+/// non-blank `ctx.captionSidecarPath` -- and then burns the sidecar in
+/// via `,subtitles='<path>'` appended last to the single `-vf` instead
+/// of muxing it (whole-file MP4 only; segment mode and mkv are rejected
+/// downstream by `editor_core::export_args::build_args` with named
+/// errors, so no check for those lives here).
+///
+/// Validation mirrors the burn-in path rejection set exactly, so a
+/// path rejected here is the same set editor-core's
+/// `subtitles_filter_arg` and the native
+/// [`crate::export::escape_subtitles_filter_path`] reject -- a `Err`
+/// naming `ctx.captionSidecarPath`, never a mangled filtergraph at
+/// spawn time:
+///
+/// - an empty or blank (whitespace-only) path -- editor-core parses a
+///   blank sidecar as absent, so burn-in without a usable sidecar is
+///   rejected up front instead of producing the downstream
+///   `captionBurnIn requires captionSidecarPath` error;
+/// - a non-UTF-8 path (the argv is `Vec<String>`, so it cannot be
+///   represented losslessly);
+/// - a path containing `'`, a control character, or `://` (an
+///   apostrophe cannot be represented safely inside the quoted
+///   `subtitles='...'` argument, and `://` would let the filter open a
+///   remote protocol instead of the local sidecar file).
+///
+/// A non-object `ctx` is likewise an `Err` (there are no keys to insert
+/// into). Use [`without_caption_burn_in`] to toggle back off.
+///
+/// Integrator note (dialog/app.rs follow-up, not this file): gate
+/// enabling this on the export dialog toggle AND an
+/// `ffmpeg -filters` probe -- run `<program> -hide_banner -filters`,
+/// parse the listing with `editor_core::ffmpeg::parse_filter_names`
+/// and require `editor_core::ffmpeg::has_filter(names, "subtitles")`
+/// (or the [`crate::export::ffmpeg_has_subtitles_filter`] wrapper)
+/// before calling this; when the filter is unavailable, leave burn-in
+/// off via [`without_caption_burn_in`].
+pub fn with_caption_burn_in(
+    ctx: serde_json::Value,
+    sidecar_path: &Path,
+) -> Result<serde_json::Value, String> {
+    let mut ctx = ctx;
+    if !ctx.is_object() {
+        return Err(
+            "ctx must be a JSON object to add caption burn-in keys \
+             (ctx.captionBurnIn / ctx.captionSidecarPath)"
+                .to_string(),
+        );
+    }
+    let sidecar = sidecar_path.display().to_string();
+    if sidecar.trim().is_empty() {
+        return Err(
+            "ctx.captionBurnIn requires ctx.captionSidecarPath (a non-blank \
+             sidecar path string): set captionBurnIn=false or pass the sidecar \
+             to burn in"
+                .to_string(),
+        );
+    }
+    if sidecar_path.to_str().is_none() {
+        return Err(format!(
+            "ctx.captionSidecarPath {sidecar:?} cannot be used for caption burn-in: \
+             path must be valid UTF-8 to be represented in the subtitles filter argument"
+        ));
+    }
+    if sidecar.contains('\'')
+        || sidecar.contains("://")
+        || sidecar.chars().any(|c| c.is_control())
+    {
+        return Err(format!(
+            "ctx.captionSidecarPath {sidecar:?} cannot be used for caption burn-in: \
+             paths containing a single quote, a control character or '://' cannot \
+             be represented safely in the subtitles filter argument"
+        ));
+    }
+    let object = ctx
+        .as_object_mut()
+        .expect("ctx checked to be an object above");
+    object.insert("captionBurnIn".to_string(), serde_json::Value::Bool(true));
+    object.insert(
+        "captionSidecarPath".to_string(),
+        serde_json::Value::String(sidecar),
+    );
+    Ok(ctx)
+}
+
+/// Return ctx with caption burn-in removed (T1314): the owned `ctx`
+/// with both `"captionBurnIn"` and `"captionSidecarPath"` removed when
+/// present, every other key preserved verbatim -- for settings
+/// toggling, so switching burn-in off restores exactly the ctx built
+/// by [`editor_core_ctx_for_settings_with_effects`]. A ctx with neither
+/// key is returned unchanged, and a non-object ctx passes through
+/// unchanged (there are no keys to remove). Removing the sidecar key
+/// too means toggling off never silently falls back to muxing the
+/// sidecar as a `mov_text` track; callers that want muxing set
+/// `captionSidecarPath` alone.
+pub fn without_caption_burn_in(ctx: serde_json::Value) -> serde_json::Value {
+    let mut ctx = ctx;
+    if let Some(object) = ctx.as_object_mut() {
+        object.remove("captionBurnIn");
+        object.remove("captionSidecarPath");
     }
     ctx
 }
@@ -1901,6 +2026,197 @@ mod tests {
         assert_eq!(queue.clear_finished(), 0);
         let later = queue.enqueue(settings("f.mp4"), "f");
         assert_eq!(later, ExportJobId(6));
+    }
+
+    #[test]
+    fn retry_job_moves_failed_to_queued_clearing_error_and_progress() {
+        let mut queue = ExportQueue::new();
+        let queued_first = queue.enqueue(settings("render/first.mp4"), "First");
+        let failed = queue.enqueue(settings("render/final.mp4"), "Final");
+        // Simulate the run that failed: progress existed while Running,
+        // then the terminal write-back replaced it with the error. The
+        // job carries no separate progress/error/timestamp fields, so
+        // returning to Queued (a payload-free variant) discards both.
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[1].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+
+        // Free-function form.
+        assert!(retry_job(&mut queue, failed));
+        let job = queue.get(failed).expect("retried job");
+        assert_eq!(
+            job.state,
+            JobState::Queued,
+            "the Failed error payload is discarded with the state"
+        );
+        assert_eq!(job.attempts, 1);
+        assert_eq!(job.label, "Final");
+        assert_eq!(
+            job.settings.output_path,
+            PathBuf::from("render/final.mp4")
+        );
+        // In place: order unchanged, and the earlier queued job is
+        // still first (retry is not a move-to-the-back).
+        let ids: Vec<ExportJobId> = queue.jobs.iter().map(|job| job.id).collect();
+        assert_eq!(ids, vec![queued_first, failed]);
+        assert_eq!(queue.next_queued().map(|job| job.id), Some(queued_first));
+    }
+
+    #[test]
+    fn retry_job_leaves_non_failed_and_unknown_jobs_untouched() {
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        let cancelled = queue.enqueue(settings("d.mp4"), "d");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Cancelled;
+
+        // Method form.
+        for id in [queued, running, done, cancelled] {
+            let before = queue.get(id).unwrap().clone();
+            assert!(!queue.retry_job(id), "only Failed jobs retry: {id}");
+            assert_eq!(queue.get(id).unwrap(), &before, "job {id} untouched");
+        }
+        // Cancelled is expressly excluded above (Failed-only retry):
+        // the loop asserts it stays Cancelled with attempts still 0.
+        assert_eq!(queue.get(cancelled).unwrap().state, JobState::Cancelled);
+        assert_eq!(queue.get(cancelled).unwrap().attempts, 0);
+
+        let before_len = queue.len();
+        assert!(!retry_job(&mut queue, ExportJobId(999)), "unknown id");
+        assert_eq!(queue.len(), before_len);
+    }
+
+    #[test]
+    fn retry_job_caps_at_max_job_attempts_and_leaves_capped_job_failed() {
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("a.mp4"), "a");
+
+        for expected_attempts in 1..=MAX_JOB_ATTEMPTS {
+            queue.jobs[0].state = JobState::Failed {
+                error: "boom".to_string(),
+            };
+            assert!(queue.retry_job(id), "retry {expected_attempts} is within cap");
+            assert_eq!(queue.get(id).unwrap().attempts, expected_attempts);
+            assert_eq!(queue.get(id).unwrap().state, JobState::Queued);
+        }
+
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        assert!(!queue.retry_job(id), "retry beyond MAX_JOB_ATTEMPTS refused");
+        let job = queue.get(id).unwrap();
+        assert_eq!(
+            job.attempts, MAX_JOB_ATTEMPTS,
+            "a refused retry does not increment attempts"
+        );
+        assert_eq!(
+            job.state,
+            JobState::Failed {
+                error: "boom".to_string()
+            },
+            "a refused retry leaves the failed job (and its error) untouched"
+        );
+    }
+
+    #[test]
+    fn retry_all_failed_requeues_only_retryable_failed_jobs_and_counts() {
+        let mut queue = ExportQueue::new();
+        let failed_retryable = queue.enqueue(settings("a.mp4"), "a");
+        let failed_capped = queue.enqueue(settings("b.mp4"), "b");
+        let queued = queue.enqueue(settings("c.mp4"), "c");
+        let running = queue.enqueue(settings("d.mp4"), "d");
+        let done = queue.enqueue(settings("e.mp4"), "e");
+        let cancelled = queue.enqueue(settings("f.mp4"), "f");
+        let failed_retryable_2 = queue.enqueue(settings("g.mp4"), "g");
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom a".to_string(),
+        };
+        queue.jobs[1].state = JobState::Failed {
+            error: "boom b".to_string(),
+        };
+        queue.jobs[1].attempts = MAX_JOB_ATTEMPTS;
+        queue.jobs[3].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[4].state = JobState::Done {
+            path: PathBuf::from("e.mp4"),
+        };
+        queue.jobs[5].state = JobState::Cancelled;
+        queue.jobs[6].state = JobState::Failed {
+            error: "boom g".to_string(),
+        };
+
+        // Free-function form: two retryable failures re-queue, the
+        // capped failure and every non-failed job are left alone.
+        assert_eq!(retry_all_failed(&mut queue), 2);
+        assert_eq!(queue.get(failed_retryable).unwrap().state, JobState::Queued);
+        assert_eq!(queue.get(failed_retryable).unwrap().attempts, 1);
+        assert_eq!(queue.get(failed_retryable_2).unwrap().state, JobState::Queued);
+        assert_eq!(queue.get(failed_retryable_2).unwrap().attempts, 1);
+        assert_eq!(
+            queue.get(failed_capped).unwrap().state,
+            JobState::Failed {
+                error: "boom b".to_string()
+            },
+            "capped job stays failed with its error"
+        );
+        assert_eq!(queue.get(failed_capped).unwrap().attempts, MAX_JOB_ATTEMPTS);
+        assert_eq!(queue.get(queued).unwrap().state, JobState::Queued);
+        assert_eq!(queue.get(queued).unwrap().attempts, 0);
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.5 }
+        );
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("e.mp4")
+            }
+        );
+        assert_eq!(queue.get(cancelled).unwrap().state, JobState::Cancelled);
+
+        // Method form: fail one retried job again; only it re-queues.
+        queue.jobs[0].state = JobState::Failed {
+            error: "again".to_string(),
+        };
+        assert_eq!(queue.retry_all_failed(), 1);
+        assert_eq!(queue.get(failed_retryable).unwrap().attempts, 2);
+        assert_eq!(queue.retry_all_failed(), 0, "nothing retryable left");
+    }
+
+    #[test]
+    fn retry_attempts_survive_snapshot_roundtrip_and_old_snapshots_default_zero() {
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("a.mp4"), "a");
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        assert!(queue.retry_job(id));
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom again".to_string(),
+        };
+
+        let restored = queue_from_json(&queue_to_json(&queue)).expect("snapshot loads");
+        assert_eq!(restored.get(id).unwrap().attempts, 1);
+        assert_eq!(
+            restored.get(id).unwrap().state,
+            JobState::Failed {
+                error: "boom again".to_string()
+            }
+        );
+
+        // Pre-T1294 snapshot shape (no `attempts` key) still loads,
+        // with the retry count defaulting to 0 (snapshot stays v1).
+        let old = "{\"version\":1,\"next_id\":2,\"jobs\":[{\"id\":1,\"label\":\"a\",\
+             \"settings\":{\"output_path\":\"a.mp4\",\"width\":1920,\"height\":1080,\
+             \"fps\":30.0,\"video_bitrate_kbps\":5000,\"audio_bitrate_kbps\":192,\
+             \"format\":\"mp4\"},\"state\":{\"Failed\":{\"error\":\"boom\"}}}]}";
+        let restored = queue_from_json(old).expect("old snapshot loads");
+        assert_eq!(restored.get(ExportJobId(1)).unwrap().attempts, 0);
     }
 
     #[test]
@@ -2606,6 +2922,153 @@ mod tests {
         assert_eq!(ctx, expected);
         // The effects-aware variant (empty effects) mirrors it identically.
         assert_eq!(editor_core_ctx_for_settings_with_effects(&mkv, None, 48, &[]), ctx);
+    }
+
+    #[test]
+    fn with_caption_burn_in_adds_exact_keys_and_preserves_ctx() {
+        // T1314 roundtrip: exactly the two strict keys editor-core
+        // (T1264) reads are added, everything else (including a
+        // videoFilter chain) is preserved verbatim.
+        let s = settings("render/final.mp4");
+        let effects = [effect_state(25.0, 20.0, -30.0, 4.0)];
+        let ctx = editor_core_ctx_for_settings_with_effects(
+            &s,
+            Some(Path::new("mix.wav")),
+            48,
+            &effects,
+        );
+        let sidecar = Path::new("render/captions.ass");
+        let burned = with_caption_burn_in(ctx.clone(), sidecar).expect("burn-in ctx builds");
+
+        assert_eq!(burned["captionBurnIn"], serde_json::json!(true));
+        assert_eq!(
+            burned["captionSidecarPath"],
+            serde_json::json!(sidecar.display().to_string())
+        );
+        let mut expected = ctx.clone();
+        expected["captionBurnIn"] = serde_json::json!(true);
+        expected["captionSidecarPath"] = serde_json::json!(sidecar.display().to_string());
+        assert_eq!(burned, expected);
+        assert!(burned["videoFilter"].is_string(), "effects chain preserved: {burned}");
+
+        // Clone semantics: the caller's original ctx is untouched (the
+        // helper took an owned clone) and gained neither key.
+        assert!(ctx.get("captionBurnIn").is_none(), "original mutated: {ctx}");
+        assert!(ctx.get("captionSidecarPath").is_none(), "original mutated: {ctx}");
+
+        // Threading end to end: editor-core accepts the ctx and burns
+        // the sidecar in (subtitles filter last on the -vf, no mux, no
+        // extra -i input for the sidecar), while effect chain survives
+        // ahead of it.
+        let args = editor_core::export_args::build_args(&burned)
+            .expect("editor-core accepts burn-in ctx");
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(",subtitles='") && joined.contains("captions.ass'"),
+            "{joined}"
+        );
+        assert!(!args.iter().any(|arg| arg == "mov_text"), "{joined}");
+        let sidecar_display = sidecar.display().to_string();
+        assert!(
+            !args.iter().any(|arg| arg == &sidecar_display),
+            "burn-in must not add a sidecar -i input: {joined}"
+        );
+
+        // Pre-existing values for the two keys are overwritten, not kept.
+        let mut off = ctx.clone();
+        off["captionBurnIn"] = serde_json::json!(false);
+        off["captionSidecarPath"] = serde_json::json!("old/captions.srt");
+        assert_eq!(
+            with_caption_burn_in(off, sidecar).expect("overwrite builds"),
+            expected
+        );
+    }
+
+    #[test]
+    fn with_caption_burn_in_rejects_editor_core_mirror_set_and_non_objects() {
+        // T1314: the reject set mirrors editor-core's burn-in
+        // validation (`subtitles_filter_arg` + the sidecar parser's
+        // blank-is-absent rule): empty/blank, a single quote, a control
+        // character, or "://" -- every Err names ctx.captionSidecarPath.
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let snapshot = ctx.clone();
+        for path in [
+            "",
+            "   ",
+            "/tmp/cap'test/captions.ass",
+            "/tmp/captions\n.ass",
+            "/tmp/captions\t.ass",
+            "/tmp/captions\r.ass",
+            "https://example.com/captions.ass",
+        ] {
+            let err = with_caption_burn_in(ctx.clone(), Path::new(path))
+                .expect_err("unrepresentable burn-in path must be rejected");
+            assert!(err.contains("ctx.captionSidecarPath"), "path={path:?}: {err}");
+        }
+        // The blank case additionally names ctx.captionBurnIn, matching
+        // editor-core's "requires" error for burn-in without a sidecar.
+        let err = with_caption_burn_in(ctx.clone(), Path::new("   "))
+            .expect_err("blank sidecar must be rejected");
+        assert!(err.contains("ctx.captionBurnIn"), "{err}");
+        assert!(err.contains("non-blank"), "{err}");
+        // Rejections leave the caller's ctx untouched (clone semantics).
+        assert_eq!(ctx, snapshot);
+
+        // A non-object ctx has no keys to insert into: named Err.
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(42),
+            serde_json::json!("ctx"),
+            serde_json::json!([]),
+        ] {
+            let err = with_caption_burn_in(value.clone(), Path::new("render/captions.ass"))
+                .expect_err("non-object ctx must be rejected");
+            assert!(err.contains("must be a JSON object"), "ctx={value}: {err}");
+            assert!(err.contains("captionBurnIn"), "ctx={value}: {err}");
+            assert!(err.contains("captionSidecarPath"), "ctx={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn without_caption_burn_in_restores_original_ctx_equality() {
+        // T1314: removing the burn-in keys restores the exact ctx the
+        // settings builder produced, idempotently; the input handed to
+        // `without_...` is itself left untouched (clone semantics).
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let burned = with_caption_burn_in(ctx.clone(), Path::new("render/captions.ass"))
+            .expect("burn-in ctx builds");
+        let burned_snapshot = burned.clone();
+
+        assert_eq!(without_caption_burn_in(burned.clone()), ctx);
+        assert_eq!(
+            burned, burned_snapshot,
+            "without_ must not mutate its input copy"
+        );
+        // Idempotent: a ctx carrying neither key comes back unchanged.
+        assert_eq!(without_caption_burn_in(ctx.clone()), ctx);
+        // Original ctx still untouched after the roundtrip.
+        assert!(ctx.get("captionBurnIn").is_none());
+        assert!(ctx.get("captionSidecarPath").is_none());
+
+        // Each key is removed independently when present alone, and
+        // every other key is preserved.
+        let mut only_sidecar = ctx.clone();
+        only_sidecar["captionSidecarPath"] = serde_json::json!("render/captions.srt");
+        assert_eq!(without_caption_burn_in(only_sidecar), ctx);
+        let mut only_burn_in = ctx.clone();
+        only_burn_in["captionBurnIn"] = serde_json::json!(false);
+        assert_eq!(without_caption_burn_in(only_burn_in), ctx);
+
+        // Non-object ctxs pass through unchanged (nothing to remove).
+        assert_eq!(
+            without_caption_burn_in(serde_json::json!(42)),
+            serde_json::json!(42)
+        );
+        assert_eq!(
+            without_caption_burn_in(serde_json::json!([])),
+            serde_json::json!([])
+        );
     }
 
     #[test]

@@ -50,12 +50,9 @@ as `OPENREEL_FFMPEG`, then `OPENREEL_FFMPEG_PATH` /
 tries `ffprobe` first (`OPENREEL_FFPROBE` / `OPENREEL_FFPROBE_PATH`,
 then the ffmpeg variables above, then bare `ffprobe`/`ffmpeg` on
 `PATH`, falling back to `ffmpeg -i`) and waveform decode spawns bare
-`ffmpeg` on `PATH` (`src/media_pool.rs`, `src/waveform.rs`). Audio
-preview (`src/audio_out.rs`, currently standalone with no `app.rs`
-caller) spawns `ffplay`, resolved as `OPENREEL_FFPLAY` when set and
-non-blank, else bare `ffplay` on `PATH`. Without `ffmpeg`/`ffprobe`
-(and, for audio preview, `ffplay`) reachable this way, preview,
-waveform/probing, export and audio preview fail at runtime. This
+`ffmpeg` on `PATH` (`src/media_pool.rs`, `src/waveform.rs`). Without
+`ffmpeg`/`ffprobe` reachable this way, preview, waveform/probing
+and export fail at runtime. This
 crate's `Cargo.lock` is committed, but `apps/editor-core/Cargo.lock`
 is not yet, so builds intentionally use plain `cargo` (no `--locked`
 / `--offline`), matching CI.
@@ -89,8 +86,8 @@ Both workflows run on `windows-latest` with Rust stable
 
 ## Module map (`src/`)
 
-One line per file (`lib.rs` declares 45 `pub mod`s; with `lib.rs` and
-`main.rs` that is the 47 `.rs` files in `src/`). `lib.rs` is the
+One line per file (`lib.rs` declares 49 `pub mod`s; with `lib.rs` and
+`main.rs` that is the 51 `.rs` files in `src/`). `lib.rs` is the
 reconciled module list, so declare each new module there exactly once
 when adding files.
 
@@ -100,7 +97,6 @@ when adding files.
 | `ai_chat.rs` | AI chat panel: conversation state, starter-chip suggestions and the egui panel; pure state logic, no network or execution yet (T563). |
 | `ai_settings.rs` | AI connection settings (T610): provider/model/base-URL fields and a password-masked API-key input (the raw key is never persisted, logged or displayed; only an `api_key_set` flag is kept), plus an honest connection-test stub (no HTTP client, no network I/O). Standalone panel state; no `app.rs` hosting yet. |
 | `app.rs` | Application shell (`NativeEditorApp`): wires welcome, media pool, inspector, preview, timeline, settings, undo, MCP, export (T709), fonts (T730) and the View-menu panel windows (T757) into one egui app (T523). |
-| `audio_out.rs` | Audio preview output (T717): one preview stream via a piped-stdin `ffplay` subprocess (`OPENREEL_FFPLAY`, else `ffplay` on `PATH`); pause/stop via single stdin bytes, seek is stop + respawn. Standalone with no `app.rs` caller yet, so preview currently has no audio. |
 | `audio_rack.rs` | Audio rack display panel: effect rows (name, kind, enabled/bypass) and an add-effect menu as pure view state over `model::AudioRack`; state only, no DSP (T559). |
 | `autosave.rs` | Pure poll-driven autosave scheduling state (`due` / `mark_dirty` / `mark_saved`); owns no timer, thread or clock (T567). |
 | `captions.rs` | Captions panel prototype: cue list, cue-text editing, add-at-playhead with next-cue clamping, delete, style-preset state (T536). |
@@ -231,12 +227,11 @@ document for what is actually done.
   start failure or EOF falls back to the grab path, which still
   supplies every paused/seek still. Those stills are one-shot
   per-frame grabs (separate ffmpeg spawn + seek, `-ss` before `-i`,
-  plain `scale=<w>:<h>`, 8-bit `rgba` only). There is no audio —
-  `audio_out.rs` (`ffplay`) is standalone with no `app.rs` caller —
-  and no timeline compositing in preview (see `preview.rs`).
-- **ffmpeg/ffprobe/ffplay are external dependencies** (env vars /
-  `PATH` lookup above); without them, preview, waveform/probing,
-  export and audio preview fail at runtime.
+  plain `scale=<w>:<h>`, 8-bit `rgba` only). There is no audio and
+  no timeline compositing in preview (see `preview.rs`).
+- **ffmpeg/ffprobe are external dependencies** (env vars /
+  `PATH` lookup above); without them, preview, waveform/probing
+  and export fail at runtime.
 - **Pinned older egui generation:** `egui`/`eframe` are pinned to 0.29
   and `rfd` to the 0.15 line (see the MSRV rationale in `Cargo.toml`);
   newer lines are deliberately avoided.

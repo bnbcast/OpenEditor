@@ -10,10 +10,10 @@
 pub mod about;
 pub mod ai_chat;
 pub mod ai_http;
+pub mod ai_keychain;
 pub mod ai_settings;
 pub mod app;
 pub mod audio_mixdown;
-pub mod audio_out;
 pub mod audio_rack;
 pub mod autosave;
 pub mod captions;

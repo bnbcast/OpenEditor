@@ -21,7 +21,7 @@
 //! the richer one (`fps`, `rate`, `loop_enabled`, a marked loop range,
 //! `seek_clamped`).
 
-use egui::{Context, Event, Id, InputState, Key};
+use egui::{Context, Event, Id, InputState, Key, Modifiers};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -214,6 +214,46 @@ pub fn shuttle_rate_after(current: f64, key: ShuttleKey) -> f64 {
     }
 }
 
+/// Exact-modifier predicate shared by `take_key_press` and
+/// [`shuttle_key_for`]: the press must have `shift == shift` and no
+/// `alt`/`ctrl`/`command`/`mac_cmd` at all (T748).
+fn exact_modifiers_match(modifiers: &Modifiers, shift: bool) -> bool {
+    modifiers.shift == shift
+        && !modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.command
+        && !modifiers.mac_cmd
+}
+
+/// Pure J/K/L key dispatch (T1319): the [`ShuttleKey`] for a plain
+/// (no modifiers) `J`/`K`/`L` press, or `None` for every other chord.
+///
+/// Exact-modifier only, mirroring the `take_key_press(..., shift=false)`
+/// matching [`handle_shortcuts`] applies to its event stream (shared
+/// predicate `exact_modifiers_match`): any Shift/Alt/Ctrl/Cmd
+/// (`command`/`mac_cmd`) disqualifies the press, so e.g. `Alt+J`/
+/// `Ctrl+L` never shuttle (they belong to app-level handlers) and
+/// `Shift+J`/`Shift+K` are no-ops. `Shift+L` is also `None` here:
+/// [`handle_shortcuts`] routes that distinct chord to
+/// [`TransportState::toggle_loop`] (unchanged by T1319), not to
+/// `Forward`. Every non-J/K/L key is `None`.
+///
+/// This predicate says nothing about key repeats (egui's `Modifiers`
+/// carries no repeat flag): `handle_shortcuts` still drops OS repeats
+/// for J/K/L (`take_shuttle_press` requires `repeat == false`, as the
+/// former `take_key_press` shuttle calls did).
+pub fn shuttle_key_for(key: Key, modifiers: Modifiers) -> Option<ShuttleKey> {
+    if !exact_modifiers_match(&modifiers, false) {
+        return None;
+    }
+    match key {
+        Key::J => Some(ShuttleKey::Reverse),
+        Key::K => Some(ShuttleKey::Pause),
+        Key::L => Some(ShuttleKey::Forward),
+        _ => None,
+    }
+}
+
 /// Pure J/L shuttle tier step (T901), mirroring the web
 /// `nextShuttleRate` (`source-monitor-store.ts:117-121`):
 /// magnitudes step through [`SHUTTLE_RATE_TIERS`] (1, 2, 4, capped at
@@ -326,7 +366,8 @@ pub struct LoopRangeDisplay {
 /// repeated same-direction J/L presses within
 /// [`ESCALATION_WINDOW_MS`] step through [`SHUTTLE_RATE_TIERS`]
 /// (magnitudes 1, 2, 4, capped at [`MAX_SHUTTLE_RATE`]; see
-/// [`next_shuttle_rate`]). Separately, [`Self::apply_shuttle`] applies
+/// [`next_shuttle_rate`]). [`Self::apply_shuttle`] (the plain
+/// J/K/L path in `handle_shortcuts` since T1319) applies
 /// the stateless T1282 ladder ([`shuttle_rate_after`] /
 /// [`SHUTTLE_LADDER`], magnitudes up to 8 through `0`): it stores the
 /// ladder rate in `rate` (including `0.0`/`±8.0`) and derives
@@ -535,8 +576,11 @@ impl TransportState {
     }
 
     /// Stop playback and reset the shuttle rate to `1.0`; the playhead
-    /// does not move. This is the K-key / shuttle-stop action. Also
-    /// clears the shuttle-escalation tracking
+    /// does not move. This was the legacy K-key / shuttle-stop action:
+    /// since T1319 `handle_shortcuts` K pauses at rate `0.0` via
+    /// [`Self::apply_shuttle`] ([`ShuttleKey::Pause`]), while this
+    /// reset-to-`1.0` stop remains for seek/step keys and direct
+    /// callers. Also clears the shuttle-escalation tracking
     /// ([`Self::last_shuttle_dir`] / [`Self::last_shuttle_press`]), so
     /// the next J/L press restarts at tier 1 instead of resuming the
     /// pre-stop tier.
@@ -863,10 +907,14 @@ impl TransportState {
     /// therefore observable as-is, but the next [`Self::tick`] still
     /// clamps `rate` to `±MAX_SHUTTLE_RATE` (rewriting it) until that
     /// cap is raised. Also, `Pause` here is *not* [`Self::stop`]:
-    /// `Pause` sets rate `0.0`, `stop` resets rate to `1.0`;
-    /// [`handle_shortcuts`] still routes K to
-    /// [`Self::shuttle_stop`] (the T901 behaviour), so wiring K to
-    /// `apply_shuttle(ShuttleKey::Pause)` is an integrator choice.
+    /// `Pause` sets rate `0.0` and pauses, `stop` resets rate to
+    /// `1.0`. Since T1319 [`handle_shortcuts`] routes plain K to
+    /// `apply_shuttle(ShuttleKey::Pause)` (replacing the legacy
+    /// [`Self::shuttle_stop`] routing); `stop`/`shuttle_stop` and the
+    /// windowed `shuttle_reverse`/`shuttle_forward` remain pub legacy
+    /// APIs. Negative ladder rates are stored in `rate` here (with
+    /// `playing` derived) - transport state only: grabbing frames /
+    /// pumping reverse playback is the integrator's work (T1268 spec).
     pub fn apply_shuttle(&mut self, key: ShuttleKey) -> f64 {
         let rate = shuttle_rate_after(self.rate, key);
         self.rate = rate;
@@ -1245,14 +1293,50 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
                 ..
             } if *ev_key == key
                 && (allow_repeat || !*repeat)
-                && modifiers.shift == shift
-                && !modifiers.alt
-                && !modifiers.ctrl
-                && !modifiers.command
-                && !modifiers.mac_cmd
+                && exact_modifiers_match(modifiers, shift)
         );
         found |= is_match;
         !is_match
+    });
+    found
+}
+
+/// Consume plain J/K/L presses from `input` and return the winning
+/// [`ShuttleKey`] (T1319), or `None` when no plain J/K/L press is
+/// present.
+///
+/// One scan via [`shuttle_key_for`] (exact plain modifiers, so
+/// `Shift+L` - the loop toggle - and every Alt/Ctrl/Cmd chord stay in
+/// the input for their own handlers), requiring `repeat == false`
+/// (OS repeats never count, as with the former per-key
+/// `take_key_press` shuttle calls). Every matching press is consumed
+/// even when several land in one frame; the winner mirrors the
+/// former `handle_shortcuts` branch priority among the shuttle keys:
+/// Pause (`K`) beats Reverse (`J`) beats Forward (`L`). The text-edit
+/// gate in [`handle_shortcuts`] runs before this scan (unchanged).
+fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
+    let mut found: Option<ShuttleKey> = None;
+    input.events.retain(|event| {
+        let matched = match event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } => shuttle_key_for(*key, *modifiers),
+            _ => None,
+        };
+        if let Some(matched) = matched {
+            found = Some(match (found, matched) {
+                (Some(ShuttleKey::Pause), _) | (_, ShuttleKey::Pause) => ShuttleKey::Pause,
+                (Some(ShuttleKey::Reverse), _) => ShuttleKey::Reverse,
+                _ => matched,
+            });
+            false
+        } else {
+            true
+        }
     });
     found
 }
@@ -1264,9 +1348,9 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 /// | Key               | Action                                   |
 /// |-------------------|------------------------------------------|
 /// | `Space`           | play/pause ([`TransportState::toggle_playing`]) |
-/// | `J`               | shuttle reverse, escalating ([`TransportState::shuttle_reverse`]) |
-/// | `K`               | shuttle stop + tier reset ([`TransportState::shuttle_stop`]) |
-/// | `L`               | shuttle forward, escalating ([`TransportState::shuttle_forward`]) |
+/// | `J`               | shuttle reverse one ladder rung ([`TransportState::apply_shuttle`] [`ShuttleKey::Reverse`]) |
+/// | `K`               | shuttle pause at rate 0 ([`TransportState::apply_shuttle`] [`ShuttleKey::Pause`]) |
+/// | `L`               | shuttle forward one ladder rung ([`TransportState::apply_shuttle`] [`ShuttleKey::Forward`]) |
 /// | `Shift+L`         | toggle loop ([`TransportState::toggle_loop`]) |
 /// | `←` / `→`         | step one frame back/forward (repeats held) |
 /// | `Shift+←`/`Shift+→` | seek −1s/+1s and stop (repeats held)   |
@@ -1281,10 +1365,18 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 /// `shift+arrowleft`/`shift+arrowright` = ±1s (L212,222),
 /// `shift+l` = toggle loop (L352). `Shift+=` is kept as the documented
 /// `+` zoom alias (the help panel lists `+/=`); `Shift+-` is a no-op.
-/// Plain J/L presses go through the windowed tier escalation in
-/// [`TransportState::shuttle_reverse`] / [`TransportState::shuttle_forward`]
-/// (T901: tiers mirroring the web, [`ESCALATION_WINDOW_MS`] window,
-/// K resets the tier chain); OS key-repeats never count as presses.
+/// Plain J/K/L presses go through the stateless T1282 ladder via
+/// [`TransportState::apply_shuttle`] (T1319; [`shuttle_key_for`] /
+/// `take_shuttle_press`): J one rung down [`SHUTTLE_LADDER`], K to
+/// `0`, L one rung up (see [`shuttle_rate_after`] for the
+/// sanitize/snap rules; no [`ESCALATION_WINDOW_MS`] window and no
+/// opposite-direction restart at tier 1). This replaces the legacy
+/// windowed T901 routing through [`TransportState::shuttle_reverse`] /
+/// [`TransportState::shuttle_forward`] / [`TransportState::shuttle_stop`]
+/// (those pub APIs and [`next_shuttle_rate`] remain for direct
+/// callers). `Shift+L` is unchanged: it still toggles loop and never
+/// shuttles (`shuttle_key_for(Key::L, shift)` is `None`). OS
+/// key-repeats never count as J/K/L presses.
 ///
 /// Notes:
 /// - Returns `false` without consuming anything while a *text* edit has
@@ -1302,6 +1394,18 @@ fn take_key_press(input: &mut InputState, key: Key, allow_repeat: bool, shift: b
 ///   J/K/L letters and `=`/`-` zoom keys are consumed regardless of
 ///   non-text focus: no egui widget activates/adjusts on them by default.
 /// - Otherwise matching presses are consumed from the input.
+/// - K behaviour delta (T1319): plain K now pauses at rate `0.0`
+///   (`apply_shuttle(Pause)`: `rate == 0.0`, `playing == false`, and
+///   the shuttle tracking fields cleared) instead of the legacy
+///   `shuttle_stop` (rate reset to `1.0`). A following L/J therefore
+///   steps from `0` (`0 -> 1` / `0 -> -1`). More generally the ladder
+///   steps from the *stored* rate: from the default stopped rate
+///   `1.0`, the first L goes to `2.0` and the first J to `0.0`
+///   (paused), where the windowed path restarted at tier 1.
+/// - Transport state only (T1319): negative ladder rates are stored
+///   in `rate` with `playing` derived - grabbing frames / pumping
+///   reverse playback is the integrator's work (T1268 spec), not
+///   done here.
 /// - At most one action fires per call (priority in the order above):
 ///   `Space` beats `K` beats `J`/`L` beat loop toggle, which beat
 ///   stepping/±1s seeks, Home/End and zoom; held arrows/zoom keys
@@ -1340,9 +1444,7 @@ pub fn handle_shortcuts(
     // Ctrl/Cmd+anything) stay unconsumed and fire nothing here.
     let (
         space,
-        shuttle_back,
-        shuttle_stop,
-        shuttle_forward,
+        shuttle_key,
         loop_toggle,
         left,
         right,
@@ -1355,6 +1457,12 @@ pub fn handle_shortcuts(
     ) = ctx.input_mut(|input| {
         let zoom_in_plain = take_key_press(input, Key::Equals, true, false);
         let zoom_in_shift = take_key_press(input, Key::Equals, true, true);
+        // T1319: plain J/K/L via one shuttle scan (`shuttle_key_for`,
+        // exact plain modifiers, OS repeats dropped, all matching
+        // presses consumed). Runs before the Shift+L take below, which
+        // it cannot match (`Shift+L` is not a shuttle key), so the
+        // loop toggle chord is unaffected.
+        let shuttle_key = take_shuttle_press(input);
         // Focus-sensitive keys (Space/arrows/Home/End, plain *and* Shift
         // chords) are only taken when `should_consume_for_focus` allows
         // it for the current focus — short-circuiting `&&` leaves the
@@ -1363,9 +1471,7 @@ pub fn handle_shortcuts(
         (
             should_consume_for_focus(focused, registered_canvas, Key::Space)
                 && take_key_press(input, Key::Space, false, false),
-            take_key_press(input, Key::J, false, false),
-            take_key_press(input, Key::K, false, false),
-            take_key_press(input, Key::L, false, false),
+            shuttle_key,
             take_key_press(input, Key::L, false, true),
             should_consume_for_focus(focused, registered_canvas, Key::ArrowLeft)
                 && take_key_press(input, Key::ArrowLeft, true, false),
@@ -1387,14 +1493,11 @@ pub fn handle_shortcuts(
     if space {
         transport.toggle_playing();
         true
-    } else if shuttle_stop {
-        transport.shuttle_stop();
-        true
-    } else if shuttle_back {
-        transport.shuttle_reverse();
-        true
-    } else if shuttle_forward {
-        transport.shuttle_forward();
+    } else if let Some(shuttle_key) = shuttle_key {
+        // T1319: plain J/K/L walk the T1282 ladder (J Reverse / K
+        // Pause at 0 / L Forward) instead of the legacy windowed
+        // shuttle_reverse/shuttle_forward/shuttle_stop path.
+        transport.apply_shuttle(shuttle_key);
         true
     } else if loop_toggle {
         transport.toggle_loop();
@@ -2579,7 +2682,11 @@ mod tests {
     }
 
     #[test]
-    fn handle_shortcuts_shuttle_escalation_opposite_and_k_reset() {
+    fn handle_shortcuts_jkl_walk_ladder_and_k_pauses_at_zero() {
+        // T1319: plain J/K/L now route via apply_shuttle's ladder
+        // (not the T901 windowed tiers / shuttle_stop) - the
+        // expectations below are the ladder walk from the default
+        // stored rate 1.0.
         use egui::{Event, Modifiers, RawInput};
 
         fn tap(
@@ -2590,9 +2697,9 @@ mod tests {
         ) -> bool {
             // Release-then-press (see the Space/L test above): egui
             // would otherwise rewrite a re-press of a still-down
-            // synthetic key to an OS repeat, which J/L ignore. Real
-            // Instant::now() stamps make each tap land well inside
-            // ESCALATION_WINDOW_MS of the previous one.
+            // synthetic key to an OS repeat, which J/K/L ignore.
+            // (T1319: the ladder is stateless, so tap timing no
+            // longer matters - there is no escalation window.)
             let ev = |pressed: bool| Event::Key {
                 key,
                 physical_key: None,
@@ -2614,32 +2721,46 @@ mod tests {
         let mut transport = TransportState::new(60.0, 30.0);
         let mut view = TimelineViewState::new();
 
-        // J,J,J,J: -1 -> -2 -> -4 -> -4 (cap), still playing.
+        // J from the default stored rate 1.0 steps one rung down to
+        // 0 (paused), then walks -1 -> -2 -> -4 -> -8 and clamps.
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(transport.rate, 0.0, "T1319: J 1.0 -> 0 (paused at zero)");
+        assert!(!transport.playing);
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
         assert_eq!(transport.rate, -1.0);
+        assert!(transport.playing);
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
         assert_eq!(transport.rate, -2.0);
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
         assert_eq!(transport.rate, -4.0);
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
-        assert_eq!(transport.rate, -MAX_SHUTTLE_RATE, "capped");
+        assert_eq!(transport.rate, -8.0, "bottom ladder rung");
+        assert!(tap(&ctx, &mut transport, &mut view, Key::J));
+        assert_eq!(
+            transport.rate, -MAX_LADDER_SHUTTLE_RATE,
+            "clamped at bottom rung"
+        );
         assert!(transport.playing);
 
-        // L (opposite direction) resets to tier 1, then escalates.
+        // L walks back up gradually through zero (no opposite-
+        // direction restart at tier 1 as the windowed path did).
         assert!(tap(&ctx, &mut transport, &mut view, Key::L));
-        assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.rate, -4.0, "L from -8 walks to -4, not +1");
         assert!(tap(&ctx, &mut transport, &mut view, Key::L));
-        assert_eq!(transport.rate, 2.0);
+        assert_eq!(transport.rate, -2.0);
 
-        // K stops and resets the chain: the next J is tier 1 again,
-        // not a resumed -2/-4.
+        // K pauses at exactly 0 (T1319 delta: legacy shuttle_stop
+        // reset rate to 1.0) and clears the tracking fields.
         assert!(tap(&ctx, &mut transport, &mut view, Key::K));
         assert!(!transport.playing);
-        assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.rate, 0.0, "T1319: K pause-at-0, not reset to 1.0");
         assert_eq!(transport.last_shuttle_dir, 0);
         assert_eq!(transport.last_shuttle_press, None);
+        // From paused-at-0, J steps to -1 (the ladder has no memory
+        // of the pre-K -2 rate to resume or restart from).
         assert!(tap(&ctx, &mut transport, &mut view, Key::J));
-        assert_eq!(transport.rate, -1.0, "post-K J restarts at tier 1");
+        assert_eq!(transport.rate, -1.0, "post-K J steps 0 -> -1");
+        assert!(transport.playing);
     }
 
     #[test]
@@ -2922,16 +3043,14 @@ mod tests {
         assert!(!handle_shortcuts(&ctx, &mut transport, &mut view));
         assert!(transport.playing, "repeat Space must not re-toggle");
 
-        // L escalates the shuttle within the window, K stops it. The
-        // Space above is not a shuttle press, so the first L restarts
-        // at tier 1 (1.0, already playing from Space); the second L,
-        // a same-direction repeat within ESCALATION_WINDOW_MS, steps
-        // to tier 2.
+        // T1319: L walks the ladder from the stored rate Space's
+        // play() left (1.0): 1.0 -> 2.0 -> 4.0 (no window/tier
+        // restart); K below then pauses at 0.0.
         assert!(tap(&ctx, &mut transport, &mut view, Key::L));
-        assert_eq!(transport.rate, 1.0);
+        assert_eq!(transport.rate, 2.0, "T1319: L steps stored 1.0 up to 2.0");
         assert_eq!(transport.last_shuttle_dir, 1);
         assert!(tap(&ctx, &mut transport, &mut view, Key::L));
-        assert_eq!(transport.rate, 2.0);
+        assert_eq!(transport.rate, 4.0);
         let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::K, false)],
@@ -2941,8 +3060,8 @@ mod tests {
         );
         assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
         assert!(!transport.playing);
-        assert_eq!(transport.rate, 1.0);
-        assert_eq!(transport.last_shuttle_dir, 0, "K resets the tier chain");
+        assert_eq!(transport.rate, 0.0, "T1319: K pauses at 0, not reset to 1.0");
+        assert_eq!(transport.last_shuttle_dir, 0, "K/Pause clears the tracking");
         assert_eq!(transport.last_shuttle_press, None);
 
         // Arrow steps a frame (and repeats are allowed through).

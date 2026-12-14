@@ -464,7 +464,8 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
 /// stored dialog state -- because the caller owns the queue (in
 /// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
 /// location too; [`ExportDialogState`] deliberately stays exactly the
-/// settings/run-result fields documented on it.
+/// settings, dialog-only burn-in toggle, and run-result fields
+/// documented on it.
 pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
     save_queue_to_path(queue, path)
 }
@@ -662,8 +663,9 @@ where
 // Dialog state + egui window
 // ---------------------------------------------------------------------------
 
-/// State for the export dialog window: the settings being edited, plus
-/// the progress/result of the last (or in-flight) export.
+/// State for the export dialog window: the settings being edited, the
+/// dialog-only caption burn-in toggle, plus the progress/result of the
+/// last (or in-flight) export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -674,6 +676,18 @@ pub struct ExportDialogState {
     /// Export settings edited by the window (format defaults to MP4 and
     /// is selectable MP4/MKV in the window; [`Self::reset`] keeps it).
     pub settings: ExportSettings,
+    /// Caption burn-in toggle edited by the window's "Burn in captions"
+    /// checkbox (default `false`; [`Self::reset`] clears it).
+    ///
+    /// Dialog-state only, by design: this is deliberately *not* a field
+    /// of [`ExportSettings`] and is *not* written by
+    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
+    /// so persisted settings/queue snapshots are unchanged. Threading
+    /// this flag into the queue runner's ctx (the `with_caption_burn_in`
+    /// step, T1314) is the integrator's runner step, not this dialog's;
+    /// this dialog only records the user's choice, whose ASS sidecar +
+    /// libass requirements are checked at export time.
+    pub burn_in_captions: bool,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -690,6 +704,7 @@ impl ExportDialogState {
     pub fn new(settings: ExportSettings) -> Self {
         Self {
             settings,
+            burn_in_captions: false,
             started: false,
             progress: None,
             result: None,
@@ -701,6 +716,10 @@ impl ExportDialogState {
     /// choices. The `started`/`progress`/`result` run state is
     /// deliberately *not* included: a snapshot taken mid-export or after
     /// a failure restores as plain settings, never as a resumed run.
+    /// `burn_in_captions` is likewise deliberately *not* included: it
+    /// is dialog-state only (not an [`ExportSettings`] field), and
+    /// threading it into the queue runner's ctx (`with_caption_burn_in`,
+    /// T1314) is the integrator's runner step.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -708,9 +727,10 @@ impl ExportDialogState {
     /// Restore settings previously produced by
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
-    /// `self.settings` is replaced: `started`/`progress`/`result` are
-    /// left untouched (restoring neither starts nor clears an export),
-    /// and on error this state is unchanged, since the value is fully
+    /// `self.settings` is replaced: `burn_in_captions` and
+    /// `started`/`progress`/`result` are left untouched (restoring
+    /// neither starts nor clears an export, nor toggles burn-in), and
+    /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
         let settings = settings_from_json_value(value)?;
@@ -722,8 +742,9 @@ impl ExportDialogState {
     /// [`save_queue_snapshot`], for callers using the seam default.
     ///
     /// There is deliberately no stored `queue_path` field to consult:
-    /// [`ExportDialogState`] is exactly the settings + run-state fields
-    /// documented above, the caller owns the queue, and the snapshot
+    /// [`ExportDialogState`] is exactly the settings, dialog-only
+    /// burn-in toggle, and run-state fields documented above, the
+    /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
     /// settings-driven path should call
     /// [`save_queue_snapshot(queue, path)`](save_queue_snapshot)
@@ -746,12 +767,14 @@ impl ExportDialogState {
         self.result = Some(result);
     }
 
-    /// Clear `started`/`progress`/`result`, back to a pristine dialog.
-    /// Settings are kept.
+    /// Clear `started`/`progress`/`result` and the dialog-only
+    /// `burn_in_captions` toggle, back to a pristine dialog. Settings
+    /// are kept (burn-in is not a setting, so it is not kept).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
         self.result = None;
+        self.burn_in_captions = false;
     }
 
     /// Enqueue this dialog's settings on the shared queue and return the
@@ -931,6 +954,7 @@ impl ExportDialogState {
         // pattern), and a headless/no-click render leaves the chosen
         // format untouched.
         let mut format = self.settings.format;
+        let mut burn_in_captions = self.burn_in_captions;
         ui.horizontal(|ui| {
             ui.label("Format:");
             for candidate in [ExportFormat::Mp4, ExportFormat::Mkv] {
@@ -941,8 +965,17 @@ impl ExportDialogState {
                     format = candidate;
                 }
             }
+            // Caption burn-in toggle next to the format selector,
+            // editing a local copy exactly like the format above (see
+            // the field doc on `burn_in_captions`): a headless/no-click
+            // render leaves the choice untouched.
+            ui.checkbox(&mut burn_in_captions, "Burn in captions");
         });
         self.settings.format = format;
+        self.burn_in_captions = burn_in_captions;
+        if self.burn_in_captions {
+            ui.label("Requires ASS sidecar + libass (checked at export)");
+        }
 
         // Output path: text field plus the native save dialog. The text
         // field edits a lossy UTF-8 view of the `PathBuf` (egui text
@@ -1599,26 +1632,34 @@ mod tests {
         state.settings = ExportSettings::new("renders/final.mp4");
         state.settings.width = 1280;
         state.started = true;
+        state.burn_in_captions = true;
         state.finish(Ok("renders/final.mp4".to_string()));
 
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
-        // Run state is not persisted: exactly the seven settings fields.
+        // Run state and the dialog-only burn-in toggle are not
+        // persisted: exactly the seven settings fields.
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
-        for run_field in ["started", "progress", "result"] {
+        for run_field in ["started", "progress", "result", "burn_in_captions"] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
-        // Restoring replaces only the settings; run state is untouched.
+        // Restoring replaces only the settings; run state and the
+        // burn-in toggle are untouched.
         let mut restored = ExportDialogState::default();
         restored.started = true;
+        restored.burn_in_captions = true;
         restored.result = Some(Err("keep me".to_string()));
         restored
             .restore_settings_json(&snapshot)
             .expect("snapshot must restore");
         assert_eq!(restored.settings, state.settings);
         assert!(restored.started, "restore must not clear `started`");
+        assert!(
+            restored.burn_in_captions,
+            "restore must not touch the dialog-only burn-in toggle"
+        );
         assert_eq!(restored.result, Some(Err("keep me".to_string())));
 
         // A failed restore leaves the whole state unchanged.
@@ -1635,11 +1676,13 @@ mod tests {
         let mut state = ExportDialogState::default();
         assert_eq!(state.settings.width, 1920);
         assert_eq!(state.settings.format, ExportFormat::Mp4);
+        assert!(!state.burn_in_captions);
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
 
         state.started = true;
+        state.burn_in_captions = true;
         state.note_progress(ExportProgress {
             frame: Some(7),
             fps: Some(30.0),
@@ -1656,7 +1699,9 @@ mod tests {
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
-        // Reset keeps the edited settings.
+        // Reset clears the dialog-only burn-in toggle...
+        assert!(!state.burn_in_captions);
+        // ...but keeps the edited settings.
         assert_eq!(state.settings.width, 1920);
     }
 
@@ -1665,6 +1710,7 @@ mod tests {
         let settings = ExportSettings::new("custom.mp4");
         let state = ExportDialogState::new(settings.clone());
         assert_eq!(state.settings, settings);
+        assert!(!state.burn_in_captions);
         assert!(!state.started);
         assert_eq!(state.result, None);
     }
@@ -1674,15 +1720,20 @@ mod tests {
         // The documented default format stays MP4...
         let mut state = ExportDialogState::default();
         assert_eq!(state.settings.format, ExportFormat::Mp4);
-        // ...but once MKV is selected, `reset()` (run state only, per
-        // its contract) does not clobber it back to MP4.
+        // ...but once MKV is selected, `reset()` (run state +
+        // dialog-only toggle only, per its contract) does not clobber
+        // it back to MP4.
         state.settings.format = ExportFormat::Mkv;
+        state.burn_in_captions = true;
         state.started = true;
         state.finish(Ok("out.mkv".to_string()));
         state.reset();
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
+        // The dialog-only burn-in toggle is not a setting, so reset
+        // clears it even though the MKV format selection is kept.
+        assert!(!state.burn_in_captions);
         assert_eq!(state.settings.format, ExportFormat::Mkv);
     }
 
@@ -2034,6 +2085,26 @@ mod tests {
         assert!(!clicked, "no click in a headless pass");
         assert_eq!(state, before);
         assert_eq!(state.settings.format, ExportFormat::Mkv);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_burn_in_captions_leaves_state_unchanged() {
+        // Burn-in on (checkbox ticked, hint label shown next to the
+        // format selector): a no-click headless pass neither clicks
+        // Export nor toggles the checkbox.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        state.burn_in_captions = true;
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert!(state.burn_in_captions);
     }
 
     #[test]
