@@ -1084,6 +1084,26 @@ pub fn chat_tool_calls<'a>(state: &'a ChatState) -> Vec<(usize, &'a ToolCallCard
         .collect()
 }
 
+/// Messages from `index` onward, as a borrowed sub-slice of
+/// `state.messages`: `&state.messages[min(index, len)..]`, in stored
+/// order (oldest first). This is the ONE canonical from-index helper
+/// — deliberately no second alias.
+/// `index == 0` yields all messages; `index >= len` (including
+/// `usize::MAX`) yields an empty slice instead of panicking, so a
+/// caller holding a stale cursor can poll safely. Pure: never
+/// mutates `state`.
+pub fn chat_messages_after<'a>(state: &'a ChatState, index: usize) -> &'a [ChatMsg] {
+    &state.messages[index.min(state.messages.len())..]
+}
+
+/// The last `n` messages, as a borrowed sub-slice of `state.messages`
+/// in stored order (oldest first within the slice). `n == 0` yields
+/// an empty slice; `n >= len` yields all messages (the whole
+/// conversation) instead of panicking. Pure: never mutates `state`.
+pub fn chat_last_n_messages<'a>(state: &'a ChatState, n: usize) -> &'a [ChatMsg] {
+    &state.messages[state.messages.len().saturating_sub(n)..]
+}
+
 // ---------------------------------------------------------------------------
 // Conversation export (pure serialisation; no I/O)
 // ---------------------------------------------------------------------------
@@ -4643,5 +4663,68 @@ mod tests {
         assert!(!worker.is_pending());
         worker.cancel();
         assert!(!worker.is_pending());
+    }
+
+    #[test]
+    fn chat_messages_after_slices_from_index_and_clamps_past_end() {
+        let state = state_with(vec![
+            ChatMsg::user("one"),
+            ChatMsg::assistant("two"),
+            ChatMsg::user("three"),
+        ]);
+        // index 0 is the whole conversation; a mid index is the tail.
+        assert_eq!(
+            chat_messages_after(&state, 0).to_vec(),
+            vec![
+                ChatMsg::user("one"),
+                ChatMsg::assistant("two"),
+                ChatMsg::user("three"),
+            ]
+        );
+        assert_eq!(
+            chat_messages_after(&state, 1).to_vec(),
+            vec![ChatMsg::assistant("two"), ChatMsg::user("three")]
+        );
+        // index >= len (including an extreme stale cursor) is empty,
+        // never a panic; the state is untouched.
+        assert!(chat_messages_after(&state, 3).is_empty());
+        assert!(chat_messages_after(&state, usize::MAX).is_empty());
+        assert_eq!(state.messages.len(), 3);
+
+        let empty = state_with(vec![]);
+        assert!(chat_messages_after(&empty, 0).is_empty());
+        assert!(chat_messages_after(&empty, 1).is_empty());
+    }
+
+    #[test]
+    fn chat_last_n_messages_returns_trailing_slice_and_clamps_to_all() {
+        let state = state_with(vec![
+            ChatMsg::user("one"),
+            ChatMsg::assistant("two"),
+            ChatMsg::user("three"),
+        ]);
+        // n == 0 is empty; otherwise the trailing n, oldest first.
+        assert!(chat_last_n_messages(&state, 0).is_empty());
+        assert_eq!(
+            chat_last_n_messages(&state, 1).to_vec(),
+            vec![ChatMsg::user("three")]
+        );
+        assert_eq!(
+            chat_last_n_messages(&state, 2).to_vec(),
+            vec![ChatMsg::assistant("two"), ChatMsg::user("three")]
+        );
+        // n == len and n > len both clamp to the whole conversation.
+        let all = vec![
+            ChatMsg::user("one"),
+            ChatMsg::assistant("two"),
+            ChatMsg::user("three"),
+        ];
+        assert_eq!(chat_last_n_messages(&state, 3).to_vec(), all);
+        assert_eq!(chat_last_n_messages(&state, 99).to_vec(), all);
+        assert_eq!(state.messages.len(), 3);
+
+        let empty = state_with(vec![]);
+        assert!(chat_last_n_messages(&empty, 0).is_empty());
+        assert!(chat_last_n_messages(&empty, 1).is_empty());
     }
 }

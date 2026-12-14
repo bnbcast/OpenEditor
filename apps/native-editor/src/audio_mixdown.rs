@@ -4208,4 +4208,142 @@ mod tests {
         payload[2..4].copy_from_slice(&2u16.to_le_bytes());
         payload[4..8].copy_from_slice(&48_000u32.to_le_bytes());
         payload[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
-    
+        payload[12..14].copy_from_slice(&4u16.to_le_bytes());
+        payload[14..16].copy_from_slice(&16u16.to_le_bytes());
+        payload
+    }
+
+    /// `(id, chunk offset, declared payload size)` per top-level chunk.
+    fn fx_wav_chunks(wav: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let mut chunks = Vec::new();
+        let mut offset = 12usize;
+        while offset + 8 <= wav.len() {
+            let mut id = [0u8; 4];
+            id.copy_from_slice(&wav[offset..offset + 4]);
+            let size = u32::from_le_bytes([
+                wav[offset + 4],
+                wav[offset + 5],
+                wav[offset + 6],
+                wav[offset + 7],
+            ]) as usize;
+            chunks.push((id, offset, size));
+            offset += 8 + size + (size % 2);
+        }
+        chunks
+    }
+
+    fn fx_riff_size(wav: &[u8]) -> u32 {
+        u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]])
+    }
+
+    #[test]
+    fn insert_bext_into_wav_roundtrip_places_bext_before_data() {
+        let fmt_payload = fx_fmt_payload();
+        let data_payload = vec![1u8, 2, 3, 4];
+        let wav = fx_wav(&[
+            fx_riff_chunk(b"fmt ", &fmt_payload),
+            fx_riff_chunk(b"data", &data_payload),
+        ]);
+        assert_eq!(
+            fx_wav_chunks(&wav),
+            vec![(*b"fmt ", 12, 16), (*b"data", 36, 4)]
+        );
+        let original_riff_size = fx_riff_size(&wav);
+
+        // The real 602 byte bext payload lands right before data;
+        // fmt/data payloads and the RIFF size stay consistent.
+        let bext = bwf_bext_chunk("Test desc", "OpenReel", "2026-12-14", 12_345);
+        let out = insert_bext_into_wav(&wav, &bext).expect("insert bext");
+        assert_eq!(
+            fx_wav_chunks(&out),
+            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 602), (*b"data", 646, 4)]
+        );
+        assert_eq!(fx_riff_size(&out), original_riff_size + 610);
+        assert_eq!(fx_riff_size(&out) as usize + 8, out.len());
+        assert_eq!(out[20..36].to_vec(), fmt_payload);
+        assert_eq!(out[44..44 + 602].to_vec(), bext);
+        assert_eq!(out[654..658].to_vec(), data_payload);
+
+        // An odd-length payload gets a pad byte and the following
+        // data chunk shifts by header + payload + pad.
+        let out = insert_bext_into_wav(&wav, b"abc").expect("insert odd bext");
+        assert_eq!(
+            fx_wav_chunks(&out),
+            vec![(*b"fmt ", 12, 16), (*b"bext", 36, 3), (*b"data", 48, 4)]
+        );
+        assert_eq!(fx_riff_size(&out), original_riff_size + 12);
+        assert_eq!(out.len(), wav.len() + 12);
+        assert_eq!(out[47], 0, "pad byte after odd bext payload");
+        assert_eq!(out[56..60].to_vec(), data_payload);
+    }
+
+    #[test]
+    fn insert_bext_into_wav_rejects_malformed_wavs() {
+        let fmt = fx_riff_chunk(b"fmt ", &fx_fmt_payload());
+        let data = fx_riff_chunk(b"data", &[1u8, 2, 3, 4]);
+        let valid = fx_wav(&[fmt.clone(), data.clone()]);
+        let bext = bwf_bext_chunk("d", "o", "2026-01-01", 0);
+
+        let mut bad_riff = valid.clone();
+        bad_riff[0] = b'X';
+        let mut bad_wave = valid.clone();
+        bad_wave[8] = b'X';
+        let mut bad_riff_size = valid.clone();
+        let mut riff_size = fx_riff_size(&bad_riff_size);
+        riff_size += 2;
+        bad_riff_size[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        let mut truncated_data = data.clone();
+        truncated_data.truncate(truncated_data.len() - 2);
+        let with_bext = insert_bext_into_wav(&valid, &bext).expect("valid insert");
+
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("empty", Vec::new(), "shorter"),
+            ("short header", b"RIFF".to_vec(), "shorter"),
+            ("bad RIFF magic", bad_riff, "RIFF"),
+            ("bad WAVE magic", bad_wave, "WAVE"),
+            ("riff size mismatch", bad_riff_size, "RIFF size"),
+            ("missing data", fx_wav(&[fmt.clone()]), "missing data"),
+            (
+                "data before fmt",
+                fx_wav(&[data.clone(), fmt.clone()]),
+                "before fmt",
+            ),
+            (
+                "short fmt",
+                fx_wav(&[fx_riff_chunk(b"fmt ", &[1u8, 0, 2, 0]), data.clone()]),
+                "fmt",
+            ),
+            (
+                "truncated data",
+                fx_wav(&[fmt.clone(), truncated_data]),
+                "beyond",
+            ),
+            ("existing bext", with_bext, "bext"),
+        ];
+        for (name, wav, needle) in cases {
+            let err = insert_bext_into_wav(&wav, &bext)
+                .expect_err(&format!("case {name} must be rejected"));
+            assert!(err.starts_with("malformed WAV:"), "case {name}: {err}");
+            assert!(err.contains(needle), "case {name}: {err}");
+        }
+    }
+
+    #[test]
+    fn mixdown_stderr_tail_truncates_to_500_bytes_without_splitting_chars() {
+        let long = "x".repeat(600);
+        let tail = mixdown_stderr_tail(long.as_bytes());
+        assert_eq!(tail.len(), 500);
+        assert!(tail.ends_with('x'));
+
+        // Multi-byte chars: the cut must land on a char boundary.
+        let wide = "\u{00e9}".repeat(400);
+        let tail = mixdown_stderr_tail(wide.as_bytes());
+        assert!(tail.len() <= 500, "tail was {} bytes", tail.len());
+        assert!(tail.ends_with('\u{00e9}'));
+
+        assert_eq!(mixdown_stderr_tail(b""), "");
+        assert_eq!(mixdown_stderr_tail(b"  short\nerror  "), "short error");
+    }
+}

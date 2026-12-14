@@ -1700,6 +1700,41 @@ pub fn apply_shapes_to_project(
     written
 }
 
+/// First clip in `clips` whose stored [`ShapeOverlayClip::id`]
+/// equals `id` (T2127), or `None` if there is no such clip. Pure.
+///
+/// The query `id` is trimmed of surrounding whitespace first; a blank
+/// query (empty or whitespace-only after trimming) yields `None`
+/// without matching — not even a clip whose stored `id` is blank.
+/// Comparison against the stored `id` is otherwise exact
+/// (case-sensitive, stored value verbatim). Duplicate ids are not
+/// rejected: the first match in slice order wins, as documented here
+/// and in [`shape_clip_index_by_id`], which this delegates to so the
+/// two helpers cannot disagree.
+pub fn shape_clip_by_id<'a>(
+    clips: &'a [ShapeOverlayClip],
+    id: &str,
+) -> Option<&'a ShapeOverlayClip> {
+    let index = shape_clip_index_by_id(clips, id)?;
+    Some(&clips[index])
+}
+
+/// Index of the first clip in `clips` whose stored
+/// [`ShapeOverlayClip::id`] equals `id` (T2127), or `None` if there is
+/// no such clip. Pure.
+///
+/// Same rule as [`shape_clip_by_id`]: the query `id` is trimmed, a
+/// blank query yields `None`, comparison against the stored `id` is
+/// otherwise exact (case-sensitive, stored value verbatim), and the
+/// first match in slice order wins when ids are duplicated.
+pub fn shape_clip_index_by_id(clips: &[ShapeOverlayClip], id: &str) -> Option<usize> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    clips.iter().position(|clip| clip.id == id)
+}
+
 /// The clips visible at `time_sec`, in slice order. Pure.
 pub fn visible_shape_clips(
     clips: &[ShapeOverlayClip],
@@ -3746,6 +3781,84 @@ mod tests {
             overlapping_shape_indices(&[], 0),
             Vec::<usize>::new(),
             "empty slice"
+        );
+    }
+
+    // --- lookup by id (T2127) --------------------------------------------------
+
+    #[test]
+    fn shape_clip_by_id_and_index_find_first_trimmed_match() {
+        // `overlay_clip` seeds id "s1" (start 2.0); the later clips
+        // mutate id/start so duplicates are distinguishable by value
+        // and by index.
+        let first = overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(first.id, "s1");
+        let mut dup_first = overlay_clip(ShapeKind::Ellipse, [0.25, 0.25, 0.5, 0.5]);
+        dup_first.id = "b".to_string();
+        dup_first.start_sec = 10.0;
+        let mut dup_second = dup_first.clone();
+        dup_second.start_sec = 20.0;
+        let mut last = overlay_clip(ShapeKind::Star, [0.5, 0.0, 0.25, 0.5]);
+        last.id = "c".to_string();
+        last.start_sec = 30.0;
+        let clips = vec![first, dup_first, dup_second, last];
+
+        assert_eq!(shape_clip_index_by_id(&clips, "s1"), Some(0));
+        assert_eq!(shape_clip_by_id(&clips, "s1"), Some(&clips[0]));
+        // The query is trimmed before comparison.
+        assert_eq!(shape_clip_index_by_id(&clips, " b "), Some(1));
+        assert_eq!(shape_clip_by_id(&clips, "\tc\n"), Some(&clips[3]));
+        assert_eq!(shape_clip_index_by_id(&clips, "\tc\n"), Some(3));
+        // Duplicates resolve to the first entry in slice order (the
+        // 10s "b", not the 20s one), by reference and by value.
+        let found = shape_clip_by_id(&clips, "b").expect("b present");
+        assert!(std::ptr::eq(found, &clips[1]), "first duplicate wins");
+        assert_eq!(found.start_sec, 10.0);
+        assert_eq!(shape_clip_index_by_id(&clips, "b"), Some(1));
+    }
+
+    #[test]
+    fn shape_clip_by_id_and_index_blank_and_missing_are_none() {
+        // Blank-id clips are present to prove a blank query matches
+        // nothing — not even them.
+        let mut blank = overlay_clip(ShapeKind::Rect, [0.0, 0.0, 0.5, 0.5]);
+        blank.id = String::new();
+        let mut spaces = overlay_clip(ShapeKind::Rect, [0.25, 0.25, 0.5, 0.5]);
+        spaces.id = "   ".to_string();
+        // Unmutated `overlay_clip`: id "s1".
+        let real = overlay_clip(ShapeKind::Rect, [0.5, 0.0, 0.25, 0.5]);
+        let clips = vec![blank, spaces, real];
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(shape_clip_by_id(&clips, blank), None, "query {blank:?}");
+            assert_eq!(
+                shape_clip_index_by_id(&clips, blank),
+                None,
+                "query {blank:?}"
+            );
+        }
+        // A missing id, a case mismatch (comparison is exact after
+        // trimming), and an empty slice are all `None`.
+        assert_eq!(shape_clip_by_id(&clips, "missing"), None);
+        assert_eq!(shape_clip_index_by_id(&clips, "missing"), None);
+        assert_eq!(shape_clip_by_id(&clips, "S1"), None, "case-sensitive");
+        assert_eq!(shape_clip_index_by_id(&clips, "S1"), None, "case-sensitive");
+        assert_eq!(shape_clip_by_id(&[], "s1"), None);
+        assert_eq!(shape_clip_index_by_id(&[], "s1"), None);
+        // ...while a non-blank query still finds the real clip past
+        // the blank-id entries.
+        assert_eq!(shape_clip_index_by_id(&clips, "s1"), Some(2));
+        assert_eq!(shape_clip_by_id(&clips, " s1 "), Some(&clips[2]));
+        // Stored ids are compared verbatim: only the query is
+        // trimmed, so a stored id carrying its own surrounding
+        // whitespace matches neither spelling.
+        let mut padded = overlay_clip(ShapeKind::Rect, [0.0, 0.0, 1.0, 1.0]);
+        padded.id = " s1 ".to_string();
+        let padded_clips = [padded];
+        assert_eq!(shape_clip_by_id(&padded_clips, "s1"), None, "stored verbatim");
+        assert_eq!(
+            shape_clip_index_by_id(&padded_clips, " s1 "),
+            None,
+            "only the query is trimmed"
         );
     }
 

@@ -1173,7 +1173,7 @@ fn completed_real_count(state: &OnboardingState) -> usize {
 
 /// Number of distinct real content steps (`Welcome..=Shortcuts`)
 /// recorded in `completed`, counted exactly as in
-/// [`progress_fraction`] (see [`completed_real_count`]): duplicate
+/// [`progress_fraction`] (via the shared `completed_real_count`): duplicate
 /// entries count once and a `Done` entry never counts. Ranges over
 /// `0..=step_count()`.
 ///

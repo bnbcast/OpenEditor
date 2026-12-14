@@ -3728,6 +3728,51 @@ mod tests {
     }
 
     #[test]
+    fn template_slot_count_is_text_plus_media_for_builtin_slideshow() {
+        let slideshow = spec("builtin-slideshow");
+        // Expected value derived from the catalog entry's fields, not
+        // a literal: its 1 caption text slot plus its media slots.
+        let expected = slideshow.text_slots.len() + slideshow.media_placeholder_count();
+        assert_eq!(template_slot_count(slideshow), expected);
+        assert_eq!(
+            slideshow.text_slots.len(),
+            template_text_slot_count(slideshow)
+        );
+        // For every built-in, text slots do not outnumber the
+        // editable count, so the total is the placeholder count.
+        for template in BUILTIN_TEMPLATES {
+            assert_eq!(
+                template_slot_count(template),
+                template.text_slots.len() + template.media_placeholder_count(),
+                "{}",
+                template.id
+            );
+            assert_eq!(
+                template_slot_count(template),
+                template.placeholder_count,
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_slot_count_empty_custom_spec_is_zero() {
+        // Empty spec: no text slots and no editable placeholders
+        // (mirrors the empty-spec fixture in
+        // `template_text_slot_count_empty_custom_spec_is_zero` above).
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.placeholder_count = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_slot_count(&empty), 0);
+        assert_eq!(
+            template_slot_count(&empty),
+            empty.text_slots.len() + empty.media_placeholder_count()
+        );
+    }
+
+    #[test]
     fn template_placeholder_ids_and_has_placeholder_match_builtin_slideshow() {
         // The slideshow's six placeholders are five (id-less) photos
         // plus one caption text slot.

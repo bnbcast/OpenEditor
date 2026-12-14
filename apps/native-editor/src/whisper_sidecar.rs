@@ -2414,7 +2414,12 @@ mod tests {
     fn whisper_output_paths_without_file_name_fall_back_to_parent_suffix() {
         // T2112 edge: no `file_name` -> `parent.join(".json"/".txt")`,
         // or the bare suffix when there is no parent at all.
-        let json_cases: &[(&str, &str)] = &[("", ".json"), ("/", ".json"), ("..", ".json"), ("out/..", "out/.json")];
+        let json_cases: &[(&str, &str)] = &[
+            ("", ".json"),
+            ("/", ".json"),
+            ("..", ".json"),
+            ("out/..", "out/.json"),
+        ];
         for (prefix, expected) in json_cases {
             assert_eq!(
                 whisper_output_json_path(Path::new(prefix)),
@@ -2422,7 +2427,11 @@ mod tests {
                 "prefix: {prefix:?}"
             );
         }
-        let text_cases: &[(&str, &str)] = &[("", ".txt"), ("/", ".txt"), ("out/..", "out/.txt")];
+        let text_cases: &[(&str, &str)] = &[
+            ("", ".txt"),
+            ("/", ".txt"),
+            ("out/..", "out/.txt"),
+        ];
         for (prefix, expected) in text_cases {
             assert_eq!(
                 whisper_output_text_path(Path::new(prefix)),

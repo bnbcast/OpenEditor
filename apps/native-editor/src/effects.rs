@@ -573,6 +573,24 @@ pub fn builtin_preset_index_by_name(name: &str) -> Option<usize> {
         .position(|preset_name| preset_name.eq_ignore_ascii_case(needle))
 }
 
+/// The built-in preset at `index`, if any (T2121).
+///
+/// The index-to-preset counterpart of [`builtin_preset_index_by_name`]
+/// and [`preset_by_name`]: for a valid `index`, the returned preset
+/// is `EFFECT_PRESETS.get(index)` — the same canonical entry those
+/// lookups return — standing at [`EFFECT_PRESETS`] (panel display)
+/// order position `index`, so `index` corresponds exactly to
+/// `preset_names()[index]`. Valid indices are
+/// `0..EFFECT_PRESETS.len()` (equivalently `0..builtin_preset_count()`).
+///
+/// Out-of-range indices — `EFFECT_PRESETS.len()` itself and any
+/// larger value, including `usize::MAX` — return `None` rather than
+/// panicking, via slice `get`. Pure: no state is read or mutated
+/// beyond the static table.
+pub fn builtin_preset_at(index: usize) -> Option<&'static EffectPreset> {
+    EFFECT_PRESETS.get(index)
+}
+
 /// Built-in presets whose name or description contains `query`,
 /// in [`EFFECT_PRESETS`] (panel display) order (T1781,
 /// AUDIT-EFFECTS-36 §3.6.1).
@@ -3192,6 +3210,61 @@ mod tests {
                 );
             }
             assert_eq!(names[index], EFFECT_PRESETS[index].name);
+        }
+    }
+
+    #[test]
+    fn builtin_preset_at_boundaries_first_last_len_and_max() {
+        let len = builtin_preset_count();
+        assert!(len > 0);
+        assert_eq!(len, EFFECT_PRESETS.len());
+        assert_eq!(len, preset_names().len());
+
+        // First index.
+        assert_eq!(builtin_preset_at(0), EFFECT_PRESETS.get(0));
+        assert_eq!(
+            builtin_preset_at(0).map(|preset| preset.name),
+            Some("Vivid")
+        );
+
+        // Last valid index.
+        assert_eq!(builtin_preset_at(len - 1), EFFECT_PRESETS.get(len - 1));
+        assert_eq!(
+            builtin_preset_at(len - 1).map(|preset| preset.name),
+            Some("Neutral")
+        );
+        assert_eq!(
+            builtin_preset_at(len - 1).map(|preset| preset.name),
+            Some(preset_names()[len - 1])
+        );
+
+        // One past the end and the largest possible index: no panic.
+        assert_eq!(builtin_preset_at(len), None);
+        assert_eq!(builtin_preset_at(usize::MAX), None);
+    }
+
+    #[test]
+    fn builtin_preset_at_agrees_with_preset_by_name_preset_names() {
+        // Index i is preset_names()[i]: the preset at i is exactly
+        // the one preset_by_name finds for that name (and the
+        // EFFECT_PRESETS entry at i).
+        for (index, name) in preset_names().iter().enumerate() {
+            assert_eq!(
+                builtin_preset_at(index),
+                preset_by_name(name),
+                "{index} {name}"
+            );
+            assert_eq!(
+                builtin_preset_at(index),
+                EFFECT_PRESETS.get(index),
+                "{index} {name}"
+            );
+            assert_eq!(
+                builtin_preset_at(index).map(|preset| preset.name),
+                Some(*name),
+                "{index} {name}"
+            );
+            assert_eq!(builtin_preset_index_by_name(name), Some(index));
         }
     }
 

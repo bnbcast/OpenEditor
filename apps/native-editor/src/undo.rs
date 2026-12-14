@@ -1067,6 +1067,15 @@ impl Default for CommandStack {
     }
 }
 
+/// One-line undo/redo state, e.g. `"Undo: 2 · Redo: 1"`, for a status
+/// or Edit-menu display. Equivalent to
+/// [`CommandStack::undo_redo_state_label`] (the free-function
+/// counterpart, mirroring [`snapshot_command`]). Pure: only reads
+/// `stack` via that method; the stack is not mutated.
+pub fn undo_redo_state_label(stack: &CommandStack) -> String {
+    stack.undo_redo_state_label()
+}
+
 /// Minimal clip type used by [`MoveClipCommand`] in this crate until the
 /// real timeline clip type lands natively. `start` is in seconds.
 #[derive(Debug, Clone, PartialEq)]
@@ -1830,6 +1839,34 @@ mod tests {
 
         assert!(stack.redo());
         assert_eq!(stack.undo_redo_state_label(), "Undo: 2 · Redo: 0");
+    }
+
+    #[test]
+    fn undo_redo_state_label_free_fn_delegates_to_method() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        // Empty: both forms agree on the zero state.
+        assert_eq!(
+            undo_redo_state_label(&stack),
+            stack.undo_redo_state_label()
+        );
+        assert_eq!(undo_redo_state_label(&stack), "Undo: 0 · Redo: 0");
+
+        // Non-empty: equality holds after executes and an undo.
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        assert_eq!(
+            undo_redo_state_label(&stack),
+            stack.undo_redo_state_label()
+        );
+        assert_eq!(undo_redo_state_label(&stack), "Undo: 2 · Redo: 0");
+
+        assert!(stack.undo());
+        assert_eq!(
+            undo_redo_state_label(&stack),
+            stack.undo_redo_state_label()
+        );
+        assert_eq!(undo_redo_state_label(&stack), "Undo: 1 · Redo: 1");
     }
 
     #[test]

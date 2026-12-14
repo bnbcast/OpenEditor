@@ -1643,6 +1643,18 @@ impl Drop for FramePump {
     }
 }
 
+/// Free-function form of [`FramePump::is_running`] (itself an alias of
+/// [`FramePump::is_alive`]): delegates to `pump.is_running()`, so it
+/// carries the same supervisor-liveness-proxy semantics — `true`
+/// while the supervisor thread is still running, `false` once it has
+/// finished or the pump holds no supervisor handle — and is likewise
+/// **not** thread-join state (no join/reap, and no direct check of
+/// the reader thread, channel, or ffmpeg child). See
+/// [`FramePump::is_alive`] for the full contract.
+pub fn pump_is_running(pump: &FramePump) -> bool {
+    pump.is_running()
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2970,6 +2982,52 @@ mod tests {
             pump.stall_duration(base + Duration::from_secs(9)),
             Some(Duration::from_secs(9))
         );
+        drop(tx);
+    }
+
+    #[test]
+    fn pump_is_running_mirrors_is_alive_with_fake_supervisor() {
+        let (tx, rx) = channel();
+        let mut pump = test_pump(rx);
+        // Fake a live supervisor (the `is_alive` proxy for "child
+        // not exited"), exactly as in
+        // `pump_is_stalled_requires_alive_supervisor_and_expired_silence`:
+        // a thread parked on recv, released by dropping `done_tx`
+        // before `stop()` joins it below.
+        let (done_tx, done_rx) = channel::<()>();
+        pump.handle = Some(std::thread::spawn(move || {
+            let _ = done_rx.recv();
+        }));
+        assert!(pump.is_alive());
+        assert!(pump.is_running());
+        assert_eq!(pump.is_running(), pump.is_alive());
+        assert!(pump_is_running(&pump));
+        assert_eq!(pump_is_running(&pump), pump.is_alive());
+
+        // Release the fake supervisor, then stop: a stopped pump is
+        // not running (and not alive), via the method and the
+        // free-function form alike.
+        drop(done_tx);
+        pump.stop();
+        assert!(!pump.is_alive());
+        assert!(!pump.is_running());
+        assert_eq!(pump.is_running(), pump.is_alive());
+        assert!(!pump_is_running(&pump));
+        assert_eq!(pump_is_running(&pump), pump.is_alive());
+        drop(tx);
+    }
+
+    #[test]
+    fn pump_is_running_dead_pump_is_false() {
+        // `test_pump` has no supervisor handle, so it is never
+        // alive/running.
+        let (tx, rx) = channel();
+        let pump = test_pump(rx);
+        assert!(!pump.is_alive());
+        assert!(!pump.is_running());
+        assert_eq!(pump.is_running(), pump.is_alive());
+        assert!(!pump_is_running(&pump));
+        assert_eq!(pump_is_running(&pump), pump.is_alive());
         drop(tx);
     }
 

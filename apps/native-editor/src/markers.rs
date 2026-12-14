@@ -3049,4 +3049,89 @@ mod tests {
         let indices: Vec<i64> = beats.iter().map(|b| b.index).collect();
         assert_eq!(indices, vec![11, 13, 10, 12], "stable for the two beats at 2.0");
         assert_eq!(beats[2].strength, 0.1, "fields travel with their beat");
-        assert_eq!(beats[3].strengt
+        assert_eq!(beats[3].strength, 0.9);
+    }
+
+    #[test]
+    fn beats_are_sorted_valid_non_decreasing_and_agrees_with_sort_beats() {
+        // Empty / singleton / ascending (ties allowed) are sorted.
+        assert!(beats_are_sorted(&[]));
+        assert!(beats_are_sorted(&[beat(1.0, 1.0, 0, false)]));
+        assert!(beats_are_sorted(&[
+            beat(0.0, 1.0, 0, false),
+            beat(0.5, 1.0, 1, false),
+            beat(0.5, 1.0, 2, false),
+            beat(2.0, 1.0, 3, true),
+        ]));
+        // `-0.0` sanitizes to `0.0` (valid_time_sec), so either order ties.
+        assert!(beats_are_sorted(&[beat(-0.0, 1.0, 0, false), beat(0.0, 1.0, 1, false)]));
+        assert!(beats_are_sorted(&[beat(0.0, 1.0, 0, false), beat(-0.0, 1.0, 1, false)]));
+
+        // Shuffled valid times are not sorted; sort_beats output is.
+        let mut shuffled = vec![
+            beat(2.0, 0.1, 10, false),
+            beat(0.0, 0.2, 11, true),
+            beat(1.0, 0.4, 13, false),
+            beat(2.0, 0.9, 12, false),
+        ];
+        assert!(!beats_are_sorted(&shuffled), "descents present");
+        sort_beats(&mut shuffled);
+        assert!(beats_are_sorted(&shuffled), "sort_beats output must pass");
+    }
+
+    #[test]
+    fn beats_are_sorted_any_invalid_stored_time_is_false() {
+        // Non-finite stored times break sortedness even though
+        // sort_beats compares them equal and can leave them in place.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(
+                !beats_are_sorted(&[beat(bad, 1.0, 0, false)]),
+                "single invalid time {bad} is not sorted"
+            );
+            assert!(
+                !beats_are_sorted(&[beat(0.0, 1.0, 0, false), beat(bad, 1.0, 1, false)]),
+                "trailing invalid time {bad}"
+            );
+            assert!(
+                !beats_are_sorted(&[beat(bad, 1.0, 0, false), beat(0.0, 1.0, 1, false)]),
+                "leading invalid time {bad}"
+            );
+        }
+        // NaN between otherwise ascending valid times still fails.
+        assert!(!beats_are_sorted(&[
+            beat(0.0, 1.0, 0, false),
+            beat(f64::NAN, 1.0, 1, false),
+            beat(1.0, 1.0, 2, false),
+        ]));
+        // Sorting an invalid list does not make it pass: sanitizing is
+        // not sort_beats' job (see beats_are_sorted docs).
+        let mut with_nan = vec![beat(f64::NAN, 1.0, 0, false), beat(0.0, 1.0, 1, false)];
+        sort_beats(&mut with_nan);
+        assert!(!beats_are_sorted(&with_nan));
+    }
+
+    #[test]
+    fn render_beat_markers_section_smoke_headless_empty_and_sorted() {
+        // Headless egui harness (same pattern as
+        // `timeline_ops::render_history_panel_smoke_headless_*`):
+        // rendering the empty state and an unsorted populated list must
+        // not panic; with no pointer input nothing is added or deleted,
+        // but the render keeps the populated list sorted by time.
+        let mut empty: Vec<BeatMarker> = Vec::new();
+        let mut beats = vec![
+            beat(2.0, 1.0, 0, false),
+            beat(0.5, 0.5, 1, true),
+        ];
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_beat_markers_section(ui, &mut empty, 1.0);
+                render_beat_markers_section(ui, &mut beats, 1.0);
+            });
+        });
+        assert!(empty.is_empty(), "no clicks in a headless pass");
+        assert_eq!(beats.len(), 2, "no clicks in a headless pass");
+        let times: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        assert_eq!(times, vec![0.5, 2.0], "render sorts beats by time");
+    }
+}

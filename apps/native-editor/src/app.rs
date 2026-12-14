@@ -3432,7 +3432,7 @@ impl NativeEditorApp {
                         );
                     }
                     None => {
-                        ui.label(egui::RichText::new("Beat markers need a project").weak());
+                        ui.weak("Beat markers need a project");
                     }
                 }
             });
@@ -12958,6 +12958,82 @@ mod tests {
         assert_eq!(app.markers_panel.markers.len(), 1);
         assert_eq!(app.markers_last_snapshot, app.markers_panel.markers);
         assert!(!app.dirty, "seeding alone must not dirty");
+    }
+
+    #[test]
+    fn markers_window_no_project_renders_beat_skip_label_without_dirty() {
+        // T2100: mirror-only mode (`project_file == None`, the `blank`
+        // default) — the beat section is skipped in favour of the weak
+        // "Beat markers need a project" label. Headless egui cannot
+        // assert drawn text, so this asserts the observable contract of
+        // that path (mirrors the `captions_window` smoke above): the
+        // window renders without panicking, stays open (no close
+        // click), no typed project materialises, and nothing dirties —
+        // there is no typed vec for the section to mutate, and the
+        // (unchanged) markers panel does not dirty either.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.project_file.is_none(), "blank app is mirror-only");
+        app.markers_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        assert!(app.markers_open, "window stays open with no clicks");
+        assert!(
+            app.project_file.is_none(),
+            "skip path must not materialise a typed project"
+        );
+        assert!(!app.dirty, "skip-label path must not dirty");
+    }
+
+    #[test]
+    fn markers_window_typed_project_beats_render_unchanged_no_click() {
+        // T2100: with a typed project the beat section renders on
+        // `timeline.beat_markers` (fed by `transport.playhead_sec`);
+        // a headless no-click pass must leave the (already time-sorted,
+        // as `beats_from_times` emits) beats exactly unchanged and must
+        // not dirty — the pre/post clone compare in `markers_window`
+        // sees no change. The section sorts in place, so an unsorted
+        // fixture would legitimately read as changed; sorted here.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let beats = crate::markers::beats_from_times(&[0.5, 2.0]);
+        assert_eq!(beats.len(), 2);
+        file.project.timeline.beat_markers = Some(beats.clone());
+        app.project_file = Some(file);
+        app.markers_open = true;
+        app.transport.playhead_sec = 1.0;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.markers_window(ctx),
+        );
+        let after = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .beat_markers
+            .as_ref()
+            .expect("beat_markers stays Some after render");
+        assert_eq!(after, &beats, "no-click render must not change beats");
+        assert!(!app.dirty, "unchanged beats + markers must not dirty");
     }
 
     #[test]

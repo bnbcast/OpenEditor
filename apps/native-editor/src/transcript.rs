@@ -2318,6 +2318,45 @@ pub fn dominant_speaker(cues: &[TranscriptCueView]) -> Option<String> {
         .map(|(speaker, _count)| speaker)
 }
 
+/// Indices of the cues spoken by `speaker` (T2108): indices into
+/// `cues`, in slice order, of every cue whose speaker equals the
+/// query speaker after both sides are sanitized with
+/// `sanitized_speaker_name` (trimmed; `\r`/`\n` flattened to spaces).
+///
+/// Comparison is exact equality of the sanitized names, preserving
+/// case: `" Ada "` matches `"Ada"`, but `"ada"` does not, and `"Ada"`
+/// does not match `"Ada Lovelace"` (no substring matching). A blank
+/// query (empty or whitespace-only, sanitizing to `None`) is *not*
+/// "no restriction" here — unlike [`cue_speaker_matches`] — it
+/// matches only the anonymous cues: those whose sanitized speaker
+/// is `None` (`speaker` is `None`, empty, or whitespace-only).
+/// Conversely, a non-blank query never matches an anonymous cue.
+/// Unknown speakers and empty input yield an empty vec. Pure; does
+/// not mutate or reorder `cues`.
+pub fn cue_indices_for_speaker(cues: &[TranscriptCueView], speaker: &str) -> Vec<usize> {
+    let wanted = sanitized_speaker_name(speaker);
+    cues.iter()
+        .enumerate()
+        .filter(|(_, cue)| cue_sanitized_speaker(cue) == wanted)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// References to the cues spoken by `speaker` (T2108), in slice
+/// order: the [`cue_indices_for_speaker`] delegation mapped back to
+/// references into `cues`, so the sanitized equality, case, and
+/// blank-query-matches-anonymous-cues rules are identical (see that
+/// function). Pure; does not mutate or reorder `cues`.
+pub fn cues_for_speaker<'a>(
+    cues: &'a [TranscriptCueView],
+    speaker: &str,
+) -> Vec<&'a TranscriptCueView> {
+    cue_indices_for_speaker(cues, speaker)
+        .into_iter()
+        .map(|index| &cues[index])
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Export: pure SRT / WebVTT / plain-text string builders
 // ---------------------------------------------------------------------------

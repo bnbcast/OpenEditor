@@ -2895,4 +2895,107 @@ mod tests {
             track_with_rack("track-dup", Some(dup_second)),
         ]);
         let dup_view = rack_view_for_track(&duplicated, "track-dup").expect("dup track");
+        assert_eq!(dup_view, rack_view_from_model(&model_rack()));
+        assert_eq!(dup_view.volume, Some(1.25));
+        assert_eq!(dup_view.effects[0].id, "fx-eq", "not the second duplicate");
         assert_eq!(
+            rack_panel_state_for_track(&duplicated, "track-dup")
+                .expect("dup track")
+                .rack,
+            dup_view
+        );
+
+        // First match wins even when it has no rack: the lookup does
+        // not fall through to the second duplicate.
+        let dup_rackless_first = project_with_tracks_for_rack(vec![
+            track_with_rack("track-dup", None),
+            track_with_rack("track-dup", Some(model_rack())),
+        ]);
+        assert_eq!(rack_view_for_track(&dup_rackless_first, "track-dup"), None);
+        assert_eq!(
+            rack_panel_state_for_track(&dup_rackless_first, "track-dup"),
+            None
+        );
+    }
+
+    #[test]
+    fn rack_for_track_blank_missing_case_mismatch_and_missing_rack_are_none() {
+        let project = project_with_tracks_for_rack(vec![
+            // Blank stored ids are present to prove a blank query
+            // matches nothing — not even them.
+            track_with_rack("", Some(model_rack())),
+            track_with_rack("   ", Some(model_rack())),
+            track_with_rack("track-1", Some(model_rack())),
+            track_with_rack("track-no-rack", None),
+        ]);
+
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                rack_view_for_track(&project, blank),
+                None,
+                "query {blank:?}"
+            );
+            assert_eq!(
+                rack_panel_state_for_track(&project, blank),
+                None,
+                "query {blank:?}"
+            );
+        }
+        // ...while a non-blank query still finds the real track past
+        // the blank-id entries.
+        assert!(rack_view_for_track(&project, "track-1").is_some());
+
+        // Missing tracks (and an empty timeline) are None.
+        for missing in ["missing", "track-2"] {
+            assert_eq!(rack_view_for_track(&project, missing), None, "{missing}");
+            assert_eq!(
+                rack_panel_state_for_track(&project, missing),
+                None,
+                "{missing}"
+            );
+        }
+        let empty = project_with_tracks_for_rack(vec![]);
+        assert_eq!(rack_view_for_track(&empty, "track-1"), None);
+        assert_eq!(rack_panel_state_for_track(&empty, "track-1"), None);
+
+        // Comparison is case-sensitive (after trimming both sides).
+        for casing in ["TRACK-1", "Track-1"] {
+            assert_eq!(rack_view_for_track(&project, casing), None, "{casing}");
+            assert_eq!(
+                rack_panel_state_for_track(&project, casing),
+                None,
+                "{casing}"
+            );
+        }
+
+        // Track present but audio_rack is None: None, both entry points.
+        assert_eq!(rack_view_for_track(&project, "track-no-rack"), None);
+        assert_eq!(rack_panel_state_for_track(&project, "track-no-rack"), None);
+
+        // Sequences' timelines are not searched: a track that exists
+        // only inside a sequence does not resolve.
+        let mut seq_only = project_with_tracks_for_rack(vec![]);
+        let seq_source = project_with_tracks_for_rack(vec![track_with_rack(
+            "seq-track",
+            Some(model_rack()),
+        )]);
+        let seq_settings = seq_only.project.settings.clone();
+        let seq_timeline = seq_source.project.timeline.clone();
+        seq_only.project.sequences = Some(vec![model::Sequence {
+            id: "seq-1".to_string(),
+            name: "Sequence 1".to_string(),
+            settings: seq_settings,
+            timeline: seq_timeline,
+            in_point: None,
+            out_point: None,
+            color: None,
+            bin_id: None,
+            source_track_ids: None,
+            created_at: 0,
+            modified_at: 0,
+            extra: BTreeMap::new(),
+        }]);
+        assert_eq!(rack_view_for_track(&seq_only, "seq-track"), None);
+        assert_eq!(rack_panel_state_for_track(&seq_only, "seq-track"), None);
+    }
+}

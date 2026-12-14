@@ -1770,4 +1770,36 @@ mod tests {
             vec!["Zed", "Aye"]
         );
     }
+
+    #[test]
+    fn shortcut_count_matches_shortcuts_len_directly_and_is_nonempty() {
+        // T2141: consistency with the static itself (not a pinned
+        // literal), and the catalog must never be empty.
+        assert!(shortcut_count() > 0, "T2141: shortcut_count() must be > 0");
+        assert_eq!(shortcut_count(), SHORTCUTS.len());
+        assert!(SHORTCUTS.len() > 0);
+    }
+
+    #[test]
+    fn shortcut_count_for_matches_len_for_shortcuts_and_synthetic_entries() {
+        // T2141: the T1800 alias accepts SHORTCUTS directly, and the
+        // count agrees with both shortcut_count() and the direct len.
+        assert!(shortcut_count_for(SHORTCUTS) > 0);
+        assert_eq!(shortcut_count_for(SHORTCUTS), SHORTCUTS.len());
+        assert_eq!(shortcut_count_for(SHORTCUTS), shortcut_count());
+
+        // Empty slice counts zero rows.
+        let empty: &[ShortcutEntryType] = &[];
+        assert_eq!(shortcut_count_for(empty), 0);
+        assert_eq!(shortcut_count_for(empty), empty.len());
+
+        // Synthetic catalog: row count, duplicates included.
+        let entries: [ShortcutEntryType; 3] = [
+            ("Ctrl/Cmd+S", "Save project"),
+            ("ctrl/cmd+s", "Save again (duplicate chord, still a row)"),
+            ("J", "Shuttle reverse"),
+        ];
+        assert_eq!(shortcut_count_for(&entries), 3);
+        assert_eq!(shortcut_count_for(&entries), entries.len());
+    }
 }

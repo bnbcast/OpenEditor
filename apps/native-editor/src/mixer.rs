@@ -5212,6 +5212,47 @@ mod tests {
         approx(mixer.effective_gain_db_at(0, 0.0).expect("in bounds"), -9.0);
     }
 
+    #[test]
+    fn track_gain_db_at_delegates_to_mixer_state_method() {
+        let mut mixer = MixerState::new(vec![
+            track(-3.0, false, false),
+            track(-3.0, false, false),
+            track(-3.0, true, false),
+        ]);
+        mixer.automation_for_mut(0).push(auto_point(0.0, -6.0));
+        mixer.automation_for_mut(0).push(auto_point(2.0, 6.0));
+
+        // Exact delegation to `MixerState::effective_gain_db_at`
+        // for every row kind (lane / no lane / muted) and bounds.
+        for (index, time_sec) in [(0, 0.0), (0, 2.0), (1, 0.0), (2, 0.0), (99, 0.0)] {
+            assert_eq!(
+                track_gain_db_at(&mixer, index, time_sec),
+                mixer.effective_gain_db_at(index, time_sec),
+                "index {index} at {time_sec}s"
+            );
+        }
+
+        // The method's semantics, inherited verbatim: base +
+        // sampled lane offset, clamped base alone without a lane,
+        // `SILENCE_DB` when muted, and `None` out of bounds
+        // (including an empty mixer, via delegation).
+        approx(track_gain_db_at(&mixer, 0, 0.0).expect("in bounds"), -9.0);
+        assert_eq!(track_gain_db_at(&mixer, 1, 0.0), Some(-3.0));
+        assert_eq!(track_gain_db_at(&mixer, 2, 0.0), Some(SILENCE_DB));
+        assert_eq!(track_gain_db_at(&mixer, 99, 0.0), None);
+        assert_eq!(track_gain_db_at(&MixerState::default(), 0, 0.0), None);
+
+        // Solo suppression is likewise inherited: row 1 silences
+        // while soloed row 0 keeps base + sample.
+        mixer.tracks[0].soloed = true;
+        assert_eq!(track_gain_db_at(&mixer, 1, 0.0), Some(SILENCE_DB));
+        assert_eq!(
+            track_gain_db_at(&mixer, 1, 0.0),
+            mixer.effective_gain_db_at(1, 0.0)
+        );
+        approx(track_gain_db_at(&mixer, 0, 0.0).expect("in bounds"), -9.0);
+    }
+
     // --- panel playhead + automation toggle (T1735) ----------------------
     //
     // The ensure/toggle helpers are exercised here without egui so

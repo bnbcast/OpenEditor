@@ -2365,7 +2365,10 @@ impl ExportDialogState {
         let can_export = validation_error.is_none() && !in_flight;
         let mut export_clicked = false;
         ui.horizontal(|ui| {
-            if ui.add_enabled(can_export, Button::new("Export")).clicked() {
+            if ui
+                .add_enabled(can_export, Button::new(export_button_label(self)))
+                .clicked()
+            {
                 export_clicked = true;
             }
         });
@@ -3739,6 +3742,72 @@ mod tests {
         for total in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(export_range_label(&state, total), "0s - 0s", "total={total}");
         }
+    }
+
+    #[test]
+    fn export_button_label_is_export_when_idle() {
+        assert_eq!(export_button_label(&ExportDialogState::default()), "Export");
+        // A reset dialog (started/progress/result cleared) is idle again.
+        let mut state = ExportDialogState::default();
+        state.started = true;
+        state.finish(Ok("out.mp4".to_string()));
+        state.reset();
+        assert_eq!(export_button_label(&state), "Export");
+    }
+
+    #[test]
+    fn export_button_label_is_exporting_while_in_flight() {
+        let mut state = ExportDialogState::default();
+        // Just clicked: `started`, but no progress line relayed yet --
+        // the in-flight condition does not wait for `progress`.
+        state.started = true;
+        assert_eq!(export_button_label(&state), "Exporting\u{2026}");
+        // Progress relayed: still in flight, same (exact) label the
+        // dialog's status line shows.
+        state.note_progress(ExportProgress {
+            frame: Some(7),
+            fps: Some(30.0),
+            processed_sec: None,
+            percent_opt: None,
+            raw_line: "frame=7".to_string(),
+        });
+        assert_eq!(export_button_label(&state), "Exporting…");
+    }
+
+    #[test]
+    fn export_button_label_returns_to_export_once_finished() {
+        // Both outcomes finish the export; the relayed progress stays
+        // `Some` (`finish` records only the result), so the label must
+        // key on the result, not on the stale progress.
+        for result in [Ok("out.mp4".to_string()), Err("boom".to_string())] {
+            let mut state = ExportDialogState::default();
+            state.started = true;
+            state.note_progress(ExportProgress {
+                frame: Some(7),
+                fps: Some(30.0),
+                processed_sec: None,
+                percent_opt: None,
+                raw_line: "frame=7".to_string(),
+            });
+            state.finish(result);
+            assert_eq!(export_button_label(&state), "Export");
+        }
+    }
+
+    #[test]
+    fn export_button_label_ignores_progress_without_a_started_export() {
+        // Progress alone is not the in-flight signal (see the helper):
+        // without `started`, `ui` shows no "Exporting…" status, so the
+        // button keeps its idle label.
+        let mut state = ExportDialogState::default();
+        state.note_progress(ExportProgress {
+            frame: Some(7),
+            fps: Some(30.0),
+            processed_sec: None,
+            percent_opt: None,
+            raw_line: "frame=7".to_string(),
+        });
+        assert_eq!(export_button_label(&state), "Export");
     }
 
     #[test]

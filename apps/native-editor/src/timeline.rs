@@ -11,6 +11,7 @@
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
 //! [`zoom_at_cursor`]/[`zoom_at_cursor_clamped`] (T1830 cursor-anchored
 //! zoom; wheel wiring is a documented follow-up on [`zoom_at_cursor`]),
+//! [`zoom_to_fit_px_per_sec`] (T2105 zoom-to-fit px/sec helper),
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
 //! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
 //! [`drag_preview_track`] (T2019 drag-preview track resolution),
@@ -2458,6 +2459,44 @@ pub fn zoom_at_cursor_clamped(
     let (new_px_per_sec, new_scroll_x_px) =
         zoom_at_cursor(old_px_per_sec, old_scroll_x_px, cursor_x_px, new_px_per_sec);
     (new_px_per_sec, clamp_scroll_x(new_scroll_x_px, max_scroll_x_px))
+}
+
+/// Zoom-to-fit (T2105): the zoom in px/sec at which a timeline of
+/// `duration_sec` seconds fills `viewport_width_px` minus
+/// `padding_px` (the *total* horizontal padding to subtract, e.g.
+/// both sides combined): `(viewport_width_px - padding_px) /
+/// duration_sec`, sanitized for storage via [`sanitize_px_per_sec`]
+/// (i.e. clamped to [`MIN_PX_PER_SEC`]..=[`MAX_PX_PER_SEC`], returned
+/// as `f64` from the stored `f32` zoom).
+///
+/// Unlike `crate::transport::TimelineViewState::zoom_to_fit` — a
+/// stateful `f32` method on the transport view state with no padding
+/// concept, which delegates here would have to round-trip through —
+/// this is a pure `f64` helper for timeline callers. Sanitization:
+/// a non-finite or non-positive `duration_sec` or
+/// `viewport_width_px`, a non-finite or negative `padding_px`, or
+/// padding that consumes the whole viewport (`padding_px >=
+/// viewport_width_px`, like any other non-positive fit ratio) yields
+/// [`DEFAULT_PX_PER_SEC`]. Pure.
+pub fn zoom_to_fit_px_per_sec(
+    duration_sec: f64,
+    viewport_width_px: f64,
+    padding_px: f64,
+) -> f64 {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !viewport_width_px.is_finite()
+        || viewport_width_px <= 0.0
+        || !padding_px.is_finite()
+        || padding_px < 0.0
+    {
+        return f64::from(DEFAULT_PX_PER_SEC);
+    }
+    let available_px = viewport_width_px - padding_px;
+    if !available_px.is_finite() || available_px <= 0.0 {
+        return f64::from(DEFAULT_PX_PER_SEC);
+    }
+    f64::from(sanitize_px_per_sec((available_px / duration_sec) as f32))
 }
 
 /// Whether `px_per_sec` is usable for time<->pixel conversion.
@@ -7065,6 +7104,69 @@ mod tests {
             zoom_at_cursor_clamped(80.0, 0.0, 100.0, 40.0, 1_000.0),
             (40.0, 0.0)
         );
+    }
+
+    #[test]
+    fn zoom_to_fit_px_per_sec_fits_duration_with_and_without_padding() {
+        // Exact fit: (viewport - padding) / duration.
+        assert_eq!(zoom_to_fit_px_per_sec(10.0, 1_000.0, 0.0), 100.0);
+        assert_eq!(zoom_to_fit_px_per_sec(10.0, 1_000.0, 200.0), 80.0);
+        assert_eq!(zoom_to_fit_px_per_sec(4.0, 1_000.0, 0.0), 250.0);
+        assert_eq!(zoom_to_fit_px_per_sec(20.0, 900.0, 100.0), 40.0);
+        // Non-terminating ratio: routed through the stored f32 zoom.
+        let got = zoom_to_fit_px_per_sec(3.0, 1_000.0, 0.0);
+        assert!(
+            (got - 1_000.0 / 3.0).abs() < 1e-4,
+            "expected ~333.33, got {got}"
+        );
+    }
+
+    #[test]
+    fn zoom_to_fit_px_per_sec_clamps_to_stored_zoom_range() {
+        assert_eq!(
+            zoom_to_fit_px_per_sec(100_000.0, 1_000.0, 0.0),
+            f64::from(MIN_PX_PER_SEC),
+            "long timeline clamps at MIN_PX_PER_SEC"
+        );
+        assert_eq!(
+            zoom_to_fit_px_per_sec(0.001, 1_000.0, 0.0),
+            f64::from(MAX_PX_PER_SEC),
+            "short timeline clamps at MAX_PX_PER_SEC"
+        );
+    }
+
+    #[test]
+    fn zoom_to_fit_px_per_sec_invalid_inputs_fall_back_to_default() {
+        let default = f64::from(DEFAULT_PX_PER_SEC);
+        for duration_bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                zoom_to_fit_px_per_sec(duration_bad, 1_000.0, 0.0),
+                default,
+                "duration {duration_bad}"
+            );
+        }
+        for viewport_bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                zoom_to_fit_px_per_sec(10.0, viewport_bad, 0.0),
+                default,
+                "viewport {viewport_bad}"
+            );
+        }
+        for padding_bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                zoom_to_fit_px_per_sec(10.0, 1_000.0, padding_bad),
+                default,
+                "padding {padding_bad}"
+            );
+        }
+        // Padding consuming the whole viewport (or more) fits nothing.
+        for padding in [1_000.0, 1_100.0] {
+            assert_eq!(
+                zoom_to_fit_px_per_sec(10.0, 1_000.0, padding),
+                default,
+                "padding {padding}"
+            );
+        }
     }
 
     #[test]

@@ -802,6 +802,85 @@ pub fn topmost_text_clip_at(clips: &[TextClip], time_sec: f64) -> Option<usize> 
     text_clips_visible_at(clips, time_sec).last().copied()
 }
 
+/// Index of the topmost clip whose text rect contains the canvas point
+/// `(x, y)`, or `None` (T2128). Pure.
+///
+/// The canvas is the rect `(0, 0)..(canvas_w, canvas_h)` and the point
+/// must lie inside it. Each clip's rect is its resting
+/// [`TextLayout::text_rect`] from [`TextClipStyle::layout`] — the same
+/// factored helper the painter uses (`render_preview_overlay_inner`
+/// lays out every visible clip that way over the preview rect) — so
+/// placement follows this module's native semantics: `style.align`
+/// with [`PREVIEW_PADDING_PX`] insets, vertically centered, clamped
+/// into the padded canvas. The native [`TextClip`] has no
+/// `model::Transform` (bridge import drops the whole transform, see
+/// [`model_to_text_clip`]), so `Transform::position`/`anchor` play no
+/// part here, exactly as in the painter.
+///
+/// There is no painter in this pure query, so the galley size the
+/// painter measures is estimated instead (T1856
+/// [`estimate_text_width_px`] for the width and
+/// [`estimate_text_line_count`] at the painter's wrap width,
+/// `canvas_w - 2 * PREVIEW_PADDING_PX` floored at `1.0`, for the
+/// height, at the sanitized font size) — a heuristic that can be off
+/// by a font-dependent margin, as documented on the estimators. The
+/// signature carries no time, so timeline visibility, the painter's
+/// multi-clip stack translation, and any `SlideUpIn` slide offset are
+/// not applied: every non-blank clip is tested at its individual
+/// resting layout, and empty/whitespace-only text is skipped just as
+/// the painter skips it. "Topmost" is painter order (slice order):
+/// the last containing clip wins, mirroring [`topmost_text_clip_at`].
+/// A non-finite point or canvas size, or a non-positive canvas,
+/// yields `None`.
+pub fn text_clip_at_point(
+    clips: &[TextClip],
+    x: f32,
+    y: f32,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> Option<usize> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !canvas_w.is_finite()
+        || !canvas_h.is_finite()
+        || canvas_w <= 0.0
+        || canvas_h <= 0.0
+    {
+        return None;
+    }
+    let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(canvas_w, canvas_h));
+    let point = Pos2::new(x, y);
+    if !canvas.contains(point) {
+        return None;
+    }
+    // Same wrap-width formula as `render_preview_overlay_inner`.
+    let wrap_width = (canvas_w - 2.0 * PREVIEW_PADDING_PX).max(1.0);
+    // Reverse slice order: the last containing clip is topmost.
+    for (index, clip) in clips.iter().enumerate().rev() {
+        if clip.style.text.trim().is_empty() {
+            continue;
+        }
+        let font_size = sanitize_font_size_px(clip.style.font_size_px);
+        // Clamp before the `f64 -> f32` cast so an absurd estimate
+        // saturates at the canvas size instead of becoming infinite;
+        // `layout` clamps into the padded canvas anyway.
+        let width = estimate_text_width_px(&clip.style.text, f64::from(font_size))
+            .clamp(0.0, f64::from(canvas_w)) as f32;
+        let lines = estimate_text_line_count(
+            &clip.style.text,
+            f64::from(font_size),
+            f64::from(wrap_width),
+        );
+        let height = (f64::from(font_size) * lines.max(1) as f64)
+            .clamp(0.0, f64::from(canvas_h)) as f32;
+        let layout = clip.style.layout(canvas, Vec2::new(width, height));
+        if layout.text_rect.contains(point) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 /// Half-open interval overlap for `[a_start, a_start+a_dur)` vs
 /// `[b_start, b_start+b_dur)`: intervals that merely touch at an endpoint
 /// do not overlap. Non-finite inputs or non-positive durations never
@@ -3283,6 +3362,71 @@ mod tests {
             assert!(text_clips_visible_at(&clips, 0.0).is_empty());
             assert_eq!(topmost_text_clip_at(&clips, 0.0), None);
         }
+    }
+
+    // -- at-point query (T2128) ---------------------------------------------------
+
+    #[test]
+    fn text_clip_at_point_center_hits_topmost_and_misses_outside_text() {
+        // Two identical default clips ("New Title", 48px, centered):
+        // both resting rects cover the canvas center, so painter
+        // order (slice order) makes the last one topmost.
+        let clips = vec![clip("a", 0.0, 5.0), clip("b", 0.0, 5.0)];
+        assert_eq!(text_clip_at_point(&clips, 400.0, 225.0, 800.0, 450.0), Some(1));
+        assert_eq!(text_clip_at_point(&clips, 10.0, 10.0, 800.0, 450.0), None);
+        // Left of / above the centered text rect (well clear of its
+        // heuristic-estimated edges), and outside the canvas.
+        assert_eq!(text_clip_at_point(&clips, 20.0, 225.0, 800.0, 450.0), None);
+        assert_eq!(text_clip_at_point(&clips, 400.0, 20.0, 800.0, 450.0), None);
+        assert_eq!(text_clip_at_point(&clips, -1.0, 225.0, 800.0, 450.0), None);
+        assert_eq!(text_clip_at_point(&clips, 900.0, 225.0, 800.0, 450.0), None);
+
+        let empty: &[TextClip] = &[];
+        assert_eq!(text_clip_at_point(empty, 400.0, 225.0, 800.0, 450.0), None);
+
+        // Non-finite point/canvas and degenerate canvas never hit.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(text_clip_at_point(&clips, bad, 225.0, 800.0, 450.0), None);
+            assert_eq!(text_clip_at_point(&clips, 400.0, bad, 800.0, 450.0), None);
+            assert_eq!(text_clip_at_point(&clips, 400.0, 225.0, bad, 450.0), None);
+            assert_eq!(text_clip_at_point(&clips, 400.0, 225.0, 800.0, bad), None);
+        }
+        assert_eq!(text_clip_at_point(&clips, 400.0, 225.0, 0.0, 450.0), None);
+        assert_eq!(text_clip_at_point(&clips, 400.0, 225.0, 800.0, -1.0), None);
+    }
+
+    #[test]
+    fn text_clip_at_point_respects_align_and_skips_blank_text() {
+        // Left-aligned short text hugs the padded left edge: a point
+        // near that edge hits, the same point misses a centered clip.
+        let mut left_style = TextClipStyle::default();
+        left_style.text = "Hi".into();
+        left_style.align = TextAlign::Left;
+        let left = [TextClip::new("l", 0.0, 5.0, left_style)];
+        assert_eq!(text_clip_at_point(&left, 20.0, 225.0, 800.0, 450.0), Some(0));
+        assert_eq!(text_clip_at_point(&left, 780.0, 225.0, 800.0, 450.0), None);
+
+        let mut right_style = TextClipStyle::default();
+        right_style.text = "Hi".into();
+        right_style.align = TextAlign::Right;
+        let right = [TextClip::new("r", 0.0, 5.0, right_style)];
+        assert_eq!(text_clip_at_point(&right, 780.0, 225.0, 800.0, 450.0), Some(0));
+        assert_eq!(text_clip_at_point(&right, 20.0, 225.0, 800.0, 450.0), None);
+
+        // Whitespace-only text is skipped like the painter skips it,
+        // and a skipped later clip does not shadow an earlier hit.
+        let mut blank_style = TextClipStyle::default();
+        blank_style.text = "   ".into();
+        let blank = TextClip::new("blank", 0.0, 5.0, blank_style);
+        assert_eq!(
+            text_clip_at_point(&[blank.clone()], 400.0, 225.0, 800.0, 450.0),
+            None
+        );
+        let stacked = vec![clip("a", 0.0, 5.0), blank];
+        assert_eq!(
+            text_clip_at_point(&stacked, 400.0, 225.0, 800.0, 450.0),
+            Some(0)
+        );
     }
 
     // -- timing span / duration label (T1887) -----------------------------------
