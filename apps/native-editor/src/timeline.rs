@@ -7976,7 +7976,7 @@ pub fn timeline_ui_readonly(
                         let label_color = text_color_for(fill);
                         let avail_width = rect.width() - CLIP_LABEL_INSET_PX;
                         let full_width = painter
-                            .layout_no_wrap(display_text.to_string(), font_id, label_color)
+                            .layout_no_wrap(display_text.to_string(), font_id.clone(), label_color)
                             .size()
                             .x;
                         let paint_text: Cow<'_, str> = if full_width <= avail_width {
