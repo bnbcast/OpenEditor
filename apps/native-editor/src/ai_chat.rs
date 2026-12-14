@@ -45,16 +45,18 @@
 //! applies a staged last-user edit or appends the trimmed user turn
 //! itself (never [`ChatState::send`]'s placeholder/local-error reply),
 //! clears the draft, then calls `run_reply` and propagates its
-//! result. The panel's Send button and starter chips are deliberately
-//! unchanged and still use [`ChatState::send`]'s
-//! local-error/not-wired-placeholder path until the integrator wires
-//! a real backend into the panel (no backend instance is stored in
-//! `ChatState`, so the render fn cannot call the seam yet): the
-//! integrator must then rewire Send to `send_with_backend` with an
-//! `AiBackend` built from the `ai_settings` provider/model/API-key
-//! settings — the HTTP client/crate choice is the integrator's
-//! (this module has none, performs no network I/O itself, and adds no
-//! dependencies). [`NotWiredAiBackend`] is the honest placeholder
+//! result. The panel's Send button and starter chips deliberately
+//! keep [`ChatState::send`]'s local-error/not-wired-placeholder
+//! path by default (no backend instance is stored in `ChatState`,
+//! so the render fn cannot call either send seam itself): a host
+//! app that owns a backend/worker opts into
+//! [`ChatSendMode::Worker`] instead (see the panel-send seam
+//! paragraph below) and drives the non-blocking form,
+//! [`ChatSendWorker::spawn_send_from_state`], with a backend built
+//! from the `ai_settings` provider/model/API-key settings — the
+//! HTTP client/crate choice is the integrator's (this module has
+//! none, performs no network I/O itself on the UI thread, and adds
+//! no dependencies). [`NotWiredAiBackend`] is the honest placeholder
 //! backend until then.
 //!
 //! Non-blocking send (additive): [`ChatSendWorker`] +
@@ -70,10 +72,27 @@
 //! `ai_error` when no text streamed; an [`ChatRole::Error`] message
 //! replacing partial text otherwise). `ChatState` itself is never
 //! sent to the worker: callers pass an owned history snapshot
-//! (`Vec<ChatMsg>`, error rows excluded by the spawn fn). The
-//! panel's Send button still uses the legacy path until the
-//! integrator rewires it (see
-//! [`ChatSendWorker::spawn_send_from_state`]).
+//! (`Vec<ChatMsg>`, error rows excluded by the spawn fn). By
+//! default the panel's Send button still uses the legacy path.
+//!
+//! Panel-send seam (additive, opt-in): [`ChatState::send_mode`]
+//! defaults to [`ChatSendMode::LegacyStub`], keeping that legacy
+//! behaviour byte-for-byte. A host app that owns a
+//! [`ChatSendWorker`] sets [`ChatSendMode::Worker`] once (at
+//! startup); panel Send/Save-edit/Enter then does *not* call
+//! [`ChatState::send`] and does *not* append a message or consume
+//! the draft — it only sets [`ChatState::send_requested`] (via
+//! [`ChatState::request_worker_send`]), leaving `draft` and
+//! `editing_last_user` intact. That split matches the landed
+//! worker API exactly: the app drains the flag after rendering
+//! ([`ChatState::take_send_requested`]), builds its backend on the
+//! UI thread, and calls
+//! [`ChatSendWorker::spawn_send_from_state`], which itself appends
+//! the pending user turn (or applies the staged edit) from the
+//! draft, clears it, and spawns. If backend construction fails (or
+//! a reply is already pending, `Ok(false)`), the draft is still
+//! there for the user to correct and resend. See the
+//! [`show_ai_chat`] docs for the drain order.
 //!
 //! Message ops (additive, pure state transitions): editing the last
 //! user turn ([`edit_last_user_message`]) or regenerating its reply
@@ -259,6 +278,40 @@ pub type AiChatState = ChatState;
 // Chat state (pure logic)
 // ---------------------------------------------------------------------------
 
+/// How [`show_ai_chat`]'s Send/Save-edit/Enter submits the composer
+/// draft. Set once by the host app that owns a [`ChatSendWorker`];
+/// the panel itself has no backend/worker and never constructs one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatSendMode {
+    /// Legacy stub (default): panel submits via [`ChatState::send`]
+    /// (or the edit-only path while `editing_last_user`), appending
+    /// the not-wired placeholder or the missing-key local error and
+    /// consuming the draft — exactly the pre-seam behaviour.
+    #[default]
+    LegacyStub,
+    /// Worker hand-off: panel Send/Save-edit/Enter appends nothing
+    /// and consumes nothing; it only sets
+    /// [`ChatState::send_requested`] (see
+    /// [`ChatState::request_worker_send`]), leaving `draft` and
+    /// `editing_last_user` untouched for the host app to drain and
+    /// pass to [`ChatSendWorker::spawn_send_from_state`], which
+    /// owns appending the pending user turn (or applying the
+    /// staged edit) from the draft.
+    Worker,
+}
+
+impl ChatSendMode {
+    /// Whether panel submits hand off to the host app's worker.
+    pub fn is_worker(self) -> bool {
+        matches!(self, Self::Worker)
+    }
+
+    /// Whether panel submits use the legacy [`ChatState::send`] stub.
+    pub fn is_legacy_stub(self) -> bool {
+        matches!(self, Self::LegacyStub)
+    }
+}
+
 /// State owned by the AI chat panel.
 ///
 /// `provider`/`model` are display/connection identifiers (defaults
@@ -269,7 +322,10 @@ pub type AiChatState = ChatState;
 /// display text when the failure happened before any reply text had
 /// streamed (the panel state's error slot, mirroring transcript's
 /// `transcribe_error`); it is `None` when the last attempt succeeded
-/// or none was made.
+/// or none was made. `send_mode`/`send_requested` are the additive
+/// panel-send seam (see [`ChatSendMode`]): the default
+/// [`ChatSendMode::LegacyStub`] makes [`show_ai_chat`]'s Send behave
+/// exactly as before the seam existed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
     /// Conversation, oldest first.
@@ -295,6 +351,23 @@ pub struct ChatState {
     /// `clear_conversation` clear it; `regenerate_last_reply` leaves
     /// it (the last user text it stages is unchanged).
     pub editing_last_user: bool,
+    /// Panel-send routing (see [`ChatSendMode`]): defaults to
+    /// [`ChatSendMode::LegacyStub`]; a host app owning a
+    /// [`ChatSendWorker`] sets [`ChatSendMode::Worker`] once at
+    /// startup. Not reset by `new_chat`/`clear_conversation` (it is
+    /// host wiring, like the connection fields, not conversation).
+    pub send_mode: ChatSendMode,
+    /// Pending panel-send request for the host app, set only in
+    /// [`ChatSendMode::Worker`] by [`ChatState::request_worker_send`]
+    /// (the call [`show_ai_chat`] makes on Send/Save-edit/Enter).
+    /// The host drains it after rendering with
+    /// [`ChatState::take_send_requested`]; while it is set, `draft`
+    /// and `editing_last_user` still hold the text the app must
+    /// hand to [`ChatSendWorker::spawn_send_from_state`] — the
+    /// panel deliberately appended nothing and consumed nothing.
+    /// `new_chat`/`clear_conversation` clear it so a stale request
+    /// cannot spawn into a fresh conversation.
+    pub send_requested: bool,
 }
 
 impl Default for ChatState {
@@ -308,6 +381,8 @@ impl Default for ChatState {
             api_key_set: false,
             ai_error: None,
             editing_last_user: false,
+            send_mode: ChatSendMode::LegacyStub,
+            send_requested: false,
         }
     }
 }
@@ -400,6 +475,54 @@ impl ChatState {
         send_with_backend(self, backend)
     }
 
+    /// Record a panel-send request for the host app (Worker mode
+    /// only): sets [`ChatState::send_requested`] so the app can
+    /// drain it after rendering and spawn via
+    /// [`ChatSendWorker::spawn_send_from_state`]. This is the call
+    /// [`show_ai_chat`] makes on Send/Save-edit/Enter in
+    /// [`ChatSendMode::Worker`]; a host rendering its own composer
+    /// may call it the same way.
+    ///
+    /// Semantics mirror [`ChatState::send`]'s gates without its
+    /// appends: returns `false` — leaving `send_requested`, `draft`,
+    /// and `editing_last_user` untouched — in
+    /// [`ChatSendMode::LegacyStub`] or on a blank/whitespace draft
+    /// (the Send button is already disabled then via
+    /// [`ChatState::can_send`], but the Enter path is not). On
+    /// `true` nothing else changes: no user turn, placeholder, or
+    /// local-error message is appended, and the (possibly staged)
+    /// draft is *not* consumed. Consuming the draft — appending
+    /// the trimmed turn, or applying a staged edit via
+    /// `editing_last_user` — is
+    /// [`ChatSendWorker::spawn_send_from_state`]'s job (it re-reads
+    /// `draft` itself), so a host-side backend-construction failure
+    /// or an already-pending `Ok(false)` leaves the text in place
+    /// for correction/retry. Repeated calls before a drain are
+    /// idempotent: the flag is a single pending request, not a
+    /// queue (the composer holds a single draft).
+    pub fn request_worker_send(&mut self) -> bool {
+        if self.send_mode != ChatSendMode::Worker || self.draft.trim().is_empty() {
+            return false;
+        }
+        self.send_requested = true;
+        true
+    }
+
+    /// Drain a pending panel-send request: returns the previous
+    /// [`ChatState::send_requested`] value and clears it. Call once
+    /// per frame after rendering [`show_ai_chat`] in
+    /// [`ChatSendMode::Worker`]; on `true`, spawn (see
+    /// [`ChatSendWorker::spawn_send_from_state`] — it re-checks
+    /// pending/blank/staged-edit itself, so this method need not).
+    /// Draining does not touch `draft`/`editing_last_user`: if the
+    /// host then fails to construct a backend, the draft survives
+    /// and the user can press Send again after fixing the cause.
+    /// In [`ChatSendMode::LegacyStub`] this always returns `false`
+    /// (the panel never sets the flag).
+    pub fn take_send_requested(&mut self) -> bool {
+        std::mem::take(&mut self.send_requested)
+    }
+
     /// Method form of [`apply_reply`] (see it for the surfacing rules).
     pub fn apply_reply(&mut self, reply: BackendReply) {
         apply_reply(self, reply);
@@ -428,13 +551,15 @@ impl ChatState {
     }
 
     /// Start a new conversation: clears `messages`, `draft`,
-    /// `ai_error`, and `editing_last_user`, keeping the connection
-    /// selection (`provider`/`model`/`api_key_set`).
+    /// `ai_error`, `editing_last_user`, and any pending
+    /// `send_requested`, keeping the connection selection
+    /// (`provider`/`model`/`api_key_set`) and `send_mode`.
     pub fn new_chat(&mut self) {
         self.messages.clear();
         self.draft.clear();
         self.ai_error = None;
         self.editing_last_user = false;
+        self.send_requested = false;
     }
 
     /// Clear the conversation, keeping the connection settings.
@@ -562,10 +687,11 @@ pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
 }
 
 /// Clear the whole conversation. Reuse of [`ChatState::new_chat`]:
-/// clears `messages`, `draft`, `ai_error`, and `editing_last_user`
-/// while preserving the non-message connection fields
-/// (`provider`/`model`/`api_key_set`) verbatim — there is no
-/// second reset implementation to drift from `new_chat`.
+/// clears `messages`, `draft`, `ai_error`, `editing_last_user`,
+/// and any pending `send_requested` while preserving the
+/// non-message connection fields (`provider`/`model`/`api_key_set`)
+/// and `send_mode` verbatim — there is no second reset
+/// implementation to drift from `new_chat`.
 pub fn clear_conversation(state: &mut ChatState) {
     state.new_chat();
 }
@@ -808,8 +934,10 @@ impl AiBackend for NotWiredAiBackend {
 /// Additive seam: this does **not** append the user turn, consume
 /// `state.draft`, or check `state.api_key_set` — the caller owns those
 /// (see the module docs on wiring). In particular the panel's Send
-/// button does not call this yet and keeps [`ChatState::send`]'s
-/// placeholder/local-error behaviour until the integrator rewires it.
+/// button does not call this: in the default LegacyStub mode it
+/// keeps [`ChatState::send`]'s placeholder/local-error behaviour,
+/// and in Worker mode it only records `send_requested` for the
+/// host app to spawn from.
 ///
 /// Semantics:
 ///
@@ -946,10 +1074,12 @@ fn append_pending_user_turn(state: &mut ChatState) -> Result<(), AiError> {
 /// Send `state`'s draft through `backend` and stream its reply: the
 /// composition the integrator uses once a real [`AiBackend`] is
 /// constructed (e.g. from `ai_settings` in `app.rs`). Additive seam
-/// only — the panel's Send button does **not** call this yet (no
+/// only — the panel's Send button does **not** call this (no
 /// backend instance is stored in [`ChatState`], so the render fn
-/// cannot) and keeps [`ChatState::send`]'s placeholder/local-error
-/// path until the integrator rewires it.
+/// cannot): in the default LegacyStub mode it keeps
+/// [`ChatState::send`]'s placeholder/local-error path, and in
+/// Worker mode it only records `send_requested` for the host app
+/// to drive [`ChatSendWorker::spawn_send_from_state`] instead.
 ///
 /// Steps, in order:
 ///
@@ -1031,11 +1161,17 @@ impl BackendReply {
 }
 
 /// Handle for one in-flight backend reply, owned by the integrator
-/// (`app.rs`), never by [`ChatState`]: the panel has no worker and
-/// its Send button keeps the legacy path (see module docs). Poll it
-/// once per frame with [`Self::poll`]; while
-/// [`Self::is_pending`] is `true` the Send affordance should be
-/// disabled and no second send spawned.
+/// (`app.rs`), never by [`ChatState`]: the panel has no worker and,
+/// in the default [`ChatSendMode::LegacyStub`], its Send button
+/// keeps the legacy path (see module docs). A host that sets
+/// [`ChatSendMode::Worker`] drains the panel's
+/// [`ChatState::send_requested`] after each render
+/// ([`ChatState::take_send_requested`]) and spawns here via
+/// [`Self::spawn_send_from_state`]. Poll it once per frame with
+/// [`Self::poll`]; while [`Self::is_pending`] is `true` no second
+/// send is spawned ([`Self::spawn_send_from_state`] refuses with
+/// `Ok(false)` before touching state, so a re-clicked Send leaves
+/// the draft intact for a later retry).
 #[derive(Debug, Default)]
 pub struct ChatSendWorker {
     /// Receiver of the in-flight reply; `None` when idle (never
@@ -1290,8 +1426,8 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 /// button copying [`export_conversation_markdown`] to the clipboard
 /// and "New chat"), the scrolling conversation, the suggestion chips
 /// (clicking one fills the draft), and the composer (single-line
-/// draft field, Enter or the Send button submits via
-/// [`ChatState::send`]).
+/// draft field, Enter or the Send button submits per
+/// `state.send_mode` — see below).
 ///
 /// The last user turn carries an `Edit` button staging it into the
 /// draft (composer Send then saves via `edit_last_user_message`,
@@ -1299,12 +1435,35 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 /// trailing assistant reply carries a `Regenerate` button
 /// (truncation via `regenerate_last_reply`). Neither button calls a
 /// backend — the panel has no `AiBackend` wired yet (none is stored
-/// in `ChatState`), so the Send/Save-edit button likewise keeps the
+/// in `ChatState`).
+///
+/// Send routing by [`ChatState::send_mode`]: in the default
+/// [`ChatSendMode::LegacyStub`] the Send/Save-edit button keeps the
 /// legacy `send()`/edit-only path below rather than
-/// [`send_with_backend`]: that seam is for the `app.rs` integrator
-/// who constructs the backend and can then rewire panel Send to it.
-/// Until then a wired panel must follow a saved edit / regenerate
-/// with `run_reply` (see those ops for the pairing).
+/// [`send_with_backend`], byte-for-byte as before the seam. In
+/// [`ChatSendMode::Worker`] (set once at startup by the host app
+/// that owns a [`ChatSendWorker`]) Send/Save-edit/Enter instead
+/// only records the request ([`ChatState::request_worker_send`]):
+/// no message is appended and neither the draft nor
+/// `editing_last_user` is consumed. The host drains the flag
+/// after rendering each frame and spawns from the still-present
+/// draft:
+///
+/// ```ignore
+/// // app.rs, after `show_ai_chat(ui, &mut self.ai_chat_state)`:
+/// if self.ai_chat_state.take_send_requested() {
+///     // Build the backend on the UI thread here (fresh API key),
+///     // then drop all borrows and spawn; on construction failure
+///     // surface `ai_error` and leave the draft for a retry.
+///     let _ = self.ai_worker.spawn_send_from_state(
+///         &mut self.ai_chat_state, backend);
+/// }
+/// ```
+///
+/// `Regenerate` is truncation-only in both modes: a wired panel
+/// must still follow a saved edit / regenerate it drives itself
+/// with `run_reply` (see those ops for the pairing) — the worker
+/// hand-off above covers composer Send only.
 ///
 /// Clicks discovered while rendering are applied to `state` after the
 /// widgets that produced them, so borrows never overlap.
@@ -1331,7 +1490,9 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         }
     });
     ui.label(state.provider_model_label());
-    if state.api_key_set {
+    if state.send_mode.is_worker() {
+        ui.label("AI worker send — replies arrive here when the backend responds.");
+    } else if state.api_key_set {
         ui.label("API key set — native AI execution not wired yet.");
     } else {
         ui.label("No API key set — sending stays local (no network) until one is configured.");
@@ -1356,10 +1517,13 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         .show(ui, |ui| {
             if state.messages.is_empty() {
                 ui.label(RichText::new("Edit by chatting").strong());
-                ui.label(
+                ui.label(if state.send_mode.is_worker() {
+                    "Describe an edit in plain language. Sending hands your draft to \
+                     the app's AI worker; the reply appears when it arrives."
+                } else {
                     "Describe an edit in plain language. Native AI execution is not wired \
-                     yet, so sending only records the message (and explains what is missing).",
-                );
+                     yet, so sending only records the message (and explains what is missing)."
+                });
                 ui.add_space(8.0);
             }
             for (index, message) in state.messages.iter().enumerate() {
@@ -1458,11 +1622,20 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         state.draft.clear();
     }
     if send_requested {
-        // Deliberately the legacy `send()`/edit-only path: no
-        // `AiBackend` is stored in `state` yet, so this cannot call
-        // `send_with_backend`. The integrator who constructs a
-        // backend (in `app.rs`) rewires this branch to it.
-        if state.editing_last_user {
+        if state.send_mode.is_worker() {
+            // Worker hand-off: record the request only. No message
+            // is appended and the draft/`editing_last_user` are
+            // left intact — the host app drains `send_requested`
+            // after this render and calls
+            // `ChatSendWorker::spawn_send_from_state`, which
+            // appends the pending user turn (or applies the staged
+            // edit) from the draft itself. A blank draft records
+            // nothing (mirrors the legacy `send()` no-op).
+            state.request_worker_send();
+        } else if state.editing_last_user {
+            // Legacy edit-only path (default mode): no `AiBackend`
+            // is stored in `state`, so this cannot call
+            // `send_with_backend`.
             // The pure op deliberately leaves the draft alone, so
             // the panel (borrowing it as the edit buffer) clears
             // the staging itself on success; on failure (blank)
@@ -1806,6 +1979,150 @@ mod tests {
             });
         });
         assert_eq!(state, before);
+    }
+
+    // -- panel-send seam: ChatSendMode / send_requested -----------------------
+    //
+    // The render harness above has no pointer input, so (like the
+    // shapes/transport panels) the click path itself is pinned via
+    // `request_worker_send` — the exact call `show_ai_chat`'s
+    // Send/Save-edit/Enter dispatch makes in Worker mode — plus a
+    // render smoke proving a clickless Worker-mode render sets no
+    // request, and a loopback integration test (with the worker
+    // tests below) proving the drained flag drives
+    // `spawn_send_from_state` exactly once. The LegacyStub default
+    // is pinned by every pre-existing `send()`/render test above,
+    // unchanged.
+
+    #[test]
+    fn send_mode_defaults_to_legacy_stub_with_no_pending_request() {
+        assert_eq!(ChatSendMode::default(), ChatSendMode::LegacyStub);
+        assert!(ChatSendMode::LegacyStub.is_legacy_stub());
+        assert!(!ChatSendMode::LegacyStub.is_worker());
+        assert!(ChatSendMode::Worker.is_worker());
+        assert!(!ChatSendMode::Worker.is_legacy_stub());
+        for state in [
+            ChatState::default(),
+            ChatState::new(),
+            configured(),
+            ChatState::with_connection("anthropic", "claude-sonnet-5-5", false),
+        ] {
+            assert_eq!(state.send_mode, ChatSendMode::LegacyStub);
+            assert!(!state.send_requested);
+        }
+        // Legacy mode never records a worker request, even with a
+        // sendable draft (the panel dispatches to `send()` instead).
+        let mut state = configured();
+        state.draft = "legacy only".to_string();
+        assert!(!state.request_worker_send());
+        assert!(!state.send_requested);
+        assert!(!state.take_send_requested());
+        assert_eq!(state.draft, "legacy only");
+        assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn worker_mode_request_captures_without_any_legacy_message() {
+        // Both key states: Worker mode must append neither the
+        // not-wired placeholder nor the missing-key local error,
+        // and must not consume the draft (spawn owns that).
+        for api_key_set in [true, false] {
+            let mut state = ChatState::with_connection("openai", "gpt-4o", api_key_set);
+            state.send_mode = ChatSendMode::Worker;
+            state.draft = "  add titles  ".to_string();
+
+            assert!(state.request_worker_send(), "key set: {api_key_set}");
+            assert!(state.send_requested);
+            assert_eq!(state.draft, "  add titles  ", "draft left verbatim");
+            assert!(
+                state.messages.is_empty(),
+                "no user turn / placeholder / local error may be appended: {:?}",
+                state.messages
+            );
+            assert!(!state.editing_last_user);
+
+            // A second click before the app drains is the same
+            // single pending request, not a queued second send.
+            assert!(state.request_worker_send());
+
+            assert!(state.take_send_requested(), "first drain reports it");
+            assert!(!state.send_requested);
+            assert!(!state.take_send_requested(), "second drain is empty");
+            assert_eq!(state.draft, "  add titles  ", "draining consumes nothing");
+            assert!(state.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_mode_request_rejects_blank_drafts_like_send() {
+        for draft in ["", "   ", "\t\n"] {
+            let mut state = configured();
+            state.send_mode = ChatSendMode::Worker;
+            state.draft = draft.to_string();
+            assert!(!state.request_worker_send(), "draft {draft:?} must not request");
+            assert!(!state.send_requested);
+            assert_eq!(state.draft, draft, "blank draft is left untouched");
+            assert!(state.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_mode_request_leaves_staged_edit_for_spawn_to_apply() {
+        let mut state = configured();
+        state.send_mode = ChatSendMode::Worker;
+        state.messages = vec![
+            ChatMsg::user("old ask"),
+            ChatMsg::assistant(NOT_WIRED_MESSAGE),
+        ];
+        state.draft = "edited ask".to_string();
+        state.editing_last_user = true;
+
+        assert!(state.request_worker_send());
+
+        // The panel neither applies the edit nor clears the
+        // staging: `spawn_send_from_state` re-reads both from the
+        // draft and applies them via `append_pending_user_turn`.
+        assert_eq!(state.draft, "edited ask");
+        assert!(state.editing_last_user);
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("old ask"),
+                ChatMsg::assistant(NOT_WIRED_MESSAGE),
+            ]
+        );
+        assert!(state.take_send_requested());
+    }
+
+    #[test]
+    fn new_chat_clears_pending_request_but_keeps_worker_mode() {
+        let mut state = configured();
+        state.send_mode = ChatSendMode::Worker;
+        state.draft = "about to be cleared".to_string();
+        assert!(state.request_worker_send());
+        assert!(state.send_requested);
+
+        state.new_chat();
+
+        assert!(!state.send_requested, "stale request must not spawn");
+        assert!(!state.take_send_requested());
+        assert_eq!(state.send_mode, ChatSendMode::Worker, "host wiring kept");
+        assert!(state.messages.is_empty());
+        assert_eq!(state.draft, "");
+    }
+
+    #[test]
+    fn rendering_worker_mode_without_clicks_sets_no_send_request() {
+        let ctx = Context::default();
+        let mut state = configured();
+        state.send_mode = ChatSendMode::Worker;
+        state.draft = "not sent yet".to_string();
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_ai_chat_panel(ctx, &mut state);
+        });
+        assert_eq!(state, before, "clickless Worker render must be pure");
+        assert!(!state.send_requested);
     }
 
     // -- backend seam: FakeBackend ------------------------------------------
@@ -2912,6 +3229,61 @@ mod tests {
         assert_eq!(error, AiError::Transport("empty message".to_string()));
         assert_eq!(state, before, "blank draft must change nothing");
         assert!(!worker.is_pending(), "nothing may spawn for a blank draft");
+    }
+
+    #[test]
+    fn worker_mode_send_request_drains_into_spawn_send_from_state_once() {
+        // End-to-end seam: panel records the request and appends
+        // nothing; the app-side drain + `spawn_send_from_state`
+        // appends the trimmed user turn exactly once and the
+        // loopback reply lands as the sole assistant message (no
+        // legacy placeholder row anywhere).
+        let body = r#"{"choices":[{"message":{"content":"reply via seam"}}]}"#;
+        let (port, server) = serve_once_worker(canned_worker_response("200 OK", body));
+        let mut state = configured();
+        state.send_mode = ChatSendMode::Worker;
+        state.draft = "  add a title card  ".to_string();
+
+        assert!(state.request_worker_send());
+        assert!(
+            state.messages.is_empty(),
+            "panel must not append before the app spawns: {:?}",
+            state.messages
+        );
+        assert_eq!(state.draft, "  add a title card  ");
+
+        // App drain (the snippet 3B-2 runs after rendering):
+        assert!(state.take_send_requested());
+        assert!(!state.take_send_requested(), "request drains exactly once");
+        let mut worker = ChatSendWorker::new();
+        assert_eq!(
+            worker.spawn_send_from_state(
+                &mut state,
+                worker_backend(format!("http://127.0.0.1:{port}/v1")),
+            ),
+            Ok(true)
+        );
+        assert_eq!(state.draft, "", "spawn (not the panel) consumes the draft");
+        assert_eq!(state.messages, vec![ChatMsg::user("add a title card")]);
+        assert!(worker.is_pending());
+
+        assert!(
+            poll_until_applied(&mut state, &mut worker.rx, Duration::from_secs(5)),
+            "reply must arrive within the timeout: {state:?}"
+        );
+        assert_eq!(
+            state.messages,
+            vec![
+                ChatMsg::user("add a title card"),
+                ChatMsg::assistant("reply via seam"),
+            ]
+        );
+        assert_eq!(state.ai_error, None);
+        let request = server.join().expect("server thread");
+        assert!(
+            request.contains("\"content\":\"add a title card\""),
+            "{request}"
+        );
     }
 
     #[test]

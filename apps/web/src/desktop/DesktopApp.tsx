@@ -176,6 +176,26 @@ export function DesktopApp(): JSX.Element {
         case "connectAgent":
           useOnboardingStore.getState().showSheet("agent");
           break;
+        case "openLicenses": {
+          // Tauri shell only (Electron main opens the folder itself and
+          // never forwards this id): invoke the same global bridge the
+          // menu-labels effect below uses. Rust resolves the bundled
+          // licenses/ resource dir, so no path crosses the bridge.
+          if ((bridge as any)?.__tauri !== true) break;
+          const w = window as any;
+          const invoke = w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke;
+          if (typeof invoke !== "function") break;
+          void invoke("open_licenses_dir").catch((error: unknown) => {
+            reportRendererCrash({
+              type: "open-licenses-error",
+              message: error instanceof Error ? error.message : String(error),
+            });
+            useProjectStore.setState({
+              error: "Could not open the licenses folder. Please try again.",
+            });
+          });
+          break;
+        }
         case "open":
           void withUserProjectCreation(() => openEditorProject())
             .then((opened) => {

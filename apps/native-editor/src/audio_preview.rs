@@ -1,0 +1,3015 @@
+//! Preview audio sink (T1480, P0 of `ci-logs/PREVIEW-AUDIO-DESIGN.md`):
+//! a cpal output stream slaved to the canonical transport, fed by one
+//! decoded 48 kHz stereo WAV streamed from disk through a bounded ring.
+//!
+//! Honesty notes the integrator must keep visible:
+//!
+//! - **Pitch follows shuttle rate.** The callback resamples by fractional
+//!   step (linear interpolation), so 2x is an octave up and 0.5x an octave
+//!   down -- exactly the web player's plain `playbackRate` path. There is
+//!   no pitch-preserving stretch in preview.
+//! - **Reverse shuttle is silent.** The ring is a forward stream; a
+//!   negative rate latches the gate off and [`AudioPreviewHandle::status_text`]
+//!   reports `Audio: reverse shuttle silent` instead of playing garbage.
+//! - **Default output device only.** No device selection/enumeration in
+//!   P0 (design section 8 defers that); the default device is re-probed
+//!   on each stream build and on the next play after a device loss.
+//! - **Audio failure never affects video.** Every failure is a typed
+//!   [`AudioPreviewError`] return or a [`PreviewAudioEvent`]; the worst
+//!   case is labelled silence (the pre-existing behaviour).
+//! - **P0 is single-source.** [`AudioPreviewHandle::load_source`] decodes
+//!   one source file whole to a temp WAV (48 kHz stereo `pcm_s16le` via
+//!   `editor_core::decode_args::build_audio_wav_args`), so the WAV is in
+//!   *source* time: the caller translates timeline playhead to source
+//!   time (clip in-point/offset/speed) before `seek`. P1 (programme
+//!   mixdown) removes that translation.
+//!
+//! Thread topology (mirroring the voiceover capture pattern --
+//! `cpal::Stream` is `!Send + !Sync`, so it lives on one thread):
+//!
+//! ```text
+//! UI thread                engine thread              reader thread (per load)
+//! AudioPreviewHandle --Cmd--> owns cpal::Stream  --spawns--> hound::WavReader
+//!   shared atomics  <--Arc--   builds stream on first
+//!   drain_events()             load, serves commands
+//!                              ring: Arc<RingShared> <-- gen-tagged blocks
+//!                              callback (cpal thread): pull+interp+gain
+//! ```
+//!
+//! The callback does no I/O: it locks the ring briefly, renders the
+//! block by fractional-step interpolation, multiplies the live volume,
+//! converts to the device sample type, and advances the position
+//! atomics. Pause is a **software gate** (the callback writes silence
+//! and does not advance); the stream itself is `pause()`d best-effort
+//! only on stop/unload/shutdown. Rate and volume bypass the command
+//! channel as atomic stores so they change glitch-free mid-block.
+//! `seek`/`stop` carry a reply so the caller's `position_sec()` is
+//! already authoritative when they return; `play` replies with the
+//! typed result. `load_source`/`load_wav` are fire-and-forget: the
+//! outcome arrives as a [`PreviewAudioEvent`] (`Loaded` /
+//! `EngineError` / `StreamError`), and commands queued after them on
+//! the engine channel still run in order -- so `play()` right after
+//! `load_wav` works, while `seek()` delegates to the already-loaded
+//! duration, so call it after the `Loaded` event.
+//!
+//! The engine thread spawns lazily on first use (voiceover pattern),
+//! which is why [`AudioPreviewHandle::new`] is infallible;
+//! [`AudioPreviewHandle::try_new`] eagerly spawns it and returns the
+//! `Spawn` error instead. All three worker threads wrap their mains in
+//! `catch_unwind` and are spawned via `thread::Builder` (named) so a
+//! panic or spawn refusal degrades to an event, never a process abort.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::voiceover::{f32_to_i16_pcm, normalize_f32_sample};
+
+/// Sample rate every decoded preview temp targets (design section 5).
+pub const PREVIEW_SAMPLE_RATE_HZ: u32 = 48_000;
+/// Channel count every decoded preview temp targets.
+pub const PREVIEW_CHANNELS: u16 = 2;
+/// Ring length in seconds at the WAV sample rate (design section 4.2).
+pub const PREVIEW_RING_DURATION_SEC: f64 = 2.0;
+/// Ring capacity at [`PREVIEW_SAMPLE_RATE_HZ`]: 96,000 frames = 2 s.
+pub const RING_CAPACITY_FRAMES: usize = 96_000;
+/// Seek/jump tolerance in seconds, mirroring the pump seek detector cap.
+pub const SEEK_CLOCK_TOLERANCE_SEC: f64 = 0.25;
+/// Fastest forward preview rate (mirrors `transport::MAX_SHUTTLE_RATE`
+/// without coupling this module to the transport clamp).
+pub const MAX_PREVIEW_RATE: f64 = 4.0;
+
+/// Frames the reader thread pushes per block (reader-side pacing unit;
+/// the ring refuses pushes beyond its capacity, never overwrites).
+const READER_BLOCK_FRAMES: usize = 1_024;
+
+/// Lock a mutex, recovering the inner value if a previous holder
+/// panicked (poison must never panic the audio paths; voiceover idiom).
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Clamp `sec` into `[0.0, duration]` (upper bound only when
+/// `duration` is finite and > 0, i.e. known). NaN / -inf become `0.0`;
+/// +inf becomes the duration (or `0.0` when unknown).
+pub fn clamp_position_sec(sec: f64, duration_sec: f64) -> f64 {
+    let duration = if duration_sec.is_finite() && duration_sec > 0.0 {
+        duration_sec
+    } else {
+        0.0
+    };
+    let clamped = if sec.is_nan() || sec == f64::NEG_INFINITY {
+        0.0
+    } else if sec == f64::INFINITY {
+        duration
+    } else {
+        sec.max(0.0)
+    };
+    if duration > 0.0 {
+        clamped.min(duration)
+    } else {
+        clamped
+    }
+}
+
+/// Sanitize a preview shuttle rate (design section 4.6): non-finite,
+/// zero, and negative (reverse shuttle) all gate audio off (`0.0`,
+/// the paused special case); positive rates clamp to
+/// [`MAX_PREVIEW_RATE`]. A NaN rate must never reach the callback step.
+pub fn clamp_rate_preview(rate: f64) -> f64 {
+    if !rate.is_finite() || rate <= 0.0 {
+        0.0
+    } else {
+        rate.min(MAX_PREVIEW_RATE)
+    }
+}
+
+/// Design-sketch name for [`clamp_rate_preview`]; identical semantics.
+pub fn sanitize_rate(rate: f64) -> f64 {
+    clamp_rate_preview(rate)
+}
+
+/// Sanitize a live master/preview gain (design section 4.7, fail-silent
+/// table): finite clamps to `0.0..=4.0`, NaN and negative become `0.0`,
+/// +inf becomes `4.0`. Deliberately not the mixer fader's
+/// non-finite-to-unity rule: a NaN gain must never reach samples.
+pub fn sanitize_volume(linear: f32) -> f32 {
+    if linear.is_nan() {
+        0.0
+    } else if linear == f32::INFINITY {
+        4.0
+    } else {
+        linear.clamp(0.0, 4.0)
+    }
+}
+
+/// Ring capacity in frames for a WAV at `sample_rate`: exactly
+/// [`PREVIEW_RING_DURATION_SEC`] (2 s) of frames. A zero rate sanitizes
+/// to the preview target rate, so `ring_capacity_frames(0)` is
+/// [`RING_CAPACITY_FRAMES`].
+pub fn ring_capacity_frames(sample_rate: u32) -> usize {
+    let rate = if sample_rate == 0 {
+        PREVIEW_SAMPLE_RATE_HZ
+    } else {
+        sample_rate
+    };
+    (rate as usize).saturating_mul(2)
+}
+
+/// Absolute WAV frame for a seek to `sec`: seconds sanitized (negative /
+/// NaN -> 0, +inf -> end), converted with rounding, clamped into
+/// `0..=total_frames`. A zero sample rate yields frame 0.
+pub fn seek_target_frame(sec: f64, sample_rate: u32, total_frames: u64) -> u64 {
+    if sample_rate == 0 || total_frames == 0 {
+        return 0;
+    }
+    let t = if sec.is_nan() || sec == f64::NEG_INFINITY {
+        0.0
+    } else if sec == f64::INFINITY {
+        total_frames as f64
+    } else {
+        sec.max(0.0)
+    };
+    let frame = (t * sample_rate as f64).round();
+    (frame as u64).min(total_frames)
+}
+
+/// Source frames advanced per output frame (design section 4.6):
+/// `sanitized_rate * wav_rate / device_rate`. This one formula both
+/// applies the shuttle rate (pitch follows it) and rate-converts the
+/// WAV to the device rate. Gated rates (zero/negative/non-finite) and
+/// zero rates yield `0.0` (silence).
+pub fn output_step(rate: f64, wav_rate: u32, device_rate: u32) -> f64 {
+    let rate = clamp_rate_preview(rate);
+    if rate == 0.0 || wav_rate == 0 || device_rate == 0 {
+        0.0
+    } else {
+        rate * (wav_rate as f64 / device_rate as f64)
+    }
+}
+
+/// Advance a position (seconds) by `frames_consumed` output frames at
+/// the sanitized `rate`, clamped into `0..=duration` when the duration
+/// is known (finite, > 0). The nominal-rate transport helper: it has
+/// no sample-rate parameters, so it assumes both sides run at
+/// [`PREVIEW_SAMPLE_RATE_HZ`] -- the callback itself uses the exact
+/// fractional frame position via [`output_step`]. Gated rates and a
+/// zero frame count return the sanitized position unchanged.
+pub fn advance_position(
+    pos_sec: f64,
+    frames_consumed: u64,
+    rate: f64,
+    duration_sec: f64,
+) -> f64 {
+    let pos = clamp_position_sec(pos_sec, duration_sec);
+    let rate = clamp_rate_preview(rate);
+    if rate == 0.0 || frames_consumed == 0 {
+        return pos;
+    }
+    let delta = frames_consumed as f64 * rate / PREVIEW_SAMPLE_RATE_HZ as f64;
+    clamp_position_sec(pos + delta, duration_sec)
+}
+
+/// Linearly interpolate an interleaved stereo chunk at fractional
+/// frame `pos_frames`. The position clamps into the chunk (past the
+/// last frame returns the last frame; negative returns the first);
+/// an empty chunk or a non-finite position returns silence. A trailing
+/// unpaired sample (odd slice length) is ignored.
+pub fn interpolate_at(interleaved_stereo: &[f32], pos_frames: f64) -> (f32, f32) {
+    let frames = interleaved_stereo.len() / 2;
+    if frames == 0 || !pos_frames.is_finite() {
+        return (0.0, 0.0);
+    }
+    let pos = pos_frames.clamp(0.0, (frames - 1) as f64);
+    let base = pos.floor() as usize;
+    let frac = (pos - base as f64) as f32;
+    let next = (base + 1).min(frames - 1);
+    let a = (interleaved_stereo[base * 2], interleaved_stereo[base * 2 + 1]);
+    let b = (interleaved_stereo[next * 2], interleaved_stereo[next * 2 + 1]);
+    (
+        a.0 + (b.0 - a.0) * frac,
+        a.1 + (b.1 - a.1) * frac,
+    )
+}
+
+/// Map one rendered stereo frame onto one device channel: mono devices
+/// get the `(L + R) / 2` downmix, stereo devices get L/R, extra
+/// channels duplicate L (only the first two are specified by design),
+/// and a zero channel count is silence.
+pub fn map_stereo_to_channel(frame: (f32, f32), channels: u16, channel_index: u16) -> f32 {
+    let (left, right) = frame;
+    if channels == 0 {
+        0.0
+    } else if channels == 1 {
+        (left + right) * 0.5
+    } else {
+        match channel_index {
+            0 => left,
+            1 => right,
+            _ => left,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed errors + events
+// ---------------------------------------------------------------------------
+
+fn error_message<'a>(message: &'a str, fallback: &'a str) -> &'a str {
+    if message.trim().is_empty() {
+        fallback
+    } else {
+        message
+    }
+}
+
+/// Typed preview-audio failure (design section 5). `play` returns these
+/// directly; load/decode/device failures also travel as
+/// [`PreviewAudioEvent`]s because they happen on worker threads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioPreviewError {
+    /// No output device exists right now (not latched: the next play
+    /// retries the probe).
+    NoDevice(String),
+    /// The device has no usable output configuration.
+    UnsupportedConfig(String),
+    /// The device went away mid-session and a rebuild failed.
+    DeviceUnavailable(String),
+    /// Empty path / bad WAV spec / no frames / no source loaded.
+    InvalidSource(String),
+    /// ffmpeg temp decode failed (message carries the stderr tail).
+    Decode(String),
+    /// cpal stream build/play failure (first error).
+    Stream(String),
+    /// A worker/engine thread could not be spawned.
+    Spawn(String),
+}
+
+impl AudioPreviewError {
+    /// Stable machine code for logging/UI branching.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoDevice(_) => "no-device",
+            Self::UnsupportedConfig(_) => "unsupported-config",
+            Self::DeviceUnavailable(_) => "device-unavailable",
+            Self::InvalidSource(_) => "invalid-source",
+            Self::Decode(_) => "decode",
+            Self::Stream(_) => "stream",
+            Self::Spawn(_) => "spawn",
+        }
+    }
+}
+
+impl fmt::Display for AudioPreviewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoDevice(message) => {
+                write!(f, "{}", error_message(message, "no output device"))
+            }
+            Self::UnsupportedConfig(message) => write!(
+                f,
+                "{}",
+                error_message(message, "unsupported audio output configuration")
+            ),
+            Self::DeviceUnavailable(message) => write!(
+                f,
+                "{}",
+                error_message(message, "audio output device unavailable")
+            ),
+            Self::InvalidSource(message) => write!(
+                f,
+                "{}",
+                error_message(message, "invalid preview audio source")
+            ),
+            Self::Decode(message) => {
+                write!(f, "{}", error_message(message, "preview audio decode failed"))
+            }
+            Self::Stream(message) => {
+                write!(f, "{}", error_message(message, "preview audio stream failed"))
+            }
+            Self::Spawn(message) => write!(
+                f,
+                "{}",
+                error_message(message, "failed to start preview audio thread")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AudioPreviewError {}
+
+/// Events drained from [`AudioPreviewHandle::drain_events`].
+///
+/// Deviation from the design sketch (which listed
+/// `Started/Paused/Ended/Underrun/DeviceLost/Failed`): the task spec
+/// for this module pins this four-variant surface -- `Ended` maps to
+/// `Finished`, `DeviceLost` maps to `StreamError`, `Failed` maps to
+/// `EngineError`/`StreamError`, starts/pauses are observable via
+/// `is_playing()`, and underruns are counted
+/// ([`AudioPreviewHandle::underrun_count`]) rather than spammed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewAudioEvent {
+    /// A source validated and started streaming (frames = WAV frames,
+    /// `duration_sec` = frames / sample_rate).
+    Loaded { frames: u64, duration_sec: f64 },
+    /// Load/decode/engine failure (before any cpal work for loads).
+    EngineError(String),
+    /// cpal device/stream failure (no device, build/play error, or a
+    /// mid-playback stream error -- the device was lost).
+    StreamError(String),
+    /// Playback reached the end of the source (once per seek
+    /// generation); silence thereafter until a seek or new play.
+    Finished,
+}
+
+/// Alias under the design-sketch noun order.
+pub type AudioPreviewEvent = PreviewAudioEvent;
+
+// ---------------------------------------------------------------------------
+// Source validation + decode-to-temp-WAV (design sections 4.1 / 5)
+// ---------------------------------------------------------------------------
+
+/// A validated, ready-to-stream WAV (design section 5). For
+/// [`AudioPreviewHandle::load`] the path is an owned temp the handle
+/// deletes on unload/replace/shutdown; for `load_wav` the caller's
+/// file is never deleted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewAudioSource {
+    /// The WAV file to stream.
+    pub wav_path: PathBuf,
+    /// WAV sample rate in Hz (48,000 for decoded temps; any positive
+    /// rate is accepted and converted by [`output_step`]).
+    pub sample_rate: u32,
+    /// WAV channel count.
+    pub channels: u16,
+    /// Total frames (`duration()` from hound).
+    pub total_frames: u64,
+    /// `total_frames / sample_rate`.
+    pub duration_sec: f64,
+}
+
+impl PreviewAudioSource {
+    /// Open + validate a WAV at `path` (16-bit int PCM or 32-bit float,
+    /// non-zero channels/rate, at least one frame). `Err(String)` --
+    /// never a panic -- mirroring `waveform::peaks_from_decoded_wav`.
+    pub fn from_wav(path: &Path) -> Result<Self, String> {
+        validate_wav_source(path)
+    }
+}
+
+/// Validation core shared by [`PreviewAudioSource::from_wav`],
+/// [`decode_preview_wav`] and the engine's load path.
+fn validate_wav_source(path: &Path) -> Result<PreviewAudioSource, String> {
+    if path.as_os_str().is_empty() {
+        return Err("preview audio path is empty".to_string());
+    }
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|err| format!("failed to open preview audio {}: {err}", path.display()))?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(format!(
+            "preview audio wav has no channels: {}",
+            path.display()
+        ));
+    }
+    if spec.sample_rate == 0 {
+        return Err(format!(
+            "preview audio wav has a zero sample rate: {}",
+            path.display()
+        ));
+    }
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) | (hound::SampleFormat::Float, 32) => {}
+        (format, bits) => {
+            return Err(format!(
+                "unsupported preview audio wav format (format={format:?} bits_per_sample={bits}): {}",
+                path.display()
+            ));
+        }
+    }
+    let frames = reader.duration() as u64;
+    if frames == 0 {
+        return Err(format!(
+            "preview audio wav has no frames: {}",
+            path.display()
+        ));
+    }
+    Ok(PreviewAudioSource {
+        duration_sec: frames as f64 / spec.sample_rate as f64,
+        wav_path: path.to_path_buf(),
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        total_frames: frames,
+    })
+}
+
+static PREVIEW_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique temp WAV path for one preview decode:
+/// `openreel-preview-audio-<pid>-<counter>.wav` under
+/// `std::env::temp_dir()` (design section 4.1). Two calls always
+/// differ within a process.
+pub fn preview_temp_wav_path() -> PathBuf {
+    let counter = PREVIEW_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "openreel-preview-audio-{}-{counter}.wav",
+        std::process::id()
+    ))
+}
+
+/// ffmpeg argv decoding `input` to the stereo 48 kHz 16-bit PCM WAV at
+/// `output`, delegating to
+/// `editor_core::decode_args::build_audio_wav_args` with `(2, 48000)`:
+/// `-hide_banner -protocol_whitelist file -i <in> -vn -ac 2 -ar 48000
+/// -c:a pcm_s16le -f wav <out>`. Paths convert via `to_string_lossy`
+/// for that builder's `&str` parameters (the `(2, 48000)` constants
+/// always pass its validation, so the fallback is unreachable-but-safe
+/// and keeps non-UTF-8 paths verbatim if it ever fires).
+pub fn build_preview_decode_args(input: &Path, output: &Path) -> Vec<OsString> {
+    match editor_core::decode_args::build_audio_wav_args(
+        &input.to_string_lossy(),
+        &output.to_string_lossy(),
+        PREVIEW_CHANNELS as u32,
+        PREVIEW_SAMPLE_RATE_HZ,
+    ) {
+        Ok(args) => args.into_iter().map(OsString::from).collect(),
+        Err(_) => vec![
+            OsString::from("-hide_banner"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from("file"),
+            OsString::from("-i"),
+            input.as_os_str().to_os_string(),
+            OsString::from("-vn"),
+            OsString::from("-ac"),
+            OsString::from("2"),
+            OsString::from("-ar"),
+            OsString::from("48000"),
+            OsString::from("-c:a"),
+            OsString::from("pcm_s16le"),
+            OsString::from("-f"),
+            OsString::from("wav"),
+            output.as_os_str().to_os_string(),
+        ],
+    }
+}
+
+/// Blocking decode runner (worker threads only): exists-checks
+/// `ffmpeg`, runs [`build_preview_decode_args`] via `Command::output`
+/// (stdin null, no window on Windows), requires a non-empty validated
+/// WAV at `output`, and surfaces the stderr tail on failure. On
+/// success the temp at `output` is the caller's to own and delete
+/// (the load-source worker deletes it on every failure path).
+pub fn decode_preview_wav(
+    ffmpeg: &Path,
+    input: &Path,
+    output: &Path,
+) -> Result<PreviewAudioSource, String> {
+    if ffmpeg.as_os_str().is_empty() {
+        return Err("ffmpeg path is empty".to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    if input.as_os_str().is_empty() {
+        return Err("preview audio input path is empty".to_string());
+    }
+    if output.as_os_str().is_empty() {
+        return Err("preview audio output path is empty".to_string());
+    }
+    let argv = build_preview_decode_args(input, output);
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(argv.iter().map(|arg| arg.as_os_str()))
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: a console-less GUI process must not flash
+        // a terminal (waveform/playback spawn convention).
+        command.creation_flags(0x0800_0000);
+    }
+    let spawned = command
+        .output()
+        .map_err(|err| format!("failed to run ffmpeg at {}: {err}", ffmpeg.display()))?;
+    if !spawned.status.success() {
+        let tail = editor_core::ffmpeg::stderr_tail(
+            &String::from_utf8_lossy(&spawned.stderr),
+            500,
+        );
+        return Err(if tail.is_empty() {
+            format!("ffmpeg preview decode failed with {}", spawned.status)
+        } else {
+            format!(
+                "ffmpeg preview decode failed with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    validate_wav_source(output).map_err(|err| {
+        format!(
+            "ffmpeg preview decode produced an unreadable wav {}: {err}",
+            output.display()
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Ring buffer (design section 4.2): absolute-frame addressing, generation
+// discipline, cyclic storage. The callback holds a fractional position;
+// lookups are valid only inside [start_frame, start_frame + len).
+// ---------------------------------------------------------------------------
+
+/// Bounded interleaved-f32-stereo ring with absolute-frame addressing.
+///
+/// Pushes beyond capacity are refused (counted by the caller via the
+/// return value, never overwritten) so the reader thread paces itself.
+/// Every seek/load flushes with a new generation; blocks pushed under
+/// a stale generation are dropped by [`Self::push`]. Lookups outside
+/// the buffered window return silence; fractional reads interpolate
+/// linearly between `floor(pos)` and the next frame (silence past the
+/// last buffered frame, so the tail fades out over one frame).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingBuffer {
+    samples: Vec<f32>,
+    capacity_frames: usize,
+    start_frame: u64,
+    buffered_frames: usize,
+    generation: u64,
+    eof: bool,
+}
+
+impl Default for RingBuffer {
+    fn default() -> Self {
+        Self::new(RING_CAPACITY_FRAMES)
+    }
+}
+
+impl RingBuffer {
+    /// Ring of `capacity_frames` stereo frames. A zero capacity
+    /// sanitizes to 1 so modulo addressing can never panic.
+    pub fn new(capacity_frames: usize) -> Self {
+        let capacity_frames = capacity_frames.max(1);
+        Self {
+            samples: vec![0.0; capacity_frames.saturating_mul(2)],
+            capacity_frames,
+            start_frame: 0,
+            buffered_frames: 0,
+            generation: 0,
+            eof: false,
+        }
+    }
+
+    /// Maximum frames the ring can hold.
+    pub fn capacity_frames(&self) -> usize {
+        self.capacity_frames
+    }
+
+    /// Absolute frame of the first buffered frame.
+    pub fn start_frame(&self) -> u64 {
+        self.start_frame
+    }
+
+    /// Frames currently buffered inside the window.
+    pub fn len_frames(&self) -> usize {
+        self.buffered_frames
+    }
+
+    /// Design-sketch alias for [`Self::len_frames`].
+    pub fn available_frames(&self) -> usize {
+        self.buffered_frames
+    }
+
+    /// Generation of the current window; pushes must match it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the reader reported end-of-file for this generation.
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Append interleaved stereo frames under `generation`; returns
+    /// the number of frames accepted (0 for a stale generation, less
+    /// than offered when the ring fills). A trailing unpaired sample
+    /// in `interleaved` is ignored.
+    pub fn push(&mut self, interleaved: &[f32], generation: u64) -> usize {
+        if generation != self.generation {
+            return 0;
+        }
+        let incoming = interleaved.len() / 2;
+        let space = self.capacity_frames - self.buffered_frames.min(self.capacity_frames);
+        let accepted = incoming.min(space);
+        for index in 0..accepted {
+            let absolute = self
+                .start_frame
+                .saturating_add(self.buffered_frames as u64)
+                .saturating_add(index as u64);
+            let slot = (absolute % self.capacity_frames as u64) as usize;
+            self.samples[slot * 2] = interleaved[index * 2];
+            self.samples[slot * 2 + 1] = interleaved[index * 2 + 1];
+        }
+        self.buffered_frames += accepted;
+        accepted
+    }
+
+    /// Drop every buffered frame and re-window at `at_frame` under
+    /// `generation` (also clears EOF). This is the seek primitive.
+    pub fn flush(&mut self, at_frame: u64, generation: u64) {
+        self.start_frame = at_frame;
+        self.buffered_frames = 0;
+        self.generation = generation;
+        self.eof = false;
+    }
+
+    /// Mark end-of-file for `generation` (ignored when stale).
+    /// Lookups past the last frame keep returning silence.
+    pub fn set_eof(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.eof = true;
+        }
+    }
+
+    /// Drop all frames before absolute `frame` (the callback's
+    /// consumption watermark; frees capacity for the reader).
+    pub fn prune_before(&mut self, frame: u64) {
+        if frame <= self.start_frame {
+            return;
+        }
+        let drop_frames = (frame - self.start_frame).min(self.buffered_frames as u64) as usize;
+        self.start_frame += drop_frames as u64;
+        self.buffered_frames -= drop_frames;
+    }
+
+    /// Frame at an absolute index, or silence outside the window.
+    pub fn frame_at(&self, absolute_frame: u64) -> (f32, f32) {
+        if absolute_frame < self.start_frame {
+            return (0.0, 0.0);
+        }
+        let offset = absolute_frame - self.start_frame;
+        if offset >= self.buffered_frames as u64 {
+            return (0.0, 0.0);
+        }
+        let slot = (absolute_frame % self.capacity_frames as u64) as usize;
+        (self.samples[slot * 2], self.samples[slot * 2 + 1])
+    }
+
+    /// Linear interpolation at fractional absolute `pos_frames`
+    /// between `floor(pos)` and `floor(pos) + 1`. Non-finite or
+    /// negative positions are silence.
+    pub fn sample_at(&self, pos_frames: f64) -> (f32, f32) {
+        if !pos_frames.is_finite() || pos_frames < 0.0 {
+            return (0.0, 0.0);
+        }
+        let base_f = pos_frames.floor();
+        let frac = (pos_frames - base_f) as f32;
+        let base = base_f as u64;
+        let a = self.frame_at(base);
+        if frac == 0.0 {
+            return a;
+        }
+        let b = self.frame_at(base.saturating_add(1));
+        (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport diff (design sections 4.3 / 5): the audio twin of the pump
+// seek detector. Pure snapshot -> command mapping for the integrator.
+// ---------------------------------------------------------------------------
+
+/// One frame's canonical-transport snapshot for the audio diff.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TransportSnapshot {
+    pub playing: bool,
+    pub rate: f64,
+    pub playhead_sec: f64,
+    pub loop_enabled: bool,
+}
+
+/// Audio command derived from a transport transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AudioCommand {
+    /// Paused -> playing: seek to this position and start together.
+    PlayAt(f64),
+    /// Playing -> paused (incl. rate 0 and reverse shuttle).
+    Pause,
+    /// Jump beyond tolerance (seek/step/loop wrap): preserve the
+    /// playing gate, reposition silently, refill the ring.
+    Seek(f64),
+    /// Rate changed while playing (atomic, no thread hop needed in
+    /// the handle; the command exists for diff completeness).
+    SetRate(f64),
+    /// Sub-tolerance motion: nothing to do.
+    None,
+}
+
+fn snapshot_is_audibly_playing(snapshot: &TransportSnapshot) -> bool {
+    snapshot.playing && clamp_rate_preview(snapshot.rate) > 0.0
+}
+
+/// Pure transport diff (design section 4.3 table):
+///
+/// - reverse rate (`rate < 0`, finite) while playing -> [`AudioCommand::Pause`]
+///   (reverse preview is silent-and-labelled, never garbage);
+/// - playing -> not playing -> `Pause`;
+/// - not playing -> playing -> `PlayAt(playhead)`;
+/// - both playing and the playhead jumped by more than
+///   [`SEEK_CLOCK_TOLERANCE_SEC`] (seek/step, and loop wraps fall out
+///   of the same backward-jump detector) -> `Seek(playhead)`;
+/// - both playing, no jump, sanitized rate changed -> `SetRate`;
+/// - paused-to-paused jumps beyond tolerance -> `Seek`;
+/// - everything else -> `None`.
+///
+/// Positions clamp into `0..=duration_sec` when the duration is known.
+pub fn transport_command_for(
+    prev: &TransportSnapshot,
+    cur: &TransportSnapshot,
+    duration_sec: f64,
+) -> AudioCommand {
+    let prev_playing = snapshot_is_audibly_playing(prev);
+    let cur_playing = snapshot_is_audibly_playing(cur);
+    let cur_pos = clamp_position_sec(cur.playhead_sec, duration_sec);
+    let prev_pos = clamp_position_sec(prev.playhead_sec, duration_sec);
+
+    if cur.playing && cur.rate.is_finite() && cur.rate < 0.0 {
+        return AudioCommand::Pause;
+    }
+    if !cur_playing {
+        if prev_playing {
+            return AudioCommand::Pause;
+        }
+        if (cur_pos - prev_pos).abs() > SEEK_CLOCK_TOLERANCE_SEC {
+            return AudioCommand::Seek(cur_pos);
+        }
+        return AudioCommand::None;
+    }
+    if !prev_playing {
+        return AudioCommand::PlayAt(cur_pos);
+    }
+    if (cur_pos - prev_pos).abs() > SEEK_CLOCK_TOLERANCE_SEC {
+        return AudioCommand::Seek(cur_pos);
+    }
+    let prev_rate = clamp_rate_preview(prev.rate);
+    let cur_rate = clamp_rate_preview(cur.rate);
+    if cur_rate != prev_rate {
+        return AudioCommand::SetRate(cur_rate);
+    }
+    AudioCommand::None
+}
+
+// ---------------------------------------------------------------------------
+// Status text (design section 6 status row + task format)
+// ---------------------------------------------------------------------------
+
+/// One-line preview-audio status for the status row.
+///
+/// - a latched error wins: `Audio unavailable: {error}`;
+/// - reverse shuttle: `Audio: reverse shuttle silent`;
+/// - no source: `Audio: no source loaded`;
+/// - otherwise the task format `Audio: {pos:.1}s / {dur:.1}s`, with the
+///   position clamped into the duration.
+pub fn status_text_for(
+    position_sec: f64,
+    duration_sec: f64,
+    playing: bool,
+    reverse: bool,
+    error: Option<&str>,
+) -> String {
+    let _ = playing;
+    if let Some(error) = error {
+        let error = error.trim();
+        if !error.is_empty() {
+            return format!("Audio unavailable: {error}");
+        }
+    }
+    if reverse {
+        return "Audio: reverse shuttle silent".to_string();
+    }
+    let duration = if duration_sec.is_finite() && duration_sec > 0.0 {
+        duration_sec
+    } else {
+        return "Audio: no source loaded".to_string();
+    };
+    let pos = clamp_position_sec(position_sec, duration);
+    format!("Audio: {pos:.1}s / {duration:.1}s")
+}
+
+/// Design-sketch name for [`status_text_for`]; identical semantics.
+pub fn pump_status_text_for(
+    position_sec: f64,
+    duration_sec: f64,
+    playing: bool,
+    reverse: bool,
+    error: Option<&str>,
+) -> String {
+    status_text_for(position_sec, duration_sec, playing, reverse, error)
+}
+
+// ---------------------------------------------------------------------------
+// Shared state (atomics read directly by the realtime callback)
+// ---------------------------------------------------------------------------
+
+struct SharedState {
+    playing: AtomicBool,
+    ended: AtomicBool,
+    loaded: AtomicBool,
+    reverse: AtomicBool,
+    rate_bits: AtomicU32,
+    volume_bits: AtomicU32,
+    position_bits: AtomicU64,
+    wav_rate: AtomicU32,
+    total_frames: AtomicU64,
+    underruns: AtomicU64,
+    last_error: Mutex<Option<String>>,
+    device_name: Mutex<Option<String>>,
+    stream_error_slot: Mutex<Option<String>>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            loaded: AtomicBool::new(false),
+            reverse: AtomicBool::new(false),
+            rate_bits: AtomicU32::new(1.0f32.to_bits()),
+            volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            position_bits: AtomicU64::new(0.0f64.to_bits()),
+            wav_rate: AtomicU32::new(0),
+            total_frames: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            device_name: Mutex::new(None),
+            stream_error_slot: Mutex::new(None),
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        clamp_rate_preview(f32::from_bits(self.rate_bits.load(Ordering::SeqCst)) as f64)
+    }
+
+    fn volume(&self) -> f32 {
+        sanitize_volume(f32::from_bits(self.volume_bits.load(Ordering::SeqCst)))
+    }
+
+    fn position_frames(&self) -> f64 {
+        let value = f64::from_bits(self.position_bits.load(Ordering::SeqCst));
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            0.0
+        }
+    }
+
+    fn set_position_frames(&self, frames: f64) {
+        let value = if frames.is_finite() && frames > 0.0 {
+            frames
+        } else {
+            0.0
+        };
+        self.position_bits
+            .store(value.to_bits(), Ordering::SeqCst);
+    }
+
+    fn duration_sec(&self) -> f64 {
+        let rate = self.wav_rate.load(Ordering::SeqCst);
+        let total = self.total_frames.load(Ordering::SeqCst);
+        if rate == 0 || total == 0 {
+            0.0
+        } else {
+            total as f64 / rate as f64
+        }
+    }
+
+    fn set_last_error(&self, error: Option<String>) {
+        *lock_mutex(&self.last_error) = error;
+    }
+
+    fn last_error(&self) -> Option<String> {
+        lock_mutex(&self.last_error).clone()
+    }
+}
+
+/// Ring + the condvar the reader waits on when the ring is full (the
+/// callback notifies after pruning consumed frames; the reader also
+/// wakes on a 20 ms timeout to drain seek/stop commands).
+struct RingShared {
+    inner: Mutex<RingBuffer>,
+    space_available: Condvar,
+}
+
+impl RingShared {
+    fn new(capacity_frames: usize) -> Self {
+        Self {
+            inner: Mutex::new(RingBuffer::new(capacity_frames)),
+            space_available: Condvar::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sample conversion (mirrors voiceover's per-format callback conversions,
+// reversed: normalized f32 -> device sample type)
+// ---------------------------------------------------------------------------
+
+/// Convert a normalized float sample to a cpal device sample,
+/// saturating exactly like `voiceover::f32_to_i16_pcm` for i16.
+trait PreviewSampleConvert: Copy {
+    fn from_normalized_f32(sample: f32) -> Self;
+}
+
+impl PreviewSampleConvert for f32 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        normalize_f32_sample(sample)
+    }
+}
+
+impl PreviewSampleConvert for f64 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        normalize_f32_sample(sample) as f64
+    }
+}
+
+impl PreviewSampleConvert for i8 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        (normalize_f32_sample(sample) * 127.0).round().clamp(-128.0, 127.0) as i8
+    }
+}
+
+impl PreviewSampleConvert for i16 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        f32_to_i16_pcm(sample)
+    }
+}
+
+impl PreviewSampleConvert for i32 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        (normalize_f32_sample(sample) * 2147483647.0).round() as i32
+    }
+}
+
+impl PreviewSampleConvert for i64 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        (normalize_f32_sample(sample) as f64 * 9223372036854775807.0) as i64
+    }
+}
+
+impl PreviewSampleConvert for u8 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        ((normalize_f32_sample(sample) * 127.0).round() + 128.0).clamp(0.0, 255.0) as u8
+    }
+}
+
+impl PreviewSampleConvert for u16 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        let centered = (normalize_f32_sample(sample) * 32767.0).round() as i32 + 32768;
+        centered.clamp(0, 65535) as u16
+    }
+}
+
+impl PreviewSampleConvert for u32 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        let centered =
+            (normalize_f32_sample(sample) as f64 * 2147483647.0).round() as i64 + 2147483648;
+        centered.clamp(0, 4294967295) as u32
+    }
+}
+
+impl PreviewSampleConvert for u64 {
+    fn from_normalized_f32(sample: f32) -> Self {
+        let centered = normalize_f32_sample(sample) as f64 * 9223372036854775807.0
+            + 9223372036854775808.0;
+        centered.clamp(0.0, 18446744073709551615.0) as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader thread: owns the hound::WavReader, pushes generation-tagged
+// blocks into the ring, repositions on Seek (reopen + discard samples
+// to the target on this thread -- the portable fallback design 4.4
+// sanctions if hound's seek surface is not frame-accurate).
+// ---------------------------------------------------------------------------
+
+/// Commands from the engine thread to the per-load reader thread.
+enum ReaderCmd {
+    Seek { frame: u64, generation: u64 },
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderKind {
+    I16,
+    F32,
+}
+
+trait WavSampleIn: Copy {
+    fn wav_to_f32(self) -> f32;
+}
+
+impl WavSampleIn for i16 {
+    fn wav_to_f32(self) -> f32 {
+        self as f32 / 32768.0
+    }
+}
+
+impl WavSampleIn for f32 {
+    fn wav_to_f32(self) -> f32 {
+        normalize_f32_sample(self)
+    }
+}
+
+/// Open `path` and discard samples up to `target_frame` (sequential
+/// scan on the reader thread; opens are the seek primitive). The
+/// discard polls `stop_requested` so a shutdown mid-discard (a seek
+/// to a late position in a huge file) aborts instead of trapping the
+/// engine's reader join.
+fn open_wav_discarding(
+    path: &Path,
+    target_frame: u64,
+    stop_requested: &AtomicBool,
+) -> Result<(hound::WavReader<std::fs::File>, usize, ReaderKind), String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|err| format!("failed to open preview audio {}: {err}", path.display()))?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(format!(
+            "preview audio wav has no channels: {}",
+            path.display()
+        ));
+    }
+    let kind = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => ReaderKind::I16,
+        (hound::SampleFormat::Float, 32) => ReaderKind::F32,
+        (format, bits) => {
+            return Err(format!(
+                "unsupported preview audio wav format (format={format:?} bits_per_sample={bits}): {}",
+                path.display()
+            ));
+        }
+    };
+    let channels = spec.channels as usize;
+    let to_skip = target_frame.saturating_mul(channels as u64);
+    let aborted = match kind {
+        ReaderKind::I16 => discard_wav_samples_i16(&mut reader, to_skip, stop_requested),
+        ReaderKind::F32 => discard_wav_samples_f32(&mut reader, to_skip, stop_requested),
+    };
+    if aborted {
+        return Err("preview audio reader discard aborted".to_string());
+    }
+    Ok((reader, channels, kind))
+}
+
+// Concrete per-format reader helpers via one macro body (the two
+// supported sample types). Kept concrete rather than generic over a
+// hound trait bound: `samples::<i16>()` / `samples::<f32>()` are the
+// shapes already proven in-tree (waveform/voiceover).
+macro_rules! wav_reader_helpers {
+    ($discard_name:ident, $read_name:ident, $ty:ty) => {
+        /// Skip up to `count` samples; returns true when
+        /// `stop_requested` aborted the scan (every 4096 samples).
+        fn $discard_name(
+            reader: &mut hound::WavReader<std::fs::File>,
+            mut count: u64,
+            stop_requested: &AtomicBool,
+        ) -> bool {
+            let mut iter = reader.samples::<$ty>();
+            let mut since_check: u32 = 0;
+            while count > 0 {
+                match iter.next() {
+                    Some(Ok(_)) => {
+                        count -= 1;
+                        since_check += 1;
+                        if since_check >= 4096 {
+                            since_check = 0;
+                            if stop_requested.load(Ordering::SeqCst) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            false
+        }
+
+        /// Read up to `frames_wanted` complete stereo frames into
+        /// `out` (interleaved, mono duplicated, channels past the
+        /// first two skipped). Returns `(frames_read, ended)`; a
+        /// frame cut short by EOF/error is discarded, reported via
+        /// `ended`.
+        fn $read_name(
+            reader: &mut hound::WavReader<std::fs::File>,
+            channels: usize,
+            frames_wanted: usize,
+            out: &mut Vec<f32>,
+        ) -> (usize, bool) {
+            out.clear();
+            let mut frames = 0usize;
+            let mut ended = false;
+            let mut iter = reader.samples::<$ty>();
+            'frames: while frames < frames_wanted {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                for channel in 0..channels {
+                    match iter.next() {
+                        Some(Ok(sample)) => {
+                            let value = sample.wav_to_f32();
+                            if channel == 0 {
+                                left = value;
+                            } else if channel == 1 {
+                                right = value;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            ended = true;
+                            break 'frames;
+                        }
+                    }
+                }
+                if channels == 1 {
+                    right = left;
+                }
+                out.push(left);
+                out.push(right);
+                frames += 1;
+            }
+            (frames, ended)
+        }
+    };
+}
+
+wav_reader_helpers!(discard_wav_samples_i16, read_stereo_block_i16, i16);
+wav_reader_helpers!(discard_wav_samples_f32, read_stereo_block_f32, f32);
+
+fn run_reader_thread(
+    path: PathBuf,
+    ring: Arc<RingShared>,
+    cmds: mpsc::Receiver<ReaderCmd>,
+    initial_generation: u64,
+    stop_requested: Arc<AtomicBool>,
+) {
+    let mut generation = initial_generation;
+    let mut next_frame: u64 = 0;
+    let mut reader_eof = false;
+    let mut opened = open_wav_discarding(&path, 0, &stop_requested).ok();
+    if opened.is_none() {
+        lock_mutex(&ring.inner).set_eof(generation);
+    }
+    let mut block: Vec<f32> = Vec::with_capacity(READER_BLOCK_FRAMES * 2);
+
+    'outer: loop {
+        if stop_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        // Drain pending commands; the latest seek wins.
+        let mut seek_request: Option<(u64, u64)> = None;
+        loop {
+            match cmds.try_recv() {
+                Ok(ReaderCmd::Seek {
+                    frame,
+                    generation: gen,
+                }) => seek_request = Some((frame, gen)),
+                Ok(ReaderCmd::Stop) => return,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        if let Some((frame, gen)) = seek_request {
+            generation = gen;
+            next_frame = frame;
+            reader_eof = false;
+            opened = open_wav_discarding(&path, frame, &stop_requested).ok();
+            if opened.is_none() {
+                lock_mutex(&ring.inner).set_eof(gen);
+            }
+            continue 'outer;
+        }
+        if opened.is_none() || reader_eof {
+            std::thread::sleep(Duration::from_millis(10));
+            continue 'outer;
+        }
+
+        // Wait (condvar, 20 ms timeout) until a full block fits.
+        // Space only grows via the callback pruning consumed frames,
+        // which notifies. Exactly one wait per pass, then yield to
+        // the loop top to drain seek/stop commands -- waiting in a
+        // longer inner loop would trap a full-ring reader (paused
+        // playback fills the ring in ~2 s) past its Stop command and
+        // hang the engine's reader join on unload/shutdown.
+        let ready = {
+            let mut guard = lock_mutex(&ring.inner);
+            let mut ready = false;
+            loop {
+                if guard.generation() != generation {
+                    break;
+                }
+                let space = guard
+                    .capacity_frames()
+                    .saturating_sub(guard.available_frames());
+                if space >= READER_BLOCK_FRAMES {
+                    ready = true;
+                    break;
+                }
+                let waited = match ring
+                    .space_available
+                    .wait_timeout(guard, Duration::from_millis(20))
+                {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+                guard = waited;
+                if guard.generation() != generation {
+                    break;
+                }
+                let space = guard
+                    .capacity_frames()
+                    .saturating_sub(guard.available_frames());
+                if space >= READER_BLOCK_FRAMES {
+                    ready = true;
+                }
+                break;
+            }
+            ready
+        };
+        if !ready {
+            std::thread::sleep(Duration::from_millis(2));
+            continue 'outer;
+        }
+
+        let (frames_read, ended) = match opened.as_mut() {
+            Some((reader, channels, kind)) => match kind {
+                ReaderKind::I16 => {
+                    read_stereo_block_i16(reader, *channels, READER_BLOCK_FRAMES, &mut block)
+                }
+                ReaderKind::F32 => {
+                    read_stereo_block_f32(reader, *channels, READER_BLOCK_FRAMES, &mut block)
+                }
+            },
+            None => continue 'outer,
+        };
+
+        if frames_read == 0 {
+            lock_mutex(&ring.inner).set_eof(generation);
+            reader_eof = true;
+            continue 'outer;
+        }
+
+        {
+            let mut guard = lock_mutex(&ring.inner);
+            if guard.generation() == generation {
+                let accepted = guard.push(&block, generation);
+                if accepted < frames_read {
+                    // Unreachable behind the space pre-check (only the
+                    // reader pushes, the callback only frees space);
+                    // resync the window past the dropped tail rather
+                    // than misaligning every later frame.
+                    guard.flush(
+                        next_frame.saturating_add(frames_read as u64),
+                        generation,
+                    );
+                }
+            }
+            // Stale-generation blocks (a seek landed mid-read) are
+            // discarded; the loop top applies the seek.
+        }
+        next_frame = next_frame.saturating_add(frames_read as u64);
+        if ended {
+            lock_mutex(&ring.inner).set_eof(generation);
+            reader_eof = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cpal output stream (engine thread owns it; callback renders)
+// ---------------------------------------------------------------------------
+
+/// Commands for the engine thread (the only thread allowed to touch
+/// the `!Send` cpal stream). `play`/`seek`/`stop`/`shutdown` carry
+/// one-shot replies (voiceover pattern); rate/volume travel as
+/// atomic stores and `SetRate` only re-asserts the pause gate.
+enum Cmd {
+    Load { wav_path: PathBuf, owned_temp: bool },
+    LoadDecoded { source: PreviewAudioSource },
+    DecodeAndLoad { ffmpeg: PathBuf, source: PathBuf },
+    DecodeFailed { message: String },
+    Play { reply: mpsc::Sender<Result<(), AudioPreviewError>> },
+    Pause,
+    Seek { frame: u64, reply: mpsc::Sender<()> },
+    SetRate,
+    Stop { reply: mpsc::Sender<()> },
+    Unload,
+    Shutdown { reply: mpsc::Sender<()> },
+}
+
+fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Render one device block. The realtime contract: lock the ring,
+/// interpolate, multiply the live volume, convert, advance the
+/// position atomics -- no allocation, no I/O, no channel sends.
+/// Paused / gated / ended renders silence without touching position.
+fn render_output_block<T>(
+    data: &mut [T],
+    ring: &RingShared,
+    shared: &SharedState,
+    channels: u16,
+    device_rate: u32,
+) where
+    T: PreviewSampleConvert,
+{
+    let silence = T::from_normalized_f32(0.0);
+    let fill_silence = |data: &mut [T]| {
+        for sample in data.iter_mut() {
+            *sample = silence;
+        }
+    };
+
+    if !shared.playing.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst) {
+        fill_silence(data);
+        return;
+    }
+    let rate = shared.rate();
+    let wav_rate = shared.wav_rate.load(Ordering::SeqCst);
+    let step = output_step(rate, wav_rate, device_rate);
+    if step == 0.0 {
+        fill_silence(data);
+        return;
+    }
+    let volume = shared.volume();
+    let total = shared.total_frames.load(Ordering::SeqCst);
+    let channel_count = if channels == 0 { 1usize } else { channels as usize };
+    let frame_count = data.len() / channel_count;
+    let mut underrun = false;
+
+    {
+        let mut guard = lock_mutex(&ring.inner);
+        let mut pos = shared.position_frames();
+        if total > 0 && pos >= total as f64 {
+            shared.set_position_frames(total as f64);
+            shared.ended.store(true, Ordering::SeqCst);
+            fill_silence(data);
+            return;
+        }
+        let ring_end = guard
+            .start_frame()
+            .saturating_add(guard.available_frames() as u64);
+        let eof = guard.is_eof();
+        for frame in 0..frame_count {
+            if total > 0 && pos >= total as f64 {
+                shared.ended.store(true, Ordering::SeqCst);
+                for sample in data[frame * channel_count..].iter_mut() {
+                    *sample = silence;
+                }
+                break;
+            }
+            if !eof && (pos as u64) >= ring_end {
+                underrun = true;
+            }
+            let (left, right) = guard.sample_at(pos);
+            let frame_stereo = (left * volume, right * volume);
+            for channel in 0..channel_count {
+                let index = frame * channel_count + channel;
+                data[index] = T::from_normalized_f32(map_stereo_to_channel(
+                    frame_stereo,
+                    channels,
+                    channel as u16,
+                ));
+            }
+            pos += step;
+        }
+        // Trailing partial-channel samples (data len not a multiple
+        // of the channel count) stay silent.
+        for sample in data[frame_count * channel_count..].iter_mut() {
+            *sample = silence;
+        }
+        if total > 0 && pos > total as f64 {
+            pos = total as f64;
+            shared.ended.store(true, Ordering::SeqCst);
+        }
+        shared.set_position_frames(pos);
+        guard.prune_before(pos.floor() as u64);
+    }
+    ring.space_available.notify_all();
+    if underrun {
+        shared.underruns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Build one typed output stream. The data callback renders from the
+/// ring (see [`render_output_block`]); the error callback keeps the
+/// first stream error in the shared slot for the engine to poll.
+fn build_typed_output_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    ring: Arc<RingShared>,
+    shared: Arc<SharedState>,
+) -> Result<cpal::Stream, AudioPreviewError>
+where
+    T: PreviewSampleConvert + cpal::SizedSample,
+{
+    let channels = config.channels;
+    let device_rate = config.sample_rate.0;
+    let ring_cb = ring.clone();
+    let shared_cb = shared.clone();
+    let stream_error_slot = shared.stream_error_slot.clone();
+    let stream = device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+                render_output_block::<T>(data, &ring_cb, &shared_cb, channels, device_rate);
+            },
+            move |error: cpal::StreamError| {
+                let mut slot = lock_mutex(&stream_error_slot);
+                if slot.is_none() {
+                    *slot = Some(error.to_string());
+                }
+            },
+            None,
+        )
+        .map_err(|error| AudioPreviewError::Stream(error.to_string()))?;
+    Ok(stream)
+}
+
+/// Dispatch on the device's sample format (0.15's enum is
+/// `#[non_exhaustive]`; unknown formats are an honest
+/// `UnsupportedConfig`, never a panic). Mirrors voiceover's
+/// `build_stream_for_format`.
+fn build_stream_for_format(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    ring: Arc<RingShared>,
+    shared: Arc<SharedState>,
+) -> Result<cpal::Stream, AudioPreviewError> {
+    match sample_format {
+        cpal::SampleFormat::F32 => {
+            build_typed_output_stream::<f32>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::F64 => {
+            build_typed_output_stream::<f64>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::I8 => {
+            build_typed_output_stream::<i8>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::I16 => {
+            build_typed_output_stream::<i16>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::I32 => {
+            build_typed_output_stream::<i32>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::I64 => {
+            build_typed_output_stream::<i64>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::U8 => {
+            build_typed_output_stream::<u8>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::U16 => {
+            build_typed_output_stream::<u16>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::U32 => {
+            build_typed_output_stream::<u32>(device, config, ring, shared)
+        }
+        cpal::SampleFormat::U64 => {
+            build_typed_output_stream::<u64>(device, config, ring, shared)
+        }
+        other => Err(AudioPreviewError::UnsupportedConfig(format!(
+            "unsupported audio sample format {other:?}"
+        ))),
+    }
+}
+
+/// Probe the default output device and build (but do not play) an
+/// output stream at its default config -- the voiceover
+/// `build_and_play_input_stream` shape, minus the play (the software
+/// gate owns pause; the stream is played once the session plays).
+/// Runs on the engine thread.
+fn build_preview_output_stream(
+    ring: Arc<RingShared>,
+    shared: Arc<SharedState>,
+) -> Result<cpal::Stream, AudioPreviewError> {
+    if cpal::available_hosts().is_empty() {
+        return Err(AudioPreviewError::NoDevice(
+            "no audio host is available on this platform".to_string(),
+        ));
+    }
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| AudioPreviewError::NoDevice("no output device".to_string()))?;
+    let supported = device
+        .default_output_config()
+        .map_err(|error| AudioPreviewError::UnsupportedConfig(error.to_string()))?;
+    let config = supported.config();
+    if config.sample_rate.0 == 0 || config.channels == 0 {
+        return Err(AudioPreviewError::UnsupportedConfig(format!(
+            "audio device reported an invalid stream config ({} Hz, {} channels)",
+            config.sample_rate.0, config.channels
+        )));
+    }
+    if let Ok(name) = device.name() {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            *lock_mutex(&shared.device_name) = Some(trimmed.to_string());
+        }
+    }
+    build_stream_for_format(&device, &config, supported.sample_format(), ring, shared)
+}
+
+// ---------------------------------------------------------------------------
+// Decode worker (blocking ffmpeg decode off every other thread)
+// ---------------------------------------------------------------------------
+
+fn run_decode_worker(ffmpeg: PathBuf, source: PathBuf, cmd_tx: mpsc::Sender<Cmd>) {
+    let temp = preview_temp_wav_path();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_preview_wav(&ffmpeg, &source, &temp)
+    }));
+    match result {
+        Ok(Ok(decoded)) => {
+            let _ = cmd_tx.send(Cmd::LoadDecoded { source: decoded });
+        }
+        Ok(Err(message)) => {
+            let _ = std::fs::remove_file(&temp);
+            let _ = cmd_tx.send(Cmd::DecodeFailed { message });
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+            let _ = cmd_tx.send(Cmd::DecodeFailed {
+                message: "preview audio decode worker panicked".to_string(),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine thread state: owns the cpal stream + reader lifecycle.
+// ---------------------------------------------------------------------------
+
+struct CurrentSource {
+    source: PreviewAudioSource,
+    owned_temp: bool,
+}
+
+struct EngineState {
+    stream: Option<cpal::Stream>,
+    stream_started: bool,
+    reader_cmd_tx: Option<mpsc::Sender<ReaderCmd>>,
+    reader_stop: Option<Arc<AtomicBool>>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
+    current: Option<CurrentSource>,
+    generation: u64,
+    finished_emitted: bool,
+    ring: Arc<RingShared>,
+    shared: Arc<SharedState>,
+    events: mpsc::Sender<PreviewAudioEvent>,
+    cmd_tx: mpsc::Sender<Cmd>,
+}
+
+impl EngineState {
+    fn new(
+        ring: Arc<RingShared>,
+        shared: Arc<SharedState>,
+        events: mpsc::Sender<PreviewAudioEvent>,
+        cmd_tx: mpsc::Sender<Cmd>,
+    ) -> Self {
+        Self {
+            stream: None,
+            stream_started: false,
+            reader_cmd_tx: None,
+            reader_stop: None,
+            reader_handle: None,
+            current: None,
+            generation: 0,
+            finished_emitted: false,
+            ring,
+            shared,
+            events,
+            cmd_tx,
+        }
+    }
+
+    /// Poll the callback-side slots between commands: a latched
+    /// stream error (device lost mid-play) drops the stream so the
+    /// next play rebuilds once, and the ended flag emits `Finished`
+    /// once per generation. Both events latch a status error/gate.
+    fn poll_events(&mut self) {
+        let message = {
+            let mut slot = lock_mutex(&self.shared.stream_error_slot);
+            slot.take()
+        };
+        if let Some(message) = message {
+            self.shared.playing.store(false, Ordering::SeqCst);
+            self.shared.set_last_error(Some(message.clone()));
+            let _ = self.events.send(PreviewAudioEvent::StreamError(message));
+            self.stream.take();
+            self.stream_started = false;
+        }
+        if self.current.is_some()
+            && self.shared.loaded.load(Ordering::SeqCst)
+            && self.shared.ended.load(Ordering::SeqCst)
+            && !self.finished_emitted
+        {
+            self.finished_emitted = true;
+            self.shared.playing.store(false, Ordering::SeqCst);
+            let _ = self.events.send(PreviewAudioEvent::Finished);
+        }
+    }
+
+    fn stop_reader(&mut self) {
+        // The flag aborts a mid-discard seek scan; the command stops
+        // every other wait. Both precede the join.
+        if let Some(flag) = self.reader_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(tx) = self.reader_cmd_tx.take() {
+            let _ = tx.send(ReaderCmd::Stop);
+        }
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Best-effort stream pause (the software gate already guarantees
+    /// silence; pause is only a device-relief measure here).
+    fn pause_stream_best_effort(&mut self) {
+        if self.stream_started {
+            if let Some(stream) = self.stream.as_ref() {
+                let _ = stream.pause();
+            }
+            self.stream_started = false;
+        }
+    }
+
+    /// Stop the reader (joined first, so its last ring access is
+    /// done), delete the owned temp if any, and reset every
+    /// source-scoped shared field. The built stream is kept for the
+    /// next load unless `clear_error` callers drop it themselves.
+    fn clear_source_state(&mut self, clear_error: bool) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        self.stop_reader();
+        if let Some(current) = self.current.take() {
+            if current.owned_temp {
+                let _ = std::fs::remove_file(&current.source.wav_path);
+            }
+        }
+        self.shared.loaded.store(false, Ordering::SeqCst);
+        self.shared.total_frames.store(0, Ordering::SeqCst);
+        self.shared.wav_rate.store(0, Ordering::SeqCst);
+        self.shared.set_position_frames(0.0);
+        self.shared.ended.store(false, Ordering::SeqCst);
+        self.finished_emitted = false;
+        if clear_error {
+            self.shared.set_last_error(None);
+        }
+    }
+
+    fn fail_load(&mut self, message: String) {
+        self.clear_source_state(false);
+        self.shared.set_last_error(Some(message.clone()));
+        let _ = self.events.send(PreviewAudioEvent::EngineError(message));
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = next_generation(self.generation);
+    }
+
+    fn flush_ring(&self, at_frame: u64, generation: u64) {
+        lock_mutex(&self.ring.inner).flush(at_frame, generation);
+        self.ring.space_available.notify_all();
+    }
+
+    /// Validate `path` (before any cpal work, so a missing/corrupt
+    /// file is a deterministic `EngineError` on device-less runners),
+    /// swap it in, spawn its reader, emit `Loaded`, then build the
+    /// output stream if needed (a device failure latches a
+    /// `StreamError` + status but keeps the source loaded).
+    fn load_from_path(&mut self, path: PathBuf, owned_temp: bool) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        self.clear_source_state(false);
+        self.bump_generation();
+        let generation = self.generation;
+        self.flush_ring(0, generation);
+        self.shared.set_position_frames(0.0);
+        self.shared.ended.store(false, Ordering::SeqCst);
+
+        let source = match validate_wav_source(&path) {
+            Ok(source) => source,
+            Err(message) => {
+                self.fail_load(message);
+                return;
+            }
+        };
+
+        self.shared.loaded.store(true, Ordering::SeqCst);
+        self.shared
+            .total_frames
+            .store(source.total_frames, Ordering::SeqCst);
+        self.shared
+            .wav_rate
+            .store(source.sample_rate, Ordering::SeqCst);
+        self.shared.underruns.store(0, Ordering::SeqCst);
+        self.shared.set_last_error(None);
+        self.current = Some(CurrentSource {
+            source: source.clone(),
+            owned_temp,
+        });
+
+        let (reader_tx, reader_rx) = mpsc::channel::<ReaderCmd>();
+        let ring_clone = self.ring.clone();
+        let reader_path = source.wav_path.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop_flag = stop_flag.clone();
+        let spawned = std::thread::Builder::new()
+            .name("openreel-preview-audio-reader".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    run_reader_thread(
+                        reader_path,
+                        ring_clone,
+                        reader_rx,
+                        generation,
+                        thread_stop_flag,
+                    )
+                }));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.reader_cmd_tx = Some(reader_tx);
+                self.reader_stop = Some(stop_flag);
+                self.reader_handle = Some(handle);
+            }
+            Err(error) => {
+                self.fail_load(format!(
+                    "failed to start preview audio reader: {error}"
+                ));
+                return;
+            }
+        }
+
+        let _ = self.events.send(PreviewAudioEvent::Loaded {
+            frames: source.total_frames,
+            duration_sec: source.duration_sec,
+        });
+        if self.stream.is_none() {
+            let _ = self.ensure_stream();
+        }
+    }
+
+    /// Build the output stream when absent; failures latch the
+    /// status error and emit `StreamError` (the caller still gets
+    /// the typed error back where it has a reply channel).
+    fn ensure_stream(&mut self) -> Result<(), AudioPreviewError> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        match build_preview_output_stream(self.ring.clone(), self.shared.clone()) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.stream_started = false;
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.shared.set_last_error(Some(message.clone()));
+                let _ = self.events.send(PreviewAudioEvent::StreamError(message));
+                Err(error)
+            }
+        }
+    }
+
+    fn handle_play(&mut self) -> Result<(), AudioPreviewError> {
+        let total = match self.current.as_ref() {
+            Some(current) => current.source.total_frames,
+            None => {
+                self.shared.playing.store(false, Ordering::SeqCst);
+                return Err(AudioPreviewError::InvalidSource(
+                    "no preview audio loaded".to_string(),
+                ));
+            }
+        };
+        if total > 0 && self.shared.position_frames() >= total as f64 {
+            self.shared.set_position_frames(total as f64);
+            self.shared.ended.store(true, Ordering::SeqCst);
+            if !self.finished_emitted {
+                self.finished_emitted = true;
+                let _ = self.events.send(PreviewAudioEvent::Finished);
+            }
+            self.shared.playing.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.ensure_stream()?;
+        if !self.stream_started {
+            let played = match self.stream.as_ref() {
+                Some(stream) => stream
+                    .play()
+                    .map_err(|error| AudioPreviewError::Stream(error.to_string())),
+                None => Err(AudioPreviewError::Stream(
+                    "preview audio stream is unavailable".to_string(),
+                )),
+            };
+            if let Err(error) = played {
+                let message = error.to_string();
+                self.shared.playing.store(false, Ordering::SeqCst);
+                self.shared.set_last_error(Some(message.clone()));
+                let _ = self.events.send(PreviewAudioEvent::StreamError(message));
+                self.stream.take();
+                self.stream_started = false;
+                return Err(error);
+            }
+            self.stream_started = true;
+        }
+        self.shared.set_last_error(None);
+        // Rate 0 (incl. reverse, sanitized to 0) keeps the gate off:
+        // the stream runs silent, exactly the paused special case.
+        let playing = self.shared.rate() > 0.0;
+        self.shared.playing.store(playing, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn handle_seek(&mut self, frame_raw: u64) {
+        let total = match self.current.as_ref() {
+            Some(current) => current.source.total_frames,
+            None => {
+                self.shared.set_position_frames(0.0);
+                self.shared.ended.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+        let frame = frame_raw.min(total);
+        self.bump_generation();
+        let generation = self.generation;
+        // Flush + position under the ring lock ordering: the callback
+        // holds the same lock for its whole block, so its position
+        // store can never overwrite this seek.
+        self.flush_ring(frame, generation);
+        self.shared.set_position_frames(frame as f64);
+        self.shared.ended.store(false, Ordering::SeqCst);
+        self.finished_emitted = false;
+        if let Some(tx) = self.reader_cmd_tx.as_ref() {
+            let _ = tx.send(ReaderCmd::Seek {
+                frame,
+                generation,
+            });
+        }
+    }
+
+    fn handle_stop(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        self.bump_generation();
+        let generation = self.generation;
+        self.flush_ring(0, generation);
+        self.shared.set_position_frames(0.0);
+        self.shared.ended.store(false, Ordering::SeqCst);
+        self.finished_emitted = false;
+        if let Some(tx) = self.reader_cmd_tx.as_ref() {
+            let _ = tx.send(ReaderCmd::Seek {
+                frame: 0,
+                generation,
+            });
+        }
+        self.pause_stream_best_effort();
+    }
+
+    fn handle_unload(&mut self) {
+        self.pause_stream_best_effort();
+        self.clear_source_state(true);
+        self.bump_generation();
+        let generation = self.generation;
+        self.flush_ring(0, generation);
+        self.shared.set_position_frames(0.0);
+    }
+
+    fn handle_decode_and_load(&mut self, ffmpeg: PathBuf, source: PathBuf) {
+        let cmd_tx = self.cmd_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("openreel-preview-audio-decode".to_string())
+            .spawn(move || run_decode_worker(ffmpeg, source, cmd_tx));
+        if let Err(error) = spawned {
+            self.fail_load(format!("failed to start preview audio decode: {error}"));
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        self.pause_stream_best_effort();
+        self.stop_reader();
+        if let Some(current) = self.current.take() {
+            if current.owned_temp {
+                let _ = std::fs::remove_file(&current.source.wav_path);
+            }
+        }
+        self.stream.take();
+        self.stream_started = false;
+    }
+
+    fn run(&mut self, cmds: mpsc::Receiver<Cmd>) {
+        loop {
+            self.poll_events();
+            let cmd = match cmds.recv_timeout(Duration::from_millis(50)) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match cmd {
+                Cmd::Load {
+                    wav_path,
+                    owned_temp,
+                } => self.load_from_path(wav_path, owned_temp),
+                Cmd::LoadDecoded { source } => {
+                    self.load_from_path(source.wav_path, true)
+                }
+                Cmd::DecodeAndLoad { ffmpeg, source } => {
+                    self.handle_decode_and_load(ffmpeg, source)
+                }
+                Cmd::DecodeFailed { message } => self.fail_load(message),
+                Cmd::Play { reply } => {
+                    let result = self.handle_play();
+                    let _ = reply.send(result);
+                }
+                Cmd::Pause => {
+                    self.shared.playing.store(false, Ordering::SeqCst);
+                }
+                Cmd::Seek { frame, reply } => {
+                    self.handle_seek(frame);
+                    let _ = reply.send(());
+                }
+                Cmd::SetRate => {
+                    if self.shared.rate() == 0.0 {
+                        self.shared.playing.store(false, Ordering::SeqCst);
+                    }
+                }
+                Cmd::Stop { reply } => {
+                    self.handle_stop();
+                    let _ = reply.send(());
+                }
+                Cmd::Unload => self.handle_unload(),
+                Cmd::Shutdown { reply } => {
+                    self.cleanup();
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }
+        self.cleanup();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle (UI-thread owned, Send)
+// ---------------------------------------------------------------------------
+
+/// UI-thread handle for the preview-audio engine. Construction is
+/// lazy and infallible (the engine/reader/decode threads and the
+/// output device all probe on first use, mirroring
+/// `voiceover::CpalCaptureBackend`); failures surface as typed
+/// `play` errors, [`PreviewAudioEvent`]s, and `status_text()` --
+/// never panics.
+///
+/// Method contract (task/design reconciliation):
+/// - `load_source` / `load_wav` / `load` are fire-and-forget: the
+///   outcome arrives as a `Loaded`/`EngineError` event.
+/// - `play` is synchronous (the engine replies with the typed
+///   result); commands still queue in order behind a pending load,
+///   so `load_wav(..); play()` works without waiting for `Loaded`.
+/// - `seek`/`stop` wait for the engine reply, so `position_sec()` is
+///   authoritative on return; with no source they pin position 0
+///   and leave playback paused.
+/// - `set_rate`/`set_volume` are atomic stores (rate also latches
+///   the reverse flag and drops the gate at rate 0).
+pub struct AudioPreviewHandle {
+    cmd_tx: Option<mpsc::Sender<Cmd>>,
+    engine_handle: Option<std::thread::JoinHandle<()>>,
+    events_tx: mpsc::Sender<PreviewAudioEvent>,
+    events_rx: mpsc::Receiver<PreviewAudioEvent>,
+    shared: Arc<SharedState>,
+    ring: Arc<RingShared>,
+}
+
+/// Design-sketch name for [`AudioPreviewHandle`].
+pub type PreviewAudioHandle = AudioPreviewHandle;
+
+impl Default for AudioPreviewHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioPreviewHandle {
+    /// Handle with no threads or device probed yet (design deviation:
+    /// the sketch's `new() -> Result` spawning eagerly becomes the
+    /// voiceover-style lazy `new()`; use [`Self::try_new`] for the
+    /// eager variant).
+    pub fn new() -> Self {
+        let (events_tx, events_rx) = mpsc::channel::<PreviewAudioEvent>();
+        Self {
+            cmd_tx: None,
+            engine_handle: None,
+            events_tx,
+            events_rx,
+            shared: Arc::new(SharedState::new()),
+            ring: Arc::new(RingShared::new(ring_capacity_frames(PREVIEW_SAMPLE_RATE_HZ))),
+        }
+    }
+
+    /// Eagerly spawn the engine thread; `Err(Spawn(..))` when the OS
+    /// refuses. The output device is still probed lazily at load.
+    pub fn try_new() -> Result<Self, AudioPreviewError> {
+        let mut handle = Self::new();
+        handle.ensure_engine()?;
+        Ok(handle)
+    }
+
+    fn ensure_engine(&mut self) -> Result<(), AudioPreviewError> {
+        if self.cmd_tx.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let engine_tx = tx.clone();
+        let events_tx = self.events_tx.clone();
+        let ring = self.ring.clone();
+        let shared = self.shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("openreel-preview-audio".to_string())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut state = EngineState::new(ring, shared, events_tx, engine_tx);
+                    state.run(rx);
+                }));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.cmd_tx = Some(tx);
+                self.engine_handle = Some(handle);
+                Ok(())
+            }
+            Err(error) => Err(AudioPreviewError::Spawn(error.to_string())),
+        }
+    }
+
+    /// Ensure the engine exists, reporting a spawn refusal as an
+    /// `EngineError` event + latched status (load paths are async).
+    fn ensure_engine_or_event(&mut self) -> bool {
+        match self.ensure_engine() {
+            Ok(()) => true,
+            Err(error) => {
+                let message = error.to_string();
+                self.shared.set_last_error(Some(message.clone()));
+                let _ = self.events_tx.send(PreviewAudioEvent::EngineError(message));
+                false
+            }
+        }
+    }
+
+    /// Decode `source` with `ffmpeg` to a 48 kHz stereo temp WAV on a
+    /// worker thread, then load it (owned temp). Completion arrives
+    /// as `Loaded`; any failure as `EngineError` -- both via
+    /// [`Self::drain_events`]. Never blocks the caller on the decode.
+    pub fn load_source(&mut self, ffmpeg: &Path, source: &Path) {
+        if !self.ensure_engine_or_event() {
+            return;
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::DecodeAndLoad {
+                ffmpeg: ffmpeg.to_path_buf(),
+                source: source.to_path_buf(),
+            });
+        }
+    }
+
+    /// Load a pre-decoded WAV directly (the caller's file is never
+    /// deleted). Validation happens on the engine thread before any
+    /// device work, so a missing/corrupt file is a deterministic
+    /// `EngineError` event; success arrives as `Loaded`.
+    pub fn load_wav(&mut self, path: impl AsRef<Path>) {
+        if !self.ensure_engine_or_event() {
+            return;
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::Load {
+                wav_path: path.as_ref().to_path_buf(),
+                owned_temp: false,
+            });
+        }
+    }
+
+    /// Load an already-validated [`PreviewAudioSource`] (design
+    /// sketch entry point). The source is treated as an owned temp:
+    /// deleted on unload/replace/shutdown.
+    pub fn load(&mut self, source: PreviewAudioSource) {
+        if !self.ensure_engine_or_event() {
+            return;
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::LoadDecoded { source });
+        }
+    }
+
+    /// Stop playback, join the reader, delete the owned temp (if
+    /// any), and clear the loaded state + latched error. The engine
+    /// thread and built stream stay alive for the next load.
+    pub fn unload(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::Unload);
+        } else {
+            self.shared.loaded.store(false, Ordering::SeqCst);
+            self.shared.total_frames.store(0, Ordering::SeqCst);
+            self.shared.set_position_frames(0.0);
+            self.shared.set_last_error(None);
+        }
+    }
+
+    /// Start (or resume) playback from the current position, building
+    /// the output stream on first use / retrying it after a device
+    /// loss. `Err(InvalidSource)` with no source loaded, `Err(..)`
+    /// on device/stream failure (also emitted as an event); rate 0
+    /// (incl. reverse) succeeds but keeps the gate off.
+    pub fn play(&mut self) -> Result<(), AudioPreviewError> {
+        self.ensure_engine()?;
+        if let Some(tx) = self.cmd_tx.clone() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(Cmd::Play { reply: reply_tx })
+                .map_err(|_| {
+                    AudioPreviewError::Stream(
+                        "preview audio engine is unavailable".to_string(),
+                    )
+                })?;
+            match reply_rx.recv() {
+                Ok(result) => return result,
+                Err(_) => {
+                    self.shared.playing.store(false, Ordering::SeqCst);
+                    return Err(AudioPreviewError::Stream(
+                        "preview audio engine stopped unexpectedly".to_string(),
+                    ));
+                }
+            }
+        }
+        self.shared.playing.store(false, Ordering::SeqCst);
+        Err(AudioPreviewError::Spawn(
+            "preview audio engine is unavailable".to_string(),
+        ))
+    }
+
+    /// Seek to `sec` (clamped to the loaded duration) and play --
+    /// the design's paused-to-playing `PlayAt` as one caller step.
+    pub fn play_at(&mut self, sec: f64) -> Result<(), AudioPreviewError> {
+        self.seek(sec);
+        self.play()
+    }
+
+    /// Software-gate pause: instant, before any thread hop. The
+    /// position is preserved; the stream keeps running silent.
+    pub fn pause(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::Pause);
+        }
+    }
+
+    /// Seek to `sec`, clamped into the loaded source; preserves the
+    /// playing gate (while paused the position moves silently, while
+    /// playing the ring flushes and refills). With no source the
+    /// position stays 0. Waits for the engine to apply the flush so
+    /// [`Self::position_sec`] is current on return.
+    pub fn seek(&mut self, sec: f64) {
+        if !self.shared.loaded.load(Ordering::SeqCst) {
+            self.shared.set_position_frames(0.0);
+            self.shared.ended.store(false, Ordering::SeqCst);
+            return;
+        }
+        let frame = seek_target_frame(
+            sec,
+            self.shared.wav_rate.load(Ordering::SeqCst),
+            self.shared.total_frames.load(Ordering::SeqCst),
+        );
+        self.shared.ended.store(false, Ordering::SeqCst);
+        if self.ensure_engine().is_err() {
+            self.shared.set_position_frames(frame as f64);
+            return;
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(Cmd::Seek { frame, reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    /// Set the shuttle rate (device-side sanitized via
+    /// [`clamp_rate_preview`]). Rate 0 and reverse (negative) rates
+    /// latch the pause gate off; reverse also latches the
+    /// `Audio: reverse shuttle silent` status. Applied atomically --
+    /// the callback picks it up next block, pitch follows the rate.
+    pub fn set_rate(&mut self, rate: f64) {
+        let sanitized = clamp_rate_preview(rate);
+        self.shared.reverse.store(
+            rate.is_finite() && rate < 0.0,
+            Ordering::SeqCst,
+        );
+        self.shared
+            .rate_bits
+            .store((sanitized as f32).to_bits(), Ordering::SeqCst);
+        if sanitized == 0.0 {
+            self.shared.playing.store(false, Ordering::SeqCst);
+        }
+        if let Some(tx) = self.cmd_tx.clone() {
+            let _ = tx.send(Cmd::SetRate);
+        }
+    }
+
+    /// Set the live master/preview gain (sanitized via
+    /// [`sanitize_volume`]); the callback multiplies it in, so moves
+    /// are glitch-free and need no re-render or thread hop.
+    pub fn set_volume(&mut self, linear: f32) {
+        self.shared
+            .volume_bits
+            .store(sanitize_volume(linear).to_bits(), Ordering::SeqCst);
+    }
+
+    /// Stop: gate off, flush, position 0 (NOT a transport stop --
+    /// rate/volume latching is untouched), best-effort stream pause.
+    pub fn stop(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.cmd_tx.clone() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx.send(Cmd::Stop { reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
+            }
+        }
+        self.shared.set_position_frames(0.0);
+        self.shared.ended.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a source is currently loaded (validation passed;
+    /// independent of the output device).
+    pub fn is_loaded(&self) -> bool {
+        self.shared.loaded.load(Ordering::SeqCst)
+    }
+
+    /// Whether audio is audibly advancing right now (gate on, not
+    /// ended, source loaded, sanitized rate > 0).
+    pub fn is_playing(&self) -> bool {
+        self.shared.loaded.load(Ordering::SeqCst)
+            && self.shared.playing.load(Ordering::SeqCst)
+            && !self.shared.ended.load(Ordering::SeqCst)
+            && self.shared.rate() > 0.0
+    }
+
+    /// Current position in seconds (0 with no source), clamped into
+    /// the loaded duration.
+    pub fn position_sec(&self) -> f64 {
+        if !self.is_loaded() {
+            return 0.0;
+        }
+        let rate = self.shared.wav_rate.load(Ordering::SeqCst);
+        if rate == 0 {
+            return 0.0;
+        }
+        let pos = self.shared.position_frames() / rate as f64;
+        clamp_position_sec(pos, self.duration_sec())
+    }
+
+    /// Loaded duration in seconds (0 with no source).
+    pub fn duration_sec(&self) -> f64 {
+        if !self.is_loaded() {
+            0.0
+        } else {
+            self.shared.duration_sec()
+        }
+    }
+
+    /// Name of the output device the stream was built on, if known.
+    pub fn device_name(&self) -> Option<String> {
+        lock_mutex(&self.shared.device_name).clone()
+    }
+
+    /// Coalesced ring-underrun blocks since the current load (the
+    /// callback increments once per starved block; surfaced for
+    /// diagnostics/status, never as per-block events).
+    pub fn underrun_count(&self) -> u64 {
+        self.shared.underruns.load(Ordering::SeqCst)
+    }
+
+    /// Drain pending events without blocking (egui-frame cadence).
+    pub fn drain_events(&mut self) -> Vec<PreviewAudioEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.events_rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Honest one-liner for the status row (see [`status_text_for`]).
+    pub fn status_text(&self) -> String {
+        status_text_for(
+            self.position_sec(),
+            self.duration_sec(),
+            self.is_playing(),
+            self.shared.reverse.load(Ordering::SeqCst),
+            self.shared.last_error().as_deref(),
+        )
+    }
+}
+
+impl Drop for AudioPreviewHandle {
+    /// Shut the engine down (dropping the stream, joining the
+    /// reader, deleting the owned temp) and join the thread. Never
+    /// panics; a no-op for a never-started handle.
+    fn drop(&mut self) {
+        self.shared.playing.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.engine_handle.take() {
+            if let Some(tx) = self.cmd_tx.take() {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if tx.send(Cmd::Shutdown { reply: reply_tx }).is_ok() {
+                    let _ = reply_rx.recv();
+                }
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(playing: bool, rate: f64, pos: f64) -> TransportSnapshot {
+        TransportSnapshot {
+            playing,
+            rate,
+            playhead_sec: pos,
+            loop_enabled: false,
+        }
+    }
+
+    fn collect_until<F>(
+        handle: &mut AudioPreviewHandle,
+        timeout_ms: u64,
+        mut pred: F,
+    ) -> Vec<PreviewAudioEvent>
+    where
+        F: FnMut(&PreviewAudioEvent) -> bool,
+    {
+        let start = std::time::Instant::now();
+        let mut all: Vec<PreviewAudioEvent> = Vec::new();
+        loop {
+            all.extend(handle.drain_events());
+            if all.iter().any(|event| pred(event)) {
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(timeout_ms) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        all
+    }
+
+    // --- Pure helpers -------------------------------------------------------
+
+    #[test]
+    fn rate_sanitize_table() {
+        assert_eq!(clamp_rate_preview(0.0), 0.0, "rate 0 = paused special");
+        assert_eq!(clamp_rate_preview(-0.0), 0.0);
+        assert_eq!(clamp_rate_preview(-1.0), 0.0, "reverse gates off");
+        assert_eq!(clamp_rate_preview(-4.0), 0.0);
+        assert_eq!(clamp_rate_preview(-8.0), 0.0);
+        assert_eq!(clamp_rate_preview(f64::NAN), 0.0);
+        assert_eq!(clamp_rate_preview(f64::INFINITY), 0.0);
+        assert_eq!(clamp_rate_preview(f64::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_rate_preview(0.5), 0.5);
+        assert_eq!(clamp_rate_preview(1.0), 1.0);
+        assert_eq!(clamp_rate_preview(2.5), 2.5);
+        assert_eq!(clamp_rate_preview(4.0), 4.0);
+        assert_eq!(clamp_rate_preview(8.0), 4.0);
+        assert_eq!(clamp_rate_preview(100.0), 4.0);
+        // Design-sketch alias agrees.
+        for rate in [0.0, -2.0, f64::NAN, 0.25, 1.0, 4.0, 9.0] {
+            assert_eq!(sanitize_rate(rate), clamp_rate_preview(rate), "{rate}");
+        }
+    }
+
+    #[test]
+    fn volume_sanitize_table() {
+        assert_eq!(sanitize_volume(0.0), 0.0);
+        assert_eq!(sanitize_volume(0.5), 0.5);
+        assert_eq!(sanitize_volume(1.0), 1.0);
+        assert_eq!(sanitize_volume(4.0), 4.0);
+        assert_eq!(sanitize_volume(5.0), 4.0);
+        assert_eq!(sanitize_volume(f32::MAX), 4.0);
+        assert_eq!(sanitize_volume(-1.0), 0.0);
+        assert_eq!(sanitize_volume(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_volume(f32::NAN), 0.0, "NaN must never reach samples");
+        assert_eq!(sanitize_volume(f32::INFINITY), 4.0, "design 4.7 table");
+    }
+
+    #[test]
+    fn ring_capacity_is_two_seconds() {
+        assert_eq!(ring_capacity_frames(48_000), 96_000);
+        assert_eq!(ring_capacity_frames(48_000), RING_CAPACITY_FRAMES);
+        assert_eq!(ring_capacity_frames(44_100), 88_200);
+        assert_eq!(ring_capacity_frames(22_050), 44_100);
+        assert_eq!(ring_capacity_frames(8_000), 16_000);
+        assert_eq!(ring_capacity_frames(0), RING_CAPACITY_FRAMES, "0 sanitizes");
+        assert_eq!(ring_capacity_frames(1), 2);
+    }
+
+    #[test]
+    fn seek_target_frame_clamps() {
+        assert_eq!(seek_target_frame(1.0, 48_000, 100_000), 48_000);
+        assert_eq!(seek_target_frame(1.5, 48_000, 100_000), 72_000);
+        assert_eq!(seek_target_frame(0.0, 48_000, 100_000), 0);
+        assert_eq!(seek_target_frame(-3.0, 48_000, 100_000), 0);
+        assert_eq!(seek_target_frame(f64::NAN, 48_000, 100_000), 0);
+        assert_eq!(seek_target_frame(f64::NEG_INFINITY, 48_000, 100_000), 0);
+        assert_eq!(seek_target_frame(100.0, 48_000, 100_000), 100_000, "past end clamps");
+        assert_eq!(seek_target_frame(f64::INFINITY, 48_000, 100_000), 100_000);
+        assert_eq!(seek_target_frame(1.0, 0, 100_000), 0, "zero rate");
+        assert_eq!(seek_target_frame(1.0, 48_000, 0), 0, "zero total");
+        assert_eq!(seek_target_frame(0.5, 44_100, 100_000), 22_050);
+    }
+
+    #[test]
+    fn output_step_table() {
+        assert_eq!(output_step(1.0, 48_000, 48_000), 1.0);
+        assert_eq!(output_step(2.0, 48_000, 48_000), 2.0);
+        assert_eq!(output_step(0.5, 48_000, 48_000), 0.5);
+        assert_eq!(output_step(4.0, 48_000, 48_000), 4.0);
+        assert_eq!(output_step(8.0, 48_000, 48_000), 4.0, "clamped rate");
+        let converted = output_step(1.0, 48_000, 44_100);
+        assert!((converted - 48_000.0 / 44_100.0).abs() < 1e-12, "{converted}");
+        let down = output_step(1.0, 44_100, 48_000);
+        assert!((down - 44_100.0 / 48_000.0).abs() < 1e-12, "{down}");
+        assert_eq!(output_step(0.0, 48_000, 48_000), 0.0, "gated");
+        assert_eq!(output_step(-2.0, 48_000, 48_000), 0.0, "reverse gated");
+        assert_eq!(output_step(f64::NAN, 48_000, 48_000), 0.0);
+        assert_eq!(output_step(1.0, 0, 48_000), 0.0);
+        assert_eq!(output_step(1.0, 48_000, 0), 0.0);
+    }
+
+    #[test]
+    fn advance_position_table() {
+        assert_eq!(advance_position(0.0, 48_000, 1.0, 10.0), 1.0);
+        assert_eq!(advance_position(0.0, 48_000, 2.0, 10.0), 2.0);
+        assert_eq!(advance_position(0.0, 24_000, 0.5, 10.0), 0.25);
+        assert_eq!(advance_position(1.5, 24_000, 1.0, 10.0), 2.0);
+        assert_eq!(advance_position(1.5, 0, 1.0, 10.0), 1.5);
+        assert_eq!(advance_position(1.5, 48_000, 0.0, 10.0), 1.5, "rate 0 gate");
+        assert_eq!(advance_position(1.5, 48_000, -2.0, 10.0), 1.5, "reverse gate");
+        assert_eq!(advance_position(1.5, 48_000, f64::NAN, 10.0), 1.5);
+        assert_eq!(advance_position(9.0, 48_000, 2.0, 10.0), 10.0, "clamps at end");
+        assert_eq!(advance_position(12.0, 0, 1.0, 10.0), 10.0, "pos clamps");
+        assert_eq!(advance_position(-5.0, 48_000, 1.0, 10.0), 1.0, "neg pos -> 0");
+        assert_eq!(advance_position(f64::NAN, 48_000, 1.0, 10.0), 1.0);
+        assert_eq!(advance_position(1.0, 48_000, 1.0, 0.0), 2.0, "unknown duration");
+        assert_eq!(advance_position(0.0, 96_000, 8.0, 100.0), 8.0, "rate clamped 4x");
+    }
+
+    #[test]
+    fn interpolate_at_chunk_table() {
+        let chunk = [0.0f32, 10.0, 1.0, 11.0, 2.0, 12.0];
+        assert_eq!(interpolate_at(&chunk, 0.0), (0.0, 10.0));
+        assert_eq!(interpolate_at(&chunk, 1.0), (1.0, 11.0));
+        assert_eq!(interpolate_at(&chunk, 2.0), (2.0, 12.0));
+        assert_eq!(interpolate_at(&chunk, 0.5), (0.5, 10.5));
+        assert_eq!(interpolate_at(&chunk, 1.25), (1.25, 11.25));
+        assert_eq!(interpolate_at(&chunk, 99.0), (2.0, 12.0), "clamps to last");
+        assert_eq!(interpolate_at(&chunk, -3.0), (0.0, 10.0), "clamps to first");
+        assert_eq!(interpolate_at(&chunk, f64::NAN), (0.0, 0.0), "non-finite silence");
+        assert_eq!(interpolate_at(&[], 0.0), (0.0, 0.0));
+        assert_eq!(interpolate_at(&[7.0], 0.0), (0.0, 0.0), "no complete frame");
+        // Trailing odd sample ignored.
+        assert_eq!(interpolate_at(&[1.0, 2.0, 99.0], 0.0), (1.0, 2.0));
+    }
+
+    #[test]
+    fn stereo_to_channel_mapping() {
+        assert_eq!(map_stereo_to_channel((1.0, 0.5), 1, 0), 0.75, "mono downmix");
+        assert_eq!(map_stereo_to_channel((1.0, 0.5), 2, 0), 1.0);
+        assert_eq!(map_stereo_to_channel((1.0, 0.5), 2, 1), 0.5);
+        assert_eq!(map_stereo_to_channel((1.0, 0.5), 6, 2), 1.0, "extras duplicate L");
+        assert_eq!(map_stereo_to_channel((1.0, 0.5), 0, 0), 0.0);
+    }
+
+    #[test]
+    fn status_text_table() {
+        assert_eq!(
+            status_text_for(1.24, 3.44, false, false, None),
+            "Audio: 1.2s / 3.4s"
+        );
+        assert_eq!(
+            status_text_for(0.0, 10.0, true, false, None),
+            "Audio: 0.0s / 10.0s"
+        );
+        assert_eq!(
+            status_text_for(99.0, 10.0, false, false, None),
+            "Audio: 10.0s / 10.0s",
+            "position clamps"
+        );
+        assert_eq!(
+            status_text_for(0.0, 0.0, false, false, None),
+            "Audio: no source loaded"
+        );
+        assert_eq!(
+            status_text_for(1.0, 0.0, false, false, None),
+            "Audio: no source loaded"
+        );
+        assert_eq!(
+            status_text_for(1.0, 10.0, true, true, None),
+            "Audio: reverse shuttle silent"
+        );
+        assert_eq!(
+            status_text_for(1.0, 10.0, false, false, Some("no output device")),
+            "Audio unavailable: no output device"
+        );
+        assert_eq!(
+            status_text_for(1.0, 10.0, false, true, Some("no output device")),
+            "Audio unavailable: no output device",
+            "latched error wins over reverse"
+        );
+        assert_eq!(
+            status_text_for(1.24, 3.44, false, false, Some("  ")),
+            "Audio: 1.2s / 3.4s",
+            "blank error ignored"
+        );
+        // Design-sketch alias agrees.
+        assert_eq!(
+            pump_status_text_for(1.24, 3.44, false, false, None),
+            status_text_for(1.24, 3.44, false, false, None)
+        );
+    }
+
+    #[test]
+    fn transport_command_table() {
+        // paused -> playing: PlayAt at the playhead.
+        assert_eq!(
+            transport_command_for(&snap(false, 1.0, 2.0), &snap(true, 1.0, 2.0), 10.0),
+            AudioCommand::PlayAt(2.0)
+        );
+        assert_eq!(
+            transport_command_for(&snap(false, 1.0, 99.0), &snap(true, 1.0, 99.0), 10.0),
+            AudioCommand::PlayAt(10.0),
+            "PlayAt clamps to duration"
+        );
+        // playing -> paused: Pause.
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(false, 1.0, 2.016), 10.0),
+            AudioCommand::Pause
+        );
+        // rate -> 0 while "playing" is a pause (rate 0 special case).
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, 0.0, 2.0), 10.0),
+            AudioCommand::Pause
+        );
+        // reverse shuttle: Pause (labelled silence downstream).
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, -2.0, 2.0), 10.0),
+            AudioCommand::Pause
+        );
+        // seek while playing: Seek preserving the gate.
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, 1.0, 5.0), 10.0),
+            AudioCommand::Seek(5.0)
+        );
+        // loop wrap: backward jump while playing+looping is the same Seek.
+        let mut prev = snap(true, 1.0, 9.9);
+        let mut cur = snap(true, 1.0, 0.1);
+        prev.loop_enabled = true;
+        cur.loop_enabled = true;
+        assert_eq!(
+            transport_command_for(&prev, &cur, 10.0),
+            AudioCommand::Seek(0.1)
+        );
+        // seek while paused: Seek only.
+        assert_eq!(
+            transport_command_for(&snap(false, 1.0, 2.0), &snap(false, 1.0, 7.0), 10.0),
+            AudioCommand::Seek(7.0)
+        );
+        // sub-tolerance tick advance: None.
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, 1.0, 2.016), 10.0),
+            AudioCommand::None
+        );
+        assert_eq!(
+            transport_command_for(&snap(false, 1.0, 2.0), &snap(false, 1.0, 2.1), 10.0),
+            AudioCommand::None,
+            "small paused move ignored"
+        );
+        // rate change only, no jump: SetRate (sanitized).
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, 2.0, 2.016), 10.0),
+            AudioCommand::SetRate(2.0)
+        );
+        assert_eq!(
+            transport_command_for(&snap(true, 1.0, 2.0), &snap(true, 8.0, 2.016), 10.0),
+            AudioCommand::SetRate(4.0),
+            "rate sanitized before comparison"
+        );
+        // No transition at all: None.
+        assert_eq!(
+            transport_command_for(&snap(false, 1.0, 2.0), &snap(false, 1.0, 2.0), 10.0),
+            AudioCommand::None
+        );
+    }
+
+    #[test]
+    fn error_display_and_codes() {
+        assert_eq!(
+            AudioPreviewError::NoDevice(String::new()).to_string(),
+            "no output device"
+        );
+        assert_eq!(
+            AudioPreviewError::NoDevice("no output device".to_string()).code(),
+            "no-device"
+        );
+        assert_eq!(
+            AudioPreviewError::Decode("ffmpeg exploded".to_string()).to_string(),
+            "ffmpeg exploded"
+        );
+        assert_eq!(AudioPreviewError::Decode("x".to_string()).code(), "decode");
+        assert_eq!(AudioPreviewError::Spawn("x".to_string()).code(), "spawn");
+        assert_eq!(
+            AudioPreviewError::UnsupportedConfig(String::new()).to_string(),
+            "unsupported audio output configuration"
+        );
+        assert_eq!(
+            AudioPreviewError::InvalidSource(String::new()).to_string(),
+            "invalid preview audio source"
+        );
+    }
+
+    #[test]
+    fn build_preview_decode_args_golden_argv() {
+        let args = build_preview_decode_args(
+            Path::new("in put.mov"),
+            Path::new("out put.wav"),
+        );
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in put.mov",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "out put.wav",
+        ]
+        .iter()
+        .map(|arg| OsString::from(*arg))
+        .collect();
+        assert_eq!(args, expected);
+        // Whitelist immediately precedes -i; spaced path is one OsString.
+        let text: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(text[1], "-protocol_whitelist");
+        assert_eq!(text[2], "file");
+        assert_eq!(text[3], "-i");
+        assert_eq!(text[4], "in put.mov");
+    }
+
+    #[test]
+    fn preview_temp_wav_path_unique_under_temp_dir() {
+        let a = preview_temp_wav_path();
+        let b = preview_temp_wav_path();
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(a.extension(), Some(std::ffi::OsStr::new("wav")));
+        let name = a.file_name().expect("temp path has a name").to_string_lossy();
+        assert!(name.starts_with("openreel-preview-audio-"), "{name}");
+        assert!(name.ends_with(".wav"), "{name}");
+    }
+
+    #[test]
+    fn decode_preview_wav_missing_ffmpeg_is_deterministic() {
+        let missing = Path::new("definitely-missing-ffmpeg-t1480");
+        let output = preview_temp_wav_path();
+        let err = decode_preview_wav(missing, Path::new("input.wav"), &output)
+            .expect_err("missing ffmpeg must fail");
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+        assert!(!output.exists(), "no output created on the failure path");
+    }
+
+    #[test]
+    fn validate_missing_wav_is_honest_error() {
+        let missing = Path::new("definitely-missing-preview-audio-t1480.wav");
+        let err = PreviewAudioSource::from_wav(missing).expect_err("missing wav");
+        assert!(err.contains("definitely-missing-preview-audio-t1480.wav"), "{err}");
+        assert!(err.contains("failed to open preview audio"), "{err}");
+    }
+
+    // --- RingBuffer ---------------------------------------------------------
+
+    #[test]
+    fn ring_push_frame_and_window_edges() {
+        let mut ring = RingBuffer::new(3);
+        assert_eq!(ring.capacity_frames(), 3);
+        assert_eq!(ring.generation(), 0);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0], 0), 2);
+        assert_eq!(ring.len_frames(), 2);
+        assert_eq!(ring.available_frames(), 2);
+        assert_eq!(ring.frame_at(0), (1.0, 2.0));
+        assert_eq!(ring.frame_at(1), (3.0, 4.0));
+        assert_eq!(ring.frame_at(2), (0.0, 0.0), "past len is silence");
+        assert_eq!(ring.frame_at(999), (0.0, 0.0));
+        // Full ring refuses the overflow (never overwrites).
+        assert_eq!(ring.push(&[5.0, 6.0, 7.0, 8.0], 0), 1);
+        assert_eq!(ring.frame_at(2), (5.0, 6.0));
+        assert_eq!(ring.push(&[9.0, 9.0], 0), 0, "full");
+        assert_eq!(ring.frame_at(2), (5.0, 6.0), "not overwritten");
+    }
+
+    #[test]
+    fn ring_generation_flush_and_stale_pushes() {
+        let mut ring = RingBuffer::new(4);
+        assert_eq!(ring.push(&[1.0, 1.0], 7), 0, "stale generation dropped");
+        assert_eq!(ring.push(&[1.0, 1.0], 0), 1);
+        ring.flush(10, 2);
+        assert_eq!(ring.start_frame(), 10);
+        assert_eq!(ring.len_frames(), 0);
+        assert_eq!(ring.generation(), 2);
+        assert_eq!(ring.frame_at(10), (0.0, 0.0), "empty window");
+        assert_eq!(ring.push(&[9.0, 9.0], 0), 0, "pre-flush generation stale");
+        assert_eq!(ring.push(&[9.0, 9.0], 2), 1);
+        assert_eq!(ring.frame_at(10), (9.0, 9.0));
+        assert_eq!(ring.frame_at(9), (0.0, 0.0), "before window is silence");
+    }
+
+    #[test]
+    fn ring_sample_at_interpolates_and_fades_at_tail() {
+        let mut ring = RingBuffer::new(4);
+        assert_eq!(ring.push(&[0.0, 0.0, 10.0, 20.0], 0), 2);
+        assert_eq!(ring.sample_at(0.0), (0.0, 0.0));
+        assert_eq!(ring.sample_at(0.5), (5.0, 10.0), "midpoint per channel");
+        assert_eq!(ring.sample_at(1.0), (10.0, 20.0));
+        assert_eq!(ring.sample_at(1.5), (5.0, 10.0), "fades into EOF silence");
+        assert_eq!(ring.sample_at(2.0), (0.0, 0.0), "past last frame");
+        assert_eq!(ring.sample_at(-1.0), (0.0, 0.0));
+        assert_eq!(ring.sample_at(f64::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ring_prune_eof_and_wrap() {
+        let mut ring = RingBuffer::new(3);
+        for i in 0..7u64 {
+            let value = i as f32;
+            assert_eq!(ring.push(&[value, value * 10.0], ring.generation()), 1);
+            assert_eq!(ring.frame_at(i), (value, value * 10.0), "wrap frame {i}");
+            ring.prune_before(i + 1);
+            assert_eq!(ring.frame_at(i), (0.0, 0.0), "pruned frame {i}");
+            assert_eq!(ring.len_frames(), 0);
+        }
+        // EOF discipline: stale generation cannot set it, current can.
+        ring.set_eof(99);
+        assert!(!ring.is_eof());
+        let gen = ring.generation();
+        ring.set_eof(gen);
+        assert!(ring.is_eof());
+        ring.flush(0, gen + 1);
+        assert!(!ring.is_eof(), "flush clears EOF");
+    }
+
+    #[test]
+    fn ring_zero_capacity_sanitizes() {
+        let mut ring = RingBuffer::new(0);
+        assert_eq!(ring.capacity_frames(), 1);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0], 0), 1);
+        assert_eq!(ring.frame_at(0), (1.0, 2.0));
+    }
+
+    // --- Handle lifecycle without a device ----------------------------------
+
+    #[test]
+    fn handle_no_source_state_transitions() {
+        fn assert_send<T: Send>() {}
+        assert_send::<AudioPreviewHandle>();
+
+        let mut handle = AudioPreviewHandle::new();
+        assert!(!handle.is_loaded());
+        assert!(!handle.is_playing());
+        assert_eq!(handle.position_sec(), 0.0);
+        assert_eq!(handle.duration_sec(), 0.0);
+        assert_eq!(handle.status_text(), "Audio: no source loaded");
+        assert!(handle.drain_events().is_empty());
+        assert_eq!(handle.underrun_count(), 0);
+        assert_eq!(handle.device_name(), None);
+
+        // Seek with no source: position stays 0, still paused.
+        handle.seek(5.0);
+        assert_eq!(handle.position_sec(), 0.0);
+        assert!(!handle.is_playing());
+
+        // Play with no source: typed refusal, still paused at 0.
+        match handle.play() {
+            Err(AudioPreviewError::InvalidSource(_)) => {}
+            other => panic!("expected InvalidSource, got {other:?}"),
+        }
+        assert!(!handle.is_playing());
+        assert_eq!(handle.position_sec(), 0.0);
+
+        // Pause/stop/rate/volume with no source: no panics, no state.
+        handle.pause();
+        handle.stop();
+        assert_eq!(handle.position_sec(), 0.0);
+        handle.set_rate(2.0);
+        handle.set_volume(0.5);
+        handle.set_rate(f64::NAN);
+        handle.set_volume(f32::NAN);
+        assert!(!handle.is_playing());
+        assert_eq!(handle.position_sec(), 0.0);
+        assert_eq!(handle.status_text(), "Audio: no source loaded");
+    }
+
+    #[test]
+    fn handle_load_missing_wav_emits_engine_error_without_device() {
+        let mut handle = AudioPreviewHandle::new();
+        handle.load_wav(Path::new("definitely-missing-preview-audio-t1480.wav"));
+        // Validation happens on the worker before any cpal work, so
+        // this outcome is deterministic on device-less CI runners.
+        let events = collect_until(&mut handle, 3_000, |event| {
+            matches!(event, PreviewAudioEvent::EngineError(_))
+        });
+        let message = events.iter().find_map(|event| match event {
+            PreviewAudioEvent::EngineError(message) => Some(message.clone()),
+            _ => None,
+        });
+        let message = message.expect("EngineError event drained");
+        assert!(
+            message.contains("definitely-missing-preview-audio-t1480.wav"),
+            "{message}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, PreviewAudioEvent::StreamError(_))),
+            "no cpal work attempted for a missing file: {events:?}"
+        );
+        assert!(!handle.is_loaded());
+        assert!(!handle.is_playing());
+        assert_eq!(handle.position_sec(), 0.0);
+        assert_eq!(handle.duration_sec(), 0.0);
+        assert!(
+            handle.status_text().starts_with("Audio unavailable:"),
+            "{}",
+            handle.status_text()
+        );
+        assert!(handle.drain_events().is_empty(), "event consumed once");
+    }
+
+    #[test]
+    fn handle_load_source_missing_ffmpeg_emits_engine_error() {
+        let mut handle = AudioPreviewHandle::new();
+        handle.load_source(
+            Path::new("definitely-missing-ffmpeg-t1480"),
+            Path::new("whatever.wav"),
+        );
+        let events = collect_until(&mut handle, 3_000, |event| {
+            matches!(event, PreviewAudioEvent::EngineError(_))
+        });
+        let message = events.iter().find_map(|event| match event {
+            PreviewAudioEvent::EngineError(message) => Some(message.clone()),
+            _ => None,
+        });
+        let message = message.expect("EngineError event drained");
+        assert!(message.contains("ffmpeg not found"), "{message}");
+        assert!(!handle.is_loaded());
+        assert_eq!(handle.position_sec(), 0.0);
+    }
+
+    #[test]
+    fn handle_reverse_rate_latches_label_but_stays_paused() {
+        let mut handle = AudioPreviewHandle::new();
+        handle.set_rate(-2.0);
+        assert!(!handle.is_playing());
+        assert_eq!(handle.position_sec(), 0.0);
+        assert_eq!(handle.status_text(), "Audio: reverse shuttle silent");
+        handle.set_rate(1.0);
+        assert_eq!(handle.status_text(), "Audio: no source loaded");
+    }
+
+    // --- Hardware smoke (manual only) ---------------------------------------
+
+    #[test]
+    #[ignore = "needs an audio output device: manual verification only (MIGRATION 3.9.5); CI runners may have none"]
+    fn audio_preview_hardware_smoke_manual_only() {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-preview-audio-smoke-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).expect("write smoke wav");
+            for i in 0..14_400u32 {
+                let phase = i as f32 * 2.0 * std::f32::consts::PI * 1_000.0 / 48_000.0;
+                let value = (phase.sin() * 8000.0) as i16;
+                writer.write_sample(value).expect("left sample");
+                writer.write_sample(value).expect("right sample");
+            }
+            writer.finalize().expect("finalize smoke wav");
+        }
+
+        let mut handle = AudioPreviewHandle::new();
+        handle.set_volume(0.25);
+        handle.load_wav(&path);
+        let events = collect_until(&mut handle, 5_000, |event| {
+            matches!(event, PreviewAudioEvent::Loaded { .. })
+        });
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PreviewAudioEvent::Loaded { .. })),
+            "Loaded expected, got {events:?}"
+        );
+        match handle.play() {
+            Ok(()) => {
+                std::thread::sleep(Duration::from_millis(300));
+                handle.pause();
+                assert!(!handle.is_playing());
+                handle.stop();
+                assert_eq!(handle.position_sec(), 0.0);
+            }
+            Err(
+                AudioPreviewError::NoDevice(_)
+                | AudioPreviewError::UnsupportedConfig(_)
+                | AudioPreviewError::Stream(_),
+            ) => {
+                // Typed device miss on a runner-grade machine: fine.
+            }
+            Err(other) => panic!("unexpected play error: {other:?}"),
+        }
+        let rest = handle.drain_events();
+        assert!(
+            !rest
+                .iter()
+                .any(|event| matches!(event, PreviewAudioEvent::EngineError(_))),
+            "no engine errors: {rest:?}"
+        );
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -208,6 +208,7 @@ pub fn render_about_window(ctx: &Context, open: &mut bool) {
     // apply it once `show` (and the window) has returned.
     let mut close_requested = false;
     Window::new("About OpenEditor Native")
+        .id(egui::Id::new("openeditor.about"))
         .open(open)
         .default_width(360.0)
         .show(ctx, |ui| {

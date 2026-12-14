@@ -39,20 +39,29 @@
 //! [`MediaPool::add_dropped_files`] (which filters via
 //! [`dropped_paths`]); the pool panel itself needs no changes.
 //!
-//! Probe results come from a background thread per item running
-//! `ffprobe`/`ffmpeg -i <path>`; stderr is parsed by `editor-core`
-//! (`editor_core::probe::parse_ffmpeg_probe`, via
-//! [`probe_from_stderr`]) and the whole `MediaProbe` is retained
+//! Probe results come from a background thread per item. For each
+//! probe program in order (see [`duration_probe_programs`]) the
+//! thread first tries the ffprobe JSON leg when the program is
+//! ffprobe-named or is an ffmpeg-like path with a sibling ffprobe
+//! (`editor_core::probe::sibling_ffprobe_path`, gated on that
+//! sibling being a file), spawning `editor_core::probe::run_ffprobe_json`
+//! (no timeout); on any JSON-leg failure it falls through to the
+//! existing stderr leg with the same program (`ffmpeg`/`ffprobe -i
+//! <path>`, parsed by `editor-core`'s
+//! `editor_core::probe::parse_ffmpeg_probe` via
+//! [`probe_from_stderr`]). The whole `MediaProbe` is retained
 //! through the probe channel ([`ProbeResult::probe`]), then mapped
 //! onto the item by [`apply_media_probe`] (duration, dimensions, and
-//! stream flags). Honest gap: editor-core (T651/M2) exposes only pure
-//! text parsers -- it has no process-spawn or path-based probe entry
-//! point -- so spawning the probe program stays here in
-//! [`probe_with_program`] and editor-core owns the parsing; the
-//! pre-wiring local parser ([`parse_duration_secs`]) remains as the
-//! fallback when editor-core yields no duration. No timeout is
-//! enforced on the probe child (it runs off the UI thread, and `-i`
-//! header reads are short-lived); a failed probe leaves the probed
+//! stream flags). editor-core owns the JSON spawn runner (T1448)
+//! and both parsers; spawning the stderr-leg program stays here in
+//! [`probe_with_program`], and the pre-wiring local parser
+//! ([`parse_duration_secs`]) remains as the fallback when the
+//! stderr parser yields no duration. The synchronous blocking
+//! helpers ([`probe_with_program`], [`probe_blocking`]) remain
+//! stderr-only; only the background thread is ffprobe-JSON-first.
+//! No timeout is enforced on either probe leg (parity: the JSON
+//! runner is the no-timeout `run_ffprobe_json`, and `-i` header
+//! reads are short-lived); a failed probe leaves the probed
 //! fields at `None` and records why in [`MediaItem::probe_error`]
 //! (never panics, never blocks the UI; see [`probe_status_label`]).
 //!
@@ -921,8 +930,9 @@ pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
 
 /// Parse the whole probe out of `ffprobe`/`ffmpeg -i` stderr via
 /// `editor-core` (`editor_core::probe::parse_ffmpeg_probe`, pure text
-/// in/out -- editor-core has no process-spawn or path-based entry
-/// point, so running the program stays in [`probe_with_program`]).
+/// in/out -- running the stderr-leg program stays in
+/// [`probe_with_program`]; the background thread's ffprobe JSON leg
+/// instead spawns via editor-core's `run_ffprobe_json`).
 /// Falls back to the pre-wiring local [`parse_duration_secs`] for the
 /// duration only when editor-core yields no usable duration (the
 /// fallback value is written into the returned probe), so duration
@@ -951,7 +961,10 @@ pub fn probe_duration_from_stderr(stderr: &str) -> Option<f64> {
 /// Probe program candidates, in order: `OPENREEL_FFPROBE`,
 /// `OPENREEL_FFPROBE_PATH`, `OPENREEL_FFMPEG`, `OPENREEL_FFMPEG_PATH`,
 /// `OPENEDITOR_FFMPEG_PATH` (when set and non-empty), then bare
-/// `"ffprobe"` and `"ffmpeg"` on `PATH`.
+/// `"ffprobe"` and `"ffmpeg"` on `PATH`. This list is the stderr-leg
+/// order verbatim; the background thread additionally derives an
+/// ffprobe JSON candidate per entry (see
+/// `ffprobe_candidate_for_program`) without changing this list.
 pub fn duration_probe_programs() -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
     let mut push = |program: &str| {
@@ -999,10 +1012,29 @@ fn build_probe_args(path: &Path) -> Vec<OsString> {
 /// program could not be spawned at all (`"could not run {program}: …"`),
 /// or it ran but its output carried no usable signal (`"no probe data
 /// from {program}"`; the exit status is ignored, as `ffmpeg -i` with
-/// no output file means an error exit by design).
+/// no output file means an error exit by design). `SkipLeg` is the
+/// ffprobe-JSON-leg equivalent of "not attempted": the JSON runner
+/// refuses a non-UTF-8 input before spawning (the stderr leg handles
+/// such paths natively via `OsString`), so the leg is skipped
+/// silently and never becomes the final probe error.
 enum ProbeAttemptFailure {
     SpawnFailed(String),
     NoSignal(String),
+    SkipLeg,
+}
+
+/// Whether `probe` carries any usable signal: a usable duration, a
+/// sanitized dimension, or a video/audio stream flag. Shared by both
+/// background-probe legs (ffprobe JSON and stderr) so leg-switching
+/// cannot change what counts as success (MEDIAPOOL-FFPROBE-SPEC
+/// §2.4: e.g. a JSON `Ok` probe with only a duration passes, exactly
+/// as the same probe parsed from stderr would).
+fn probe_is_usable(probe: &MediaProbe) -> bool {
+    duration_from_probe(probe).is_some()
+        || sanitized_dimension(probe.width).is_some()
+        || sanitized_dimension(probe.height).is_some()
+        || probe.has_video
+        || probe.has_audio
 }
 
 /// One [`probe_with_program`] attempt, retaining the failure reason
@@ -1021,12 +1053,7 @@ fn probe_with_program_attempt(
             ProbeAttemptFailure::SpawnFailed(format!("could not run {program}: {error}"))
         })?;
     let probe = probe_from_stderr(&String::from_utf8_lossy(&output.stderr));
-    let usable = duration_from_probe(&probe).is_some()
-        || sanitized_dimension(probe.width).is_some()
-        || sanitized_dimension(probe.height).is_some()
-        || probe.has_video
-        || probe.has_audio;
-    if usable {
+    if probe_is_usable(&probe) {
         Ok(probe)
     } else {
         Err(ProbeAttemptFailure::NoSignal(format!(
@@ -1037,17 +1064,19 @@ fn probe_with_program_attempt(
 
 /// Run one probe program against `path` (when `path` is a local file),
 /// parse its stderr via `editor-core` (see [`probe_from_stderr`];
-/// spawning stays here because editor-core is pure-text only), and
-/// retain the whole [`MediaProbe`]. Blocking; call only from a worker
-/// thread. The exit status is ignored (`ffmpeg -i` with no output
-/// means an error exit by design). Returns `None` for a missing
-/// program or when the output carries no usable signal at all (no
-/// usable duration, no sanitized dimension, and no video/audio
-/// stream), so callers trying several programs in order move on to
-/// the next candidate instead of settling for a garbage parse -- the
-/// same fallback role the duration-only probe's `None` played. (The
-/// background-probe path uses `probe_with_program_attempt` directly
-/// so it can retain *why* an attempt failed.)
+/// spawning the stderr leg stays here), and retain the whole
+/// [`MediaProbe`]. Blocking; call only from a worker thread. The
+/// exit status is ignored (`ffmpeg -i` with no output means an error
+/// exit by design). Returns `None` for a missing program or when the
+/// output carries no usable signal at all (no usable duration, no
+/// sanitized dimension, and no video/audio stream), so callers
+/// trying several programs in order move on to the next candidate
+/// instead of settling for a garbage parse -- the same fallback role
+/// the duration-only probe's `None` played. This blocking helper is
+/// deliberately stderr-only (MEDIAPOOL-FFPROBE-SPEC §6.4): the
+/// background thread instead goes through `probe_one_with`, which
+/// tries the ffprobe JSON leg first and this attempt as its
+/// fallback leg, retaining *why* each attempt failed.
 pub fn probe_with_program(program: &str, path: &Path) -> Option<MediaProbe> {
     probe_with_program_attempt(program, path).ok()
 }
@@ -1072,6 +1101,170 @@ pub fn probe_duration_blocking(path: &Path) -> Option<f64> {
     duration_probe_programs()
         .iter()
         .find_map(|program| probe_duration_with_program(program, path))
+}
+
+/// Map one `run_ffprobe_json` error string onto the pool's failure
+/// taxonomy (MEDIAPOOL-FFPROBE-SPEC §4.2): the runner's not-found and
+/// spawn-failure shapes become `SpawnFailed` wrapped in the pool's
+/// `"could not run {path}: …"` convention; a non-UTF-8 input becomes
+/// `SkipLeg` (skipped silently -- the stderr leg handles such paths);
+/// every other runner error (nonzero exit, invalid JSON, no streams)
+/// becomes `NoSignal` carrying the runner's string. Pure.
+fn classify_ffprobe_json_error(ffprobe: &Path, error: &str) -> ProbeAttemptFailure {
+    if error.starts_with("input path is not valid UTF-8") {
+        ProbeAttemptFailure::SkipLeg
+    } else if error.starts_with("ffprobe not found")
+        || error.starts_with("failed to run ffprobe")
+    {
+        ProbeAttemptFailure::SpawnFailed(format!(
+            "could not run {}: {error}",
+            ffprobe.display()
+        ))
+    } else {
+        ProbeAttemptFailure::NoSignal(error.to_string())
+    }
+}
+
+/// The ffprobe JSON candidate for one stderr-leg program, if any:
+/// a ffprobe-named program (file stem `ffprobe`, e.g. from
+/// `OPENREEL_FFPROBE`) nominates itself directly; an ffmpeg-like
+/// program (file stem `ffmpeg`) nominates its sibling via
+/// `editor_core::probe::sibling_ffprobe_path`. Both require a
+/// non-empty directory component: a bare `"ffmpeg"`/`"ffprobe"`
+/// would resolve the sibling relative to the current directory
+/// rather than via `PATH`, which `run_ffprobe_json`'s existence
+/// check cannot honor (spec §6.1), so bare names nominate nothing
+/// and keep today's PATH-only stderr leg. Any other program name
+/// nominates nothing. Pure path arithmetic; the candidate's
+/// existence as a file is gated by the JSON runner attempt itself
+/// (see `probe_ffprobe_json_real`). Matching on the file stem is
+/// ASCII case-insensitive (`FFMPEG.EXE` counts), and the sibling's
+/// extension is preserved verbatim by `sibling_ffprobe_path`.
+fn ffprobe_candidate_for_program(program: &str) -> Option<PathBuf> {
+    let program_path = Path::new(program);
+    let stem = program_path.file_stem()?.to_str()?;
+    let is_ffprobe = stem.eq_ignore_ascii_case("ffprobe");
+    let is_ffmpeg = stem.eq_ignore_ascii_case("ffmpeg");
+    if !is_ffprobe && !is_ffmpeg {
+        return None;
+    }
+    let parent = program_path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    if is_ffprobe {
+        Some(program_path.to_path_buf())
+    } else {
+        Some(editor_core::probe::sibling_ffprobe_path(program_path))
+    }
+}
+
+/// Production ffprobe JSON attempt: gate on `ffprobe` being a file
+/// (so a missing sibling costs no spawn and surfaces the runner's
+/// not-found shape, which `probe_one_with` then falls through from),
+/// then delegate to editor-core's no-timeout `run_ffprobe_json`
+/// (MEDIAPOOL-FFPROBE-SPEC §3 parity: no timeout added here).
+fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, String> {
+    if !ffprobe.is_file() {
+        return Err(format!("ffprobe not found: {}", ffprobe.display()));
+    }
+    editor_core::probe::run_ffprobe_json(ffprobe, path)
+}
+
+/// Probe `path` by trying `programs` (the [`duration_probe_programs`]
+/// list) in order, per program: first the ffprobe JSON leg when
+/// `ffprobe_candidate_for_program` nominates a candidate (via
+/// `ffprobe_try`), then -- on any JSON-leg failure -- the existing
+/// stderr leg with the same program (`ffmpeg_try`, in production
+/// `probe_with_program_attempt`). A usable JSON probe (see
+/// `probe_is_usable`) short-circuits: `ffmpeg_try` is not called for
+/// that program or any later one. A JSON `Ok` failing the usable
+/// gate, and every JSON `Err` (classified by
+/// `classify_ffprobe_json_error`; `SkipLeg` for non-UTF-8 inputs is
+/// dropped silently), fall through to the same program's stderr leg.
+///
+/// The two `Fn` seams are the production runners by default
+/// (`spawn_probe_thread` passes `probe_ffprobe_json_real` and
+/// `probe_with_program_attempt`); tests inject fakes, which replace
+/// the real attempt wholesale -- including its `is_file` gate -- so
+/// ordering/gating/fallback are pinned without a host ffprobe.
+///
+/// Returns `(probe, error)`: `error` is `None` iff `probe` is
+/// `Some`. On total failure the error text is exactly today's: the
+/// preferred stderr-leg string (last no-signal over last spawn
+/// failure, else `"no probe programs configured"`), because a
+/// stderr attempt ran for every program whenever `programs` is
+/// non-empty. Classified JSON-leg strings are recorded the same way
+/// and surface only if no stderr failure was recorded at all.
+fn probe_one_with<Ffprobe, Ffmpeg>(
+    programs: &[String],
+    path: &Path,
+    ffprobe_try: Ffprobe,
+    ffmpeg_try: Ffmpeg,
+) -> (Option<MediaProbe>, Option<String>)
+where
+    Ffprobe: Fn(&Path, &Path) -> Result<MediaProbe, String>,
+    Ffmpeg: Fn(&str, &Path) -> Result<MediaProbe, ProbeAttemptFailure>,
+{
+    let mut probe: Option<MediaProbe> = None;
+    let mut spawn_error: Option<String> = None;
+    let mut no_signal_error: Option<String> = None;
+    let mut json_spawn_error: Option<String> = None;
+    let mut json_no_signal_error: Option<String> = None;
+    for program in programs {
+        if let Some(candidate) = ffprobe_candidate_for_program(program) {
+            match ffprobe_try(&candidate, path) {
+                Ok(found) if probe_is_usable(&found) => {
+                    probe = Some(found);
+                    break;
+                }
+                Ok(_) => {
+                    json_no_signal_error = Some(format!(
+                        "no probe data from {}",
+                        candidate.display()
+                    ));
+                }
+                Err(error) => match classify_ffprobe_json_error(&candidate, &error) {
+                    ProbeAttemptFailure::SpawnFailed(classified) => {
+                        json_spawn_error = Some(classified);
+                    }
+                    ProbeAttemptFailure::NoSignal(classified) => {
+                        json_no_signal_error = Some(classified);
+                    }
+                    ProbeAttemptFailure::SkipLeg => {}
+                },
+            }
+        }
+        match ffmpeg_try(program, path) {
+            Ok(found) => {
+                probe = Some(found);
+                break;
+            }
+            Err(ProbeAttemptFailure::SpawnFailed(error)) => {
+                spawn_error = Some(error);
+            }
+            Err(ProbeAttemptFailure::NoSignal(error)) => {
+                no_signal_error = Some(error);
+            }
+            // The stderr attempt never yields SkipLeg; an injected
+            // fake returning it is likewise dropped, as for the JSON leg.
+            Err(ProbeAttemptFailure::SkipLeg) => {}
+        }
+    }
+    let error = if probe.is_some() {
+        None
+    } else if let Some(error) = no_signal_error {
+        Some(error)
+    } else if let Some(error) = spawn_error {
+        Some(error)
+    } else if let Some(error) = json_no_signal_error {
+        Some(error)
+    } else if let Some(error) = json_spawn_error {
+        Some(error)
+    } else {
+        Some("no probe programs configured".to_string())
+    };
+    (probe, error)
 }
 
 /// Result of one background probe (`probe: None` = probe failed).
@@ -1108,20 +1301,30 @@ struct ProbeEnvelope {
 }
 
 /// Spawn a named background thread that probes `programs` in order for
-/// `id`/`path` and reports exactly one [`ProbeResult`] on `tx`. On
-/// failure the result carries a reason in [`ProbeResult::error`]
-/// instead of a bare `probe: None`: a program that ran but produced
-/// no usable data (`"no probe data from {program}"`) is reported in
-/// preference to a spawn failure (`"could not run {program}: …"`) --
-/// it is the more informative reason (the program exists; the file
-/// yielded nothing) -- and only when no program ran at all does the
-/// spawn failure surface. Success reports `error: None`. A
+/// `id`/`path` and reports exactly one [`ProbeResult`] on `tx`. The
+/// worker is `probe_one_with` over the production runners: per
+/// program it tries the ffprobe JSON leg first when a candidate
+/// exists (ffprobe-named program directly, or the sibling ffprobe
+/// beside an ffmpeg-like program, file-gated inside
+/// `probe_ffprobe_json_real`, no timeout on either leg), falling
+/// through to the existing stderr leg with the same program on any
+/// JSON-leg failure. On failure the result carries a reason in
+/// [`ProbeResult::error`] instead of a bare `probe: None`: a program
+/// that ran but produced no usable data (`"no probe data from
+/// {program}"`) is reported in preference to a spawn failure
+/// (`"could not run {program}: …"`) -- it is the more informative
+/// reason (the program exists; the file yielded nothing) -- and only
+/// when no program ran at all does the spawn failure surface; these
+/// stderr-leg strings remain the total-failure text exactly as
+/// before the JSON leg existed. Success reports `error: None`. A
 /// thread-spawn failure reports `probe: None` with a
 /// `"could not start probe thread: …"` reason instead (a send on a
 /// disconnected channel is simply dropped, as before). Every report
 /// is wrapped in a [`ProbeEnvelope`] tagged with `generation` (the
 /// pool generation captured at request time), so the poll can drop
-/// it if the generation has since advanced.
+/// it if the generation has since advanced; both probe legs run
+/// inside this one worker before the single send, so exactly one
+/// envelope is reported per item.
 fn spawn_probe_thread(
     tx: Sender<ProbeEnvelope>,
     generation: GenerationToken,
@@ -1997,6 +2200,19 @@ impl MediaPool {
 /// unknown (`duration_sec: None`, e.g. not yet probed or a still image).
 pub const DEFAULT_MEDIA_CLIP_DURATION_SEC: f64 = 5.0;
 
+/// Bucket count for the whole-clip peaks [`media_item_to_timeline_clip`]
+/// looks up via [`crate::waveform::cached_peaks_for_media`] (T1496).
+/// That lookup is exact-match -- a sidecar hits only when its stored
+/// bucket count equals the requested count -- so this must be the count
+/// peaks were decoded at. `waveform::decode_peaks_for_media` takes its
+/// bucket count as a parameter and `waveform.rs` defines no
+/// bucket-count constant; its sole production caller (the app's
+/// waveform spawn) passes `128`, and a successful decode saves the
+/// sidecar at exactly that count. Keep this in sync with that call
+/// site: a mismatch is simply a cache miss (the clip paints solid,
+/// `peaks: None`), never a decode on this path.
+pub const TIMELINE_CLIP_PEAK_BUCKETS: usize = 128;
+
 /// Timeline clip fill colour for [`MediaKind::Video`] items (blue).
 pub const VIDEO_CLIP_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 140, 220);
 /// Timeline clip fill colour for [`MediaKind::Audio`] items (green).
@@ -2025,19 +2241,40 @@ pub fn timeline_color_for_kind(kind: MediaKind) -> egui::Color32 {
 /// [`MediaKind`] (see [`timeline_color_for_kind`]). Duration/start
 /// sanitization is [`timeline::TimelineClip::new`]'s (invalid values
 /// become `0.0`).
+///
+/// Peaks (T1496, per the T1433 finding that this conversion attached
+/// none, so every clip/overview strip painted flat): when a valid
+/// peaks sidecar already exists for `item.path` at
+/// [`TIMELINE_CLIP_PEAK_BUCKETS`] buckets, its whole-clip peaks are
+/// attached via [`timeline::TimelineClip::with_peaks`] -- the
+/// resolution painting expects, as
+/// [`timeline::peaks_for_clip_range`] stretches the stored peaks
+/// across the clip rect unchanged. This is cache-only: no audio is
+/// decoded here (this conversion never spawns a decode); decoding
+/// happens in the pool probe/decode flow elsewhere (the
+/// `waveform::decode_peaks_for_media` worker), which generates the
+/// cache sidecar this lookup reads. A missing, stale, or
+/// wrong-resolution cache -- or an empty one -- leaves `peaks` as
+/// `None`, exactly as before. There is deliberately no
+/// [`MediaKind`] guard: media that was never decoded has no sidecar
+/// (a miss), and whatever valid cached peaks exist are attached.
 pub fn media_item_to_timeline_clip(
     item: &MediaItem,
     track: usize,
     start_sec: f32,
 ) -> timeline::TimelineClip {
     let duration_sec = item.duration_sec.unwrap_or(DEFAULT_MEDIA_CLIP_DURATION_SEC) as f32;
-    timeline::TimelineClip::new(
+    let clip = timeline::TimelineClip::new(
         track,
         start_sec,
         duration_sec,
         item.name.clone(),
         timeline_color_for_kind(item.kind),
-    )
+    );
+    match crate::waveform::cached_peaks_for_media(&item.path, TIMELINE_CLIP_PEAK_BUCKETS) {
+        Some(peaks) if !peaks.is_empty() => clip.with_peaks(peaks),
+        _ => clip,
+    }
 }
 
 /// Append the pooled item `id` to `clips` on `track`, starting at the
@@ -3109,6 +3346,64 @@ mod tests {
         // A known duration is used as-is (not replaced by the default).
         let item = pooled_item("/media/unprobed.mp4", Some(0.5));
         assert_eq!(media_item_to_timeline_clip(&item, 0, 0.0).duration_sec, 0.5);
+    }
+
+    #[test]
+    fn media_item_to_timeline_clip_attaches_cached_peaks_at_clip_bucket_count() {
+        // T1496: a valid peaks sidecar already on disk (written here
+        // with the public waveform save fns, as `waveform.rs`'s own
+        // cache tests do -- the media file is written first so the
+        // save stamps a current v2 fingerprint) is attached whole-clip.
+        // No decode runs: the peaks are the seeded ones, verbatim.
+        let dir = thumb_temp_dir("timeline-peaks");
+        let media_path = dir.join("song.mp3");
+        std::fs::write(&media_path, b"fake mp3 bytes for the v2 peaks key")
+            .expect("write media fixture");
+        // Exact binary fractions (divisor is a power of two), so the
+        // JSON sidecar round-trip is bit-for-bit.
+        let peaks: Vec<f32> = (0..TIMELINE_CLIP_PEAK_BUCKETS)
+            .map(|i| i as f32 / TIMELINE_CLIP_PEAK_BUCKETS as f32)
+            .collect();
+        let cache = crate::waveform::PeaksCache {
+            version: crate::waveform::PEAKS_CACHE_VERSION,
+            buckets: peaks.len(),
+            peaks: peaks.clone(),
+        };
+        crate::waveform::save_peaks_cache(
+            &crate::waveform::peaks_cache_path(&media_path),
+            &cache,
+        )
+        .expect("seed peaks sidecar");
+
+        let mut item = MediaItem::new(&media_path);
+        item.duration_sec = Some(4.0);
+        let clip = media_item_to_timeline_clip(&item, 1, 0.5);
+        assert_eq!(clip.peaks, Some(peaks));
+        assert_eq!(clip.track, 1);
+        assert_eq!(clip.duration_sec, 4.0);
+        assert_eq!(clip.label, "song.mp3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_item_to_timeline_clip_without_peaks_cache_keeps_peaks_none() {
+        // T1496: cache-only attach -- with no sidecar next to the media
+        // the conversion is unchanged (`peaks: None`, no decode).
+        let dir = thumb_temp_dir("timeline-peaks-miss");
+        let media_path = dir.join("clip.mp4");
+        std::fs::write(&media_path, b"fake mp4 bytes, no peaks sidecar")
+            .expect("write media fixture");
+
+        let mut item = MediaItem::new(&media_path);
+        item.duration_sec = Some(2.0);
+        let clip = media_item_to_timeline_clip(&item, 0, 1.0);
+        assert_eq!(clip.peaks, None);
+        assert_eq!(clip.duration_sec, 2.0);
+        assert_eq!(clip.label, "clip.mp4");
+        assert_eq!(clip.color, VIDEO_CLIP_COLOR);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

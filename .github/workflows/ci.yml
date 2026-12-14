@@ -21,8 +21,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # CI-ECONOMICS-SPEC.md Phase 1 (Proposal B1, §4.2-4.3): push-only path filter.
+  # Fail-open: PRs, schedule/dispatch, zero/missing `before`, empty diff, or any
+  # diff error all resolve to ci_relevant=true (run everything). Only a push
+  # whose diff is provably disjoint from the §4.2 ci-relevant set skips the
+  # downstream jobs (which then cost $0). ci.yml itself is ci-relevant, so a
+  # change to this filter tests itself.
+  changes:
+    name: Detect ci-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ci_relevant: ${{ steps.detect.outputs.ci_relevant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need both ends of the push diff
+          persist-credentials: false
+      - id: detect
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }} # push only; '' otherwise
+          BASE_SHA: ${{ github.event.pull_request.base.sha }} # PR only
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          # Fail open on anything we cannot prove disjoint from ci's inputs.
+          relevant=true
+          reason="default fail-open"
+          if [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && \
+             [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if files=$(git diff --name-only "$BEFORE" "$HEAD_SHA" 2>/dev/null) && [ -n "$files" ]; then
+              relevant=false; reason="push diff"
+              while IFS= read -r f; do
+                case "$f" in
+                  apps/web/*|apps/cloud/*|apps/desktop/*|apps/studio/*|\
+                  packages/*|patches/*|scripts/*|\
+                  package.json|pnpm-lock.yaml|pnpm-workspace.yaml|\
+                  tsconfig.base.json|.github/workflows/ci.yml)
+                    relevant=true; echo "ci-relevant: $f"; break ;;
+                esac
+              done <<< "$files"
+            fi
+          elif [ "$EVENT" = "pull_request" ]; then
+            relevant=true; reason="PR always full" # §4.4; no diff needed
+          else
+            relevant=true; reason="schedule/dispatch always full"
+          fi
+          echo "ci_relevant=$relevant" >> "$GITHUB_OUTPUT"
+          echo "ci_relevant=$relevant ($reason)"
+
   test:
     name: Test & Lint
+    needs: changes
+    if: ${{ needs.changes.outputs.ci_relevant == 'true' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -72,7 +125,8 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: test
+    needs: [changes, test]
+    if: ${{ needs.changes.outputs.ci_relevant == 'true' }}
 
     steps:
       - name: Checkout repository
@@ -98,6 +152,8 @@ jobs:
   # Real input-to-paint and CPU-trace budgets stay in the scheduled perf-gate workflow.
   perf-smoke:
     name: Perf smoke (bundle budgets + render counts)
+    needs: changes
+    if: ${{ needs.changes.outputs.ci_relevant == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -131,6 +187,8 @@ jobs:
 
   e2e:
     name: E2E (Playwright ${{ matrix.shard }}/10)
+    needs: changes
+    if: ${{ needs.changes.outputs.ci_relevant == 'true' }}
     # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.60 cannot install Chromium on.
     runs-on: ubuntu-24.04
     timeout-minutes: 75

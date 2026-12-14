@@ -2338,6 +2338,131 @@ fn summarize_backend_probe(probe: &BackendProbe) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Library-side recording helpers (T1483; VOICEOVER-RECORD-SPEC.md §4.4/§6/§8.3)
+//
+// These sequence the existing `CpalCaptureBackend` setters + trait calls
+// for the app integrator (spec §4.4 `voiceover_start_recording`):
+// `set_device_name`, then `set_output_directory`, then the trait
+// `start_recording(device)`. The backend has no countdown or mute
+// concept (spec §4.4/§7.6): the countdown is panel timing (call
+// `start_recording` when the panel flips `Countdown -> Recording`, or
+// directly for a zero-count-in start) and muting timeline playback is
+// the caller's transport action. Both values are therefore only
+// sanitized/carried through here, never slept on or applied to a
+// transport this module does not own.
+// ---------------------------------------------------------------------------
+
+/// Sanitize a countdown/pre-roll in seconds for [`start_recording`]:
+/// finite values clamp to `0.0..=5.0` ([`MAX_PRE_ROLL_SECONDS`]),
+/// non-finite values become `0.0`. This is the `f64` mirror of the
+/// prefs clamp [`clamp_countdown_sec`] (unlike [`clamp_pre_roll`], it
+/// neither rounds nor defaults NaN to 3 s).
+pub fn sanitize_countdown(countdown_sec: f64) -> f64 {
+    if countdown_sec.is_finite() {
+        countdown_sec.clamp(0.0, MAX_PRE_ROLL_SECONDS as f64)
+    } else {
+        0.0
+    }
+}
+
+/// What a successful [`start_recording`] call started: the device the
+/// backend actually opened (`active_device`; `None` = the system
+/// default under an unreadable name, including the vanished-device
+/// fallback of [`resolve_device_name`]), the effective output
+/// directory, and the sanitized countdown / mute flag carried for
+/// the caller (see the section docs -- the backend consumes neither).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingStart {
+    /// Device actually opened, if the backend could name it.
+    pub device_used: Option<String>,
+    /// Directory take files are allocated in (the requested
+    /// directory, or the backend default temp directory when the
+    /// requested one was empty).
+    pub output_directory: PathBuf,
+    /// Countdown sanitized via [`sanitize_countdown`].
+    pub countdown_sec: f64,
+    /// Mute-playback-while-recording pref, carried verbatim for the
+    /// caller's transport handling (spec §7.6).
+    pub muted_while_recording: bool,
+}
+
+/// Start recording on `backend` into `output_directory`, following
+/// the spec §4.4 sequence: store the device selection, clear any
+/// sticky explicit output path so directory allocation wins (spec
+/// §6 forbids `set_output_path` in v1 -- it is never cleared by
+/// teardown and would overwrite the same file every take), set the
+/// output directory, then call the trait
+/// `CaptureBackend::start_recording` with the device argument
+/// verbatim (the backend re-sanitizes blank/placeholder to the
+/// system default and falls back to it once for a vanished mic).
+///
+/// `countdown_sec` is sanitized via [`sanitize_countdown`] and
+/// `muted_while_recording` carried into [`RecordingStart`] only --
+/// this helper neither waits out a countdown nor touches a
+/// transport (see the section docs). A backend already monitoring
+/// (warmed by the panel during its countdown) reuses its live
+/// stream unless a different named device is requested.
+///
+/// Errors are the typed [`VoiceoverError`]'s `Display` string;
+/// `VoiceoverError::code()` is not preserved, so a caller that
+/// needs the stable code should drive the trait/backend directly
+/// as in spec §4.4.
+pub fn start_recording(
+    backend: &mut CpalCaptureBackend,
+    device_name: Option<&str>,
+    output_directory: &Path,
+    countdown_sec: f64,
+    muted_while_recording: bool,
+) -> Result<RecordingStart, String> {
+    let countdown_sec = sanitize_countdown(countdown_sec);
+    let output_directory = if output_directory.as_os_str().is_empty() {
+        std::env::temp_dir().join("openreel-voiceover")
+    } else {
+        output_directory.to_path_buf()
+    };
+    backend.set_device_name(device_name);
+    backend.take_output_path = None;
+    backend.set_output_directory(output_directory.clone());
+    CaptureBackend::start_recording(backend, device_name)
+        .map_err(|error| error.to_string())?;
+    Ok(RecordingStart {
+        device_used: backend.active_device.clone(),
+        output_directory,
+        countdown_sec,
+        muted_while_recording,
+    })
+}
+
+/// Poll the backend's first stream error since the current start
+/// (spec §8.3): a thin wrapper over
+/// [`CpalCaptureBackend::stream_error`], which returns the cpal
+/// error callback's `Display` string. The poll is non-consuming
+/// (the slot is a clone, cleared by the next start/`cancel`), so
+/// calling it every frame cannot double-fire after the caller's
+/// `cancel()`. On `Some(msg)` the spec dispatch is `cancel()` plus
+/// failing the panel with `VoiceoverError::DeviceUnavailable(msg)`.
+pub fn recording_error_poll(backend: &CpalCaptureBackend) -> Option<String> {
+    backend.stream_error()
+}
+
+/// Stop the take in progress on `backend` and return it (spec
+/// §7.2, minus the panel repair dance, which is app-side).
+///
+/// Direct mapping of the trait `CaptureBackend::stop`: the
+/// existing [`RecordedTake`] carries the written WAV as `path`
+/// (a `String` -- wrap with `PathBuf::from(&take.path)` where a
+/// `PathBuf` is needed), `duration_sec` as written frames per
+/// sample rate (never wall-clock), and `device`. Errors are the
+/// typed [`VoiceoverError`]'s `Display` string; on `Err` the
+/// backend has already torn the stream down (and deleted a
+/// zero-frame/failed WAV). Callers should poll
+/// [`recording_error_poll`] before stopping (spec §7.2/§8.3) so a
+/// stream that died mid-take is cancelled instead of finalized.
+pub fn stop_recording(backend: &mut CpalCaptureBackend) -> Result<RecordedTake, String> {
+    CaptureBackend::stop(backend).map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // State + events + pure transitions
 // ---------------------------------------------------------------------------
 
@@ -5713,5 +5838,162 @@ mod tests {
             assert!(rest.contains("kHz, "), "summary carries a rate: {summary:?}");
             assert!(rest.ends_with("ch)"), "summary carries channels: {summary:?}");
         }
+    }
+
+    // --- T1483: library-side recording helpers ---------------------------
+    // Pure parts are exact; the bogus-device start is shape-only
+    // because device resolution falls back to the system default
+    // silently when any mic exists (spec §4.4, `resolve_device_name`),
+    // and only a mic-less host deterministically errors. The real
+    // record attempt stays in the `#[ignore]`d manual smoke below,
+    // mirroring `cpal_backend_hardware_smoke_manual_only`.
+
+    #[test]
+    fn sanitize_countdown_mirrors_prefs_clamp_in_f64() {
+        assert_eq!(sanitize_countdown(0.0), 0.0);
+        assert_eq!(sanitize_countdown(2.5), 2.5);
+        assert_eq!(sanitize_countdown(5.0), MAX_PRE_ROLL_SECONDS as f64);
+        assert_eq!(sanitize_countdown(99.0), MAX_PRE_ROLL_SECONDS as f64);
+        assert_eq!(sanitize_countdown(1e300), MAX_PRE_ROLL_SECONDS as f64);
+        assert_eq!(sanitize_countdown(-1.0), 0.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                sanitize_countdown(bad),
+                0.0,
+                "non-finite {bad} -> 0 (prefs convention, not the web default)"
+            );
+        }
+        for value in [0.0f64, 0.5, 2.5, 5.0, 99.0] {
+            assert_eq!(
+                sanitize_countdown(value),
+                f64::from(clamp_countdown_sec(value as f32)),
+                "agrees with clamp_countdown_sec for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_error_poll_and_stop_recording_idle_shape() {
+        let mut backend = CpalCaptureBackend::new();
+        assert_eq!(recording_error_poll(&backend), None);
+        assert_eq!(recording_error_poll(&backend), backend.stream_error());
+
+        // The poll never consumes the slot (spec §8.3): a repeated
+        // poll reports the same error until `cancel()` clears it.
+        *lock_mutex(&backend.stream_error_slot) = Some("device gone".to_string());
+        assert_eq!(
+            recording_error_poll(&backend),
+            Some("device gone".to_string())
+        );
+        assert_eq!(
+            recording_error_poll(&backend),
+            Some("device gone".to_string()),
+            "poll is non-consuming"
+        );
+        backend.cancel();
+        assert_eq!(recording_error_poll(&backend), None);
+
+        // Idle stop is the backend's typed InvalidTransition,
+        // flattened to its Display string; no take is invented.
+        match stop_recording(&mut backend) {
+            Err(message) => assert!(
+                message.contains("stop called with no active capture"),
+                "idle stop message: {message:?}"
+            ),
+            Ok(take) => panic!("idle stop_recording must not invent a take: {take:?}"),
+        }
+        assert!(!backend.is_recording() && !backend.is_monitoring());
+    }
+
+    #[test]
+    fn start_recording_bogus_device_is_shape_only_err_or_ok() {
+        let directory = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t1483-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut backend = CpalCaptureBackend::new();
+        let result = start_recording(
+            &mut backend,
+            Some("No Such Microphone (T1483)"),
+            &directory,
+            2.5,
+            true,
+        );
+        match result {
+            Ok(start) => {
+                // A real mic existed, so the bogus name fell back to
+                // the system default (spec §4.4): assert the carried
+                // shape only, never that the bogus device was used.
+                assert_eq!(start.output_directory, directory);
+                assert_eq!(start.countdown_sec, 2.5);
+                assert!(start.muted_while_recording);
+                if let Some(used) = start.device_used.as_deref() {
+                    assert!(!used.trim().is_empty(), "used device name is usable");
+                    assert_eq!(used, used.trim(), "used device name is trimmed");
+                }
+                assert!(backend.is_recording());
+                backend.cancel();
+                assert!(!backend.is_recording());
+            }
+            Err(message) => {
+                assert!(
+                    !message.trim().is_empty(),
+                    "start failure is a display-ready message"
+                );
+                assert!(!backend.is_recording());
+                assert_eq!(recording_error_poll(&backend), backend.stream_error());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[ignore = "needs a microphone: manual verification only (MIGRATION 3.9.1 I+G); CI runners have no mic"]
+    fn recording_helpers_hardware_record_smoke_manual_only() {
+        let directory = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t1483-smoke-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut backend = CpalCaptureBackend::new();
+        match start_recording(&mut backend, None, &directory, 0.0, true) {
+            Ok(start) => {
+                assert_eq!(start.output_directory, directory);
+                assert_eq!(start.countdown_sec, 0.0);
+                assert!(start.muted_while_recording);
+                assert!(backend.is_recording());
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                match recording_error_poll(&backend) {
+                    Some(message) => {
+                        assert!(!message.trim().is_empty(), "polled error is usable")
+                    }
+                    None => match stop_recording(&mut backend) {
+                        Ok(take) => {
+                            assert!(
+                                take.duration_sec > 0.0,
+                                "frames-based duration is positive: {take:?}"
+                            );
+                            assert!(
+                                Path::new(&take.path).exists(),
+                                "wav was written: {}",
+                                take.path
+                            );
+                            let _ = std::fs::remove_file(&take.path);
+                        }
+                        Err(message) => assert!(
+                            !message.trim().is_empty(),
+                            "stop error is display-ready (e.g. zero-frame): {message}"
+                        ),
+                    },
+                }
+            }
+            Err(message) => assert!(
+                !message.trim().is_empty(),
+                "no-device manual outcome stays display-ready: {message}"
+            ),
+        }
+        backend.cancel();
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

@@ -181,9 +181,9 @@ None of these were made by T1063. Current state verified read-only against
    ```
    Adding `"rlib"` alongside `"cdylib"` keeps the desktop binary/tests
    linking the same library target (confirm at P0; keep the `[[bin]]`
-   `openeditor-native` for desktop). Today the lib is
-   `openreel_native_editor` (`Cargo.toml:13-15`) with no `crate-type` —
-   **this change is required before cargo-ndk has anything to stage.**
+   `openeditor-native` for desktop). PR-A has applied this change: the
+   lib is now `main` with `crate-type = ["cdylib", "rlib"]` —
+   **this change was required before cargo-ndk has anything to stage.**
 2. **Activity-backend feature (preferred) vs direct `android-activity` dep.**
    Preferred: enable ONE eframe feature —
    `eframe = { version = "0.29", features = ["wgpu", "android-native-activity"] }`

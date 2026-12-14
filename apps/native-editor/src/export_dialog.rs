@@ -282,6 +282,24 @@ pub fn settings_error(settings: &ExportSettings) -> Option<String> {
     build_ffmpeg_args(settings, &VideoInputSpec::Pipe, None).err()
 }
 
+/// Recorded error when caption burn-in is requested but the configured
+/// ffmpeg cannot burn subtitles in (see [`burn_in_probe_ok`]):
+/// [`ExportDialogState::confirm_and_start_export`] aborts with exactly
+/// this string instead of silently exporting without burn-in.
+pub const BURN_IN_UNAVAILABLE_ERROR: &str =
+    "subtitle burn-in unavailable (ffmpeg lacks subtitles filter)";
+
+/// Whether a `subtitles`-filter probe outcome permits a burn-in
+/// export: only an affirmative probe (`Ok(true)` from
+/// `editor_core::ffmpeg::filter_available`) does. `Ok(false)` (filter
+/// absent) and any `Err` (ffmpeg missing/unspawnable, `-filters`
+/// failure) both gate the export off -- the dialog reports
+/// [`BURN_IN_UNAVAILABLE_ERROR`] rather than pretending burn-in
+/// happened. Pure, so the gate is unit-testable without a real ffmpeg.
+pub fn burn_in_probe_ok(probe: Result<bool, String>) -> bool {
+    matches!(probe, Ok(true))
+}
+
 /// Apply a resolution of `width`x`height` to `settings`, setting only
 /// [`ExportSettings::width`] and [`ExportSettings::height`].
 ///
@@ -557,18 +575,30 @@ pub fn save_export_dialog_for_format(
     default_name: &str,
     format: ExportFormat,
 ) -> Option<PathBuf> {
-    let default_name_owned = if default_name.trim().is_empty() {
-        default_export_file_name_for_format(format)
-    } else {
-        default_name.to_owned()
-    };
-    let default_name = default_name_owned.as_str();
-    rfd::FileDialog::new()
-        .add_filter("MP4/MKV Video", EXPORT_EXTENSIONS)
-        .set_title("Export Video")
-        .set_file_name(default_name)
-        .save_file()
-        .map(|path| ensure_format_extension(&path, format))
+    // PR-A (Android P0): rfd 0.15 has no Android backend, so the dialog
+    // call is gated out on Android and this returns `None` — the same
+    // value a cancelled dialog yields — until a SAF picker lands (P1).
+    // The desktop path below is unchanged.
+    #[cfg(target_os = "android")]
+    {
+        let _ = (default_name, format);
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let default_name_owned = if default_name.trim().is_empty() {
+            default_export_file_name_for_format(format)
+        } else {
+            default_name.to_owned()
+        };
+        let default_name = default_name_owned.as_str();
+        rfd::FileDialog::new()
+            .add_filter("MP4/MKV Video", EXPORT_EXTENSIONS)
+            .set_title("Export Video")
+            .set_file_name(default_name)
+            .save_file()
+            .map(|path| ensure_format_extension(&path, format))
+    }
 }
 
 /// [`save_export_dialog_for_format`] with the default MP4 format, kept
@@ -707,11 +737,17 @@ pub struct ExportDialogState {
     /// Dialog-state only, by design: this is deliberately *not* a field
     /// of [`ExportSettings`] and is *not* written by
     /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
-    /// so persisted settings/queue snapshots are unchanged. Threading
-    /// this flag into the queue runner's ctx (the `with_caption_burn_in`
-    /// step, T1314) is the integrator's runner step, not this dialog's;
-    /// this dialog only records the user's choice, whose ASS sidecar +
-    /// libass requirements are checked at export time.
+    /// so persisted settings/queue snapshots are unchanged. At confirm
+    /// time [`Self::confirm_and_start_export`] gates this toggle on an
+    /// ffmpeg `subtitles`-filter probe (see [`burn_in_probe_ok`]) and
+    /// aborts with [`BURN_IN_UNAVAILABLE_ERROR`] when the filter is
+    /// unavailable. The burn-in itself is not threaded any further yet:
+    /// this dialog owns no caption cues / ASS sidecar (confirm receives
+    /// none), and [`ExportRunner`] has no burn-in field -- its ctx
+    /// builder passes `burn_in_ass = None` -- so supplying the sidecar
+    /// through the runner (the `with_caption_burn_in` step, T1314)
+    /// remains the follow-up; a passing probe alone does not burn
+    /// captions in.
     pub burn_in_captions: bool,
     /// Loudness-normalize toggle edited by the window's
     /// "Loudness normalize (single-pass)" checkbox (default `false`;
@@ -720,11 +756,10 @@ pub struct ExportDialogState {
     /// Dialog-state only, by design: this is deliberately *not* a field
     /// of [`ExportSettings`] and is *not* written by
     /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
-    /// so persisted settings/queue snapshots are unchanged. Threading
-    /// this flag into the queue runner's ctx is the integrator's runner
-    /// step, not this dialog's: editor-core already accepts a strict-bool
-    /// `loudnorm` ctx key (T1374), so the integrator sets that ctx key
-    /// when this toggle is on; this dialog only records the choice.
+    /// so persisted settings/queue snapshots are unchanged.
+    /// [`Self::confirm_and_start_export`] threads this toggle into the
+    /// queued runner via [`ExportRunner::with_loudnorm`] (T1455), which
+    /// sets the strict-bool `loudnorm` ctx key (T1374) when on.
     pub loudnorm: bool,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
@@ -756,12 +791,13 @@ impl ExportDialogState {
     /// deliberately *not* included: a snapshot taken mid-export or after
     /// a failure restores as plain settings, never as a resumed run.
     /// `burn_in_captions` is likewise deliberately *not* included: it
-    /// is dialog-state only (not an [`ExportSettings`] field), and
-    /// threading it into the queue runner's ctx (`with_caption_burn_in`,
-    /// T1314) is the integrator's runner step. `loudnorm` is likewise
-    /// deliberately *not* included, for the same reason; threading it
-    /// into the runner's ctx (the strict-bool `loudnorm` key, T1374) is
-    /// likewise the integrator's runner step.
+    /// is dialog-state only (not an [`ExportSettings`] field); confirm
+    /// only probe-gates it today, and threading it into the queue
+    /// runner's ctx (`with_caption_burn_in`, T1314) remains the runner
+    /// follow-up (see the field doc). `loudnorm` is likewise
+    /// deliberately *not* included, for the same reason; confirm
+    /// instead threads the in-memory toggle into the runner via
+    /// [`ExportRunner::with_loudnorm`].
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -842,10 +878,19 @@ impl ExportDialogState {
     /// dialog-confirm -> enqueue -> runner-start wiring.
     ///
     /// Validates the settings first (invalid settings record
-    /// `result = Err(..)`, enqueue nothing, and return `None`), then
+    /// `result = Err(..)`, enqueue nothing, and return `None`); when
+    /// caption burn-in is toggled on, probes the configured ffmpeg for
+    /// the `subtitles` filter next and likewise aborts (recording
+    /// [`BURN_IN_UNAVAILABLE_ERROR`], enqueueing nothing) when the
+    /// probe is not affirmative (see [`burn_in_probe_ok`]). Otherwise
     /// enqueues a clone of them, marks the dialog started, and claims
     /// the next queued job on a background thread with a fresh
-    /// [`ExportRunner`] fed by `frame_provider`. Returns the runner and
+    /// [`ExportRunner`] -- its loudnorm threaded from
+    /// [`Self::loudnorm`] via [`ExportRunner::with_loudnorm`] -- fed by
+    /// `frame_provider`. Caption burn-in is probe-gated only: confirm
+    /// receives no cues/sidecar and [`ExportRunner`] has no burn-in
+    /// field, so no `captionBurnIn` ctx keys are set yet (see
+    /// [`Self::burn_in_captions`]). Returns the runner and
     /// the worker handle: keep the runner `Arc` to cancel
     /// (`export_queue::cancel_export` with the job id from
     /// [`Self::enqueue_to_queue`]-style bookkeeping -- note the handle's
@@ -869,17 +914,30 @@ impl ExportDialogState {
             self.result = Some(Err(error));
             return None;
         }
+        let program = ffmpeg_program();
+        if self.burn_in_captions
+            && !burn_in_probe_ok(editor_core::ffmpeg::filter_available(
+                Path::new(&program),
+                "subtitles",
+            ))
+        {
+            self.result = Some(Err(BURN_IN_UNAVAILABLE_ERROR.to_string()));
+            return None;
+        }
         let _job_id = self.enqueue_to_queue(&queue);
         self.started = true;
         self.progress = None;
         self.result = None;
 
-        let runner = Arc::new(ExportRunner::new(ExportRunnerConfig {
-            ffmpeg_program: ffmpeg_program(),
-            wav_path: wav,
-            duration_sec,
-            total_frames,
-        }));
+        let runner = Arc::new(
+            ExportRunner::new(ExportRunnerConfig {
+                ffmpeg_program: program,
+                wav_path: wav,
+                duration_sec,
+                total_frames,
+            })
+            .with_loudnorm(self.loudnorm),
+        );
         match run_next_in_background_with_runner(queue, Arc::clone(&runner), frame_provider) {
             Some(handle) => Some((runner, handle)),
             None => {
@@ -2164,6 +2222,60 @@ mod tests {
             other => panic!("expected recorded validation Err, got {other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn confirm_and_start_export_threads_loudnorm_toggle_into_runner() {
+        // The returned runner `Arc` is the seam: `total_frames == 0`
+        // makes the worker fail in `ExportRunner::execute` before any
+        // ffmpeg spawn or provider call (and with no WAV the loudnorm
+        // plan cannot spawn a measure pass either), so both toggle
+        // values can be captured synchronously via `runner.loudnorm()`
+        // and the worker joined without running an encode.
+        for loudnorm in [true, false] {
+            let mut state = ExportDialogState::default();
+            state.loudnorm = loudnorm;
+            let queue = Arc::new(Mutex::new(ExportQueue::new()));
+            let calls = Arc::new(AtomicU64::new(0));
+            let provider_calls = Arc::clone(&calls);
+
+            let started = state.confirm_and_start_export(
+                Arc::clone(&queue),
+                move |_index: u64| -> Result<Vec<u8>, String> {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+                0,
+                3.0,
+                None,
+            );
+            let (runner, handle) =
+                started.expect("valid settings must start the export worker");
+            assert_eq!(runner.loudnorm(), loudnorm, "loudnorm={loudnorm}");
+            assert!(state.started);
+            let _job_id = handle.join().expect("export worker thread must join");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "total_frames=0 must fail before the provider is called"
+            );
+        }
+    }
+
+    #[test]
+    fn burn_in_probe_ok_only_affirmative_probe_permits_burn_in() {
+        // Only `Ok(true)` (ffmpeg lists the `subtitles` filter) permits
+        // the export; an absent filter and any probe error both gate it
+        // off with the exact unavailable error confirm records. Kept
+        // pure-helper level because a confirm-level probe would depend
+        // on the test machine's ffmpeg/env.
+        assert!(burn_in_probe_ok(Ok(true)));
+        assert!(!burn_in_probe_ok(Ok(false)));
+        assert!(!burn_in_probe_ok(Err("ffmpeg not found: ffmpeg".to_string())));
+        assert_eq!(
+            BURN_IN_UNAVAILABLE_ERROR,
+            "subtitle burn-in unavailable (ffmpeg lacks subtitles filter)"
+        );
     }
 
     #[test]

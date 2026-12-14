@@ -14,6 +14,7 @@ pub mod ai_keychain;
 pub mod ai_settings;
 pub mod app;
 pub mod audio_mixdown;
+pub mod audio_preview;
 pub mod audio_rack;
 pub mod autosave;
 pub mod captions;
@@ -62,3 +63,19 @@ pub use project_io::{
     load_project, open_project_dialog, save_project, save_project_dialog, ProjectIoError,
     ProjectModel,
 };
+
+/// Android entrypoint (PR-A): the cdylib's `android_main` symbol. This
+/// must live in the library crate root — the spike workflow builds
+/// `--lib` only (`cargo ndk build --lib`, `cargo check --lib`), so an
+/// `android_main` defined in the desktop binary (`src/main.rs`, which
+/// carries a mirror of this entrypoint) is not linked into
+/// `libmain.so`. NOTE: exact symbol/ABI form must be confirmed against
+/// android-activity 0.6.1 at first CI (source unverified locally);
+/// `#[no_mangle]` shown as in android-activity examples. The crash hook
+/// is installed here too, mirroring desktop `fn main`.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    crate::crash::install_crash_hook();
+    let _ = crate::app::run_native_android(app);
+}

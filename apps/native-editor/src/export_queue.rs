@@ -1416,6 +1416,131 @@ pub fn without_caption_burn_in(ctx: serde_json::Value) -> serde_json::Value {
     ctx
 }
 
+/// Return a copy of ctx with measured (two-pass) loudnorm enabled
+/// (T1481, reconciled with editor-core T1452): the owned `ctx` with
+/// `"loudnormMeasured": {inputI, inputTp, inputLra, inputThresh,
+/// targetOffset}` inserted and any `"loudnorm"` key removed (see the
+/// mutual-exclusion note below); every other key -- e.g. a
+/// `videoFilter` from [`editor_core_ctx_for_settings_with_effects`]
+/// or the caption keys from [`with_caption_burn_in`] -- is preserved
+/// verbatim. The caller's original ctx is untouched when they pass a
+/// clone, as `ctx` is taken by value and only that owned copy is
+/// mutated.
+///
+/// Field mapping is field-for-field from
+/// `editor_core::audio_probe::LoudnormStats` (`audio_probe.rs`:
+/// `input_i`, `input_tp`, `input_lra`, `input_thresh`,
+/// `target_offset`, all `f64`) to the camelCase JSON keys
+/// editor-core's `export_args::parse_loudnorm_measured` reads:
+/// `input_i -> inputI`, `input_tp -> inputTp`,
+/// `input_lra -> inputLra`, `input_thresh -> inputThresh`,
+/// `target_offset -> targetOffset`. Each value is inserted as a JSON
+/// number (never a string), exactly as measured.
+///
+/// Mutual exclusion (T1452 decision, editor-core `export_args.rs`):
+/// `loudnormMeasured` and `loudnorm=true` are mutually exclusive --
+/// supplying both is a downstream `Err` naming both keys, because
+/// the bool selects the single-pass chain while the object selects
+/// the measured chain. Measured mode is therefore requested by the
+/// measured object ALONE (no `loudnorm` bool key), and this helper
+/// enforces that at ctx-build time by removing any pre-existing
+/// `"loudnorm"` key (whatever its value) before inserting
+/// `"loudnormMeasured"`, so a ctx built here can never trip the
+/// downstream mutual-exclusion rejection. Use
+/// [`without_loudnorm_measured`] to toggle measured mode back off;
+/// removing it does not restore a removed `"loudnorm"` key (that
+/// key alone is only loudnormMeasured's counterpart removal, not a
+/// stored predecessor -- re-enable single-pass loudnorm explicitly,
+/// e.g. via [`editor_core_ctx_for_job`] with `loudnorm = true`).
+///
+/// A non-object `ctx` is an `Err` (there are no keys to insert
+/// into). A non-finite measured field (`NaN` / `±∞` in any of the
+/// five stats) is likewise an `Err` naming that field
+/// (`ctx.loudnormMeasured.<key>` and its `LoudnormStats` source
+/// field) -- `serde_json` numbers cannot represent non-finite
+/// values, and editor-core rejects them downstream, so they are
+/// refused up front instead of silently becoming `null`. No other
+/// range policy lives here (e.g. editor-core's `inputLra >= 0`
+/// bound): that verdict stays downstream in
+/// `editor_core::export_args::build_args`, which also enforces the
+/// measured chain's whole-file-only and `audioWavPath` requirements.
+pub fn with_loudnorm_measured(
+    ctx: serde_json::Value,
+    measured: &editor_core::audio_probe::LoudnormStats,
+) -> Result<serde_json::Value, String> {
+    let mut ctx = ctx;
+    if !ctx.is_object() {
+        return Err(
+            "ctx must be a JSON object to add measured loudnorm key \
+             (ctx.loudnormMeasured)"
+                .to_string(),
+        );
+    }
+    // Validate every stat before mutating, so a rejection never
+    // leaves a half-inserted object behind.
+    for (json_key, rust_field, value) in [
+        ("inputI", "input_i", measured.input_i),
+        ("inputTp", "input_tp", measured.input_tp),
+        ("inputLra", "input_lra", measured.input_lra),
+        ("inputThresh", "input_thresh", measured.input_thresh),
+        ("targetOffset", "target_offset", measured.target_offset),
+    ] {
+        if !value.is_finite() {
+            return Err(format!(
+                "ctx.loudnormMeasured.{json_key} must be a finite number \
+                 (LoudnormStats.{rust_field}), got {value}"
+            ));
+        }
+    }
+    let number = |value: f64| {
+        serde_json::Value::Number(
+            serde_json::Number::from_f64(value)
+                .expect("measured loudnorm value checked finite above"),
+        )
+    };
+    let mut measured_object = serde_json::Map::new();
+    measured_object.insert("inputI".to_string(), number(measured.input_i));
+    measured_object.insert("inputTp".to_string(), number(measured.input_tp));
+    measured_object.insert("inputLra".to_string(), number(measured.input_lra));
+    measured_object.insert(
+        "inputThresh".to_string(),
+        number(measured.input_thresh),
+    );
+    measured_object.insert(
+        "targetOffset".to_string(),
+        number(measured.target_offset),
+    );
+    let object = ctx
+        .as_object_mut()
+        .expect("ctx checked to be an object above");
+    // Mutual exclusion (T1452): measured alone, no `loudnorm` bool key.
+    object.remove("loudnorm");
+    object.insert(
+        "loudnormMeasured".to_string(),
+        serde_json::Value::Object(measured_object),
+    );
+    Ok(ctx)
+}
+
+/// Return ctx with measured loudnorm removed (T1481): the owned `ctx`
+/// with only the `"loudnormMeasured"` key removed when present,
+/// every other key preserved verbatim -- for settings toggling, so
+/// switching measured loudnorm off restores exactly the ctx built
+/// by [`editor_core_ctx_for_settings_with_effects`] (when that base
+/// carried no `"loudnorm"` key either; see [`with_loudnorm_measured`]
+/// on why a removed `"loudnorm"` key is not restored here). A ctx
+/// with no `"loudnormMeasured"` key is returned unchanged, and a
+/// non-object ctx passes through unchanged (there are no keys to
+/// remove). Only `"loudnormMeasured"` is removed: a `"loudnorm"`
+/// key present on the input is left exactly as it was.
+pub fn without_loudnorm_measured(ctx: serde_json::Value) -> serde_json::Value {
+    let mut ctx = ctx;
+    if let Some(object) = ctx.as_object_mut() {
+        object.remove("loudnormMeasured");
+    }
+    ctx
+}
+
 /// Compose the editor-core ctx for one queued job from its runner
 /// prefs (T1393): the no-effects base ctx plus the dialog's caption
 /// burn-in and loudnorm toggles, in that order.
@@ -1698,8 +1823,9 @@ impl ExportRunnerConfig {
 ///
 /// The argv comes from editor-core's `build_args` over this runner's
 /// ctx ([`ExportRunner::runner_ctx_for`]; always the rawvideo `pipe:0`
-/// shape -- with effects off and loudnorm off it is exactly the
-/// [`build_editor_core_ffmpeg_args`] argv), so a run *requires* a
+/// shape -- with effects off, loudnorm off and no burn-in it is
+/// exactly the [`build_editor_core_ffmpeg_args`] argv), so a run
+/// *requires* a
 /// frame provider;
 /// without one [`ExportRunner::run`]'s internal path fails pre-spawn
 /// with [`FRAME_PROVIDER_NOT_WIRED_ERROR`]. Cloneable wrapper around the
@@ -1740,24 +1866,45 @@ impl ExportRunnerConfig {
 /// it onto the job via [`ExportQueue::set_warning`] before the
 /// terminal write-back, and direct `run` callers read it via
 /// [`ExportRunner::take_warning`].
+///
+/// Caption burn-in follows the same precedent (T1518, mirroring
+/// T1455's loudnorm threading): a private `burn_in_ass` field
+/// (default `None`), set via [`ExportRunner::set_burn_in_ass`] /
+/// [`ExportRunner::with_burn_in_ass`] beside the effects/loudnorm
+/// accessors, and threaded into the editor-core ctx in
+/// `runner_ctx_with` via
+/// `editor_core_ctx_for_job(settings, self.burn_in_ass.as_deref(), loudnorm)`
+/// (T1393 [`with_caption_burn_in`] then inserts
+/// `"captionBurnIn": true` + `"captionSidecarPath"`). It is likewise
+/// neither a `pub` field nor on [`ExportRunnerConfig`], so no
+/// struct-literal construction anywhere breaks. The loudnorm
+/// pre-pass in `execute` only resolves the (`wav_path`, loudnorm)
+/// pair it hands to `runner_ctx_with`; `runner_ctx_with` reads the
+/// burn-in field independently of that pair and its overlay only
+/// inserts `audioWavPath` / `totalFrames` / `videoFilter`, so no
+/// loudnorm outcome (two-pass baked-in, single-pass fallback, or
+/// no-audio) can clobber the caption keys.
 #[derive(Debug, Clone)]
 pub struct ExportRunner {
     config: ExportRunnerConfig,
     cancel: Arc<AtomicBool>,
     effects: Vec<crate::effects::EffectState>,
     loudnorm: bool,
+    burn_in_ass: Option<PathBuf>,
     warning: Arc<Mutex<Option<String>>>,
 }
 
 impl ExportRunner {
-    /// A runner with `config`, a cleared cancel flag, no effects and
-    /// loudnorm off (the spawned argv is then exactly the pre-T846 one).
+    /// A runner with `config`, a cleared cancel flag, no effects,
+    /// loudnorm off and no caption burn-in (the spawned argv is then
+    /// exactly the pre-T846 one).
     pub fn new(config: ExportRunnerConfig) -> Self {
         Self {
             config,
             cancel: Arc::new(AtomicBool::new(false)),
             effects: Vec::new(),
             loudnorm: false,
+            burn_in_ass: None,
             warning: Arc::new(Mutex::new(None)),
         }
     }
@@ -1829,6 +1976,49 @@ impl ExportRunner {
         self.loudnorm
     }
 
+    /// Set the caption ASS sidecar this runner burns into every
+    /// export it runs (T1518, loudnorm/effects precedent): `Some(path)`
+    /// is threaded into the editor-core ctx as `"captionBurnIn": true`
+    /// plus `"captionSidecarPath": <path>` by
+    /// [`editor_core_ctx_for_job`] / [`with_caption_burn_in`] inside
+    /// `runner_ctx_with` (see [`ExportRunner::runner_ctx_for`]), so
+    /// editor-core burns the sidecar in via
+    /// `,subtitles='<path>'` on the single `-vf` instead of muxing
+    /// it. Call before wrapping the runner in an `Arc` / handing it
+    /// to [`run_next_in_background_with_runner`] (or use the
+    /// [`ExportRunner::with_burn_in_ass`] builder), beside
+    /// [`ExportRunner::set_loudnorm`] / [`ExportRunner::set_effects`].
+    /// `None` (the default) inserts no caption key and leaves the
+    /// argv unchanged. An unrepresentable path (blank, non-UTF-8, a
+    /// `'`, a control character or `://`) is not rejected here: the
+    /// named `ctx.captionSidecarPath` `Err` propagates from
+    /// `with_caption_burn_in` when the ctx is built. In `execute`
+    /// the loudnorm pre-pass resolves only the wav/loudnorm pair;
+    /// the burn-in keys are read from this field inside
+    /// `runner_ctx_with`, which the loudnorm plan cannot clobber
+    /// (see the `runner_ctx_with` overlay order).
+    pub fn set_burn_in_ass(&mut self, burn_in_ass: Option<PathBuf>) {
+        self.burn_in_ass = burn_in_ass;
+    }
+
+    /// Builder form of [`ExportRunner::set_burn_in_ass`], so the
+    /// sidecar can be supplied inline while constructing the (soon
+    /// to be shared) runner, beside [`ExportRunner::with_loudnorm`]
+    /// / [`ExportRunner::with_effects`]:
+    /// `Arc::new(ExportRunner::new(config).with_burn_in_ass(Some(path)))`.
+    pub fn with_burn_in_ass(mut self, burn_in_ass: Option<PathBuf>) -> Self {
+        self.set_burn_in_ass(burn_in_ass);
+        self
+    }
+
+    /// The caption burn-in sidecar configured via
+    /// [`ExportRunner::set_burn_in_ass`] /
+    /// [`ExportRunner::with_burn_in_ass`] (`None` by default: no
+    /// caption burn-in).
+    pub fn burn_in_ass(&self) -> Option<&Path> {
+        self.burn_in_ass.as_deref()
+    }
+
     /// Take the non-fatal warning recorded by the most recent run on
     /// this runner (T1470, spec §8.2 slot): the loudnorm fallback
     /// notice when the last `execute` degraded, or `None` when it
@@ -1859,23 +2049,33 @@ impl ExportRunner {
 
     /// The editor-core ctx this runner builds for one export (T1455):
     /// the prefs layer from [`editor_core_ctx_for_job`] -- called as
-    /// `editor_core_ctx_for_job(settings, None, self.loudnorm)`, so
-    /// `loudnorm = false` inserts no key and `true` inserts exactly
-    /// `"loudnorm": true` -- overlaid with this runner's own
+    /// `editor_core_ctx_for_job(settings, self.burn_in_ass.as_deref(), self.loudnorm)`,
+    /// so `loudnorm = false` inserts no key and `true` inserts exactly
+    /// `"loudnorm": true`, and a `Some` burn-in sidecar inserts
+    /// `"captionBurnIn": true` + `"captionSidecarPath"` (T1518,
+    /// via T1393/T1314 [`with_caption_burn_in`]; `None` inserts
+    /// neither caption key) -- overlaid with this runner's own
     /// execution inputs, which that prefs-only signature cannot carry
     /// (its doc anticipates the integrator setting them on the
     /// returned ctx): `audioWavPath` from `config.wav_path`,
     /// `totalFrames` from `config.total_frames`, and `videoFilter`
-    /// when [`ExportRunner::effects`] yield a chain. With loudnorm off
-    /// the result is therefore exactly the pre-T1455
-    /// [`editor_core_ctx_for_settings_with_effects`] ctx for the same
-    /// inputs; with it on, only the `loudnorm` key differs.
+    /// when [`ExportRunner::effects`] yield a chain. With loudnorm
+    /// off and no burn-in the result is therefore exactly the
+    /// pre-T1455 [`editor_core_ctx_for_settings_with_effects`] ctx
+    /// for the same inputs; with loudnorm on, only the `loudnorm`
+    /// key differs; with burn-in on, only the two caption keys
+    /// differ.
     ///
-    /// Caption burn-in is `None` here by design: a burn-in sidecar is
-    /// a dialog/runner-job-level input (the dialog toggle plus its
-    /// `subtitles`-filter probe, T1314), not a runner field, and
-    /// threading it through the runner/job is the spec's follow-up --
-    /// no caption key is ever inserted by this fn.
+    /// The overlay inserts only `audioWavPath` / `totalFrames` /
+    /// `videoFilter` -- it never removes the `loudnorm` or the
+    /// caption keys -- so the loudnorm pre-pass outcomes in
+    /// `execute` (which reach here only as the explicit
+    /// wav/loudnorm pair of `runner_ctx_with`) cannot clobber
+    /// burn-in: successful two-pass (scratch WAV, loudnorm off),
+    /// single-pass fallback (original WAV, loudnorm on) and the
+    /// no-audio fallback (no WAV, loudnorm off) all keep
+    /// `"captionBurnIn"` / `"captionSidecarPath"` verbatim whenever
+    /// [`ExportRunner::burn_in_ass`] is `Some`.
     ///
     /// No WAV validation lives here: `editor_core_ctx_for_job` itself
     /// never rejects loudnorm, and neither does this overlay -- a
@@ -1904,13 +2104,23 @@ impl ExportRunner {
     /// the no-audio fallback -- and builds the encode ctx here, so
     /// the pairs handed to editor-core are always ones its builder
     /// accepts.
+    ///
+    /// Burn-in is read from `self.burn_in_ass` here (T1518), NOT
+    /// from the wav/loudnorm pair, so every plan outcome above --
+    /// two-pass baked-in (scratch WAV read as normal PCM), the
+    /// single-pass fallback (`loudnorm` key on), and the no-audio
+    /// fallback (no WAV, key off) -- preserves the caption keys
+    /// exactly. Overlay order below inserts only `audioWavPath`,
+    /// `totalFrames` and (when effects yield a chain)
+    /// `videoFilter`: it removes nothing.
     fn runner_ctx_with(
         &self,
         settings: &ExportSettings,
         wav_path: Option<&Path>,
         loudnorm: bool,
     ) -> Result<serde_json::Value, String> {
-        let mut ctx = editor_core_ctx_for_job(settings, None, loudnorm)?;
+        let mut ctx =
+            editor_core_ctx_for_job(settings, self.burn_in_ass.as_deref(), loudnorm)?;
         if let Some(object) = ctx.as_object_mut() {
             object.insert(
                 "audioWavPath".to_string(),
@@ -1989,20 +2199,112 @@ impl ExportRunner {
     where
         P: FnMut(ExportProgress),
     {
+        // A reused runner must not leak the previous run's warning
+        // into this one (T1470 slot discipline): clear on entry.
+        self.set_runner_warning(None);
         // Settings validation first, with the native builder's named
         // errors (the same ones the dialog shows), discarded argv and
         // all: editor-core's builder does not check even dimensions.
         // Validation only -- unchanged by effects/loudnorm; the spawned
         // argv below is editor-core's, built from the runner-ctx
         // ([`ExportRunner::runner_ctx_for`]: effects chain plus the
-        // loudnorm pref, caption burn-in `None` -- a dialog/runner-job
-        // sidecar follow-up, see there).
+        // loudnorm pref plus caption burn-in from
+        // `self.burn_in_ass`, T1518 -- the loudnorm pre-pass below
+        // resolves only the wav/loudnorm pair and cannot clobber
+        // the caption keys, which `runner_ctx_with` re-reads from
+        // the field; see there).
         build_ffmpeg_args(
             settings,
             &VideoInputSpec::Pipe,
             self.config.wav_path.as_deref(),
         )?;
-        let ctx = self.runner_ctx_for(settings)?;
+        // Loudnorm Phase-1 pre-pass (T1470, LOUDNORM-RUNNER-SPEC
+        // §6/§8.1), before the encode argv is built: resolve the plan,
+        // then measure+apply into the scratch `loudnorm.wav` on the
+        // two-pass path. Which WAV the ctx carries AND whether its
+        // loudnorm key is on are both outputs of this block:
+        // two-pass success -> scratch WAV, key off (normalization
+        // already in the PCM); single-pass fallback -> original WAV,
+        // key on, warning slot set; no-WAV fallback -> no WAV, key
+        // off (the builder rejects loudnorm without a WAV), no-audio
+        // warning set. The temp guard is held to the end of this fn
+        // (renamed below) so the scratch WAV dies on every return
+        // path after creation -- success, encode failure, between-
+        // pass cancel, unwind.
+        let ffmpeg_path = PathBuf::from(self.config.ffmpeg_program.clone());
+        let plan = loudnorm_plan(
+            self.config.wav_path.as_deref(),
+            self.loudnorm,
+            ffmpeg_path.exists(),
+        );
+        let mut encode_wav_path = self.config.wav_path.clone();
+        let mut ctx_loudnorm = self.loudnorm;
+        let mut loudnorm_temp: Option<LoudnormTempWav> = None;
+        match plan {
+            LoudnormPlan::Off => {}
+            LoudnormPlan::SinglePassFallback { reason } => {
+                if self.config.wav_path.is_some() {
+                    ctx_loudnorm = true;
+                    self.set_runner_warning(Some(loudnorm_fallback_warning(&reason)));
+                } else {
+                    ctx_loudnorm = false;
+                    self.set_runner_warning(Some(LOUDNORM_NO_AUDIO_WARNING.to_string()));
+                }
+            }
+            LoudnormPlan::TwoPass { source_wav } => {
+                // Between-pass cancel checks (spec §6.4): the blocking
+                // measure/apply runners poll no flag, so poll here --
+                // before measure, before apply, and (the existing
+                // post-argv check below) before the encode spawn. A
+                // cancel landing mid-pass takes effect when that
+                // audio-only pass returns; the guard still cleans up.
+                if self.is_cancelled() {
+                    return Err(EXPORT_CANCELLED_ERROR.to_string());
+                }
+                loudnorm_temp = Some(LoudnormTempWav::new(loudnorm_temp_wav_path()));
+                match editor_core::audio_probe::measure_loudnorm(&ffmpeg_path, &source_wav) {
+                    Err(error) => {
+                        ctx_loudnorm = true;
+                        self.set_runner_warning(Some(loudnorm_fallback_warning(&error)));
+                    }
+                    Ok(measured) => {
+                        if self.is_cancelled() {
+                            return Err(EXPORT_CANCELLED_ERROR.to_string());
+                        }
+                        let temp_path = loudnorm_temp
+                            .as_ref()
+                            .expect("temp guard created above")
+                            .path()
+                            .to_path_buf();
+                        match editor_core::audio_probe::apply_loudnorm_to_wav(
+                            &ffmpeg_path,
+                            &source_wav,
+                            &temp_path,
+                            &measured,
+                        ) {
+                            Err(error) => {
+                                ctx_loudnorm = true;
+                                self.set_runner_warning(Some(loudnorm_fallback_warning(&error)));
+                            }
+                            Ok(()) => {
+                                if self.is_cancelled() {
+                                    return Err(EXPORT_CANCELLED_ERROR.to_string());
+                                }
+                                encode_wav_path = Some(temp_path);
+                                ctx_loudnorm = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // RAII temp lifetime: binding the guard under this name keeps
+        // it alive until `execute` returns, past the encode, so the
+        // scratch WAV is removed on success/failure/cancel alike
+        // (the ctx below carries its path as a string; the file
+        // must outlive the encode spawn that reads it).
+        let _loudnorm_temp_guard = loudnorm_temp;
+        let ctx = self.runner_ctx_with(settings, encode_wav_path.as_deref(), ctx_loudnorm)?;
         let args = build_editor_core_ffmpeg_args_for_ctx(&ctx)?;
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
@@ -2261,7 +2563,11 @@ pub fn cancel_export(
 /// back as `Done` (output verified non-empty by the runner) / `Failed`
 /// (named message, e.g. [`EXPORT_CANCELLED_ERROR`] is never recorded as
 /// `Failed`) / `Cancelled` when `runner`'s flag stopped the encode.
-/// The returned handle yields the claimed job's id.
+/// A non-fatal warning the runner recorded during the run (T1470,
+/// e.g. the loudnorm single-pass fallback notice) is copied onto the
+/// job via [`ExportQueue::set_warning`] before that write-back, so
+/// it survives on the terminal job. The returned handle yields the
+/// claimed job's id.
 ///
 /// Single-flight (T973): returns `None` -- dropping `frame_provider`
 /// uncalled and spawning no ffmpeg -- when a job is already
@@ -2292,11 +2598,20 @@ where
                     let _ = queue.set_progress(id, percent);
                 }
             });
+            let warning = runner.take_warning();
             {
                 let mut queue = lock_queue(&worker_queue);
                 if runner.is_cancelled() {
                     queue.finish_as_cancelled(id);
                 } else {
+                    // T1470: surface the runner's recorded warning
+                    // (e.g. loudnorm fallback) on the job before the
+                    // terminal write-back; `set_warning` accepts any
+                    // existing job, and a user-cancelled job keeps
+                    // `Cancelled` through finish_claimed below.
+                    if let Some(warning) = warning {
+                        queue.set_warning(id, Some(warning));
+                    }
                     // A job the user cancelled (state) while this ran
                     // keeps `Cancelled`: finish_claimed no-ops on it.
                     queue.finish_claimed(id, result);
@@ -3746,6 +4061,196 @@ mod tests {
         );
     }
 
+    fn loudnorm_stats() -> editor_core::audio_probe::LoudnormStats {
+        // Distinct value per field (the editor-core measured fixture,
+        // export_args.rs), so any field swap in the JSON mapping or
+        // the `-af` template changes the expected strings below.
+        editor_core::audio_probe::LoudnormStats {
+            input_i: -21.25,
+            input_tp: -4.5,
+            input_lra: 8.75,
+            input_thresh: -31.5,
+            target_offset: 5.25,
+        }
+    }
+
+    #[test]
+    fn with_loudnorm_measured_inserts_exact_json_object_numbers() {
+        // T1481: exactly the five camelCase numeric keys editor-core
+        // reads, mapped field-for-field from `LoudnormStats`
+        // (`input_i -> inputI` etc.); every base key is unchanged
+        // and no `loudnorm` bool key appears.
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let measured_ctx =
+            with_loudnorm_measured(ctx.clone(), &loudnorm_stats()).expect("measured ctx builds");
+        assert_eq!(
+            measured_ctx["loudnormMeasured"],
+            serde_json::json!({
+                "inputI": -21.25,
+                "inputTp": -4.5,
+                "inputLra": 8.75,
+                "inputThresh": -31.5,
+                "targetOffset": 5.25,
+            })
+        );
+        for key in ["inputI", "inputTp", "inputLra", "inputThresh", "targetOffset"] {
+            assert!(
+                measured_ctx["loudnormMeasured"][key].is_number(),
+                "{key} must be a JSON number: {measured_ctx}"
+            );
+        }
+        let mut expected = ctx.clone();
+        expected["loudnormMeasured"] = serde_json::json!({
+            "inputI": -21.25,
+            "inputTp": -4.5,
+            "inputLra": 8.75,
+            "inputThresh": -31.5,
+            "targetOffset": 5.25,
+        });
+        assert_eq!(measured_ctx, expected);
+        assert!(measured_ctx.get("loudnorm").is_none(), "{measured_ctx}");
+        // Clone semantics: the caller's original ctx is untouched.
+        assert!(ctx.get("loudnormMeasured").is_none(), "original mutated: {ctx}");
+        // A pre-existing `loudnormMeasured` object is overwritten.
+        let mut stale = measured_ctx.clone();
+        stale["loudnormMeasured"] = serde_json::json!({"inputI": 0});
+        assert_eq!(
+            with_loudnorm_measured(stale, &loudnorm_stats()).expect("overwrite builds"),
+            measured_ctx
+        );
+    }
+
+    #[test]
+    fn with_loudnorm_measured_removes_loudnorm_key_mutual_exclusion() {
+        // T1481/T1452: measured alone, NO `loudnorm` bool key -- a
+        // pre-set `"loudnorm": true` (the single-pass request that
+        // editor-core rejects alongside a measured object) is
+        // removed, whatever else the ctx carries is preserved.
+        let mut ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        ctx["loudnorm"] = serde_json::json!(true);
+        let measured_ctx =
+            with_loudnorm_measured(ctx, &loudnorm_stats()).expect("measured ctx builds");
+        assert!(measured_ctx.get("loudnorm").is_none(), "{measured_ctx}");
+        assert!(measured_ctx["loudnormMeasured"].is_object(), "{measured_ctx}");
+        let mut expected =
+            editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        expected["loudnormMeasured"] = serde_json::json!({
+            "inputI": -21.25,
+            "inputTp": -4.5,
+            "inputLra": 8.75,
+            "inputThresh": -31.5,
+            "targetOffset": 5.25,
+        });
+        assert_eq!(measured_ctx, expected);
+    }
+
+    #[test]
+    fn without_loudnorm_measured_roundtrip_restores_ctx() {
+        // T1481: adding then removing the measured key restores the
+        // exact base ctx, idempotently; only `loudnormMeasured` is
+        // removed (a `loudnorm` key on the input is left alone),
+        // and the input handed to `without_...` is itself untouched.
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let measured_ctx =
+            with_loudnorm_measured(ctx.clone(), &loudnorm_stats()).expect("measured ctx builds");
+        let measured_snapshot = measured_ctx.clone();
+        assert_eq!(without_loudnorm_measured(measured_ctx.clone()), ctx);
+        assert_eq!(
+            measured_ctx, measured_snapshot,
+            "without_ must not mutate its input copy"
+        );
+        // Idempotent: a ctx carrying no measured key comes back unchanged.
+        assert_eq!(without_loudnorm_measured(ctx.clone()), ctx);
+        // Only the measured key is removed: any other key survives.
+        let mut both = measured_ctx.clone();
+        both["loudnorm"] = serde_json::json!(false);
+        let mut expected = ctx.clone();
+        expected["loudnorm"] = serde_json::json!(false);
+        assert_eq!(without_loudnorm_measured(both), expected);
+        // Non-object ctxs pass through unchanged (nothing to remove).
+        assert_eq!(
+            without_loudnorm_measured(serde_json::json!(42)),
+            serde_json::json!(42)
+        );
+        assert_eq!(
+            without_loudnorm_measured(serde_json::json!([])),
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn loudnorm_measured_ctx_accepted_by_editor_core_build_args() {
+        // T1481/T1452 downstream proof (T1393 wav-injection pattern,
+        // as in `editor_core_ctx_for_job_mkv_loudnorm_builds_at_ctx_level`):
+        // editor-core accepts measured-alone and emits the measured
+        // `-af` chain, byte-identical to its own measured fixture.
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let measured_ctx =
+            with_loudnorm_measured(ctx, &loudnorm_stats()).expect("measured ctx builds");
+        let mut builder_ctx = measured_ctx;
+        builder_ctx["audioWavPath"] = serde_json::json!("mix.wav");
+        let args = editor_core::export_args::build_args(&builder_ctx)
+            .expect("editor-core accepts measured-alone ctx");
+        let pair = |flag: &str, value: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == value)
+        };
+        assert!(
+            pair(
+                "-af",
+                "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-21.25:measured_TP=-4.5:\
+                 measured_LRA=8.75:measured_thresh=-31.5:offset=5.25:linear=true"
+            ),
+            "{}",
+            args.join(" ")
+        );
+    }
+
+    #[test]
+    fn with_loudnorm_measured_rejects_non_finite_and_non_object_ctx() {
+        // T1481: a non-finite stat in any field is an `Err` naming
+        // that field (JSON key and `LoudnormStats` source field);
+        // a non-object ctx is an `Err` naming `ctx.loudnormMeasured`.
+        let ctx = editor_core_ctx_for_settings(&settings("render/final.mp4"), None, 48);
+        let mut nan_i = loudnorm_stats();
+        nan_i.input_i = f64::NAN;
+        let mut inf_tp = loudnorm_stats();
+        inf_tp.input_tp = f64::INFINITY;
+        let mut neg_inf_lra = loudnorm_stats();
+        neg_inf_lra.input_lra = f64::NEG_INFINITY;
+        let mut nan_thresh = loudnorm_stats();
+        nan_thresh.input_thresh = f64::NAN;
+        let mut inf_offset = loudnorm_stats();
+        inf_offset.target_offset = f64::INFINITY;
+        for (stats, json_key, rust_field) in [
+            (nan_i, "inputI", "input_i"),
+            (inf_tp, "inputTp", "input_tp"),
+            (neg_inf_lra, "inputLra", "input_lra"),
+            (nan_thresh, "inputThresh", "input_thresh"),
+            (inf_offset, "targetOffset", "target_offset"),
+        ] {
+            let err = with_loudnorm_measured(ctx.clone(), &stats)
+                .expect_err("non-finite measured field must be rejected");
+            assert!(
+                err.contains(&format!("ctx.loudnormMeasured.{json_key}")),
+                "{json_key}: {err}"
+            );
+            assert!(err.contains(rust_field), "{rust_field}: {err}");
+            assert!(err.contains("finite"), "{err}");
+        }
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(42),
+            serde_json::json!("ctx"),
+            serde_json::json!([]),
+        ] {
+            let err = with_loudnorm_measured(value.clone(), &loudnorm_stats())
+                .expect_err("non-object ctx must be rejected");
+            assert!(err.contains("must be a JSON object"), "ctx={value}: {err}");
+            assert!(err.contains("loudnormMeasured"), "ctx={value}: {err}");
+        }
+    }
+
     #[test]
     fn editor_core_ctx_for_job_defaults_match_base_ctx() {
         // T1393: no prefs -> the ctx is byte-identical to the
@@ -4101,6 +4606,398 @@ mod tests {
             err.starts_with("editor-core export_args rejected export settings: "),
             "{err}"
         );
+    }
+
+    #[test]
+    fn runner_burn_in_ass_default_none_setter_and_builder_store() {
+        // T1518, loudnorm (T1455) precedent: burn-in lives on
+        // ExportRunner as a private field, not on
+        // ExportRunnerConfig (whose literals in export_dialog.rs
+        // keep compiling unchanged).
+        let config = ExportRunnerConfig::new(2, 1.0);
+        let mut runner = ExportRunner::new(config.clone());
+        assert_eq!(runner.burn_in_ass(), None, "default runner has no burn-in");
+        assert_eq!(runner.config(), &config);
+
+        let sidecar = PathBuf::from("render/captions.ass");
+        runner.set_burn_in_ass(Some(sidecar.clone()));
+        assert_eq!(runner.burn_in_ass(), Some(sidecar.as_path()));
+        assert_eq!(
+            runner.burn_in_ass(),
+            Some(Path::new("render/captions.ass"))
+        );
+        runner.set_burn_in_ass(None);
+        assert_eq!(runner.burn_in_ass(), None, "re-setting replaces/clears");
+
+        let built =
+            ExportRunner::new(config.clone()).with_burn_in_ass(Some(sidecar.clone()));
+        assert_eq!(built.burn_in_ass(), Some(sidecar.as_path()));
+        assert_eq!(built.config(), &config);
+        assert!(built.effects().is_empty(), "burn-in builder leaves effects alone");
+        assert!(!built.loudnorm(), "burn-in builder leaves loudnorm alone");
+
+        let cleared = ExportRunner::new(config.clone()).with_burn_in_ass(None);
+        assert_eq!(cleared.burn_in_ass(), None);
+
+        // The builders compose (all plain field setters).
+        let both = ExportRunner::new(config)
+            .with_effects(vec![effect_state(25.0, 0.0, 0.0, 0.0)])
+            .with_loudnorm(true)
+            .with_burn_in_ass(Some(sidecar.clone()));
+        assert!(both.loudnorm());
+        assert_eq!(both.effects().len(), 1);
+        assert_eq!(both.burn_in_ass(), Some(sidecar.as_path()));
+    }
+
+    #[test]
+    fn runner_ctx_for_with_burn_in_adds_t1393_keys_and_builds_subtitles_arg() {
+        // T1518/T1393: runner_ctx_for threads burn_in_ass through
+        // editor_core_ctx_for_job, adding exactly
+        // `captionBurnIn: true` + `captionSidecarPath` over the base
+        // runner ctx (wav / totalFrames / videoFilter preserved),
+        // and editor-core accepts it (wav injected via config),
+        // burning in via `,subtitles='...'` -- no mux, no extra -i.
+        let s = settings("render/final.mp4");
+        let config = ExportRunnerConfig {
+            ffmpeg_program: OsString::from("ffmpeg"),
+            wav_path: Some(PathBuf::from("mix.wav")),
+            duration_sec: 1.0,
+            total_frames: 48,
+        };
+        let effects = vec![effect_state(25.0, 20.0, -30.0, 4.0)];
+        let sidecar = Path::new("render/captions.ass");
+        let base = ExportRunner::new(config.clone()).with_effects(effects.clone());
+        let burned = base.clone().with_burn_in_ass(Some(sidecar.to_path_buf()));
+        let ctx = burned
+            .runner_ctx_for(&s)
+            .expect("burn-in runner ctx builds");
+        assert_eq!(ctx["captionBurnIn"], serde_json::json!(true));
+        assert_eq!(ctx["captionBurnIn"].as_bool(), Some(true));
+        assert_eq!(
+            ctx["captionSidecarPath"],
+            serde_json::json!(sidecar.display().to_string())
+        );
+        let mut expected = base.runner_ctx_for(&s).expect("base runner ctx builds");
+        // burn_in None (base/default) -> no caption keys.
+        assert!(expected.get("captionBurnIn").is_none(), "{expected}");
+        assert!(expected.get("captionSidecarPath").is_none(), "{expected}");
+        expected["captionBurnIn"] = serde_json::json!(true);
+        expected["captionSidecarPath"] = serde_json::json!(sidecar.display().to_string());
+        assert_eq!(ctx, expected);
+        assert_eq!(ctx["audioWavPath"], serde_json::json!("mix.wav"));
+        assert_eq!(ctx["totalFrames"], serde_json::json!(48));
+        assert!(ctx["videoFilter"].is_string(), "effects chain preserved: {ctx}");
+        assert!(ctx.get("loudnorm").is_none(), "{ctx}");
+
+        let args = build_editor_core_ffmpeg_args_for_ctx(&ctx)
+            .expect("editor-core accepts burn-in runner ctx");
+        let a: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let joined = a.join(" ");
+        assert!(
+            joined.contains(",subtitles='") && joined.contains("captions.ass'"),
+            "{joined}"
+        );
+        assert!(!a.iter().any(|arg| arg == "mov_text"), "{joined}");
+        let sidecar_display = sidecar.display().to_string();
+        assert!(
+            !a.iter().any(|arg| arg == &sidecar_display),
+            "burn-in must not add a sidecar -i input: {joined}"
+        );
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-vf").count(), 1);
+    }
+
+    #[test]
+    fn runner_ctx_with_burn_in_preserved_across_loudnorm_plan_pairs() {
+        // T1518/T1470: execute hands runner_ctx_with the
+        // plan-resolved (wav, loudnorm) pair -- two-pass success
+        // (scratch WAV, key off), single-pass fallback (original
+        // WAV, key on), no-audio fallback (no WAV, key off), and
+        // plain loudnorm-off -- and runner_ctx_with re-reads
+        // burn_in_ass independently of that pair; its overlay
+        // inserts only audioWavPath / totalFrames / videoFilter,
+        // so the caption keys survive every loudnorm outcome.
+        let s = settings("render/final.mp4");
+        let config = ExportRunnerConfig {
+            ffmpeg_program: OsString::from("ffmpeg"),
+            wav_path: Some(PathBuf::from("mix.wav")),
+            duration_sec: 1.0,
+            total_frames: 48,
+        };
+        let sidecar = Path::new("render/captions.ass");
+        let runner =
+            ExportRunner::new(config).with_burn_in_ass(Some(sidecar.to_path_buf()));
+
+        let cases: [(Option<&Path>, bool, &str); 4] = [
+            (Some(Path::new("openreel-loudnorm-1-0.wav")), false, "two-pass"),
+            (Some(Path::new("mix.wav")), true, "single-pass fallback"),
+            (None, false, "no-audio fallback"),
+            (Some(Path::new("mix.wav")), false, "loudnorm off"),
+        ];
+        for (wav_path, loudnorm, outcome) in cases {
+            let ctx = runner
+                .runner_ctx_with(&s, wav_path, loudnorm)
+                .expect("burn-in ctx builds for every loudnorm plan pair");
+            assert_eq!(ctx["captionBurnIn"], serde_json::json!(true), "{outcome}: {ctx}");
+            assert_eq!(
+                ctx["captionSidecarPath"],
+                serde_json::json!(sidecar.display().to_string()),
+                "{outcome}: {ctx}"
+            );
+            assert_eq!(
+                ctx["audioWavPath"],
+                wav_path.map_or(serde_json::Value::Null, |path| {
+                    serde_json::json!(path.to_string_lossy().into_owned())
+                }),
+                "{outcome}: {ctx}"
+            );
+            assert_eq!(ctx.get("loudnorm").is_some(), loudnorm, "{outcome}: {ctx}");
+            if loudnorm {
+                assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+            }
+        }
+
+        // Public form with both toggles on and the wav injected via
+        // config: editor-core accepts and emits BOTH the
+        // single-pass loudnorm `-af` and the burn-in subtitles `-vf`.
+        let both = runner.clone().with_loudnorm(true);
+        let ctx = both
+            .runner_ctx_for(&s)
+            .expect("burn-in + loudnorm runner ctx builds");
+        assert_eq!(ctx["loudnorm"], serde_json::json!(true));
+        assert_eq!(ctx["captionBurnIn"], serde_json::json!(true));
+        assert_eq!(
+            ctx["captionSidecarPath"],
+            serde_json::json!(sidecar.display().to_string())
+        );
+        let args = build_editor_core_ffmpeg_args_for_ctx(&ctx)
+            .expect("editor-core accepts burn-in + loudnorm runner ctx");
+        let a: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let joined = a.join(" ");
+        assert!(
+            a.windows(2).any(|w| w[0] == "-af" && w[1] == "loudnorm=I=-16:TP=-1.5:LRA=11:linear=true"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(",subtitles='") && joined.contains("captions.ass'"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn runner_ctx_for_burn_in_bad_path_propagates_err_and_none_has_no_caption_keys() {
+        // T1518/T1393: an unrepresentable sidecar propagates
+        // with_caption_burn_in's Err naming ctx.captionSidecarPath
+        // (loudnorm on or off); `None` (default or explicit) inserts
+        // neither caption key.
+        let s = settings("render/final.mp4");
+        for loudnorm in [false, true] {
+            for path in ["   ", "/tmp/cap'test/captions.ass"] {
+                let mut runner = ExportRunner::new(ExportRunnerConfig::new(48, 1.0));
+                runner.set_loudnorm(loudnorm);
+                runner.set_burn_in_ass(Some(PathBuf::from(path)));
+                let err = runner
+                    .runner_ctx_for(&s)
+                    .expect_err("bad burn-in path must propagate");
+                assert!(
+                    err.contains("ctx.captionSidecarPath"),
+                    "loudnorm={loudnorm} path={path:?}: {err}"
+                );
+            }
+        }
+        let plain = ExportRunner::new(ExportRunnerConfig::new(48, 1.0))
+            .with_burn_in_ass(None)
+            .runner_ctx_for(&s)
+            .expect("no burn-in ctx builds");
+        assert!(plain.get("captionBurnIn").is_none(), "{plain}");
+        assert!(plain.get("captionSidecarPath").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn loudnorm_plan_matrix_covers_every_toggle_wav_and_ffmpeg_combination() {
+        // T1470 (LOUDNORM-RUNNER-SPEC §8.1): the pure plan's full
+        // matrix -- toggle off dominates every other input.
+        let wav = Path::new("mixdown.wav");
+        for ffmpeg_exists in [false, true] {
+            for wav_arg in [None, Some(wav)] {
+                assert_eq!(
+                    loudnorm_plan(wav_arg, false, ffmpeg_exists),
+                    LoudnormPlan::Off,
+                    "toggle off: wav={wav_arg:?} ffmpeg_exists={ffmpeg_exists}"
+                );
+            }
+        }
+        // Loudnorm on, no WAV: fallback naming the missing WAV --
+        // whether or not ffmpeg exists (WAV is checked first).
+        let no_wav = LoudnormPlan::SinglePassFallback {
+            reason: "missing audio WAV: no mixdown WAV path configured".to_string(),
+        };
+        assert_eq!(loudnorm_plan(None, true, true), no_wav);
+        assert_eq!(loudnorm_plan(None, true, false), no_wav);
+        if let LoudnormPlan::SinglePassFallback { reason } = &no_wav {
+            assert!(reason.contains("WAV"), "reason names the missing WAV: {reason}");
+        } else {
+            panic!("expected the no-WAV fallback plan");
+        }
+        // Loudnorm on, WAV present, ffmpeg missing: fallback naming ffmpeg.
+        assert_eq!(
+            loudnorm_plan(Some(wav), true, false),
+            LoudnormPlan::SinglePassFallback {
+                reason: "ffmpeg not found".to_string()
+            }
+        );
+        // Loudnorm on, WAV present, ffmpeg exists: measured two-pass
+        // over exactly that source WAV.
+        assert_eq!(
+            loudnorm_plan(Some(wav), true, true),
+            LoudnormPlan::TwoPass {
+                source_wav: wav.to_path_buf()
+            }
+        );
+    }
+
+    #[test]
+    fn loudnorm_temp_wav_paths_are_unique_and_guard_removes_file_on_drop() {
+        // T1470 temp discipline (§6.2): pid+counter names never collide
+        // across concurrent scratches, and the RAII guard removes the
+        // scratch WAV when it drops (execute's every-exit cleanup).
+        let first = loudnorm_temp_wav_path();
+        let second = loudnorm_temp_wav_path();
+        assert_ne!(first, second, "counter keeps scratches distinct");
+        let name = first.file_name().expect("temp path has a file name").to_string_lossy();
+        assert!(name.starts_with("openreel-loudnorm-"), "{name}");
+        assert!(name.ends_with(".wav"), "{name}");
+
+        std::fs::write(&first, b"scratch").unwrap();
+        assert!(first.is_file());
+        drop(LoudnormTempWav::new(first.clone()));
+        assert!(!first.exists(), "guard drop removes the scratch WAV");
+    }
+
+    #[test]
+    fn runner_loudnorm_ffmpeg_missing_with_wav_falls_back_single_pass_and_warns_job() {
+        use std::sync::atomic::AtomicU64;
+
+        // T1470 execute-level fallback (exists-check only -- no real
+        // ffmpeg is ever executed): loudnorm on + WAV present +
+        // nonexistent ffmpeg program plans SinglePassFallback, so the
+        // ctx builds with `loudnorm: true` over the original WAV and
+        // the run reaches the spawn (which fails named). The §8.2
+        // stage-named warning must land on the job, and the runner
+        // slot must be consumed by the background wrapper.
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Final");
+        let queue = shared(queue);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let runner = Arc::new(
+            ExportRunner::new(ExportRunnerConfig {
+                ffmpeg_program: OsString::from("openreel-t1470-no-such-ffmpeg"),
+                wav_path: Some(PathBuf::from("mixdown.wav")),
+                duration_sec: 1.0,
+                total_frames: 2,
+            })
+            .with_loudnorm(true),
+        );
+        let handle = run_next_in_background_with_runner(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert!(error.contains("failed to spawn ffmpeg"), "{error}");
+                assert!(
+                    !error.contains("ctx.loudnorm"),
+                    "single-pass ctx over the present WAV must build, got: {error}"
+                );
+            }
+            other => panic!("expected Failed (spawn), got {other:?}"),
+        }
+        let locked = lock(&queue);
+        assert_eq!(
+            job_warning(&locked, id),
+            Some(
+                "stage 'loudness': measured loudnorm failed (ffmpeg not found); \
+                 falling back to single-pass loudnorm"
+            ),
+        );
+        assert_eq!(
+            locked.get(id).unwrap().warning,
+            Some(
+                "stage 'loudness': measured loudnorm failed (ffmpeg not found); \
+                 falling back to single-pass loudnorm"
+                    .to_string()
+            )
+        );
+        drop(locked);
+        assert_eq!(
+            runner.take_warning(),
+            None,
+            "background wrapper consumed the slot into the job warning"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "spawn failed before any frame feed");
+    }
+
+    #[test]
+    fn runner_loudnorm_without_wav_warns_no_audio_and_still_reaches_spawn() {
+        use std::sync::atomic::AtomicU64;
+
+        // T1470 §8.1 no-audio row, execute-level: loudnorm on with no
+        // WAV must NOT build a `loudnorm: true` ctx (editor-core would
+        // reject it without `audioWavPath`); the encode proceeds
+        // video-only, reaches the spawn (fails named here), and the
+        // job carries the spec's no-audio warning verbatim.
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Final");
+        let queue = shared(queue);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let runner = Arc::new(
+            ExportRunner::new(ExportRunnerConfig {
+                ffmpeg_program: OsString::from("openreel-t1470-no-such-ffmpeg"),
+                wav_path: None,
+                duration_sec: 1.0,
+                total_frames: 2,
+            })
+            .with_loudnorm(true),
+        );
+        let handle = run_next_in_background_with_runner(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert!(error.contains("failed to spawn ffmpeg"), "{error}");
+                assert!(
+                    !error.contains("ctx.loudnorm"),
+                    "no-WAV fallback must not emit the loudnorm ctx key, got: {error}"
+                );
+            }
+            other => panic!("expected Failed (spawn), got {other:?}"),
+        }
+        let locked = lock(&queue);
+        assert_eq!(
+            job_warning(&locked, id),
+            Some("loudness normalize ignored: no audio track in this export")
+        );
+        drop(locked);
+        assert_eq!(runner.take_warning(), None, "wrapper consumed the slot");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "spawn failed before any frame feed");
     }
 
     #[test]

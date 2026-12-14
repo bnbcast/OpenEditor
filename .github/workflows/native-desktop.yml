@@ -29,7 +29,7 @@ on:
 
 concurrency:
   group: native-desktop-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read

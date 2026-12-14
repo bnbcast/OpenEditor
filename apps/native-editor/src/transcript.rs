@@ -2584,6 +2584,90 @@ pub fn clamp_segments_to_span(
     *segments = kept;
 }
 
+/// Whether a constant-offset transcription mapping is honest for a clip
+/// (TRANSCRIPT-WAV-SPEC §6 P0 guard, §7.1/§7.2): only a speed-`1.0`,
+/// forward clip is expressible as `t_timeline = t_source + offset`
+/// (see [`source_to_timeline_offset`]). `speed` is sanitized via
+/// [`sanitize_sec`] first (negative/non-finite counts as `0.0`), so
+/// only exactly `1.0` passes — `2.0`, `0.5`, `0.0`, negatives, `NaN`
+/// and infinities are all unsupported, as is any `reversed` clip.
+/// Pure.
+///
+/// Integrator note (app side): check this *before* spawning the worker,
+/// on the clip's effective speed (typed `Clip.speed`, defaulting to
+/// `1.0` when absent, and the mirror `speed_rate`); on `false`, surface
+/// `TranscribeError::Failed("transcription of sped-up, reversed, or
+/// frozen clips is not supported yet")` (spec §7.3) and spawn nothing.
+/// Freeze frames cannot be expressed by this two-argument predicate —
+/// the caller must additionally reject a clip with `freeze_frames`
+/// present. Lifting this guard later means extending the offset math
+/// (divide by speed, mirror for reverse), never silently faking cues.
+pub fn transcription_supported(speed: f64, reversed: bool) -> bool {
+    sanitize_sec(speed) == 1.0 && !reversed
+}
+
+/// Composition layer (TRANSCRIPT-WAV-SPEC §7.2 pipeline, T1482): place
+/// source-domain `segments` (0 = source-file start, as Whisper returns
+/// them) onto the timeline for one clip and apply them to `state` via
+/// [`apply_transcription`], returning the number of cues actually
+/// added (see that fn for the status/selection semantics when the
+/// count is `0` versus non-zero).
+///
+/// Pipeline order, in the spec §7.2 worker order:
+///
+/// 1. **Clamp in source times** to the clip's used source span
+///    `[clip_in_sec, clip_in_sec + (clip_timeline_end -
+///    clip_timeline_start)]` (the preimage of the timeline span under
+///    the offset; operands sanitized per-operand via [`sanitize_sec`],
+///    as in [`source_to_timeline_offset`]). Speech before the in-point
+///    or after the used span drops here, so it can never be shifted
+///    onto the timeline head; straddlers clip to the span edges.
+/// 2. **Shift** by `source_to_timeline_offset(clip_timeline_start,
+///    clip_in_sec)` — note the landed T1390 argument order
+///    `(timeline_start, in_point)`, swapped relative to the spec §6
+///    snippet's `(in_point, timeline_start)` spelling.
+/// 3. **Clamp to the timeline span** `[clip_timeline_start,
+///    clip_timeline_end]` — the timeline-domain image of step 1 (this
+///    is also exactly the shift-then-clamp reading of the pipeline);
+///    kept as a final guard so the applied cues always lie inside
+///    the clip's timeline span even if step 2's re-sanitizing moved
+///    an edge. A degenerate/inverted timeline span drops everything.
+///
+/// Then [`apply_transcription`] sanitizes, sorts, de-duplicates ids,
+/// and records `"Added {n} transcribed cue(s)."` (clearing any stale
+/// error) when `n > 0`; when every segment drops, `n == 0` and the
+/// state is left untouched by that fn.
+///
+/// This fn does **not** touch `transcribe_pending`: the integrator
+/// latches it with [`TranscriptPanelState::begin_transcription`]
+/// before spawning the worker and clears it with
+/// [`TranscriptPanelState::finish_transcription`] on every poll
+/// outcome (applied result, worker error, spawn failure, disconnect).
+/// Callers must apply the speed/reverse guard
+/// ([`transcription_supported`]) before transcribing; this fn assumes
+/// a speed-1 forward clip. Pure state update.
+pub fn apply_transcription_result(
+    state: &mut TranscriptPanelState,
+    mut segments: Vec<TranscriptSegment>,
+    clip_in_sec: f64,
+    clip_timeline_start: f64,
+    clip_timeline_end: f64,
+) -> usize {
+    let in_point_sec = sanitize_sec(clip_in_sec);
+    let timeline_start_sec = sanitize_sec(clip_timeline_start);
+    let timeline_end_sec = sanitize_sec(clip_timeline_end);
+    // T1390 landed arg order: (timeline_start, in_point).
+    let offset_sec = source_to_timeline_offset(clip_timeline_start, clip_in_sec);
+    // Used source span: the timeline span's preimage under the offset.
+    // A degenerate/inverted timeline span gives source_out <= inpoint,
+    // which clamp_segments_to_span drops as an empty span.
+    let source_out_sec = in_point_sec + (timeline_end_sec - timeline_start_sec);
+    clamp_segments_to_span(&mut segments, in_point_sec, source_out_sec);
+    shift_segments_to_timeline(&mut segments, offset_sec);
+    clamp_segments_to_span(&mut segments, timeline_start_sec, timeline_end_sec);
+    apply_transcription(state, &segments)
+}
+
 // ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
@@ -2656,6 +2740,15 @@ pub struct TranscriptPanelState {
     /// [`TranscribeError`]'s `Display`); `None` when the last attempt
     /// succeeded or none was made.
     pub transcribe_error: Option<String>,
+    /// A transcription job is in flight on an integrator-owned worker
+    /// thread (TRANSCRIPT-WAV-SPEC §7.1/§7.2); `false` in every
+    /// constructor (`new` / `from_model` / `Default`). Ephemeral like
+    /// the search state: not persisted. While `true` the Transcribe
+    /// button is disabled (single-flight). Prefer
+    /// [`Self::begin_transcription`] / [`Self::finish_transcription`] /
+    /// [`Self::is_transcribing`] over assigning it directly, so the
+    /// latch semantics live in one place.
+    pub transcribe_pending: bool,
 }
 
 impl TranscriptPanelState {
@@ -2677,6 +2770,7 @@ impl TranscriptPanelState {
             whisper_language: None,
             transcribe_message: None,
             transcribe_error: None,
+            transcribe_pending: false,
         }
     }
 
@@ -2696,6 +2790,7 @@ impl TranscriptPanelState {
             whisper_language: None,
             transcribe_message: None,
             transcribe_error: None,
+            transcribe_pending: false,
         }
     }
 
@@ -3028,6 +3123,46 @@ impl TranscriptPanelState {
     pub fn clear_transcribe_status(&mut self) {
         self.transcribe_message = None;
         self.transcribe_error = None;
+    }
+
+    /// Latch a transcription job as in flight (see
+    /// [`Self::transcribe_pending`]): sets the latch and clears any
+    /// stale status/error (the spec §7.1 button-latch behavior), then
+    /// returns `true`. Returns `false` — leaving the latch and status
+    /// untouched — when a job is already pending, so callers can
+    /// single-flight without spawning a second worker. Pure state
+    /// update.
+    ///
+    /// Integrator note: call before spawning the worker (after the
+    /// [`transcription_supported`] guard passes); if it returns
+    /// `false`, do not spawn. Pair every successful latch with
+    /// [`Self::finish_transcription`] on the terminal poll outcome.
+    pub fn begin_transcription(&mut self) -> bool {
+        if self.transcribe_pending {
+            return false;
+        }
+        self.transcribe_pending = true;
+        self.transcribe_message = None;
+        self.transcribe_error = None;
+        true
+    }
+
+    /// Clear the in-flight latch (see [`Self::transcribe_pending`]).
+    /// Touches nothing else — cues and status/error are the poll's to
+    /// set. Idempotent. Pure state update.
+    ///
+    /// Integrator note: call on *every* terminal outcome — result
+    /// applied via [`apply_transcription_result`], worker/`TranscribeError`
+    /// failure, thread-spawn failure, and silent worker death — so a
+    /// failed start can never leave the button stuck on "Transcribing…".
+    pub fn finish_transcription(&mut self) {
+        self.transcribe_pending = false;
+    }
+
+    /// Whether a transcription job is currently latched in flight
+    /// (see [`Self::transcribe_pending`]). Pure.
+    pub fn is_transcribing(&self) -> bool {
+        self.transcribe_pending
     }
 
     /// Append `segments` to this state's cues; see the free
@@ -5448,6 +5583,139 @@ mod tests {
                 (17.5, 22.5, "late straddler"),
             ]
         );
+    }
+
+    // -- T1482: composition layer (§7.2 pipeline) + pending latch + guard ---
+
+    #[test]
+    fn apply_transcription_result_shifts_clamps_and_applies() {
+        // Clip: in=10 (source), timeline span [100, 110], so the offset
+        // is 100 - 10 = 90 and the used source span is [10, 20].
+        let mut state = TranscriptPanelState::new(vec![]);
+        state.transcribe_error = Some("stale".to_string());
+        let applied = apply_transcription_result(
+            &mut state,
+            vec![
+                segment(8.0, 12.0, "early straddle", None),
+                segment(12.0, 14.0, "inside", None),
+                segment(18.0, 25.0, "late straddle", None),
+                // Before the in-point: shifted [92, 94] would land
+                // outside the timeline span — dropped, never at 0.
+                segment(2.0, 4.0, "before in", None),
+                segment(30.0, 32.0, "after span", None),
+            ],
+            10.0,
+            100.0,
+            110.0,
+        );
+        assert_eq!(applied, 3);
+        let spans: Vec<(f64, f64, &str)> = state
+            .cues
+            .iter()
+            .map(|cue| (cue.start_sec, cue.end_sec, cue.text.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (100.0, 102.0, "early straddle"),
+                (102.0, 104.0, "inside"),
+                (108.0, 110.0, "late straddle"),
+            ]
+        );
+        assert_eq!(
+            state.transcribe_message,
+            Some("Added 3 transcribed cue(s).".to_string())
+        );
+        assert_eq!(state.transcribe_error, None);
+
+        // Every segment outside the span: 0 applied, cues untouched.
+        let mut dropped = TranscriptPanelState::new(vec![]);
+        assert_eq!(
+            apply_transcription_result(
+                &mut dropped,
+                vec![segment(2.0, 4.0, "before in", None)],
+                10.0,
+                100.0,
+                110.0,
+            ),
+            0
+        );
+        assert!(dropped.cues.is_empty());
+
+        // Degenerate timeline span (end == start) drops everything.
+        let mut degenerate = TranscriptPanelState::new(vec![]);
+        assert_eq!(
+            apply_transcription_result(
+                &mut degenerate,
+                vec![segment(12.0, 14.0, "inside", None)],
+                10.0,
+                100.0,
+                100.0,
+            ),
+            0
+        );
+        assert!(degenerate.cues.is_empty());
+    }
+
+    #[test]
+    fn transcribe_pending_latch_defaults_false_and_toggles() {
+        // Every constructor starts unlatched (guards the field widening).
+        for state in [
+            TranscriptPanelState::default(),
+            TranscriptPanelState::new(vec![]),
+            TranscriptPanelState::from_model(&[]),
+        ] {
+            assert!(!state.transcribe_pending);
+            assert!(!state.is_transcribing());
+        }
+
+        let mut state = TranscriptPanelState::new(vec![]);
+        state.transcribe_message = Some("stale".to_string());
+        state.transcribe_error = Some("stale error".to_string());
+        // First begin latches and clears stale status.
+        assert!(state.begin_transcription());
+        assert!(state.transcribe_pending);
+        assert!(state.is_transcribing());
+        assert_eq!(state.transcribe_message, None);
+        assert_eq!(state.transcribe_error, None);
+        // Single-flight: a second begin is refused, latch unchanged.
+        assert!(!state.begin_transcription());
+        assert!(state.is_transcribing());
+        // Finish clears; repeated finish is a no-op; a new job may begin.
+        state.finish_transcription();
+        assert!(!state.transcribe_pending);
+        assert!(!state.is_transcribing());
+        state.finish_transcription();
+        assert!(state.begin_transcription());
+        state.finish_transcription();
+        assert!(!state.is_transcribing());
+    }
+
+    #[test]
+    fn transcription_supported_speed_and_reverse_table() {
+        // Only exact speed 1.0, forward, is expressible by a constant
+        // offset; speed is sanitized (non-finite/<=0 -> 0 -> unsupported).
+        let cases: [(f64, bool, bool); 11] = [
+            (1.0, false, true),
+            (1.0, true, false),
+            (2.0, false, false),
+            (2.0, true, false),
+            (0.5, false, false),
+            (0.999999, false, false),
+            (1.000001, false, false),
+            (0.0, false, false),
+            (-1.0, false, false),
+            (f64::NAN, false, false),
+            (f64::INFINITY, false, false),
+        ];
+        for (speed, reversed, expected) in cases {
+            assert_eq!(
+                transcription_supported(speed, reversed),
+                expected,
+                "speed={speed} reversed={reversed}"
+            );
+        }
+        assert!(!transcription_supported(f64::NEG_INFINITY, false));
     }
 
     // -- T774: speaker runs ---------------------------------------------------

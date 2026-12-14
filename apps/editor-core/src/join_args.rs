@@ -96,10 +96,11 @@
 //! - [`validated_chapters_metadata`] likewise expects the shell-normalized
 //!   (lowercased) format string, exactly as B's `join_chapters_metadata`
 //!   receives it; `None` (unknown format) still validates.
-//! - B8 partially deferred: the NTSC table below is B's `u64` copy. The
-//!   `export_args` `f64` copy is not reconciled in this change (§7.6
-//!   step 5 is a separate, separately-tested step; this wave may only
-//!   add this module).
+//! - B8/T1502: the NTSC table below ([`NTSC_RATES`]) is the canonical
+//!   `u64` table, shared by `join_args` (its own [`exact_frame_rate`],
+//!   `pub` for the Tauri `export_segments` dedupe follow-up) and
+//!   `export_args` (which converts it to `f64` pairs but keeps its
+//!   own distinct fallback -- see `export_args::exact_frame_rate`).
 
 /// Everything [`build_concat_join_args`] needs, as plain owned scalars
 /// (audit §7.2 field spec, with the task brief's owned-`String` fields;
@@ -278,18 +279,29 @@ pub fn concat_list_content(files: &[String]) -> String {
     list
 }
 
+/// Canonical NTSC rate table (T1502): the exact `n/1001` rationals both
+/// frame-rate helpers recognise, in recognition order. This is the single
+/// source of truth -- `export_args::exact_frame_rate` iterates this table
+/// (converting each pair to `f64`) instead of keeping its own copy, so
+/// the two copies cannot drift; each helper still applies its own
+/// fallback for non-NTSC rates.
+pub const NTSC_RATES: [(u64, u64); 5] = [
+    (24000, 1001),
+    (30000, 1001),
+    (60000, 1001),
+    (120000, 1001),
+    (48000, 1001),
+];
+
 /// Port of `exactFrameRate` (smart-export.ts) as B has it (`u64` pairs):
 /// NTSC rates are recognised exactly (`n*1000/1001`, tolerance 0.005),
 /// integers stay integers, anything else is thousandths.
-fn exact_frame_rate(fps: f64) -> (u64, u64) {
-    const NTSC: [(u64, u64); 5] = [
-        (24000, 1001),
-        (30000, 1001),
-        (60000, 1001),
-        (120000, 1001),
-        (48000, 1001),
-    ];
-    for &(num, den) in &NTSC {
+///
+/// Public for the Tauri shell dedupe consumer: `export_segments` in
+/// `apps/desktop-tauri` carries a local copy of this helper; the
+/// follow-up deletes that local copy in favour of this one.
+pub fn exact_frame_rate(fps: f64) -> (u64, u64) {
+    for &(num, den) in &NTSC_RATES {
         if (fps - num as f64 / den as f64).abs() < 0.005 {
             return (num, den);
         }

@@ -5,14 +5,20 @@ edition = "2021"
 license = "MIT"
 description = "OpenEditor native (egui) editor - full native rewrite of the web editor"
 
-# Integrated manifest (parent integrator): package/lib names stay
-# openreel-native-editor / openreel_native_editor (src/main.rs imports that
-# crate name); the shipped binary is openeditor-native (native-desktop.yml
-# smoke discovery + native-v* tag guard read [package] version).
+# Integrated manifest (parent integrator): the package name stays
+# openreel-native-editor (every `-p openreel-native-editor` invocation is
+# unaffected); the library crate is named `main` (src/main.rs imports that
+# crate name) so Android stages it as libmain.so; the shipped binary is
+# openeditor-native (native-desktop.yml smoke discovery + native-v* tag
+# guard read [package] version).
 
 [lib]
-name = "openreel_native_editor"
+# Android requires the cdylib be named `main` / libmain.so
+# (winit android.rs:34-40; skeleton manifest android.app.lib_name=main).
+# "rlib" keeps desktop bin/tests linking the same target (see §2.2 renames).
+name = "main"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "openeditor-native"
@@ -33,7 +39,7 @@ serde_json = "1"
 # feature unification required).
 sys-locale = "0.3"
 egui = "0.29"
-eframe = { version = "0.29", features = ["wgpu"] }
+eframe = { version = "0.29", features = ["wgpu", "android-native-activity"] }
 # Voiceover capture (T1046, Phase 0+1 of
 # ci-logs/VOICEOVER-BACKEND-RESEARCH.md): cpal 0.15 line (resolves to
 # 0.15.3, MSRV 1.70, windows ^0.54 -- WASAPI/CoreAudio/ALSA hosts; do
@@ -68,6 +74,14 @@ wgpu = { version = "22.1.0", default-features = false, features = ["dx12"] }
 # features in P1, so ws:// only; wss:// via rustls is P2 (design §12).
 tungstenite = "0.21"
 editor-core = { path = "../editor-core" }
+
+# android_main typing only (design A1, §2.2): eframe 0.29.1 does not
+# re-export the winit crate, so the AndroidApp/EventLoopBuilderExtAndroid
+# types must be named via a direct dep. Must resolve to the already-locked
+# winit 0.30.13; do NOT add a direct android-activity dep (duplicate-glue
+# risk, winit android.rs:148-162). Confirm feature set at P0 via cargo tree.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [dev-dependencies]
 # Integration tests (tests/) are separate crates from the library and

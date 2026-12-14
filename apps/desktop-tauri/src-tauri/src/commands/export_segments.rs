@@ -1892,67 +1892,6 @@ fn output_is_inside_dir(output: &Path, dir: &Path) -> bool {
 // pass — audio re-encode, `hvc1` tag, video track timescale, chapters.
 // ---------------------------------------------------------------------------
 
-/// Port of `exactFrameRate` (smart-export.ts): NTSC rates are recognised
-/// exactly (`n*1000/1001`), integers stay integers, anything else is
-/// thousandths. Retained for the `video_track_timescale` test below;
-/// production uses `editor_core::join_args::video_track_timescale` (T1425).
-#[allow(dead_code)]
-fn exact_frame_rate(fps: f64) -> (u64, u64) {
-    const NTSC: [(u64, u64); 5] = [
-        (24000, 1001),
-        (30000, 1001),
-        (60000, 1001),
-        (120000, 1001),
-        (48000, 1001),
-    ];
-    for &(num, den) in &NTSC {
-        if (fps - num as f64 / den as f64).abs() < 0.005 {
-            return (num, den);
-        }
-    }
-    if fps.fract() == 0.0 && fps > 0.0 {
-        (fps as u64, 1)
-    } else {
-        ((fps * 1000.0).round() as u64, 1000)
-    }
-}
-
-/// Port of `videoTrackTimescale` (smart-export.ts): an MP4/MOV track
-/// timescale in which every frame duration is a whole number of ticks
-/// (30 fps -> 30000, 30000/1001 -> 30000, 23.976 -> 24000). Falls back to
-/// 30000 for a non-positive/non-finite rate (sessions always derive a
-/// positive rate, so this only guards hand-built snapshots). Retained
-/// for the test below; production uses the identical
-/// `editor_core::join_args::video_track_timescale` (T1425).
-#[allow(dead_code)]
-fn video_track_timescale(fps: f64) -> u64 {
-    if !fps.is_finite() || fps <= 0.0 {
-        return 30_000;
-    }
-    let (num, den) = exact_frame_rate(fps);
-    if den == 1 {
-        num.saturating_mul(1000)
-    } else {
-        num
-    }
-}
-
-/// Whether the join must write `-tag:v hvc1` (Electron `buildAssembleArgs`:
-/// `codec === "hevc"`): the start/settings codec spells it `hevc`/`h265`,
-/// or the resolved encoder name is an x265/HEVC encoder (explicit
-/// `start.encoder`, e.g. hardware names, wins in `derive_encoder`).
-/// Retained for the test below; production uses the identical
-/// `editor_core::join_args::join_is_hevc` (T1425; its codec match is
-/// case-sensitive, as here, because the shell lowercases the codec).
-#[allow(dead_code)]
-fn join_is_hevc(codec: Option<&str>, encoder: &str) -> bool {
-    if matches!(codec, Some("hevc" | "h265")) {
-        return true;
-    }
-    let encoder = encoder.to_ascii_lowercase();
-    encoder.contains("hevc") || encoder.contains("265")
-}
-
 /// Raw resolved join audio bitrate (Electron `buildAssembleArgs`:
 /// `start.audioBitrateKbps` first (what `nativeStartFields` forwards),
 /// then `settings.audioBitrateKbps`, then
@@ -1969,15 +1908,6 @@ fn join_audio_bitrate_kbps_raw(start: &Value, settings: &Value) -> Option<f64> {
     first_f64(&[start, settings], &["audioBitrateKbps"])
         .filter(|kbps| kbps.is_finite() && *kbps > 0.0)
         .or_else(|| from_settings.filter(|kbps| kbps.is_finite() && *kbps > 0.0))
-}
-
-/// Clamped form of `join_audio_bitrate_kbps_raw` (32..512), retained for
-/// the test below; production passes the raw value to the join_args
-/// builder, which clamps identically (T1425).
-#[allow(dead_code)]
-fn join_audio_bitrate_kbps(start: &Value, settings: &Value) -> Option<u64> {
-    join_audio_bitrate_kbps_raw(start, settings)
-        .map(|kbps| kbps.round().clamp(32.0, 512.0) as u64)
 }
 
 /// Chapters text to mux at the join, if any (Electron: `startSegmentExport`
@@ -2378,9 +2308,10 @@ pub async fn export_segments_join(
                     .and_then(|ext| ext.to_str())
                     .map(|ext| ext.to_ascii_lowercase())
             });
-        // T1425: editor_core `join_is_hevc` matches the local helper
-        // exactly (case-sensitive codec, lowercased encoder) and the
-        // shell lowercases `join_codec` above, per its T1349 contract.
+        // T1425: editor_core `join_is_hevc` matches the former local
+        // helper exactly (case-sensitive codec, lowercased encoder;
+        // local copy deleted T1503) and the shell lowercases
+        // `join_codec` above, per its T1349 contract.
         let join_hevc =
             editor_core::join_args::join_is_hevc(join_codec.as_deref(), &session.encoder);
         // Raw resolved bitrate; the join_args builder clamps it.
@@ -2743,46 +2674,91 @@ mod tests {
 
     #[test]
     fn join_timescale_matches_video_track_timescale() {
-        // T448: Electron `videoTrackTimescale(frameRate)`.
-        assert_eq!(video_track_timescale(30.0), 30_000);
-        assert_eq!(video_track_timescale(25.0), 25_000);
-        assert_eq!(video_track_timescale(30000.0 / 1001.0), 30_000);
-        assert_eq!(video_track_timescale(29.97), 30_000);
-        assert_eq!(video_track_timescale(24000.0 / 1001.0), 24_000);
-        assert_eq!(video_track_timescale(23.976), 24_000);
-        assert_eq!(video_track_timescale(60000.0 / 1001.0), 60_000);
+        // T448: Electron `videoTrackTimescale(frameRate)`. T1503: call the
+        // pub editor-core fn (byte-identical to the deleted local copy);
+        // expected values unchanged.
+        assert_eq!(editor_core::join_args::video_track_timescale(30.0), 30_000);
+        assert_eq!(editor_core::join_args::video_track_timescale(25.0), 25_000);
+        assert_eq!(
+            editor_core::join_args::video_track_timescale(30000.0 / 1001.0),
+            30_000
+        );
+        assert_eq!(editor_core::join_args::video_track_timescale(29.97), 30_000);
+        assert_eq!(
+            editor_core::join_args::video_track_timescale(24000.0 / 1001.0),
+            24_000
+        );
+        assert_eq!(editor_core::join_args::video_track_timescale(23.976), 24_000);
+        assert_eq!(
+            editor_core::join_args::video_track_timescale(60000.0 / 1001.0),
+            60_000
+        );
         // Non-positive / non-finite guard.
-        assert_eq!(video_track_timescale(0.0), 30_000);
-        assert_eq!(video_track_timescale(f64::NAN), 30_000);
+        assert_eq!(editor_core::join_args::video_track_timescale(0.0), 30_000);
+        assert_eq!(
+            editor_core::join_args::video_track_timescale(f64::NAN),
+            30_000
+        );
     }
 
     #[test]
     fn join_hevc_detection_covers_codec_and_encoder_names() {
         // T448: `-tag:v hvc1` for HEVC, by codec spelling or encoder name.
-        assert!(join_is_hevc(Some("hevc"), "libx264"));
-        assert!(join_is_hevc(Some("h265"), "libx264"));
-        assert!(join_is_hevc(Some("h264"), "libx265"));
-        assert!(join_is_hevc(None, "hevc_nvenc"));
-        assert!(!join_is_hevc(Some("h264"), "libx264"));
-        assert!(!join_is_hevc(Some("prores"), "prores_ks"));
-        assert!(!join_is_hevc(None, ""));
+        // T1503: call the pub editor-core fn (body byte-identical to the
+        // deleted local copy: case-sensitive `hevc`/`h265` codec match,
+        // encoder lowercased inside). Codec inputs below are already
+        // lowercase, exactly as production lowercases `join_codec`
+        // (`to_ascii_lowercase`) before its editor-core call site;
+        // expected values unchanged.
+        assert!(editor_core::join_args::join_is_hevc(Some("hevc"), "libx264"));
+        assert!(editor_core::join_args::join_is_hevc(Some("h265"), "libx264"));
+        assert!(editor_core::join_args::join_is_hevc(Some("h264"), "libx265"));
+        assert!(editor_core::join_args::join_is_hevc(None, "hevc_nvenc"));
+        assert!(!editor_core::join_args::join_is_hevc(Some("h264"), "libx264"));
+        assert!(!editor_core::join_args::join_is_hevc(
+            Some("prores"),
+            "prores_ks"
+        ));
+        assert!(!editor_core::join_args::join_is_hevc(None, ""));
     }
 
     #[test]
     fn join_audio_bitrate_clamps_like_electron() {
         // T448: start field first (nativeStartFields), then settings.
+        // T1503: the deleted local clamped wrapper is replaced by the
+        // production rewire path -- shell-side raw precedence
+        // (`join_audio_bitrate_kbps_raw`, kept prod-used per audit §7.5)
+        // fed into `editor_core::join_args::build_concat_join_args`,
+        // which applies the 32..512 round+clamp; the emitted `-b:a`
+        // value is read back as `Option<u64>`. Expected values unchanged.
+        let clamped_kbps = |start: &Value, settings: &Value| -> Option<u64> {
+            let spec = editor_core::join_args::ConcatJoinSpec {
+                concat_list_path: "concat.txt".to_string(),
+                wav_path: Some("audio.wav".to_string()),
+                chapters_path: None,
+                output_path: "out.mp4".to_string(),
+                tag_hvc1: false,
+                prores: false,
+                audio_bitrate_kbps: join_audio_bitrate_kbps_raw(start, settings),
+                video_track_timescale: None,
+                faststart: false,
+            };
+            let args = editor_core::join_args::build_concat_join_args(&spec);
+            let pos = args.iter().position(|a| a == "-b:a")?;
+            args[pos + 1].strip_suffix('k')?.parse::<u64>().ok()
+        };
         let start = serde_json::json!({ "audioBitrateKbps": 192 });
         let settings = serde_json::json!({ "audioSettings": { "bitrate": 128 } });
-        assert_eq!(join_audio_bitrate_kbps(&start, &settings), Some(192));
+        assert_eq!(clamped_kbps(&start, &settings), Some(192));
         let empty = serde_json::json!({});
-        assert_eq!(join_audio_bitrate_kbps(&empty, &settings), Some(128));
+        assert_eq!(clamped_kbps(&empty, &settings), Some(128));
         let loud = serde_json::json!({ "audioBitrateKbps": 1000 });
-        assert_eq!(join_audio_bitrate_kbps(&loud, &empty), Some(512));
+        assert_eq!(clamped_kbps(&loud, &empty), Some(512));
         let quiet = serde_json::json!({ "audioBitrateKbps": 10 });
-        assert_eq!(join_audio_bitrate_kbps(&quiet, &empty), Some(32));
+        assert_eq!(clamped_kbps(&quiet, &empty), Some(32));
         let zero = serde_json::json!({ "audioBitrateKbps": 0 });
-        assert_eq!(join_audio_bitrate_kbps(&zero, &empty), None);
-        assert_eq!(join_audio_bitrate_kbps(&empty, &empty), None);
+        assert_eq!(clamped_kbps(&zero, &empty), None);
+        assert_eq!(clamped_kbps(&empty, &empty), None);
     }
 
     #[test]

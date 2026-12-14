@@ -370,6 +370,7 @@ fn render_shortcuts_help_inner(
     // apply it once `show` (and the window) has returned.
     let mut close_requested = false;
     Window::new(t("Keyboard Shortcuts"))
+        .id(egui::Id::new("openeditor.shortcuts"))
         .open(open)
         .default_width(380.0)
         .show(ctx, |ui| {

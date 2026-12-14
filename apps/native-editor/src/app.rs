@@ -28,9 +28,12 @@
 //! - Settings/i18n: [`settings::Settings`] loaded at startup, edited via
 //!   `settings::render_settings_window` with an [`i18n::I18n`] translator;
 //!   changes persist via `Settings::save` and switch `I18n` locale.
-//! - Voiceover (T669): `voiceover::render_voiceover_panel` hosted in a
-//!   toggled `egui::Window` (View menu, `voiceover_open` bool, mirroring
-//!   the settings/about windows); capture backend not wired yet.
+//! - Voiceover (T669 + T1315): `voiceover::render_voiceover_panel`
+//!   hosted in a toggled `egui::Window` (View menu, `voiceover_open`
+//!   bool, mirroring the settings/about windows); a lazy
+//!   `CpalCaptureBackend` is driven off panel transitions (monitor /
+//!   record / stop-repair / cancel) with a per-frame stream-error
+//!   poll and Settings twin-sync (see `voiceover_window`).
 //! - Export (T709): `export_dialog::ExportDialogState` hosted in a
 //!   toggled `egui::Window` (File > Export MP4..., `export_open` bool,
 //!   mirroring the voiceover window); confirming enqueues on the shared
@@ -51,7 +54,11 @@
 //!   (one shared `EffectState`), AI chat, collaboration presence, share,
 //!   and the render-cache panel. Panel edits are in-memory state except
 //!   the mixer, which writes back to the typed tracks when it changes
-//!   them; shapes from the typed project overlay the preview (T723).
+//!   them; shapes from the typed project overlay the preview (T723)
+//!   and persist via the shapes panel + save write-back (T1211).
+//!   Text clips and shapes are applied to the typed model immediately
+//!   on edit (T1261 / T1211 bridges); transcription runs on a worker
+//!   thread from the selected clip's source (T1293).
 //!   The MCP drain (T731) applies queued `Seek` actions per frame.
 //! - Fonts (T730): [`crate::fonts::try_load_fonts`] registers a system
 //!   CJK font on `cc.egui_ctx` in [`NativeEditorApp::new`] as the last
@@ -123,6 +130,183 @@ struct ExportSource {
     clip_start_sec: f64,
     /// Source in-point of the clip (`model::Clip.in_point`), seconds.
     in_point_sec: f64,
+}
+
+/// Selected-clip snapshot for one transcription job (T1293 §7.2,
+/// Option A: the selected clip's own source file). Cloned by value
+/// into the worker thread, so a later selection change cannot mutate
+/// a running job.
+#[derive(Debug, Clone, PartialEq)]
+struct TranscribeSource {
+    path: PathBuf,
+    /// Source-domain in-point (`model::Clip.in_point`), seconds.
+    in_point_sec: f64,
+    /// Source-domain out-point (`model::Clip.out_point` when finite
+    /// and past the in-point, else in-point + mirror duration).
+    source_out_sec: f64,
+    /// Timeline start of the clip, seconds.
+    timeline_start_sec: f64,
+}
+
+static TRANSCRIBE_WAV_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Unique temp WAV path for one transcription job (T1293 §4):
+/// `openreel-whisper-<pid>-<counter>.wav` under the OS temp dir,
+/// mirroring the sidecar's temp-JSON naming.
+fn unique_whisper_wav_path() -> PathBuf {
+    let n = TRANSCRIBE_WAV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::env::temp_dir().join(format!("openreel-whisper-{}-{n}.wav", std::process::id()))
+}
+
+/// P0 speed/reverse/freeze guard for transcription (T1293 §6): a
+/// constant source→timeline offset is only valid for speed-1,
+/// forward, unfrozen clips. `model_speed` is the typed
+/// `model::Clip.speed` (`None` counts as 1.0, as does a non-finite /
+/// non-positive value); `mirror_speed` is the timeline mirror's
+/// `speed_rate`. Speeds within epsilon of 1.0 pass; anything else —
+/// and any reversed/frozen clip — does not.
+fn transcription_supported(
+    model_speed: Option<f64>,
+    mirror_speed: f64,
+    reversed: bool,
+    frozen: bool,
+) -> bool {
+    let speed = model_speed
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    (speed - 1.0).abs() <= f64::EPSILON
+        && !((mirror_speed - 1.0).abs() > 1e-6)
+        && !reversed
+        && !frozen
+}
+
+/// One transcription job, run entirely off the UI thread (T1293
+/// §7.2): model preflight (the sidecar's exact `ModelMissing` texts,
+/// before any decode/spawn), source → 16 kHz mono temp WAV decode
+/// (editor-core's `decode_whisper_wav` runner with the resolved
+/// `export::ffmpeg_program()`; a bare program name resolved via PATH
+/// goes through the spec's `assembled_command` spawn instead, since
+/// the runner's exists-check only accepts real paths), the existing
+/// `WhisperSidecarBackend::transcribe`, then clamp to the used span
+/// and shift source times onto the timeline (T1390 pure helpers).
+/// The temp WAV is deleted on EVERY path before the result returns.
+fn run_transcribe_job(
+    source: TranscribeSource,
+    temp_wav: PathBuf,
+    model_path: Option<String>,
+    language: Option<String>,
+) -> Result<Vec<crate::transcript::TranscriptSegment>, crate::transcript::TranscribeError> {
+    use crate::transcript::{TranscribeError as E, Transcriber as _};
+    let result = (|| -> Result<Vec<crate::transcript::TranscriptSegment>, E> {
+        // Model preflight, sidecar texts verbatim (whisper_sidecar.rs
+        // resolve_model; T1293 §7.2 accepts the two duplicated literals).
+        match &model_path {
+            None => {
+                return Err(E::ModelMissing(
+                    "no Whisper model configured: set model_path on the request or the backend (expected a ggml Whisper model file)".into(),
+                ));
+            }
+            Some(m) if !std::path::Path::new(m).is_file() => {
+                return Err(E::ModelMissing(format!(
+                    "Whisper model file not found: {m}"
+                )));
+            }
+            _ => {}
+        }
+        let _ = std::fs::remove_file(&temp_wav);
+        let program = crate::export::ffmpeg_program();
+        let ffmpeg_path = PathBuf::from(program.clone());
+        let decode: Result<(), String> = if ffmpeg_path.is_file() {
+            editor_core::decode_args::decode_whisper_wav(&ffmpeg_path, &source.path, &temp_wav)
+        } else {
+            // Bare program name (PATH lookup) or a configured path that
+            // is not a file: spawn exactly as T1293 §7.2 prescribes.
+            match (source.path.to_str(), temp_wav.to_str()) {
+                (Some(input), Some(output)) => {
+                    let args: Vec<std::ffi::OsString> =
+                        editor_core::decode_args::build_whisper_wav_args(input, output)
+                            .into_iter()
+                            .map(std::ffi::OsString::from)
+                            .collect();
+                    let mut cmd = crate::export::assembled_command(&program, &args);
+                    cmd.stdin(std::process::Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    match cmd.output() {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Err("ffmpeg not found; set OPENREEL_FFMPEG".to_string())
+                        }
+                        Err(e) => Err(format!(
+                            "failed to run ffmpeg {}: {e}",
+                            ffmpeg_path.display()
+                        )),
+                        Ok(out) if !out.status.success() => {
+                            let code = out
+                                .status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let tail = editor_core::ffmpeg::stderr_tail(
+                                &String::from_utf8_lossy(&out.stderr),
+                                1600,
+                            );
+                            Err(if tail.is_empty() {
+                                format!("ffmpeg exited {code}")
+                            } else {
+                                format!("ffmpeg exited {code}: {tail}")
+                            })
+                        }
+                        Ok(_) => crate::export::check_output_file(&temp_wav).map_err(|e| {
+                            format!(
+                                "ffmpeg produced no usable WAV at {}: {e}",
+                                temp_wav.display()
+                            )
+                        }),
+                    }
+                }
+                (None, _) => Err(format!(
+                    "source path is not valid UTF-8: {}",
+                    source.path.display()
+                )),
+                (_, None) => Err(format!(
+                    "temp path is not valid UTF-8: {}",
+                    temp_wav.display()
+                )),
+            }
+        };
+        decode.map_err(E::Failed)?;
+        let req = crate::transcript::TranscribeRequest::new(
+            temp_wav.display().to_string(),
+            language,
+            model_path.clone(),
+        );
+        let backend = match &model_path {
+            Some(m) => crate::whisper_sidecar::WhisperSidecarBackend::new()
+                .with_model(PathBuf::from(m)),
+            None => crate::whisper_sidecar::WhisperSidecarBackend::new(),
+        };
+        let mut segments = backend.transcribe(&req)?;
+        // Clamp to the used source span, then shift source -> timeline
+        // (landed T1390 signatures: offset args are
+        // (timeline_start, in_point); clamp/shift are in-place).
+        crate::transcript::clamp_segments_to_span(
+            &mut segments,
+            source.in_point_sec,
+            source.source_out_sec,
+        );
+        let offset = crate::transcript::source_to_timeline_offset(
+            source.timeline_start_sec,
+            source.in_point_sec,
+        );
+        crate::transcript::shift_segments_to_timeline(&mut segments, offset);
+        Ok(segments)
+    })();
+    let _ = std::fs::remove_file(&temp_wav); // every path (T1293 §4)
+    result
 }
 
 /// Source-media time for export frame `frame_index` (T709):
@@ -279,6 +463,10 @@ fn media_path(item: &model::MediaItem) -> Option<PathBuf> {
 }
 
 /// Parse `#rrggbb` / `rrggbb` into linear RGBA `[f32; 4]`.
+/// Retained for its unit tests after text seeding migrated to the
+/// bridge's guarded parser (T1261 T1) and shapes to the snapshot
+/// mapper (T1114) — no production callers remain.
+#[allow(dead_code)]
 fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 {
@@ -720,11 +908,23 @@ pub struct NativeEditorApp {
     settings_open: bool,
     about_open: bool,
     shortcuts_open: bool,
-    /// Native voiceover panel state (T669); capture backend not wired
-    /// yet (see `voiceover_window`).
+    /// Native voiceover panel state (T669); the cpal capture backend
+    /// is held beside it and driven off panel transitions (T1315,
+    /// see `voiceover_window`).
     voiceover: crate::voiceover::VoiceoverPanelState,
     /// Whether the toggled voiceover window is showing (View menu).
     voiceover_open: bool,
+    /// Live cpal capture backend (T1315 §3), created lazily on first
+    /// monitor/record while the window is open; `None` until then.
+    /// Concrete (not `Box<dyn CaptureBackend>`) because
+    /// `monitor_level` / `stream_error` / `set_output_directory` are
+    /// inherent methods the trait does not carry.
+    voiceover_backend: Option<crate::voiceover::CpalCaptureBackend>,
+    /// Playhead snapshot at take start (the countdown plan's
+    /// `record_from_sec`, else the playhead) for phase-2 placement;
+    /// the state machine drops the plan when Countdown flips to
+    /// Recording (T1315 §7.4).
+    voiceover_take_start_sec: f64,
     /// Native export dialog state (T709): settings being edited plus
     /// progress/result mirrored from the shared queue each frame.
     export_dialog: crate::export_dialog::ExportDialogState,
@@ -750,8 +950,10 @@ pub struct NativeEditorApp {
     /// dialog's progress fraction; `0` before the first export.
     export_total_frames: u64,
     status_line: String,
-    /// Native text clips (overlay + inspector text sync). Not yet
-    /// persisted to the typed model on save (see `save_project`).
+    /// Native text clips (overlay + inspector text sync). Applied
+    /// to the typed model immediately on add/edit/move/trim/delete
+    /// (text_clip bridge, T1261); save serializes `project_file`
+    /// as-is.
     text_clips: Vec<text_clip::TextClip>,
     undo_stack: undo::CommandStack,
     /// Shared-handle mirror the undo commands mutate; synced with
@@ -815,6 +1017,15 @@ pub struct NativeEditorApp {
     captions_open: bool,
     transcript_panel: crate::transcript::TranscriptPanelState,
     transcript_open: bool,
+    /// Result channel of the in-flight transcription worker (T1293
+    /// §7.2): `Some` while a job runs (single-flight), drained by
+    /// `poll_transcribe` in `update()`. The worker thread is
+    /// detached (pool-probe pattern); dropping this receiver on a
+    /// project switch makes the worker's send fail silently after
+    /// it has already deleted its temp WAV.
+    transcribe_rx: Option<std::sync::mpsc::Receiver<
+        Result<Vec<crate::transcript::TranscriptSegment>, crate::transcript::TranscribeError>,
+    >>,
     markers_panel: crate::markers::MarkersPanelState,
     markers_open: bool,
     /// Last markers vec written back to the typed model (T1248 §2):
@@ -868,6 +1079,13 @@ pub struct NativeEditorApp {
     /// Shape clips painted over the preview (T723), derived from the
     /// typed project's `shape_clips` in `rebuild_from_project`.
     shape_overlay_clips: Vec<crate::shapes::ShapeOverlayClip>,
+    /// Whether the toggled shapes window is showing (View menu,
+    /// T1211 step 3).
+    shapes_open: bool,
+    /// Shapes-panel selection (index into `shape_overlay_clips`),
+    /// owned by the caller per `render_shapes_panel_with_zorder`;
+    /// reset on project rebuild.
+    shape_selected: Option<usize>,
 }
 
 impl NativeEditorApp {
@@ -877,6 +1095,11 @@ impl NativeEditorApp {
         // (T1120 §3.1); mid-session `skip_on_startup` toggles apply
         // from the next launch and must not unmount the flow.
         let show_onboarding = settings.onboarding_state.should_show_on_startup();
+        // Seed the transcript panel's Whisper settings from Settings
+        // (T1408 snippet B) before `settings` is moved into the
+        // struct literal below.
+        let whisper_model_path = settings.whisper_model_path.clone();
+        let whisper_language = settings.whisper_language.clone();
         Self {
             screen: welcome::AppScreen::default(),
             welcome: welcome::WelcomeState::new(),
@@ -901,6 +1124,8 @@ impl NativeEditorApp {
             shortcuts_open: false,
             voiceover: crate::voiceover::VoiceoverPanelState::default(),
             voiceover_open: false,
+            voiceover_backend: None,
+            voiceover_take_start_sec: 0.0,
             export_dialog: crate::export_dialog::ExportDialogState::default(),
             export_open: false,
             export_queue: Arc::new(Mutex::new(crate::export_queue::ExportQueue::new())),
@@ -934,8 +1159,14 @@ impl NativeEditorApp {
             mixer_open: false,
             captions_panel: crate::captions::CaptionsPanelState::default(),
             captions_open: false,
-            transcript_panel: crate::transcript::TranscriptPanelState::default(),
+            transcript_panel: {
+                let mut panel = crate::transcript::TranscriptPanelState::default();
+                panel.set_whisper_model_path(whisper_model_path);
+                panel.set_whisper_language(whisper_language);
+                panel
+            },
             transcript_open: false,
+            transcribe_rx: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
             markers_last_snapshot: Vec::new(),
@@ -961,6 +1192,8 @@ impl NativeEditorApp {
             templates_state: crate::templates::TemplatesState::default(),
             templates_open: false,
             shape_overlay_clips: Vec::new(),
+            shapes_open: false,
+            shape_selected: None,
         }
     }
 
@@ -1451,6 +1684,9 @@ impl NativeEditorApp {
                     if ui.button(self.i18n.t("Templates", &[])).clicked() {
                         self.templates_open = true;
                     }
+                    if ui.button(self.i18n.t("Shapes", &[])).clicked() {
+                        self.shapes_open = true;
+                    }
                 });
                 ui.menu_button(self.i18n.t("Help", &[]), |ui| {
                     if ui.button(self.i18n.t("Keyboard Shortcuts", &[])).clicked() {
@@ -1529,20 +1765,22 @@ impl NativeEditorApp {
         );
     }
 
-    /// Voiceover panel (T669): toggled `egui::Window` hosting
-    /// `crate::voiceover::render_voiceover_panel` (View menu sets
-    /// `voiceover_open`; mirrors the settings/about `*_open` windows).
-    /// `render_voiceover_panel` returns `()` — no take/seek channel —
-    /// so a finished take is detected by `takes` growing across the
-    /// render and reported on `status_line`; take click-to-seek does
-    /// not exist upstream yet (placement wave), so no seek is wired.
-    /// The meter sampler is silence: honest while no capture stream is
-    /// held (`fake_mic_level` is dev-only and must not pose as a
-    /// microphone). The `backend_wired` flag is the T1208 probe
-    /// ([`crate::voiceover::backend_wired`]: a usable default input
-    /// device is present) — device presence is not record success, so
-    /// capture errors from the backend still surface in the panel.
+    /// Voiceover panel (T669 + T1315): toggled `egui::Window`
+    /// hosting `crate::voiceover::render_voiceover_panel` (View menu
+    /// sets `voiceover_open`). The panel owns intent, the app owns
+    /// the device: a lazy `CpalCaptureBackend` is driven off
+    /// prev→curr panel transitions after each render
+    /// (`reconcile_voiceover`), the meter sampler reads
+    /// `monitor_level()`, and a per-frame `stream_error` poll (step
+    /// 3 below, before the early return) fails a dead stream
+    /// honestly. Settings twin-sync (§5): Settings is the
+    /// persistence mirror, the panel the runtime truth — copied in
+    /// before render when not busy, clone-compared back + saved
+    /// after. The `backend_wired` flag is probed once at backend
+    /// creation (device presence is not record success; typed
+    /// start/stop errors and the stream poll still surface).
     fn voiceover_window(&mut self, ctx: &egui::Context) {
+        use crate::voiceover::VoiceoverState as S;
         // Per-frame sync before rendering: canonical transport
         // playhead and timeline content duration (transport duration —
         // set from the project in `rebuild_from_project` — widened by
@@ -1559,31 +1797,344 @@ impl NativeEditorApp {
         } else {
             0.0
         };
+        // Step 2 (T1315 §5): Settings -> panel, only when not busy
+        // (Countdown/Recording/Saving freeze prefs). While
+        // Monitoring the device copy is deferred (the stream is
+        // pinned to its device; a change reopens it in reconcile).
+        let busy = matches!(
+            self.voiceover.state,
+            S::Countdown { .. } | S::Recording { .. } | S::Saving { .. }
+        );
+        if !busy {
+            if !self.voiceover.state.is_monitoring() {
+                self.voiceover.set_device_name(
+                    self.settings
+                        .voiceover_device
+                        .as_deref()
+                        .unwrap_or(crate::voiceover::DEFAULT_DEVICE_NAME),
+                );
+            }
+            self.voiceover
+                .set_countdown_sec(self.settings.voiceover_countdown_sec);
+            self.voiceover.prefs.muted_while_recording =
+                self.settings.voiceover_muted_while_recording;
+        }
+        // Step 3 (T1315 §8.3): stream-error poll, before the early
+        // return so a closed-panel recording still fails honestly.
+        self.poll_voiceover_stream_error();
         if !self.voiceover_open {
-            // T1208: probe (device enumeration) only while the window
-            // is open; closed, `backend_wired` keeps its last probed
-            // value instead of re-enumerating every frame.
+            // Closed: `backend_wired` keeps its last probed value
+            // instead of re-enumerating every frame (T1208).
             return;
         }
-        self.voiceover.backend_wired = crate::voiceover::backend_wired();
-        let takes_before = self.voiceover.takes.len();
+        // Step 5: snapshot for transition reconcile + twin-sync compare.
+        let prev_state = self.voiceover.state.clone();
+        let prev_prefs = self.voiceover.prefs.clone();
+        let was_open = self.voiceover_open;
+        // Step 6: lazy backend creation (probe + device refresh once).
+        self.ensure_voiceover_backend();
         let mut open = self.voiceover_open;
         egui::Window::new(self.i18n.t("Voiceover", &[]))
             .id(egui::Id::new("openeditor.voiceover"))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(crate::voiceover::default_device_summary());
+                // Sampler closure (T1315 §4.3): disjoint-field borrow —
+                // the closure immutably captures `voiceover_backend`
+                // while `&mut voiceover` is borrowed (edition 2021).
                 crate::voiceover::render_voiceover_panel(
                     ui,
                     &mut self.voiceover,
-                    &|elapsed_sec: f64| crate::voiceover::silence_mic_level(elapsed_sec),
+                    &|_elapsed_sec: f64| {
+                        self.voiceover_backend
+                            .as_ref()
+                            .map(|b| b.monitor_level())
+                            .unwrap_or(0.0)
+                    },
                 );
             });
         self.voiceover_open = open;
-        if self.voiceover.takes.len() > takes_before {
-            let path = self.voiceover.takes.last().map(|take| take.path.clone());
-            if let Some(path) = path {
-                self.status_line = format!("Voiceover take recorded: {path}");
+        // Step 8: drive the backend off panel transitions.
+        self.reconcile_voiceover(&prev_state, &prev_prefs);
+        // Step 9 (T1315 §5): panel -> settings clone-compare + save.
+        let changed = prev_prefs.device_name != self.voiceover.prefs.device_name
+            || prev_prefs.countdown_sec != self.voiceover.prefs.countdown_sec
+            || prev_prefs.muted_while_recording != self.voiceover.prefs.muted_while_recording;
+        if changed {
+            self.settings
+                .set_voiceover_device(self.voiceover.prefs.device_name.as_deref());
+            self.settings
+                .set_voiceover_countdown_sec(self.voiceover.prefs.countdown_sec);
+            self.settings.set_voiceover_muted_while_recording(
+                self.voiceover.prefs.muted_while_recording,
+            );
+            let _ = self.settings.save();
+        }
+        // Step 10 (T1315 §7.5): window-just-closed handling. Closing
+        // releases a monitor/countdown but never a recording; the hot
+        // mic is announced on `status_line`.
+        if was_open && !open {
+            match self.voiceover.state {
+                S::Monitoring => {
+                    self.voiceover_backend_cancel();
+                    self.voiceover.stop_monitor();
+                }
+                S::Countdown { .. } => {
+                    self.voiceover_backend_cancel();
+                    self.voiceover.cancel();
+                }
+                S::Recording { .. } => {
+                    self.status_line =
+                        "Voiceover recording continues while the panel is closed".to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Lazily create the cpal capture backend (T1315 §4.2): store
+    /// the panel device, probe `backend_wired` once, and refresh
+    /// the panel device list once. Called only while the voiceover
+    /// window is open.
+    fn ensure_voiceover_backend(&mut self) {
+        if self.voiceover_backend.is_some() {
+            return;
+        }
+        let mut backend = crate::voiceover::CpalCaptureBackend::new();
+        backend.set_device_name(self.voiceover.prefs.device_name.as_deref());
+        self.voiceover_backend = Some(backend);
+        self.voiceover.backend_wired = crate::voiceover::backend_wired();
+        if let Some(be) = &self.voiceover_backend {
+            let _ = self.voiceover.refresh_devices(be);
+        }
+    }
+
+    /// One dispatch for typed backend failures (T1315 §8): the panel
+    /// keeps the error's Display text; `code()` survives only in the
+    /// status line.
+    fn voiceover_fail(&mut self, err: crate::voiceover::VoiceoverError) {
+        self.status_line = format!("Voiceover failed ({}): {err}", err.code());
+        self.voiceover.fail_with(err);
+    }
+
+    /// Release the capture device (stop-monitor and cancel share the
+    /// trait's `cancel`, a no-op when idle). No backend yet: no-op.
+    fn voiceover_backend_cancel(&mut self) {
+        use crate::voiceover::CaptureBackend as _;
+        if let Some(be) = &mut self.voiceover_backend {
+            be.cancel();
+        }
+    }
+
+    /// Per-frame stream-error poll (T1315 §8.3): a dead/unplugged
+    /// stream fails the take within one frame instead of presenting
+    /// as a healthy recording. Non-consuming slot; `cancel()` clears
+    /// it, so this cannot double-fire.
+    fn poll_voiceover_stream_error(&mut self) {
+        if !self.voiceover.state.is_meter_live() {
+            return;
+        }
+        let msg = self
+            .voiceover_backend
+            .as_ref()
+            .and_then(|b| crate::voiceover::recording_error_poll(b));
+        if let Some(msg) = msg {
+            self.voiceover_backend_cancel();
+            let err = crate::voiceover::VoiceoverError::DeviceUnavailable(msg);
+            self.voiceover_fail(err);
+        }
+    }
+
+    /// Start monitoring on the backend (T1315 §4.4 helper,
+    /// trait-direct so the typed error survives).
+    fn voiceover_start_monitor(
+        &mut self,
+    ) -> Result<(), crate::voiceover::VoiceoverError> {
+        use crate::voiceover::CaptureBackend as _;
+        self.ensure_voiceover_backend();
+        let device = self.voiceover.prefs.device_name.clone();
+        let be = self.voiceover_backend.as_mut().expect("just ensured");
+        be.set_device_name(device.as_deref());
+        be.start_monitor(device.as_deref())
+    }
+
+    /// Start recording via the T1483 wrapper (device store + sticky
+    /// output-path clear + directory assert + trait start). Errors
+    /// are the typed error's Display string (the wrapper does not
+    /// preserve `code()`; see the deviation note in the report).
+    fn voiceover_start_recording(
+        &mut self,
+    ) -> Result<crate::voiceover::RecordingStart, String> {
+        self.ensure_voiceover_backend();
+        let device = self.voiceover.prefs.device_name.clone();
+        let countdown = f64::from(self.voiceover.prefs.countdown_sec);
+        let muted = self.voiceover.prefs.muted_while_recording;
+        let dir = self.voiceover_output_dir();
+        let be = self.voiceover_backend.as_mut().expect("just ensured");
+        crate::voiceover::start_recording(be, device.as_deref(), &dir, countdown, muted)
+    }
+
+    /// Take output directory (T1315 §6): `<project dir>/voiceover`
+    /// for a saved project, else the backend's temp default.
+    fn voiceover_output_dir(&self) -> PathBuf {
+        if let Some(project) = &self.project {
+            if !project.path.as_os_str().is_empty() {
+                if let Some(parent) = project.path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        return parent.join("voiceover");
+                    }
+                }
+            }
+        }
+        std::env::temp_dir().join("openreel-voiceover")
+    }
+
+    /// Drive the backend off one frame's panel transitions
+    /// (T1315 §4.4 table). Acting on transitions, not levels, plus
+    /// the backend's own mode guards makes double-start impossible.
+    fn reconcile_voiceover(
+        &mut self,
+        prev_state: &crate::voiceover::VoiceoverState,
+        prev_prefs: &crate::voiceover::VoiceoverPrefs,
+    ) {
+        use crate::voiceover::VoiceoverState as S;
+        let curr = self.voiceover.state.clone();
+        // Stop intent: the panel's Stop button self-applies Fail with
+        // the sentinel when `output_path` is unset (never set here).
+        if matches!(&curr, S::Error { message } if message.as_str() == crate::voiceover::CAPTURE_NOT_WIRED_ERROR)
+        {
+            let backend_recording = self
+                .voiceover_backend
+                .as_ref()
+                .is_some_and(|b| b.is_recording());
+            let backend_monitoring = self
+                .voiceover_backend
+                .as_ref()
+                .is_some_and(|b| b.is_monitoring());
+            if backend_recording {
+                self.voiceover_stop_flow();
+            } else if backend_monitoring {
+                // Stop clicked in the same frame the countdown
+                // expired: the backend only ever warmed the monitor.
+                self.voiceover_backend_cancel();
+                self.voiceover
+                    .fail("Recording stopped before it started");
+            }
+            // Neither: a genuine not-wired error; the panel stands.
+            return;
+        }
+        let prev_idle_like =
+            prev_state.is_idle() || prev_state.is_recorded() || prev_state.is_error();
+        if curr.is_monitoring() && prev_idle_like {
+            if let Err(err) = self.voiceover_start_monitor() {
+                self.voiceover_backend_cancel();
+                self.voiceover_fail(err);
+            }
+        } else if curr.is_countdown() && prev_idle_like {
+            // Warm the monitor during the countdown so the meter is
+            // live and `start_recording` reuses the stream gap-free.
+            if let Err(err) = self.voiceover_start_monitor() {
+                self.voiceover_backend_cancel();
+                self.voiceover_fail(err);
+            }
+        } else if curr.is_recording() && !prev_state.is_recording() {
+            self.voiceover_take_start_sec = match prev_state {
+                S::Countdown { plan, .. } => plan.record_from_sec,
+                _ => self.voiceover.playhead_sec,
+            };
+            match self.voiceover_start_recording() {
+                Ok(start) => {
+                    if start.muted_while_recording && self.transport.playing {
+                        self.transport.pause();
+                    }
+                }
+                Err(msg) => {
+                    self.voiceover_backend_cancel();
+                    self.status_line = format!("Voiceover failed: {msg}");
+                    self.voiceover.fail(msg);
+                }
+            }
+        } else if curr.is_idle()
+            && (prev_state.is_recording()
+                || prev_state.is_countdown()
+                || prev_state.is_monitoring())
+        {
+            // Cancel/Esc/Stop-check-off: release the device (deletes
+            // any partial WAV).
+            self.voiceover_backend_cancel();
+        }
+        // Device change while Monitoring reopens the stream on the
+        // new device (T1315 §5).
+        if curr.is_monitoring() && prev_prefs.device_name != self.voiceover.prefs.device_name {
+            let monitoring = self
+                .voiceover_backend
+                .as_ref()
+                .is_some_and(|b| b.is_monitoring());
+            if monitoring {
+                self.voiceover_backend_cancel();
+                if let Err(err) = self.voiceover_start_monitor() {
+                    self.voiceover_backend_cancel();
+                    self.voiceover_fail(err);
+                }
+            }
+        }
+    }
+
+    /// Stop-flow for a user Stop intent (T1315 §7.2): the panel sits
+    /// in `Error{sentinel}`, the backend is still capturing. Poll
+    /// the stream slot first so a truncated take can never slip
+    /// through as `Ok`; otherwise stop, repair the state machine
+    /// invisibly (Reset → Record → BeginSaving → Saved all happen
+    /// between renders), import the take to the media pool during
+    /// Saving, and let the backend's duration/device win.
+    fn voiceover_stop_flow(&mut self) {
+        let stream_err = self
+            .voiceover_backend
+            .as_ref()
+            .and_then(|b| crate::voiceover::recording_error_poll(b));
+        if let Some(msg) = stream_err {
+            self.voiceover_backend_cancel();
+            let err = crate::voiceover::VoiceoverError::DeviceUnavailable(msg);
+            self.voiceover_fail(err);
+            return;
+        }
+        let stopped = match self.voiceover_backend.as_mut() {
+            Some(be) => crate::voiceover::stop_recording(be),
+            None => return, // unreachable: caller checked is_recording
+        };
+        match stopped {
+            Ok(take) => {
+                self.voiceover.reset(); // Error -> Idle
+                self.voiceover.record(); // Idle -> Recording{0}
+                self.voiceover
+                    .begin_saving(PathBuf::from(take.path.as_str()), take.duration_sec);
+                let id = self
+                    .media_pool
+                    .add_path(std::path::Path::new(&take.path));
+                self.media_pool.request_probes();
+                if let Some(stem) = std::path::Path::new(&take.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                {
+                    if let Some(n) = crate::voiceover::parse_take_number(stem) {
+                        self.media_pool
+                            .rename_item(id, &crate::voiceover::take_name(n));
+                    }
+                }
+                self.voiceover.finish_saving(); // Saving -> Recorded (+takes push)
+                if let Some(last) = self.voiceover.takes.last_mut() {
+                    last.device = take.device.clone();
+                }
+                self.status_line = format!(
+                    "Voiceover take recorded: {} ({:.1}s)",
+                    take.path, take.duration_sec
+                );
+            }
+            Err(msg) => {
+                // Backend already tore the stream down; WAV-writer /
+                // zero-frame failures land here (T1085 F1.3/F5.1).
+                self.status_line = format!("Voiceover failed: {msg}");
+                self.voiceover.fail(msg);
             }
         }
     }
@@ -1763,10 +2314,12 @@ impl NativeEditorApp {
     /// Transcript panel (T757): toggled window hosting
     /// `render_transcript_panel`, seeded from the project's
     /// subtitles. A clicked word/cue header seeks the transport.
-    /// The panel's Transcribe button already attempts through the
-    /// module's not-wired transcriber (T688) and reports honestly;
-    /// a real backend still needs a wired `Transcriber` + WAV
-    /// picker — TODO, not supplied here.
+    /// The panel's Transcribe button latches
+    /// `transcript_panel.transcribe_pending`; the worker is started
+    /// here after the render (the render closure borrows
+    /// `transcript_panel`, so no `&mut self` helper may run inside
+    /// it) and results are polled in `update()` (`poll_transcribe`,
+    /// T1293 §7.2).
     fn transcript_window(&mut self, ctx: &egui::Context) {
         if !self.transcript_open {
             return;
@@ -1783,6 +2336,12 @@ impl NativeEditorApp {
                 );
             });
         self.transcript_open = open;
+        // T1293 §7.2: the click latched `transcribe_pending` during
+        // the render above; start the worker now (snapshots source +
+        // settings by value). Results poll in `update()`.
+        if self.transcript_panel.transcribe_pending && self.transcribe_rx.is_none() {
+            self.start_transcribe_worker();
+        }
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
         }
@@ -2165,18 +2724,30 @@ impl NativeEditorApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 if ui.button("Upload exported file…").clicked() {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Share exported file")
-                        .add_filter(
-                            "Exported media",
-                            &[
-                                "mp4", "mkv", "webm", "mov", "mp3", "m4a", "wav", "ogg",
-                                "jpg", "jpeg", "png", "webp",
-                            ],
-                        )
-                        .pick_file();
-                    if let Some(path) = picked {
-                        self.start_share_upload(path);
+                    // PR-A (T1460/T1492): rfd has no Android backend
+                    // (SAF is P1), so the picker call is cfg-gated
+                    // with an honest status fallback; desktop
+                    // behaviour is byte-identical.
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Share exported file")
+                            .add_filter(
+                                "Exported media",
+                                &[
+                                    "mp4", "mkv", "webm", "mov", "mp3", "m4a", "wav", "ogg",
+                                    "jpg", "jpeg", "png", "webp",
+                                ],
+                            )
+                            .pick_file();
+                        if let Some(path) = picked {
+                            self.start_share_upload(path);
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        self.status_line =
+                            "File picker not available on Android yet".to_string();
                     }
                 }
                 if let Some(path) = &self.share_upload_path {
@@ -2276,6 +2847,106 @@ impl NativeEditorApp {
         if let crate::templates::TemplatesAction::UseTemplate(id) = action {
             self.apply_template_by_id(id);
         }
+    }
+
+    /// Shapes panel (T1211 step 3): toggled `egui::Window` (View
+    /// menu) hosting `render_shapes_panel_with_zorder` over the
+    /// preview overlays (T1306 API). An Add action inserts at the
+    /// playhead and persists immediately (`add_shape`); z-order
+    /// edits mutate the overlay vec in place and dirty the project
+    /// (the model write-back itself runs in `sync_typed_from_mirror`
+    /// on save; `apply_*` in-place updates do not reorder the model
+    /// vec — see the limitation noted there).
+    fn shapes_window(&mut self, ctx: &egui::Context) {
+        if !self.shapes_open {
+            return;
+        }
+        let before = self.shape_overlay_clips.clone();
+        let mut open = self.shapes_open;
+        let mut action = crate::shapes::ShapesAction::None;
+        egui::Window::new(self.i18n.t("Shapes", &[]))
+            .id(egui::Id::new("openeditor.shapes"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                action = crate::shapes::render_shapes_panel_with_zorder(
+                    ui,
+                    &mut self.shape_overlay_clips,
+                    &mut self.shape_selected,
+                );
+            });
+        self.shapes_open = open;
+        if let crate::shapes::ShapesAction::Add(kind) = action {
+            self.add_shape(kind);
+        } else if self.shape_overlay_clips != before {
+            // Z-order edit only (Add already dirtied via `add_shape`).
+            self.mark_dirty();
+        }
+    }
+
+    /// Graphics track id for shape writes (T1211 step 4): the first
+    /// Graphics track, else the first Text track, else a new
+    /// Graphics track is created (`ensure_model_track` pattern).
+    /// With no typed project, returns the conventional fallback.
+    fn ensure_shape_track_id(&mut self) -> String {
+        let Some(f) = self.project_file.as_mut() else {
+            return "track-1".to_string();
+        };
+        if let Some(track) = f
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.track_type == model::TrackType::Graphics)
+            .or_else(|| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .find(|t| t.track_type == model::TrackType::Text)
+            })
+        {
+            return track.id.clone();
+        }
+        let idx = f.project.timeline.tracks.len();
+        let id = format!("track-{}", idx + 1);
+        f.project.timeline.tracks.push(empty_track(
+            id.clone(),
+            model::TrackType::Graphics,
+            format!("Graphics {idx}"),
+        ));
+        id
+    }
+
+    /// Insert a shape of `kind` at the playhead and persist it
+    /// immediately (T1211 step 4a preferred pattern: gated on a
+    /// typed project, mirroring the mixer write-back). The overlay
+    /// carries no track id, so the graphics track is resolved
+    /// app-side first.
+    fn add_shape(&mut self, kind: crate::shapes::ShapeKind) {
+        let at = self.transport.playhead_sec;
+        let Some(idx) = crate::shapes::add_shape_clip(
+            &mut self.shape_overlay_clips,
+            kind,
+            at,
+            crate::shapes::DEFAULT_DURATION_SEC,
+        ) else {
+            return;
+        };
+        self.shape_selected = Some(idx);
+        let track_id = self.ensure_shape_track_id();
+        let mut persisted = false;
+        if let Some(f) = &mut self.project_file {
+            if let Some(overlay) = self.shape_overlay_clips.get(idx) {
+                crate::shapes::add_shape_to_project(&mut f.project, overlay, &track_id);
+                persisted = true;
+            }
+        }
+        self.mark_dirty();
+        self.status_line = if persisted {
+            format!("Added shape at {at:.2}s")
+        } else {
+            format!("Added shape at {at:.2}s (not yet persisted in model save)")
+        };
     }
 
     /// Apply builtin template `id` to the typed project (T1265):
@@ -2406,6 +3077,176 @@ impl NativeEditorApp {
             clip_start_sec: 0.0,
             in_point_sec: 0.0,
         })
+    }
+
+    /// Snapshot the selected clip as a transcription source (T1293
+    /// §7.2): stricter than `export_source` — the SELECTED clip or an
+    /// honest error, never a silent fallback. Error texts reuse the
+    /// backend enum so they land in the panel verbatim.
+    fn transcribe_source(
+        &self,
+    ) -> Result<TranscribeSource, crate::transcript::TranscribeError> {
+        use crate::transcript::TranscribeError as E;
+        let Some(idx) = self.selected_clip else {
+            return Err(E::AudioMissing(
+                "no clip selected for transcription".into(),
+            ));
+        };
+        let Some(meta) = self.clip_media.get(idx) else {
+            return Err(E::AudioMissing("selected clip has no media file".into()));
+        };
+        if !meta.kind.has_audio() {
+            return Err(E::AudioMissing("selected clip has no audio".into()));
+        }
+        let Some(path) = meta.path.clone() else {
+            return Err(E::AudioMissing(
+                "selected clip has no media file on disk".into(),
+            ));
+        };
+        if !path.is_file() {
+            return Err(E::AudioMissing(format!(
+                "audio file not found: {}",
+                path.display()
+            )));
+        }
+        let timeline_start_sec = self
+            .timeline_clips
+            .get(idx)
+            .map(|c| c.start_sec as f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let clip_duration_sec = self
+            .timeline_clips
+            .get(idx)
+            .map(|c| c.duration_sec as f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let model_clip = meta.model_clip_id.as_deref().and_then(|clip_id| {
+            self.project_file.as_ref().and_then(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+        });
+        // P0 speed/reverse/freeze guard (T1293 §6): honest Failed,
+        // never faked cues.
+        let mirror_speed = self
+            .timeline_clips
+            .get(idx)
+            .map(|c| c.speed_rate as f64)
+            .unwrap_or(1.0);
+        let supported = transcription_supported(
+            model_clip.and_then(|c| c.speed),
+            mirror_speed,
+            model_clip.is_some_and(|c| c.reversed == Some(true)),
+            model_clip.is_some_and(|c| c.freeze_frames.is_some()),
+        );
+        if !supported {
+            return Err(E::Failed(
+                "transcription of sped-up, reversed, or frozen clips is not supported yet"
+                    .into(),
+            ));
+        }
+        let in_point_sec = model_clip
+            .map(|c| c.in_point)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let source_out_sec = model_clip
+            .map(|c| c.out_point)
+            .filter(|v| v.is_finite() && *v > in_point_sec)
+            .unwrap_or(in_point_sec + clip_duration_sec);
+        Ok(TranscribeSource {
+            path,
+            in_point_sec,
+            source_out_sec,
+            timeline_start_sec,
+        })
+    }
+
+    /// Start the single-flight transcription worker when the panel
+    /// latched `transcribe_pending` (T1293 §7.2). The panel button
+    /// only latches the flag (transcript.rs owner); this snapshots
+    /// source + Whisper settings by value and spawns the detached
+    /// worker. Snapshot/guard failures land in the panel verbatim
+    /// without spending a thread.
+    fn start_transcribe_worker(&mut self) {
+        if !self.transcript_panel.transcribe_pending || self.transcribe_rx.is_some() {
+            return; // single-flight
+        }
+        let source = match self.transcribe_source() {
+            Ok(s) => s,
+            Err(e) => {
+                self.transcript_panel.transcribe_error = Some(e.to_string());
+                self.transcript_panel.transcribe_message = None;
+                self.transcript_panel.transcribe_pending = false;
+                return;
+            }
+        };
+        let model = self.transcript_panel.whisper_model_path.clone();
+        let language = self.transcript_panel.whisper_language.clone();
+        let temp_wav = unique_whisper_wav_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("transcribe".to_string())
+            .spawn(move || {
+                let _ = tx.send(run_transcribe_job(source, temp_wav, model, language));
+            });
+        match spawned {
+            Ok(_detached) => self.transcribe_rx = Some(rx), // handle dropped, pool-style
+            Err(e) => {
+                self.transcript_panel.transcribe_pending = false;
+                self.transcript_panel.transcribe_error = Some(
+                    crate::transcript::TranscribeError::Failed(format!(
+                        "could not start transcription thread: {e}"
+                    ))
+                    .to_string(),
+                );
+            }
+        }
+    }
+
+    /// Drain the transcription worker result (T1293 §7.2): applies
+    /// already-computed segments on the UI thread (never re-runs a
+    /// backend here), reproduces `attempt_transcription`'s failure
+    /// semantics, and surfaces a silently-dead worker as an error.
+    /// Called from `update()` beside `poll_waveform`, so results
+    /// land even while the transcript window is closed.
+    fn poll_transcribe(&mut self, ctx: &egui::Context) {
+        if !self.transcript_panel.transcribe_pending {
+            return;
+        }
+        let Some(rx) = self.transcribe_rx.take() else {
+            self.transcript_panel.transcribe_pending = false;
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(segments)) => {
+                self.transcript_panel.apply_transcription(&segments);
+                self.transcript_panel.transcribe_pending = false;
+            }
+            Ok(Err(error)) => {
+                self.transcript_panel.transcribe_error = Some(error.to_string());
+                self.transcript_panel.transcribe_message = None;
+                self.transcript_panel.transcribe_pending = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.transcribe_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.transcript_panel.transcribe_error = Some(
+                    crate::transcript::TranscribeError::Failed(
+                        "transcription worker exited without reporting".into(),
+                    )
+                    .to_string(),
+                );
+                self.transcript_panel.transcribe_message = None;
+                self.transcript_panel.transcribe_pending = false;
+            }
+        }
     }
 
     /// Start the export the dialog just confirmed (T709): enqueue via
@@ -2991,6 +3832,11 @@ impl NativeEditorApp {
         // ones are rebuilt from the typed project below.
         self.captions_panel = crate::captions::CaptionsPanelState::default();
         self.transcript_panel = crate::transcript::TranscriptPanelState::default();
+        // T1293 §7.4: drop any in-flight transcription receiver so a
+        // stale job cannot land segments in the new project (the
+        // detached worker still deletes its temp WAV; its send then
+        // fails silently).
+        self.transcribe_rx = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
         // T1263 §A8.1: a collab session belongs to one project room,
@@ -3005,6 +3851,7 @@ impl NativeEditorApp {
         self.keyframes_panel = crate::keyframes::KeyframesPanelState::default();
         self.effect_state = crate::effects::EffectState::default();
         self.shape_overlay_clips.clear();
+        self.shape_selected = None;
         self.transport = transport::TransportState::default();
         self.timeline_view = transport::TimelineViewState::default();
         self.timeline = timeline::TimelineState::default();
@@ -3047,22 +3894,36 @@ impl NativeEditorApp {
                     // from the model lanes (sorted deduped union of lane
                     // times; `derived_keyframe_secs` over
                     // `model::Clip::keyframes`).
-                    self.timeline_clips.push(
-                        timeline::TimelineClip::new(
-                            track_idx,
-                            clip.start_time as f32,
-                            clip.duration as f32,
-                            label,
-                            color_for_kind(kind),
-                        )
-                        .with_keyframes(crate::keyframes::derived_keyframe_secs_from_model(
-                            &clip.keyframes,
-                        )),
-                    );
+                    let clip_path = media.and_then(media_path);
+                    let mut mirror = timeline::TimelineClip::new(
+                        track_idx,
+                        clip.start_time as f32,
+                        clip.duration as f32,
+                        label,
+                        color_for_kind(kind),
+                    )
+                    .with_keyframes(crate::keyframes::derived_keyframe_secs_from_model(
+                        &clip.keyframes,
+                    ));
+                    // Cached peaks (3B-1 item 6, T1496 pattern):
+                    // cache-only lookup at the pool bucket count, no
+                    // decode spawn in rebuild (the waveform worker
+                    // refreshes later). A cache miss keeps `peaks: None`.
+                    if let Some(path) = &clip_path {
+                        if let Some(peaks) = waveform::cached_peaks_for_media(
+                            path,
+                            media_pool::TIMELINE_CLIP_PEAK_BUCKETS,
+                        ) {
+                            if !peaks.is_empty() {
+                                mirror = mirror.with_peaks(peaks);
+                            }
+                        }
+                    }
+                    self.timeline_clips.push(mirror);
                     self.clip_media.push(ClipMediaRef {
                         model_clip_id: Some(clip.id.clone()),
                         model_media_id: Some(clip.media_id.clone()),
-                        path: media.and_then(media_path),
+                        path: clip_path,
                         kind,
                         text_id: None,
                     });
@@ -3070,33 +3931,10 @@ impl NativeEditorApp {
             }
             if let Some(texts) = &f.project.text_clips {
                 for tc in texts {
-                    let mut style = text_clip::TextClipStyle::default();
-                    style.text = tc.text.clone();
-                    if tc.style.font_size.is_finite() && tc.style.font_size > 0.0 {
-                        style.font_size_px = tc.style.font_size as f32;
-                    }
-                    if let Some(color) = parse_hex_color(&tc.style.color) {
-                        style.color = color;
-                    }
-                    if let Some(bg) = tc
-                        .style
-                        .background_color
-                        .as_deref()
-                        .and_then(parse_hex_color)
-                    {
-                        style.bg = Some(bg);
-                    }
-                    style.align = match tc.style.text_align.as_str() {
-                        "left" => text_clip::TextAlign::Left,
-                        "right" => text_clip::TextAlign::Right,
-                        _ => text_clip::TextAlign::Center,
-                    };
-                    self.text_clips.push(text_clip::TextClip {
-                        id: tc.id.clone(),
-                        start_time: tc.start_time,
-                        duration: tc.duration,
-                        style,
-                    });
+                    // T1261 T1: seed via the bridge mapper (sanitized
+                    // times/font, guarded hex parse, stroke outline);
+                    // mirror pushes below are unchanged.
+                    self.text_clips.push(text_clip::TextClip::from_model(tc));
                     let track_idx = f
                         .project
                         .timeline
@@ -3133,6 +3971,13 @@ impl NativeEditorApp {
             self.transcript_panel = crate::transcript::TranscriptPanelState::from_model(
                 &f.project.timeline.subtitles,
             );
+            // T1408 snippet C: from_model() resets the Whisper
+            // settings to None; re-seed from Settings so project
+            // (re)loads keep the configured model/language.
+            self.transcript_panel
+                .set_whisper_model_path(self.settings.whisper_model_path.clone());
+            self.transcript_panel
+                .set_whisper_language(self.settings.whisper_language.clone());
             self.markers_panel =
                 crate::markers::MarkersPanelState::from_model(&f.project.timeline.markers);
             // T1248 §2: snapshot the seeded vec so merely opening the
@@ -3189,7 +4034,10 @@ impl NativeEditorApp {
     /// model clip id (loaded clips and pool-added clips), sync mirror
     /// `keyframe_secs` edits into the model lanes (see the write-back
     /// block below), and refresh `modifiedAt` / timeline duration.
-    /// Native text clips are not written back yet (known stub).
+    /// Text clips are applied to the typed model immediately on
+    /// add/edit/move/trim/delete instead (text_clip bridge, T1261)
+    /// and need no write-back here. Shape clips are written back
+    /// below (apply + deletion diff, T1211 obligation 4a).
     fn sync_typed_from_mirror(&mut self) {
         let Some(f) = &mut self.project_file else {
             return;
@@ -3286,6 +4134,53 @@ impl NativeEditorApp {
                     }
                     found = true;
                 }
+            }
+        }
+        // Shapes write-back (T1211 obligation 4a): apply the overlay
+        // vec into the model, then delete model ids no longer present
+        // in the overlay. Unknown-kind gate (documented, shapes.rs
+        // `apply_shapes_to_project`): overlays come from the
+        // non-strict snapshot, which coerces an unknown future
+        // `shape_type` to Rect — applying it back rewrites that clip
+        // as "rectangle"; there is no preserving sync, so such clips
+        // ride along with what the preview paints. Skipped entirely
+        // when neither side has shapes (new projects keep
+        // `shape_clips: None`). Limitation: `apply_*` updates matched
+        // clips in place, so panel z-order edits are preview-only
+        // until a replace-all sync exists.
+        if !self.shape_overlay_clips.is_empty() || f.project.shape_clips.is_some() {
+            let track_id = f
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .find(|t| t.track_type == model::TrackType::Graphics)
+                .or_else(|| {
+                    f.project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .find(|t| t.track_type == model::TrackType::Text)
+                })
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| "track-1".to_string());
+            let overlays = self.shape_overlay_clips.clone();
+            crate::shapes::apply_shapes_to_project(&mut f.project, &overlays, &track_id);
+            let overlay_ids: Vec<String> = overlays.iter().map(|o| o.id.clone()).collect();
+            let stale: Vec<String> = f
+                .project
+                .shape_clips
+                .as_ref()
+                .map(|clips| {
+                    clips
+                        .iter()
+                        .map(|c| c.id.clone())
+                        .filter(|id| !overlay_ids.contains(id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in stale {
+                crate::shapes::remove_shape_from_project(&mut f.project, &id);
             }
         }
     }
@@ -3516,7 +4411,20 @@ impl NativeEditorApp {
             if kind == inspector::ClipKind::Text {
                 if let Some(tid) = meta.as_ref().and_then(|m| m.text_id.as_deref()) {
                     if let Some(tc) = self.text_clips.iter().find(|c| c.id == tid) {
+                        // T1261 T3: seed the remaining text props
+                        // (previously text-only seed left font/align/bg
+                        // edits view-only).
                         props.text_content = tc.style.text.clone();
+                        props.font_size = tc.style.font_size_px;
+                        props.align = match tc.style.align {
+                            text_clip::TextAlign::Left => "left".to_string(),
+                            text_clip::TextAlign::Center => "center".to_string(),
+                            text_clip::TextAlign::Right => "right".to_string(),
+                        };
+                        props.show_background = tc.style.bg.is_some();
+                        if let Some(bg) = tc.style.bg {
+                            props.background_color = bg;
+                        }
                     }
                 }
             }
@@ -3534,16 +4442,67 @@ impl NativeEditorApp {
             self.mark_dirty();
         }
         if props.kind == inspector::ClipKind::Text {
+            // T1261 T3: change-gated sync-back of every inspector text
+            // field + immediate model apply. Track id is resolved
+            // from the mirror row first so the `text_clips` borrow
+            // never overlaps `project_file`. Apply runs BEFORE
+            // `mark_dirty` (T1248 §0.2: the autosave snapshot inside
+            // `mark_dirty` must already contain the edit) — a
+            // deliberate order swap vs the T1261 snippet.
             let tid = self
                 .clip_media
                 .get(idx)
                 .and_then(|m| m.text_id.clone());
+            let track_id_for_apply =
+                self.timeline_clips
+                    .get(idx)
+                    .and_then(|mc| {
+                        self.project_file
+                            .as_ref()
+                            .and_then(|f| f.project.timeline.tracks.get(mc.track))
+                    })
+                    .map(|t| t.id.clone())
+                    .unwrap_or_else(|| "track-1".to_string());
             if let Some(tid) = tid {
+                let mut changed = false;
+                let mut edited: Option<text_clip::TextClip> = None;
                 if let Some(tc) = self.text_clips.iter_mut().find(|c| c.id == tid) {
                     if tc.style.text != props.text_content {
                         tc.style.text = props.text_content.clone();
-                        self.mark_dirty();
+                        changed = true;
                     }
+                    let font_size = inspector::clamp_font_size(props.font_size);
+                    if tc.style.font_size_px != font_size {
+                        tc.style.font_size_px = font_size;
+                        changed = true;
+                    }
+                    let align = match props.align.as_str() {
+                        "left" => text_clip::TextAlign::Left,
+                        "right" => text_clip::TextAlign::Right,
+                        _ => text_clip::TextAlign::Center,
+                    };
+                    if tc.style.align != align {
+                        tc.style.align = align;
+                        changed = true;
+                    }
+                    let bg = props.show_background.then_some(props.background_color);
+                    if tc.style.bg != bg {
+                        tc.style.bg = bg;
+                        changed = true;
+                    }
+                    if changed {
+                        edited = Some(tc.clone());
+                    }
+                }
+                if changed {
+                    if let (Some(edited), Some(f)) = (edited, self.project_file.as_mut()) {
+                        text_clip::apply_text_clips_to_project(
+                            &mut f.project,
+                            &[edited],
+                            &track_id_for_apply,
+                        );
+                    }
+                    self.mark_dirty();
                 }
             }
         }
@@ -3691,18 +4650,31 @@ impl NativeEditorApp {
     }
 
     fn add_text_clip(&mut self) {
+        // T1261 T2: ensure a Text track, materialise in the typed
+        // model immediately (mirrors `add_pool_item` ordering), and
+        // stamp `model_clip_id` — previously the mirror used a
+        // hardcoded track 0 / `None` id and the clip never persisted.
         let clip =
             text_clip::add_text_clip_at_playhead(&mut self.text_clips, self.transport.playhead_sec);
+        let (track_idx, track_id) = self
+            .ensure_model_track(inspector::ClipKind::Text)
+            .unwrap_or_else(|| (0, "track-1".to_string()));
+        let persisted = if let Some(f) = &mut self.project_file {
+            let _ = text_clip::add_text_to_project(&mut f.project, &clip, &track_id);
+            true
+        } else {
+            false
+        };
         let idx = self.timeline_clips.len();
         self.timeline_clips.push(timeline::TimelineClip::new(
-            0,
+            track_idx,
             clip.start_time as f32,
             clip.duration as f32,
             clip.style.text.clone(),
             color_for_kind(inspector::ClipKind::Text),
         ));
         self.clip_media.push(ClipMediaRef {
-            model_clip_id: None,
+            model_clip_id: Some(clip.id.clone()),
             model_media_id: None,
             path: None,
             kind: inspector::ClipKind::Text,
@@ -3717,15 +4689,55 @@ impl NativeEditorApp {
         self.reconcile_inspector();
         self.sync_undo_clips_from_timeline();
         self.mark_dirty();
-        self.status_line = format!(
-            "Added text clip \"{}\" at {:.2}s (not yet persisted in model save)",
-            clip.style.text, clip.start_time
-        );
+        self.status_line = if persisted {
+            format!(
+                "Added text clip \"{}\" at {:.2}s",
+                clip.style.text, clip.start_time
+            )
+        } else {
+            format!(
+                "Added text clip \"{}\" at {:.2}s (not yet persisted in model save)",
+                clip.style.text, clip.start_time
+            )
+        };
+    }
+
+    /// Sync one text mirror clip's timing into its view entry and
+    /// apply it to the typed model immediately (T1261 T4). No-op for
+    /// non-text/out-of-range rows. Uses `TextClip::new` so the f32
+    /// mirror timings get the same sanitisation as constructed clips.
+    fn sync_and_apply_text_clip_at(&mut self, idx: usize) {
+        let Some(tid) = self.clip_media.get(idx).and_then(|m| m.text_id.clone()) else {
+            return;
+        };
+        let Some(mirror) = self.timeline_clips.get(idx) else {
+            return;
+        };
+        let (start, duration, track) = (mirror.start_sec as f64, mirror.duration_sec as f64, mirror.track);
+        let track_id = self
+            .project_file
+            .as_ref()
+            .and_then(|f| f.project.timeline.tracks.get(track))
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "track-1".to_string());
+        let mut edited: Option<text_clip::TextClip> = None;
+        if let Some(tc) = self.text_clips.iter_mut().find(|c| c.id == tid) {
+            *tc = text_clip::TextClip::new(tid.clone(), start, duration, tc.style.clone());
+            edited = Some(tc.clone());
+        }
+        if let (Some(edited), Some(f)) = (edited, self.project_file.as_mut()) {
+            text_clip::apply_text_clips_to_project(&mut f.project, &[edited], &track_id);
+        }
     }
 
     fn do_undo(&mut self) {
         if self.undo_stack.undo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            // T1261 T4b: undo restores only the mirror; re-sync text
+            // timings into the view + model so they cannot diverge.
+            for idx in 0..self.timeline_clips.len() {
+                self.sync_and_apply_text_clip_at(idx);
+            }
             self.mark_dirty();
             self.status_line = "Undo".to_string();
         }
@@ -3734,6 +4746,10 @@ impl NativeEditorApp {
     fn do_redo(&mut self) {
         if self.undo_stack.redo() {
             self.timeline_clips = self.undo_clips.borrow().clone();
+            // T1261 T4b: see `do_undo`.
+            for idx in 0..self.timeline_clips.len() {
+                self.sync_and_apply_text_clip_at(idx);
+            }
             self.mark_dirty();
             self.status_line = "Redo".to_string();
         }
@@ -3860,11 +4876,22 @@ impl NativeEditorApp {
             .show(ctx, |ui| {
                 // rfd 0.15 blocking pick_files -> Vec<PathBuf> (see the
                 // note in project_io.rs on the blocking dialog API).
+                // PR-A: cfg-gated on Android (no rfd backend; SAF is
+                // P1) — the Android stub is the existing None path
+                // (`unwrap_or_default` -> empty vec), so the import
+                // button is a no-op there until SAF lands.
                 let mut pick_files = || -> Vec<PathBuf> {
-                    rfd::FileDialog::new()
-                        .set_title("Import media")
-                        .pick_files()
-                        .unwrap_or_default()
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        rfd::FileDialog::new()
+                            .set_title("Import media")
+                            .pick_files()
+                            .unwrap_or_default()
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        Vec::new()
+                    }
                 };
                 pool_actions = self.media_pool.show_panel(ui, &mut pick_files);
             });
@@ -3896,6 +4923,7 @@ impl NativeEditorApp {
         self.share_window(ctx);
         self.render_cache_window(ctx);
         self.templates_window(ctx);
+        self.shapes_window(ctx);
 
         // Bottom: timeline.
         self.timeline.selected = self.selected_clip;
@@ -3944,9 +4972,22 @@ impl NativeEditorApp {
         if outcome.delete_requested {
             if let Some(idx) = self.selected_clip {
                 if idx < self.timeline_clips.len() {
+                    // T1261 T6: capture the text id before removal so
+                    // the view + model entries can be dropped too
+                    // (previously a deleted text clip kept painting).
+                    let deleted_text_id = self
+                        .clip_media
+                        .get(idx)
+                        .and_then(|m| m.text_id.clone());
                     self.timeline_clips.remove(idx);
                     if idx < self.clip_media.len() {
                         self.clip_media.remove(idx);
+                    }
+                    if let Some(tid) = deleted_text_id {
+                        self.text_clips.retain(|c| c.id != tid);
+                        if let Some(f) = &mut self.project_file {
+                            let _ = text_clip::remove_text_from_project(&mut f.project, &tid);
+                        }
                     }
                     self.selected_clip = None;
                     self.inspector_props = None;
@@ -3978,14 +5019,19 @@ impl NativeEditorApp {
                         "Moved clip {} to {:.2}s",
                         mv.clip_index, mv.start_sec
                     );
+                    // T1261 T4: mirror timing -> text view + model.
+                    self.sync_and_apply_text_clip_at(mv.clip_index);
                 }
             }
         }
         // T619: a finished trim drag was already applied to the slice by
         // `timeline_ui`; only the dirty flag is owed here. (Selection
         // changes above deliberately do not dirty the project.)
-        if outcome.trimmed_clip.is_some() {
+        // T1261 T4: also sync a trimmed text clip's timing into the
+        // view + model (index was previously discarded).
+        if let Some(trim) = outcome.trimmed_clip {
             self.mark_dirty();
+            self.sync_and_apply_text_clip_at(trim.clip_index);
         }
 
         // T642: freeze / properties / track-header / duplicate / split
@@ -4328,6 +5374,10 @@ impl eframe::App for NativeEditorApp {
             self.last_theme_applied = Some(self.settings.theme_dark);
         }
         self.poll_waveform(ctx);
+        // T1293: transcription results poll here (not inside
+        // `transcript_window`) so they land while that window is
+        // closed; the worker itself starts after the panel render.
+        self.poll_transcribe(ctx);
         // T1263: collab/share polls live here (not inside their window
         // fns) so updates land while those windows are closed.
         self.poll_collab(ctx);
@@ -4457,6 +5507,26 @@ impl LaunchAttempt {
         }
         options
     }
+
+    /// Android variant of [`LaunchAttempt::options`] (PR-A, T1492
+    /// contract): identical options plus the `event_loop_builder`
+    /// hook associating this attempt's `AndroidApp` clone with
+    /// winit's event loop builder. The hook must be installed
+    /// before `eframe::run_native` builds the loop or winit panics
+    /// (winit `platform/android.rs`, T1460-verified). Desktop builds
+    /// never compile this fn.
+    #[cfg(target_os = "android")]
+    fn options_android(
+        self,
+        android_app: winit::platform::android::activity::AndroidApp,
+    ) -> eframe::NativeOptions {
+        use winit::platform::android::EventLoopBuilderExtAndroid as _;
+        let mut options = self.options();
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_android_app(android_app);
+        }));
+        options
+    }
 }
 
 /// Run the editor for one [`LaunchAttempt`] (single attempt).
@@ -4542,6 +5612,61 @@ pub fn run_native_with_fallback(
 /// existing callers get the same wgpu-then-glow launch.
 pub fn run_native() -> eframe::Result<()> {
     run_native_with_fallback(None)
+}
+
+/// Android-only single launch attempt (PR-A): like [`launch_native`]
+/// but the options carry this attempt's `AndroidApp` clone in the
+/// `event_loop_builder` hook (see [`LaunchAttempt::options_android`]).
+/// No CLI project path exists on Android.
+#[cfg(target_os = "android")]
+fn launch_native_android(
+    attempt: LaunchAttempt,
+    android_app: winit::platform::android::activity::AndroidApp,
+) -> eframe::Result<()> {
+    eframe::run_native(
+        "OpenEditor Native",
+        attempt.options_android(android_app),
+        Box::new(move |cc| {
+            let app = NativeEditorApp::new(cc);
+            eprintln!("openeditor-native: app created, entering event loop");
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+/// Android entry (PR-A): called from `android_main` (lib.rs /
+/// main.rs) with the activity's `AndroidApp`. Mirrors
+/// [`run_native_with_fallback`]'s wgpu→glow chain, threading a
+/// FRESH `AndroidApp` clone into each attempt's event-loop hook
+/// (the hook is `FnOnce`). Caveat (ANDROID-P0-PLAN-V2 §2.2b):
+/// eframe caches the event loop thread-locally across `run_native`
+/// calls, so a glow retry may reuse a loop whose hook already
+/// fired — a first-CI logcat watch item, not a compile concern.
+/// Desktop entry remains [`run_native_with_fallback`] /
+/// [`run_native_with_app`] only.
+#[cfg(target_os = "android")]
+pub fn run_native_android(
+    android_app: winit::platform::android::activity::AndroidApp,
+) -> eframe::Result<()> {
+    eprintln!(
+        "openeditor-native: starting eframe (wgpu renderer; PRIMARY|GL incl. dx12/WARP software adapter as last resort)"
+    );
+    match launch_native_android(LaunchAttempt::Wgpu, android_app.clone()) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "openeditor-native: wgpu renderer failed ({e:?}); retrying with glow renderer"
+            );
+            eprintln!("openeditor-native: starting eframe (glow renderer)");
+            let result = launch_native_android(LaunchAttempt::Glow, android_app);
+            if let Err(glow_err) = &result {
+                eprintln!(
+                    "openeditor-native: glow renderer failed ({glow_err:?}); no usable graphics backend on this machine (dx12/WARP was attempted above) — a GPU-less runner needs a software stack such as Mesa/llvmpipe provided by CI"
+                );
+            }
+            result
+        }
+    }
 }
 
 /// Run an already-constructed app (preview-spike CLI path in `main.rs`).
@@ -5096,7 +6221,7 @@ mod tests {
         // model clip (here the second clone's empty secs would
         // otherwise delete the lane).
         let mut app = app_with_keyframed_clip(vec![test_keyframe("op1", 1.0, "opacity", 0.5)]);
-        let media = |secs: Vec<f32>| {
+        let mut media = |secs: Vec<f32>| {
             app.timeline_clips.push(
                 timeline::TimelineClip::new(0, 0.0, 4.0, "KF", egui::Color32::RED)
                     .with_keyframes(secs),
@@ -5160,6 +6285,164 @@ mod tests {
             app.voiceover.backend_wired,
             "closed window must not re-probe or overwrite the cached flag"
         );
+    }
+
+    #[test]
+    fn transcription_supported_rejects_reversed_sped_and_frozen() {
+        assert!(transcription_supported(None, 1.0, false, false));
+        assert!(transcription_supported(Some(1.0), 1.0, false, false));
+        assert!(!transcription_supported(Some(1.0), 1.0, true, false));
+        assert!(!transcription_supported(Some(2.0), 1.0, false, false));
+        assert!(!transcription_supported(Some(1.0), 0.5, false, false));
+        assert!(!transcription_supported(None, 1.0, false, true));
+    }
+
+    #[test]
+    fn transcribe_source_without_selection_is_audio_missing() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        let err = app.transcribe_source().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::transcript::TranscribeError::AudioMissing(_)
+        ));
+        assert_eq!(err.code(), "audio-missing");
+    }
+
+    #[test]
+    fn start_transcribe_worker_speed_guard_errors_without_spawn() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let path = std::env::temp_dir().join(format!(
+            "openreel-t1485-guard-{}-{}.bin",
+            std::process::id(),
+            TRANSCRIBE_WAV_COUNTER.load(std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::write(&path, b"x").expect("temp source file");
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            0.0,
+            5.0,
+            "clip",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.timeline_clips[0].speed_rate = 2.0; // sped-up mirror clip
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(path.clone()),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        app.transcript_panel.transcribe_pending = true;
+        app.start_transcribe_worker();
+        assert!(!app.transcript_panel.transcribe_pending);
+        assert!(app.transcribe_rx.is_none(), "guard must not spawn a worker");
+        assert!(
+            app.transcript_panel
+                .transcribe_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not supported")),
+            "error: {:?}",
+            app.transcript_panel.transcribe_error
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poll_transcribe_applies_segments_and_clears_pending() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<
+            Vec<crate::transcript::TranscriptSegment>,
+            crate::transcript::TranscribeError,
+        >>();
+        let segment = crate::transcript::TranscriptSegment::new(1.0, 2.0, "hello", None)
+            .expect("valid segment");
+        tx.send(Ok(vec![segment])).expect("send result");
+        app.transcribe_rx = Some(rx);
+        app.transcript_panel.transcribe_pending = true;
+        app.poll_transcribe(&egui::Context::default());
+        assert!(!app.transcript_panel.transcribe_pending);
+        assert!(app.transcribe_rx.is_none());
+        assert_eq!(app.transcript_panel.cues.len(), 1);
+        assert!(app.transcript_panel.transcribe_error.is_none());
+    }
+
+    #[test]
+    fn poll_transcribe_error_preserves_cues_and_surfaces_verbatim() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<
+            Vec<crate::transcript::TranscriptSegment>,
+            crate::transcript::TranscribeError,
+        >>();
+        tx.send(Err(crate::transcript::TranscribeError::ModelMissing(
+            "Whisper model file not found: /nope.bin".into(),
+        )))
+        .expect("send result");
+        app.transcribe_rx = Some(rx);
+        app.transcript_panel.transcribe_pending = true;
+        app.poll_transcribe(&egui::Context::default());
+        assert!(!app.transcript_panel.transcribe_pending);
+        assert!(app.transcript_panel.cues.is_empty());
+        assert!(
+            app.transcript_panel
+                .transcribe_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Whisper model file not found")),
+            "error: {:?}",
+            app.transcript_panel.transcribe_error
+        );
+    }
+
+    #[test]
+    fn transcribe_wav_paths_are_unique_and_named() {
+        let a = unique_whisper_wav_path();
+        let b = unique_whisper_wav_path();
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains("openreel-whisper-"));
+        assert!(a.extension().is_some_and(|e| e == "wav"));
+    }
+
+    #[test]
+    fn add_text_clip_persists_to_model_immediately() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.add_text_clip();
+        let tid = app
+            .clip_media
+            .last()
+            .and_then(|m| m.text_id.clone())
+            .expect("text id on mirror row");
+        let file = app.project_file.as_ref().expect("typed project");
+        let clips = file
+            .project
+            .text_clips
+            .as_ref()
+            .expect("text_clips initialized on add");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, tid);
+        assert_eq!(
+            app.clip_media.last().and_then(|m| m.model_clip_id.as_deref()),
+            Some(tid.as_str())
+        );
+        assert!(!app.status_line.contains("not yet persisted"));
+    }
+
+    #[test]
+    fn add_shape_persists_to_model_immediately() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.add_shape(crate::shapes::ShapeKind::Rect);
+        assert_eq!(app.shape_overlay_clips.len(), 1);
+        let file = app.project_file.as_ref().expect("typed project");
+        let clips = file
+            .project
+            .shape_clips
+            .as_ref()
+            .expect("shape_clips initialized on add");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, app.shape_overlay_clips[0].id);
     }
 
     #[test]

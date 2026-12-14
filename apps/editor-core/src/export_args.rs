@@ -328,14 +328,15 @@ fn quality_to_crf(is_x265: bool, quality: f64) -> i64 {
 /// decimal drift. Only the segment `-output_ts_offset` uses it; the `-r`
 /// input rate keeps `format_frame_rate`'s shortest-decimal form (matching
 /// Electron's `String(frameRate)` in `buildSegmentArgs`).
+///
+/// T1502: the NTSC pairs come from the canonical
+/// `crate::join_args::NTSC_RATES` table (converted to `f64` -- exact for
+/// these small ints), in the same order and with the same tolerance; the
+/// fallback below is intentionally NOT shared with `join_args`' version
+/// (this one keeps `fps * 1000.0` unrounded, with no positivity gate).
 fn exact_frame_rate(fps: f64) -> (f64, f64) {
-    for (num, den) in [
-        (24000.0, 1001.0),
-        (30000.0, 1001.0),
-        (60000.0, 1001.0),
-        (120000.0, 1001.0),
-        (48000.0, 1001.0),
-    ] {
+    for &(num, den) in &crate::join_args::NTSC_RATES {
+        let (num, den) = (num as f64, den as f64);
         if (num / den - fps).abs() < 0.005 {
             return (num, den);
         }
@@ -1947,6 +1948,15 @@ mod tests {
         assert_eq!(segment_ts_offset(0, 30.0), "2.000000");
         assert_eq!(segment_ts_offset(180, 30.0), "8.000000");
         assert_eq!(segment_ts_offset(30000, 30000.0 / 1001.0), "1003.000000");
+    }
+
+    #[test]
+    fn segment_ts_offset_preserves_unrounded_fallback_t1502() {
+        // T1502 counterexample: 29.1234 is neither NTSC nor an integer, so
+        // `exact_frame_rate` hits export_args' own fallback -- unrounded
+        // thousandths `(fps * 1000.0, 1000.0)`, not join_args' rounded
+        // integer thousandths (which would give a different offset).
+        assert_eq!(segment_ts_offset(100, 29.1234), "5.433665");
     }
 
     #[test]

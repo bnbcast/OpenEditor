@@ -15,8 +15,8 @@
 use std::fs;
 use std::path::Path;
 
-use openreel_native_editor::model::{MediaType, ProjectFile, TrackType};
-use openreel_native_editor::project_io::load_project_model;
+use main::model::{MediaType, ProjectFile, TrackType};
+use main::project_io::load_project_model;
 use serde_json::Value;
 
 const FIXTURE_JSON: &str = include_str!("fixtures/minimal-project.json");

@@ -159,8 +159,11 @@ pub const DEFAULT_VOICEOVER_COUNTDOWN_SEC: f32 = 3.0;
 
 /// Default persisted window width, pixels. Matches the `1440.0`
 /// inner size hardcoded in the `app.rs` viewport builders
-/// (`LaunchAttempt::options`, `run_native_with_app`) until the
-/// integrator wires these fields into `NativeOptions`.
+/// (`LaunchAttempt::options`, `run_native_with_app`); T1513's
+/// [`initial_window_size`] exposes it as a `u32` for the integrator
+/// wiring those builders (bundle 3B-2) — the builders still
+/// hardcode the size until then. Kept `f32` to match the persisted
+/// `window_width` field type.
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 
 /// Default persisted window height, pixels. Matches the `900.0`
@@ -757,6 +760,79 @@ fn clamp_window_height_f64(value: f64) -> f32 {
     }
 }
 
+/// Whole-pixel initial width for [`initial_window_size`] (see its
+/// docs for the sub-min -> default rule).
+fn initial_window_width_px(value: f32) -> u32 {
+    if !value.is_finite() || value < MIN_WINDOW_WIDTH {
+        DEFAULT_WINDOW_WIDTH as u32
+    } else {
+        value.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH) as u32
+    }
+}
+
+/// Whole-pixel initial height for [`initial_window_size`] (see its
+/// docs for the sub-min -> default rule).
+fn initial_window_height_px(value: f32) -> u32 {
+    if !value.is_finite() || value < MIN_WINDOW_HEIGHT {
+        DEFAULT_WINDOW_HEIGHT as u32
+    } else {
+        value.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT) as u32
+    }
+}
+
+/// Initial window size, whole pixels, for the `app.rs` viewport
+/// builders at startup (T1513 prep for the wiring in bundle 3B-2).
+///
+/// Each stored dimension (`window_width` / `window_height`, both
+/// `f32` pixels) is sanitized independently, following this
+/// module's existing per-dimension bounds ([`MIN_WINDOW_WIDTH`] /
+/// [`MAX_WINDOW_WIDTH`] for width, [`MIN_WINDOW_HEIGHT`] /
+/// [`MAX_WINDOW_HEIGHT`] for height — there is no single shared
+/// minimum/maximum in this file):
+///
+/// - non-finite, `0`, or below that dimension's minimum -> that
+///   dimension's default ([`DEFAULT_WINDOW_WIDTH`] / [`DEFAULT_WINDOW_HEIGHT`]),
+///   so an unset stored `(0, 0)` yields `(1440, 900)` and each
+///   dimension falls back on its own (a valid width survives a
+///   `0` height, and vice versa);
+/// - above that dimension's maximum -> clamped to the maximum;
+/// - otherwise preserved, truncating any fractional pixel via the
+///   `as u32` cast.
+///
+/// Deliberate divergence from the persistence sanitizers
+/// [`clamp_window_width`] / [`clamp_window_height`] (used by
+/// [`Settings::sanitize_all`] / [`Settings::set_window_size`]):
+/// those map a finite sub-minimum value to the minimum bound,
+/// whereas this startup helper maps unset/sub-minimum to the
+/// default. Re-sanitizing here (rather than trusting the fields)
+/// also covers values assigned programmatically, bypassing serde
+/// and `sanitize_all`; the input is not mutated.
+///
+/// Integrator note (bundle 3B-2): the two `app.rs` builders that
+/// hardcode `[1440.0, 900.0]` today — `LaunchAttempt::options` and
+/// `run_native_with_app`, both
+/// `ViewportBuilder::default().with_inner_size([1440.0, 900.0])` —
+/// should call this (and [`initial_window_maximized`]) with the
+/// loaded `Settings` and pass e.g.
+/// `with_inner_size([width as f32, height as f32])`; plumbing the
+/// loaded `Settings` into those builders is the remaining
+/// integrator work.
+pub fn initial_window_size(settings: &Settings) -> (u32, u32) {
+    (
+        initial_window_width_px(settings.window_width),
+        initial_window_height_px(settings.window_height),
+    )
+}
+
+/// Initial maximized state for the `app.rs` viewport builders at
+/// startup (T1513, bundle 3B-2): the stored
+/// [`Settings::window_maximized`] field as-is (plain `bool`, no
+/// sanitizing needed). See [`initial_window_size`] for the builder
+/// wiring note.
+pub fn initial_window_maximized(settings: &Settings) -> bool {
+    settings.window_maximized
+}
+
 /// Serde `deserialize_with` for `export_quality`: parse as `i64` and
 /// clamp, so JSON `999` -> `100` (a plain `u8` field would fail the
 /// whole file as corrupt on overflow). Missing field is handled by
@@ -984,7 +1060,7 @@ fn show_settings_window(
     apply_theme(ctx, settings.theme_dark);
     let before = settings.clone();
 
-    let mut window = egui::Window::new(translate("Settings")).default_width(320.0);
+    let mut window = egui::Window::new(translate("Settings")).id(egui::Id::new("openeditor.settings")).default_width(320.0);
     if let Some(open) = open {
         window = window.open(open);
     }
@@ -2165,6 +2241,84 @@ mod tests {
         assert!(!Settings::load_from_path(&path).window_maximized);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_window_size_sanitizes_each_dimension_independently() {
+        // T1513: builder-facing (u32, u32) derived from the stored
+        // f32 fields, per-dimension using this module's existing
+        // bounds (width 640..=7680, height 480..=4320), except that
+        // unset/sub-min/non-finite -> that dimension's default
+        // (1440/900), unlike clamp_window_*'s sub-min -> minimum.
+        let mut settings = Settings::default();
+        assert_eq!(initial_window_size(&settings), (1440, 900));
+
+        // Unset (0, 0), assigned directly to bypass sanitize_all:
+        // both dimensions fall back to the defaults.
+        settings.window_width = 0.0;
+        settings.window_height = 0.0;
+        assert_eq!(initial_window_size(&settings), (1440, 900));
+        // The helper does not mutate its input.
+        assert_eq!(settings.window_width, 0.0);
+        assert_eq!(settings.window_height, 0.0);
+
+        // Valid values are preserved.
+        settings.window_width = 1280.0;
+        settings.window_height = 720.0;
+        assert_eq!(initial_window_size(&settings), (1280, 720));
+
+        // Sub-min/zero falls back per dimension independently:
+        // a valid width survives a 0 height and vice versa.
+        settings.window_height = 0.0;
+        assert_eq!(initial_window_size(&settings), (1280, 900));
+        settings.window_width = 0.0;
+        settings.window_height = 720.0;
+        assert_eq!(initial_window_size(&settings), (1440, 720));
+        // Non-zero but sub-minimum (500 < MIN_WINDOW_WIDTH 640,
+        // 400 < MIN_WINDOW_HEIGHT 480) -> default, per dimension.
+        settings.window_width = 500.0;
+        assert_eq!(initial_window_size(&settings), (1440, 720));
+        settings.window_width = 1280.0;
+        settings.window_height = 400.0;
+        assert_eq!(initial_window_size(&settings), (1280, 900));
+
+        // Exact minima are preserved (not treated as unset).
+        settings.window_width = MIN_WINDOW_WIDTH;
+        settings.window_height = MIN_WINDOW_HEIGHT;
+        assert_eq!(initial_window_size(&settings), (640, 480));
+
+        // Over-maximum clamps to the existing per-dimension maxima
+        // (7680/4320), including values far past 10000.
+        settings.window_width = 20_000.0;
+        settings.window_height = 999_999.0;
+        assert_eq!(
+            initial_window_size(&settings),
+            (MAX_WINDOW_WIDTH as u32, MAX_WINDOW_HEIGHT as u32)
+        );
+        assert_eq!(initial_window_size(&settings), (7680, 4320));
+
+        // Non-finite -> default, per dimension independently.
+        settings.window_width = f32::NAN;
+        settings.window_height = 720.0;
+        assert_eq!(initial_window_size(&settings), (1440, 720));
+        settings.window_width = 1280.0;
+        settings.window_height = f32::INFINITY;
+        assert_eq!(initial_window_size(&settings), (1280, 900));
+
+        // Fractional pixels truncate via the `as u32` cast.
+        settings.window_width = 1600.5;
+        settings.window_height = 950.25;
+        assert_eq!(initial_window_size(&settings), (1600, 950));
+    }
+
+    #[test]
+    fn initial_window_maximized_returns_stored_field_as_is() {
+        let mut settings = Settings::default();
+        assert!(!initial_window_maximized(&settings));
+        settings.set_window_maximized(true);
+        assert!(initial_window_maximized(&settings));
+        settings.window_maximized = false;
+        assert!(!initial_window_maximized(&settings));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Thin eframe shell for the native editor.
 //!
 //! The app itself (`NativeEditorApp`, layout, run helpers) lives in the
-//! library (`openreel_native_editor::app`); this binary only adapts the
+//! library (`main::app`); this binary only adapts the
 //! command line:
 //!
 //! ```text
@@ -43,7 +43,7 @@
 //! the welcome screen via the wgpu->glow fallback in `app.rs`.
 //! ffmpeg is looked up via `OPENREEL_FFMPEG` (see `preview::ffmpeg_path`).
 
-use openreel_native_editor::app::{
+use main::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
 use std::env;
@@ -483,7 +483,7 @@ pub fn validated_project_arg(args: &[OsString]) -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result<()> {
-    openreel_native_editor::crash::install_crash_hook();
+    main::crash::install_crash_hook();
 
     let cli = cli_args_from_env();
     // `--version` takes precedence over `--help` when both are given
@@ -595,6 +595,24 @@ fn main() -> eframe::Result<()> {
         }
     }
     run_native_with_fallback(validated)
+}
+
+/// Android entrypoint (PR-A): the cdylib's `android_main` symbol, called
+/// by the NativeActivity glue with the `AndroidApp` handle that
+/// `app::run_native_android` threads into eframe's `event_loop_builder`
+/// hook (`with_android_app`) before winit builds the event loop.
+///
+/// NOTE: exact symbol/ABI form must be confirmed against
+/// android-activity 0.6.1 at first CI (source unverified locally);
+/// `#[no_mangle]` shown as in android-activity examples. The crash hook
+/// is installed here too, mirroring desktop `fn main` — Android never
+/// reaches the argv `main`, so without this call crashes on Android
+/// would go unlogged.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    main::crash::install_crash_hook();
+    let _ = main::app::run_native_android(app);
 }
 
 #[cfg(test)]

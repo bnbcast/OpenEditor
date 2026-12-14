@@ -3,9 +3,11 @@
 //! (`MediaProbe`/`AudioStreamProbe`, `parse_ffmpeg_probe` and its pure
 //! helpers) -- see `ci-logs/NATIVE-CORE-SHARING.md` sections 5.4/6.
 //!
-//! Pure text functions here, plus one spawn runner (`run_ffprobe_json`,
-//! T1448) at the end of the file: no `AppHandle`, and no I/O beyond that
-//! runner's single subprocess.
+//! Pure text functions here, plus spawn runners (`run_ffprobe_json`,
+//! T1448, and its timeout variant `run_ffprobe_json_with_timeout`,
+//! T1514) at the end of the file: no `AppHandle`, and no I/O beyond
+//! those runners' single subprocess (plus, for the timed runner, its
+//! temporary stdout file -- see its pipe-deadlock note).
 //! The desktop-tauri copy in `media.rs` is intentionally untouched this wave
 //! (wiring deferred); this duplication is tracked in NATIVE-CORE-SHARING.md
 //! and should be collapsed when desktop-tauri delegates to this crate.
@@ -17,13 +19,17 @@
 //! (private `fn` in media.rs, or new in T1285/T1414) so shells and tests
 //! can call the named helpers directly; all other helpers keep
 //! their original private visibility and bodies are identical.
-//! Spawn exception (T1448): `run_ffprobe_json` / `sibling_ffprobe_path`
-//! below are the subprocess runner over `parse_ffprobe_json`; the parsers
+//! Spawn exception (T1448/T1514): `run_ffprobe_json` /
+//! `run_ffprobe_json_with_timeout` / `sibling_ffprobe_path` below are
+//! the subprocess runners over `parse_ffprobe_json`; the parsers
 //! themselves stay pure.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -1071,11 +1077,30 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaProbe, String> {
     Ok(probe)
 }
 
-// --- ffprobe JSON runner (T1448) ------------------------------------------
+// --- ffprobe JSON runners (T1448/T1514) -------------------------------------
 // The spawn counterpart of the pure `parse_ffprobe_json` above: argv,
 // exists-check and error-tail conventions mirror the runners in
 // `crate::ffmpeg` (`probe_filter_names`, T1334) and `crate::audio_probe`
 // (`measure_loudnorm`, T1230).
+
+/// Shared `-hide_banner ... -show_format` argv for the ffprobe JSON
+/// runners (T1448/T1514): both [`run_ffprobe_json`] and
+/// [`run_ffprobe_json_with_timeout`] spawn exactly this argument
+/// sequence (input options before `-i`, per the ffprobe CLI), with
+/// `input_str` passed verbatim as the single `-i` value.
+fn ffprobe_json_args(input_str: &str) -> Vec<OsString> {
+    vec![
+        OsString::from("-hide_banner"),
+        OsString::from("-protocol_whitelist"),
+        OsString::from("file"),
+        OsString::from("-i"),
+        OsString::from(input_str),
+        OsString::from("-print_format"),
+        OsString::from("json"),
+        OsString::from("-show_streams"),
+        OsString::from("-show_format"),
+    ]
+}
 
 /// Run `ffprobe` on `input` and parse its JSON output into a
 /// [`MediaProbe`] (T1448): the subprocess runner over
@@ -1109,17 +1134,7 @@ pub fn run_ffprobe_json(ffprobe: &Path, input: &Path) -> Result<MediaProbe, Stri
         .to_str()
         .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
     let output = Command::new(ffprobe)
-        .args([
-            "-hide_banner",
-            "-protocol_whitelist",
-            "file",
-            "-i",
-            input_str,
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-        ])
+        .args(ffprobe_json_args(input_str))
         .output()
         .map_err(|e| format!("failed to run ffprobe at {}: {e}", ffprobe.display()))?;
     if !output.status.success() {
@@ -1132,6 +1147,177 @@ pub fn run_ffprobe_json(ffprobe: &Path, input: &Path) -> Result<MediaProbe, Stri
         });
     }
     parse_ffprobe_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Run `ffprobe` on `input` with a timeout and parse its JSON output
+/// into a [`MediaProbe`] (T1514): the timed counterpart of
+/// [`run_ffprobe_json`], sharing its argv (via `ffprobe_json_args`),
+/// validation order, spawn-failure mapping and nonzero-exit error
+/// shape exactly. `run_ffprobe_json` itself is unchanged (no timeout
+/// delegation): this is a separate spawn path.
+///
+/// Validation order (before any spawn):
+///
+/// 1. `ffprobe.exists()` -- a missing binary yields
+///    `Err("ffprobe not found: {path}")`, exactly as
+///    `run_ffprobe_json`, and takes precedence over every later check;
+/// 2. UTF-8 validity of `input` -- a non-UTF-8 path yields
+///    `Err("input path is not valid UTF-8: {input}")`;
+/// 3. zero `timeout` -- a zero timeout is an immediate
+///    Err-before-spawn (documented choice, not a single no-wait
+///    `try_wait` poll): no process is spawned, and the error is
+///    `Err(format!("ffprobe timed out after {:?}: {}", timeout,
+///    input.display()))`, which renders a zero duration as `0ns`
+///    under `Duration`'s `Debug` format.
+///
+/// Spawn and deadline: the child is spawned with stdin nulled,
+/// stdout redirected to a temporary file (see below) and stderr
+/// piped. The parent polls `try_wait` every 10 ms until
+/// `Instant::now() + timeout` (computed with `checked_add`, so a
+/// huge `timeout` that would overflow `Instant` simply never
+/// expires instead of panicking). On expiry the child is killed
+/// (`child.kill()` plus a best-effort `child.wait()`) and the call
+/// returns `Err(format!("ffprobe timed out after {:?}: {}", timeout,
+/// input.display()))`, naming `input`. A spawn failure maps to
+/// `Err("failed to run ffprobe at {path}: {e}")` and a nonzero exit
+/// to the same `stderr_tail` (last 500 bytes) error shape as
+/// [`run_ffprobe_json`]; on success the temporary stdout file is
+/// lossy-decoded and parsed with [`parse_ffprobe_json`], whose
+/// errors propagate unchanged.
+///
+/// Pipe-deadlock mitigation: polling `try_wait` without draining a
+/// piped stdout deadlocks once ffprobe fills the OS pipe buffer
+/// (typically ~64 KiB) with JSON output -- the child blocks writing
+/// and never exits, so only the deadline kill would fire. Stdout is
+/// therefore redirected to a temporary file
+/// (`std::env::temp_dir()` joined with
+/// `ffprobe-json-t1514-{pid}-{counter}.json`, counter from a
+/// process-wide atomic), which the child can fill without bound
+/// while the parent polls. Stderr stays piped: ffprobe diagnostics
+/// with `-hide_banner` are expected to be small (only the last 500
+/// bytes are ever used); a pathological stderr larger than the pipe
+/// buffer could still block the child until the deadline kill,
+/// which surfaces as the timeout error above rather than corrupt
+/// output. The temporary file is deleted on every path after its
+/// creation (spawn failure, `try_wait` failure, timeout kill,
+/// nonzero exit, read failure and success -- it is removed before
+/// parsing, so parse errors leave nothing behind either). No path
+/// through this function panics.
+pub fn run_ffprobe_json_with_timeout(
+    ffprobe: &Path,
+    input: &Path,
+    timeout: Duration,
+) -> Result<MediaProbe, String> {
+    if !ffprobe.exists() {
+        return Err(format!("ffprobe not found: {}", ffprobe.display()));
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
+    if timeout.is_zero() {
+        return Err(format!(
+            "ffprobe timed out after {timeout:?}: {}",
+            input.display()
+        ));
+    }
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "ffprobe-json-t1514-{}-{}.json",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp_path)
+        .map_err(|e| {
+            format!(
+                "failed to create temporary ffprobe output file {}: {e}",
+                temp_path.display()
+            )
+        })?;
+
+    let mut child = match Command::new(ffprobe)
+        .args(ffprobe_json_args(input_str))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("failed to run ffprobe at {}: {e}", ffprobe.display()));
+        }
+    };
+
+    let started = Instant::now();
+    let deadline = started.checked_add(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                match deadline {
+                    Some(deadline) if now >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(format!(
+                            "ffprobe timed out after {timeout:?}: {}",
+                            input.display()
+                        ));
+                    }
+                    Some(deadline) => {
+                        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+                    }
+                    None => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(format!("failed to run ffprobe at {}: {e}", ffprobe.display()));
+            }
+        }
+    };
+
+    // The child has exited (its `try_wait` status is cached), so the
+    // stderr pipe is at EOF: drain it now for the nonzero-exit tail,
+    // without `wait_with_output` (stdout is the temp file, not a pipe).
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_end(&mut stderr_bytes);
+    }
+
+    if !status.success() {
+        let _ = std::fs::remove_file(&temp_path);
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffprobe failed with {status}")
+        } else {
+            format!("ffprobe failed with {status}: {tail}")
+        });
+    }
+
+    let stdout_bytes = match std::fs::read(&temp_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!(
+                "failed to read ffprobe output file {}: {e}",
+                temp_path.display()
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(&temp_path);
+    parse_ffprobe_json(&String::from_utf8_lossy(&stdout_bytes))
 }
 
 /// Path of the `ffprobe` shipped next to `ffmpeg` (T1448): pure path
@@ -2208,6 +2394,133 @@ mod tests {
             err.contains("input path is not valid UTF-8"),
             "error was: {err}"
         );
+    }
+
+    // --- run_ffprobe_json_with_timeout (T1514) ------------------------------
+    // Deterministic shapes only, mirroring the T1448 runner tests
+    // above: validation-before-spawn errors (missing binary, UTF-8,
+    // zero timeout) and the directory-as-program spawn failure fire
+    // without any host ffprobe, fake long-running binary, or timing
+    // race. A real expiry kill would need a sleeping fake ffprobe,
+    // which is not portable enough to pin here.
+
+    #[test]
+    fn ffprobe_json_args_matches_run_ffprobe_json_argv() {
+        // Expected sequence copied verbatim from `run_ffprobe_json`'s
+        // original inline argv (T1448): both runners now share
+        // `ffprobe_json_args`, so this pins the builder against the
+        // pre-refactor order.
+        assert_eq!(
+            ffprobe_json_args("clip.mp4"),
+            vec![
+                OsString::from("-hide_banner"),
+                OsString::from("-protocol_whitelist"),
+                OsString::from("file"),
+                OsString::from("-i"),
+                OsString::from("clip.mp4"),
+                OsString::from("-print_format"),
+                OsString::from("json"),
+                OsString::from("-show_streams"),
+                OsString::from("-show_format"),
+            ]
+        );
+        // The input is passed through verbatim (spaces/UTF-8 kept),
+        // as the single `-i` value.
+        let args = ffprobe_json_args("a b/clip ü.mp4");
+        assert_eq!(args.len(), 9);
+        assert_eq!(args[4], OsString::from("a b/clip ü.mp4"));
+    }
+
+    #[test]
+    fn run_ffprobe_json_with_timeout_missing_ffprobe_is_not_found_error() {
+        let missing = std::path::Path::new("definitely-missing-ffprobe-t1514");
+        let err = run_ffprobe_json_with_timeout(
+            missing,
+            std::path::Path::new("clip.mp4"),
+            Duration::from_secs(5),
+        )
+        .expect_err("missing ffprobe must fail");
+        assert_eq!(err, format!("ffprobe not found: {}", missing.display()));
+    }
+
+    #[test]
+    fn run_ffprobe_json_with_timeout_missing_binary_precedes_zero_timeout() {
+        // Validation order exists -> utf8 -> zero-timeout: a missing
+        // binary reports not-found even when the timeout is zero.
+        let missing = std::path::Path::new("definitely-missing-ffprobe-t1514");
+        let err = run_ffprobe_json_with_timeout(
+            missing,
+            std::path::Path::new("clip.mp4"),
+            Duration::ZERO,
+        )
+        .expect_err("missing ffprobe must fail before zero-timeout check");
+        assert_eq!(err, format!("ffprobe not found: {}", missing.display()));
+    }
+
+    #[test]
+    fn run_ffprobe_json_with_timeout_zero_timeout_is_error_before_spawn() {
+        // "." exists and passes the exists pre-check, but cannot be
+        // spawned -- so a timeout error (not a spawn error) proves
+        // the zero timeout returned before any spawn attempt.
+        let not_a_binary = std::path::Path::new(".");
+        let input = std::path::Path::new("clip.mp4");
+        let err = run_ffprobe_json_with_timeout(not_a_binary, input, Duration::ZERO)
+            .expect_err("zero timeout must fail");
+        assert_eq!(
+            err,
+            format!(
+                "ffprobe timed out after {:?}: {}",
+                Duration::ZERO,
+                input.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_ffprobe_json_with_timeout_non_utf8_input_precedes_zero_timeout() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'x']));
+        // "." exists, so the runner gets past the ffprobe pre-check
+        // and must reject the non-UTF-8 input before the zero-timeout
+        // check (and before spawning).
+        let err =
+            run_ffprobe_json_with_timeout(std::path::Path::new("."), &bad, Duration::ZERO)
+                .expect_err("non-UTF-8 input must fail before zero-timeout check");
+        assert!(
+            err.contains("input path is not valid UTF-8"),
+            "error was: {err}"
+        );
+        assert!(!err.contains("timed out"), "error was: {err}");
+    }
+
+    #[test]
+    fn run_ffprobe_json_with_timeout_directory_as_ffprobe_is_spawn_error() {
+        let not_a_binary = std::path::Path::new(".");
+        let err = run_ffprobe_json_with_timeout(
+            not_a_binary,
+            std::path::Path::new("clip.mp4"),
+            Duration::from_secs(5),
+        )
+        .expect_err("directory ffprobe must fail to spawn");
+        assert!(err.contains("failed to run ffprobe"), "error was: {err}");
+        assert!(!err.contains("timed out"), "error was: {err}");
+    }
+
+    #[test]
+    fn run_ffprobe_json_with_timeout_tiny_timeout_directory_still_spawn_error() {
+        // A 1ms timeout does not pre-empt spawn: spawning the
+        // directory fails deterministically before polling begins,
+        // so this is a spawn error, never a timeout error.
+        let not_a_binary = std::path::Path::new(".");
+        let err = run_ffprobe_json_with_timeout(
+            not_a_binary,
+            std::path::Path::new("clip.mp4"),
+            Duration::from_millis(1),
+        )
+        .expect_err("directory ffprobe must fail to spawn");
+        assert!(err.contains("failed to run ffprobe"), "error was: {err}");
+        assert!(!err.contains("timed out"), "error was: {err}");
     }
 
     #[test]

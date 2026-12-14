@@ -157,6 +157,45 @@ describe("Desktop shared application", () => {
     expect(useSettingsStore.getState().settingsOpen).toBe(true);
     window.removeEventListener("openreel:menu:export", exported);
   });
+  it("opens the bundled licenses folder from Help > Open Source Licenses in the Tauri shell", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    render(<DesktopApp />);
+    const bridge = (window as unknown as { openreel: Record<string, unknown> }).openreel;
+    const w = window as unknown as Record<string, unknown>;
+    bridge.__tauri = true;
+    w.__TAURI_INTERNALS__ = { invoke };
+    try {
+      act(() => menuAction("openLicenses"));
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_licenses_dir"));
+    } finally {
+      delete w.__TAURI_INTERNALS__;
+      delete bridge.__tauri;
+    }
+  });
+  it("reports a failed licenses open without replacing the active project", async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error("licenses folder not found"));
+    const project = useProjectStore.getState().project;
+    render(<DesktopApp />);
+    const bridge = (window as unknown as { openreel: Record<string, unknown> }).openreel;
+    const w = window as unknown as Record<string, unknown>;
+    bridge.__tauri = true;
+    w.__TAURI_INTERNALS__ = { invoke };
+    try {
+      act(() => menuAction("openLicenses"));
+      await waitFor(() =>
+        expect(mocks.reportCrash).toHaveBeenCalledWith({
+          type: "open-licenses-error",
+          message: "licenses folder not found",
+        }),
+      );
+      expect(useProjectStore.getState().error).toContain("Could not open the licenses folder");
+      expect(useProjectStore.getState().project).toBe(project);
+    } finally {
+      useProjectStore.setState({ error: null });
+      delete w.__TAURI_INTERNALS__;
+      delete bridge.__tauri;
+    }
+  });
   it("preserves unsaved-change protection and removes native listeners on unmount", async () => {
     const unsaved = vi
       .spyOn(autoSaveManager, "hasUnsavedChanges")

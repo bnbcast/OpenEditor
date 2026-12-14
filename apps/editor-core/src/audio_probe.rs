@@ -260,18 +260,24 @@ pub fn build_loudnorm_args() -> Vec<String> {
 /// `{...}` block among banner / stream / progress lines; this finds the
 /// LAST balanced `{...}` object by scanning backwards from the last `}`
 /// with a naive brace depth, parses that slice alone with
-/// `serde_json::from_str` into a generic `Value`, and extracts the numeric
+/// `serde_json::from_str` into a generic `Value`, and extracts the
 /// `input_i` / `input_tp` / `input_lra` / `input_thresh` / `target_offset`
-/// fields. Any missing or non-number field rejects the whole parse
-/// (`None`): ffmpeg prints these values as JSON numbers, so a profile
-/// whose values are e.g. strings is an unexpected / different JSON shape,
-/// not something to coerce. If the last block is unparseable or incomplete
-/// the result is likewise `None` -- earlier blocks are never fallen back to.
+/// fields, accepting each field as either a JSON number or a numeric
+/// string. Both shapes must be accepted because real ffmpeg 6.1.1 with
+/// `print_format=json` emits these values as JSON strings
+/// (`"input_i": "-21.76"`, `"target_offset": "0.42"`): a string is
+/// accepted when it trims and parses to a finite `f64`. Any missing field,
+/// or a field that is neither a finite JSON number nor such a numeric
+/// string (empty / non-numeric / `NaN` / infinite strings, bools, `null`,
+/// arrays and objects all reject), rejects the whole parse (`None`). If
+/// the last block is unparseable or incomplete the result is likewise
+/// `None` -- earlier blocks are never fallen back to.
 ///
 /// Limitation: the backward depth scan is string-blind -- a `{` or `}` inside
 /// a JSON string value would miscount the matching. The loudnorm summary
-/// holds only numbers (plus the brace-free `normalization_type` name that
-/// is ignored here), so naive matching is sufficient for its output.
+/// holds only numbers / brace-free numeric strings (plus the brace-free
+/// `normalization_type` name that is ignored here), so naive matching is
+/// sufficient for its output.
 pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnormStats> {
     let bytes = stderr.as_bytes();
     let end = bytes.iter().rposition(|&b| b == b'}')?;
@@ -292,7 +298,25 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnormStats> {
     }
     let start = start?;
     let value: serde_json::Value = serde_json::from_str(&stderr[start..=end]).ok()?;
-    let num = |key: &str| value.get(key).and_then(|v| v.as_f64());
+    // Accept a JSON number (`as_f64`) or a numeric string (ffmpeg 6.1.1
+    // quotes these values): the string must trim and parse to a finite
+    // `f64`, so empty / non-numeric / `NaN` / infinite strings -- and
+    // bools, `null`, arrays and objects, which are neither -- reject.
+    let num = |key: &str| -> Option<f64> {
+        let field = value.get(key)?;
+        let parsed = if let Some(number) = field.as_f64() {
+            number
+        } else if let Some(text) = field.as_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.parse::<f64>().ok()?
+        } else {
+            return None;
+        };
+        parsed.is_finite().then_some(parsed)
+    };
     Some(LoudnormStats {
         input_i: num("input_i")?,
         input_tp: num("input_tp")?,
@@ -668,8 +692,7 @@ pub fn resolve_ffmpeg_program(explicit: Option<&Path>) -> Result<PathBuf, String
 /// string; callers must therefore pass a path that exists (a bare
 /// `"ffmpeg"` resolved only via `PATH` fails this check) -- resolve
 /// first with [`resolve_ffmpeg_program`] and pass its `PathBuf`.
-/// A spawn or
-/// wait failure maps to `Err("failed to run ffmpeg at ...")`, a nonzero
+/// A spawn or wait failure maps to `Err("failed to run ffmpeg at ...")`, a nonzero
 /// exit maps to an error carrying the last 500 bytes of stderr via
 /// [`crate::ffmpeg::stderr_tail`] (empty stderr keeps the exit status
 /// in the message), and a zero exit whose stderr holds no parseable
@@ -726,8 +749,8 @@ pub fn measure_loudnorm(ffmpeg: &Path, input: &Path) -> Result<LoudnormStats, St
 /// and non-UTF-8 `input` / `output` rejection before spawning. As
 /// with [`measure_loudnorm`], callers should resolve the program
 /// first with [`resolve_ffmpeg_program`] rather than passing a
-/// bare `"ffmpeg"` found only via `PATH`. The
-/// child is spawned with stdin and stdout nulled (so an overwrite
+/// bare `"ffmpeg"` found only via `PATH`. The child is spawned
+/// with stdin and stdout nulled (so an overwrite
 /// prompt from ffmpeg gets EOF instead of hanging on a terminal) and
 /// stderr piped, then waited on via `wait_with_output`; a spawn
 /// failure maps to `Err("failed to run ffmpeg at ...")`, a wait
@@ -1071,9 +1094,10 @@ size=   65536kB time=00:00:30.00 bitrate=17895.7kbits/s speed= 120x\n";
     }
 
     #[test]
-    fn parse_loudnorm_json_string_numbers_rejected() {
-        // ffmpeg prints these fields as JSON numbers; quoted numbers are a
-        // non-number field type here and reject the whole parse.
+    fn parse_loudnorm_json_string_numbers_accepted() {
+        // Real ffmpeg `print_format=json` emits these fields as JSON
+        // strings, not numbers; quoted numerics parse to the same values
+        // as their JSON-number counterparts in the embedded test above.
         let stderr = r#"{
     "input_i": "-23.5",
     "input_tp": "-3.25",
@@ -1081,7 +1105,103 @@ size=   65536kB time=00:00:30.00 bitrate=17895.7kbits/s speed= 120x\n";
     "input_thresh": "-33.75",
     "target_offset": "0.25"
 }"#;
-        assert_eq!(parse_loudnorm_json(stderr), None);
+        let expected = LoudnormStats {
+            input_i: -23.5,
+            input_tp: -3.25,
+            input_lra: 7.5,
+            input_thresh: -33.75,
+            target_offset: 0.25,
+        };
+        assert_eq!(parse_loudnorm_json(stderr), Some(expected));
+
+        // Surrounding whitespace in a numeric string is trimmed away.
+        let padded = stderr.replace("\"-23.5\"", "\"  -23.5  \"");
+        assert_eq!(parse_loudnorm_json(&padded), Some(expected));
+
+        // Mixed shapes in one block: each field is extracted independently
+        // as a JSON number or a numeric string.
+        let mixed = r#"{
+    "input_i": -23.5,
+    "input_tp": "-3.25",
+    "input_lra": 7.5,
+    "input_thresh": "-33.75",
+    "target_offset": 0.25
+}"#;
+        assert_eq!(parse_loudnorm_json(mixed), Some(expected));
+    }
+
+    #[test]
+    fn parse_loudnorm_json_invalid_string_numbers_rejected() {
+        // Quoted but non-numeric / non-finite values -- and non-number,
+        // non-string JSON types -- still reject the whole parse. Each bad
+        // value is substituted for `input_i`; the other fields stay valid.
+        for bad in [
+            "\"\"",
+            "\"   \"",
+            "\"abc\"",
+            "\"not-a-number\"",
+            "\"NaN\"",
+            "\"inf\"",
+            "\"-infinity\"",
+            "true",
+            "null",
+            "[-23.5]",
+            "{\"value\": -23.5}",
+        ] {
+            let stderr = format!(
+                r#"{{"input_i": {bad}, "input_tp": -3.25, "input_lra": 7.5, "input_thresh": -33.75, "target_offset": 0.25}}"#
+            );
+            assert_eq!(
+                parse_loudnorm_json(&stderr),
+                None,
+                "bad input_i={bad} must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_loudnorm_json_real_ffmpeg_6_1_1_string_fixture() {
+        // Realistic ffmpeg 6.1.1 `loudnorm=print_format=json` stderr, fed
+        // whole to the parser as `measure_loudnorm` does: banner / input /
+        // stream-mapping noise, the `[Parsed_loudnorm_0 @ ...]` header, a
+        // JSON block whose measured values are all strings (`"0.42"`
+        // included), then trailing progress and `[Parsed_loudnorm_0 ...]`
+        // noise lines with no braces after the closing `}` the backward
+        // scan starts from.
+        let stderr = r#"ffmpeg version 6.1.1 Copyright (c) 2000-2023 the FFmpeg developers
+  built with gcc 13.2.0
+Input #0, wav, from 'mix.wav':
+  Duration: 00:00:30.00, bitrate: 1536 kb/s
+  Stream #0:0: Audio: pcm_s16le, 48000 Hz, stereo, s16, 1536 kb/s
+Stream mapping:
+  Stream #0:0 -> #0:0 (pcm_s16le (native) -> pcm_s16le (native))
+Press [q] to stop, [?] for help
+[Parsed_loudnorm_0 @ 0x0000021a3b4c5d60]
+{
+    "input_i" : "-21.76",
+    "input_tp" : "-3.12",
+    "input_lra" : "6.30",
+    "input_thresh" : "-32.31",
+    "output_i" : "-16.00",
+    "output_tp" : "-1.50",
+    "output_lra" : "5.40",
+    "output_thresh" : "-26.11",
+    "normalization_type" : "dynamic",
+    "target_offset" : "0.42"
+}
+size=N/A time=00:00:30.00 bitrate=N/A speed=  87x
+[Parsed_loudnorm_0 @ 0x0000021a3b4c5d60] trailing noise without braces
+"#;
+        assert_eq!(
+            parse_loudnorm_json(stderr),
+            Some(LoudnormStats {
+                input_i: -21.76,
+                input_tp: -3.12,
+                input_lra: 6.30,
+                input_thresh: -32.31,
+                target_offset: 0.42,
+            })
+        );
     }
 
     #[test]
@@ -1409,7 +1529,7 @@ trailing progress line without braces\n";
     // files in temp dirs, so no test mutates the process
     // environment or needs a real ffmpeg on `PATH`. The public
     // wrapper is exercised only through its deterministic explicit
-    // tier, which short-circuits before any env/`PATH` reading.
+    // tier, whose result is decided before the env/`PATH` tiers.
 
     fn fake_ffmpeg_dir(label: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

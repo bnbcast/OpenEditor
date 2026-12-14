@@ -403,8 +403,10 @@ pub fn run() {
             commands::windows_aux::linked_comp_post,
             commands::windows_aux::segment_worker_open,
             commands::windows_aux::aux_destroy_all,
-            // menu (localized native-menu rebuild on locale change, menu.rs)
+            // menu (localized native-menu rebuild on locale change +
+            // Help > Open Source Licenses folder opener, menu.rs)
             menu::menu_set_labels,
+            menu::open_licenses_dir,
             // mcp (loopback MCP server control commands)
             mcp::mcp_ready,
             mcp::mcp_respond,

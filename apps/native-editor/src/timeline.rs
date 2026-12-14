@@ -235,6 +235,10 @@ pub const MIN_PX_PER_SEC: f32 = 1.0;
 pub const MAX_PX_PER_SEC: f32 = 1000.0;
 /// Height of the ruler strip at the top of the widget, in points.
 pub const RULER_HEIGHT: f32 = 28.0;
+/// Height of the waveform overview strip above the ruler, in points
+/// (T1487): the ruler and track rows paint below it (see
+/// [`overview_strip_rect`] and [`timeline_content_height`]).
+pub const OVERVIEW_HEIGHT: f32 = 28.0;
 /// Height of one track row, in points.
 pub const TRACK_HEIGHT: f32 = 36.0;
 /// Vertical gap between track rows (and around the row block), in points.
@@ -625,8 +629,9 @@ pub type TrackHeaderToggle = TrackHeaderPress;
 /// Paint rect for one track row's header in the left gutter: the
 /// [`TRACK_HEADER_WIDTH`]-wide strip at the left of the row starting
 /// at `canvas_min` (the widget canvas origin, as passed from
-/// `timeline_ui_readonly`). Pure; a non-finite origin yields an empty
-/// rect at the origin.
+/// `timeline_ui_readonly`), below the waveform overview strip and
+/// the ruler. Pure; a non-finite origin yields an empty rect at the
+/// origin.
 pub fn track_header_rect(canvas_min: Pos2, track: usize) -> Rect {
     if !canvas_min.x.is_finite() || !canvas_min.y.is_finite() {
         return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
@@ -635,12 +640,42 @@ pub fn track_header_rect(canvas_min: Pos2, track: usize) -> Rect {
         Pos2::new(
             canvas_min.x,
             canvas_min.y
+                + OVERVIEW_HEIGHT
                 + RULER_HEIGHT
                 + TRACK_GAP
                 + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
         ),
         Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
     )
+}
+
+/// Paint rect for the waveform overview strip (T1487): from
+/// `(origin_x, canvas_min.y)` — only the y of `canvas_min` is used —
+/// spanning `width` points across and [`OVERVIEW_HEIGHT`] down, so
+/// the ruler strip below it starts at `canvas_min.y + OVERVIEW_HEIGHT`.
+/// Pure; a non-finite `canvas_min.y`/`origin_x`/`width`, or a negative
+/// `width`, yields an empty rect at the origin (as in
+/// [`track_header_rect`]).
+pub fn overview_strip_rect(canvas_min: Pos2, origin_x: f32, width: f32) -> Rect {
+    if !canvas_min.y.is_finite()
+        || !origin_x.is_finite()
+        || !width.is_finite()
+        || width < 0.0
+    {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+    }
+    Rect::from_min_size(
+        Pos2::new(origin_x, canvas_min.y),
+        Vec2::new(width, OVERVIEW_HEIGHT),
+    )
+}
+
+/// Total canvas height in [`timeline_ui_readonly`] (T1487): the
+/// waveform overview strip plus the ruler, one
+/// `TRACK_HEIGHT + TRACK_GAP` row per track, and the trailing
+/// [`TRACK_GAP`]. Pure.
+pub(crate) fn timeline_content_height(rows: usize) -> f32 {
+    OVERVIEW_HEIGHT + RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP
 }
 
 /// Paint rect for `button` inside a track `header` rect: four equal
@@ -3991,7 +4026,7 @@ pub fn timeline_ui_readonly(
         let content_width =
             (TRACK_HEADER_WIDTH + content_duration * px_per_sec).max(available_width);
         let rows = track_count(clips);
-        let content_height = RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP;
+        let content_height = timeline_content_height(rows);
 
         ui.set_min_width(content_width);
         // `Sense::click_and_drag()` (not `hover()`) makes the canvas
@@ -4034,8 +4069,11 @@ pub fn timeline_ui_readonly(
         // gutter; the strip above the gutter is the header corner.
         let origin_x = canvas.min.x + TRACK_HEADER_WIDTH;
         let timeline_width = (content_width - TRACK_HEADER_WIDTH).max(0.0);
+        // Waveform overview strip (T1487) at the very top; the ruler
+        // starts below it.
+        let overview_rect = overview_strip_rect(canvas.min, origin_x, timeline_width);
         let ruler_rect = Rect::from_min_size(
-            Pos2::new(origin_x, canvas.min.y),
+            Pos2::new(origin_x, canvas.min.y + OVERVIEW_HEIGHT),
             Vec2::new(timeline_width, RULER_HEIGHT),
         );
         // Visible time range, hoisted before the interaction pass
@@ -4084,6 +4122,7 @@ pub fn timeline_ui_readonly(
                 Pos2::new(
                     origin_x,
                     canvas.min.y
+                        + OVERVIEW_HEIGHT
                         + RULER_HEIGHT
                         + TRACK_GAP
                         + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
@@ -4367,8 +4406,22 @@ pub fn timeline_ui_readonly(
         }
 
         // ---- interaction: ruler (seek) ----
+        // T1487 click decision: the waveform overview strip is
+        // paint-only — it gets no `interact`/id of its own, and its
+        // rect is disjoint from every clip rect (shifted below the
+        // ruler) and track-header button rect (left gutter), so a
+        // strip click/drag can never select, drag or trim a clip.
+        // The canvas `click_and_drag` allocation underneath would
+        // only claim focus for such a click. Instead, this ruler
+        // interact rect is extended upward to cover the strip
+        // (`canvas.min.y .. ruler_rect.max.y`), so clicks/drags on
+        // the strip seek exactly like ruler clicks through the same
+        // `seek_from_x` path and widget below. Painting still uses
+        // `ruler_rect` alone, so ticks/markers stay on the ruler.
+        let ruler_interact_rect =
+            Rect::from_min_max(Pos2::new(origin_x, canvas.min.y), ruler_rect.max);
         let ruler_response = ui.interact(
-            ruler_rect,
+            ruler_interact_rect,
             Id::new("timeline.ruler"),
             Sense::click_and_drag(),
         );
@@ -4600,10 +4653,13 @@ pub fn timeline_ui_readonly(
         // buttons; clicks are handled in the interaction pass above),
         // the header corner above them, and the gutter separator at
         // time zero.
+        // Header corner: gutter-width block above the headers,
+        // spanning both the overview strip and the ruler heights
+        // (T1487) so no canvas background shows beside either strip.
         painter.rect_filled(
             Rect::from_min_size(
                 canvas.min,
-                Vec2::new(TRACK_HEADER_WIDTH, RULER_HEIGHT),
+                Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
             ),
             Rounding::ZERO,
             Color32::from_rgb(38, 38, 44),
@@ -4908,6 +4964,51 @@ pub fn timeline_ui_readonly(
                     );
                 }
             }
+        }
+
+        // Waveform overview strip (T1487): paint-only mirrored
+        // minimap merged from every clip's precomputed peaks (raw
+        // `(start_sec, duration_sec)` spans, as clip painting uses),
+        // painted after the ruler/clips above so nothing there can
+        // overpaint it; the playhead below still paints on top,
+        // across the strip. Viewport fractions come from the hoisted
+        // `view_time_range` (T1210); the painter clamps them via
+        // `overview_viewport_rect`. Bucket count matches the
+        // painter's own column formula (`ceil(width)` capped at
+        // `MAX_OVERVIEW_COLUMNS`) so merged peaks line up 1:1 with
+        // pixel columns. An invalid `content_duration` paints the
+        // empty-peaks center line only.
+        painter.rect_filled(
+            overview_rect,
+            Rounding::ZERO,
+            Color32::from_rgb(38, 38, 44),
+        );
+        if content_duration.is_finite() && content_duration > 0.0 {
+            let spans: Vec<(f32, f32, &[f32])> = clips
+                .iter()
+                .filter_map(|clip| {
+                    clip.peaks
+                        .as_deref()
+                        .filter(|peaks| !peaks.is_empty())
+                        .map(|peaks| (clip.start_sec, clip.duration_sec, peaks))
+                })
+                .collect();
+            let buckets = (overview_rect.width().ceil() as usize)
+                .min(crate::waveform::MAX_OVERVIEW_COLUMNS);
+            let overview_peaks = crate::waveform::overview_peaks_from_spans(
+                &spans,
+                content_duration,
+                buckets,
+            );
+            crate::waveform::paint_waveform_overview_in_rect(
+                ui,
+                overview_rect,
+                &overview_peaks,
+                view_start_sec / content_duration,
+                view_end_sec / content_duration,
+            );
+        } else {
+            crate::waveform::paint_waveform_overview_in_rect(ui, overview_rect, &[], 0.0, 0.0);
         }
 
         // Playhead line + ruler marker, painted last (on top).
@@ -7492,6 +7593,66 @@ mod tests {
         let badge_only =
             TimelineClip::new(0, 0.0, 2.0, "", Color32::BLACK).with_speed_rate(2.0);
         assert!(matches!(badge_only.display_label(), Cow::Owned(s) if s == "×2.0"));
+    }
+
+    // -- waveform overview strip layout (T1487) -----------------------------
+
+    #[test]
+    fn overview_strip_rect_spans_timeline_width_at_canvas_top() {
+        let rect = overview_strip_rect(Pos2::new(10.0, 20.0), 186.0, 300.0);
+        assert_eq!(
+            rect,
+            Rect::from_min_size(Pos2::new(186.0, 20.0), Vec2::new(300.0, OVERVIEW_HEIGHT))
+        );
+        approx(rect.max.y, 20.0 + OVERVIEW_HEIGHT);
+        // A zero width is a degenerate (empty) strip at the right place.
+        let empty = overview_strip_rect(Pos2::new(10.0, 20.0), 186.0, 0.0);
+        approx(empty.min.x, 186.0);
+        approx(empty.min.y, 20.0);
+        approx(empty.width(), 0.0);
+    }
+
+    #[test]
+    fn overview_strip_rect_rejects_non_finite_and_negative_inputs() {
+        let empty = Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
+        assert_eq!(overview_strip_rect(Pos2::new(10.0, f32::NAN), 186.0, 300.0), empty);
+        assert_eq!(overview_strip_rect(Pos2::new(10.0, 20.0), f32::INFINITY, 300.0), empty);
+        assert_eq!(overview_strip_rect(Pos2::new(10.0, 20.0), 186.0, f32::NAN), empty);
+        assert_eq!(overview_strip_rect(Pos2::new(10.0, 20.0), 186.0, -1.0), empty);
+    }
+
+    #[test]
+    fn timeline_content_height_adds_overview_and_ruler_to_track_rows() {
+        // 28 (overview) + 28 (ruler) + rows * (36 + 4) + 4 (trailing gap).
+        approx(timeline_content_height(0), 60.0);
+        approx(timeline_content_height(1), 100.0);
+        approx(timeline_content_height(3), 180.0);
+        approx(
+            timeline_content_height(2),
+            OVERVIEW_HEIGHT + RULER_HEIGHT + 2.0 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP,
+        );
+    }
+
+    #[test]
+    fn track_header_rect_sits_below_overview_strip_and_ruler() {
+        // canvas_min.y (20) + OVERVIEW_HEIGHT (28) + RULER_HEIGHT (28)
+        // + TRACK_GAP (4) = 80 for track 0; each further row adds 40.
+        let header0 = track_header_rect(Pos2::new(10.0, 20.0), 0);
+        assert_eq!(
+            header0,
+            Rect::from_min_size(
+                Pos2::new(10.0, 20.0 + OVERVIEW_HEIGHT + RULER_HEIGHT + TRACK_GAP),
+                Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
+            )
+        );
+        approx(header0.min.y, 80.0);
+        let header2 = track_header_rect(Pos2::new(10.0, 20.0), 2);
+        approx(header2.min.y, 80.0 + 2.0 * (TRACK_HEIGHT + TRACK_GAP));
+        // Non-finite origins still yield the empty rect at the origin.
+        assert_eq!(
+            track_header_rect(Pos2::new(f32::NAN, 20.0), 0),
+            Rect::from_min_max(Pos2::ZERO, Pos2::ZERO)
+        );
     }
 
     // -- track headers (T616) -------------------------------------------------

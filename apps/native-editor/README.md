@@ -9,7 +9,7 @@ Rust state/logic in `src/` — no Tauri, no DOM, no frontend build.
 
 | Item | Value (from `Cargo.toml`) |
 |---|---|
-| Package / library crate | `openreel-native-editor` / `openreel_native_editor` (`src/lib.rs`) |
+| Package / library crate | `openreel-native-editor` / `main` (`src/lib.rs`; `cdylib` + `rlib` so Android stages `libmain.so`) |
 | Shipped binary | `openeditor-native` (`src/main.rs`) |
 | Version | `2.0.2` (`[package] version`; `native-v*` release tags must match it) |
 | UI / windowing | `egui` 0.29, `eframe` 0.29 (wgpu feature) |

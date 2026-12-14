@@ -236,12 +236,24 @@ fn extract_duration_seconds(root: &Value) -> Option<f64> {
 /// Blocking: see the module-level threading caveat — call from the egui
 /// `update()` handler in response to a click.
 pub fn open_project_dialog() -> Option<PathBuf> {
-    // rfd 0.15's blocking FileDialog returns Option<PathBuf> directly
-    // (FileHandle is the AsyncFileDialog API).
-    rfd::FileDialog::new()
-        .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
-        .set_title("Open OpenReel Project")
-        .pick_file()
+    // PR-A (Android P0): rfd 0.15 has no Android backend (its backends
+    // are cfg-gated to linux/macos/windows/wasm), so the dialog call is
+    // gated out on Android and this returns `None` — the same value a
+    // cancelled dialog yields — until a SAF picker lands (P1). The
+    // desktop path below is unchanged.
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // rfd 0.15's blocking FileDialog returns Option<PathBuf> directly
+        // (FileHandle is the AsyncFileDialog API).
+        rfd::FileDialog::new()
+            .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
+            .set_title("Open OpenReel Project")
+            .pick_file()
+    }
 }
 
 /// Show the native save dialog for a project file, pre-filled with
@@ -253,21 +265,35 @@ pub fn open_project_dialog() -> Option<PathBuf> {
 /// Blocking: see the module-level threading caveat — call from the egui
 /// `update()` handler in response to a click.
 pub fn save_project_dialog(default_name: &str) -> Option<PathBuf> {
-    let default_name = if default_name.trim().is_empty() {
-        DEFAULT_PROJECT_FILE_NAME
-    } else {
-        default_name
-    };
-    rfd::FileDialog::new()
-        .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
-        .set_title("Save OpenReel Project")
-        .set_file_name(default_name)
-        .save_file()
-        .map(|path| ensure_project_extension(&path))
+    // PR-A (Android P0): rfd 0.15 has no Android backend, so the dialog
+    // call is gated out on Android and this returns `None` — the same
+    // value a cancelled dialog yields — until a SAF picker lands (P1).
+    // The desktop path below is unchanged.
+    #[cfg(target_os = "android")]
+    {
+        let _ = default_name;
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let default_name = if default_name.trim().is_empty() {
+            DEFAULT_PROJECT_FILE_NAME
+        } else {
+            default_name
+        };
+        rfd::FileDialog::new()
+            .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
+            .set_title("Save OpenReel Project")
+            .set_file_name(default_name)
+            .save_file()
+            .map(|path| ensure_project_extension(&path))
+    }
 }
 
 /// Append the default project extension when a dialog-returned path has
 /// none (some platforms do this for the user, others don't).
+/// Desktop-only: its sole caller is the cfg-gated save dialog above.
+#[cfg(not(target_os = "android"))]
 fn ensure_project_extension(path: &Path) -> PathBuf {
     if path.extension().is_none() {
         path.with_extension("oreel")

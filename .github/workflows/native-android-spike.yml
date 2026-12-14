@@ -111,7 +111,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$PINNED_NDK_VERSION" >> "$GITHUB_ENV"
           test -d "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION"
           "$ANDROID_HOME/ndk/$PINNED_NDK_VERSION/ndk-build" --version | head -n 1
-          grep -Eq 'ndkVersion[[:space:]]*=[[:space:]]*"'$PINNED_NDK_VERSION'"' apps/native-editor/android/app/build.gradle
+          grep -Eq 'ndkVersion[[:space:]]*=?[[:space:]]*"'$PINNED_NDK_VERSION'"' apps/native-editor/android/app/build.gradle
 
       - name: Setup Rust (Android targets)
         uses: dtolnay/rust-toolchain@stable

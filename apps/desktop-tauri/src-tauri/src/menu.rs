@@ -45,6 +45,7 @@ use std::collections::HashMap;
 
 use tauri::{
     menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
+    path::BaseDirectory,
     AppHandle, Emitter, Manager,
 };
 
@@ -321,6 +322,44 @@ pub fn menu_set_labels(app: AppHandle, labels: MenuLabels) -> Result<(), String>
     let menu = build_menu_with_labels(&app, Some(&labels)).map_err(|e| e.to_string())?;
     // `set_menu` returns the previous menu (`Result<Option<Menu<R>>>`); discard it.
     app.set_menu(menu).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Frontend command: open the bundled `licenses/` resource dir in the OS
+/// file manager (Help > "Open Source Licenses", menu id `openLicenses`,
+/// forwarded by [`handle_menu_event`]).
+///
+/// Mirrors Electron main (`apps/desktop/src/main/index.ts`: `openLicenses`
+/// opens the `LICENSES` folder instead of reaching the renderer):
+/// `tauri.conf.json` bundles `resources/licenses/` as `licenses`, resolved
+/// here under the resource dir, and the folder is opened with the platform
+/// opener spawned exactly like
+/// `commands::plugins::plugins_reveal_folder` (this shell has no
+/// `tauri-plugin-opener`). A missing dir is an `Err`, never created: it
+/// would mean the bundle resources were not staged.
+#[tauri::command]
+pub fn open_licenses_dir(app: AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .resolve("licenses", BaseDirectory::Resource)
+        .or_else(|_| app.path().resource_dir().map(|r| r.join("licenses")))
+        .map_err(|e| format!("cannot resolve licenses dir: {e}"))?;
+    if !dir.is_dir() {
+        return Err(format!("licenses folder not found: {}", dir.display()));
+    }
+    // Spawned, never waited on: on Windows `explorer` exits 1 even on
+    // success and detaches from the child handle anyway.
+    let spawned = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(&dir).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&dir).spawn()
+    } else if cfg!(unix) {
+        std::process::Command::new("xdg-open").arg(&dir).spawn()
+    } else {
+        return Err("opening the licenses folder is unsupported on this platform".to_string());
+    };
+    spawned.map(|_| ()).map_err(|e| {
+        format!("cannot open licenses folder {}: {e}", dir.display())
+    })
 }
 
 /// Handle a clicked menu item id (from `Builder::on_menu_event`).

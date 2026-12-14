@@ -49,7 +49,11 @@
 //! [`ffmpeg_has_subtitles_filter`] is the pure `-filters` probe
 //! predicate (delegating to editor-core's parser, T1277) a spawn-layer
 //! caller uses to decide whether burn-in is available before building
-//! with it. Integrator note: no queue/app wiring lives here -- the
+//! with it. [`write_captions_ass_sidecar`] renders `cues` with the
+//! captions module's default-style ASS builder and writes the sidecar
+//! file a caller then passes to the burn-in builder/runner (empty cue
+//! slices are rejected there -- see its docs). Integrator note: no
+//! queue/app wiring lives here -- the
 //! export-queue ctx should set `captionBurnIn=true` plus the sidecar
 //! path only when the probe passes (editor-core T1264), degrading to
 //! the existing mux/omission behaviour otherwise.
@@ -82,10 +86,21 @@
 //! intermediate and encodes the mixdown WAV to AAC into the output),
 //! and [`run_loudnorm_two_pass_stage`] (stage `'loudness'`,
 //! LOUDNORM-RUNNER-SPEC Phase 1) is the measure+apply runner that
-//! writes the normalized WAV the mux consumes; the other
-//! builders/extractor spawn nothing themselves, and a future
-//! integrator wires them into the compositing/export path (see their
-//! docs).
+//! writes the normalized WAV the mux consumes. [`TempExportDir`]
+//! (EXPORT-RUNNER-INTEGRATION-SPEC §5) owns the job-unique temp
+//! directory the stage runners write scratch into (`mixdown.wav`,
+//! `loudnorm.wav`, `video.mp4|mkv`, `final.partial`); its `Drop`
+//! removes the tree on every terminal path and
+//! [`TempExportDir::finish`] promotes `final.partial` to the user's
+//! output path. [`run_native_export_stages`] is the orchestrator that
+//! runs those stages in spec order into a caller-supplied
+//! [`TempExportDir`] (mixdown, optional loudness, video, mux, finish).
+//! [`run_native_export`] is the top-level entry point over it: it
+//! extracts the specs from a [`model::Project`], owns the temp dir,
+//! and delegates to [`run_native_export_stages`].
+//! The other builders/extractor spawn nothing themselves,
+//! and a future integrator wires them into the compositing/export path
+//! (see their docs).
 //!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
@@ -106,11 +121,12 @@
 //! render frames or write those files.
 
 use std::collections::VecDeque;
-use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::effects::EffectState;
 use crate::model;
@@ -945,6 +961,70 @@ pub fn build_ffmpeg_args_with_caption_burnin(
 pub fn ffmpeg_has_subtitles_filter(filters_output: &str) -> bool {
     let names = editor_core::ffmpeg::parse_filter_names(filters_output);
     editor_core::ffmpeg::has_filter(&names, "subtitles")
+}
+
+/// Write the caption burn-in ASS sidecar for `cues` to `out` and return
+/// `out` (`out.to_path_buf()`), so callers can thread the returned path
+/// straight into the burn-in builder/runner.
+///
+/// The document is rendered by
+/// [`crate::captions::build_ass_with_style`] with
+/// [`crate::captions::AssStyle::default()`] -- the actual builder the
+/// captions panel's "Copy ASS" export uses (with the panel's chosen
+/// style there, the default here) -- then written with `fs::write`
+/// (an existing `out` is truncated/replaced).
+///
+/// Empty `cues` are rejected before any IO with
+/// `Err("no captions to burn in")`: a sidecar with zero cues is
+/// pointless (the builder alone would emit a header-only ASS document
+/// that burns in nothing), so callers should skip burn-in entirely --
+/// no sidecar, no probe-gated `subtitles` filter -- rather than write
+/// and pass one. A non-empty slice whose cues are all blank/invalid is
+/// *not* rejected here: the builder's own selection skips those cues
+/// (mirroring SRT), so the written document may carry fewer
+/// `Dialogue:` lines than `cues.len()`.
+///
+/// When `out` has a non-empty parent, the parent is created with
+/// `fs::create_dir_all` first (idempotent when it already exists, as
+/// it does by construction for [`TempExportDir::captions_ass_path`] --
+/// the call is kept so arbitrary destinations work too); a bare
+/// filename has an empty parent and skips that step. Both parent-
+/// creation and write failures are named `Err`s carrying the relevant
+/// path(s) and the io error, never a guessed/partial success.
+///
+/// Integrator note (app bundle 3B-2): write the sidecar into
+/// `TempExportDir::captions_ass_path()` with this fn, then pass the
+/// returned path to `ExportRunner::with_burn_in_ass`
+/// (`crate::export_queue`, T1518), behind the dialog probe gate
+/// (T1509: [`ffmpeg_has_subtitles_filter`]) -- degrade to no burn-in
+/// when the probe fails or this errs.
+pub fn write_captions_ass_sidecar(
+    cues: &[crate::captions::CaptionCueView],
+    out: &Path,
+) -> Result<PathBuf, String> {
+    if cues.is_empty() {
+        return Err("no captions to burn in".to_string());
+    }
+    if out.as_os_str().is_empty() {
+        return Err("caption sidecar output path must not be empty".to_string());
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory '{}' for caption sidecar '{}': {e}",
+                    parent.display(),
+                    out.display()
+                )
+            })?;
+        }
+    }
+    let ass =
+        crate::captions::build_ass_with_style(cues, &crate::captions::AssStyle::default());
+    fs::write(out, ass).map_err(|e| {
+        format!("failed to write caption sidecar '{}': {e}", out.display())
+    })?;
+    Ok(out.to_path_buf())
 }
 
 /// Clamp one inspector `smoothness` value into `0.0..=1.0`, mirroring
@@ -2008,6 +2088,426 @@ pub fn run_loudnorm_two_pass_stage(
         .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
 }
 
+/// Per-process counter making temp export directory names unique within
+/// a run (combined with the pid and the sanitized job label; mirrors the
+/// `TEMP_OUTPUT_COUNTER` pattern in `whisper_sidecar.rs`).
+static TEMP_EXPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Sanitize a job label for use as the single label component of a temp
+/// export directory name: ASCII alphanumerics, `-` and `_` pass through,
+/// every other character (path separators, `.`, `:`, whitespace, ...)
+/// becomes `-`, so a label such as `../../etc` can never escape the temp
+/// dir or split into nested components. An empty label maps to `"job"`.
+fn sanitize_temp_label(label: &str) -> String {
+    let sanitized: String = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "job".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Job-unique temp directory guard for one native export
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§5): owns
+/// `std::env::temp_dir()/openreel-export-{label}-{pid}-{counter}` and
+/// removes the whole tree when dropped.
+///
+/// The stage runners write only inside this directory:
+///
+/// ```text
+/// mixdown.wav      stage 'mixdown' output (absent if video-only)
+/// loudnorm.wav     stage 'loudness' output (when loudnorm runs)
+/// video.mp4|mkv    stage 'video' output (extension from the format)
+/// final.partial    stage 'mux' output, promoted by `finish`
+/// captions.ass     Phase 3 only (§10)
+/// ```
+///
+/// (spec §5 layout; `loudnorm.wav` is the LOUDNORM-RUNNER-SPEC stage
+/// `'loudness'` intermediate in the same directory). Move the guard into
+/// the export worker closure so every terminal path (success, stage
+/// error, cancel, unwind) funnels through `Drop`; the caller must have
+/// killed+waited the stage child and joined its stderr reader before the
+/// drop, or Windows may briefly hold handles that block removal (§5).
+/// There is deliberately no keep-on-drop/debug escape hatch: the spec's
+/// `Drop` cleanup is unconditional.
+#[derive(Debug)]
+pub struct TempExportDir {
+    path: PathBuf,
+}
+
+impl TempExportDir {
+    /// Create a fresh job-unique temp export directory named
+    /// `openreel-export-{sanitized_label}-{pid}-{counter}` under
+    /// `std::env::temp_dir()`, where `{counter}` is a process-wide
+    /// `AtomicU64` (pid + counter make collisions across concurrent
+    /// jobs/processes impossible without a `tempfile` dependency, spec
+    /// §5) and the label passes through the sanitizer documented on
+    /// `sanitize_temp_label`.
+    ///
+    /// Creates the directory with `fs::create_dir_all`; an IO failure is
+    /// a named `Err` carrying the directory path and the io error.
+    pub fn create(job_label: &str) -> Result<Self, String> {
+        let counter = TEMP_EXPORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "openreel-export-{}-{}-{}",
+            sanitize_temp_label(job_label),
+            std::process::id(),
+            counter
+        ));
+        fs::create_dir_all(&path).map_err(|e| {
+            format!("failed to create temp export dir '{}': {e}", path.display())
+        })?;
+        Ok(Self { path })
+    }
+
+    /// The owned temp directory path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stage `'mixdown'` output (`mixdown.wav`, spec §3/§5); absent when
+    /// the export is video-only. The guard only names the path -- the
+    /// mixdown stage creates the file.
+    pub fn wav_path(&self) -> PathBuf {
+        self.path.join("mixdown.wav")
+    }
+
+    /// Stage `'loudness'` two-pass output (`loudnorm.wav`,
+    /// LOUDNORM-RUNNER-SPEC §2.3/§6.4): the normalized WAV the mux stage
+    /// consumes in place of [`Self::wav_path`]. Dies with the directory.
+    pub fn loudnorm_wav_path(&self) -> PathBuf {
+        self.path.join("loudnorm.wav")
+    }
+
+    /// Stage `'video'` output for the default MP4 container
+    /// (`video.mp4`, spec §3/§5). For MKV use
+    /// [`Self::video_path_for_format`] -- the spec layout is
+    /// `video.mp4|mkv` with the extension from the export format.
+    pub fn video_path(&self) -> PathBuf {
+        self.path.join("video.mp4")
+    }
+
+    /// Stage `'video'` output for `format` (`video.mp4` or `video.mkv`,
+    /// spec §5: "extension from settings.format").
+    pub fn video_path_for_format(&self, format: ExportFormat) -> PathBuf {
+        self.path.join(format!("video.{}", format.extension()))
+    }
+
+    /// Phase-3 caption sidecar scratch (`captions.ass`, spec §5/§10).
+    /// The guard only names the path.
+    pub fn captions_ass_path(&self) -> PathBuf {
+        self.path.join("captions.ass")
+    }
+
+    /// Stage `'mux'` scratch output: always `final.partial` *inside*
+    /// this temp dir (spec §3 `tmp/final.partial`, §5 layout), never a
+    /// sibling of the user's output -- the user's pre-existing output
+    /// stays untouched until [`Self::finish`] promotes the partial.
+    ///
+    /// `_output` (the eventual destination, kept for call-site symmetry
+    /// with [`Self::finish`]) is deliberately ignored: the scratch name
+    /// is the literal `final.partial` regardless of the destination's
+    /// extension (a `final.partial` name always takes the MP4 tail in
+    /// [`build_final_mux_args`]; see its container note).
+    pub fn partial_output_path(&self, _output: &Path) -> PathBuf {
+        self.path.join("final.partial")
+    }
+
+    /// Promote a finished scratch file (the stage `'mux'` output named
+    /// by [`Self::partial_output_path`]) to the user's final `output`
+    /// path (stage `'finish'`, spec §3/§5/§8).
+    ///
+    /// `fs::rename` runs first: on the same volume it atomically
+    /// replaces any pre-existing output. On *any* rename failure --
+    /// notably `CrossesDevices` (EXDEV) when `std::env::temp_dir()` and
+    /// the output live on different volumes, which rename cannot cross
+    /// -- fall back to `fs::copy(partial, output)` and then remove the
+    /// partial source. The copy fallback is **not** atomic: a failure
+    /// mid-copy can leave a truncated file at `output`, unlike the
+    /// rename path (spec §5 atomicity holds only for the rename path).
+    ///
+    /// Errors are named `stage 'finish': ...` exactly once (§8). Empty
+    /// `partial`/`output` are rejected before any IO. When the copy
+    /// fallback also fails, the `Err` carries both the rename and the
+    /// copy errors, the partial source is left intact for a retry (a
+    /// [`TempExportDir`] `Drop` removes it with the whole tree), and a
+    /// truncated destination created by the failed copy is removed --
+    /// but only when `output` did not exist before the attempt, so a
+    /// pre-existing output is never deleted here (spec §5: no
+    /// half-written file left at the final path). When the copy
+    /// succeeds but removing the partial fails, the `Err` notes the
+    /// output is already in place. On `Ok(())` the partial is gone and
+    /// `output` holds exactly its bytes.
+    pub fn finish(partial: &Path, output: &Path) -> Result<(), String> {
+        if partial.as_os_str().is_empty() {
+            return Err("stage 'finish': partial path must not be empty".to_string());
+        }
+        if output.as_os_str().is_empty() {
+            return Err("stage 'finish': output path must not be empty".to_string());
+        }
+        match fs::rename(partial, output) {
+            Ok(()) => Ok(()),
+            Err(rename_err) => {
+                let output_existed = output.exists();
+                match fs::copy(partial, output) {
+                    Ok(_) => fs::remove_file(partial).map_err(|remove_err| {
+                        format!(
+                            "stage 'finish': copied '{}' to '{}' but failed to remove \
+                             partial: {remove_err}",
+                            partial.display(),
+                            output.display()
+                        )
+                    }),
+                    Err(copy_err) => {
+                        if !output_existed {
+                            // Remove only the truncated file this failed
+                            // copy created; never a pre-existing output.
+                            let _ = fs::remove_file(output);
+                        }
+                        Err(format!(
+                            "stage 'finish': rename '{}' -> '{}' failed: {rename_err}; \
+                             copy fallback failed: {copy_err}",
+                            partial.display(),
+                            output.display()
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TempExportDir {
+    /// Best-effort `remove_dir_all` of the whole scratch tree: errors
+    /// are ignored (with one retry after a short sleep, per spec §5's
+    /// Windows un-reaped-child/open-handle race) and cleanup never
+    /// panics, blocks the job result, or fails a good export -- it also
+    /// runs unchanged during unwind. The stage child must already be
+    /// killed+waited before the drop (see the struct docs).
+    fn drop(&mut self) {
+        if fs::remove_dir_all(&self.path).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Toggles for [`run_native_export_stages`]: which optional stages of
+/// the native export pipeline run beyond the always-on
+/// `'video'`/`'mux'`/`'finish'` core. The specs name no such struct
+/// (LOUDNORM-RUNNER-SPEC §5's `loudnorm: bool` lives on the
+/// dialog/runner, not here); this is the orchestrator-level spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeExportStages {
+    /// Run stage `'loudness'` (measured two-pass loudnorm via
+    /// [`run_loudnorm_two_pass_stage`]) between `'mixdown'` and
+    /// `'video'` when a mixdown WAV was produced, so the mux consumes
+    /// `loudnorm.wav` instead of `mixdown.wav`. `false` (the
+    /// [`Default`]) skips the stage entirely, and it is likewise
+    /// skipped whenever `mixdown` produced no WAV (video-only export)
+    /// -- there is nothing to measure.
+    pub loudness_two_pass: bool,
+}
+
+/// Run the native export pipeline end to end into a caller-owned
+/// [`TempExportDir`] (EXPORT-RUNNER-INTEGRATION-SPEC §3 stage
+/// sequence, with the LOUDNORM-RUNNER-SPEC §2.3 loudness stage
+/// inserted between `'mixdown'` and `'video'`):
+///
+/// ```text
+/// stage 'mixdown'   (only when `mixdown` is non-empty)
+///                   crate::audio_mixdown::run_mixdown_stage
+///                     -> temp.wav_path()
+/// stage 'loudness'  (only when `stages.loudness_two_pass` and a WAV
+///                   was produced)
+///                   run_loudnorm_two_pass_stage(wav, loudnorm_wav_path)
+/// stage 'video'     run_concat_stage(specs,
+///                     temp.video_path_for_format(settings.format))
+/// stage 'mux'       run_final_mux_stage(video, wav_opt, partial)
+///                   wav_opt = loudnorm WAV if the loudness stage ran,
+///                   else the mixdown WAV if produced, else None
+/// stage 'finish'    TempExportDir::finish(partial, output)
+/// ```
+///
+/// Error naming (spec §8: every failure prefixed `stage '{name}': `
+/// exactly once). The `'video'`/`'mux'`/`'loudness'`/`'finish'`
+/// runners already emit their prefix, so their errors propagate
+/// verbatim. [`crate::audio_mixdown::run_mixdown_stage`] does *not*
+/// prefix (its builder/spawn errors are bare), so its `Err` is
+/// wrapped here -- unless it ever arrives already prefixed, in which
+/// case it passes through unchanged, never double-prefixed. An empty
+/// `output` is rejected up front as `stage 'finish': output path must
+/// not be empty` (the same wording [`TempExportDir::finish`] uses),
+/// before any stage runs: spec §8 requires validation before spawn
+/// wherever possible, and without the early check a bad destination
+/// would only surface after the full encode. `output` is the
+/// authoritative finish destination (callers pass
+/// `settings.output_path`); `settings` itself supplies the video
+/// intermediate's extension (`format`, spec §5) and the mux audio
+/// bitrate. Scratch stays inside `temp` on every path and the user's
+/// pre-existing output is untouched until `'finish'` -- the caller
+/// owns the guard's drop lifecycle (spec §5).
+///
+/// Loudness failure is a **hard `Err`** (propagated verbatim,
+/// already `stage 'loudness': `-prefixed) -- a documented deviation
+/// from LOUDNORM-RUNNER-SPEC §8's fallback matrix. That fallback
+/// (encode the original WAV single-pass plus a warning) presupposes
+/// two things this signature does not have: a warning channel
+/// (§8.2's queue-level slot) and a single-pass `-af` in the native
+/// mux ([`build_final_mux_args`] emits none). Silently shipping the
+/// plain mixdown for a requested normalization, with no way to say
+/// so, would be worse than failing; an integrator that owns the
+/// §8.2 warning slot can catch the `stage 'loudness'` error and
+/// re-invoke with `loudness_two_pass: false` (re-running the earlier
+/// stages into the same temp dir with `-y`) to implement the spec
+/// fallback at its layer. A partial `loudnorm.wav` left by a failed
+/// apply is never muxed -- the job stops before `'video'`.
+///
+/// Progress and cancellation are deliberately **not** threaded here:
+/// the EXPORT spec §6 stage weights (mixdown 10% / video 80% / mux
+/// 10%, renormalised over run stages; LOUDNORM §6.4 inserts
+/// measure/apply) and the §7 cancel polling belong to the queue
+/// integrator wrapping this call. The stage runners below are
+/// blocking `Command::output` spawns with no callback or cancel
+/// token (matching the sibling stage functions), so this
+/// orchestrator exposes neither. No path through this function
+/// panics.
+pub fn run_native_export_stages(
+    ffmpeg: &Path,
+    specs: &[ExportClipSpec],
+    mixdown: &[crate::audio_mixdown::MixdownClip],
+    settings: &ExportSettings,
+    output: &Path,
+    temp: &TempExportDir,
+    stages: &NativeExportStages,
+) -> Result<(), String> {
+    // Pre-validation (see docs): an empty destination would only be
+    // rejected by `finish` after the whole encode, so reject it here
+    // with finish's own named error, before any stage or spawn.
+    if output.as_os_str().is_empty() {
+        return Err("stage 'finish': output path must not be empty".to_string());
+    }
+
+    let mixdown_wav = temp.wav_path();
+    let loudnorm_wav = temp.loudnorm_wav_path();
+
+    // Stage 'mixdown' -- skipped entirely for a video-only export
+    // (empty `mixdown`, spec §3). `run_mixdown_stage`'s errors carry
+    // no stage prefix upstream, so wrap them here exactly once.
+    let mut mixdown_produced = false;
+    if !mixdown.is_empty() {
+        crate::audio_mixdown::run_mixdown_stage(ffmpeg, mixdown, &mixdown_wav).map_err(|e| {
+            if e.starts_with("stage 'mixdown':") {
+                e
+            } else {
+                format!("stage 'mixdown': {e}")
+            }
+        })?;
+        mixdown_produced = true;
+    }
+
+    // Stage 'loudness' -- only when requested AND a WAV exists.
+    // Hard Err on failure (see docs): the error is already
+    // stage-prefixed by `run_loudnorm_two_pass_stage`.
+    let mut loudnorm_produced = false;
+    if stages.loudness_two_pass && mixdown_produced {
+        run_loudnorm_two_pass_stage(ffmpeg, &mixdown_wav, &loudnorm_wav)?;
+        loudnorm_produced = true;
+    }
+
+    // Stage 'video' -- format-aware intermediate (spec §5:
+    // `video.mp4|mkv`, extension from `settings.format`).
+    let video_path = temp.video_path_for_format(settings.format);
+    run_concat_stage(ffmpeg, specs, &video_path)?;
+
+    // Stage 'mux' -- loudnorm WAV if the two-pass ran, else the raw
+    // mixdown WAV if produced, else video-only.
+    let wav_opt = if loudnorm_produced {
+        Some(loudnorm_wav.as_path())
+    } else if mixdown_produced {
+        Some(mixdown_wav.as_path())
+    } else {
+        None
+    };
+    let partial = temp.partial_output_path(output);
+    run_final_mux_stage(ffmpeg, &video_path, wav_opt, &partial, settings)?;
+
+    // Stage 'finish' -- promote the partial over the user's output.
+    TempExportDir::finish(&partial, output)
+}
+
+/// Run a native timeline export end to end for `project`
+/// (EXPORT-RUNNER-INTEGRATION-SPEC §3/§5/§8): the top-level entry
+/// point over [`run_native_export_stages`]. It extracts the P0 specs
+/// with [`export_specs_from_project`] -- `settings.width` /
+/// `settings.height` (the `u32` [`ExportSettings`] fields) as the
+/// dialog-authoritative output size for every video clip -- then
+/// creates the job temp dir (`TempExportDir::create("native-export")`,
+/// spec §5), delegates the stage pipeline to
+/// [`run_native_export_stages`] with `loudness_two_pass` threaded into
+/// [`NativeExportStages`], and returns. `settings` itself is passed
+/// through for its `format` (video intermediate extension) and mux
+/// audio bitrate; `output` is the authoritative finish destination
+/// (callers pass `settings.output_path`, as documented on
+/// [`run_native_export_stages`]). The extractor's timeline
+/// `duration_sec` is deliberately unused: the stage runners take
+/// only the spec slices and derive their own ends (progress weights
+/// and cancellation remain the queue integrator's layer, per that
+/// function's docs).
+///
+/// The `temp` guard is held across the delegated call's `?`, so its
+/// `Drop` removes the whole scratch tree on *every* terminal path --
+/// `Ok`, stage `Err`, and unwind alike (spec §5) -- with no
+/// keep-on-drop escape. Extraction runs first and is pure, so an
+/// ineligible project fails before any temp dir is created or any
+/// process spawned (spec §3/§8 validation-before-spawn).
+///
+/// Error naming (spec §8: `stage '{name}': ` exactly once): every
+/// failure here already carries its prefix upstream and propagates
+/// verbatim. [`export_specs_from_project`]'s errors are stage-
+/// `'extract'`-named by construction, so they are *not* re-wrapped
+/// (re-wrapping would double-prefix); [`run_native_export_stages`]
+/// likewise emits/prefixes its own stage errors exactly once --
+/// including its up-front empty-`output` rejection as
+/// `stage 'finish': output path must not be empty`, which therefore
+/// surfaces from here before any stage spawns. A temp-create failure
+/// is the one bare named `Err` (no spec stage names that step).
+pub fn run_native_export(
+    ffmpeg: &Path,
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    settings: &ExportSettings,
+    output: &Path,
+    loudness_two_pass: bool,
+) -> Result<(), String> {
+    let (specs, mixdown, _duration_sec) = export_specs_from_project(
+        project,
+        media_paths,
+        settings.width,
+        settings.height,
+    )?;
+    let temp = TempExportDir::create("native-export")?;
+    run_native_export_stages(
+        ffmpeg,
+        &specs,
+        &mixdown,
+        settings,
+        output,
+        &temp,
+        &NativeExportStages { loudness_two_pass },
+    )?;
+    Ok(())
+}
+
 /// Whether a [`model::Transform`] is the identity (no-op) transform the
 /// P0 concat builder can render faithfully. The spec left the exact
 /// identity tuple to the Phase-0 tests; both in-tree web conventions are
@@ -2518,23 +3018,44 @@ pub fn export_specs_from_project(
     Ok((video_clips, audio_clips, duration_sec))
 }
 
-/// Resolve the ffmpeg program to spawn: `$OPENREEL_FFMPEG`, else the legacy
-/// `$OPENREEL_FFMPEG_PATH` used across the repo, else plain `ffmpeg` (found
-/// on `PATH` by the OS). Empty/whitespace-only values are ignored.
+/// Resolve the ffmpeg program to spawn by delegating to editor-core
+/// (`editor_core::audio_probe::resolve_ffmpeg_program`, T1471).
+///
+/// The delegated chain, in order, is: `$OPENREEL_FFMPEG`, else the
+/// legacy `$OPENREEL_FFMPEG_PATH` used across the repo, else
+/// `$OPENEDITOR_FFMPEG_PATH` (editor-core's third tier, which the
+/// previous native chain did not read), else the first `ffmpeg`
+/// found by searching `PATH` (on Windows also `ffmpeg.exe` per
+/// `PATHEXT`). Empty/whitespace-only env values count as unset at
+/// every tier. There are no native-only env vars to preserve: the
+/// old native chain (`OPENREEL_FFMPEG` -> `OPENREEL_FFMPEG_PATH`)
+/// is a strict subset of the editor-core chain, so no native env
+/// pre-check is kept ahead of the delegation.
+///
+/// This stays infallible like its predecessor: when resolution
+/// fails -- no env value names an existing file and no `PATH`
+/// entry yields one (a configured-but-missing env value is such a
+/// failure in editor-core, with no fall-through to `PATH` inside
+/// the resolver) -- it degrades to bare `"ffmpeg"`, leaving the
+/// OS `PATH` lookup / spawn error to the caller. The returned
+/// `OsString` is the resolved path verbatim when delegation
+/// succeeds (now an explicit `PATH` hit rather than bare
+/// `"ffmpeg"`), which also satisfies callers that `exists()`-gate
+/// the program before spawning (the loudnorm runners).
 pub fn ffmpeg_program() -> OsString {
-    ffmpeg_program_from(|key| env::var_os(key))
+    ffmpeg_program_from(|| editor_core::audio_probe::resolve_ffmpeg_program(None))
 }
 
-fn ffmpeg_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
-    for key in ["OPENREEL_FFMPEG", "OPENREEL_FFMPEG_PATH"] {
-        if let Some(value) = get(key) {
-            let blank = value.to_str().is_some_and(|s| s.trim().is_empty());
-            if !value.is_empty() && !blank {
-                return value;
-            }
-        }
+/// Pure core of [`ffmpeg_program`], with the editor-core resolution
+/// injected so tests pin the delegation/fallback contract without
+/// reading or mutating the process environment or filesystem:
+/// `Ok(path)` is returned verbatim as an `OsString`, any `Err(_)`
+/// degrades to bare `"ffmpeg"`.
+fn ffmpeg_program_from<F: FnOnce() -> Result<PathBuf, String>>(resolve: F) -> OsString {
+    match resolve() {
+        Ok(path) => path.into_os_string(),
+        Err(_) => OsString::from("ffmpeg"),
     }
-    OsString::from("ffmpeg")
 }
 
 /// Assemble the `ffmpeg` [`Command`] for `args`: program plus argv only, no
@@ -3490,29 +4011,39 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_program_env_precedence() {
-        let from = |openreel: Option<&str>, legacy: Option<&str>| {
-            ffmpeg_program_from(|key| match key {
-                "OPENREEL_FFMPEG" => openreel.map(OsString::from),
-                "OPENREEL_FFMPEG_PATH" => legacy.map(OsString::from),
-                _ => None,
-            })
-        };
-
+    fn ffmpeg_program_delegates_and_falls_back_to_bare_ffmpeg() {
+        // T1510: env precedence (`OPENREEL_FFMPEG` ->
+        // `OPENREEL_FFMPEG_PATH` -> `OPENEDITOR_FFMPEG_PATH`, blank
+        // counts as unset) and the `PATH` search now live in
+        // editor-core (`resolve_ffmpeg_program` /
+        // `resolve_ffmpeg_with`, pinned by its own tests); there is
+        // no native-only env var left to pin here. This test pins
+        // only the native wrapper's contract on top of delegation:
+        // an `Ok` resolved path (an env winner or a `PATH` hit)
+        // passes through verbatim, and any `Err` (configured-but-
+        // missing, or nothing found) degrades to bare `"ffmpeg"`.
         assert_eq!(
-            from(Some("/opt/ffmpeg-a"), Some("/opt/ffmpeg-b")),
+            ffmpeg_program_from(|| Ok(PathBuf::from("/opt/ffmpeg-a"))),
             OsString::from("/opt/ffmpeg-a")
         );
         assert_eq!(
-            from(Some(""), Some("/opt/ffmpeg-b")),
-            OsString::from("/opt/ffmpeg-b")
+            ffmpeg_program_from(|| Ok(PathBuf::from("/opt/bin/ffmpeg.exe"))),
+            OsString::from("/opt/bin/ffmpeg.exe")
         );
-        assert_eq!(from(Some("   "), None), OsString::from("ffmpeg"));
-        assert_eq!(from(None, None), OsString::from("ffmpeg"));
         assert_eq!(
-            from(None, Some("/opt/ffmpeg-b")),
-            OsString::from("/opt/ffmpeg-b")
+            ffmpeg_program_from(|| Err("ffmpeg not found: /opt/missing".to_string())),
+            OsString::from("ffmpeg")
         );
+        assert_eq!(
+            ffmpeg_program_from(|| Err(
+                "ffmpeg not found: set OPENREEL_FFMPEG or add ffmpeg to PATH".to_string()
+            )),
+            OsString::from("ffmpeg")
+        );
+
+        // The real delegation is infallible and never empty,
+        // whatever the host environment/`PATH` hold.
+        assert!(!ffmpeg_program().is_empty());
     }
 
     #[test]
@@ -4036,6 +4567,113 @@ mod tests {
         for output in ["", "Filters:\n", "garbage output\nno filters here"] {
             assert!(!ffmpeg_has_subtitles_filter(output), "{output:?}");
         }
+    }
+
+    fn caption_sidecar_cue(
+        start_sec: f64,
+        end_sec: f64,
+        text: &str,
+    ) -> crate::captions::CaptionCueView {
+        crate::captions::CaptionCueView::new(start_sec, end_sec, text, None)
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_writes_ass_with_one_dialogue_per_cue() {
+        let dir = TempExportDir::create("captions-ass-sidecar-write")
+            .expect("create temp export dir");
+        let cues = vec![
+            caption_sidecar_cue(0.0, 1.5, "Hello"),
+            caption_sidecar_cue(2.0, 3.5, "World"),
+        ];
+        let out = dir.captions_ass_path();
+
+        let returned = write_captions_ass_sidecar(&cues, &out)
+            .expect("write caption sidecar");
+        assert_eq!(returned, out);
+        assert!(out.is_file());
+
+        let content = std::fs::read_to_string(&out).expect("read caption sidecar");
+        // Stable substrings from the captions builder's own golden
+        // tests (`build_ass_golden_single_cue_document`): machine-read
+        // section headers plus the exact `Dialogue:` line shape.
+        for needle in ["[Script Info]", "[V4+ Styles]", "[Events]", "Title: Captions"] {
+            assert!(content.contains(needle), "missing {needle:?} in {content:?}");
+        }
+        assert_eq!(content.matches("Dialogue:").count(), cues.len(), "{content:?}");
+        assert!(
+            content.contains("Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Hello"),
+            "{content:?}"
+        );
+        assert!(
+            content.contains("Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,World"),
+            "{content:?}"
+        );
+        // Written bytes are exactly the default-style builder output.
+        assert_eq!(
+            content,
+            crate::captions::build_ass_with_style(
+                &cues,
+                &crate::captions::AssStyle::default()
+            )
+        );
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_rejects_empty_cues() {
+        let dir = TempExportDir::create("captions-ass-sidecar-empty")
+            .expect("create temp export dir");
+        let out = dir.captions_ass_path();
+
+        let err = write_captions_ass_sidecar(&[], &out)
+            .expect_err("empty cues must be rejected");
+        assert_eq!(err, "no captions to burn in");
+        assert!(!out.exists(), "no sidecar file may be written for empty cues");
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_creates_nested_parent_dirs() {
+        let dir = TempExportDir::create("captions-ass-sidecar-nested")
+            .expect("create temp export dir");
+        let cues = vec![caption_sidecar_cue(0.0, 1.5, "Hello")];
+        let out = dir
+            .path()
+            .join("nested")
+            .join("deeper")
+            .join("captions.ass");
+        let parent = out.parent().expect("nested parent path");
+        assert!(!parent.exists(), "parent must not exist before the write");
+
+        let returned = write_captions_ass_sidecar(&cues, &out)
+            .expect("write caption sidecar into nested parent");
+        assert_eq!(returned, out);
+        assert!(parent.is_dir());
+        assert!(out.is_file());
+
+        let content = std::fs::read_to_string(&out).expect("read caption sidecar");
+        assert!(content.contains("[Script Info]"), "{content:?}");
+        assert_eq!(content.matches("Dialogue:").count(), 1, "{content:?}");
+    }
+
+    #[test]
+    fn write_captions_ass_sidecar_unwritable_parent_errs_named() {
+        let dir = TempExportDir::create("captions-ass-sidecar-blocked")
+            .expect("create temp export dir");
+        // File-as-dir parent: `create_dir_all` on it must fail (and the
+        // eventual write could never succeed through it either).
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let out = blocker.join("captions.ass");
+        let cues = vec![caption_sidecar_cue(0.0, 1.5, "Hello")];
+
+        let err = write_captions_ass_sidecar(&cues, &out)
+            .expect_err("file-as-dir parent must fail");
+        assert!(
+            err.contains("failed to create parent directory"),
+            "{err}"
+        );
+        assert!(err.contains(&blocker.display().to_string()), "{err}");
+        assert!(err.contains(&out.display().to_string()), "{err}");
+        assert!(!out.exists());
     }
 
     fn vidstab_test_settings() -> VidstabSettings {
@@ -5936,5 +6574,491 @@ mod tests {
         let err = export_specs_from_project(&project, &export_spec_fx_paths, 1281, 720)
             .expect_err("odd output width must fail");
         assert!(err.contains("width"), "{err}");
+    }
+
+    // --- temp lifecycle: TempExportDir (spec §5) -----------------------
+    //
+    // Every guard created here cleans up via Drop (also on unwind), so
+    // the real temp dir gains no lasting pollution from these tests.
+    // `finish` is exercised on the same-volume rename path; the
+    // cross-device copy fallback is covered by its error paths below
+    // (a second volume cannot be assumed in CI).
+
+    #[test]
+    fn temp_export_dir_create_unique_dirs_and_stage_paths() {
+        let first = TempExportDir::create("job-42").expect("create first temp export dir");
+        let second = TempExportDir::create("job-42").expect("create second temp export dir");
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().is_dir());
+        assert!(second.path().is_dir());
+        let temp_root = std::env::temp_dir();
+        assert_eq!(first.path().parent(), Some(temp_root.as_path()));
+        let name = first
+            .path()
+            .file_name()
+            .expect("temp dir name")
+            .to_string_lossy();
+        assert!(name.starts_with("openreel-export-job-42-"), "{name}");
+        assert!(
+            name.contains(&format!("-{}-", std::process::id())),
+            "{name}"
+        );
+
+        assert_eq!(first.wav_path(), first.path().join("mixdown.wav"));
+        assert_eq!(
+            first.loudnorm_wav_path(),
+            first.path().join("loudnorm.wav")
+        );
+        assert_eq!(first.video_path(), first.path().join("video.mp4"));
+        assert_eq!(
+            first.video_path_for_format(ExportFormat::Mkv),
+            first.path().join("video.mkv")
+        );
+        assert_eq!(
+            first.video_path_for_format(ExportFormat::Mp4),
+            first.video_path()
+        );
+        assert_eq!(
+            first.captions_ass_path(),
+            first.path().join("captions.ass")
+        );
+        // Literal `final.partial` inside the temp dir (spec §3/§5),
+        // independent of the eventual output path/extension.
+        assert_eq!(
+            first.partial_output_path(Path::new("delivered/movie.mkv")),
+            first.path().join("final.partial")
+        );
+        assert_eq!(
+            first.partial_output_path(Path::new("delivered/movie.mp4")),
+            first.path().join("final.partial")
+        );
+    }
+
+    #[test]
+    fn temp_export_dir_sanitize_label_strips_separators_and_dotdot() {
+        assert_eq!(sanitize_temp_label("job_42-x"), "job_42-x");
+        assert_eq!(sanitize_temp_label(""), "job");
+        assert_eq!(sanitize_temp_label(".."), "--");
+        assert_eq!(sanitize_temp_label("../../etc/passwd"), "------etc-passwd");
+        assert_eq!(sanitize_temp_label(r"a/b\c:d e"), "a-b-c-d-e");
+
+        let dir = TempExportDir::create("../../evil label").expect("create sanitized dir");
+        let temp_root = std::env::temp_dir();
+        assert_eq!(dir.path().parent(), Some(temp_root.as_path()));
+        assert!(dir.path().is_dir());
+        let name = dir
+            .path()
+            .file_name()
+            .expect("temp dir name")
+            .to_string_lossy();
+        assert!(name.starts_with("openreel-export-"), "{name}");
+        assert!(!name.contains(".."), "{name}");
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+    }
+
+    #[test]
+    fn temp_export_dir_drop_removes_tree() {
+        let dir = TempExportDir::create("drop-test").expect("create temp export dir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join("nested")).expect("nested dir");
+        std::fs::write(root.join("nested").join("scratch.wav"), b"scratch")
+            .expect("scratch file");
+        assert!(root.is_dir());
+        drop(dir);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn temp_export_dir_finish_moves_partial_over_existing_output() {
+        let dir = TempExportDir::create("finish-test").expect("create temp export dir");
+        let output = dir.path().join("delivered.mp4");
+        std::fs::write(&output, b"previous-good-export").expect("pre-existing output");
+        let partial = dir.partial_output_path(&output);
+        std::fs::write(&partial, b"finished-bytes").expect("partial file");
+
+        TempExportDir::finish(&partial, &output).expect("finish must promote the partial");
+
+        assert!(!partial.exists());
+        assert_eq!(
+            std::fs::read(&output).expect("read delivered output"),
+            b"finished-bytes".to_vec()
+        );
+        // `finish` promotes the file; it does not consume the guard dir.
+        assert!(dir.path().is_dir());
+    }
+
+    #[test]
+    fn temp_export_dir_finish_errors_are_stage_finish_named() {
+        let dir = TempExportDir::create("finish-err-test").expect("create temp export dir");
+        let output = dir.path().join("delivered.mp4");
+
+        // Missing partial: rename fails, copy fallback fails, and no
+        // output file is created.
+        let missing_partial = dir.partial_output_path(&output);
+        let err = TempExportDir::finish(&missing_partial, &output)
+            .expect_err("missing partial must fail");
+        assert!(err.starts_with("stage 'finish': rename"), "{err}");
+        assert!(err.contains("copy fallback failed"), "{err}");
+        assert!(
+            err.contains(&missing_partial.display().to_string()),
+            "{err}"
+        );
+        assert!(!output.exists());
+
+        // A pre-existing output is never deleted/touched by a failed
+        // finish (the copy fallback only removes a truncated file it
+        // created itself when the destination did not exist before).
+        std::fs::write(&output, b"previous-good-export").expect("pre-existing output");
+        let err = TempExportDir::finish(&missing_partial, &output)
+            .expect_err("missing partial must fail again");
+        assert!(err.contains("copy fallback failed"), "{err}");
+        assert_eq!(
+            std::fs::read(&output).expect("pre-existing output intact"),
+            b"previous-good-export".to_vec()
+        );
+
+        // Unreachable output (parent missing): both errors named, and
+        // the partial source survives intact for a retry / Drop cleanup.
+        let partial = dir.partial_output_path(&output);
+        std::fs::write(&partial, b"retryable").expect("partial file");
+        let unreachable = dir.path().join("missing-dir").join("delivered.mp4");
+        let err = TempExportDir::finish(&partial, &unreachable)
+            .expect_err("unreachable output must fail");
+        assert!(err.starts_with("stage 'finish': rename"), "{err}");
+        assert!(err.contains("copy fallback failed"), "{err}");
+        assert_eq!(
+            std::fs::read(&partial).expect("partial intact after failed finish"),
+            b"retryable".to_vec()
+        );
+
+        // Empty paths are rejected before any IO.
+        let err = TempExportDir::finish(Path::new(""), &output)
+            .expect_err("empty partial must fail");
+        assert!(
+            err.contains("stage 'finish':") && err.contains("partial path must not be empty"),
+            "{err}"
+        );
+        let err = TempExportDir::finish(&partial, Path::new(""))
+            .expect_err("empty output must fail");
+        assert!(
+            err.contains("stage 'finish':") && err.contains("output path must not be empty"),
+            "{err}"
+        );
+    }
+
+    // --- native orchestration: run_native_export_stages ---------------
+    // (EXPORT-RUNNER-INTEGRATION-SPEC §3/§5/§8 + LOUDNORM §2.3) ---------
+    //
+    // Error-path only, like the sibling stage tests above: no real
+    // ffmpeg is guaranteed in CI native tests, so every case fails
+    // deterministically at (or before) the first stage that needs the
+    // binary, pinning the stage order, the exactly-once
+    // `stage '…':` prefixes, and the skip rules. The happy path
+    // (real mixdown -> loudness -> concat -> mux -> finish) needs a
+    // real ffmpeg; in particular a loudness-stage failure cannot be
+    // reached end-to-end without a successful mixdown first (here a
+    // missing binary already fails at `'mixdown'`), so the loudness
+    // propagation itself is a bare `?` onto the already-prefixed
+    // stage error covered by its own tests above.
+
+    /// A path under the temp dir that does not exist, unique per
+    /// process so parallel test runs cannot collide with a real file.
+    fn native_stages_missing_ffmpeg_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openreel-t1500-missing-ffmpeg-{}",
+            std::process::id()
+        ))
+    }
+
+    fn native_stages_valid_mixdown_clip() -> crate::audio_mixdown::MixdownClip {
+        crate::audio_mixdown::MixdownClip::new(PathBuf::from("a.wav"), 0.0, 2.0, 0.0)
+    }
+
+    #[test]
+    fn run_native_export_stages_missing_ffmpeg_empty_mixdown_is_video_stage() {
+        // Empty mixdown skips stage 'mixdown' (and 'loudness'), so a
+        // missing binary first surfaces at the concat stage, whose
+        // exists-check runs before anything spawns.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-video").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("missing ffmpeg must be rejected at the video stage");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        assert!(!temp.wav_path().exists(), "mixdown stage must be skipped");
+        assert!(
+            !temp.video_path_for_format(ExportFormat::Mp4).exists(),
+            "no video intermediate may be produced"
+        );
+        assert!(!NativeExportStages::default().loudness_two_pass);
+    }
+
+    #[test]
+    fn run_native_export_stages_empty_specs_missing_ffmpeg_is_not_found_first() {
+        // `run_concat_stage` exists-checks BEFORE its builder, so with
+        // a missing binary the not-found error wins over the
+        // empty-specs builder error (both are stage 'video'-named).
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-empty-missing").expect("temp dir");
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &[],
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        assert!(!err.contains("clips must not be empty"), "{err}");
+
+        // With an existing (but unspawnable) ffmpeg path the
+        // exists-check passes and the concat builder's empty-specs
+        // error surfaces instead, wrapped, before any spawn.
+        let err = run_native_export_stages(
+            Path::new("."),
+            &[],
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("empty specs must be rejected by the concat builder");
+        assert!(err.contains("stage 'video'"), "{err}");
+        assert!(err.contains("clips must not be empty"), "{err}");
+        assert!(!err.contains("ffmpeg not found"), "{err}");
+        assert!(!err.contains("failed to spawn"), "{err}");
+    }
+
+    #[test]
+    fn run_native_export_stages_loudness_skipped_when_no_mixdown_wav() {
+        // `loudness_two_pass: true` with an empty mixdown: there is
+        // no WAV to measure, so the loudness stage never runs and
+        // the missing binary still surfaces at stage 'video'.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-loud-skip").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages {
+                loudness_two_pass: true,
+            },
+        )
+        .expect_err("missing ffmpeg must be rejected at the video stage");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        assert!(!err.contains("loudness"), "{err}");
+        assert!(!temp.wav_path().exists(), "no mixdown WAV may be produced");
+        assert!(
+            !temp.loudnorm_wav_path().exists(),
+            "loudness stage must be skipped"
+        );
+    }
+
+    #[test]
+    fn run_native_export_stages_empty_output_fails_before_any_stage() {
+        // Up-front pre-validation (spec §8): even with a non-empty
+        // mixdown and a missing ffmpeg (which would otherwise fail
+        // at stage 'mixdown' first), an empty output is rejected as
+        // stage 'finish' before any stage runs or spawns.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-empty-out").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let mixdown = [native_stages_valid_mixdown_clip()];
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &mixdown,
+            &settings(),
+            Path::new(""),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("empty output must be rejected before any stage runs");
+        assert_eq!(err, "stage 'finish': output path must not be empty");
+        assert!(!temp.wav_path().exists(), "mixdown stage must not run");
+        assert!(
+            !temp.video_path_for_format(ExportFormat::Mp4).exists(),
+            "video stage must not run"
+        );
+    }
+
+    #[test]
+    fn run_native_export_stages_mixdown_err_is_stage_prefixed_exactly_once() {
+        // The mixdown runner's errors arrive unprefixed upstream;
+        // the orchestrator wraps them with `stage 'mixdown': `
+        // exactly once (spec §8).
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-mixdown-err").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let mixdown = [native_stages_valid_mixdown_clip()];
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &mixdown,
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("missing ffmpeg must be rejected at the mixdown stage");
+        assert_eq!(
+            err,
+            format!("stage 'mixdown': ffmpeg not found: {}", ffmpeg.display())
+        );
+        assert_eq!(err.matches("stage 'mixdown':").count(), 1, "{err}");
+        assert!(
+            !temp.video_path_for_format(ExportFormat::Mp4).exists(),
+            "video stage must not run after a mixdown failure"
+        );
+
+        // Builder errors are wrapped the same way: an out-of-range
+        // pan is rejected by the mixdown builder (before its own
+        // exists-check) and surfaces under the one stage prefix.
+        let mut bad = native_stages_valid_mixdown_clip();
+        bad.pan = 2.0;
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &[bad],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("invalid mixdown clip must be rejected by the builder");
+        assert!(err.starts_with("stage 'mixdown':"), "{err}");
+        assert!(err.contains("pan must be within -1.0..=1.0"), "{err}");
+        assert_eq!(err.matches("stage 'mixdown':").count(), 1, "{err}");
+    }
+
+    // --- native export entry point: run_native_export ------------------
+    // (EXPORT-RUNNER-INTEGRATION-SPEC §3/§5/§8 + LOUDNORM §2.3) ---------
+    //
+    // Error-path only, like the stage tests above: no real ffmpeg is
+    // guaranteed in CI, so there is deliberately no success-path test.
+    // The valid fixture is the extractor suites' two-clip project
+    // (`export_spec_fx_base`: two contiguous video cuts plus an audio
+    // track clip, so the extracted mixdown is non-empty and stage
+    // 'mixdown' is the first stage that needs the binary). The temp
+    // dir this fn creates internally cannot be observed from here, so
+    // its cleanup is pinned by construction (the guard is held across
+    // the delegated `?`); these tests pin the stage prefixes and the
+    // extract-before-spawn ordering instead.
+
+    #[test]
+    fn run_native_export_missing_ffmpeg_valid_project_is_mixdown_stage() {
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let mut settings = settings();
+        settings.width = 1280;
+        settings.height = 720;
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1523-out-{}-mixdown.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+
+        let err = run_native_export(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            false,
+        )
+        .expect_err("missing ffmpeg must be rejected at the first stage needing it");
+        assert_eq!(
+            err,
+            format!("stage 'mixdown': ffmpeg not found: {}", ffmpeg.display())
+        );
+        assert_eq!(err.matches("stage 'mixdown':").count(), 1, "{err}");
+        assert!(!output.exists(), "a failed export must not create output");
+    }
+
+    #[test]
+    fn run_native_export_empty_project_is_extract_stage_before_spawn() {
+        // Even with a missing ffmpeg (which would otherwise fail at
+        // stage 'mixdown'), extraction runs first and its named error
+        // wins: no temp dir is created and nothing spawns.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"] = serde_json::json!([]);
+        let project = export_spec_fx_parse(value);
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1523-out-{}-empty.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+
+        let err = run_native_export(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings(),
+            &output,
+            false,
+        )
+        .expect_err("a project with no tracks must fail at extraction");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(err.contains("no eligible video clips"), "{err}");
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+        assert!(!err.contains("ffmpeg not found"), "{err}");
+        assert!(!err.contains("stage 'mixdown':"), "{err}");
+        assert!(!output.exists(), "a failed export must not create output");
+    }
+
+    #[test]
+    fn run_native_export_empty_output_is_finish_stage_before_spawn() {
+        // Extraction succeeds and the temp dir is created (and dropped
+        // on return), but the delegated orchestrator pre-validates the
+        // destination as stage 'finish' before the mixdown stage runs
+        // -- so with a missing ffmpeg the empty-output error, not
+        // 'mixdown', is what surfaces (spec §8).
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let project = export_spec_fx_parse(export_spec_fx_base());
+
+        let err = run_native_export(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings(),
+            Path::new(""),
+            false,
+        )
+        .expect_err("empty output must be rejected before any stage runs");
+        assert_eq!(err, "stage 'finish': output path must not be empty");
+        assert_eq!(err.matches("stage 'finish':").count(), 1, "{err}");
     }
 }

@@ -1792,28 +1792,50 @@ fn peaks_temp_wav_path() -> PathBuf {
 /// ffmpeg argv decoding `input` to the stereo 48 kHz 16-bit PCM WAV at
 /// `output`:
 ///
-/// `-protocol_whitelist file -i <input> -vn -ac 2 -ar 48000 -c:a
-/// pcm_s16le -f wav <output>`
+/// `-hide_banner -protocol_whitelist file -i <input> -vn -ac 2 -ar
+/// 48000 -c:a pcm_s16le -f wav <output>`
 ///
-/// This builder is deliberately local rather than an
-/// `editor_core::decode_args` one: that module's `build_decode_args`
-/// produces a one-frame *video* raw decode (`-an`, `-f rawvideo` to
-/// stdout), and its only audio-to-WAV builder,
-/// `build_whisper_wav_args`, forces mono 16 kHz
-/// (`-ac 1 -ar 16000`, the shape Whisper consumes) — there is no generic
-/// stereo audio decode builder there. This argv therefore mirrors
-/// `build_whisper_wav_args`'s local-file shape (the whitelist pair
-/// immediately before `-i`, narrowed to `file` so a crafted path cannot
-/// make ffmpeg fetch a network URL) with full-rate stereo pinned
-/// instead: `-vn` drops video, `-ac 2` keeps/widens to two channels,
-/// `-ar 48000` resamples to 48 kHz, and `-c:a pcm_s16le -f wav` emits
-/// the 16-bit PCM WAV [`peaks_from_audio_file`] reads back. `output`
-/// is the final argv element and there is no `-y`: the temp output path
-/// is unique per call (see `peaks_temp_wav_path`), and the spawn sets
-/// stdin to null, so ffmpeg can never block on an overwrite prompt.
-/// Pure argv construction: no spawn, paths passed as `OsString`s so
-/// non-UTF-8 paths survive verbatim.
+/// Delegates to `editor_core::decode_args::build_audio_wav_args` with
+/// `(channels, sample_rate) == (2, 48000)`: `-hide_banner` heads the
+/// argv, `-protocol_whitelist file` immediately precedes `-i` (narrowed
+/// to `file` so a crafted path cannot make ffmpeg fetch a network URL),
+/// `-vn` drops video, `-ac 2` keeps/widens to two channels, `-ar 48000`
+/// resamples to 48 kHz, and `-c:a pcm_s16le -f wav` emits the 16-bit
+/// PCM WAV [`peaks_from_audio_file`] reads back. `output` is the final
+/// argv element and there is no `-y`: the temp output path is unique
+/// per call (see `peaks_temp_wav_path`), and the spawn sets stdin to
+/// null, so ffmpeg can never block on an overwrite prompt. Pure argv
+/// construction: no spawn. Input/output are converted via
+/// `to_string_lossy` for the builder's `&str` parameters, then mapped
+/// to `OsString`s; the infallible return type is kept because the
+/// builder's `Err` arm is unreachable here (see the fallback below).
 pub fn build_peaks_decode_args(input: &Path, output: &Path) -> Vec<OsString> {
+    let input_str = input.to_string_lossy();
+    let output_str = output.to_string_lossy();
+    match editor_core::decode_args::build_audio_wav_args(
+        &input_str,
+        &output_str,
+        2,
+        48000,
+    ) {
+        Ok(args) => args.into_iter().map(OsString::from).collect(),
+        Err(_) => build_peaks_decode_args_fallback(input, output),
+    }
+}
+
+/// Fallback argv for [`build_peaks_decode_args`] if the delegated
+/// `editor_core::decode_args::build_audio_wav_args` call ever returned
+/// `Err`: the previous local 14-token form (no leading `-hide_banner`),
+/// with paths passed as `OsString`s verbatim.
+///
+/// Documented unreachable-but-safe: the builder only errs on
+/// `channels` outside `1..=8` or `sample_rate` outside
+/// `8000..=192000`, and `(2, 48000)` is const-valid, while the `&str`
+/// inputs (from `to_string_lossy`) cannot fail validation — so the
+/// `Err` arm of the delegating match can never be taken. It is kept so
+/// this fallback construction stays available without panicking if
+/// that invariant ever changes.
+fn build_peaks_decode_args_fallback(input: &Path, output: &Path) -> Vec<OsString> {
     vec![
         OsString::from("-protocol_whitelist"),
         OsString::from("file"),
@@ -3098,11 +3120,11 @@ mod tests {
 
     #[test]
     fn build_peaks_decode_args_exact_stereo_argv() {
-        // Local builder (no generic stereo builder in
-        // `editor_core::decode_args`): the whisper-WAV local-file shape
-        // with `-ac 2 -ar 48000` pinned instead of mono 16 kHz.
+        // Delegated to `editor_core::decode_args::build_audio_wav_args`
+        // at (2, 48000): `-hide_banner` heads the exact 15-token argv.
         let args = build_peaks_decode_args(Path::new("in.mov"), Path::new("peaks.wav"));
         let expected: Vec<OsString> = [
+            "-hide_banner",
             "-protocol_whitelist",
             "file",
             "-i",
