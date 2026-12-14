@@ -2393,6 +2393,38 @@ pub fn frames_match(a: &[u8], aw: u32, ah: u32, b: &[u8], bw: u32, bh: u32) -> b
     frame_fingerprint(a, aw, ah) == frame_fingerprint(b, bw, bh)
 }
 
+/// Fingerprint of `pane`'s retained program frame (T2046): exactly
+/// `Some(frame_fingerprint(rgba, width, height))` over
+/// [`PreviewPane::frame_rgba`] when a frame is retained, and `None`
+/// when none is (nothing applied yet, or the retain was cleared with
+/// the texture on source load/clear or a failed/oversized grab).
+/// The T2016 caveats apply unchanged — a non-cryptographic 64-bit
+/// fingerprint (equality is collision-accepting) and a full-frame
+/// O(n) hash per call, so fingerprint on frame-replacement events,
+/// not per repaint (see [`frame_fingerprint`]).
+pub fn retained_frame_fingerprint(pane: &PreviewPane) -> Option<u64> {
+    pane.frame_rgba()
+        .map(|(rgba, width, height)| frame_fingerprint(rgba, width, height))
+}
+
+/// Whether `pane`'s retained program frame has changed since the
+/// fingerprint `last_fingerprint` was stored (T2046): `true` exactly
+/// when a frame is retained ([`retained_frame_fingerprint`] is
+/// `Some(fp)`) and `fp != last_fingerprint`. As with
+/// [`frames_match`], `true` is conclusive (the retained frame
+/// differs) while `false` is collision-accepting.
+///
+/// With no frame retained this is deliberately `false` for every
+/// `last_fingerprint`: there is nothing new to apply downstream, so
+/// a caller guarding e.g. a LUT re-grade must not act. Callers that
+/// need to distinguish "no frame" from "unchanged frame" can check
+/// [`retained_frame_fingerprint`] (or [`PreviewPane::frame_rgba`])
+/// themselves. Full-frame O(n) hash per call with a frame retained
+/// (see [`frame_fingerprint`] for call-cadence guidance).
+pub fn preview_frame_changed_since(pane: &PreviewPane, last_fingerprint: u64) -> bool {
+    retained_frame_fingerprint(pane).map_or(false, |fp| fp != last_fingerprint)
+}
+
 impl PreviewPane {
     pub fn new() -> Self {
         Self::default()
@@ -6496,6 +6528,93 @@ mod tests {
             frame_fingerprint(&[], 0, 0),
             frame_fingerprint(&[], 0, 0),
             "0x0 empty is deterministic too"
+        );
+    }
+
+    // --- retained frame fingerprint (T2046) ----------------------------------
+
+    #[test]
+    fn retained_frame_fingerprint_none_then_some_after_uploaded_tiny_frame() {
+        // T1917 fixture: the applied-grab seam (`queue_frame_message_with_rgba`
+        // + `poll`) retains a tiny program frame for `frame_rgba()`.
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        assert_eq!(pane.frame_rgba(), None, "setup: nothing retained");
+        assert_eq!(
+            retained_frame_fingerprint(&pane),
+            None,
+            "no retained frame: no fingerprint"
+        );
+
+        let rgba_2x2: Vec<u8> = (0..16).collect();
+        queue_frame_message_with_rgba(&mut pane, 1, rgba_2x2.clone(), 2, 2);
+        pane.poll(&ctx);
+        assert_eq!(
+            pane.frame_rgba(),
+            Some((rgba_2x2.as_slice(), 2, 2)),
+            "setup: tiny frame uploaded and retained"
+        );
+        assert_eq!(
+            retained_frame_fingerprint(&pane),
+            Some(frame_fingerprint(&rgba_2x2, 2, 2)),
+            "retained fingerprint is frame_fingerprint over the retained frame"
+        );
+
+        // A later applied frame replaces the retain and its fingerprint.
+        let rgba_1x1 = vec![9u8, 8, 7, 255];
+        queue_frame_message_with_rgba(&mut pane, 2, rgba_1x1.clone(), 1, 1);
+        pane.poll(&ctx);
+        assert_eq!(
+            retained_frame_fingerprint(&pane),
+            Some(frame_fingerprint(&rgba_1x1, 1, 1)),
+            "replacement frame's fingerprint follows the new retain"
+        );
+    }
+
+    #[test]
+    fn preview_frame_changed_since_false_without_frame_and_tracks_retained_replacement() {
+        // T1974 seam: `set_program_frame_rgba` installs and retains a
+        // tiny program frame directly.
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+
+        // No retained frame: never "changed", whatever fingerprint was
+        // stored — there is nothing to apply.
+        assert_eq!(pane.frame_rgba(), None, "setup: nothing retained");
+        assert!(!preview_frame_changed_since(&pane, 0));
+        assert!(!preview_frame_changed_since(&pane, u64::MAX));
+
+        // T2016 base frame at 2x1, uploaded through the setter seam.
+        let base: Vec<u8> = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        assert!(pane.set_program_frame_rgba(&ctx, &base, 2, 1));
+        let base_fp = retained_frame_fingerprint(&pane).expect("setup: frame retained");
+        assert_eq!(base_fp, frame_fingerprint(&base, 2, 1));
+        assert!(
+            !preview_frame_changed_since(&pane, base_fp),
+            "unchanged since its own fingerprint"
+        );
+        assert!(
+            preview_frame_changed_since(&pane, frame_fingerprint(&[0u8; 8], 2, 1)),
+            "a different stored fingerprint reports a change"
+        );
+
+        // One changed byte at the same dims (T2016): the retained
+        // frame has changed since the base fingerprint, and not
+        // since its own new fingerprint.
+        let mut diff = base.clone();
+        diff[5] = 51;
+        assert!(pane.set_program_frame_rgba(&ctx, &diff, 2, 1));
+        assert_eq!(
+            retained_frame_fingerprint(&pane),
+            Some(frame_fingerprint(&diff, 2, 1))
+        );
+        assert!(
+            preview_frame_changed_since(&pane, base_fp),
+            "one-byte replacement changed the retained frame"
+        );
+        assert!(
+            !preview_frame_changed_since(&pane, frame_fingerprint(&diff, 2, 1)),
+            "unchanged since the replacement's own fingerprint"
         );
     }
 

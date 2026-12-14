@@ -2894,7 +2894,7 @@ fn split_ass_speaker_prefix(text: &str) -> (Option<String>, String) {
 ///   splitting into `n_fields - 1` fields plus the text remainder. A
 ///   `Dialogue:` line with fewer commas than the Format needs is an
 ///   `Err` naming its line.
-/// * Timestamps are `H:MM:SS.cc` (see [`parse_ass_timestamp`]); a
+/// * Timestamps are `H:MM:SS.cc` (see `parse_ass_timestamp`); a
 ///   malformed Start/End token is an `Err` naming the 1-based line
 ///   number in the file and the token.
 /// * `\N` in text becomes a newline; well-formed `{\...}` override

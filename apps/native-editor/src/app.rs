@@ -103,7 +103,7 @@
 //! [`egui::ViewportCommand::CancelClose`].
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -1338,6 +1338,62 @@ pub(crate) fn coach_action_advance(
     }
 }
 
+/// Max media-pool thumbnail grabs in flight at once (T2043): the
+/// spawn phase of `poll_thumbnails` tops up to this many worker
+/// threads, then drains their results on later frames.
+#[cfg_attr(target_os = "android", allow(dead_code))] // spawn skipped there
+const THUMB_MAX_INFLIGHT: usize = 4;
+
+/// One thumbnail worker result (T2043): raw RGBA from
+/// `preview::grab_frame_rgba_with` at 320x180, or a grab failure.
+/// The id is the pool item the pixels belong to; the drain in
+/// `poll_thumbnails` uploads `Ok` pixels and attaches them via
+/// `media_pool::MediaPool::attach_thumb`.
+#[derive(Debug)]
+pub enum ThumbResult {
+    Ok {
+        id: crate::media_pool::MediaId,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Err {
+        id: crate::media_pool::MediaId,
+    },
+}
+
+/// Whether `rgba` is exactly the pixel buffer for a
+/// `width`x`height` RGBA8 upload: both dimensions non-zero, the
+/// checked `width * height * 4` product does not overflow, and it
+/// equals `rgba.len()` exactly. Pure (the `ColorImage` ctor
+/// asserts the same length, so a mismatch must never reach it).
+pub(crate) fn thumb_upload_pixels_valid(width: u32, height: u32, rgba: &[u8]) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return false;
+    };
+    rgba.len() == expected
+}
+
+/// Source time (seconds) to grab a pool thumbnail at (T2043):
+/// `min(1.0, duration / 4)` for a finite positive probed duration
+/// (a quarter in, capped early so slow first frames / intros are
+/// skipped), else `0.0`. The `None`/invalid fallback grabs the
+/// first frame, trading the risk of a black/slow first frame for
+/// a usable thumbnail when no duration is known yet. Pure.
+#[cfg_attr(target_os = "android", allow(dead_code))] // spawn skipped there
+pub(crate) fn thumb_grab_time_sec(duration_sec: Option<f64>) -> f64 {
+    match duration_sec {
+        Some(d) if d.is_finite() && d > 0.0 => (d / 4.0).min(1.0),
+        _ => 0.0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -1497,6 +1553,16 @@ pub struct NativeEditorApp {
     /// keeps it and schedules a repaint. `None` in [`Self::blank`]
     /// (headless tests and the preview spike spawn no loader).
     font_rx: Option<std::sync::mpsc::Receiver<Option<(PathBuf, Vec<u8>)>>>,
+    /// Media-pool thumbnail pump (T2043): lazily created channel
+    /// pair (`ensure_thumb_channel`; both `None` in `blank` until
+    /// the first `poll_thumbnails`), ids with a grab worker in
+    /// flight, and ids whose grab/upload failed (latched until a
+    /// project rebuild, so a broken file is not re-grabbed every
+    /// frame).
+    thumb_tx: Option<std::sync::mpsc::Sender<ThumbResult>>,
+    thumb_rx: Option<std::sync::mpsc::Receiver<ThumbResult>>,
+    thumb_inflight: HashSet<crate::media_pool::MediaId>,
+    thumb_failed: HashSet<crate::media_pool::MediaId>,
     /// Preview-audio sink (T1435 P0): lazy cpal handle slaved to the
     /// canonical transport by `sync_preview_audio`. `Default` spawns
     /// nothing (no device probe at startup); the engine starts on
@@ -1784,6 +1850,10 @@ impl NativeEditorApp {
             waveform_rx: None,
             waveform_for: None,
             font_rx: None,
+            thumb_tx: None,
+            thumb_rx: None,
+            thumb_inflight: HashSet::new(),
+            thumb_failed: HashSet::new(),
             audio_preview: crate::audio_preview::AudioPreviewHandle::default(),
             audio_snapshot: None,
             audio_source_key: None,
@@ -6954,6 +7024,173 @@ impl NativeEditorApp {
         }
     }
 
+    /// Create the thumbnail result channel pair if absent
+    /// (T2043): both ends are stored together so workers can be
+    /// spawned from clones of `thumb_tx` while `poll_thumbnails`
+    /// drains `thumb_rx`. Called at the top of every poll; a no-op
+    /// once the pair exists (recreated only if a disconnected
+    /// drain cleared both ends).
+    fn ensure_thumb_channel(&mut self) {
+        if self.thumb_tx.is_none() || self.thumb_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.thumb_tx = Some(tx);
+            self.thumb_rx = Some(rx);
+        }
+    }
+
+    /// Media-pool thumbnail pump (T2043), called from `update()`
+    /// beside `poll_font`/`poll_waveform`/`poll_transcribe`:
+    /// (1) drain every pending worker result -- `Ok` pixels that
+    /// pass `thumb_upload_pixels_valid` upload via
+    /// `ctx.load_texture` and attach via
+    /// `media_pool::MediaPool::attach_thumb` (a `false` return
+    /// means the item vanished/staled while the worker ran: the
+    /// thumbnail is dropped silently); invalid pixels and `Err`
+    /// latch the id in `thumb_failed`. Every result clears its id
+    /// from `thumb_inflight`. (2) top up worker spawns to
+    /// `THUMB_MAX_INFLIGHT` for visible thumb-less items that are
+    /// neither in flight nor failed, inserting the id into
+    /// `thumb_inflight` before spawning. The worker runs
+    /// `preview::grab_frame_rgba_with` (320x180) on a detached
+    /// thread; it has no pool access, so the pool generation
+    /// token captured at spawn cannot be re-checked before send
+    /// -- the drain-side `attach_thumb` false case above is the
+    /// stale guard. On Android the spawn section is skipped
+    /// entirely (no ffmpeg grab there yet), leaving the drain a
+    /// no-op.
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        self.ensure_thumb_channel();
+        // (1) Drain. Take the receiver out so result handling can
+        // mutate `self` (the `poll_waveform` take-out pattern,
+        // looped until `Empty`); restore it unless disconnected.
+        if let Some(rx) = self.thumb_rx.take() {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(ThumbResult::Ok {
+                        id,
+                        rgba,
+                        width,
+                        height,
+                    }) => {
+                        self.thumb_inflight.remove(&id);
+                        if thumb_upload_pixels_valid(width, height, &rgba) {
+                            let handle = ctx.load_texture(
+                                format!("pool-thumb-{id}"),
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [width as usize, height as usize],
+                                    &rgba,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            // `false` = stale id (pool switched or
+                            // item removed mid-grab): drop silently.
+                            let _ = self.media_pool.attach_thumb(&id, handle);
+                        } else {
+                            self.thumb_failed.insert(id);
+                        }
+                    }
+                    Ok(ThumbResult::Err { id }) => {
+                        self.thumb_inflight.remove(&id);
+                        self.thumb_failed.insert(id);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                // No senders remain: drop the dead pair so the
+                // next poll's `ensure_thumb_channel` recreates it.
+                self.thumb_tx = None;
+            } else {
+                self.thumb_rx = Some(rx);
+            }
+        }
+        // (2) Spawn up to the cap. Skipped wholesale on Android:
+        // there is no ffmpeg frame grab there yet, so pool items
+        // simply stay thumb-less (the panel's placeholder paints).
+        #[cfg(not(target_os = "android"))]
+        {
+            if self.thumb_inflight.len() < THUMB_MAX_INFLIGHT {
+                if let Some(tx) = self.thumb_tx.clone() {
+                    let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                    // Owned snapshot: `visible_items` borrows the
+                    // pool, and the loop below mutates `self`.
+                    let candidates: Vec<(crate::media_pool::MediaId, PathBuf, f64)> = self
+                        .media_pool
+                        .visible_items()
+                        .into_iter()
+                        .filter(|item| {
+                            item.thumb.is_none()
+                                && !self.thumb_inflight.contains(&item.id)
+                                && !self.thumb_failed.contains(&item.id)
+                        })
+                        .map(|item| {
+                            (
+                                item.id,
+                                item.path.clone(),
+                                thumb_grab_time_sec(item.duration_sec),
+                            )
+                        })
+                        .collect();
+                    for (id, path, grab_time_sec) in candidates {
+                        if self.thumb_inflight.len() >= THUMB_MAX_INFLIGHT {
+                            break;
+                        }
+                        // Capture the pool generation at spawn. The
+                        // worker has no pool access to re-check it
+                        // before sending; the drain-side
+                        // `attach_thumb` stale guard covers the
+                        // race (see fn doc).
+                        let _generation_at_spawn = self.media_pool.generation_token();
+                        self.thumb_inflight.insert(id);
+                        let worker_tx = tx.clone();
+                        let worker_ffmpeg = ffmpeg.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("pool-thumb".to_string())
+                            .spawn(move || {
+                                let _ = _generation_at_spawn;
+                                let result = crate::preview::grab_frame_rgba_with(
+                                    &worker_ffmpeg,
+                                    &path,
+                                    grab_time_sec,
+                                    320,
+                                    180,
+                                );
+                                let result = match result {
+                                    Ok(rgba) => ThumbResult::Ok {
+                                        id,
+                                        rgba,
+                                        width: 320,
+                                        height: 180,
+                                    },
+                                    Err(_) => ThumbResult::Err { id },
+                                };
+                                let _ = worker_tx.send(result);
+                            });
+                        if spawned.is_err() {
+                            // Thread never started: unlatch
+                            // in-flight and latch failed so the
+                            // next frame does not spin respawning
+                            // for this id.
+                            self.thumb_inflight.remove(&id);
+                            self.thumb_failed.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.thumb_inflight.is_empty() {
+            // A result lands soon; wake to drain it promptly
+            // (`poll_waveform` precedent) instead of waiting for
+            // the next interaction-driven frame.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// OS file drag-and-drop (T618): egui 0.29 reports native drops as
     /// `RawInput::dropped_files` (there is no `Event::CopyFiles` /
     /// `Event::DroppedFiles` variant in 0.29), so poll them at the top
@@ -8272,6 +8509,9 @@ impl eframe::App for NativeEditorApp {
         // `transcript_window`) so they land while that window is
         // closed; the worker itself starts after the panel render.
         self.poll_transcribe(ctx);
+        // T2043: thumbnail drain+spawn polls here too, so pool
+        // thumbnails land regardless of which panels are open.
+        self.poll_thumbnails(ctx);
         // T1263: collab/share polls live here (not inside their window
         // fns) so updates land while those windows are closed.
         self.poll_collab(ctx);

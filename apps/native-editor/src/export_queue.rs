@@ -828,6 +828,71 @@ pub fn job_by_id_mut(queue: &mut ExportQueue, id: ExportJobId) -> Option<&mut Ex
     queue.jobs.iter_mut().find(|job| job.id == id)
 }
 
+/// One-row display summary of one [`ExportJob`] (see [`jobs_snapshot`]):
+/// the job's id and label verbatim, its [`JobState`] rendered by
+/// [`job_state_label`], and its retry count ([`ExportJob::attempts`]).
+/// Owned strings, so a panel can hold a snapshot after the queue moves
+/// on; the job's `settings` and `warning` are deliberately not carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportJobSummary {
+    /// Queue-allocated identity of the summarized job (see [`ExportJobId`]).
+    pub id: ExportJobId,
+    /// The job's display label, verbatim (see [`ExportJob::label`]).
+    pub label: String,
+    /// [`job_state_label`] of the job's state at snapshot time.
+    pub state_label: String,
+    /// How many times the job was successfully re-queued after a
+    /// failure (see [`ExportJob::attempts`]).
+    pub attempts: u32,
+}
+
+/// Display label for one [`JobState`], exactly:
+///
+/// - [`JobState::Queued`] -> `"Queued"`;
+/// - [`JobState::Running`] -> `"Running {pct:.0}%"`, where
+///   `pct = clamp_progress01(progress01) * 100.0` -- so `0.0` reads
+///   `"Running 0%"`, `0.5` reads `"Running 50%"` and `1.0` reads
+///   `"Running 100%"` (the `{:.0}` formatting rounds to the nearest
+///   whole percent), and the [`clamp_progress01`] clamp documented
+///   on [`JobState::Running`] is re-applied here, so a hand-built
+///   out-of-range `progress01` reads as `0%`/`100%` and a non-finite
+///   one as `0%`;
+/// - [`JobState::Done`] -> `"Done"` (the output `path` is not shown);
+/// - [`JobState::Failed`] -> `"Failed"` (the `error` text is not shown);
+/// - [`JobState::Cancelled`] -> `"Cancelled"`.
+pub fn job_state_label(state: &JobState) -> String {
+    match state {
+        JobState::Queued => "Queued".to_string(),
+        JobState::Running { progress01 } => {
+            format!("Running {:.0}%", clamp_progress01(*progress01) * 100.0)
+        }
+        JobState::Done { .. } => "Done".to_string(),
+        JobState::Failed { .. } => "Failed".to_string(),
+        JobState::Cancelled => "Cancelled".to_string(),
+    }
+}
+
+/// Snapshot of every job in `queue`, in queue order (T2044): one
+/// [`ExportJobSummary`] per job in `queue.jobs`, carrying its `id`,
+/// verbatim `label`, [`job_state_label`] of its current state, and
+/// `attempts`. An empty queue yields an empty vec.
+///
+/// Pure snapshot query: `queue` is only read (labels are cloned into
+/// the summaries), so later queue mutations do not affect the returned
+/// vec, and holding summaries grants no access back into the queue.
+pub fn jobs_snapshot(queue: &ExportQueue) -> Vec<ExportJobSummary> {
+    queue
+        .jobs
+        .iter()
+        .map(|job| ExportJobSummary {
+            id: job.id,
+            label: job.label.clone(),
+            state_label: job_state_label(&job.state),
+            attempts: job.attempts,
+        })
+        .collect()
+}
+
 /// Terminal outcome of one claimed job, handed to
 /// [`finish_job_and_claim_next`] (T1993). It mirrors the three terminal
 /// [`JobState`] variants and is translated onto the existing per-job
@@ -7621,5 +7686,116 @@ mod tests {
         let done_job = job_by_id_mut(&mut queue, done).expect("done job mutably by id");
         done_job.label = "c (archived)".to_string();
         assert_eq!(job_by_id(&queue, done).unwrap().label, "c (archived)");
+    }
+
+    #[test]
+    fn job_state_label_is_exact_for_every_state_and_running_percent_rounds_and_clamps() {
+        // T2044: one exact label per variant; Done/Failed payloads are
+        // not shown.
+        assert_eq!(job_state_label(&JobState::Queued), "Queued");
+        assert_eq!(
+            job_state_label(&JobState::Done {
+                path: PathBuf::from("c.mp4")
+            }),
+            "Done"
+        );
+        assert_eq!(
+            job_state_label(&JobState::Failed {
+                error: "boom".to_string()
+            }),
+            "Failed"
+        );
+        assert_eq!(job_state_label(&JobState::Cancelled), "Cancelled");
+
+        // Running: `{pct:.0}%` of the clamped fraction as a percent.
+        for (progress01, expected) in [
+            (0.0_f32, "Running 0%"),
+            (0.25, "Running 25%"),
+            (0.5, "Running 50%"),
+            (0.333, "Running 33%"),
+            (0.666, "Running 67%"),
+            (1.0, "Running 100%"),
+            // Hand-built out-of-range / non-finite fractions clamp via
+            // `clamp_progress01`, like `set_progress`.
+            (1.5, "Running 100%"),
+            (-0.25, "Running 0%"),
+            (f32::NAN, "Running 0%"),
+        ] {
+            assert_eq!(
+                job_state_label(&JobState::Running { progress01 }),
+                expected,
+                "progress01 {progress01}"
+            );
+        }
+    }
+
+    #[test]
+    fn jobs_snapshot_lists_mixed_states_in_queue_order_and_is_pure() {
+        // T2044: an empty queue snapshots to an empty vec.
+        assert_eq!(jobs_snapshot(&ExportQueue::new()), Vec::<ExportJobSummary>::new());
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let done = queue.enqueue(settings("c.mp4"), "c");
+        let failed = queue.enqueue(settings("d.mp4"), "d");
+        let cancelled = queue.enqueue(settings("e.mp4"), "e");
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+        queue.jobs[1].attempts = 1;
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("c.mp4"),
+        };
+        queue.jobs[3].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        queue.jobs[3].attempts = 2;
+        queue.jobs[4].state = JobState::Cancelled;
+
+        let before = queue.clone();
+        let snapshot = jobs_snapshot(&queue);
+        assert_eq!(queue, before, "snapshotting never mutates the queue");
+
+        // Queue order, with id/label/attempts verbatim and the exact
+        // per-state labels from `job_state_label`.
+        assert_eq!(
+            snapshot,
+            vec![
+                ExportJobSummary {
+                    id: queued,
+                    label: "a".to_string(),
+                    state_label: "Queued".to_string(),
+                    attempts: 0,
+                },
+                ExportJobSummary {
+                    id: running,
+                    label: "b".to_string(),
+                    state_label: "Running 50%".to_string(),
+                    attempts: 1,
+                },
+                ExportJobSummary {
+                    id: done,
+                    label: "c".to_string(),
+                    state_label: "Done".to_string(),
+                    attempts: 0,
+                },
+                ExportJobSummary {
+                    id: failed,
+                    label: "d".to_string(),
+                    state_label: "Failed".to_string(),
+                    attempts: 2,
+                },
+                ExportJobSummary {
+                    id: cancelled,
+                    label: "e".to_string(),
+                    state_label: "Cancelled".to_string(),
+                    attempts: 0,
+                },
+            ]
+        );
+
+        // Snapshots are owned: mutating the queue afterwards does not
+        // reach back into an earlier snapshot.
+        queue.jobs[0].label = "a (renamed)".to_string();
+        assert_eq!(snapshot[0].label, "a");
     }
 }

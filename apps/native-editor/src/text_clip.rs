@@ -5203,7 +5203,7 @@ mod tests {
                 {"text": " World", "style": {}},
                 {"text": "!", "style": {"color": "#ff0000"}},
             ]),
-            "web TextRun[] shape: [{text, style}] with camelCase style keys"
+            "web TextRun[] shape (text+style keys, camelCase)"
         );
         // Round-trip: parsing the model value reproduces the runs.
         assert_eq!(runs_from_model_value(&value), runs);

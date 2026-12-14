@@ -4882,7 +4882,8 @@ mod tests {
         // `queue_select_clip`); read tools are excluded.
         assert_eq!(MUTATING_MCP_TOOLS, &["seek", "select_clip"]);
 
-        let default_names: Vec<&str> = default_tools()
+        let tools = default_tools();
+        let default_names: Vec<&str> = tools
             .iter()
             .map(|tool| tool.name.as_str())
             .collect();

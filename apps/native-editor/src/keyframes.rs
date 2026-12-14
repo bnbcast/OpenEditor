@@ -5098,7 +5098,7 @@ mod tests {
         let within = vec![kf("within-first", 5.0), kf("exact-second", 5.0 + 5e-10)];
         assert_eq!(
             id_at(&within, 5.0 + 5e-10),
-            Some("within-first"),
+            Some("within-first".to_string()),
             "first within-epsilon match wins, not closest"
         );
 
@@ -5125,7 +5125,7 @@ mod tests {
         let zero = vec![kf("zero", 0.0)];
         assert_eq!(
             id_at(&zero, KEYFRAME_TIME_EPSILON_SEC),
-            Some("zero"),
+            Some("zero".to_string()),
             "diff == epsilon matches (inclusive)"
         );
         assert_eq!(id_at(&zero, 9e-10), Some("zero".to_string()), "diff < epsilon matches");

@@ -6347,12 +6347,12 @@ mod tests {
         let mut session = CollabSession::websocket_stub();
 
         // Empty session (and a session listing only self): no peers.
-        assert_eq!(session.peer_names(), vec![]);
+        assert_eq!(session.peer_names(), Vec::<String>::new());
         assert_eq!(session.participant_count(), 0);
         session
             .state
             .add_participant(Participant::with_default_color("Grace Hopper", true));
-        assert_eq!(session.peer_names(), vec![], "only self is not a peer");
+        assert_eq!(session.peer_names(), Vec::<String>::new(), "only self is not a peer");
         assert_eq!(session.participant_count(), 0);
 
         // Peers out of alphabetical order, mirroring the T1987
@@ -6406,7 +6406,7 @@ mod tests {
 
         // Disconnect drops remote roster entries (keeping self).
         session.disconnect();
-        assert_eq!(session.peer_names(), vec![]);
+        assert_eq!(session.peer_names(), Vec::<String>::new());
         assert_eq!(session.participant_count(), 0);
 
         // With no self participant seeded, every roster entry is a
