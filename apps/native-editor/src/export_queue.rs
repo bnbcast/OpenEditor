@@ -58,12 +58,14 @@
 //!   `crate::export::check_output_file` passes.
 //! - [`run_next_in_background_native`] + [`NativeExportPlan`]: the
 //!   native-direct (cuts-only timeline) runner
-//!   (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3): steps the
+//!   (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3): steps the observed
 //!   `crate::export` stage runners (mixdown, optional loudness, video,
-//!   mux, finish) for one extracted plan under one temp dir, maps stage
-//!   endpoints onto `Running{progress01}` with the spec weights
-//!   ([`stage_progress01`]), polls the runner cancel flag between
-//!   stages, and records loudness fallbacks as the job `warning`.
+//!   mux, finish) for one extracted plan under one temp dir, maps
+//!   observer-reported stage-local fractions (plus stage-endpoint
+//!   floors) onto `Running{progress01}` with the spec weights
+//!   ([`stage_progress01`]), shares the runner cancel flag with every
+//!   stage observer, and records loudness fallbacks as the job
+//!   `warning`.
 //!
 //! A queue job carries [`ExportSettings`] only -- no frame source -- so
 //! the real runner needs the caller's frame provider, supplied at start
@@ -99,7 +101,7 @@
 use crate::export::{
     assembled_command, build_ffmpeg_args, check_output_file, expected_rgba_frame_bytes,
     ffmpeg_program, parse_ffmpeg_progress_line, validate_rgba_frame_len, ExportFormat,
-    ExportProgress, ExportSettings, VideoInputSpec,
+    ExportProgress, ExportSettings, StageObserver, VideoInputSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -2214,23 +2216,31 @@ impl ExportRunner {
     /// video intermediate and its `audio_bitrate_kbps` feeds the mux.
     ///
     /// The `crate::export::run_native_export_stages` orchestrator runs
-    /// the same §3 sequence, but its stage runners are blocking
-    /// `Command::output` spawns with no progress callback and no
-    /// cancel token -- its docs assign progress, cancellation and the
+    /// the same §3 sequence through the plain (blocking) stage
+    /// runners, but its docs assign progress, cancellation and the
     /// loudness-fallback warning slot to the queue integrator wrapping
     /// it. This method is that integrator at stage granularity: it
-    /// calls the same public stage runners one at a time so it can
-    /// (a) report each stage endpoint through `on_progress` mapped by
-    /// [`stage_progress01`] (spec §6 weights, renormalised over the
-    /// stages that run; endpoints only, because the blocking stage
-    /// runners expose no intra-stage fraction -- the LOUDNORM-RUNNER
-    /// §6.4 endpoints-only precedent), monotonically non-decreasing;
+    /// calls the observed stage runners (`run_mixdown_stage_observed`,
+    /// `run_loudnorm_two_pass_stage_observed`,
+    /// `run_concat_stage_observed`, `run_final_mux_stage_observed`)
+    /// one at a time, each with a [`StageObserver`] built per stage
+    /// (see `native_stage_observer`) sharing this runner's own cancel
+    /// flag ([`ExportRunner::cancel_flag`] -- the same `Arc` that
+    /// [`ExportRunner::is_cancelled`] reads and [`cancel_export`] sets),
+    /// so it can
+    /// (a) forward observer-reported stage-local fractions through
+    /// `on_progress` mapped by [`stage_progress01`] (spec §6 weights,
+    /// renormalised over the stages that run), monotonically
+    /// non-decreasing, with the stage-start `0.0` / stage-end `1.0`
+    /// endpoint writes kept as floors (the observed spawns may never
+    /// sample exactly `0.0`/`1.0`; loudness reports its internal
+    /// `0.0`/`0.5`/`1.0` through the same mapping);
     /// (b) poll the cancel flag before every stage, after the
-    /// loudness pass, and before `'finish'` (spec §7 in the form the
-    /// blocking stage runners allow: a cancel landing mid-stage takes
-    /// effect when that stage returns, never starting the next one --
-    /// the ≤50 ms child-kill of the legacy pipe runner is not
-    /// available here, as `crate::export`'s stage docs note); and
+    /// loudness pass, and before `'finish'` -- and, for the spawned
+    /// stages, cancellation also lands mid-stage: the observed
+    /// runners check the shared flag at every ≤50 ms poll and kill +
+    /// reap the child (spec §7); loudness, whose editor-core passes
+    /// are blocking, only honours cancel between its passes; and
     /// (c) degrade a failed loudness stage to the unnormalized
     /// mixdown with the stage-named fallback notice in the runner
     /// warning slot (see [`ExportRunner::take_warning`]), which
@@ -2247,11 +2257,20 @@ impl ExportRunner {
     /// `config.total_frames`, `config.duration_sec`, effects,
     /// burn-in) are ignored here: `total_frames == 0` is the expected
     /// native config and must not trip the legacy pipe gate (spec §6).
-    /// Errors are stage-named exactly once (spec §8; the mixdown
-    /// runner's bare errors are wrapped unless already prefixed);
-    /// cancel is the bare [`EXPORT_CANCELLED_ERROR`]. Blocking: call
-    /// on a worker thread. `on_progress` runs on the calling thread
-    /// and must not panic.
+    /// `plan.duration_sec` is the progress denominator for the
+    /// observed video/mux stages (the mixdown observer derives its
+    /// own from its clips). Errors are stage-named exactly once
+    /// (spec §8; every observed runner prefixes its own errors,
+    /// mixdown included); cancel is the bare
+    /// [`EXPORT_CANCELLED_ERROR`] -- verified string-equal to the
+    /// observed runners' `crate::export::STAGE_CANCELLED_ERROR`, and
+    /// mapped onto this layer's constant in `stage_error_or_cancelled`
+    /// regardless. Blocking: call on a worker thread. `on_progress`
+    /// runs on the calling thread (from the observed spawns' poll
+    /// loops and the endpoint floors) and must not panic. The
+    /// `'static` bound is the [`StageObserver`] progress shape
+    /// (`Arc<dyn Fn(f32) + Send + Sync>`): the sink is shared behind
+    /// an `Arc<Mutex<_>>` so each per-stage observer can own it.
     pub fn run_native<P>(
         &self,
         settings: &ExportSettings,
@@ -2259,20 +2278,19 @@ impl ExportRunner {
         on_progress: P,
     ) -> Result<PathBuf, String>
     where
-        P: FnMut(f32) + Send,
+        P: FnMut(f32) + Send + 'static,
     {
-        let mut on_progress = on_progress;
-        self.execute_native(settings, plan, &mut on_progress)
+        self.execute_native(settings, plan, on_progress)
     }
 
     fn execute_native<P>(
         &self,
         settings: &ExportSettings,
         plan: &NativeExportPlan,
-        on_progress: &mut P,
+        on_progress: P,
     ) -> Result<PathBuf, String>
     where
-        P: FnMut(f32),
+        P: FnMut(f32) + Send + 'static,
     {
         // Reused-runner slot discipline, as in `execute`: clear on entry.
         self.set_runner_warning(None);
@@ -2304,79 +2322,84 @@ impl ExportRunner {
             .iter()
             .position(|stage| *stage == NativeExportStage::Mux)
             .expect("mux stage always runs (plan::stages_run)");
-        let mut last_progress = 0.0_f32;
+        // Shared progress sink: every per-stage observer and every
+        // endpoint floor below forwards through this one monotonic
+        // guard into `on_progress` (which, on the background path,
+        // locks the queue and `set_progress`es the job). Each observer
+        // is built fresh for its stage (`native_stage_observer`) but
+        // shares this sink and this runner's cancel `Arc`.
+        let progress_sink = Arc::new(Mutex::new(NativeProgressSink {
+            last: 0.0_f32,
+            on_progress,
+        }));
 
         // Stage 'mixdown' -- skipped entirely when the plan carries
-        // no audio clips (spec §3). Its runner's errors arrive
-        // unprefixed upstream, so wrap exactly once (the same guard
-        // `run_native_export_stages` applies).
+        // no audio clips (spec §3). The observed runner names every
+        // error `stage 'mixdown': ` itself (missing-ffmpeg included),
+        // so no wrapping is applied here any more; only its bare
+        // cancel string is mapped onto `EXPORT_CANCELLED_ERROR`.
         let mut mixdown_produced = false;
         if !plan.audio_clips.is_empty() {
             if self.is_cancelled() {
                 return Err(EXPORT_CANCELLED_ERROR.to_string());
             }
-            if let Some(index) = mixdown_index {
-                forward_native_progress(
-                    &mut last_progress,
-                    &stages_run,
-                    index,
-                    0.0,
-                    &mut *on_progress,
-                );
-            }
-            crate::audio_mixdown::run_mixdown_stage(
+            let index = mixdown_index
+                .expect("mixdown stage runs when audio clips are present (plan::stages_run)");
+            forward_sink_progress(&progress_sink, &stages_run, index, 0.0);
+            let observer = native_stage_observer(
+                self.cancel_flag(),
+                &stages_run,
+                index,
+                Arc::clone(&progress_sink),
+            );
+            crate::audio_mixdown::run_mixdown_stage_observed(
                 &ffmpeg,
                 &plan.audio_clips,
                 &temp.wav_path(),
+                &observer,
             )
-            .map_err(|error| {
-                if error.starts_with("stage 'mixdown':") {
-                    error
-                } else {
-                    format!("stage 'mixdown': {error}")
-                }
-            })?;
+            .map_err(stage_error_or_cancelled)?;
             mixdown_produced = true;
-            if let Some(index) = mixdown_index {
-                forward_native_progress(
-                    &mut last_progress,
-                    &stages_run,
-                    index,
-                    1.0,
-                    &mut *on_progress,
-                );
-            }
+            forward_sink_progress(&progress_sink, &stages_run, index, 1.0);
         }
 
         // Stage 'loudness' -- measured two-pass over the mixdown WAV
         // when requested; failure degrades to the unnormalized
         // mixdown plus the warning slot (spec §8.1 fallback matrix as
         // reachable on the native path; see `run_native` docs),
-        // never to a failed job by itself.
+        // never to a failed job by itself. The observed runner
+        // reports its internal 0.0/0.5/1.0 through the observer, which
+        // maps them through this stage's §6 slice like any other
+        // stage-local fraction.
         let mut loudnorm_produced = false;
         if self.loudnorm && mixdown_produced {
             if self.is_cancelled() {
                 return Err(EXPORT_CANCELLED_ERROR.to_string());
             }
-            if let Some(index) = loudness_index {
-                forward_native_progress(
-                    &mut last_progress,
-                    &stages_run,
-                    index,
-                    0.0,
-                    &mut *on_progress,
-                );
-            }
-            match crate::export::run_loudnorm_two_pass_stage(
+            let index = loudness_index
+                .expect("loudness stage runs when loudnorm is on and a WAV was produced");
+            forward_sink_progress(&progress_sink, &stages_run, index, 0.0);
+            let observer = native_stage_observer(
+                self.cancel_flag(),
+                &stages_run,
+                index,
+                Arc::clone(&progress_sink),
+            );
+            match crate::export::run_loudnorm_two_pass_stage_observed(
                 &ffmpeg,
                 &temp.wav_path(),
                 &temp.loudnorm_wav_path(),
+                &observer,
             ) {
                 Ok(()) => loudnorm_produced = true,
                 Err(error) => {
-                    // Cancel during the blocking pass: no fallback
-                    // encode starts (LOUDNORM spec §8.1 cancel row).
-                    if self.is_cancelled() {
+                    // Cancel between (or after) the blocking passes:
+                    // no fallback encode starts (LOUDNORM spec §8.1
+                    // cancel row). The bare cancel string and the
+                    // shared flag currently agree; check both so a
+                    // future divergence still lands on Cancelled,
+                    // never on the fallback warning.
+                    if error == crate::export::STAGE_CANCELLED_ERROR || self.is_cancelled() {
                         return Err(EXPORT_CANCELLED_ERROR.to_string());
                     }
                     self.set_runner_warning(Some(native_loudness_fallback_warning(
@@ -2387,15 +2410,7 @@ impl ExportRunner {
             if self.is_cancelled() {
                 return Err(EXPORT_CANCELLED_ERROR.to_string());
             }
-            if let Some(index) = loudness_index {
-                forward_native_progress(
-                    &mut last_progress,
-                    &stages_run,
-                    index,
-                    1.0,
-                    &mut *on_progress,
-                );
-            }
+            forward_sink_progress(&progress_sink, &stages_run, index, 1.0);
         } else if self.loudnorm {
             // Requested but nothing to measure: no mixdown WAV exists
             // (the only way to reach here without one -- a failed
@@ -2407,35 +2422,30 @@ impl ExportRunner {
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
-        forward_native_progress(
-            &mut last_progress,
-            &stages_run,
-            video_index,
-            0.0,
-            &mut *on_progress,
-        );
+        forward_sink_progress(&progress_sink, &stages_run, video_index, 0.0);
         let video_path = temp.video_path_for_format(settings.format);
-        crate::export::run_concat_stage(&ffmpeg, &plan.video_clips, &video_path)?;
-        forward_native_progress(
-            &mut last_progress,
+        let observer = native_stage_observer(
+            self.cancel_flag(),
             &stages_run,
             video_index,
-            1.0,
-            &mut *on_progress,
+            Arc::clone(&progress_sink),
         );
+        crate::export::run_concat_stage_observed(
+            &ffmpeg,
+            &plan.video_clips,
+            &video_path,
+            &observer,
+            plan.duration_sec,
+        )
+        .map_err(stage_error_or_cancelled)?;
+        forward_sink_progress(&progress_sink, &stages_run, video_index, 1.0);
 
         // Stage 'mux' -- loudness WAV if the two-pass ran, else the
         // raw mixdown WAV if produced, else video-only.
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
-        forward_native_progress(
-            &mut last_progress,
-            &stages_run,
-            mux_index,
-            0.0,
-            &mut *on_progress,
-        );
+        forward_sink_progress(&progress_sink, &stages_run, mux_index, 0.0);
         let wav_opt = if loudnorm_produced {
             Some(temp.loudnorm_wav_path())
         } else if mixdown_produced {
@@ -2444,20 +2454,23 @@ impl ExportRunner {
             None
         };
         let partial = temp.partial_output_path(&settings.output_path);
-        crate::export::run_final_mux_stage(
+        let observer = native_stage_observer(
+            self.cancel_flag(),
+            &stages_run,
+            mux_index,
+            Arc::clone(&progress_sink),
+        );
+        crate::export::run_final_mux_stage_observed(
             &ffmpeg,
             &video_path,
             wav_opt.as_deref(),
             &partial,
             settings,
-        )?;
-        forward_native_progress(
-            &mut last_progress,
-            &stages_run,
-            mux_index,
-            1.0,
-            &mut *on_progress,
-        );
+            &observer,
+            plan.duration_sec,
+        )
+        .map_err(stage_error_or_cancelled)?;
+        forward_sink_progress(&progress_sink, &stages_run, mux_index, 1.0);
 
         // Stage 'finish' -- promote the partial; the user's previous
         // output stayed untouched until this rename/copy.
@@ -2915,21 +2928,22 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeExportStage {
     /// Stage `'mixdown'`: timeline audio rendered to one WAV
-    /// (`crate::audio_mixdown::run_mixdown_stage`); skipped entirely
-    /// for a video-only plan.
+    /// (`crate::audio_mixdown::run_mixdown_stage_observed`); skipped
+    /// entirely for a video-only plan.
     Mixdown,
     /// Stage `'loudness'`: measured two-pass loudnorm over the
-    /// mixdown WAV (`crate::export::run_loudnorm_two_pass_stage`,
-    /// measure+apply combined -- the blocking runner reports no
-    /// intra-pass fraction, so the LOUDNORM table's measure 3% +
-    /// apply 2% arrive as this stage's single 5% endpoint step).
+    /// mixdown WAV (`crate::export::run_loudnorm_two_pass_stage_observed`,
+    /// measure+apply combined -- the observed runner reports coarse
+    /// stage-local `0.0`/`0.5`/`1.0` fractions, so the LOUDNORM
+    /// table's measure 3% + apply 2% arrive inside this stage's
+    /// single 5% slice).
     /// Runs only when loudnorm was requested and a WAV was produced.
     Loudness,
     /// Stage `'video'`: cuts-only concat of the video clips
-    /// (`crate::export::run_concat_stage`).
+    /// (`crate::export::run_concat_stage_observed`).
     Video,
     /// Stage `'mux'`: video intermediate (+ optional WAV) muxed to
-    /// the scratch partial (`crate::export::run_final_mux_stage`).
+    /// the scratch partial (`crate::export::run_final_mux_stage_observed`).
     Mux,
 }
 
@@ -2998,11 +3012,25 @@ pub fn stage_progress01(
     clamp_progress01(completed / total)
 }
 
+/// Map one stage-local fraction onto the monotonic overall fraction:
+/// the pure core of every native progress forward (endpoint floors
+/// and observer reports alike). `last` only ever moves forward
+/// (spec §6's guard against jittery or out-of-order stage reports);
+/// the returned value is the guarded one.
+fn monotonic_stage_progress(
+    last: &mut f32,
+    stage_index: usize,
+    stages_run: &[NativeExportStage],
+    stage_fraction: f32,
+) -> f32 {
+    let next = stage_progress01(stage_index, stages_run, stage_fraction);
+    *last = (*last).max(next);
+    *last
+}
+
 /// Forward one [`stage_progress01`] update through `on_progress`,
-/// keeping the reported fraction monotonic non-decreasing per job:
-/// `last` only ever moves forward (spec §6's guard against jittery
-/// or out-of-order stage reports), and the forwarded value is the
-/// guarded one.
+/// keeping the reported fraction monotonic non-decreasing per job
+/// (see [`monotonic_stage_progress`]).
 fn forward_native_progress<P>(
     last: &mut f32,
     stages_run: &[NativeExportStage],
@@ -3012,15 +3040,104 @@ fn forward_native_progress<P>(
 ) where
     P: FnMut(f32),
 {
-    let next = stage_progress01(stage_index, stages_run, stage_fraction);
-    *last = (*last).max(next);
-    on_progress(*last);
+    let overall = monotonic_stage_progress(last, stage_index, stages_run, stage_fraction);
+    on_progress(overall);
+}
+
+/// Shared native-progress sink (`execute_native`): the monotonic
+/// `last` and the caller's `on_progress` behind one lock, so the
+/// per-stage [`StageObserver`] closures (`Arc<dyn Fn(f32) + Send +
+/// Sync>`, calling from the observed spawns' poll loops on the
+/// `execute_native` thread) and the endpoint-floor forwards all
+/// funnel through the same guard into the same callback -- which on
+/// the background path is the queue `set_progress` closure.
+struct NativeProgressSink<P> {
+    last: f32,
+    on_progress: P,
+}
+
+impl<P> NativeProgressSink<P>
+where
+    P: FnMut(f32),
+{
+    /// Forward one stage-local fraction (see
+    /// [`monotonic_stage_progress`]).
+    fn forward(
+        &mut self,
+        stages_run: &[NativeExportStage],
+        stage_index: usize,
+        stage_fraction: f32,
+    ) {
+        forward_native_progress(
+            &mut self.last,
+            stages_run,
+            stage_index,
+            stage_fraction,
+            &mut self.on_progress,
+        );
+    }
+}
+
+/// Forward one endpoint-floor update through the shared sink (the
+/// stage-start `0.0` / stage-end `1.0` writes `execute_native` keeps
+/// around each observed stage call).
+fn forward_sink_progress<P>(
+    sink: &Arc<Mutex<NativeProgressSink<P>>>,
+    stages_run: &[NativeExportStage],
+    stage_index: usize,
+    stage_fraction: f32,
+) where
+    P: FnMut(f32),
+{
+    let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    sink.forward(stages_run, stage_index, stage_fraction);
+}
+
+/// Build the [`StageObserver`] for one stage run: `cancelled` is the
+/// runner's own shared flag (`cancelled` at the call site is
+/// [`ExportRunner::cancel_flag`], the same `Arc` behind
+/// [`ExportRunner::is_cancelled`] / [`ExportRunner::cancel`], so
+/// `cancel_export` stops the stage at its next poll), and the
+/// progress closure maps each stage-local fraction through
+/// [`stage_progress01`] for `stage_index` over `stages_run` and
+/// forwards it monotonically through the shared sink.
+fn native_stage_observer<P>(
+    cancelled: Arc<AtomicBool>,
+    stages_run: &[NativeExportStage],
+    stage_index: usize,
+    sink: Arc<Mutex<NativeProgressSink<P>>>,
+) -> StageObserver
+where
+    P: FnMut(f32) + Send + 'static,
+{
+    let stages_run = stages_run.to_vec();
+    let progress: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(move |fraction: f32| {
+        let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        sink.forward(&stages_run, stage_index, fraction);
+    });
+    StageObserver::new(progress, cancelled)
+}
+
+/// Map an observed stage runner's error onto this layer's naming:
+/// its bare cancel string (`crate::export::STAGE_CANCELLED_ERROR`,
+/// spec §8 "[no prefix; §7]" -- verified string-equal to
+/// [`EXPORT_CANCELLED_ERROR`], both `"export cancelled"`) becomes
+/// this layer's constant; every other (already stage-prefixed)
+/// error passes through verbatim. The background write-back
+/// additionally keys `Cancelled` off `runner.is_cancelled()`, so a
+/// cancel is never recorded as `Failed` either way.
+fn stage_error_or_cancelled(error: String) -> String {
+    if error == crate::export::STAGE_CANCELLED_ERROR {
+        EXPORT_CANCELLED_ERROR.to_string()
+    } else {
+        error
+    }
 }
 
 /// Stage-named fallback notice for a failed native loudness stage
 /// (LOUDNORM-RUNNER-SPEC §8.2 slot): `stage_error` already carries
 /// the single `stage 'loudness': ` prefix from
-/// `crate::export::run_loudnorm_two_pass_stage`, so the notice keeps
+/// `crate::export::run_loudnorm_two_pass_stage_observed`, so the notice keeps
 /// exactly one prefix and says plainly what shipped instead -- the
 /// unnormalized mixdown, because the native mux builder emits no
 /// single-pass loudnorm `-af` (the legacy ctx path's single-pass
@@ -3048,11 +3165,10 @@ pub struct NativeExportPlan {
     pub audio_clips: Vec<crate::audio_mixdown::MixdownClip>,
     /// Timeline duration in seconds (the extractor's
     /// `max(max_clip_end, duration)`): the spec §6 progress
-    /// denominator. The built stage runners derive their own ends
-    /// and report no intra-stage fraction through the queue, so the
-    /// progress mapping currently consumes stage endpoints only;
-    /// the field rides along so a future intra-stage source (e.g.
-    /// `-progress` parsing) needs no plan-shape change.
+    /// denominator for the observed video/mux stages (their
+    /// `-progress` `out_time` samples are divided by it). The
+    /// observed mixdown runner derives its own denominator from its
+    /// clips, and loudness reports coarse internal fractions.
     pub duration_sec: f64,
 }
 
@@ -3115,7 +3231,8 @@ impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::Mixdown
 /// §3 stages via [`ExportRunner::run_native`] with the claimed job's
 /// own settings as the `settings` (output path, format and mux
 /// bitrate -- the spec sketch's fourth parameter, supplied by the
-/// claim as on every other runner here), stage endpoints update
+/// claim as on every other runner here), observer-driven stage
+/// progress (plus stage-endpoint floors) updates
 /// `Running{progress01}` through [`stage_progress01`], and the
 /// outcome writes back as `Done` / `Failed` (stage-named) /
 /// `Cancelled` when the runner's cancel flag stopped the run
@@ -6126,13 +6243,25 @@ mod tests {
     #[test]
     fn native_empty_output_fails_at_finish_stage_before_any_spawn() {
         let runner = native_runner();
-        let mut reported: Vec<f32> = Vec::new();
+        // `Arc<Mutex<_>>` capture: `run_native` progress is `'static`
+        // (the `StageObserver` sink shape), so a borrowed `Vec` no
+        // longer satisfies the bound.
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let reported_sink = Arc::clone(&reported);
         let err = runner
-            .run_native(&settings(""), &native_plan(true), |progress01: f32| {
-                reported.push(progress01);
-            })
+            .run_native(
+                &settings(""),
+                &native_plan(true),
+                move |progress01: f32| {
+                    reported_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(progress01);
+                },
+            )
             .expect_err("an empty output must be rejected before any stage runs");
         assert_eq!(err, "stage 'finish': output path must not be empty");
+        let reported = reported.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(reported.is_empty(), "no stage ran, so no progress: {reported:?}");
     }
 
@@ -6219,6 +6348,63 @@ mod tests {
             seen.push(value);
         });
         assert_eq!(seen, vec![1.0, 1.0], "reverse-order reports never regress");
+    }
+
+    #[test]
+    fn native_stage_observer_maps_local_fractions_monotonically_and_shares_cancel() {
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+        // The observed runners' bare cancel string is this layer's
+        // constant (spec §8): equal today, and mapped regardless.
+        assert_eq!(
+            crate::export::STAGE_CANCELLED_ERROR,
+            EXPORT_CANCELLED_ERROR
+        );
+        assert_eq!(
+            stage_error_or_cancelled(crate::export::STAGE_CANCELLED_ERROR.to_string()),
+            EXPORT_CANCELLED_ERROR
+        );
+        assert_eq!(
+            stage_error_or_cancelled("stage 'video': ffmpeg not found: /nope".to_string()),
+            "stage 'video': ffmpeg not found: /nope",
+            "stage-prefixed errors pass through verbatim"
+        );
+
+        // Loudness row: weights 10 / 5 / 80 / 5 (sum 1.0). The
+        // observer's internal 0.0/0.5/1.0 reports must land at
+        // 0.10 / 0.125 / 0.15 overall, and a late out-of-order
+        // report must never regress the forwarded percent.
+        let run = [Mixdown, Loudness, Video, Mux];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_sink = Arc::clone(&seen);
+        let sink = Arc::new(Mutex::new(NativeProgressSink {
+            last: 0.0_f32,
+            on_progress: move |value: f32| {
+                seen_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(value);
+            },
+        }));
+        // The observer shares the caller's cancel `Arc` (in
+        // `execute_native`, `runner.cancel_flag()`), never a copy.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let observer = native_stage_observer(Arc::clone(&cancelled), &run, 1, sink);
+        assert!(Arc::ptr_eq(&observer.cancelled, &cancelled));
+        assert!(!observer.is_cancelled());
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(observer.is_cancelled(), "same Arc the runner flips");
+
+        (observer.progress)(0.0);
+        (observer.progress)(0.5);
+        (observer.progress)(1.0);
+        (observer.progress)(0.0);
+        let seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(approx(seen[0], 0.10), "{seen:?}");
+        assert!(approx(seen[1], 0.125), "{seen:?}");
+        assert!(approx(seen[2], 0.15), "{seen:?}");
+        assert!(approx(seen[3], 0.15), "monotonic: {seen:?}");
     }
 
     #[test]

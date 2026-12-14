@@ -7,8 +7,10 @@
 //! ranges differ from [`compute_peaks`]). [`overview_columns`] /
 //! [`overview_columns_for_width`] downsample peaks to one min/max
 //! [`OverviewColumn`] per minimap pixel column (see their docs).
-//! [`decode_peaks_for_media`] runs `ffmpeg` on a background thread and
-//! sends the result over an [`std::sync::mpsc`] channel; any failure
+//! [`decode_peaks_for_media`] runs ffmpeg (resolved via
+//! [`crate::export::ffmpeg_program`]; see `decode_program`) on a
+//! background thread and sends the result over an
+//! [`std::sync::mpsc`] channel; any failure
 //! (spawn, read, non-zero exit, or the per-pass decode timeout —
 //! [`DECODE_TIMEOUT_PER_PASS`] for each ffmpeg pass) yields an empty
 //! `Vec` instead of an error so callers can simply render nothing until
@@ -1486,7 +1488,10 @@ pub fn rms_level(peaks: &[f32]) -> f32 {
     (sum_squares / peaks.len() as f64).sqrt() as f32
 }
 
-/// Decodes `path` to mono 8 kHz `f32le` samples with
+/// Decodes `path` to mono 8 kHz `f32le` samples with the resolved
+/// ffmpeg program ([`decode_program`], i.e.
+/// [`crate::export::ffmpeg_program`]'s `OPENREEL_FFMPEG` env chain with
+/// its bare `"ffmpeg"` fallback):
 /// `ffmpeg -v error -protocol_whitelist file,pipe -i <path> -ac 1
 /// -ar 8000 -f f32le -`, streaming
 /// stdout through the bucketizer in bounded chunks (never retaining
@@ -1711,7 +1716,9 @@ fn decode_args(path: &Path) -> Vec<OsString> {
 /// Spawns `program` decoding `path` to mono 8 kHz `f32le` on stdout
 /// (see [`decode_args`]), or `None` if it cannot be spawned. The
 /// explicit program is the test seam for the timed decode core
-/// (audit §11.1 — production always passes bare `"ffmpeg"`). argv,
+/// (audit §11.1 — production passes [`decode_program`], i.e.
+/// [`crate::export::ffmpeg_program`]'s resolved program with its bare
+/// `"ffmpeg"` fallback; tests pass fake programs). argv,
 /// null stdin/stderr, piped stdout, and the Windows
 /// `CREATE_NO_WINDOW` flag are identical for every program.
 fn spawn_ffmpeg_f32le_with_program(program: &Path, path: &Path) -> Option<Child> {
@@ -1801,6 +1808,16 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Production ffmpeg program for the waveform decode path:
+/// [`crate::export::ffmpeg_program`] converted from its `OsString` to
+/// a [`PathBuf`]. That resolver walks the `OPENREEL_FFMPEG` env chain
+/// delegating to editor-core (`resolve_ffmpeg_program`) and degrades
+/// to bare `"ffmpeg"` when resolution fails — a bare name still
+/// spawns via the OS `PATH` lookup.
+pub(crate) fn decode_program() -> PathBuf {
+    PathBuf::from(crate::export::ffmpeg_program())
+}
+
 /// Streams one full ffmpeg decode of `path`, feeding every complete
 /// `f32le` sample to `sink` in ≤[`DECODE_CHUNK_BYTES`] reads, and
 /// returns the total number of complete samples seen. Returns `None`
@@ -1812,7 +1829,9 @@ fn kill_and_reap(child: &mut Child) {
 /// and no sidecar save upstream).
 ///
 /// Thin wrapper over `stream_decoded_samples_timed` with the
-/// production program (`"ffmpeg"`) and timeout
+/// production program ([`decode_program`]:
+/// [`crate::export::ffmpeg_program`], falling back to bare `"ffmpeg"`
+/// for the OS `PATH` lookup) and timeout
 /// ([`DECODE_TIMEOUT_PER_PASS`]); signatures and behaviour for
 /// `decode_peaks_blocking`'s two passes are unchanged.
 ///
@@ -1822,13 +1841,14 @@ fn kill_and_reap(child: &mut Child) {
 /// reads of any size. stderr is `Stdio::null()`, so reading stdout to
 /// EOF before `wait` cannot deadlock on a filled stderr pipe.
 fn stream_decoded_samples(path: &Path, sink: &mut dyn FnMut(&[f32])) -> Option<u64> {
-    stream_decoded_samples_timed(Path::new("ffmpeg"), path, sink, DECODE_TIMEOUT_PER_PASS).ok()
+    let program = decode_program();
+    stream_decoded_samples_timed(&program, path, sink, DECODE_TIMEOUT_PER_PASS).ok()
 }
 
 /// Timed core behind [`stream_decoded_samples`]: spawns `program`
 /// decoding `path` (see [`decode_args`]; production passes
-/// `"ffmpeg"`, tests pass a fake program), streams its stdout, and
-/// bounds the whole pass by `timeout`.
+/// [`decode_program`], tests pass a fake program), streams its
+/// stdout, and bounds the whole pass by `timeout`.
 ///
 /// Structure (audit Option 1, adapted from `preview.rs`'s grab):
 /// a reader thread owns the stdout pipe and the
@@ -2186,9 +2206,11 @@ fn peaks_from_decoded_wav(path: &Path, buckets: usize) -> Result<Vec<f32>, Strin
 /// [`peaks_from_stereo`] over its channels.
 ///
 /// This is the `Result`-returning, explicit-path counterpart of the
-/// streaming [`decode_peaks_for_media`] (which resolves bare `ffmpeg`
-/// on `PATH`, decodes mono 8 kHz `f32le` on a worker thread, and sends
-/// an empty vec on any failure): callers that hold a bundled ffmpeg
+/// streaming [`decode_peaks_for_media`] (which resolves ffmpeg via
+/// [`crate::export::ffmpeg_program`] — the `OPENREEL_FFMPEG` env
+/// chain, degrading to bare `"ffmpeg"` resolved on the OS `PATH` —
+/// decodes mono 8 kHz `f32le` on a worker thread, and sends an empty
+/// vec on any failure): callers that hold a bundled ffmpeg
 /// path and want the failure reason — or full-rate stereo peaks —
 /// use this one instead. It blocks the calling thread for the whole
 /// decode, so call it off the UI thread.

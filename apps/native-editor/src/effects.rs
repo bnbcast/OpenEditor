@@ -313,7 +313,15 @@ pub struct EffectPreset {
 /// copied here and kept aligned by the alignment test in this module.
 /// An integrator wanting one preset catalogue should source these
 /// names from `color.rs` rather than extend both lists in parallel.
-pub const EFFECT_PRESETS: &[EffectPreset] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers returned by [`preset_by_name`] need not be
+/// `std::ptr::eq` to pointers taken from a separately iterated
+/// `const` copy (holds on some toolchains but not, e.g., in Linux
+/// CI). A `static` has one canonical address, so all lookups
+/// return pointers into the same table.
+pub static EFFECT_PRESETS: &'static [EffectPreset] = &[
     EffectPreset {
         name: "Vivid",
         description: "More saturation and contrast",

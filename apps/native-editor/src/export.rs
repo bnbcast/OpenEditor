@@ -3012,6 +3012,44 @@ fn extractor_transform_is_identity(transform: &model::Transform) -> bool {
         && transform.border_radius.is_none_or(|radius| approx(radius, 0.0))
 }
 
+/// Whether one clip may contribute audio to the P0 mixdown (spec
+/// §4.3 capability rule, adapted to the resolver-authoritative
+/// signature): a media-library item typing the media decides --
+/// explicit `has_audio` wins, `Audio` is capable, `Video` is capable
+/// iff `channels > 0 || sample_rate > 0`, `Image` is not. An item
+/// absent from the library carries no metadata to decide with, so
+/// the track kind decides instead: only an audio track's clip is
+/// presumed capable (the resolver path is its gatekeeper). The
+/// delegated mixdown extractor treats absent items as capable on
+/// ANY track, which would leak the chosen video track's untyped
+/// clips into the mixdown next to the separate audio track.
+fn extractor_audio_clip_capable(
+    project: &model::Project,
+    track_type: model::TrackType,
+    clip: &model::Clip,
+) -> bool {
+    match project
+        .media_library
+        .items
+        .iter()
+        .find(|item| item.id == clip.media_id)
+    {
+        Some(item) => {
+            if let Some(has_audio) = item.metadata.has_audio {
+                return has_audio;
+            }
+            match item.media_type {
+                model::MediaType::Audio => true,
+                model::MediaType::Video => {
+                    item.metadata.channels > 0 || item.metadata.sample_rate > 0
+                }
+                model::MediaType::Image => false,
+            }
+        }
+        None => track_type == model::TrackType::Audio,
+    }
+}
+
 /// Pure snapshot of a typed project into the two P0 builder specs
 /// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 0, §4): the cuts-only video
 /// [`ExportClipSpec`]s, the audio [`crate::audio_mixdown::MixdownClip`]s,
@@ -3025,7 +3063,8 @@ fn extractor_transform_is_identity(transform: &model::Transform) -> bool {
 /// Media resolution (§4.1, adapted): `media_paths` is the resolver
 /// (the same shape the mixdown extractor takes), authoritative for
 /// every clip; the media library is consulted only to reject image
-/// media on the video track. A video clip whose media resolves to
+/// media on the video track and to type audio capability (§4.3
+/// below). A video clip whose media resolves to
 /// `None`/empty is a loud `Err` naming clip and media -- never a
 /// silent skip.
 ///
@@ -3057,13 +3096,18 @@ fn extractor_transform_is_identity(transform: &model::Transform) -> bool {
 /// non-positive/non-finite `duration`.
 ///
 /// Audio mapping (§4.3, delegated): the returned mixdown clips come
-/// wholesale from [`crate::audio_mixdown::mixdown_clips_from_project`]
-/// -- the landed extractor already implements the web audibility rule
-/// (not the mixer-panel rule) and the folded clip×track×master gain,
-/// pan, fades and speed -- rather than duplicating that gain math
-/// here. Deviations that follow from the delegation: the §4.3
-/// builder-gap `Err`s that extractor documents as not-read (audio
-/// `reversed`, `pitch_correction == Some(false)`,
+/// from [`crate::audio_mixdown::mixdown_clips_from_project`] run on a
+/// capability-filtered clone when the two capability rules differ
+/// (see [`extractor_audio_clip_capable`]: typed media follows the
+/// §4.3 metadata rule in both, but the delegated extractor presumes
+/// library-absent media audio-capable on any track, so untyped
+/// video-track clips are filtered out here instead of leaking into
+/// the mixdown). The landed extractor already implements the web
+/// audibility rule (not the mixer-panel rule) and the folded
+/// clip×track×master gain, pan, fades and speed -- rather than
+/// duplicating that gain math here. Deviations that follow from the
+/// delegation: the §4.3 builder-gap `Err`s that extractor documents
+/// as not-read (audio `reversed`, `pitch_correction == Some(false)`,
 /// `audio_track_index != 0`, fade origins, automation/rack effects)
 /// are not applied, and audio clips are not window-clamped to the
 /// returned duration (the reused extractor takes no window). The one
@@ -3478,8 +3522,46 @@ pub fn export_specs_from_project(
         ));
     }
 
-    // Audio (spec §4.3): delegated wholesale to the landed extractor.
-    let audio_clips = crate::audio_mixdown::mixdown_clips_from_project(project, media_paths);
+    // Audio (spec §4.3): delegated to the landed extractor for the
+    // audibility/gain/pan/fade/speed math, but on a clone filtered
+    // to this extractor's capability rule when -- and only when --
+    // the two rules differ for some clip. They differ exactly for a
+    // clip on a non-audio track whose media is absent from the
+    // library: the delegated extractor presumes such a clip
+    // audio-capable, so the chosen video track's untyped cuts would
+    // leak into the mixdown alongside the separate audio track
+    // (typed media applies the §4.3 metadata rule in both, and an
+    // absent item on an audio track is capable in both). Filtering
+    // the input -- the output clips carry no clip id to filter by --
+    // also keeps a solo track holding only incapable clips from
+    // suppressing others in the delegated audibility pass, as §4.3
+    // requires. Fully-typed projects delegate on the original
+    // project with no clone.
+    let needs_capability_filter = project.timeline.tracks.iter().any(|track| {
+        track.track_type != model::TrackType::Audio
+            && track
+                .clips
+                .iter()
+                .any(|clip| {
+                    project
+                        .media_library
+                        .items
+                        .iter()
+                        .all(|item| item.id != clip.media_id)
+                })
+    });
+    let audio_clips = if needs_capability_filter {
+        let mut filtered = project.clone();
+        for track in &mut filtered.timeline.tracks {
+            let track_type = track.track_type;
+            track
+                .clips
+                .retain(|clip| extractor_audio_clip_capable(project, track_type, clip));
+        }
+        crate::audio_mixdown::mixdown_clips_from_project(&filtered, media_paths)
+    } else {
+        crate::audio_mixdown::mixdown_clips_from_project(project, media_paths)
+    };
 
     Ok((video_clips, audio_clips, duration_sec))
 }
@@ -6716,6 +6798,203 @@ mod tests {
         assert!(err.contains("failed to run ffmpeg"), "{err}");
         assert!(err.contains(&dir.display().to_string()), "{err}");
         assert!(!err.contains("apply failed"), "{err}");
+    }
+
+    // --- observed stages: StageObserver / progress parsing / spawn ----
+    // (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7) -----------------------------
+    //
+    // No real ffmpeg is spawned in these tests: the pure helpers are
+    // table-tested, the missing-binary path fails the exists-check, the
+    // directory path passes it but fails to spawn, and the
+    // cancel-before-start path returns before any spawn.
+
+    fn cancelled_stage_observer() -> StageObserver {
+        let progress: Arc<dyn Fn(f32) + Send + Sync> = Arc::new(|_fraction: f32| {});
+        StageObserver::new(progress, Arc::new(AtomicBool::new(true)))
+    }
+
+    #[test]
+    fn parse_progress_time_us_table() {
+        let cases: &[(&str, Option<u64>)] = &[
+            // `out_time_us=` verbatim, at line start and after whitespace.
+            ("out_time_us=1500000", Some(1_500_000)),
+            ("out_time_us=0", Some(0)),
+            ("out_time_us= 2000000", Some(2_000_000)),
+            (" out_time_us=7", Some(7)),
+            // `out_time=HH:MM:SS.ffffff` converted, fraction padded.
+            ("out_time=00:00:01.500000", Some(1_500_000)),
+            ("out_time=01:02:03.250000", Some(3_723_250_000)),
+            ("out_time=00:00:00.000001", Some(1)),
+            ("out_time=00:00:00.1", Some(100_000)),
+            ("out_time=00:01:00", Some(60_000_000)),
+            // Junk / malformed: wrong lines, wrong keys, bad numbers,
+            // out-of-range fields, overflow, and negatives.
+            ("", None),
+            ("frame=42", None),
+            ("progress=end", None),
+            ("out_time_us=N/A", None),
+            ("out_time_us=abc", None),
+            ("out_time_us=99999999999999999999999", None),
+            ("out_time=abc", None),
+            ("out_time=00:60:00.000000", None),
+            ("out_time=00:00:60.000000", None),
+            ("out_time_us=-5", None),
+            ("out_time=-00:00:01.000000", None),
+            // Key must be at a token boundary; the distinct
+            // `out_time_ms=` key is not this function's business.
+            ("xout_time_us=7", None),
+            ("out_time_ms=1500000", None),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                parse_progress_time_us(line),
+                *expected,
+                "line {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_fraction_clamps_and_handles_zero_duration() {
+        assert_eq!(progress_fraction(0, 10.0), 0.0);
+        assert_eq!(progress_fraction(5_000_000, 10.0), 0.5);
+        assert_eq!(progress_fraction(10_000_000, 10.0), 1.0);
+        // Overrun clamps to 1.0, never above.
+        assert_eq!(progress_fraction(20_000_000, 10.0), 1.0);
+        // No usable denominator -> 0.0 (never a jump to complete).
+        assert_eq!(progress_fraction(1_000_000, 0.0), 0.0);
+        assert_eq!(progress_fraction(1_000_000, -2.0), 0.0);
+        assert_eq!(progress_fraction(1_000_000, f64::NAN), 0.0);
+        assert_eq!(progress_fraction(1_000_000, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn insert_progress_args_inserts_before_output_and_never_duplicates() {
+        let args: Vec<OsString> = ["-y", "-i", "a.mp4", "joined.mp4"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let inserted = insert_progress_args(&args, OsStr::new("joined.mp4"));
+        assert_eq!(
+            str_args(&inserted),
+            [
+                "-y",
+                "-i",
+                "a.mp4",
+                "-progress",
+                "pipe:2",
+                "-nostats",
+                "joined.mp4"
+            ],
+            "pair immediately before the output, output preserved last"
+        );
+        assert_eq!(inserted.last(), Some(&OsString::from("joined.mp4")));
+
+        // Already-present pair: argv byte-identical (spec §13.9).
+        let present: Vec<OsString> = [
+            "-y",
+            "-i",
+            "a.mp4",
+            "-progress",
+            "pipe:2",
+            "-nostats",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(insert_progress_args(&present, OsStr::new("joined.mp4")), present);
+    }
+
+    #[test]
+    fn stage_observer_noop_and_preset_cancelled() {
+        let noop = StageObserver::noop();
+        assert!(!noop.is_cancelled());
+        (noop.progress)(0.25); // must be callable and inert
+
+        assert!(cancelled_stage_observer().is_cancelled());
+    }
+
+    #[test]
+    fn run_concat_stage_observed_missing_ffmpeg_is_stage_named_not_found() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_observed(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_concat_stage_observed_directory_as_ffmpeg_is_spawn_err() {
+        // The temp dir exists, so the exists-check passes and the
+        // failure must come from the observed spawn itself.
+        let dir = std::env::temp_dir();
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_observed(
+            &dir,
+            &clips,
+            Path::new("joined.mp4"),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(err.contains("stage 'video'"), "{err}");
+        assert!(
+            err.contains("failed to spawn ffmpeg program"),
+            "{err}"
+        );
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn run_concat_stage_observed_cancel_before_start_spawns_nothing() {
+        // "." exists (passes the exists-check) but would fail to spawn
+        // if reached, so the bare cancelled error proves the pre-spawn
+        // check fired first; the output must not be created.
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1548-cancelled-concat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_observed(
+            Path::new("."),
+            &clips,
+            &output,
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        // Bare per spec §8 ("export cancelled" [no prefix; §7]), not
+        // stage-prefixed like every other observed-stage error.
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
+    }
+
+    #[test]
+    fn run_loudnorm_two_pass_stage_observed_cancel_before_start() {
+        // Pre-set flag: bare cancelled error before measure is reached
+        // (the missing binary would otherwise be a measure error).
+        let ffmpeg = loudness_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_loudnorm_two_pass_stage_observed(
+            &ffmpeg,
+            Path::new("mixdown.wav"),
+            Path::new("loudnorm.wav"),
+            &cancelled_stage_observer(),
+        )
+        .expect_err("pre-set cancellation must be rejected before measure");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
     }
 
     // --- extractor: export_specs_from_project (Phase 0, spec §4/§13) --

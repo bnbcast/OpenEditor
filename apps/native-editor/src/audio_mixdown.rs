@@ -741,14 +741,23 @@ fn extractor_media_has_audio(item: &model::MediaItem) -> bool {
 
 /// Whether one clip is audio-capable for audibility purposes. When
 /// the clip's media item is present in `project.media_library` the
-/// web capability rule ([`extractor_media_has_audio`]) decides. When
-/// it is absent there is no library metadata to rule the clip out, so
-/// the clip is treated as capable and the caller's `media_paths`
-/// resolver is the gatekeeper — a documented adaptation of web's
-/// missing-media-is-incapable rule, needed because the resolver is
-/// deliberately independent of the library (minimal/test projects may
-/// carry no library items at all).
-fn extractor_clip_is_audio_capable(project: &model::Project, clip: &model::Clip) -> bool {
+/// web capability rule ([`extractor_media_has_audio`]) decides,
+/// regardless of track type (a video track carrying audio-capable
+/// media contributes). When the item is absent there is no library
+/// metadata to decide with, so the track type decides instead
+/// (spec §4.3 / §13.5, T1555): only an audio track
+/// (`TrackType::Audio`) is capable, with the caller's `media_paths`
+/// resolver as gatekeeper there; a clip absent from the library on
+/// any other track type is NOT capable. `model::TrackType` is a
+/// non-optional enum (`Video`/`Audio`/`Image`/`Text`/`Graphics`)
+/// with no missing/unknown variant, so every non-`Audio` variant
+/// takes the not-capable branch. This mirrors the T1555 defense
+/// filter in `crate::export`, which is left in place unchanged.
+fn extractor_clip_is_audio_capable(
+    project: &model::Project,
+    track_type: model::TrackType,
+    clip: &model::Clip,
+) -> bool {
     match project
         .media_library
         .items
@@ -756,7 +765,7 @@ fn extractor_clip_is_audio_capable(project: &model::Project, clip: &model::Clip)
         .find(|item| item.id == clip.media_id)
     {
         Some(item) => extractor_media_has_audio(item),
-        None => true,
+        None => track_type == model::TrackType::Audio,
     }
 }
 
@@ -774,8 +783,11 @@ fn extractor_clip_is_audio_capable(project: &model::Project, clip: &model::Clip)
 /// with no audio silences nothing; a *muted* solo track still counts,
 /// matching web); a track is then audible iff
 /// `!muted && (!any_solo || solo || solo_safe == Some(true))`
-/// (`track-audibility.ts:27-31`). All track types are considered —
-/// capability, not `TrackType`, decides what contributes.
+/// (`track-audibility.ts:27-31`). All track types are considered
+/// for library-present media — capability decides what contributes,
+/// not `TrackType`. For library-absent media the track type does
+/// decide: only `TrackType::Audio` is capable (see
+/// [`extractor_clip_is_audio_capable`]).
 ///
 /// Per-field sources, each adapted to the flat [`MixdownClip`]:
 ///
@@ -821,7 +833,11 @@ fn extractor_clip_is_audio_capable(project: &model::Project, clip: &model::Clip)
 /// - `source`: `media_paths(clip.media_id)`.
 ///
 /// Capability: a clip whose library media item is present and not
-/// audio-capable ([`extractor_media_has_audio`]) contributes nothing.
+/// audio-capable ([`extractor_media_has_audio`]) contributes nothing,
+/// whatever its track type. A clip whose media item is absent from
+/// the library contributes only on an audio track
+/// (`TrackType::Audio`, resolver-gated there); on any other track
+/// type it is not capable and contributes nothing.
 ///
 /// Skipped count: clips on *audible* tracks that were audio-capable
 /// candidates but not emitted — `media_paths` returned `None` or an
@@ -848,7 +864,7 @@ pub fn mixdown_clips_from_project_with_skipped(
             && track
                 .clips
                 .iter()
-                .any(|clip| extractor_clip_is_audio_capable(project, clip))
+                .any(|clip| extractor_clip_is_audio_capable(project, track.track_type, clip))
     });
 
     let mut clips: Vec<MixdownClip> = Vec::new();
@@ -864,7 +880,7 @@ pub fn mixdown_clips_from_project_with_skipped(
         }
         let track_gain = extractor_rack_gain(track.audio_rack.as_ref());
         for clip in &track.clips {
-            if !extractor_clip_is_audio_capable(project, clip) {
+            if !extractor_clip_is_audio_capable(project, track.track_type, clip) {
                 continue;
             }
             if !clip.duration.is_finite() || clip.duration <= 0.0 {
@@ -1530,8 +1546,10 @@ mod tests {
 
     #[test]
     fn extractor_capability_rules_and_all_track_types() {
-        // One track per case, in order; capability decides inclusion,
-        // not the track's `type` (a video track with audio contributes).
+        // One track per case, in order; for library-present media
+        // capability decides inclusion, not the track's `type` (a
+        // video track with audio contributes). Library-absent media
+        // is capable only on an audio track (last two cases).
         let mut cases: Vec<(serde_json::Value, Option<serde_json::Value>)> = Vec::new();
         let mut add = |track_id: &str, track_type: &str, media: Option<serde_json::Value>| {
             let mut track = fx_one_clip_track(track_id);
@@ -1593,8 +1611,12 @@ mod tests {
             "video",
             Some(fx_media("m-image", "image", serde_json::json!({}))),
         );
-        // No library item at all: treated as capable, resolver gates.
+        // No library item at all on an audio track: capable, the
+        // resolver gates (spec §4.3/§13.5, T1555).
         add("no-library-item", "audio", None);
+        // No library item on a video track: NOT capable — absent
+        // media is capable only on audio tracks.
+        add("no-library-item-video", "video", None);
         drop(add);
 
         let tracks: Vec<serde_json::Value> =
@@ -1914,6 +1936,77 @@ mod tests {
             .expect_err("empty clips must be rejected by the builder");
         assert!(err.contains("at least one clip"), "{err}");
         assert!(!err.contains("ffmpeg not found"), "{err}");
+    }
+
+    // --- observed stage runner: run_mixdown_stage_observed ----------------
+    //
+    // §6/§7 observed variant: stage-named errors (unlike the plain
+    // runner's unprefixed wording) and a pre-spawn cancel check. No real
+    // ffmpeg is spawned in these tests, mirroring the plain-runner cases.
+
+    fn cancelled_observer() -> crate::export::StageObserver {
+        let progress: std::sync::Arc<dyn Fn(f32) + Send + Sync> =
+            std::sync::Arc::new(|_fraction: f32| {});
+        crate::export::StageObserver::new(
+            progress,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    }
+
+    #[test]
+    fn run_mixdown_stage_observed_missing_ffmpeg_is_stage_named_err() {
+        let ffmpeg = missing_ffmpeg_path();
+        let err = run_mixdown_stage_observed(
+            &ffmpeg,
+            &[base_clip()],
+            Path::new("out.wav"),
+            &crate::export::StageObserver::noop(),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'mixdown': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_mixdown_stage_observed_directory_as_ffmpeg_is_spawn_err() {
+        // The temp dir exists, so the exists-check passes and the
+        // failure must come from the observed spawn itself.
+        let dir = std::env::temp_dir();
+        let err = run_mixdown_stage_observed(
+            &dir,
+            &[base_clip()],
+            Path::new("out.wav"),
+            &crate::export::StageObserver::noop(),
+        )
+        .expect_err("a directory cannot be spawned as ffmpeg");
+        assert!(err.contains("stage 'mixdown'"), "{err}");
+        assert!(
+            err.contains("failed to spawn ffmpeg program"),
+            "{err}"
+        );
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn run_mixdown_stage_observed_cancel_before_start_spawns_nothing() {
+        // Pre-set flag: bare cancelled error (spec §8, no stage prefix)
+        // before the builder/exists checks, and no output file.
+        let output_wav = std::env::temp_dir().join(format!(
+            "openreel-t1548-cancelled-mixdown-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output_wav);
+        let err = run_mixdown_stage_observed(
+            &missing_ffmpeg_path(),
+            &[base_clip()],
+            &output_wav,
+            &cancelled_observer(),
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, crate::export::STAGE_CANCELLED_ERROR);
+        assert!(!output_wav.exists(), "cancelled stage must not create output");
     }
 
     #[test]

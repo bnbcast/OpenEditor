@@ -4206,7 +4206,21 @@ mod tests {
             "union across lanes, sorted, deduped; negative/non-finite dropped, \
              past-duration kept (painters filter)"
         );
-        assert_eq!(lanes, original, "projection does not mutate its input");
+        // NaN-aware input-preservation check: derived `PartialEq` on
+        // `KeyframeView` compares `at_sec` with `==`, and `NaN != NaN`,
+        // so `assert_eq!(lanes, original)` fails even for an untouched
+        // clone. `to_bits` keeps the NaN lane (and the `-0.0` lane's
+        // sign) honestly comparable.
+        assert_eq!(lanes.len(), original.len());
+        assert!(
+            lanes.iter().zip(&original).all(|(view, expected)| {
+                view.id == expected.id
+                    && view.property == expected.property
+                    && view.value == expected.value
+                    && view.at_sec.to_bits() == expected.at_sec.to_bits()
+            }),
+            "projection does not mutate its input"
+        );
         assert!(derived_keyframe_secs(&[]).is_empty());
     }
 
@@ -4574,11 +4588,26 @@ mod tests {
 
         assert_eq!(remove_keyframe_time_synchronized(&mut clip, 1.0), 3);
         assert_eq!(
-            clip.keyframes,
-            vec![keep_outside, keep_late, keep_nan],
+            clip.keyframes.len(),
+            3,
             "all lanes at/within eps of 1.0 removed; outside-eps and \
              non-finite-time keys retained in stored order"
         );
+        assert_eq!(clip.keyframes[0], keep_outside);
+        assert_eq!(clip.keyframes[1], keep_late);
+        // The retained NaN-time key cannot take part in a whole-struct
+        // `assert_eq!`: derived `PartialEq` compares `time` with `==`,
+        // and `NaN != NaN`. Compare every other field exactly (via a
+        // time-normalized clone) and assert the time is still NaN.
+        assert!(
+            clip.keyframes[2].time.is_nan(),
+            "non-finite-time key retained verbatim"
+        );
+        let mut retained_nan = clip.keyframes[2].clone();
+        retained_nan.time = 0.0;
+        let mut expected_nan = keep_nan;
+        expected_nan.time = 0.0;
+        assert_eq!(retained_nan, expected_nan);
         assert_eq!(remove_keyframe_time_synchronized(&mut clip, 1.0), 0);
     }
 

@@ -4449,7 +4449,11 @@ mod tests {
             head.starts_with("POST /shares HTTP/1.1\r\n"),
             "request line: {head:?}"
         );
-        assert!(head.contains("\r\nConnection: close\r\n"), "head: {head:?}");
+        // `head` stops before the `\r\n\r\n` terminator (see
+        // `spawn_loopback_server`), and `Connection: close` is the last
+        // header, so its trailing CRLF is the terminator's first half
+        // and is not in `head` -- match without it.
+        assert!(head.contains("\r\nConnection: close"), "head: {head:?}");
         let declared: usize = response_header_value(&head, "content-length")
             .expect("content-length present")
             .parse()

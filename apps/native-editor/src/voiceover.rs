@@ -5906,6 +5906,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs audio device: manual only (cpal capture thread crashes device-less CI runners; see TEST-CRASH-HUNT)"]
     fn start_recording_bogus_device_is_shape_only_err_or_ok() {
         let directory = std::env::temp_dir().join(format!(
             "openreel-voiceover-t1483-test-{}",

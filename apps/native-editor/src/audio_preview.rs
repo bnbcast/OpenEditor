@@ -62,6 +62,10 @@
 //! `Spawn` error instead. All three worker threads wrap their mains in
 //! `catch_unwind` and are spawned via `thread::Builder` (named) so a
 //! panic or spawn refusal degrades to an event, never a process abort.
+//! The cpal data callback is contained the same way (audit F-04,
+//! `guarded_render`): a render panic fills silence, latches one
+//! `StreamError` in the shared error slot for the engine to report,
+//! and suppresses further renders until the stream is rebuilt.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -894,6 +898,10 @@ struct SharedState {
     wav_rate: AtomicU32,
     total_frames: AtomicU64,
     underruns: AtomicU64,
+    // Audit F-04: latched on the first contained render panic so the
+    // failure is recorded once, not per block; cleared at each fresh
+    // stream build (see `build_typed_output_stream`).
+    callback_failed: AtomicBool,
     last_error: Mutex<Option<String>>,
     device_name: Mutex<Option<String>>,
     // Arc so the cpal error callback can own a clone of the same slot
@@ -915,6 +923,7 @@ impl SharedState {
             wav_rate: AtomicU32::new(0),
             total_frames: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            callback_failed: AtomicBool::new(false),
             last_error: Mutex::new(None),
             device_name: Mutex::new(None),
             stream_error_slot: Arc::new(Mutex::new(None)),
@@ -1417,6 +1426,89 @@ fn next_generation(current: u64) -> u64 {
     }
 }
 
+/// Stream-error text latched when the data callback's render panics
+/// (audit F-04); the engine translates the slot into a
+/// `PreviewAudioEvent::StreamError` + stream drop via `poll_events`.
+const CALLBACK_PANIC_MESSAGE: &str = "preview audio render callback panicked";
+
+/// Fill `data` with the format's silence sample (no allocation).
+fn fill_silence<T>(data: &mut [T])
+where
+    T: PreviewSampleConvert,
+{
+    let silence = T::from_normalized_f32(0.0);
+    for sample in data.iter_mut() {
+        *sample = silence;
+    }
+}
+
+/// Latch the first stream error into `slot` (audit F-05): check under
+/// the lock, drop it, format the message unlocked, then re-lock and
+/// insert only if still empty -- a concurrent first error wins the
+/// race and the loser's formatted string is discarded. No formatting
+/// or allocation runs under the slot lock, and a populated slot
+/// costs one lock + check.
+fn latch_stream_error_once<F>(slot: &Mutex<Option<String>>, format_message: F)
+where
+    F: FnOnce() -> String,
+{
+    {
+        let guard = lock_mutex(slot);
+        if guard.is_some() {
+            return;
+        }
+    }
+    let message = format_message();
+    let mut guard = lock_mutex(slot);
+    if guard.is_none() {
+        *guard = Some(message);
+    }
+}
+
+/// Run one device block's render under `catch_unwind` (audit F-04),
+/// shared by every sample-format arm via `build_typed_output_stream`.
+///
+/// Normal path: no allocation and no work beyond the contained call
+/// itself (`catch_unwind` is zero-cost when nothing panics -- the
+/// ship profile is `panic = "unwind"`, unwinding metadata only).
+/// On panic: fill the whole buffer with silence (partially rendered
+/// samples must not leak), latch `failed`, and record
+/// [`CALLBACK_PANIC_MESSAGE`] once in the stream-error slot (the
+/// engine's existing `poll_events` path then emits `StreamError` and
+/// drops the stream; a ring guard dropped by the unwind poisons the
+/// ring mutex, which `lock_mutex` already recovers). The message
+/// allocation happens only on that first panic, never per block.
+/// Once latched, later blocks skip the render entirely and fill
+/// silence, so a deterministic panic cannot spam the panic hook or
+/// the error slot every block; the latch clears at the next stream
+/// build (`build_typed_output_stream`).
+pub(crate) fn guarded_render<T, F>(
+    data: &mut [T],
+    failed: &AtomicBool,
+    stream_error_slot: &Mutex<Option<String>>,
+    mut render: F,
+) where
+    T: PreviewSampleConvert,
+    F: FnMut(&mut [T]),
+{
+    if failed.load(Ordering::SeqCst) {
+        fill_silence(data);
+        return;
+    }
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        render(&mut *data);
+    }))
+    .is_err();
+    if panicked {
+        fill_silence(data);
+        if !failed.swap(true, Ordering::SeqCst) {
+            latch_stream_error_once(stream_error_slot, || {
+                CALLBACK_PANIC_MESSAGE.to_string()
+            });
+        }
+    }
+}
+
 /// Render one device block. The realtime contract: lock the ring,
 /// interpolate, multiply the live volume, convert, advance the
 /// position atomics -- no allocation, no I/O, no channel sends.
@@ -1431,11 +1523,6 @@ fn render_output_block<T>(
     T: PreviewSampleConvert,
 {
     let silence = T::from_normalized_f32(0.0);
-    let fill_silence = |data: &mut [T]| {
-        for sample in data.iter_mut() {
-            *sample = silence;
-        }
-    };
 
     if !shared.playing.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst) {
         fill_silence(data);
@@ -1519,8 +1606,9 @@ fn render_output_block<T>(
 }
 
 /// Build one typed output stream. The data callback renders from the
-/// ring (see [`render_output_block`]); the error callback keeps the
-/// first stream error in the shared slot for the engine to poll.
+/// ring through [`guarded_render`] (see [`render_output_block`]); the
+/// error callback keeps the first stream error in the shared slot for
+/// the engine to poll, formatting outside the slot lock (audit F-05).
 fn build_typed_output_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -1532,6 +1620,10 @@ where
 {
     let channels = config.channels;
     let device_rate = config.sample_rate.0;
+    // F-04: fresh stream, fresh one-shot panic latch. Only reached
+    // when no stream exists (`EngineState::ensure_stream`), so no
+    // live callback can race this reset.
+    shared.callback_failed.store(false, Ordering::SeqCst);
     let ring_cb = ring.clone();
     let shared_cb = shared.clone();
     let stream_error_slot = shared.stream_error_slot.clone();
@@ -1539,13 +1631,18 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-                render_output_block::<T>(data, &ring_cb, &shared_cb, channels, device_rate);
+                guarded_render::<T, _>(
+                    data,
+                    &shared_cb.callback_failed,
+                    &shared_cb.stream_error_slot,
+                    |data| {
+                        render_output_block::<T>(data, &ring_cb, &shared_cb, channels, device_rate)
+                    },
+                );
             },
             move |error: cpal::StreamError| {
-                let mut slot = lock_mutex(&stream_error_slot);
-                if slot.is_none() {
-                    *slot = Some(error.to_string());
-                }
+                // F-05: format outside the slot lock (double-checked).
+                latch_stream_error_once(&stream_error_slot, || error.to_string());
             },
             None,
         )
@@ -1806,8 +1903,7 @@ impl EngineState {
         self.clear_source_state(false);
         self.bump_generation();
         let generation = self.generation;
-        self.ring
-            .flush_and_reposition(0, generation, 0.0, &self.shared);
+        self.ring.flush_and_reposition(0, generation, 0.0, &self.shared);
 
         let source = match validate_wav_source(&path) {
             Ok(source) => source,
@@ -1959,12 +2055,7 @@ impl EngineState {
         // acquisition (see `RingShared::flush_and_reposition`); a
         // callback queued on the lock cannot overwrite this seek
         // with a stale-derived position after the reply is sent.
-        self.ring.flush_and_reposition(
-            frame,
-            generation,
-            frame as f64,
-            &self.shared,
-        );
+        self.ring.flush_and_reposition(frame, generation, frame as f64, &self.shared);
         self.finished_emitted = false;
         if let Some(tx) = self.reader_cmd_tx.as_ref() {
             let _ = tx.send(ReaderCmd::Seek {
@@ -1978,8 +2069,7 @@ impl EngineState {
         self.shared.playing.store(false, Ordering::SeqCst);
         self.bump_generation();
         let generation = self.generation;
-        self.ring
-            .flush_and_reposition(0, generation, 0.0, &self.shared);
+        self.ring.flush_and_reposition(0, generation, 0.0, &self.shared);
         self.finished_emitted = false;
         if let Some(tx) = self.reader_cmd_tx.as_ref() {
             let _ = tx.send(ReaderCmd::Seek {
@@ -1995,8 +2085,7 @@ impl EngineState {
         self.clear_source_state(true);
         self.bump_generation();
         let generation = self.generation;
-        self.ring
-            .flush_and_reposition(0, generation, 0.0, &self.shared);
+        self.ring.flush_and_reposition(0, generation, 0.0, &self.shared);
     }
 
     fn handle_decode_and_load(&mut self, ffmpeg: PathBuf, source: PathBuf) {
@@ -2269,9 +2358,7 @@ impl AudioPreviewHandle {
                 Ok(result) => return result,
                 Err(err) => {
                     self.shared.playing.store(false, Ordering::SeqCst);
-                    return Err(AudioPreviewError::Stream(engine_reply_failure(
-                        "play", &err,
-                    )));
+                    return Err(AudioPreviewError::Stream(engine_reply_failure("play", &err)));
                 }
             }
         }
@@ -3051,6 +3138,192 @@ mod tests {
         assert_eq!(handle.status_text(), "Audio: reverse shuttle silent");
         handle.set_rate(1.0);
         assert_eq!(handle.status_text(), "Audio: no source loaded");
+    }
+
+    // --- F-02 flush/reposition + callback gate re-check ---------------------
+
+    #[test]
+    fn flush_and_reposition_updates_ring_and_shared_together() {
+        let ring = RingShared::new(4);
+        let shared = SharedState::new();
+        {
+            let mut guard = lock_mutex(&ring.inner);
+            assert_eq!(guard.push(&[1.0, 1.0, 2.0, 2.0], 0), 2);
+        }
+        shared.set_position_frames(1.0);
+        shared.ended.store(true, Ordering::SeqCst);
+
+        ring.flush_and_reposition(10, 4, 10.0, &shared);
+
+        let guard = lock_mutex(&ring.inner);
+        assert_eq!(guard.start_frame(), 10);
+        assert_eq!(guard.generation(), 4);
+        assert_eq!(guard.len_frames(), 0);
+        assert_eq!(shared.position_frames(), 10.0);
+        assert!(!shared.ended.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn queued_callback_rechecks_gate_inside_ring_lock() {
+        // F-02 regression: a callback that passed the outer gate and
+        // queued on the ring lock while stop/seek closed the gate
+        // must bail to silence without storing a stale position.
+        for close_gate in ["playing", "ended"] {
+            let ring = Arc::new(RingShared::new(16));
+            let shared = Arc::new(SharedState::new());
+            shared.playing.store(true, Ordering::SeqCst);
+            shared.wav_rate.store(48_000, Ordering::SeqCst);
+            shared.total_frames.store(48_000, Ordering::SeqCst);
+            {
+                let mut guard = lock_mutex(&ring.inner);
+                let mut samples = Vec::new();
+                for _ in 0..16 {
+                    samples.push(0.5);
+                    samples.push(0.5);
+                }
+                assert_eq!(guard.push(&samples, 0), 16);
+            }
+            // Hold the ring lock so the render thread passes the
+            // outer (pre-lock) gate and queues on the lock.
+            let guard = lock_mutex(&ring.inner);
+            let ring_cb = ring.clone();
+            let shared_cb = shared.clone();
+            let render = std::thread::spawn(move || {
+                let mut data = vec![0.0f32; 32];
+                render_output_block::<f32>(&mut data, &ring_cb, &shared_cb, 2, 48_000);
+                data
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            if close_gate == "playing" {
+                shared.playing.store(false, Ordering::SeqCst);
+            } else {
+                shared.ended.store(true, Ordering::SeqCst);
+            }
+            drop(guard);
+            let data = render.join().expect("render thread joined");
+            assert!(
+                data.iter().all(|sample| *sample == 0.0),
+                "{close_gate}: queued callback must render silence, got {data:?}"
+            );
+            assert_eq!(
+                shared.position_frames(),
+                0.0,
+                "{close_gate}: queued callback must not store a stale position"
+            );
+        }
+    }
+
+    // --- F-03 bounded reply waits -------------------------------------------
+
+    #[test]
+    fn engine_reply_failure_names_timeout_and_disconnect() {
+        assert_eq!(REPLY_TIMEOUT, Duration::from_secs(2));
+        for op in ["play", "seek", "stop"] {
+            let message = engine_reply_failure(op, &mpsc::RecvTimeoutError::Timeout);
+            assert!(message.contains("timed out"), "{op}: {message}");
+            assert!(message.contains(op), "{op}: {message}");
+        }
+        // Live sender that never sends: deterministic Timeout.
+        let (_tx, rx) = mpsc::channel::<()>();
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        // Dropped sender: deterministic Disconnected.
+        let (tx, rx) = mpsc::channel::<()>();
+        drop(tx);
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        let message = engine_reply_failure("play", &mpsc::RecvTimeoutError::Disconnected);
+        assert!(message.contains("stopped unexpectedly"), "{message}");
+    }
+
+    // --- F-04 guarded render + F-05 stream-error latch ----------------------
+
+    #[test]
+    fn guarded_render_silence_on_panic_and_latches_once() {
+        let failed = AtomicBool::new(false);
+        let slot: Mutex<Option<String>> = Mutex::new(None);
+
+        // Normal path: render output preserved, nothing latched.
+        let mut buf = vec![0.0f32; 4];
+        guarded_render::<f32, _>(&mut buf, &failed, &slot, |data: &mut [f32]| {
+            for sample in data.iter_mut() {
+                *sample = 0.5;
+            }
+        });
+        assert_eq!(buf, vec![0.5f32; 4]);
+        assert!(!failed.load(Ordering::SeqCst));
+        assert!(lock_mutex(&slot).is_none());
+
+        // Panic path (the panic lines in test output are expected):
+        // partial writes and pre-existing samples are fully silenced,
+        // the failure latches, and the slot records the message once.
+        let mut buf = vec![0.25f32; 4];
+        guarded_render::<f32, _>(&mut buf, &failed, &slot, |data: &mut [f32]| {
+            data[0] = 0.9;
+            panic!("fake render boom");
+        });
+        assert_eq!(buf, vec![0.0f32; 4], "panic must silence the whole block");
+        assert!(failed.load(Ordering::SeqCst));
+        assert_eq!(lock_mutex(&slot).as_deref(), Some(CALLBACK_PANIC_MESSAGE));
+
+        // Drain like `poll_events` does, WITHOUT a stream rebuild:
+        // the latch still suppresses the render (no second panic)
+        // and any second recording.
+        let drained = {
+            let mut guard = lock_mutex(&slot);
+            guard.take()
+        };
+        assert_eq!(drained.as_deref(), Some(CALLBACK_PANIC_MESSAGE));
+        let invoked = AtomicBool::new(false);
+        let mut buf = vec![0.75f32; 2];
+        guarded_render::<f32, _>(&mut buf, &failed, &slot, |data: &mut [f32]| {
+            invoked.store(true, Ordering::SeqCst);
+            for sample in data.iter_mut() {
+                *sample = 1.0;
+            }
+        });
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "latched render must be skipped"
+        );
+        assert_eq!(buf, vec![0.0f32; 2]);
+        assert!(lock_mutex(&slot).is_none(), "no repeated panic recording");
+
+        // Per-format silence is the converted zero, not f32's: u8 -> 128.
+        let failed_u8 = AtomicBool::new(false);
+        let slot_u8: Mutex<Option<String>> = Mutex::new(None);
+        let mut buf_u8 = vec![0u8; 3];
+        guarded_render::<u8, _>(&mut buf_u8, &failed_u8, &slot_u8, |data: &mut [u8]| {
+            data[0] = 7;
+            panic!("fake u8 render boom");
+        });
+        assert_eq!(buf_u8, vec![128u8; 3], "u8 silence is the U8 offset zero");
+        assert!(failed_u8.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stream_error_latch_first_wins_and_skips_format_when_full() {
+        let slot: Mutex<Option<String>> = Mutex::new(None);
+        latch_stream_error_once(&slot, || "first".to_string());
+        assert_eq!(lock_mutex(&slot).as_deref(), Some("first"));
+
+        // Slot occupied: the lock-check returns before formatting at
+        // all (F-05: no format/allocation behind the slot lock).
+        let formatted = AtomicBool::new(false);
+        latch_stream_error_once(&slot, || {
+            formatted.store(true, Ordering::SeqCst);
+            "second".to_string()
+        });
+        assert!(!formatted.load(Ordering::SeqCst));
+        assert_eq!(
+            lock_mutex(&slot).as_deref(),
+            Some("first"),
+            "first error wins"
+        );
     }
 
     // --- Hardware smoke (manual only) ---------------------------------------

@@ -217,7 +217,7 @@ jobs:
         # Phase 2 (§6): push = k=3 subset [1,2,3]; PR/schedule/dispatch =
         # full [1..10] (changes job emits e2e_shards). Total stays 10 in
         # the shard-plan call below, so per-shard wall is unchanged.
-        shard: ${{ fromJSON(needs.changes.outputs.e2e_shards) }}
+        shard: ${{ fromJSON(needs.changes.outputs.e2e_shards || '[1,2,3,4,5,6,7,8,9,10]') }}
     env:
       # Google Chrome, as used locally: Playwright's bundled Chromium on Linux
       # has no proprietary codecs (H.264/AAC), which the export, multicam,

@@ -93,9 +93,10 @@
 //! app status display / manual verification in the PUMP-MIRROR-SPEC
 //! V-steps (the `app.rs` wiring is a follow-up; see that method's docs).
 //!
-//! ffmpeg lookup: `OPENREEL_FFMPEG`, then the desktop-tauri spellings
-//! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then bare `"ffmpeg"`
-//! on PATH.
+//! ffmpeg lookup: delegated to [`crate::export::ffmpeg_program`]
+//! (T1574, mirroring T1510) — `OPENREEL_FFMPEG`, then
+//! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then a `PATH`
+//! search, else bare `"ffmpeg"` (see [`ffmpeg_path`]).
 
 use egui::{
     Align2, Button, Color32, ColorImage, Context, FontId, Label, Pos2, Rect, Sense, Slider,
@@ -348,21 +349,37 @@ pub fn rgba_to_color_image(rgba: &[u8], width: u32, height: u32) -> Result<Color
     ))
 }
 
-/// ffmpeg binary to run: `OPENREEL_FFMPEG`, then `OPENREEL_FFMPEG_PATH` /
-/// `OPENEDITOR_FFMPEG_PATH` (the desktop-tauri spellings), else `"ffmpeg"`.
+/// ffmpeg binary to run, by delegating to [`crate::export::ffmpeg_program`]
+/// (T1574, mirroring export's T1510 delegation to
+/// `editor_core::audio_probe::resolve_ffmpeg_program`).
+///
+/// Env diff (preview's old chain vs. the delegated editor-core chain):
+/// both read, in the same order, `OPENREEL_FFMPEG` ->
+/// `OPENREEL_FFMPEG_PATH` -> `OPENEDITOR_FFMPEG_PATH`, skipping
+/// empty/whitespace-only values — preview's chain is a strict subset,
+/// so there are no preview-only env vars to pre-check ahead of the
+/// delegation. Behaviour changes inherited from the delegation (the
+/// same ones T1510 accepted for export): a configured-but-missing
+/// env value no longer reaches the spawn verbatim — editor-core
+/// returns `Err` with no `PATH` fall-through inside the resolver and
+/// export degrades that to bare `"ffmpeg"` for the OS `PATH` lookup;
+/// with no env value set, an explicit `PATH` hit (on Windows also
+/// `ffmpeg.exe` per `PATHEXT`) is returned instead of bare
+/// `"ffmpeg"`; and a non-UTF-8 env value, previously dropped by
+/// `std::env::var`, is now honoured verbatim (via `var_os`) when it
+/// names an existing file. The result stays infallible and never
+/// empty.
 pub fn ffmpeg_path() -> PathBuf {
-    for key in [
-        "OPENREEL_FFMPEG",
-        "OPENREEL_FFMPEG_PATH",
-        "OPENEDITOR_FFMPEG_PATH",
-    ] {
-        if let Ok(v) = std::env::var(key) {
-            if !v.trim().is_empty() {
-                return PathBuf::from(v.trim());
-            }
-        }
-    }
-    PathBuf::from("ffmpeg")
+    ffmpeg_path_from(crate::export::ffmpeg_program)
+}
+
+/// Pure core of [`ffmpeg_path`], with the export resolution injected
+/// so tests pin the `OsString` -> [`PathBuf`] conversion without
+/// reading or mutating the process environment or filesystem: the
+/// resolved program (an env winner, an explicit `PATH` hit, or the
+/// bare-`"ffmpeg"` fallback) passes through verbatim.
+fn ffmpeg_path_from<F: FnOnce() -> OsString>(resolve: F) -> PathBuf {
+    PathBuf::from(resolve())
 }
 
 /// ffmpeg `crop` filter for `crop`, or `None` when there is nothing to
@@ -2752,6 +2769,39 @@ mod tests {
         assert_eq!(expected_rgba_bytes(0, 5), None);
         assert_eq!(expected_rgba_bytes(2, 2), Some(16));
         assert_eq!(expected_rgba_bytes(u32::MAX, u32::MAX), None);
+    }
+
+    // --- ffmpeg lookup (T1574) ----------------------------------------------
+
+    #[test]
+    fn ffmpeg_path_delegates_to_export_program() {
+        // T1574: env precedence (`OPENREEL_FFMPEG` ->
+        // `OPENREEL_FFMPEG_PATH` -> `OPENEDITOR_FFMPEG_PATH`, blank
+        // counts as unset) and the `PATH` search now live behind
+        // `crate::export::ffmpeg_program` (editor-core
+        // `resolve_ffmpeg_program`, pinned by its and export's own
+        // tests); preview's old chain was a strict subset of that
+        // chain, so there is no preview-only env var left to pin
+        // here. This test pins only the preview wrapper's contract
+        // on top of delegation: the resolved `OsString` converts to
+        // a `PathBuf` verbatim, including the bare-`"ffmpeg"`
+        // fallback export degrades resolution failures to.
+        assert_eq!(
+            ffmpeg_path_from(|| OsString::from("/opt/ffmpeg-a")),
+            PathBuf::from("/opt/ffmpeg-a")
+        );
+        assert_eq!(
+            ffmpeg_path_from(|| OsString::from("/opt/bin/ffmpeg.exe")),
+            PathBuf::from("/opt/bin/ffmpeg.exe")
+        );
+        assert_eq!(
+            ffmpeg_path_from(|| OsString::from("ffmpeg")),
+            PathBuf::from("ffmpeg")
+        );
+
+        // The real delegation is infallible and never empty,
+        // whatever the host environment/`PATH` hold.
+        assert!(!ffmpeg_path().as_os_str().is_empty());
     }
 
     // --- ffmpeg argv --------------------------------------------------------

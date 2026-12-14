@@ -163,11 +163,13 @@ describe("Desktop shared application", () => {
     const bridge = (window as unknown as { openreel: Record<string, unknown> }).openreel;
     const w = window as unknown as Record<string, unknown>;
     bridge.__tauri = true;
+    w.__TAURI__ = { core: { invoke } };
     w.__TAURI_INTERNALS__ = { invoke };
     try {
       act(() => menuAction("openLicenses"));
       await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_licenses_dir"));
     } finally {
+      delete w.__TAURI__;
       delete w.__TAURI_INTERNALS__;
       delete bridge.__tauri;
     }
@@ -179,6 +181,7 @@ describe("Desktop shared application", () => {
     const bridge = (window as unknown as { openreel: Record<string, unknown> }).openreel;
     const w = window as unknown as Record<string, unknown>;
     bridge.__tauri = true;
+    w.__TAURI__ = { core: { invoke } };
     w.__TAURI_INTERNALS__ = { invoke };
     try {
       act(() => menuAction("openLicenses"));
@@ -192,6 +195,7 @@ describe("Desktop shared application", () => {
       expect(useProjectStore.getState().project).toBe(project);
     } finally {
       useProjectStore.setState({ error: null });
+      delete w.__TAURI__;
       delete w.__TAURI_INTERNALS__;
       delete bridge.__tauri;
     }

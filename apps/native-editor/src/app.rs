@@ -34,13 +34,15 @@
 //!   `CpalCaptureBackend` is driven off panel transitions (monitor /
 //!   record / stop-repair / cancel) with a per-frame stream-error
 //!   poll and Settings twin-sync (see `voiceover_window`).
-//! - Export (T709): `export_dialog::ExportDialogState` hosted in a
-//!   toggled `egui::Window` (File > Export MP4..., `export_open` bool,
-//!   mirroring the voiceover window); confirming enqueues on the shared
-//!   `export_queue::ExportQueue` and starts its real ffmpeg runner on a
-//!   background thread, fed by a per-frame synchronous preview grab of
-//!   the selected (else first visual) clip's source — single-clip only,
-//!   no timeline compositing and no audio WAV mixdown yet (see
+//! - Export (T709/T1561): `export_dialog::ExportDialogState` hosted
+//!   in a toggled `egui::Window` (File > Export MP4..., `export_open`
+//!   bool, mirroring the voiceover window); confirming enqueues on
+//!   the shared `export_queue::ExportQueue` and starts its real
+//!   ffmpeg runner on a background thread. With a typed project the
+//!   native-direct path renders the cuts-only timeline (video concat
+//!   + audio mixdown); without one the legacy path feeds the runner
+//!   by per-frame synchronous preview grabs of the selected (else
+//!   first visual) clip's source — single-clip only (see
 //!   `start_export`).
 //! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
 //!   timeline clips (`undo::MoveClipCommand` with an index-based apply
@@ -3461,11 +3463,15 @@ impl NativeEditorApp {
         }
     }
 
-    /// Start the export the dialog just confirmed (T709): enqueue via
+    /// Start the export the dialog just confirmed (T709): with a
+    /// typed project present, native-direct via
+    /// [`Self::start_native_export`] (T1561, spec §12 Phase 2);
+    /// otherwise (no typed project) enqueue via
     /// [`crate::export_dialog::ExportDialogState::confirm_and_start_export`]
     /// and keep the runner/handle for polling and cancellation.
     ///
-    /// Frame provider: per-frame *synchronous* grabs via the public
+    /// Legacy frame provider (no-typed-project fallback only):
+    /// per-frame *synchronous* grabs via the public
     /// [`crate::preview::grab_frame_rgba_with`] (one ffmpeg spawn +
     /// seek per frame, scaled to the dialog's width/height). That is
     /// slow, but it is the simplest correct source: every frame index
@@ -3478,36 +3484,34 @@ impl NativeEditorApp {
     /// to bridge to. The runner calls the provider sequentially in
     /// frame order on its writer thread regardless.
     ///
-    /// Limitations (documented here and in the dialog/status text):
-    /// only the selected/first visual clip's source is rendered — no
-    /// timeline compositing (later clips, text overlays, transforms,
-    /// gaps) — and no audio: `wav` is `None` because no native mixdown
-    /// is rendered yet (the runner config supports a WAV later).
-    /// With no source media the provider returns
+    /// Legacy limitations (documented here and in the dialog/status
+    /// text): only the selected/first visual clip's source is
+    /// rendered — no timeline compositing (later clips, text
+    /// overlays, transforms, gaps) — and no audio: `wav` is `None`
+    /// because no native mixdown is rendered on that path. With no
+    /// source media the provider returns
     /// `Err("no source media for export")`, so the job fails honestly
-    /// instead of encoding invented frames.
+    /// instead of encoding invented frames. The native path's P0
+    /// scope is the cuts-only limitation in `export_window`.
     fn start_export(&mut self) {
         if self.export_job_id.is_some() {
             return;
         }
-        // T1318 Phase 2 demux (PARTIAL, APP-BUNDLE-3B-SEQUENCE §S12):
-        // with a typed project present the routing rule (spec §2) is
+        // T1318 Phase 2 demux (APP-BUNDLE-3B-SEQUENCE §S12, spec §2):
+        // with a typed project present the routing rule is
         // native-direct — extract first; an ineligible project
         // (multi-track, gaps/overlaps, unsupported features…) is a
         // named `stage 'extract'` failure with NO spawn and NO
         // silent fallback to single-clip. Caption burn-in on this
-        // path is the spec §10.5 binding reject (Phase 3). An
-        // *eligible* extraction falls through to the legacy
-        // provider path below for now: the native queue runner
-        // (spec Phase 1 sibling in `export_queue.rs` —
-        // `run_next_in_background_native` owning §6 progress weights
-        // + §7 cancel polling over `run_native_export`, whose
-        // `loudness_two_pass` would take the dialog loudnorm toggle
-        // via `NativeExportStages`) has not landed, and
-        // `export_queue.rs` is another owner's file in this wave —
-        // that enqueue is the gated remainder. The legacy path
-        // already threads the loudnorm toggle through
-        // `confirm_and_start_export`, so no toggle handling is lost.
+        // path stays the spec §10.5 binding reject (Phase 3). An
+        // *eligible* extraction goes to `start_native_export`
+        // (T1561): the T1535 queue runner
+        // (`run_next_in_background_native`, spec §6 progress weights
+        // + §7 cancel polling) over ONE enqueue, with the resolved
+        // ffmpeg program and the dialog loudnorm toggle threaded
+        // via `with_loudnorm`; cancel/sync plumbing is the shared
+        // legacy one below. No typed project → the legacy provider
+        // path, unchanged.
         if self.project_file.is_some() {
             if self.export_dialog.burn_in_captions {
                 let message = "stage 'extract': caption burn-in is not \
@@ -3547,20 +3551,33 @@ impl NativeEditorApp {
                     extract_height,
                 )
             });
-            if let Some(Err(error)) = extracted {
-                // Extractor errors are already `stage 'extract':`
-                // prefixed by construction; never double-prefix.
-                let message = if error.starts_with("stage 'extract':") {
-                    error
-                } else {
-                    format!("stage 'extract': {error}")
-                };
-                self.export_dialog.result = Some(Err(message.clone()));
-                self.status_line = format!("Export failed: {message}");
-                return;
+            match extracted {
+                Some(Err(error)) => {
+                    // Extractor errors are already `stage 'extract':`
+                    // prefixed by construction; never double-prefix.
+                    // Named failure: spawn nothing, NO fallback (spec §2).
+                    let message = if error.starts_with("stage 'extract':") {
+                        error
+                    } else {
+                        format!("stage 'extract': {error}")
+                    };
+                    self.export_dialog.result = Some(Err(message.clone()));
+                    self.status_line = format!("Export failed: {message}");
+                    return;
+                }
+                Some(Ok(tuple)) => {
+                    // Eligible: native-direct enqueue (see the demux
+                    // note above). Return so the legacy provider
+                    // path below is never reached (and never
+                    // double-enqueues) on this branch.
+                    self.start_native_export(tuple);
+                    return;
+                }
+                // The typed project vanished between the `is_some`
+                // check and the map above (unreachable single-
+                // threaded, but harmless): fall through to legacy.
+                None => {}
             }
-            // Eligible: native enqueue gated on the queue-side
-            // runner (see the demux note above) — legacy carries.
         }
         let source = self.export_source();
         let width = self.export_dialog.settings.width;
@@ -3674,6 +3691,120 @@ impl NativeEditorApp {
                     _ => "Export failed to start".to_string(),
                 };
                 self.status_line = message;
+            }
+        }
+    }
+
+    /// Native-direct start for an eligible typed project (T1561,
+    /// EXPORT-RUNNER-INTEGRATION-SPEC §12 Phase 2 + §9; queue runner
+    /// T1535 §12 Phase 1): `NativeExportPlan::from(tuple)` from the
+    /// extractor, build the runner with the resolved ffmpeg program
+    /// ([`crate::export::ffmpeg_program`]) and the dialog loudnorm
+    /// toggle (`with_loudnorm(self.export_dialog.loudnorm)`),
+    /// enqueue ONE job, then claim it via
+    /// [`crate::export_queue::run_next_in_background_native`]. The
+    /// job id is known directly from the enqueue (no legacy
+    /// post-confirm queue scan); the runner/handle/job-id fields and
+    /// the cancel/sync plumbing (`poll_export_job` /
+    /// `cancel_export_job` / `sync_from_queue`) are the shared ones.
+    /// `wav_path` stays `None` and `total_frames` stays `0`: on the
+    /// native path the mixdown WAV is a stage product and there is
+    /// no frame provider (the runner ignores both legacy inputs).
+    fn start_native_export(
+        &mut self,
+        tuple: (
+            Vec<crate::export::ExportClipSpec>,
+            Vec<crate::audio_mixdown::MixdownClip>,
+            f64,
+        ),
+    ) {
+        // Same settings gate as the legacy
+        // `confirm_and_start_export`: invalid settings record the
+        // dialog result, enqueue nothing, spawn nothing. (Width /
+        // height were already extractor-checked; this also covers
+        // fps/bitrate/output-path.)
+        if let Some(error) =
+            crate::export_dialog::settings_error(&self.export_dialog.settings)
+        {
+            self.export_dialog.result = Some(Err(error.clone()));
+            self.status_line = format!("Export failed: {error}");
+            return;
+        }
+        let plan = crate::export_queue::NativeExportPlan::from(tuple);
+        // §9 start-status counts, computed before `plan` moves into
+        // the worker call: "{n} clips{, with audio} — native
+        // timeline export". The ", captions burned in" clause never
+        // applies here: burn-in was rejected above (§10.5, Phase 3).
+        let clip_scope = if plan.audio_clips.is_empty() {
+            format!("{} clips", plan.video_clips.len())
+        } else {
+            format!("{} clips, with audio", plan.video_clips.len())
+        };
+        let output = self
+            .export_dialog
+            .settings
+            .output_path
+            .to_string_lossy()
+            .into_owned();
+        let fps = {
+            let dialog_fps = self.export_dialog.settings.fps;
+            if dialog_fps.is_finite() && dialog_fps > 0.0 {
+                dialog_fps
+            } else {
+                self.transport.frame_rate()
+            }
+        };
+        self.export_total_frames =
+            crate::export_dialog::frame_count_for_duration(plan.duration_sec, fps);
+        // SINGLE enqueue (the legacy confirm enqueues internally;
+        // this path must not also fall through to it): the dialog
+        // helper clones the settings, labels the job by file name,
+        // and allocates the id `run_next_in_background_native`
+        // claims below.
+        let job_id = self.export_dialog.enqueue_to_queue(&self.export_queue);
+        self.export_dialog.started = true;
+        self.export_dialog.progress = None;
+        self.export_dialog.result = None;
+        let runner = Arc::new(
+            crate::export_queue::ExportRunner::new(crate::export_queue::ExportRunnerConfig {
+                ffmpeg_program: crate::export::ffmpeg_program(),
+                wav_path: None,
+                duration_sec: plan.duration_sec,
+                total_frames: 0,
+            })
+            .with_loudnorm(self.export_dialog.loudnorm),
+        );
+        match crate::export_queue::run_next_in_background_native(
+            Arc::clone(&self.export_queue),
+            Arc::clone(&runner),
+            plan,
+        ) {
+            Some(handle) => {
+                self.export_runner = Some(runner);
+                self.export_handle = Some(handle);
+                self.export_job_id = Some(job_id);
+                self.status_line =
+                    format!("Exporting {output} ({clip_scope} — native timeline export)");
+                // §S3.2 write-back, as on the legacy start above:
+                // remember this export's directory for the next
+                // dialog open; a bare file name leaves it alone.
+                if let Some(parent) = std::path::Path::new(&output).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        self.settings
+                            .set_last_export_dir(Some(&parent.to_string_lossy()));
+                        let _ = self.settings.save();
+                    }
+                }
+            }
+            None => {
+                // Worker start failure (single-flight refusal or a
+                // thread-spawn failure with the claim restored to
+                // `Queued`): mirror the legacy confirm's named
+                // failure; the enqueued job is left queued, exactly
+                // as a legacy `None` leaves its job.
+                let message = "failed to start the export worker thread".to_string();
+                self.export_dialog.result = Some(Err(message.clone()));
+                self.status_line = format!("Export failed: {message}");
             }
         }
     }
@@ -3793,16 +3924,15 @@ impl NativeEditorApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 export_clicked = self.export_dialog.ui(ui, total_frames);
-                // Single-clip limitation (see `start_export`): the
-                // dialog itself renders settings/progress only. The
-                // spec §9 P0-scope label swap lands with the native
-                // queue runner (the T1318 demux's gated remainder) —
-                // until then eligible projects still export through
-                // the legacy single-clip path, so this label stays
-                // the accurate one.
+                // Spec §9 P0-scope label (static text): eligible
+                // typed projects now export through the native
+                // queue runner (T1535/T1561), so the former
+                // single-clip limitation label is replaced. The
+                // dialog itself renders settings/progress only.
                 ui.label(
-                    "Exports the selected (else first visual) clip only — \
-                     no timeline compositing, and no audio yet.",
+                    "Cuts-only timeline export: one video track, contiguous clips. \
+                     Transitions, effects, overlays and text clips are not supported \
+                     yet and will be reported, not dropped.",
                 );
                 if running && ui.button(cancel_label.as_str()).clicked() {
                     cancel_clicked = true;
@@ -7165,6 +7295,102 @@ mod tests {
             other => panic!("expected burn-in reject, got {other:?}"),
         }
         assert_eq!(app.export_job_id, None);
+    }
+
+    #[test]
+    fn start_export_eligible_typed_project_starts_native_worker() {
+        // T1561 (spec §12 Phase 2): an eligible typed project takes
+        // the native-direct path — exactly ONE job enqueued with the
+        // dialog settings, the dialog loudnorm toggle threaded into
+        // the runner, and the worker claimed on a background thread.
+        // The plan is video-only (`has_audio` pinned false, so the
+        // mixdown/loudness stages are skipped) and the clip source
+        // is bogus, so whether or not ffmpeg exists on this machine
+        // the worker fails named at stage 'video' (missing binary
+        // or missing input) and nothing reaches the output path
+        // (the default bare `output.mp4`, which also keeps the
+        // §S3.2 last-export-dir write-back out of the test).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let pool_item =
+            media_pool::MediaItem::new("openreel-t1561-no-such-source.mp4");
+        let mut media_item =
+            model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+        media_item.metadata.has_audio = Some(false);
+        file.project.media_library.items.push(media_item);
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        app.export_dialog.loudnorm = true;
+        let expected_output = app.export_dialog.settings.output_path.clone();
+
+        app.start_export();
+
+        let job_id = app.export_job_id.expect("native job claimed");
+        assert!(
+            app.export_runner
+                .as_ref()
+                .is_some_and(|runner| runner.loudnorm()),
+            "dialog loudnorm toggle threaded into the native runner"
+        );
+        // §9 start status: extractor counts, no audio on this plan.
+        assert!(
+            app.status_line.contains("1 clips")
+                && app.status_line.contains("native timeline export")
+                && !app.status_line.contains("with audio"),
+            "native start status per spec §9: {}",
+            app.status_line
+        );
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(
+                queue.jobs.len(),
+                1,
+                "single enqueue on the native path (no legacy double-enqueue)"
+            );
+            let job = queue.get(job_id).expect("native job in queue");
+            assert_eq!(
+                job.settings.output_path, expected_output,
+                "job carries the dialog settings (NativeExportPlan runs against them)"
+            );
+        }
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+
+        // Terminal state syncs into the dialog like the legacy path
+        // (poll_export_job's sync_from_queue step, without egui).
+        {
+            let queue = app
+                .export_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            app.export_dialog.sync_from_queue(&queue, job_id);
+            match queue.get(job_id).expect("native job in queue").state.clone() {
+                crate::export_queue::JobState::Failed { error } => assert!(
+                    error.starts_with("stage 'video':"),
+                    "video-only plan with bogus source fails at stage 'video': {error}"
+                ),
+                other => panic!("expected terminal Failed at stage 'video', got {other:?}"),
+            }
+        }
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert!(
+                message.starts_with("stage 'video':"),
+                "dialog mirrors the stage-named failure: {message}"
+            ),
+            other => panic!("expected stage-named dialog failure, got {other:?}"),
+        }
     }
 
     #[test]

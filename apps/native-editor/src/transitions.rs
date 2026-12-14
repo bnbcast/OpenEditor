@@ -474,7 +474,15 @@ pub struct TransitionKindInfo {
 /// There is no per-kind duration table in web core to mirror (only the
 /// `crossfade` 1s fallback — see the module docs), so these are the
 /// native panel's per-kind choices, all within the global range.
-pub const TRANSITION_KIND_INFOS: &[TransitionKindInfo] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers returned by [`filter_transition_kinds`] need not be
+/// `std::ptr::eq` to pointers taken from a separately iterated
+/// `const` copy (holds on some toolchains but not, e.g., in Linux
+/// CI). A `static` has one canonical address, so all lookups
+/// return pointers into the same table.
+pub static TRANSITION_KIND_INFOS: &'static [TransitionKindInfo] = &[
     TransitionKindInfo {
         kind: TransitionKind::Crossfade,
         display_name: "Crossfade",

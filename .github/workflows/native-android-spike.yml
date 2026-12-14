@@ -347,8 +347,11 @@ jobs:
       # script: line-by-line in separate shells, so state lives in one
       # bash process). Deliberately NO dump_tool.py/uiautomator asserts:
       # egui has no view hierarchy - pid + screencap + logcat are the
-      # evidence (plan section 3). Alpha id: disposable emulator only,
-      # uninstall first, never install over a real app.
+      # evidence (plan section 3). Post-launch section 7.2 probes
+      # (tap/resume/IME, in-script comments) append tap.png/resume.png/
+      # ime.png, covered by the evidence upload's *.png wildcard.
+      # Alpha id: disposable emulator only, uninstall first, never
+      # install over a real app.
       - name: Write emulator test script
         shell: bash
         run: |
@@ -374,6 +377,61 @@ jobs:
           adb exec-out screencap -p > launch.png; test -s launch.png
           adb logcat -d -t 500 > logcat.txt || true
           grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter" logcat.txt || true
+          # Section 7.2 follow-up probes (ci-logs/ANDROID-SPIKE-RUNBOOK.md
+          # section 7.2 items 1-3): probe actions are non-fatal (|| true /
+          # warning) mirroring the dumpsys/grep style above; the pid
+          # asserts stay hard via test -n (set -e), as does test -s on
+          # each screencap (mirrors launch.png). Residual NOT-PROBED:
+          # no calibrated text-field coordinate (center tap only, so IME
+          # text landing is reviewer-judged from ime.png, not asserted),
+          # and section 7.2 item 4 (gfxinfo / aapt / zipalign) is not in
+          # this script.
+          echo "=== probe 1: tap at screen center ==="
+          WM_SIZE=$(adb shell wm size 2>&1 | tr -d '\r' | grep -Eo '[0-9]+x[0-9]+' | tail -n 1 || true)
+          echo "wm size (probe 1): ${WM_SIZE:-unparsed}"
+          CENTER_X=""
+          CENTER_Y=""
+          if [ -n "${WM_SIZE:-}" ]; then
+            CENTER_X=$(( ${WM_SIZE%%x*} / 2 ))
+            CENTER_Y=$(( ${WM_SIZE##*x} / 2 ))
+          fi
+          echo "tap center coords: ${CENTER_X:-none},${CENTER_Y:-none}"
+          if [ -n "$CENTER_X" ] && [ -n "$CENTER_Y" ]; then
+            adb shell input tap "$CENTER_X" "$CENTER_Y" || echo "::warning::input tap failed (non-fatal tap probe)"
+          else
+            echo "::warning::wm size unparsed - skipping tap (non-fatal tap probe)"
+          fi
+          sleep 1
+          PID=$(adb shell pidof "$APP_ID" || true); echo "app pid after tap: ${PID:-none}"; test -n "$PID"
+          adb exec-out screencap -p > tap.png; test -s tap.png
+          echo "=== probe 2: suspend/resume (HOME + relaunch) ==="
+          adb shell input keyevent HOME || echo "::warning::HOME keyevent failed (non-fatal resume probe)"
+          sleep 2
+          PID=$(adb shell pidof "$APP_ID" || true); echo "app pid after HOME (may be cached): ${PID:-none}"
+          if [ -z "${PID:-}" ]; then
+            echo "::warning::pidof empty after HOME - process may have been reaped; relaunching via am start below"
+          fi
+          adb shell am start -W -n "$COMPONENT" || echo "::warning::am start relaunch failed (pid assert follows)"
+          sleep 2
+          PID=$(adb shell pidof "$APP_ID" || true); echo "app pid after resume relaunch: ${PID:-none}"; test -n "$PID"
+          adb exec-out screencap -p > resume.png; test -s resume.png
+          echo "=== probe 3: IME / text entry (marker-only) ==="
+          adb shell ime list || echo "::warning::ime list failed (non-fatal IME probe)"
+          echo "IME-PROBE marker: ime list executed"
+          adb shell dumpsys input_method | grep -i -m 5 -E "inputmethod|mCurMethod" || true
+          echo "IME-PROBE marker: input method check executed"
+          if [ -n "${CENTER_X:-}" ] && [ -n "${CENTER_Y:-}" ]; then
+            adb shell input tap "$CENTER_X" "$CENTER_Y" || echo "::warning::IME center tap failed (non-fatal IME probe)"
+          else
+            echo "::warning::center coords unavailable - skipping IME tap (non-fatal IME probe)"
+          fi
+          adb shell input text spike || echo "::warning::input text spike failed (no focus expected; non-fatal IME probe)"
+          echo "IME-PROBE marker: input text spike attempted"
+          sleep 1
+          adb exec-out screencap -p > ime.png; test -s ime.png
+          PID=$(adb shell pidof "$APP_ID" || true); echo "app pid after IME probe: ${PID:-none}"; test -n "$PID"
+          echo "=== probe logcat tail (grep only, non-fatal) ==="
+          adb logcat -d -t 500 2>/dev/null | grep -E "FATAL|AndroidRuntime|panic|with_android_app|NoSuitableAdapter" || true
           ls -lh *.png logcat.txt
           EOS
 

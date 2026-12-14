@@ -103,7 +103,15 @@ pub struct SpeedPreset {
 /// reversing playback is the separate [`SpeedState::reverse`] toggle,
 /// so there is intentionally no `is_reverse_rate` helper; call sites
 /// that need direction should read `SpeedState::reverse`.
-pub const SPEED_PRESETS: &[SpeedPreset] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers returned by [`preset_for_rate`] / [`nearest_preset`]
+/// need not be `std::ptr::eq` to pointers taken from a separately
+/// iterated `const` copy (holds on some toolchains but not, e.g.,
+/// in Linux CI). A `static` has one canonical address, so all
+/// lookups return pointers into the same table.
+pub static SPEED_PRESETS: &'static [SpeedPreset] = &[
     SpeedPreset { label: "0.25×", rate: 0.25 },
     SpeedPreset { label: "0.5×", rate: 0.5 },
     SpeedPreset { label: "0.75×", rate: 0.75 },
@@ -145,8 +153,8 @@ pub fn preset_for_rate(rate: f64) -> Option<&'static SpeedPreset> {
 pub fn nearest_preset(rate: f64) -> &'static SpeedPreset {
     let clamped = clamp_rate(rate);
     let mut presets = SPEED_PRESETS.iter();
-    // SPEED_PRESETS is a non-empty const (8 entries); the expect is
-    // unreachable unless that const is edited to be empty.
+    // SPEED_PRESETS is a non-empty static (8 entries); the expect is
+    // unreachable unless that static is edited to be empty.
     let mut best = presets.next().expect("SPEED_PRESETS is non-empty");
     let mut best_diff = (clamp_rate(best.rate) - clamped).abs();
     for preset in presets {

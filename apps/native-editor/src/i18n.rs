@@ -65,10 +65,24 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Locale codes shipped in `packages/i18n/src`, in language-select order.
-pub const LOCALES: &[&str] = &["en", "zh-CN", "cs", "fr", "tr", "vi"];
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// the slice returned by [`available_locales`] need not be
+/// `std::ptr::eq` to a separately iterated `const` copy (holds on
+/// some toolchains but not, e.g., in Linux CI). A `static` has one
+/// canonical address, so all accessors return the same table.
+pub static LOCALES: &'static [&'static str] = &["en", "zh-CN", "cs", "fr", "tr", "vi"];
 
 /// `(locale code, autonym)` pairs for building a language-select list.
-pub const LANGUAGE_NAMES: &[(&str, &str)] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// the slice returned by [`languages`] need not be
+/// `std::ptr::eq` to a separately iterated `const` copy (holds on
+/// some toolchains but not, e.g., in Linux CI). A `static` has one
+/// canonical address, so all accessors return the same table.
+pub static LANGUAGE_NAMES: &'static [(&'static str, &'static str)] = &[
     ("en", "English"),
     ("zh-CN", "简体中文"),
     ("cs", "Čeština"),
@@ -100,7 +114,14 @@ const EMBEDDED_VI_JSON: &str = include_str!("../../../packages/i18n/src/vi.json"
 /// locales work in the shipped binary, which stages no locale files on
 /// disk (T743 Batch 0): the release `.exe` previously embedded only
 /// English, so every other language selection silently fell back to `en`.
-const EMBEDDED_DICTIONARIES: &[(&str, &str)] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// the slice returned by [`embedded_locales`] need not be
+/// `std::ptr::eq` to a separately iterated `const` copy (holds on
+/// some toolchains but not, e.g., in Linux CI). A `static` has one
+/// canonical address, so all accessors return the same table.
+static EMBEDDED_DICTIONARIES: &'static [(&'static str, &'static str)] = &[
     ("en", EMBEDDED_EN_JSON),
     ("zh-CN", EMBEDDED_ZH_CN_JSON),
     ("cs", EMBEDDED_CS_JSON),

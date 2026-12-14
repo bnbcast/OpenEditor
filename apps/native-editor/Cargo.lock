@@ -2577,6 +2577,7 @@ dependencies = [
  "sys-locale",
  "tungstenite",
  "wgpu",
+ "winit",
 ]
 
 [[package]]

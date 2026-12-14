@@ -301,7 +301,15 @@ pub struct AiProviderPreset {
 /// sourced from that list (base URLs via `AI_PROVIDER_DEFAULTS`
 /// at `ai-models.ts:32-36` / `OLLAMA_BASE_URL` at `:38`); nothing
 /// is invented beyond them.
-pub const AI_PROVIDER_PRESETS: &[AiProviderPreset] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers returned by [`preset_by_id`] need not be
+/// `std::ptr::eq` to pointers taken from a separately iterated
+/// `const` copy (holds on some toolchains but not, e.g., in Linux
+/// CI). A `static` has one canonical address, so all lookups
+/// return pointers into the same table.
+pub static AI_PROVIDER_PRESETS: &'static [AiProviderPreset] = &[
     // ai-models.ts:82-91 — `provider: "compatible"`, no key, no model yet.
     AiProviderPreset {
         id: "ollama",

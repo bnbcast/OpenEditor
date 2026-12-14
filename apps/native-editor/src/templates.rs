@@ -399,7 +399,15 @@ impl TemplateSpec {
 /// The nine built-in templates, in the web `BUILTIN_TEMPLATES` order.
 /// Gradient stops are the `TemplateThumb` fallback hues for each id
 /// converted from HSL (see the module docs).
-pub const BUILTIN_TEMPLATES: &[TemplateSpec] = &[
+///
+/// This is a `static`, not a `const`: every use of a `const` slice is
+/// inlined and may be materialized as a distinct promoted static, so
+/// pointers returned by [`template_by_id`] / [`search_templates`]
+/// need not be `std::ptr::eq` to pointers taken from a separately
+/// iterated `const` copy (holds on some toolchains but not, e.g.,
+/// in Linux CI). A `static` has one canonical address, so all
+/// lookups return pointers into the same table.
+pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
     TemplateSpec {
         id: "builtin-youtube-intro",
         name: "YouTube Intro",

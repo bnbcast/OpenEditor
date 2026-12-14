@@ -233,6 +233,172 @@ jobs:
             @("## Mesa software Vulkan (smoke only)", "", "- Mesa: FAILED - smoke runs without Lavapipe (see Mesa step log above)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
 
+      # Whisper sidecar staging (phase 1, NON-GATING): pinned whisper.cpp
+      # nightly b5907 zip + ggml-tiny.bin, following the Mesa pattern above
+      # (hash-verify-or-throw, marker + tripwire). Any failure is caught,
+      # logged as ::warning::, partial files are removed, and the job
+      # ships the bare exe exactly as before (honest degraded, phase 1);
+      # the step is also continue-on-error: true. A hash mismatch throws
+      # into the catch - a mismatched file is never staged silently.
+      # Size note (WHISPER-STAGING-DESIGN section 3.5): zip 9,168,428 B +
+      # model 77,691,713 B (74.1 MiB) vs baseline exe 15,938,560 B
+      # (15.2 MiB); blunt expectation: installed bundle ~105-125 MB
+      # (~7x today's exe). Extracted whisper-cli.exe+DLL size is unknown
+      # until measured (this step logs staged sizes; measure, don't guess).
+      # Layout: packaging below is FLAT - the Stage step copies only
+      # openeditor-native.exe into native-artifacts/ (no zip, no
+      # resources/ tree in this file today), so stage flat beside-exe in
+      # the artifact dir: whisper-cli.exe (+ sibling DLLs from the zip)
+      # and models/ggml-tiny.bin under native-artifacts/. Both rungs are
+      # supported by whisper_sidecar resolution (T1347: flat
+      # <exe_dir>/whisper-cli.exe, then <exe_dir>/models/ggml-tiny.bin).
+      # The Stage step's mkdir -p preserves these pre-staged files and
+      # its *.exe sums glob picks up whisper-cli.exe automatically.
+      # Placement: after Mesa (which itself follows the cargo build in
+      # this file), before smoke/packaging. Staging into
+      # native-artifacts/ (not the cached target/ tree) also keeps the
+      # ~74 MiB model out of the Cargo cache.
+      - name: Stage whisper.cpp sidecar + bundled tiny model (phase 1, non-gating)
+        if: ${{ runner.os == 'Windows' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Pinned artifacts (bump = deliberate task + re-spike, design sections 1.1/2)
+          $whisperBuild = 'b5907'
+          $whisperZipUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/$whisperBuild/whisper-bin-x64.zip"
+          $whisperZipSha256 = 'ECCA07B277D943E9B9F4712856A144B857271A6B333104E511E1988E80DB582B'
+          $whisperZipSize = 9168428
+          $hfRev = '5359861c739e955e79d9a303bcbc70fb988958b1'
+          $modelUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/$hfRev/ggml-tiny.bin"
+          $modelSha256 = 'BE07E048E1E599AD46341C8D2A135645097A538221678B7ACDD1B1919C6E1B21'
+          $modelSize = 77691713
+          $stageDir = 'native-artifacts'
+          $modelDir = Join-Path $stageDir 'models'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'whisper-bin-x64.zip'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'whisper-bin-x64'
+          $stagedCli = Join-Path $stageDir 'whisper-cli.exe'
+          $stagedModel = Join-Path $modelDir 'ggml-tiny.bin'
+          $stagedLicense = Join-Path $stageDir 'whisper-cli-LICENSE.txt'
+          $markerPath = Join-Path $env:RUNNER_TEMP ".whisper-staged-$($whisperZipSha256.Substring(0,8).ToLowerInvariant())"
+          function Invoke-DownloadWithRetry {
+            param(
+              [Parameter(Mandatory = $true)][string]$Url,
+              [Parameter(Mandatory = $true)][string]$OutFile,
+              [Parameter(Mandatory = $true)][string]$Label
+            )
+            $attempt = 1
+            while ($true) {
+              try {
+                Invoke-WebRequest -Uri $Url -OutFile $OutFile
+                Write-Host "${Label} downloaded on attempt ${attempt}: ${OutFile} ($((Get-Item $OutFile).Length) bytes)"
+                break
+              } catch {
+                if ($attempt -ge 3) { throw "${Label} download failed after ${attempt} attempts (${Url}): $($_.Exception.Message)" }
+                $delaySeconds = 5 * $attempt
+                Write-Host "::warning::${Label} download attempt ${attempt}/3 failed ($($_.Exception.Message)); retrying in ${delaySeconds}s"
+                Start-Sleep -Seconds $delaySeconds
+                $attempt++
+              }
+            }
+          }
+          try {
+            # Fresh marker per run: a stale marker must never make the
+            # tripwire pass for a staging attempt that failed this run.
+            Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.whisper-staged-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $stageDir, $modelDir, $extractDir | Out-Null
+            Invoke-DownloadWithRetry -Url $whisperZipUrl -OutFile $zipPath -Label 'whisper-bin-x64.zip'
+            $actualZipSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+            if ($actualZipSha256 -ne $whisperZipSha256) { throw "whisper-bin-x64.zip sha256 mismatch: expected ${whisperZipSha256}, got ${actualZipSha256} (${whisperZipUrl})" }
+            Write-Host "whisper-bin-x64.zip sha256 verified (${actualZipSha256}, $((Get-Item $zipPath).Length) bytes; pinned size ${whisperZipSize} bytes)"
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $cli = Get-ChildItem -Path $extractDir -Recurse -Filter 'whisper-cli.exe' -File | Select-Object -First 1
+            if (-not $cli) { throw "whisper-cli.exe not found under ${extractDir} after expanding whisper-bin-x64.zip" }
+            Copy-Item -Path $cli.FullName -Destination $stagedCli -Force
+            Write-Host "Staged whisper-cli.exe from zip layout $($cli.FullName) -> ${stagedCli} ($($cli.Length) bytes)"
+            # Sibling DLL closure: every *.dll beside whisper-cli.exe in
+            # the zip (design step 2 placeholder until the clean-dir
+            # spike writes an explicit allowlist; phase 1 non-gating).
+            $dlls = @(Get-ChildItem -Path $cli.DirectoryName -Filter '*.dll' -File)
+            foreach ($dll in $dlls) {
+              Copy-Item -Path $dll.FullName -Destination (Join-Path $stageDir $dll.Name) -Force
+              Write-Host "Staged sibling DLL $($dll.Name) ($($dll.Length) bytes)"
+            }
+            # MIT notice: copy the zip's LICENSE beside the exe when the
+            # zip carries one (design section 1.1 notices duty when bundling).
+            $license = Get-ChildItem -Path $cli.DirectoryName -File | Where-Object { $_.Name -like 'LICENSE*' } | Select-Object -First 1
+            if ($license) {
+              Copy-Item -Path $license.FullName -Destination $stagedLicense -Force
+              Write-Host "Staged LICENSE as whisper-cli-LICENSE.txt ($($license.Name), $($license.Length) bytes)"
+            } else {
+              Write-Host "::warning::No LICENSE* file beside whisper-cli.exe in the zip; staging without whisper-cli-LICENSE.txt (phase 1)"
+            }
+            Invoke-DownloadWithRetry -Url $modelUrl -OutFile $stagedModel -Label 'ggml-tiny.bin'
+            $modelItem = Get-Item $stagedModel
+            if ($modelItem.Length -ne $modelSize) { throw "ggml-tiny.bin size mismatch: expected ${modelSize}, got $($modelItem.Length) (${modelUrl})" }
+            $actualModelSha256 = (Get-FileHash -Path $stagedModel -Algorithm SHA256).Hash
+            if ($actualModelSha256 -ne $modelSha256) { throw "ggml-tiny.bin sha256 mismatch: expected ${modelSha256}, got ${actualModelSha256} (${modelUrl})" }
+            Write-Host "ggml-tiny.bin sha256 verified (${actualModelSha256}, $($modelItem.Length) bytes)"
+            # Internal tripwire asserts (pwsh test -s equivalents) - the
+            # marker below is written only after every check passes.
+            if (-not (Test-Path $stagedCli)) { throw "staged whisper-cli.exe missing: ${stagedCli}" }
+            if ((Get-Item $stagedCli).Length -le 0) { throw "staged whisper-cli.exe is empty: ${stagedCli}" }
+            if (-not (Test-Path $stagedModel)) { throw "staged model missing: ${stagedModel}" }
+            if ((Get-Item $stagedModel).Length -le 1MB) { throw "staged model too small (sanity >1MB): ${stagedModel} ($($modelItem.Length) bytes)" }
+            $markerLines = @(
+              "whisper_zip_url=${whisperZipUrl}",
+              "whisper_zip_sha256=${whisperZipSha256}",
+              "whisper_zip_size_bytes=${whisperZipSize}",
+              "model_url=${modelUrl}",
+              "model_sha256=${modelSha256}",
+              "model_size_bytes=${modelSize}",
+              "staged_cli=${stagedCli}",
+              "staged_cli_size_bytes=$((Get-Item $stagedCli).Length)",
+              "staged_model=${stagedModel}",
+              "staged_model_size_bytes=$($modelItem.Length)",
+              "staged_dll_count=$($dlls.Count)"
+            )
+            $markerLines | Out-File -FilePath $markerPath -Encoding utf8 -Force
+            Write-Host "WHISPER_STATUS=ok"
+            Write-Host "Staged whisper-cli.exe + models/ggml-tiny.bin beside exe in ${stageDir} (flat layout, sha256 verified); marker ${markerPath}"
+          } catch {
+            Write-Host "::warning::Whisper staging failed (phase 1 non-gating; shipping without bundled whisper-cli/model - honest degraded): $($_.Exception.Message)"
+            foreach ($partial in @($stagedCli, $stagedModel, $stagedLicense)) {
+              if (Test-Path $partial) { Remove-Item -Path $partial -Force -ErrorAction SilentlyContinue }
+            }
+            if ($dlls) {
+              foreach ($dll in $dlls) {
+                $partialDll = Join-Path $stageDir $dll.Name
+                if (Test-Path $partialDll) { Remove-Item -Path $partialDll -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.whisper-staged-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Write-Host "WHISPER_STATUS=failed (tripwire step below will also warn; packaging ships the bare exe)"
+          }
+
+      # Whisper tripwire (non-gating, mirrors Mesa above): the staging
+      # step is continue-on-error + inner catch, so key off the marker
+      # plus test -s style checks on the staged files instead of the
+      # step outcome. Missing/invalid staged files => ::warning:: plus
+      # a step-summary section; never fail the job here.
+      - name: Warn if Whisper staging failed (phase 1, ships without bundled Whisper)
+        if: always()
+        shell: pwsh
+        run: |
+          $stageDir = 'native-artifacts'
+          $cliPath = Join-Path $stageDir 'whisper-cli.exe'
+          $modelPath = Join-Path $stageDir 'models/ggml-tiny.bin'
+          $marker = Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.whisper-staged-*' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          $cliOk = (Test-Path $cliPath) -and ((Get-Item $cliPath -ErrorAction SilentlyContinue).Length -gt 0)
+          $modelOk = (Test-Path $modelPath) -and ((Get-Item $modelPath -ErrorAction SilentlyContinue).Length -gt 1MB)
+          if ($marker -and $cliOk -and $modelOk) {
+            Write-Host "WHISPER_STATUS=ok (marker $($marker.Name); whisper-cli.exe $((Get-Item $cliPath).Length) bytes, models/ggml-tiny.bin $((Get-Item $modelPath).Length) bytes)"
+            @("## Whisper sidecar (bundled, phase 1)", "", "- Whisper: ok (whisper-cli.exe + models/ggml-tiny.bin staged beside exe in native-artifacts/, sha256 verified at staging)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } else {
+            Write-Host "::warning::Whisper staging failed or did not run - shipping without bundled whisper-cli/model (phase 1 non-gating; see staging step log)"
+            @("## Whisper sidecar (bundled, phase 1)", "", "- Whisper: FAILED - shipping without bundled whisper-cli/model (phase 1 non-gating; see staging step log above)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+
       # Smoke launch of the raw built exe. windows-latest only — process/
       # window-title polling is the gate; a best-effort screenshot captured
       # while the process is still running (after the title is confirmed,
@@ -573,6 +739,10 @@ jobs:
           ls -lh native-artifacts
           cat native-artifacts/SHA256SUMS.txt
 
+      # Whisper paths below are present only when the phase-1 staging
+      # step above succeeded (it stages directly into native-artifacts/,
+      # beside the exe the Stage step copies in); when staging failed
+      # they match nothing and the always-present exe+sums still match.
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -582,6 +752,11 @@ jobs:
           path: |
             native-artifacts/openeditor-native.exe
             native-artifacts/SHA256SUMS.txt
+            native-artifacts/whisper-cli.exe
+            native-artifacts/models/ggml-tiny.bin
+            native-artifacts/whisper-cli-LICENSE.txt
+            native-artifacts/ggml*.dll
+            native-artifacts/whisper*.dll
 
       - name: Note on manual release request
         if: ${{ inputs.release == true && github.ref_type != 'tag' }}
@@ -611,6 +786,11 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(native-artifacts/*)
+          # Recursive regular-file list: whisper staging adds
+          # models/ggml-tiny.bin under native-artifacts/, which a flat
+          # native-artifacts/* glob would pass to gh as a directory.
+          # gh uploads release assets by basename, so the model ships
+          # as flat asset ggml-tiny.bin beside the exe (loader flat rung).
+          mapfile -t files < <(find native-artifacts -type f | sort)
           test "${#files[@]}" -gt 0
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
