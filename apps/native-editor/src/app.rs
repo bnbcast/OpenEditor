@@ -15154,6 +15154,114 @@ fn window_size_from_settings(settings: &settings::Settings) -> (f32, f32, bool) 
     )
 }
 
+/// Max wgpu surface recreations per launch attempt (T2435): after
+/// this many handler-approved recreations, further surface errors
+/// degrade to `SkipFrame` (white window, but idle) instead of
+/// reconfiguring the swapchain on every failed acquire forever.
+const MAX_SURFACE_RECREATIONS: usize = 3;
+
+/// Whether a wgpu surface-acquire error is recoverable by
+/// reconfiguring the swapchain (T2435): `Timeout` / `Lost` /
+/// `Outdated` yes, `OutOfMemory` no. Vendored `wgpu-22.1.0
+/// lib.rs:2224-2233` defines exactly those four unit variants:
+/// `Timeout` ("timeout ... while trying to acquire the next
+/// frame"), `Outdated` ("swap chain must be updated"), `Lost`
+/// ("swap chain ... needs to be recreated"), `OutOfMemory`.
+/// Recreating cannot fix `OutOfMemory` (it allocates more), so it
+/// skips without consuming the recreation budget (see
+/// [`surface_error_handler`]). Pure; no I/O.
+pub(crate) fn surface_error_recreates(error: &eframe::wgpu::SurfaceError) -> bool {
+    match error {
+        eframe::wgpu::SurfaceError::Timeout
+        | eframe::wgpu::SurfaceError::Lost
+        | eframe::wgpu::SurfaceError::Outdated => true,
+        eframe::wgpu::SurfaceError::OutOfMemory => false,
+    }
+}
+
+/// Bounded form of [`surface_error_recreates`] (T2435): a
+/// recoverable error recreates only while fewer than
+/// [`MAX_SURFACE_RECREATIONS`] recreations have already happened
+/// in this launch attempt. Pure; no I/O.
+pub(crate) fn surface_error_recreates_with_budget(
+    error: &eframe::wgpu::SurfaceError,
+    prior_recreations: usize,
+) -> bool {
+    surface_error_recreates(error) && prior_recreations < MAX_SURFACE_RECREATIONS
+}
+
+/// wgpu surface-error handler installed on both desktop wgpu
+/// builders (`LaunchAttempt::options`, `run_native_with_app`;
+/// T2435). Android inherits it via `options_android` delegating to
+/// `options()` — harmless on Android's wgpu path; the glow attempt
+/// never installs it (glow does not use `wgpu_options`).
+///
+/// Why: vendored egui-wgpu 0.29.1's default handler
+/// (`WgpuConfiguration::default`, `egui-wgpu lib.rs:321-330`)
+/// returns `SkipFrame` for EVERY `wgpu::SurfaceError`, so a wedged
+/// acquire (`Timeout`/`Lost` persisting on this machine's
+/// DX12/WARP path) drops every frame forever = permanent white
+/// window with no recovery, and `run_native_with_fallback`'s
+/// wgpu→glow retry never fires because `SkipFrame` never surfaces
+/// as a launch `Err`. Live evidence (parent GUI tests): builds
+/// @02c2e40/@6bb759f/@7cd8ad8 all white on DX12/WARP, fine via
+/// `WGPU_BACKEND=gl` and in CI (Lavapipe).
+///
+/// Mechanism (vendored): eframe clones `NativeOptions::wgpu_options`
+/// into the painter (`eframe wgpu_integration.rs:187-188`); per
+/// paint, `Painter::paint_and_update_textures` calls
+/// `surface.get_current_texture()` once (`egui-wgpu winit.rs:584`)
+/// and on `Err` invokes this handler exactly once
+/// (`winit.rs:591`). Returning `RecreateSurface` makes egui-wgpu
+/// immediately call `configure_surface` (`winit.rs:593`, which
+/// re-runs `get_default_config` + `surface.configure(...)`,
+/// `winit.rs:164-182` — wgpu's swapchain recreation, not a new
+/// `wgpu::Surface` object) and skip that frame; the next paint
+/// retries the acquire on the reconfigured swapchain. The handler
+/// field type is `Arc<dyn Fn(wgpu::SurfaceError) ->
+/// SurfaceErrorAction + Send + Sync>` (`egui-wgpu lib.rs:255`;
+/// actions at `lib.rs:209-216`).
+///
+/// Bound: the handler fires once per failed acquire (per paint),
+/// so an unbounded `RecreateSurface` on a permanently wedged
+/// adapter would busy-loop configure→timeout→configure every
+/// frame. It therefore counts recoverable attempts in an
+/// `AtomicUsize` and returns `SkipFrame` once the prior count
+/// reaches [`MAX_SURFACE_RECREATIONS`]. The counter is monotonic per
+/// handler instance (= per launch attempt): the handler has no
+/// success signal (it is only called on error), so there is no
+/// point at which a later successful present could reset it —
+/// after the budget is spent, this attempt stays white-but-idle
+/// rather than thrashing. (A real OS resize still reconfigures
+/// independently via `on_window_resized` -> `configure_surface`,
+/// `winit.rs:342,396`, so minimize/restore healing is unaffected
+/// by an exhausted budget.) Each approved recreation logs one
+/// stderr line with the error's `Display` (surface errors were
+/// previously silent apart from egui-wgpu's `log::warn`, which
+/// this app does not surface); non-recreatable and exhausted
+/// errors log nothing, so a wedged surface cannot flood stderr
+/// per frame.
+fn surface_error_handler() -> Arc<
+    dyn Fn(eframe::wgpu::SurfaceError) -> eframe::egui_wgpu::SurfaceErrorAction + Send + Sync,
+> {
+    let recreations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Arc::new(move |error: eframe::wgpu::SurfaceError| {
+        if !surface_error_recreates(&error) {
+            return eframe::egui_wgpu::SurfaceErrorAction::SkipFrame;
+        }
+        let prior = recreations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !surface_error_recreates_with_budget(&error, prior) {
+            return eframe::egui_wgpu::SurfaceErrorAction::SkipFrame;
+        }
+        eprintln!(
+            "openeditor-native: wgpu surface error ({error}); recreating surface (recreation {}/{})",
+            prior + 1,
+            MAX_SURFACE_RECREATIONS
+        );
+        eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+    })
+}
+
 /// One launch attempt in [`run_native_with_fallback`]'s chain.
 enum LaunchAttempt {
     /// wgpu renderer (see [`LaunchAttempt::options`] for the backend set).
@@ -15213,6 +15321,12 @@ impl LaunchAttempt {
                 | eframe::wgpu::Backends::GL;
             options.wgpu_options.power_preference =
                 eframe::wgpu::PowerPreference::HighPerformance;
+            // T2435: recover a wedged (DX12/WARP) swapchain by
+            // recreating it on acquire errors, instead of the
+            // vendored default SkipFrame-forever handler (see
+            // `surface_error_handler`). Wgpu attempt only; the glow
+            // attempt below never installs it.
+            options.wgpu_options.on_surface_error = surface_error_handler();
         }
         options
     }
@@ -15223,7 +15337,9 @@ impl LaunchAttempt {
     /// winit's event loop builder. The hook must be installed
     /// before `eframe::run_native` builds the loop or winit panics
     /// (winit `platform/android.rs`, T1460-verified). Desktop builds
-    /// never compile this fn.
+    /// never compile this fn. The T2435 wgpu surface-error handler
+    /// installed by `options()` carries over via this delegation
+    /// (harmless on Android's wgpu path; see `surface_error_handler`).
     #[cfg(target_os = "android")]
     fn options_android(
         self,
@@ -15384,7 +15500,7 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
     // settings (read before `app` moves into the creator closure).
     let (initial_w, initial_h, initial_maximized) =
         window_size_from_settings(&app.settings);
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([initial_w, initial_h])
             .with_maximized(initial_maximized)
@@ -15396,6 +15512,10 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
             ),
         ..Default::default()
     };
+    // T2435: same bounded surface-recreate handler as the wgpu
+    // launch attempt (this builder's default renderer is wgpu;
+    // see `surface_error_handler`).
+    options.wgpu_options.on_surface_error = surface_error_handler();
     eframe::run_native(
         "OpenEditor Native",
         options,
@@ -15406,6 +15526,52 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_error_recreates_table() {
+        // T2435: recoverable acquire errors recreate the surface;
+        // `OutOfMemory` recreating would only allocate more, so it
+        // skips. `wgpu::SurfaceError` has exactly these four unit
+        // variants (wgpu-22.1.0 lib.rs:2224-2233) and they are
+        // constructible here, so the full decision table is pinned.
+        // The bounded form additionally requires fewer than
+        // `MAX_SURFACE_RECREATIONS` prior recreations: the last
+        // in-budget prior recreates, the first exhausted prior
+        // (and anything beyond) skips, for every variant.
+        use eframe::wgpu::SurfaceError;
+        assert_eq!(MAX_SURFACE_RECREATIONS, 3);
+        let cases: [(SurfaceError, bool); 4] = [
+            (SurfaceError::Timeout, true),
+            (SurfaceError::Lost, true),
+            (SurfaceError::Outdated, true),
+            (SurfaceError::OutOfMemory, false),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(
+                surface_error_recreates(&error),
+                expected,
+                "recreates for {error:?}"
+            );
+            assert_eq!(
+                surface_error_recreates_with_budget(&error, 0),
+                expected,
+                "budget(0) for {error:?}"
+            );
+            assert_eq!(
+                surface_error_recreates_with_budget(&error, MAX_SURFACE_RECREATIONS - 1),
+                expected,
+                "budget(MAX-1) for {error:?}"
+            );
+            assert!(
+                !surface_error_recreates_with_budget(&error, MAX_SURFACE_RECREATIONS),
+                "budget(MAX) must skip for {error:?}"
+            );
+            assert!(
+                !surface_error_recreates_with_budget(&error, MAX_SURFACE_RECREATIONS + 100),
+                "budget(MAX+100) must skip for {error:?}"
+            );
+        }
+    }
 
     #[test]
     fn window_size_from_settings_table() {
