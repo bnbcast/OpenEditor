@@ -4,10 +4,11 @@
 //! How it works:
 //! - [`PreviewPane::set_source`] / [`PreviewPane::load_source`] take a media
 //!   path plus the probed dimensions (probing itself is out of scope here).
-//! - Whenever the playhead moves (transport buttons, seek slider, playback
-//!   tick, or an external [`TransportState`] mutation such as a timeline
-//!   scrub), [`PreviewPane::ui`] spawns a `std::thread` that runs ffmpeg
-//!   blocking, reads one raw RGBA frame from its stdout pipe, and sends an
+//! - Whenever the playhead crosses into a new frame (transport buttons,
+//!   seek slider, playback tick, or an external [`TransportState`] mutation
+//!   such as a timeline scrub), [`PreviewPane::ui`] spawns a `std::thread`
+//!   that runs ffmpeg blocking, reads one raw RGBA frame from its stdout
+//!   pipe, and sends an
 //!   [`egui::ColorImage`] back over an mpsc channel.
 //! - `ui` polls that channel every frame and uploads the image as an
 //!   [`egui::TextureHandle`] with `Context::load_texture`.
@@ -22,6 +23,23 @@
 //! colour-matrix handling), 8-bit `rgba` only (no
 //! `rgba64le`), no frame cache and no past-end bisection. Playback is a
 //! slideshow paced by ffmpeg spawns, not a decode stream.
+//!
+//! Playback loop (T526): [`PreviewPane::ui`] derives `dt` from the diff of
+//! egui input time (`InputState::time`) between frames (the previous frame's
+//! time is stored in the pane; the first frame and non-monotonic/non-finite
+//! clocks yield `dt == 0`, and the anchor is updated every frame — even
+//! while paused — so resuming does not jump). It then calls
+//! [`PreviewPane::tick`], which advances the transport and requests a grab
+//! only when the playhead crosses into a new frame (see [`should_grab`] /
+//! [`frame_index`]), reusing the one-grab-in-flight machinery.
+//!
+//! Limitation (slideshow vs realtime): each displayed frame is still a
+//! separate ffmpeg spawn + seek, so the achievable display rate is bounded
+//! by grab latency — typically well below the source fps. The playhead
+//! keeps realtime pace from the input clock, intermediate frames are
+//! dropped/coalesced while a grab is in flight, and there is no audio.
+//! True realtime playback would need a persistent decode stream (one
+//! long-lived ffmpeg process feeding frames continuously).
 //!
 //! ffmpeg lookup: `OPENREEL_FFMPEG`, then the desktop-tauri spellings
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then bare `"ffmpeg"`
@@ -61,6 +79,16 @@ fn sanitize_sec(sec: f64) -> f64 {
     }
 }
 
+/// Effective frame rate: the stored value when finite and positive,
+/// otherwise the 30 fps default used across this module.
+fn effective_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    }
+}
+
 impl TransportState {
     pub fn new(duration_sec: f64) -> Self {
         Self {
@@ -92,12 +120,7 @@ impl TransportState {
     /// most editors' frame-step keys.
     pub fn step_frame(&mut self, delta_frames: i32) {
         self.pause();
-        let fps = if self.frame_rate.is_finite() && self.frame_rate > 0.0 {
-            self.frame_rate
-        } else {
-            30.0
-        };
-        self.playhead_sec += delta_frames as f64 / fps;
+        self.playhead_sec += delta_frames as f64 / effective_fps(self.frame_rate);
         self.clamp_playhead();
     }
 
@@ -195,12 +218,14 @@ pub fn rgba_to_color_image(rgba: &[u8], width: u32, height: u32) -> Result<Color
             rgba.len()
         ));
     }
-    let pixels: Vec<Color32> = rgba[..expected]
-        .chunks_exact(4)
-        .map(|px| Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
-        .collect();
-    debug_assert_eq!(pixels.len(), (width as usize) * (height as usize));
-    Ok(ColorImage::new([width as usize, height as usize], pixels))
+    // egui 0.29: `ColorImage::new(size, color)` is a single-fill ctor;
+    // `from_rgba_unmultiplied` is the bulk RGBA ctor (same per-pixel
+    // `Color32::from_rgba_unmultiplied` conversion internally; its
+    // `w*h*4 == rgba.len()` assert is guaranteed by the check above).
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &rgba[..expected],
+    ))
 }
 
 /// ffmpeg binary to run: `OPENREEL_FFMPEG`, then `OPENREEL_FFMPEG_PATH` /
@@ -266,6 +291,41 @@ pub fn format_timecode(sec: f64) -> String {
     let minutes = (sec / 60.0) as u64;
     let rem = sec - minutes as f64 * 60.0;
     format!("{minutes:02}:{rem:04.1}")
+}
+
+/// Index of the frame containing `playhead_sec` at `fps`:
+/// `floor(sanitized_playhead * effective_fps)`. Negative/non-finite
+/// playheads sanitize to frame 0; an invalid `fps` falls back to 30 (see
+/// `effective_fps`). This assumes a constant frame rate — for VFR
+/// sources it is an approximation, like [`TransportState::step_frame`].
+pub fn frame_index(playhead_sec: f64, fps: f64) -> i64 {
+    (sanitize_sec(playhead_sec) * effective_fps(fps)).floor() as i64
+}
+
+/// Frame-boundary grab decision: a grab is needed when no frame has been
+/// requested yet ([`None`]) or when the playhead has crossed into a
+/// different frame than `last_frame` — forwards *or* backwards (e.g. a
+/// scrub/seek), not only forwards. Pure; the caller handles the
+/// one-grab-in-flight limit.
+pub fn should_grab(playhead_sec: f64, last_frame: Option<i64>, fps: f64) -> bool {
+    match last_frame {
+        None => true,
+        Some(last) => frame_index(playhead_sec, fps) != last,
+    }
+}
+
+/// Delta between successive egui input-clock samples (`InputState.time`
+/// values, in seconds). The first sample, a backwards jump, and
+/// non-finite inputs all yield `0.0` rather than a negative/huge step, so
+/// playback never jumps on a clock hiccup. Callers re-anchor to the
+/// latest finite sample every frame.
+fn input_time_dt(prev: Option<f64>, now_sec: f64) -> f64 {
+    match prev {
+        Some(prev) if prev.is_finite() && now_sec.is_finite() && now_sec >= prev => {
+            now_sec - prev
+        }
+        _ => 0.0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +426,7 @@ fn request_key(source: &PreviewSource, playhead_sec: f64) -> RequestKey {
 /// Stateful preview pane: current frame texture, transport, and the
 /// worker-thread/channel plumbing. Drive it with [`Self::ui`] each frame;
 /// it polls the frame channel and requests a new frame whenever the
-/// playhead (or source) changes.
+/// playhead crosses a frame boundary (or the source changes).
 pub struct PreviewPane {
     pub transport: TransportState,
     source: Option<PreviewSource>,
@@ -378,6 +438,15 @@ pub struct PreviewPane {
     next_seq: u64,
     last_attempted_key: Option<RequestKey>,
     last_error: Option<String>,
+    /// Frame index of the most recently *spawned* grab (set in
+    /// `spawn_grab`, whether or not that grab later succeeds — a failing
+    /// frame is not retried until the playhead crosses a boundary or a
+    /// forced retry clears it). Compared via [`should_grab`].
+    last_grabbed_frame: Option<i64>,
+    /// Previous frame's egui input-clock sample (`InputState.time`, secs),
+    /// for deriving the playback `dt` in [`Self::ui`]. Updated every
+    /// `ui` call, playing or not; `None` until the first finite sample.
+    prev_input_time: Option<f64>,
 }
 
 impl Default for PreviewPane {
@@ -393,6 +462,8 @@ impl Default for PreviewPane {
             next_seq: 0,
             last_attempted_key: None,
             last_error: None,
+            last_grabbed_frame: None,
+            prev_input_time: None,
         }
     }
 }
@@ -421,11 +492,7 @@ impl PreviewPane {
             playhead_sec: 0.0,
             playing: false,
             duration_sec: sanitize_sec(source.duration_sec),
-            frame_rate: if source.frame_rate.is_finite() && source.frame_rate > 0.0 {
-                source.frame_rate
-            } else {
-                30.0
-            },
+            frame_rate: effective_fps(source.frame_rate),
         };
         self.source = Some(source);
         self.texture = None;
@@ -437,6 +504,7 @@ impl PreviewPane {
         self.pending_seq = None;
         self.last_attempted_key = None;
         self.last_error = None;
+        self.last_grabbed_frame = None;
     }
 
     pub fn clear_source(&mut self) {
@@ -448,6 +516,7 @@ impl PreviewPane {
         self.pending_seq = None;
         self.last_attempted_key = None;
         self.last_error = None;
+        self.last_grabbed_frame = None;
     }
 
     pub fn source(&self) -> Option<&PreviewSource> {
@@ -468,6 +537,12 @@ impl PreviewPane {
 
     pub fn is_decoding(&self) -> bool {
         self.in_flight
+    }
+
+    /// Frame index of the most recently spawned grab, if any (see the
+    /// field docs; cleared by a source load/clear or a forced retry).
+    pub fn last_grabbed_frame(&self) -> Option<i64> {
+        self.last_grabbed_frame
     }
 
     /// Drain the frame channel (called internally by [`Self::ui`]; safe to
@@ -523,10 +598,64 @@ impl PreviewPane {
         }
     }
 
+    /// Playback `dt` from the newest egui input-clock sample: diff against
+    /// the previous frame's sample (stored in the pane) and re-anchor.
+    /// Called once per [`Self::ui`] frame, playing or not — anchoring
+    /// while paused is what keeps the first `dt` after pressing Play
+    /// small instead of spanning the whole pause.
+    fn delta_from_input_time(&mut self, now_sec: f64) -> f64 {
+        let dt = input_time_dt(self.prev_input_time, now_sec);
+        self.prev_input_time = if now_sec.is_finite() {
+            Some(now_sec)
+        } else {
+            None
+        };
+        dt
+    }
+
+    /// Advance playback by `dt_sec` (drive this once per frame while
+    /// playing; [`Self::ui`] does so from the input-clock diff — see
+    /// `delta_from_input_time`). `ctx` is only threaded through to
+    /// the existing one-in-flight grab machinery (repaint requests).
+    ///
+    /// When paused this is a no-op. When playing it delegates to
+    /// [`TransportState::tick`] (which pauses at the end of a known
+    /// duration), then requests a grab only if the playhead crossed into
+    /// a new frame since the last spawned grab ([`should_grab`]); the
+    /// request itself still respects the one-in-flight limit, so frames
+    /// are coalesced — never queued — while a grab is outstanding. The
+    /// end-of-media playhead remains eligible for a final grab on the
+    /// tick that pauses (subject to that same in-flight limit). While
+    /// still playing (with a valid source) a repaint is requested so the
+    /// loop keeps running in reactive (eframe) mode.
+    pub fn tick(&mut self, dt_sec: f64, ctx: &Context) {
+        if !self.transport.playing {
+            return;
+        }
+        self.transport.tick(dt_sec);
+        if should_grab(
+            self.transport.playhead_sec,
+            self.last_grabbed_frame,
+            self.transport.frame_rate,
+        ) {
+            self.request_frame_if_needed(ctx);
+        }
+        if self.transport.playing
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.width > 0 && s.height > 0)
+        {
+            ctx.request_repaint();
+        }
+    }
+
     /// Spawn a grab for the current playhead if the source is valid, no grab
-    /// is in flight, and this exact frame was not already attempted. (The
-    /// key check is on the *attempted* frame, so a failing ffmpeg is not
-    /// retried every frame — move the playhead or call
+    /// is in flight, the playhead is in a different frame than the last
+    /// spawned grab ([`should_grab`] — this also covers paused scrub/step
+    /// moves), and this exact millisecond position was not already
+    /// attempted. (Both checks are on the *attempted* frame, so a failing
+    /// ffmpeg is not retried every frame — cross a frame boundary or call
     /// [`Self::request_frame_now`] to retry.)
     pub fn request_frame_if_needed(&mut self, ctx: &Context) {
         if self.in_flight {
@@ -538,6 +667,13 @@ impl PreviewPane {
         if source.width == 0 || source.height == 0 {
             return;
         }
+        if !should_grab(
+            self.transport.playhead_sec,
+            self.last_grabbed_frame,
+            self.transport.frame_rate,
+        ) {
+            return;
+        }
         let key = request_key(&source, self.transport.playhead_sec);
         if self.last_attempted_key.as_ref() == Some(&key) {
             return;
@@ -545,9 +681,14 @@ impl PreviewPane {
         self.spawn_grab(ctx, &source, key);
     }
 
-    /// Force a fresh grab at the current playhead (e.g. a Retry button).
+    /// Force a fresh grab at the current playhead (e.g. a Retry button):
+    /// clears both the attempted-position key and the grabbed-frame
+    /// tracker so neither dedupe blocks the retry. (If a grab is already
+    /// in flight the request is dropped by the one-in-flight check, and
+    /// the cleared tracker simply re-grabs once it lands.)
     pub fn request_frame_now(&mut self, ctx: &Context) {
         self.last_attempted_key = None;
+        self.last_grabbed_frame = None;
         self.request_frame_if_needed(ctx);
     }
 
@@ -560,6 +701,10 @@ impl PreviewPane {
         self.pending_seq = Some(seq);
         self.last_attempted_key = Some(key);
         self.last_error = None;
+        self.last_grabbed_frame = Some(frame_index(
+            self.transport.playhead_sec,
+            self.transport.frame_rate,
+        ));
 
         let path = source.path.clone();
         let time_sec = self.transport.playhead_sec;
@@ -590,8 +735,15 @@ impl PreviewPane {
     /// if the playhead moved. Call once per egui frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
-        let dt = ui.input(|i| i.predicted_dt).as_secs_f64();
-        self.transport.tick(dt);
+        // Playback dt from the egui input clock (`InputState.time`), diffed
+        // against the previous frame's sample stored in the pane — not
+        // `predicted_dt`, which is an estimate of the *next* frame. The
+        // anchor updates every frame (see `delta_from_input_time`), and
+        // `tick` is a no-op while paused, so the Play button below starts
+        // advancing from the next frame with a normal-sized dt.
+        let now = ui.input(|i| i.time);
+        let dt = self.delta_from_input_time(now);
+        self.tick(dt, ui.ctx());
 
         let has_source = self.source.is_some();
         let duration = self.transport.duration_sec;
@@ -612,7 +764,8 @@ impl PreviewPane {
                     painter.image(
                         texture.id(),
                         Rect::from_center_size(rect.center(), fitted),
-                        Rect::from_min_max(Pos2::ZERO, Pos2::ONE),
+                        // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
                     drew_texture = true;
@@ -673,6 +826,7 @@ impl PreviewPane {
                 ));
                 if self.last_error.is_some() && ui.button("Retry").clicked() {
                     self.last_attempted_key = None;
+                    self.last_grabbed_frame = None;
                 }
             });
         });
@@ -835,6 +989,125 @@ mod tests {
         assert_eq!(t.playhead_sec, 0.0);
     }
 
+    // --- frame-boundary grab decision (T526) --------------------------------
+
+    #[test]
+    fn frame_index_floors_at_fps_boundaries() {
+        // 10 fps: frame N spans [N/10, (N+1)/10).
+        assert_eq!(frame_index(0.0, 10.0), 0);
+        assert_eq!(frame_index(0.09, 10.0), 0);
+        assert_eq!(frame_index(0.1, 10.0), 1);
+        assert_eq!(frame_index(0.19, 10.0), 1);
+        assert_eq!(frame_index(0.25, 10.0), 2);
+        assert_eq!(frame_index(1.05, 10.0), 10);
+    }
+
+    #[test]
+    fn should_grab_never_grabbed_always_grabs() {
+        assert!(should_grab(0.0, None, 30.0));
+        assert!(should_grab(5.0, None, 30.0));
+        assert!(should_grab(f64::NAN, None, 30.0));
+    }
+
+    #[test]
+    fn should_grab_only_on_frame_crossing() {
+        // Same frame as the last grab: no new grab (10 fps).
+        assert!(!should_grab(0.0, Some(0), 10.0));
+        assert!(!should_grab(0.09, Some(0), 10.0));
+        assert!(!should_grab(0.19, Some(1), 10.0));
+        assert!(!should_grab(0.25, Some(2), 10.0));
+        // Crossing forward (by one or several frames): grab.
+        assert!(should_grab(0.1, Some(0), 10.0));
+        assert!(should_grab(0.25, Some(1), 10.0));
+        assert!(should_grab(1.05, Some(0), 10.0));
+        // Crossing backwards (scrub/seek/step back): also grab.
+        assert!(should_grab(0.0, Some(1), 10.0));
+        assert!(should_grab(0.05, Some(9), 10.0));
+    }
+
+    #[test]
+    fn should_grab_invalid_fps_falls_back_to_30() {
+        // Fallback 30 fps: frame 0 spans [0, 1/30), frame 1 starts ~0.0333.
+        for fps in [0.0, -24.0, f64::NAN, f64::INFINITY] {
+            assert!(!should_grab(0.03, Some(0), fps), "fps={fps}");
+            assert!(should_grab(0.04, Some(0), fps), "fps={fps}");
+            assert_eq!(frame_index(0.04, fps), 1, "fps={fps}");
+        }
+    }
+
+    #[test]
+    fn should_grab_fractional_fps_and_bad_playheads() {
+        // 29.97 fps: frame 0 ends at ~0.03337s (margins chosen off-boundary).
+        assert!(!should_grab(0.033, Some(0), 29.97));
+        assert!(should_grab(0.034, Some(0), 29.97));
+        // Negative/non-finite playheads sanitize to frame 0.
+        for t in [-5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(frame_index(t, 30.0), 0, "t={t}");
+            assert!(!should_grab(t, Some(0), 30.0), "t={t}");
+            assert!(should_grab(t, Some(3), 30.0), "t={t}");
+        }
+    }
+
+    #[test]
+    fn input_time_dt_first_backwards_and_bad_samples_are_zero() {
+        assert_eq!(input_time_dt(None, 10.0), 0.0);
+        assert_eq!(input_time_dt(Some(10.0), 10.0), 0.0);
+        assert!((input_time_dt(Some(10.0), 10.016) - 0.016).abs() < 1e-12);
+        assert_eq!(input_time_dt(Some(10.0), 9.0), 0.0, "backwards clock");
+        assert_eq!(input_time_dt(Some(10.0), f64::NAN), 0.0);
+        assert_eq!(input_time_dt(Some(f64::NAN), 10.0), 0.0);
+        assert_eq!(input_time_dt(Some(10.0), f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn pane_input_clock_anchors_every_frame_and_reanchors_on_jumps() {
+        let mut pane = PreviewPane::default();
+        // First finite sample only anchors; then plain diffs.
+        assert_eq!(pane.delta_from_input_time(100.0), 0.0);
+        assert!((pane.delta_from_input_time(100.25) - 0.25).abs() < 1e-12);
+        // Backwards jump: dt 0 and the anchor follows the new sample, so
+        // paused wall time never leaks into a later dt.
+        assert_eq!(pane.delta_from_input_time(50.0), 0.0);
+        assert!((pane.delta_from_input_time(50.5) - 0.5).abs() < 1e-12);
+        // Non-finite sample clears the anchor; next finite one re-anchors.
+        assert_eq!(pane.delta_from_input_time(f64::NAN), 0.0);
+        assert_eq!(pane.delta_from_input_time(1000.0), 0.0);
+        assert!((pane.delta_from_input_time(1000.016) - 0.016).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pane_tick_advances_only_while_playing_and_stops_at_end() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        pane.transport = TransportState::new(1.0);
+        pane.tick(0.5, &ctx);
+        assert_eq!(pane.transport.playhead_sec, 0.0, "paused tick is a no-op");
+        pane.transport.play();
+        pane.tick(0.25, &ctx);
+        assert!((pane.transport.playhead_sec - 0.25).abs() < 1e-9);
+        pane.tick(f64::NAN, &ctx);
+        assert!((pane.transport.playhead_sec - 0.25).abs() < 1e-9, "bad dt ignored");
+        pane.tick(10.0, &ctx);
+        assert_eq!(pane.transport.playhead_sec, 1.0);
+        assert!(!pane.transport.playing, "tick pauses at end of duration");
+        pane.tick(0.5, &ctx);
+        assert_eq!(pane.transport.playhead_sec, 1.0);
+        // No source loaded: tick never spawns a grab.
+        assert!(!pane.is_decoding());
+        assert_eq!(pane.last_grabbed_frame(), None);
+    }
+
+    #[test]
+    fn request_frame_now_clears_frame_tracker_so_retry_can_refire() {
+        let ctx = Context::default();
+        let mut pane = PreviewPane::default();
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4));
+        pane.request_frame_now(&ctx);
+        assert_eq!(pane.last_grabbed_frame(), None);
+        assert!(pane.last_attempted_key.is_none());
+    }
+
     // --- layout / labels ----------------------------------------------------
 
     #[test]
@@ -865,6 +1138,7 @@ mod tests {
         let mut pane = PreviewPane::default();
         pane.transport.play();
         pane.transport.seek(5.0);
+        pane.last_grabbed_frame = Some(42);
         pane.load_source(PreviewSource {
             path: PathBuf::from("clip.mov"),
             width: 640,
@@ -879,6 +1153,7 @@ mod tests {
         assert!(pane.texture().is_none());
         assert!(pane.last_error().is_none());
         assert!(!pane.is_decoding());
+        assert_eq!(pane.last_grabbed_frame(), None, "frame tracker resets per source");
         assert_eq!(pane.placeholder_text(), "No frame decoded yet");
     }
 }

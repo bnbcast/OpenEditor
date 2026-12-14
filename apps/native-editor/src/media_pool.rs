@@ -5,7 +5,10 @@
 //! is a panel-local type (distinct from the serialized `model::MediaItem`)
 //! holding a local path, classified [`MediaKind`], probed duration, and a
 //! thumbnail handle that stays `None` until thumbnail generation lands.
-//! The integrator converts the item on [`MediaPoolAction::AddToTimeline`].
+//! [`media_item_to_timeline_clip`] converts an item to a
+//! [`timeline::TimelineClip`] and [`add_media_to_timeline`] appends it
+//! at the end of a track, for the integrator to call on
+//! [`MediaPoolAction::AddToTimeline`].
 //!
 //! Wire-up: declare `pub mod media_pool;` in `lib.rs`, hold a
 //! `media_pool::MediaPool` in app state, and call [`MediaPool::show_panel`]
@@ -34,6 +37,7 @@
 //! [`parse_duration_secs`]. No timeout is enforced on the probe child
 //! (it runs off the UI thread, and `-i` header reads are short-lived).
 
+use crate::timeline;
 use eframe::egui;
 use std::collections::HashSet;
 use std::fmt;
@@ -341,13 +345,14 @@ fn spawn_probe_thread(
     programs: Vec<String>,
 ) {
     let thread_path = path.clone();
+    let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("media-pool-probe".to_string())
         .spawn(move || {
             let duration_sec = programs
                 .iter()
                 .find_map(|program| probe_duration_with_program(program, &thread_path));
-            let _ = tx.send(ProbeResult {
+            let _ = thread_tx.send(ProbeResult {
                 id,
                 path: thread_path,
                 duration_sec,
@@ -631,6 +636,80 @@ impl MediaPool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Media pool -> timeline conversion (glue)
+// ---------------------------------------------------------------------------
+
+/// Fallback clip duration (seconds) for a pooled item whose duration is
+/// unknown (`duration_sec: None`, e.g. not yet probed or a still image).
+pub const DEFAULT_MEDIA_CLIP_DURATION_SEC: f64 = 5.0;
+
+/// Timeline clip fill colour for [`MediaKind::Video`] items (blue).
+pub const VIDEO_CLIP_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 140, 220);
+/// Timeline clip fill colour for [`MediaKind::Audio`] items (green).
+pub const AUDIO_CLIP_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 190, 90);
+/// Timeline clip fill colour for [`MediaKind::Image`] items (purple).
+pub const IMAGE_CLIP_COLOR: egui::Color32 = egui::Color32::from_rgb(170, 105, 220);
+/// Timeline clip fill colour for [`MediaKind::Unknown`] items (gray).
+pub const UNKNOWN_CLIP_COLOR: egui::Color32 = egui::Color32::from_rgb(128, 128, 128);
+
+/// Timeline clip fill colour for `kind`; see the `*_CLIP_COLOR`
+/// constants.
+pub fn timeline_color_for_kind(kind: MediaKind) -> egui::Color32 {
+    match kind {
+        MediaKind::Video => VIDEO_CLIP_COLOR,
+        MediaKind::Audio => AUDIO_CLIP_COLOR,
+        MediaKind::Image => IMAGE_CLIP_COLOR,
+        MediaKind::Unknown => UNKNOWN_CLIP_COLOR,
+    }
+}
+
+/// Convert a pooled item to a [`timeline::TimelineClip`] on `track`
+/// starting at `start_sec`: the duration is the probed
+/// `item.duration_sec` (cast to `f32`), or
+/// [`DEFAULT_MEDIA_CLIP_DURATION_SEC`] (5 seconds) when unknown, the
+/// label is the item's name, and the colour depends on its
+/// [`MediaKind`] (see [`timeline_color_for_kind`]). Duration/start
+/// sanitization is [`timeline::TimelineClip::new`]'s (invalid values
+/// become `0.0`).
+pub fn media_item_to_timeline_clip(
+    item: &MediaItem,
+    track: usize,
+    start_sec: f32,
+) -> timeline::TimelineClip {
+    let duration_sec = item.duration_sec.unwrap_or(DEFAULT_MEDIA_CLIP_DURATION_SEC) as f32;
+    timeline::TimelineClip::new(
+        track,
+        start_sec,
+        duration_sec,
+        item.name.clone(),
+        timeline_color_for_kind(item.kind),
+    )
+}
+
+/// Append the pooled item `id` to `clips` on `track`, starting at the
+/// end of that track (the maximum [`timeline::TimelineClip::end_sec`]
+/// among clips already on it, or `0.0` when the track is empty), via
+/// [`media_item_to_timeline_clip`]. Returns `false` — leaving `clips`
+/// unchanged — when `id` is not in `pool`.
+pub fn add_media_to_timeline(
+    pool: &MediaPool,
+    clips: &mut Vec<timeline::TimelineClip>,
+    id: MediaId,
+    track: usize,
+) -> bool {
+    let Some(item) = pool.get(id) else {
+        return false;
+    };
+    let start_sec = clips
+        .iter()
+        .filter(|clip| clip.track == track)
+        .map(|clip| clip.end_sec())
+        .fold(0.0_f32, f32::max);
+    clips.push(media_item_to_timeline_clip(item, track, start_sec));
+    true
+}
+
 /// Free-function form of [`MediaPool::show_panel`], mirroring the
 /// inspector panel's `render_*` entry point.
 pub fn render_media_pool_panel(
@@ -863,5 +942,103 @@ mod tests {
         assert_eq!(format_duration(-1.0), "--:--");
         assert_eq!(format_duration(f64::NAN), "--:--");
         assert_eq!(format_duration(f64::INFINITY), "--:--");
+    }
+
+    fn pooled_item(path: &str, duration_sec: Option<f64>) -> MediaItem {
+        let mut item = MediaItem::new(path);
+        item.duration_sec = duration_sec;
+        item
+    }
+
+    #[test]
+    fn media_item_to_timeline_clip_converts_fields_and_colour_by_kind() {
+        let video = pooled_item("/media/clip.mp4", Some(12.5));
+        let clip = media_item_to_timeline_clip(&video, 2, 3.5);
+        assert_eq!(clip.track, 2);
+        assert_eq!(clip.start_sec, 3.5);
+        assert_eq!(clip.duration_sec, 12.5);
+        assert_eq!(clip.end_sec(), 16.0);
+        assert_eq!(clip.label, "clip.mp4");
+        assert_eq!(clip.color, VIDEO_CLIP_COLOR);
+        assert_eq!(timeline_color_for_kind(MediaKind::Video), VIDEO_CLIP_COLOR);
+
+        let audio = pooled_item("/media/song.mp3", Some(4.25));
+        let clip = media_item_to_timeline_clip(&audio, 1, 0.0);
+        assert_eq!(clip.track, 1);
+        assert_eq!(clip.duration_sec, 4.25);
+        assert_eq!(clip.label, "song.mp3");
+        assert_eq!(clip.color, AUDIO_CLIP_COLOR);
+        assert_eq!(timeline_color_for_kind(MediaKind::Audio), AUDIO_CLIP_COLOR);
+
+        let image = pooled_item("/media/photo.png", Some(2.0));
+        let clip = media_item_to_timeline_clip(&image, 0, 1.0);
+        assert_eq!(clip.label, "photo.png");
+        assert_eq!(clip.color, IMAGE_CLIP_COLOR);
+        assert_eq!(timeline_color_for_kind(MediaKind::Image), IMAGE_CLIP_COLOR);
+
+        let unknown = pooled_item("/media/notes.txt", Some(1.0));
+        let clip = media_item_to_timeline_clip(&unknown, 0, 0.0);
+        assert_eq!(clip.label, "notes.txt");
+        assert_eq!(clip.color, UNKNOWN_CLIP_COLOR);
+        assert_eq!(
+            timeline_color_for_kind(MediaKind::Unknown),
+            UNKNOWN_CLIP_COLOR
+        );
+
+        // The colours actually read as blue/green/purple/gray.
+        assert!(VIDEO_CLIP_COLOR.b() > VIDEO_CLIP_COLOR.r());
+        assert!(AUDIO_CLIP_COLOR.g() > AUDIO_CLIP_COLOR.r());
+        assert!(IMAGE_CLIP_COLOR.b() > IMAGE_CLIP_COLOR.g());
+        assert_eq!(UNKNOWN_CLIP_COLOR.r(), UNKNOWN_CLIP_COLOR.g());
+        assert_eq!(UNKNOWN_CLIP_COLOR.g(), UNKNOWN_CLIP_COLOR.b());
+    }
+
+    #[test]
+    fn media_item_to_timeline_clip_unknown_duration_defaults_to_five_seconds() {
+        let item = pooled_item("/media/unprobed.mp4", None);
+        let clip = media_item_to_timeline_clip(&item, 0, 2.0);
+        assert_eq!(clip.duration_sec, 5.0);
+        assert_eq!(clip.duration_sec, DEFAULT_MEDIA_CLIP_DURATION_SEC as f32);
+        assert_eq!(clip.end_sec(), 7.0);
+        // A known duration is used as-is (not replaced by the default).
+        let item = pooled_item("/media/unprobed.mp4", Some(0.5));
+        assert_eq!(media_item_to_timeline_clip(&item, 0, 0.0).duration_sec, 0.5);
+    }
+
+    #[test]
+    fn add_media_to_timeline_appends_after_existing_clip_on_same_track() {
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        if let Some(item) = pool.items.iter_mut().find(|item| item.id == id) {
+            item.duration_sec = Some(2.5);
+        }
+        let mut clips = vec![
+            // Track 1 ends at max(4.0, 6.0) = 6.0.
+            timeline::TimelineClip::new(1, 0.0, 4.0, "first", VIDEO_CLIP_COLOR),
+            timeline::TimelineClip::new(1, 2.0, 4.0, "second", VIDEO_CLIP_COLOR),
+            // A longer clip on another track must not affect track 1.
+            timeline::TimelineClip::new(0, 0.0, 10.0, "other", AUDIO_CLIP_COLOR),
+        ];
+        assert!(add_media_to_timeline(&pool, &mut clips, id, 1));
+        assert_eq!(clips.len(), 4);
+        let appended = clips.last().expect("appended clip");
+        assert_eq!(appended.track, 1);
+        assert_eq!(appended.start_sec, 6.0);
+        assert_eq!(appended.duration_sec, 2.5);
+        assert_eq!(appended.end_sec(), 8.5);
+        assert_eq!(appended.label, "clip.mp4");
+        assert_eq!(appended.color, VIDEO_CLIP_COLOR);
+
+        // An empty track starts at 0.0; a second add now lands after
+        // the clip just appended on track 1.
+        assert!(add_media_to_timeline(&pool, &mut clips, id, 3));
+        assert_eq!(clips.last().expect("appended clip").start_sec, 0.0);
+        assert!(add_media_to_timeline(&pool, &mut clips, id, 1));
+        assert_eq!(clips.last().expect("appended clip").start_sec, 8.5);
+
+        // Unknown id: returns false and leaves the clips unchanged.
+        let before = clips.clone();
+        assert!(!add_media_to_timeline(&pool, &mut clips, MediaId(999), 1));
+        assert_eq!(clips, before);
     }
 }

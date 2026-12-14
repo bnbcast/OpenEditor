@@ -24,6 +24,10 @@ tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Shared Tauri-free core (Wave 0: `export_args` argv builder; standalone
+# crate, no workspace yet -- see ci-logs/NATIVE-CORE-SHARING.md). Exposed
+# to Rust as `editor_core`.
+editor-core = { path = "../../editor-core" }
 # Tauri already re-exports/re-uses an async runtime; only the minimal Tokio
 # features later command agents are expected to need are enabled here to
 # keep CI compile time/lightness down. Add features (not `full`) as needed.

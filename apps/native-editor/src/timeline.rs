@@ -1,13 +1,18 @@
-//! Timeline widget prototype (T501): ruler with ticks/timecodes, track
-//! rows of coloured clips, a playhead, click-to-seek, click-to-select and
-//! horizontal drag-to-move with simple snapping, inside a horizontal
+//! Timeline widget prototype (T501, editing tools T524, waveform
+//! strips T535): ruler with ticks/timecodes, track rows of coloured
+//! clips, a playhead, click-to-seek, click-to-select, horizontal
+//! drag-to-move with simple snapping, edge-drag trim, and
+//! split/delete/duplicate editing, inside a horizontal
 //! [`egui::ScrollArea`].
 //!
 //! Rendering is painter-based only (`egui::Painter` rects/lines/text);
 //! there are no extra dependencies and the pixel/second math lives in
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
-//! [`format_timecode`], [`choose_tick_step_sec`]) that are unit-tested
+//! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
+//! [`split_at_playhead`], [`delete_selected`], [`duplicate_selected`],
+//! [`format_timecode`], [`choose_tick_step_sec`],
+//! [`peaks_for_clip_range`], [`peak_bar_rects`]) that are unit-tested
 //! without a `Context`.
 //!
 //! # Coordination with the T498 scaffold
@@ -37,13 +42,22 @@
 //! if let Some(mv) = outcome.moved_clip { /* undo bookkeeping, persist, ... */ }
 //! ```
 //!
-//! [`timeline_ui`] takes `&mut [TimelineClip]` and applies drag moves to
-//! the slice live. [`timeline_ui_readonly`] takes the plain
-//! `&[TimelineClip]` slice from the spec and *reports* moves through
-//! [`TimelineOutcome`] (`preview_move` while dragging, `moved_clip` on
-//! release) without mutating the clips; it still paints the dragged clip
-//! at its preview position, so a readonly caller only has to apply the
-//! reported start to see persistent movement.
+//! [`timeline_ui`] takes `&mut [TimelineClip]` and applies drag moves
+//! and trims to the slice live. [`timeline_ui_readonly`] takes the plain
+//! `&[TimelineClip]` slice from the spec and *reports* moves/trims
+//! through [`TimelineOutcome`] (`preview_move`/`preview_trim` while
+//! dragging, `moved_clip`/`trimmed_clip` on release) without mutating
+//! the clips; it still paints the dragged clip at its preview position,
+//! so a readonly caller only has to apply the reported range to see
+//! persistent movement. Length-changing edits (split/delete/duplicate)
+//! cannot be applied to a slice: use [`timeline_ui_vec`], which takes
+//! `&mut Vec<TimelineClip>`, applies moves/trims live, and applies any
+//! requested split/delete/duplicate through the pure helpers, reporting
+//! the affected index in the outcome. The slice/readonly variants still
+//! detect the editing keys and report them as
+//! `delete_requested`/`duplicate_requested`/`split_requested` for the
+//! caller to apply with [`delete_selected`]/[`duplicate_selected`]/
+//! [`split_at_playhead`].
 //!
 //! # Behaviour / limitations (prototype scope)
 //!
@@ -53,8 +67,20 @@
 //!   when zoomed out. Clicking or dragging on the ruler seeks.
 //! - Clips are painted per track row (`clip.track`, rows derived from
 //!   the slice, at least one row). Clicking selects (white outline);
-//!   dragging moves horizontally only (no trim/resize, no track change,
-//!   no collision handling — overlapping clips can be created).
+//!   dragging the body moves horizontally only (no track change, no
+//!   collision handling for moves — overlapping clips can be created),
+//!   while dragging within [`TRIM_EDGE_PX`] of the left/right edge
+//!   trims that edge (minimum [`MIN_CLIP_DURATION_SEC`], clamped to the
+//!   neighbouring clip on the same track). `Delete` deletes the
+//!   selection, `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits
+//!   at the playhead, each only while the timeline canvas is hovered or
+//!   focused and no text field wants keyboard input.
+//! - A clip with `peaks: Some(..)` (see `TimelineClip::peaks`) also
+//!   paints a waveform strip: dark mini-bars of the precomputed peaks
+//!   stretched across the clip rect, on top of the clip fill and under
+//!   the label/selection outline. This is an approximation — peaks are
+//!   computed once for the whole clip, so trims/scrolling do not crop
+//!   them (see [`peaks_for_clip_range`]).
 //! - Snapping is intentionally simple: while dragging, the clip's start
 //!   edge snaps to time 0, to the playhead, or to the end of the
 //!   timeline, and its end edge snaps to the playhead, within
@@ -66,7 +92,10 @@
 //! - One timeline instance per window: egui ids for the ruler/clips are
 //!   fixed strings, which is fine for a single bottom panel.
 
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui,
+    Vec2,
+};
 
 /// Default zoom: pixels per second of timeline time.
 pub const DEFAULT_PX_PER_SEC: f32 = 80.0;
@@ -82,6 +111,12 @@ pub const TRACK_HEIGHT: f32 = 36.0;
 pub const TRACK_GAP: f32 = 4.0;
 /// Drag-snapping threshold, in pixels (converted to seconds per zoom).
 pub const SNAP_THRESHOLD_PX: f32 = 8.0;
+/// Width of the left/right trim grab zones at a clip's edges, in points.
+pub const TRIM_EDGE_PX: f32 = 6.0;
+/// Shortest duration a trim can produce, in seconds. Clips already
+/// shorter than this keep their current duration as the floor, so a
+/// trim never shrinks them further (see [`trim_left_start_sec`]).
+pub const MIN_CLIP_DURATION_SEC: f32 = 0.1;
 
 /// Hard cap on painted ruler ticks, so a huge duration at high zoom
 /// cannot turn into an unbounded loop.
@@ -98,7 +133,12 @@ const MIN_LABEL_SPACING_PX: f32 = 48.0;
 /// Times are `f32` seconds (see the module docs for the `f64` transport
 /// boundary). [`TimelineClip::new`] sanitizes: a non-finite or negative
 /// `start_sec` becomes `0.0`, a non-finite or negative `duration_sec`
-/// becomes `0.0`.
+/// becomes `0.0`, and `peaks` starts as `None` (attach peaks with
+/// [`TimelineClip::with_peaks`]).
+///
+/// This is a UI-side value type: it derives neither `Serialize` nor
+/// `Deserialize` (unlike the project model in `model.rs`), so the
+/// `peaks` field needs no serde skip/default handling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineClip {
     /// Track row index (0-based from the top row under the ruler).
@@ -111,6 +151,17 @@ pub struct TimelineClip {
     pub label: String,
     /// Fill colour of the clip block.
     pub color: Color32,
+    /// Precomputed waveform peaks for the whole clip, at full-clip
+    /// resolution (one amplitude per bucket, e.g. produced by
+    /// `crate::waveform::compute_peaks` on the decoded samples before
+    /// the clip reaches the timeline — never computed on the fly while
+    /// painting). `None` (the [`TimelineClip::new`] default) paints a
+    /// solid clip; `Some(..)` paints mini-bars stretched across the
+    /// clip rect (see [`peaks_for_clip_range`] for the approximation).
+    /// Amplitudes are expected in `0.0..=1.0`; painting clamps them
+    /// (non-finite values paint as silence), so out-of-range input is
+    /// stored verbatim but never overflows the clip rect.
+    pub peaks: Option<Vec<f32>>,
 }
 
 impl TimelineClip {
@@ -127,7 +178,21 @@ impl TimelineClip {
             duration_sec: sanitize_non_negative(duration_sec),
             label: label.into(),
             color,
+            peaks: None,
         }
+    }
+
+    /// Attach precomputed whole-clip waveform peaks (see the
+    /// `peaks` field) and return the clip, for chaining off
+    /// [`Self::new`]:
+    /// `TimelineClip::new(..).with_peaks(waveform::compute_peaks(..))`.
+    /// The signature of [`Self::new`] is unchanged, so existing callers
+    /// (e.g. the media-pool conversion) keep compiling and simply get
+    /// `peaks: None`. An empty vec is stored as `Some(empty)`, which
+    /// paints exactly like `None`.
+    pub fn with_peaks(mut self, peaks: Vec<f32>) -> Self {
+        self.peaks = Some(peaks);
+        self
     }
 
     /// End time on the timeline (`start_sec + duration_sec`).
@@ -145,6 +210,15 @@ impl TimelineClip {
 // Widget state and per-frame outcome
 // ---------------------------------------------------------------------------
 
+/// Which part of a clip a drag is moving: the body (move) or one edge
+/// (trim). Decided once at drag start from [`trim_edge_at_x`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Move,
+    TrimLeft,
+    TrimRight,
+}
+
 /// An in-progress horizontal drag of one clip, anchored to the clip's
 /// start at grab time so that [`timeline_ui`] applying preview moves to
 /// the slice each frame cannot feed back into the drag math.
@@ -156,8 +230,16 @@ struct ClipDrag {
     /// Clip start when the drag started; the drag delta is applied to
     /// this anchor, never to the (possibly already-previewed) slice.
     original_start_sec: f32,
+    /// Clip duration when the drag started (`end - start` anchor for
+    /// trims; unchanged by moves).
+    original_duration_sec: f32,
     /// Current snapped/clamped start the clip is being dragged to.
     preview_start_sec: f32,
+    /// Current trimmed duration (equals `original_duration_sec` for
+    /// moves).
+    preview_duration_sec: f32,
+    /// Move vs. edge-trim for this drag.
+    mode: DragMode,
 }
 
 /// View-local timeline state, owned by the caller and passed to every
@@ -234,6 +316,15 @@ pub struct ClipMove {
     pub start_sec: f32,
 }
 
+/// A clip trim reported by the widget: clip `clip_index` should span
+/// `[start_sec, start_sec + duration_sec)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipTrim {
+    pub clip_index: usize,
+    pub start_sec: f32,
+    pub duration_sec: f32,
+}
+
 /// What happened during one [`timeline_ui`] frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TimelineOutcome {
@@ -250,6 +341,35 @@ pub struct TimelineOutcome {
     /// Final position of a clip whose drag ended this frame. With
     /// [`timeline_ui`] it is already applied to the slice.
     pub moved_clip: Option<ClipMove>,
+    /// Live trim range while an edge is being dragged. With
+    /// [`timeline_ui`]/[`timeline_ui_vec`] it is already applied.
+    pub preview_trim: Option<ClipTrim>,
+    /// Final range of a clip whose trim drag ended this frame. With
+    /// [`timeline_ui`]/[`timeline_ui_vec`] it is already applied.
+    pub trimmed_clip: Option<ClipTrim>,
+    /// `Delete` was pressed while the canvas was hovered/focused with a
+    /// clip selected. [`timeline_ui_vec`] has already applied it via
+    /// [`delete_selected`]; slice/readonly callers apply it themselves.
+    pub delete_requested: bool,
+    /// `Ctrl`/`Cmd+D` was pressed (same conditions as
+    /// `delete_requested`). Applied by [`timeline_ui_vec`] via
+    /// [`duplicate_selected`] (see `duplicated_clip`).
+    pub duplicate_requested: bool,
+    /// `Ctrl`/`Cmd+B` was pressed (same conditions, but no selection is
+    /// required). Applied by [`timeline_ui_vec`] via
+    /// [`split_at_playhead`] (see `split_clip`).
+    pub split_requested: bool,
+    /// Index removed by an applied delete this frame
+    /// ([`timeline_ui_vec`] only; `None` for slice/readonly variants).
+    pub deleted_clip: Option<usize>,
+    /// Index of the copy inserted by an applied duplicate this frame
+    /// ([`timeline_ui_vec`] only; also the new selection).
+    pub duplicated_clip: Option<usize>,
+    /// Index of the first piece produced by an applied split this
+    /// frame ([`timeline_ui_vec`] only; the second piece is at
+    /// `split_clip + 1`). `None` also when the playhead was not
+    /// strictly inside any clip and the split was a no-op.
+    pub split_clip: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +502,296 @@ pub fn snap_start_sec(
     best.unwrap_or(start)
 }
 
+// ---------------------------------------------------------------------------
+// Editing operations (pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Which edge of a clip a pointer x-position is over, for trim grabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimEdge {
+    /// Within [`TRIM_EDGE_PX`] of the clip's left edge: resize the start.
+    Left,
+    /// Within [`TRIM_EDGE_PX`] of the clip's right edge: resize the end.
+    Right,
+}
+
+/// Trim edge under `pointer_x` for a clip painted between `clip_min_x`
+/// and `clip_max_x`: `Some(TrimEdge::Left)` within [`TRIM_EDGE_PX`] of
+/// the left edge, `Some(TrimEdge::Right)` within that distance of the
+/// right edge, otherwise `None`. Left wins for clips narrower than two
+/// edge zones. Non-finite inputs and empty/inverted rects yield `None`;
+/// a pointer outside the rect is never an edge.
+pub fn trim_edge_at_x(pointer_x: f32, clip_min_x: f32, clip_max_x: f32) -> Option<TrimEdge> {
+    if !pointer_x.is_finite()
+        || !clip_min_x.is_finite()
+        || !clip_max_x.is_finite()
+        || clip_max_x <= clip_min_x
+    {
+        return None;
+    }
+    if pointer_x >= clip_min_x && pointer_x <= clip_min_x + TRIM_EDGE_PX {
+        Some(TrimEdge::Left)
+    } else if pointer_x <= clip_max_x && pointer_x >= clip_max_x - TRIM_EDGE_PX {
+        Some(TrimEdge::Right)
+    } else {
+        None
+    }
+}
+
+/// End of the nearest preceding clip on the same track (the largest
+/// same-track end at or before this clip's start), if any. Overlapping
+/// clips that end after this clip's start are ignored — this is the
+/// simple no-overlap clamp the trim helpers use.
+fn previous_same_track_end_sec(clips: &[TimelineClip], clip_index: usize) -> Option<f32> {
+    let target = clips.get(clip_index)?;
+    let start = sanitize_non_negative(target.start_sec);
+    let mut previous: Option<f32> = None;
+    for (index, clip) in clips.iter().enumerate() {
+        if index == clip_index || clip.track != target.track {
+            continue;
+        }
+        let end = sanitize_non_negative(clip.end_sec());
+        if end <= start {
+            previous = Some(previous.map_or(end, |current| current.max(end)));
+        }
+    }
+    previous
+}
+
+/// Start of the nearest following clip on the same track (the smallest
+/// same-track start at or after this clip's end), if any.
+fn next_same_track_start_sec(clips: &[TimelineClip], clip_index: usize) -> Option<f32> {
+    let target = clips.get(clip_index)?;
+    let end = sanitize_non_negative(target.end_sec());
+    let mut next: Option<f32> = None;
+    for (index, clip) in clips.iter().enumerate() {
+        if index == clip_index || clip.track != target.track {
+            continue;
+        }
+        let start = sanitize_non_negative(clip.start_sec);
+        if start >= end {
+            next = Some(next.map_or(start, |current| current.min(start)));
+        }
+    }
+    next
+}
+
+/// Duration floor for trims of `clip`: [`MIN_CLIP_DURATION_SEC`], or the
+/// clip's own duration when it is already shorter (so trimming never
+/// shrinks a sub-minimum clip further).
+fn trim_min_duration_sec(clip: &TimelineClip) -> f32 {
+    MIN_CLIP_DURATION_SEC.min(sanitize_non_negative(clip.duration_sec))
+}
+
+/// New start for a left-edge trim of `clips[clip_index]` dragged to
+/// `desired_start_sec` (the clip's end stays fixed, so the result is
+/// the new start; subtract from the end to get the new duration).
+/// Clamped below by the previous same-track clip's end (or `0.0`) and
+/// above by `end - MIN_CLIP_DURATION_SEC`. In a degenerate gap next to
+/// a neighbour smaller than the minimum duration the minimum duration
+/// wins (the neighbour bound is applied first). A non-finite desired
+/// start leaves the clip unchanged; an out-of-range index yields `None`.
+pub fn trim_left_start_sec(
+    clips: &[TimelineClip],
+    clip_index: usize,
+    desired_start_sec: f32,
+) -> Option<f32> {
+    let clip = clips.get(clip_index)?;
+    if !desired_start_sec.is_finite() {
+        return Some(sanitize_non_negative(clip.start_sec));
+    }
+    let end_sec = sanitize_non_negative(clip.end_sec());
+    let previous_end = previous_same_track_end_sec(clips, clip_index).unwrap_or(0.0);
+    let mut start = sanitize_non_negative(desired_start_sec);
+    start = start.min(end_sec);
+    start = start.max(previous_end);
+    start = start.min((end_sec - trim_min_duration_sec(clip)).max(0.0));
+    Some(start)
+}
+
+/// New end for a right-edge trim of `clips[clip_index]` dragged to
+/// `desired_end_sec` (the clip's start stays fixed). Clamped above by
+/// the next same-track clip's start, and by `timeline_duration_sec`
+/// when finite/positive (`0.0` means unbounded), and below by
+/// `start + MIN_CLIP_DURATION_SEC`. As in [`trim_left_start_sec`] the
+/// minimum duration wins in a degenerate sub-minimum neighbour gap. A
+/// non-finite desired end leaves the clip unchanged; an out-of-range
+/// index yields `None`.
+pub fn trim_right_end_sec(
+    clips: &[TimelineClip],
+    clip_index: usize,
+    desired_end_sec: f32,
+    timeline_duration_sec: f32,
+) -> Option<f32> {
+    let clip = clips.get(clip_index)?;
+    if !desired_end_sec.is_finite() {
+        return Some(sanitize_non_negative(clip.end_sec()));
+    }
+    let start_sec = sanitize_non_negative(clip.start_sec);
+    let min_end = start_sec + trim_min_duration_sec(clip);
+    let mut end = sanitize_non_negative(desired_end_sec);
+    end = end.max(min_end);
+    if let Some(next_start) = next_same_track_start_sec(clips, clip_index) {
+        end = end.min(next_start);
+    }
+    if timeline_duration_sec.is_finite() && timeline_duration_sec > 0.0 {
+        end = end.min(timeline_duration_sec);
+    }
+    end = end.max(min_end);
+    Some(end)
+}
+
+/// Label for the right-hand piece of a split: `"Intro"` becomes
+/// `"Intro (2)"`; an empty label stays empty (nothing is painted for
+/// empty labels anyway).
+fn derived_split_label(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!("{label} (2)")
+    }
+}
+
+/// Label for a duplicate: `"Intro"` becomes `"Intro copy"`; an empty
+/// label stays empty.
+fn derived_copy_label(label: &str) -> String {
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!("{label} copy")
+    }
+}
+
+/// Index of the first clip strictly containing `playhead_sec`
+/// (`start < playhead < end`), if any. Non-finite playheads contain
+/// nothing; edges/boundaries are not "strictly inside" (see
+/// [`split_at_playhead`]).
+fn index_strictly_containing(clips: &[TimelineClip], playhead_sec: f32) -> Option<usize> {
+    if !playhead_sec.is_finite() {
+        return None;
+    }
+    let playhead = sanitize_non_negative(playhead_sec);
+    clips.iter().position(|clip| {
+        playhead > sanitize_non_negative(clip.start_sec)
+            && playhead < sanitize_non_negative(clip.end_sec())
+    })
+}
+
+/// Split the first clip that strictly contains `playhead_sec` into two
+/// same-track clips at the playhead: the original keeps its index,
+/// start, track, colour, label and peaks with a shortened duration, and
+/// a new clip (derived label, see `derived_split_label`) is inserted
+/// right after it covering `[playhead_sec, original_end)`. Both pieces
+/// keep a copy of the original peaks (the whole-clip-stretched
+/// approximation of [`peaks_for_clip_range`]; neither piece is
+/// re-bucketed). Returns `true` if a split happened.
+///
+/// No-ops (return `false`, slice unchanged) when the playhead is
+/// non-finite, exactly on a clip edge/boundary between neighbours, or
+/// outside every clip. When several clips contain the playhead
+/// (overlapping clips from drag moves, or different tracks) only the
+/// first in slice order splits. There is no state/selection parameter:
+/// an existing selection index still points at the first piece.
+pub fn split_at_playhead(clips: &mut Vec<TimelineClip>, playhead_sec: f32) -> bool {
+    let Some(index) = index_strictly_containing(clips, playhead_sec) else {
+        return false;
+    };
+    let playhead = sanitize_non_negative(playhead_sec);
+    let original = clips[index].clone();
+    let start_sec = sanitize_non_negative(original.start_sec);
+    let end_sec = sanitize_non_negative(original.end_sec());
+    let mut right_piece = TimelineClip::new(
+        original.track,
+        playhead,
+        end_sec - playhead,
+        derived_split_label(&original.label),
+        original.color,
+    );
+    // `new` defaults peaks to None; the right piece keeps the original
+    // clip's peaks verbatim (`None` stays `None`). The left piece keeps
+    // its peaks untouched in `clips[index]`.
+    right_piece.peaks = original.peaks.clone();
+    clips[index].duration_sec = playhead - start_sec;
+    clips.insert(index + 1, right_piece);
+    true
+}
+
+/// Keep an in-progress drag pointing at the same clip after the clip at
+/// `removed_index` is taken out (dropping the drag if it was that clip).
+fn adjust_drag_after_remove(state: &mut TimelineState, removed_index: usize) {
+    if let Some(mut drag) = state.drag {
+        if drag.clip_index == removed_index {
+            state.drag = None;
+        } else if drag.clip_index > removed_index {
+            drag.clip_index -= 1;
+            state.drag = Some(drag);
+        }
+    }
+}
+
+/// Keep an in-progress drag pointing at the same clip after a clip is
+/// inserted at `inserted_index`.
+fn adjust_drag_after_insert(state: &mut TimelineState, inserted_index: usize) {
+    if let Some(mut drag) = state.drag {
+        if drag.clip_index >= inserted_index {
+            drag.clip_index += 1;
+            state.drag = Some(drag);
+        }
+    }
+}
+
+/// Remove the selected clip from `clips` and clear the selection,
+/// leaving a gap (later clips do not ripple). Returns `true` if a clip
+/// was removed. With no selection this is a no-op; a stale selection
+/// past the end of the slice is cleared and also returns `false`. An
+/// in-progress drag is dropped if it was dragging the removed clip, or
+/// shifted to keep pointing at the same clip otherwise.
+pub fn delete_selected(state: &mut TimelineState, clips: &mut Vec<TimelineClip>) -> bool {
+    let Some(index) = state.selected else {
+        return false;
+    };
+    if index >= clips.len() {
+        state.selected = None;
+        return false;
+    }
+    clips.remove(index);
+    state.selected = None;
+    adjust_drag_after_remove(state, index);
+    true
+}
+
+/// Duplicate the selected clip: insert a same-track copy (same colour,
+/// peaks and duration, derived `"… copy"` label) starting where the
+/// original ends, select the copy, and return its index. The copy is
+/// not collision-checked against following neighbours on the track, in
+/// keeping with drag moves. Returns `None` (and clears a stale
+/// selection) when nothing valid is selected.
+pub fn duplicate_selected(
+    state: &mut TimelineState,
+    clips: &mut Vec<TimelineClip>,
+) -> Option<usize> {
+    let index = state.selected?;
+    let Some(original) = clips.get(index).cloned() else {
+        state.selected = None;
+        return None;
+    };
+    let mut copy = TimelineClip::new(
+        original.track,
+        original.end_sec(),
+        original.duration_sec,
+        derived_copy_label(&original.label),
+        original.color,
+    );
+    // `new` defaults peaks to None; the copy keeps the original's peaks
+    // verbatim (`None` stays `None`).
+    copy.peaks = original.peaks.clone();
+    let new_index = index + 1;
+    clips.insert(new_index, copy);
+    adjust_drag_after_insert(state, new_index);
+    state.selected = Some(new_index);
+    Some(new_index)
+}
+
 /// Format seconds as `MM:SS`, or `HH:MM:SS` at/after one hour.
 /// Fractional seconds truncate; negative/non-finite input is `00:00`.
 pub fn format_timecode(sec: f32) -> String {
@@ -429,18 +839,108 @@ pub fn track_count(clips: &[TimelineClip]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// Waveform strips (pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Inset (points) between a clip rect's edge and its waveform strip on
+/// every side.
+pub const PEAK_STRIP_INSET_PX: f32 = 3.0;
+
+/// Peaks to paint for a clip that starts at `clip_start_sec`, spans
+/// `clip_duration_sec`, and is viewed over
+/// `[view_start_sec, view_end_sec)`.
+///
+/// Approximation (intentional): returns *all* of `peaks`, unchanged.
+/// Peaks are precomputed once for the whole clip (see the `peaks`
+/// field on [`TimelineClip`]) and a clip stores no source in/out points
+/// or decode-time duration, so there is nothing truthful to crop by:
+/// a trimmed or partially scrolled clip still paints every peak
+/// stretched across its painted rect (see [`peak_bar_rects`]) rather
+/// than the slice that is actually audible/visible. The range
+/// parameters are carried now so a future source-offset-aware clip can
+/// crop here without changing callers; today they are unused.
+pub fn peaks_for_clip_range<'a>(
+    peaks: &'a [f32],
+    _clip_start_sec: f32,
+    _clip_duration_sec: f32,
+    _view_start_sec: f32,
+    _view_end_sec: f32,
+) -> &'a [f32] {
+    peaks
+}
+
+/// Bar rects for `peaks` painted inside `clip_rect`: one vertically
+/// centred bar per peak, slots spanning the rect width (minus
+/// [`PEAK_STRIP_INSET_PX`] on every side), mirroring
+/// `crate::waveform::render_waveform` (bars take 75% of their slot).
+///
+/// Amplitudes are taken by absolute value and clamped to `0.0..=1.0`
+/// (non-finite paints as silence), a non-zero peak gets at least a
+/// 1pt-tall bar so quiet audio stays visible, and silent peaks get no
+/// rect at all. An empty slice or a degenerate/non-finite rect yields
+/// an empty vec.
+pub fn peak_bar_rects(peaks: &[f32], clip_rect: Rect) -> Vec<Rect> {
+    if peaks.is_empty()
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+    {
+        return Vec::new();
+    }
+    let inner = Rect::from_min_max(
+        Pos2::new(
+            clip_rect.min.x + PEAK_STRIP_INSET_PX,
+            clip_rect.min.y + PEAK_STRIP_INSET_PX,
+        ),
+        Pos2::new(
+            clip_rect.max.x - PEAK_STRIP_INSET_PX,
+            clip_rect.max.y - PEAK_STRIP_INSET_PX,
+        ),
+    );
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return Vec::new();
+    }
+    let slot_width = inner.width() / peaks.len() as f32;
+    // Bars take 75% of their slot, leaving a 25% gutter between buckets
+    // (same proportion as `waveform::render_waveform`).
+    let bar_width = (slot_width * 0.75).min(slot_width);
+    if bar_width <= 0.0 {
+        return Vec::new();
+    }
+    let center_y = inner.center().y;
+    let mut rects = Vec::with_capacity(peaks.len());
+    for (index, &peak) in peaks.iter().enumerate() {
+        let amplitude = if peak.is_finite() {
+            peak.abs().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut bar_height = amplitude * inner.height();
+        if amplitude > 0.0 && bar_height < 1.0 {
+            bar_height = 1.0.min(inner.height());
+        }
+        if bar_height <= 0.0 {
+            continue;
+        }
+        let x = inner.min.x + index as f32 * slot_width + (slot_width - bar_width) / 2.0;
+        rects.push(Rect::from_min_size(
+            Pos2::new(x, center_y - bar_height / 2.0),
+            Vec2::new(bar_width, bar_height),
+        ));
+    }
+    rects
+}
+
+// ---------------------------------------------------------------------------
 // Widget
 // ---------------------------------------------------------------------------
 
-/// Show the timeline, mutating `clips` in place: ruler seeks update
-/// `state.playhead_sec`, clicks update `state.selected`, and clip drags
-/// update `start_sec` live (and are also reported in the outcome).
-pub fn timeline_ui(
-    ui: &mut Ui,
-    state: &mut TimelineState,
-    clips: &mut [TimelineClip],
-) -> TimelineOutcome {
-    let outcome = timeline_ui_readonly(ui, state, clips);
+/// Apply the outcome's live move/trim reports to a clips slice (the
+/// length-preserving edits shared by [`timeline_ui`] and
+/// [`timeline_ui_vec`]). Preview and final reports carry the same
+/// values on the release frame, so applying both is idempotent.
+fn apply_move_and_trim(clips: &mut [TimelineClip], outcome: &TimelineOutcome) {
     if let Some(mv) = outcome.preview_move {
         if let Some(clip) = clips.get_mut(mv.clip_index) {
             clip.start_sec = mv.start_sec;
@@ -451,14 +951,86 @@ pub fn timeline_ui(
             clip.start_sec = mv.start_sec;
         }
     }
+    if let Some(trim) = outcome.preview_trim {
+        if let Some(clip) = clips.get_mut(trim.clip_index) {
+            clip.start_sec = trim.start_sec;
+            clip.duration_sec = trim.duration_sec;
+        }
+    }
+    if let Some(trim) = outcome.trimmed_clip {
+        if let Some(clip) = clips.get_mut(trim.clip_index) {
+            clip.start_sec = trim.start_sec;
+            clip.duration_sec = trim.duration_sec;
+        }
+    }
+}
+
+/// Show the timeline, mutating `clips` in place: ruler seeks update
+/// `state.playhead_sec`, clicks update `state.selected`, and clip drags
+/// (moves and edge trims) update the slice live (also reported in the
+/// outcome). Split/delete/duplicate cannot change a slice's length, so
+/// this variant only *reports* them (`delete_requested` etc. in the
+/// outcome) — use [`timeline_ui_vec`] to have them applied.
+pub fn timeline_ui(
+    ui: &mut Ui,
+    state: &mut TimelineState,
+    clips: &mut [TimelineClip],
+) -> TimelineOutcome {
+    let outcome = timeline_ui_readonly(ui, state, clips);
+    apply_move_and_trim(clips, &outcome);
+    outcome
+}
+
+/// Show the timeline over a `Vec` of clips, applying every edit live:
+/// moves/trims like [`timeline_ui`], plus a requested delete
+/// (`Delete`), duplicate (`Ctrl`/`Cmd+D`) or split at the playhead
+/// (`Ctrl`/`Cmd+B`, no selection required) via [`delete_selected`] /
+/// [`duplicate_selected`] / [`split_at_playhead`]. The applied index (if
+/// any) is reported as `deleted_clip` / `duplicated_clip` / `split_clip`
+/// and `selected`/`selection_changed` reflect the post-edit state.
+/// This is the entry point to prefer for editing; it needs `Vec`
+/// because split/duplicate insert and delete removes.
+pub fn timeline_ui_vec(
+    ui: &mut Ui,
+    state: &mut TimelineState,
+    clips: &mut Vec<TimelineClip>,
+) -> TimelineOutcome {
+    let previous_selection = state.selected;
+    let mut outcome = timeline_ui_readonly(ui, state, clips);
+    apply_move_and_trim(clips, &outcome);
+
+    if outcome.delete_requested {
+        let removed_index = state.selected;
+        if delete_selected(state, clips) {
+            outcome.deleted_clip = removed_index;
+        }
+    }
+    if outcome.duplicate_requested {
+        outcome.duplicated_clip = duplicate_selected(state, clips);
+    }
+    if outcome.split_requested {
+        let playhead = state.playhead_sec;
+        // Locate the piece about to split first so the outcome can name
+        // it; split_at_playhead itself returns only whether it split.
+        let split_index = index_strictly_containing(clips, playhead);
+        if split_at_playhead(clips, playhead) {
+            outcome.split_clip = split_index;
+        }
+    }
+
+    outcome.selected = state.selected;
+    outcome.selection_changed = outcome.selected != previous_selection;
     outcome
 }
 
 /// Show the timeline over a plain `&[TimelineClip]` slice (the spec'd
 /// signature): seeks and selection are written into `state`, drags are
-/// painted at their preview position and reported via
+/// painted at their preview position/range and reported via
 /// [`TimelineOutcome::preview_move`] / [`TimelineOutcome::moved_clip`]
-/// for the caller to apply.
+/// and [`TimelineOutcome::preview_trim`] / [`TimelineOutcome::trimmed_clip`]
+/// for the caller to apply. Split/delete/duplicate keys are likewise
+/// only reported (`*_requested` flags) — see [`timeline_ui_vec`] for a
+/// `Vec`-based variant that applies them.
 pub fn timeline_ui_readonly(
     ui: &mut Ui,
     state: &mut TimelineState,
@@ -499,7 +1071,7 @@ pub fn timeline_ui_readonly(
         let content_height = RULER_HEIGHT + rows as f32 * (TRACK_HEIGHT + TRACK_GAP) + TRACK_GAP;
 
         ui.set_min_width(content_width);
-        let (canvas, _background) =
+        let (canvas, canvas_response) =
             ui.allocate_exact_size(Vec2::new(content_width, content_height), Sense::hover());
         let origin_x = canvas.min.x;
         let ruler_rect = Rect::from_min_size(
@@ -518,9 +1090,9 @@ pub fn timeline_ui_readonly(
                 Vec2::new(content_width, TRACK_HEIGHT),
             )
         };
-        let clip_pixel_rect = |start_sec: f32, clip: &TimelineClip| {
+        let clip_pixel_rect = |start_sec: f32, duration_sec: f32, clip: &TimelineClip| {
             let x0 = x_at_sec(start_sec, origin_x, px_per_sec);
-            let x1 = x_at_sec(start_sec + clip.duration_sec, origin_x, px_per_sec).max(x0 + 2.0);
+            let x1 = x_at_sec(start_sec + duration_sec, origin_x, px_per_sec).max(x0 + 2.0);
             let row = track_rect(clip.track);
             Rect::from_min_max(
                 Pos2::new(x0, row.min.y + 3.0),
@@ -533,17 +1105,37 @@ pub fn timeline_ui_readonly(
         };
         let snap_threshold_sec = SNAP_THRESHOLD_PX / px_per_sec;
 
-        // ---- interaction: clips (select + drag) ----
-        // Painted positions for this frame, after interaction. A drag
+        // ---- interaction: clips (select + drag move / edge trim) ----
+        // Painted ranges for this frame, after interaction. A drag
         // that ended this frame is recorded here so the release frame
-        // still paints the clip at its final spot.
-        let mut paint_starts: Vec<Option<f32>> = vec![None; clips.len()];
+        // still paints the clip at its final range.
+        let mut paint_ranges: Vec<Option<(f32, f32)>> = vec![None; clips.len()];
         for (index, clip) in clips.iter().enumerate() {
-            let rect_start = match state.drag {
-                Some(drag) if drag.clip_index == index => drag.preview_start_sec,
-                _ => clip.start_sec,
+            let (rect_start, rect_duration) = match state.drag {
+                Some(drag) if drag.clip_index == index => {
+                    (drag.preview_start_sec, drag.preview_duration_sec)
+                }
+                _ => (clip.start_sec, clip.duration_sec),
             };
-            let clip_rect = clip_pixel_rect(rect_start, clip);
+            let clip_rect = clip_pixel_rect(rect_start, rect_duration, clip);
+            // Edge grab zones are judged on the rect painted this frame;
+            // once a trim drag starts its mode is latched in `ClipDrag`,
+            // so the moving edge does not need re-detection mid-drag.
+            // While any drag is active only an active trim keeps the
+            // resize cursor (a move in progress must not flip it).
+            let active_trim = matches!(
+                state.drag,
+                Some(drag) if drag.clip_index == index && drag.mode != DragMode::Move
+            );
+            let hovered_edge = if state.drag.is_none() {
+                ui.input(|input| input.pointer.interact_pos())
+                    .and_then(|pos| trim_edge_at_x(pos.x, clip_rect.min.x, clip_rect.max.x))
+            } else {
+                None
+            };
+            if active_trim || hovered_edge.is_some() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
             let response = ui.interact(
                 clip_rect,
                 Id::new(("timeline.clip", index)),
@@ -563,7 +1155,14 @@ pub fn timeline_ui_readonly(
                         clip_index: index,
                         grab_pointer_sec,
                         original_start_sec: clip.start_sec,
+                        original_duration_sec: clip.duration_sec,
                         preview_start_sec: clip.start_sec,
+                        preview_duration_sec: clip.duration_sec,
+                        mode: match hovered_edge {
+                            Some(TrimEdge::Left) => DragMode::TrimLeft,
+                            Some(TrimEdge::Right) => DragMode::TrimRight,
+                            None => DragMode::Move,
+                        },
                     });
                 }
             }
@@ -573,41 +1172,104 @@ pub fn timeline_ui_readonly(
             if dragging_this && response.dragged() {
                 if let Some(sec) = pointer_sec(ui) {
                     let drag = state.drag.expect("checked is_some above");
-                    let desired = drag.original_start_sec
-                        + (sec - drag.grab_pointer_sec);
-                    let preview = snap_start_sec(
-                        desired,
-                        clip.duration_sec,
-                        state.playhead_sec,
-                        content_duration,
-                        snap_threshold_sec,
-                    );
-                    if let Some(active) = state.drag.as_mut() {
-                        active.preview_start_sec = preview;
+                    let original_end_sec =
+                        drag.original_start_sec + drag.original_duration_sec;
+                    let delta_sec = sec - drag.grab_pointer_sec;
+                    match drag.mode {
+                        DragMode::Move => {
+                            let desired = drag.original_start_sec + delta_sec;
+                            let preview = snap_start_sec(
+                                desired,
+                                clip.duration_sec,
+                                state.playhead_sec,
+                                content_duration,
+                                snap_threshold_sec,
+                            );
+                            if let Some(active) = state.drag.as_mut() {
+                                active.preview_start_sec = preview;
+                            }
+                            outcome.preview_move = Some(ClipMove {
+                                clip_index: index,
+                                start_sec: preview,
+                            });
+                            paint_ranges[index] = Some((preview, drag.original_duration_sec));
+                        }
+                        DragMode::TrimLeft => {
+                            let desired_start = drag.original_start_sec + delta_sec;
+                            let new_start =
+                                trim_left_start_sec(clips, index, desired_start)
+                                    .unwrap_or(drag.original_start_sec);
+                            let new_duration = (original_end_sec - new_start).max(0.0);
+                            if let Some(active) = state.drag.as_mut() {
+                                active.preview_start_sec = new_start;
+                                active.preview_duration_sec = new_duration;
+                            }
+                            outcome.preview_trim = Some(ClipTrim {
+                                clip_index: index,
+                                start_sec: new_start,
+                                duration_sec: new_duration,
+                            });
+                            paint_ranges[index] = Some((new_start, new_duration));
+                        }
+                        DragMode::TrimRight => {
+                            let desired_end = original_end_sec + delta_sec;
+                            let new_end = trim_right_end_sec(
+                                clips,
+                                index,
+                                desired_end,
+                                content_duration,
+                            )
+                            .unwrap_or(original_end_sec);
+                            let new_duration =
+                                (new_end - drag.original_start_sec).max(0.0);
+                            if let Some(active) = state.drag.as_mut() {
+                                active.preview_start_sec = drag.original_start_sec;
+                                active.preview_duration_sec = new_duration;
+                            }
+                            outcome.preview_trim = Some(ClipTrim {
+                                clip_index: index,
+                                start_sec: drag.original_start_sec,
+                                duration_sec: new_duration,
+                            });
+                            paint_ranges[index] =
+                                Some((drag.original_start_sec, new_duration));
+                        }
                     }
-                    outcome.preview_move = Some(ClipMove {
-                        clip_index: index,
-                        start_sec: preview,
-                    });
-                    paint_starts[index] = Some(preview);
                 }
             }
             if dragging_this && response.drag_stopped() {
                 let finished = state.drag.take().expect("checked is_some above");
-                let start_sec = outcome
-                    .preview_move
-                    .filter(|mv| mv.clip_index == index)
-                    .map(|mv| mv.start_sec)
-                    .unwrap_or(finished.preview_start_sec);
-                outcome.moved_clip = Some(ClipMove {
-                    clip_index: index,
-                    start_sec,
-                });
-                paint_starts[index] = Some(start_sec);
+                match finished.mode {
+                    DragMode::Move => {
+                        let start_sec = outcome
+                            .preview_move
+                            .filter(|mv| mv.clip_index == index)
+                            .map(|mv| mv.start_sec)
+                            .unwrap_or(finished.preview_start_sec);
+                        outcome.moved_clip = Some(ClipMove {
+                            clip_index: index,
+                            start_sec,
+                        });
+                        paint_ranges[index] = Some((start_sec, finished.original_duration_sec));
+                    }
+                    DragMode::TrimLeft | DragMode::TrimRight => {
+                        let trim = outcome
+                            .preview_trim
+                            .filter(|trim| trim.clip_index == index)
+                            .unwrap_or(ClipTrim {
+                                clip_index: index,
+                                start_sec: finished.preview_start_sec,
+                                duration_sec: finished.preview_duration_sec,
+                            });
+                        outcome.trimmed_clip = Some(trim);
+                        paint_ranges[index] = Some((trim.start_sec, trim.duration_sec));
+                    }
+                }
             }
             if let Some(active) = state.drag {
                 if active.clip_index == index {
-                    paint_starts[index] = Some(active.preview_start_sec);
+                    paint_ranges[index] =
+                        Some((active.preview_start_sec, active.preview_duration_sec));
                 }
             }
         }
@@ -623,6 +1285,32 @@ pub fn timeline_ui_readonly(
                 let sec = seek_from_x(pos.x, origin_x, px_per_sec, content_duration);
                 state.playhead_sec = sec;
                 outcome.seeked_to = Some(sec);
+            }
+        }
+
+        // ---- interaction: editing keys (delete / duplicate / split) ----
+        // Only while the canvas is hovered or focused, and never while a
+        // text field wants keyboard input (so `Delete` still edits text
+        // elsewhere). At most one request fires per frame, in
+        // delete > duplicate > split order. This readonly variant only
+        // reports them; `timeline_ui_vec` applies them to its `Vec`.
+        let canvas_active = canvas_response.hovered() || canvas_response.has_focus();
+        if canvas_active && !ui.ctx().wants_keyboard_input() {
+            let (delete_pressed, duplicate_pressed, split_pressed) = ui.input(|input| {
+                let modifiers = &input.modifiers;
+                let cmd = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+                (
+                    !cmd && !modifiers.alt && input.key_pressed(Key::Delete),
+                    cmd && !modifiers.alt && input.key_pressed(Key::D),
+                    cmd && !modifiers.alt && input.key_pressed(Key::B),
+                )
+            });
+            if delete_pressed && state.selected.is_some() {
+                outcome.delete_requested = true;
+            } else if duplicate_pressed && state.selected.is_some() {
+                outcome.duplicate_requested = true;
+            } else if split_pressed {
+                outcome.split_requested = true;
             }
         }
 
@@ -713,8 +1401,9 @@ pub fn timeline_ui_readonly(
 
         // Clips.
         for (index, clip) in clips.iter().enumerate() {
-            let start_sec = paint_starts[index].unwrap_or(clip.start_sec);
-            let rect = clip_pixel_rect(start_sec, clip);
+            let (start_sec, duration_sec) =
+                paint_ranges[index].unwrap_or((clip.start_sec, clip.duration_sec));
+            let rect = clip_pixel_rect(start_sec, duration_sec, clip);
             let is_selected = state.selected == Some(index);
             let fill = if is_selected {
                 lighten(clip.color, 0.18)
@@ -722,6 +1411,22 @@ pub fn timeline_ui_readonly(
                 clip.color
             };
             painter.rect_filled(rect, Rounding::same(3.0), fill);
+            // Waveform strip (T535): dark mini-bars on the clip fill,
+            // under the outline and label painted below. Peaks are
+            // precomputed on the clip; painting never decodes audio.
+            if let Some(peaks) = clip.peaks.as_deref() {
+                let visible_peaks = peaks_for_clip_range(
+                    peaks,
+                    start_sec,
+                    duration_sec,
+                    start_sec,
+                    start_sec + duration_sec,
+                );
+                let bar_color = peak_bar_color_for(fill);
+                for bar_rect in peak_bar_rects(visible_peaks, rect) {
+                    painter.rect_filled(bar_rect, Rounding::ZERO, bar_color);
+                }
+            }
             if is_selected {
                 painter.rect_stroke(
                     rect,
@@ -733,6 +1438,24 @@ pub fn timeline_ui_readonly(
                     rect,
                     Rounding::same(3.0),
                     Stroke::new(1.0, Color32::from_black_alpha(90)),
+                );
+            }
+            if is_selected {
+                // Trim grab-zone hints just inside both edges.
+                let handle_stroke = Stroke::new(2.0, Color32::from_white_alpha(160));
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
+                        Pos2::new(rect.min.x + 1.0, rect.max.y - 3.0),
+                    ],
+                    handle_stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
+                        Pos2::new(rect.max.x - 1.0, rect.max.y - 3.0),
+                    ],
+                    handle_stroke,
                 );
             }
             if rect.width() > 44.0 && !clip.label.is_empty() {
@@ -781,6 +1504,19 @@ fn lighten(color: Color32, amount: f32) -> Color32 {
         value.round().clamp(0.0, 255.0) as u8
     };
     Color32::from_rgb(blend(color.r()), blend(color.g()), blend(color.b()))
+}
+
+/// Blend `color` toward black by `amount` (0 = unchanged, 1 = black).
+fn darken(color: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let blend = |channel: u8| (channel as f32 * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(blend(color.r()), blend(color.g()), blend(color.b()))
+}
+
+/// Colour of waveform-strip bars on a clip painted with `fill`: clearly
+/// darker than the fill so the bars read as a strip on the clip colour.
+fn peak_bar_color_for(fill: Color32) -> Color32 {
+    darken(fill, 0.55)
 }
 
 /// Readable label colour on a clip fill: near-black on bright fills,
@@ -998,6 +1734,209 @@ mod tests {
         approx(state.playhead_sec, 10.0);
     }
 
+    // -- editing: trim edge detection -------------------------------------
+
+    #[test]
+    fn trim_edge_at_x_detects_six_pixel_edge_zones() {
+        // Clip painted from x=100 to x=200; zones are [100, 106] / [194, 200].
+        assert_eq!(trim_edge_at_x(100.0, 100.0, 200.0), Some(TrimEdge::Left));
+        assert_eq!(trim_edge_at_x(105.9, 100.0, 200.0), Some(TrimEdge::Left));
+        assert_eq!(trim_edge_at_x(106.0, 100.0, 200.0), Some(TrimEdge::Left));
+        assert_eq!(trim_edge_at_x(200.0, 100.0, 200.0), Some(TrimEdge::Right));
+        assert_eq!(trim_edge_at_x(194.0, 100.0, 200.0), Some(TrimEdge::Right));
+        assert_eq!(trim_edge_at_x(150.0, 100.0, 200.0), None);
+        // Outside the clip is never an edge.
+        assert_eq!(trim_edge_at_x(99.9, 100.0, 200.0), None);
+        assert_eq!(trim_edge_at_x(200.1, 100.0, 200.0), None);
+        // Narrower than two zones: left wins.
+        assert_eq!(trim_edge_at_x(102.0, 100.0, 104.0), Some(TrimEdge::Left));
+        // Invalid input.
+        assert_eq!(trim_edge_at_x(f32::NAN, 100.0, 200.0), None);
+        assert_eq!(trim_edge_at_x(150.0, 200.0, 100.0), None);
+        assert_eq!(trim_edge_at_x(150.0, 100.0, 100.0), None);
+    }
+
+    // -- editing: trim clamps ----------------------------------------------
+
+    #[test]
+    fn trim_left_start_sec_moves_grows_and_clamps() {
+        // Subject clip spans 4..8 on track 0, previous clip ends at 2,
+        // next starts at 9; the long track-1 clip must be ignored.
+        let clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 4.0, 4.0),
+            clip(0, 9.0, 2.0),
+            clip(1, 0.0, 20.0),
+        ];
+        // Shrink from the left; end (8) stays fixed so duration is 3.
+        let shrunk = trim_left_start_sec(&clips, 1, 5.0).unwrap();
+        approx(shrunk, 5.0);
+        approx(8.0 - shrunk, 3.0);
+        // Grow leftwards, but not into/through the previous clip.
+        approx(trim_left_start_sec(&clips, 1, 3.0).unwrap(), 3.0);
+        approx(trim_left_start_sec(&clips, 1, 0.0).unwrap(), 2.0);
+        // Minimum duration: start at most end - 0.1 = 7.9.
+        approx(trim_left_start_sec(&clips, 1, 7.95).unwrap(), 7.9);
+        approx(trim_left_start_sec(&clips, 1, 100.0).unwrap(), 7.9);
+        // Non-finite desired leaves the clip unchanged; bad index is None.
+        approx(trim_left_start_sec(&clips, 1, f32::NAN).unwrap(), 4.0);
+        assert_eq!(trim_left_start_sec(&clips, 9, 5.0), None);
+    }
+
+    #[test]
+    fn trim_right_end_sec_moves_and_clamps_to_neighbour_and_timeline() {
+        let clips = vec![
+            clip(0, 0.0, 2.0),
+            clip(0, 4.0, 4.0),
+            clip(0, 9.0, 2.0),
+            clip(1, 0.0, 20.0),
+        ];
+        // Shrink from the right (start 4 stays fixed).
+        approx(trim_right_end_sec(&clips, 1, 7.5, 20.0).unwrap(), 7.5);
+        // Grow rightwards, but not into the next clip on the track.
+        approx(trim_right_end_sec(&clips, 1, 20.0, 20.0).unwrap(), 9.0);
+        // Minimum duration: end at least start + 0.1 = 4.1.
+        approx(trim_right_end_sec(&clips, 1, 4.05, 20.0).unwrap(), 4.1);
+        approx(trim_right_end_sec(&clips, 1, 0.0, 20.0).unwrap(), 4.1);
+        // Non-finite desired leaves the clip unchanged; bad index is None.
+        approx(trim_right_end_sec(&clips, 1, f32::NAN, 20.0).unwrap(), 8.0);
+        assert_eq!(trim_right_end_sec(&clips, 9, 8.0, 20.0), None);
+
+        // With no following neighbour the timeline end is the clamp
+        // (and an unknown/non-positive duration means unbounded).
+        let lone = vec![clip(0, 4.0, 4.0)];
+        approx(trim_right_end_sec(&lone, 0, 20.0, 10.0).unwrap(), 10.0);
+        approx(trim_right_end_sec(&lone, 0, 20.0, 0.0).unwrap(), 20.0);
+        approx(trim_right_end_sec(&lone, 0, 20.0, f32::NAN).unwrap(), 20.0);
+    }
+
+    // -- editing: split ------------------------------------------------------
+
+    #[test]
+    fn split_at_playhead_splits_middle_of_first_containing_clip() {
+        let color = Color32::from_rgb(10, 20, 30);
+        let mut clips = vec![
+            TimelineClip::new(1, 2.0, 4.0, "Intro", color),
+            clip(0, 0.0, 10.0),
+        ];
+        assert!(split_at_playhead(&mut clips, 4.0));
+        assert_eq!(clips.len(), 3);
+        // Left piece keeps index/start/track/colour/label, shortened.
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 2.0);
+        assert_eq!(clips[0].track, 1);
+        assert_eq!(clips[0].label, "Intro");
+        assert_eq!(clips[0].color, color);
+        // Right piece is inserted after it, same track/colour, derived label.
+        approx(clips[1].start_sec, 4.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[1].track, 1);
+        assert_eq!(clips[1].label, "Intro (2)");
+        assert_eq!(clips[1].color, color);
+        // The other containing clip (also covering t=4) is untouched:
+        // only the first strictly-containing clip splits.
+        approx(clips[2].start_sec, 0.0);
+        approx(clips[2].duration_sec, 10.0);
+    }
+
+    #[test]
+    fn split_at_playhead_is_noop_on_edges_boundaries_and_outside() {
+        // Adjacent clips share the boundary at t=2.
+        let base = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 4.0), clip(0, 10.0, 2.0)];
+        for playhead in [0.0, 2.0, 6.0, 9.0, 12.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut clips = base.clone();
+            assert!(!split_at_playhead(&mut clips, playhead), "playhead {playhead}");
+            assert_eq!(clips, base, "playhead {playhead}");
+        }
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!split_at_playhead(&mut empty, 1.0));
+        assert!(empty.is_empty());
+    }
+
+    // -- editing: delete ------------------------------------------------------
+
+    #[test]
+    fn delete_selected_removes_clip_and_clears_selection() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 2.0), clip(1, 9.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
+        assert!(delete_selected(&mut state, &mut clips));
+        assert_eq!(clips.len(), 2);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[1].start_sec, 9.0);
+        assert_eq!(state.selected, None);
+
+        // No selection: no-op.
+        let before = clips.clone();
+        assert!(!delete_selected(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+
+        // Stale selection: cleared, nothing removed.
+        state.selected = Some(9);
+        assert!(!delete_selected(&mut state, &mut clips));
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn delete_selected_shifts_an_active_drag_to_the_same_clip() {
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 2.0), clip(0, 9.0, 2.0)];
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        state.drag = Some(ClipDrag {
+            clip_index: 2,
+            grab_pointer_sec: 10.0,
+            original_start_sec: 9.0,
+            original_duration_sec: 2.0,
+            preview_start_sec: 9.0,
+            preview_duration_sec: 2.0,
+            mode: DragMode::Move,
+        });
+        assert!(delete_selected(&mut state, &mut clips));
+        assert_eq!(state.dragging_clip(), Some(1));
+    }
+
+    // -- editing: duplicate ---------------------------------------------------
+
+    #[test]
+    fn duplicate_selected_copies_offset_by_duration_and_selects_copy() {
+        let color = Color32::from_rgb(200, 40, 40);
+        let mut clips = vec![
+            TimelineClip::new(1, 2.0, 3.0, "Intro", color),
+            clip(0, 0.0, 10.0),
+        ];
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
+        assert_eq!(clips.len(), 3);
+        // Original unchanged; copy starts where it ends, same track.
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 3.0);
+        approx(clips[1].start_sec, 5.0);
+        approx(clips[1].duration_sec, 3.0);
+        assert_eq!(clips[1].track, 1);
+        assert_eq!(clips[1].label, "Intro copy");
+        assert_eq!(clips[1].color, color);
+        assert_eq!(state.selected, Some(1));
+
+        // Duplicating the last clip appends after it.
+        state.selected = Some(2);
+        assert_eq!(duplicate_selected(&mut state, &mut clips), Some(3));
+        approx(clips[3].start_sec, clips[2].end_sec());
+        assert_eq!(state.selected, Some(3));
+
+        // No selection / stale selection: None, slice unchanged.
+        let mut state = TimelineState::default();
+        let before = clips.clone();
+        assert_eq!(duplicate_selected(&mut state, &mut clips), None);
+        assert_eq!(clips, before);
+        state.selected = Some(99);
+        assert_eq!(duplicate_selected(&mut state, &mut clips), None);
+        assert_eq!(clips, before);
+        assert_eq!(state.selected, None);
+    }
+
     #[test]
     fn paint_helpers_pick_readable_colours() {
         assert_eq!(lighten(Color32::BLACK, 0.0), Color32::BLACK);
@@ -1006,5 +1945,122 @@ mod tests {
         // Bright fill -> dark text; dark fill -> light text.
         assert_eq!(text_color_for(Color32::from_rgb(240, 240, 240)), Color32::from_rgb(24, 24, 28));
         assert_eq!(text_color_for(Color32::from_rgb(20, 20, 60)), Color32::from_rgb(240, 240, 245));
+    }
+
+    // -- waveform strips (T535) -------------------------------------------
+
+    #[test]
+    fn clip_new_defaults_peaks_to_none() {
+        let plain = clip(1, 2.0, 3.0);
+        assert_eq!(plain.peaks, None);
+        let direct = TimelineClip::new(0, 0.0, 4.0, "Intro", Color32::from_rgb(80, 140, 220));
+        assert_eq!(direct.peaks, None);
+    }
+
+    #[test]
+    fn clip_with_peaks_builder_attaches_peaks() {
+        let peaks = vec![0.25, 0.5, 1.0];
+        let built = clip(1, 2.0, 3.0).with_peaks(peaks.clone());
+        assert_eq!(built.peaks, Some(peaks));
+        // The rest of the clip is untouched by the builder.
+        assert_eq!(built.track, 1);
+        approx(built.start_sec, 2.0);
+        approx(built.duration_sec, 3.0);
+        assert_eq!(built.label, "clip");
+        assert_eq!(built.color, Color32::from_rgb(80, 140, 220));
+
+        // An empty vec is stored as Some(empty) (paints like None), and
+        // the pub field can be cleared again by direct assignment.
+        let empty = clip(0, 0.0, 1.0).with_peaks(Vec::new());
+        assert_eq!(empty.peaks, Some(Vec::new()));
+        let mut cleared = clip(0, 0.0, 1.0).with_peaks(vec![0.5]);
+        cleared.peaks = None;
+        assert_eq!(cleared.peaks, None);
+    }
+
+    #[test]
+    fn peaks_for_clip_range_returns_all_peaks_regardless_of_range() {
+        // Documented approximation: whole-clip peaks are stretched
+        // across the painted rect even for a trimmed/scrolled view.
+        let peaks = [0.1, 0.5, 0.9];
+        assert_eq!(peaks_for_clip_range(&peaks, 2.0, 4.0, 2.0, 6.0), &peaks[..]);
+        assert_eq!(peaks_for_clip_range(&peaks, 2.0, 4.0, 0.0, 100.0), &peaks[..]);
+        assert_eq!(peaks_for_clip_range(&peaks, 5.0, 300.0, f32::NAN, -1.0), &peaks[..]);
+        assert!(peaks_for_clip_range(&[], 0.0, 0.0, 0.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn peak_bar_rects_scale_bars_to_clip_rect_and_skip_silence() {
+        // 200x30 clip rect -> inner strip 194x24 at (103, 203).
+        let rect = Rect::from_min_max(Pos2::new(100.0, 200.0), Pos2::new(300.0, 230.0));
+        let bars = peak_bar_rects(&[0.0, 0.5, 1.0, 2.0], rect);
+        // Silent first peak gets no bar; the 2.0 peak clamps to full height.
+        assert_eq!(bars.len(), 3);
+        // Slot 48.5 wide, bars 75% of their slot, vertically centred.
+        approx(bars[0].min.x, 157.5625);
+        approx(bars[0].width(), 36.375);
+        approx(bars[0].height(), 12.0);
+        approx(bars[0].center().y, 215.0);
+        approx(bars[1].min.x, 206.0625);
+        approx(bars[1].height(), 24.0);
+        approx(bars[1].min.y, 203.0);
+        approx(bars[2].height(), 24.0);
+        // Every bar stays inside the clip rect.
+        for bar in &bars {
+            assert!(bar.min.x >= rect.min.x && bar.max.x <= rect.max.x);
+            assert!(bar.min.y >= rect.min.y && bar.max.y <= rect.max.y);
+        }
+    }
+
+    #[test]
+    fn peak_bar_rects_sanitize_amplitudes_and_degenerate_rects() {
+        let rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 30.0));
+        // Negative peaks use their absolute value.
+        let bars = peak_bar_rects(&[-0.5], rect);
+        assert_eq!(bars.len(), 1);
+        approx(bars[0].height(), 12.0);
+        // A tiny non-zero peak still gets the 1pt minimum bar.
+        let bars = peak_bar_rects(&[0.01], rect);
+        assert_eq!(bars.len(), 1);
+        approx(bars[0].height(), 1.0);
+        // Non-finite and zero peaks are silence: no bars.
+        assert!(peak_bar_rects(&[f32::NAN, f32::INFINITY, 0.0], rect).is_empty());
+        assert!(peak_bar_rects(&[], rect).is_empty());
+        // Degenerate rects (no room for the inset) paint nothing.
+        let tiny = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(5.0, 5.0));
+        assert!(peak_bar_rects(&[1.0], tiny).is_empty());
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(100.0, 30.0));
+        assert!(peak_bar_rects(&[1.0], nan_rect).is_empty());
+    }
+
+    #[test]
+    fn peak_bar_color_is_darker_than_clip_fill() {
+        let fill = Color32::from_rgb(80, 140, 220);
+        let bars = peak_bar_color_for(fill);
+        // darken(fill, 0.55): each channel scaled by 0.45.
+        assert_eq!(bars, Color32::from_rgb(36, 63, 99));
+        assert!(bars.r() < fill.r() && bars.g() < fill.g() && bars.b() < fill.b());
+        assert_eq!(darken(fill, 0.0), fill);
+        assert_eq!(darken(fill, 1.0), Color32::BLACK);
+    }
+
+    #[test]
+    fn split_and_duplicate_preserve_peaks() {
+        let peaks = vec![0.2, 0.4, 0.6];
+        let mut clips = vec![clip(0, 0.0, 4.0).with_peaks(peaks.clone())];
+        assert!(split_at_playhead(&mut clips, 2.0));
+        assert_eq!(clips[0].peaks, Some(peaks.clone()));
+        assert_eq!(clips[1].peaks, Some(peaks.clone()));
+
+        let mut state = TimelineState::default();
+        state.selected = Some(0);
+        let copy_index = duplicate_selected(&mut state, &mut clips).expect("duplicate");
+        assert_eq!(clips[copy_index].peaks, Some(peaks));
+
+        // `None` stays `None` through both operations.
+        let mut plain = vec![clip(0, 0.0, 4.0)];
+        assert!(split_at_playhead(&mut plain, 1.0));
+        assert_eq!(plain[0].peaks, None);
+        assert_eq!(plain[1].peaks, None);
     }
 }

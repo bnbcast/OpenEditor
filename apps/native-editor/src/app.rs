@@ -1,171 +1,1650 @@
-//! Native editor application: layout scaffold and typed (placeholder) state.
+//! Native editor application shell (T523 integrator): ONE working egui
+//! app wiring every crate module together.
 //!
-//! Targets the egui 0.30 API shipped with `eframe` 0.30: panels are added
-//! outermost-first (`TopBottomPanel`, `SidePanel`, then `CentralPanel` last)
-//! and preview placeholder painting uses `Painter::rect_filled` with
-//! `egui::Rounding` (the 0.30 rounding type).
+//! State ownership (canonical types; no placeholder duplicates):
+//! - Screen: [`welcome::AppScreen`] + [`welcome::WelcomeState`].
+//!   `Welcome` -> [`welcome::show_welcome_panel`] +
+//!   [`welcome::apply_welcome_action`] (OpenProject path ->
+//!   [`project_io::load_project`]); `Editor` -> the panel layout below.
+//! - Project: [`project_io::ProjectModel`] (raw `serde_json::Value` from
+//!   `load_project`, the save source of truth) plus a best-effort typed
+//!   [`model::ProjectFile`] parsed from the same value. New projects are
+//!   built as a minimal typed `ProjectFile` (see [`minimal_project_file`])
+//!   and serialised into a `ProjectModel`. Timeline clips mirror into
+//!   `Vec<timeline::TimelineClip>` with a parallel `clip_media` vec
+//!   (model ids / filesystem path / kind) so mirror and typed model stay
+//!   reconcilable on save.
+//! - Transport: [`transport::TransportState`] is canonical (shuttle
+//!   rate, looping, `TimelineViewState` zoom + keyboard shortcuts). The
+//!   duplicate `preview::TransportState` inside [`PreviewPane`] is
+//!   bridged by copying fields before `preview.ui()` and reconciling
+//!   after it (see `central_preview_ui`).
+//! - Panels (added outermost-first, central last): top menu bar
+//!   ([`Self::menu_bar`]), left media pool (`media_pool::MediaPool`),
+//!   right inspector (`inspector::render_inspector_panel`, which owns its
+//!   own `SidePanel` — the former placeholder inspector panel is gone so
+//!   panel ids never collide), bottom timeline (`timeline::timeline_ui`),
+//!   central preview (`PreviewPane::ui` + waveform strip + text overlay).
+//! - Settings/i18n: [`settings::Settings`] loaded at startup, edited via
+//!   `settings::render_settings_window` with an [`i18n::I18n`] translator;
+//!   changes persist via `Settings::save` and switch `I18n` locale.
+//! - Undo: [`undo::CommandStack`] over a shared-handle mirror of the
+//!   timeline clips (`undo::MoveClipCommand` with an index-based apply
+//!   fn); timeline drags are recorded on release.
+//! - MCP: [`mcp_server::NativeMcpState`] started in [`NativeEditorApp::new`]
+//!   and refreshed each frame (route / project name / playhead).
+//!
+//! egui 0.29 API notes (verified against sibling modules in this crate,
+//! which target 0.29): panels/`menu::bar`/`allocate_ui`/
+//! `available_rect_before_wrap`/`ViewportCommand::Close` are used only in
+//! their long-standing forms; no 0.30-only `Rounding` renames are used
+//! here (the previous scaffold header claimed 0.30 — `Cargo.toml` pins
+//! egui/eframe 0.29).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// Playback status of the program/preview transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PlaybackState {
-    Stopped,
-    Playing,
-    Paused,
+use crate::preview::PreviewPane;
+use crate::{
+    i18n, inspector, mcp_server, media_pool, model, project_io, settings, text_clip, timeline,
+    transport, undo, waveform, welcome,
+};
+
+// ---------------------------------------------------------------------------
+// Parallel clip metadata (index-aligned with `timeline_clips`)
+// ---------------------------------------------------------------------------
+
+/// Glue between a mirror [`timeline::TimelineClip`] (which has no id,
+/// media link, or kind) and the typed project model / filesystem.
+#[derive(Debug, Clone, PartialEq)]
+struct ClipMediaRef {
+    /// `model::Clip.id` in the typed project, when this mirror clip came
+    /// from (or was added to) the typed model.
+    model_clip_id: Option<String>,
+    /// `model::MediaItem.id` for the clip's media asset.
+    model_media_id: Option<String>,
+    /// On-disk media path, when resolvable (preview + waveform).
+    path: Option<PathBuf>,
+    kind: inspector::ClipKind,
+    /// `text_clip::TextClip.id` for text mirror clips.
+    text_id: Option<String>,
 }
 
-impl Default for PlaybackState {
-    fn default() -> Self {
-        Self::Stopped
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested below)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn track_type_for_kind(kind: inspector::ClipKind) -> model::TrackType {
+    match kind {
+        inspector::ClipKind::Video => model::TrackType::Video,
+        inspector::ClipKind::Audio => model::TrackType::Audio,
+        inspector::ClipKind::Image => model::TrackType::Image,
+        inspector::ClipKind::Text => model::TrackType::Text,
     }
 }
 
-/// Transport controls state for the preview area.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TransportState {
-    pub playback: PlaybackState,
-    /// Playhead position in seconds.
-    pub playhead_seconds: f64,
+fn color_for_kind(kind: inspector::ClipKind) -> egui::Color32 {
+    match kind {
+        inspector::ClipKind::Video => egui::Color32::from_rgb(80, 140, 220),
+        inspector::ClipKind::Audio => egui::Color32::from_rgb(60, 180, 120),
+        inspector::ClipKind::Image => egui::Color32::from_rgb(170, 110, 220),
+        inspector::ClipKind::Text => egui::Color32::from_rgb(240, 200, 80),
+    }
 }
 
-impl Default for TransportState {
-    fn default() -> Self {
-        Self {
-            playback: PlaybackState::Stopped,
-            playhead_seconds: 0.0,
+fn inspector_kind_for(
+    media: Option<model::MediaType>,
+    track: model::TrackType,
+) -> inspector::ClipKind {
+    if let Some(media_type) = media {
+        return match media_type {
+            model::MediaType::Video => inspector::ClipKind::Video,
+            model::MediaType::Audio => inspector::ClipKind::Audio,
+            model::MediaType::Image => inspector::ClipKind::Image,
+        };
+    }
+    match track {
+        model::TrackType::Audio => inspector::ClipKind::Audio,
+        model::TrackType::Image => inspector::ClipKind::Image,
+        model::TrackType::Text => inspector::ClipKind::Text,
+        // Graphics clips have no inspector kind; Video is the visual default.
+        model::TrackType::Video | model::TrackType::Graphics => inspector::ClipKind::Video,
+    }
+}
+
+/// Filesystem path of a typed media item (`nativeSource.path`, else
+/// `sourceFile.path`), when present and non-blank.
+fn media_path(item: &model::MediaItem) -> Option<PathBuf> {
+    let from_native = item
+        .native_source
+        .as_ref()
+        .map(|n| n.path.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let from_file = item
+        .source_file
+        .as_ref()
+        .and_then(|s| s.path.clone())
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    from_native.or(from_file).map(PathBuf::from)
+}
+
+/// Parse `#rrggbb` / `rrggbb` into linear RGBA `[f32; 4]`.
+fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |pair: &str| u8::from_str_radix(pair, 16).ok().map(|v| v as f32 / 255.0);
+    Some([
+        channel(&hex[0..2])?,
+        channel(&hex[2..4])?,
+        channel(&hex[4..6])?,
+        1.0,
+    ])
+}
+
+/// `undo::ApplyMoveFn` for mirror timeline clips: `clip_id` is the
+/// decimal mirror index, `start` is seconds. Out-of-range / unparseable
+/// ids are no-ops (clip deleted after the move was recorded).
+fn apply_timeline_move(clips: &mut Vec<timeline::TimelineClip>, clip_id: &str, start: f64) {
+    if let Ok(idx) = clip_id.parse::<usize>() {
+        if let Some(clip) = clips.get_mut(idx) {
+            clip.start_sec = if start.is_finite() && start > 0.0 {
+                start as f32
+            } else {
+                0.0
+            };
         }
     }
 }
 
-/// State shown in the central preview ("Program") area.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PreviewState {
-    pub transport: TransportState,
+fn empty_track(id: String, track_type: model::TrackType, name: String) -> model::Track {
+    model::Track {
+        id,
+        track_type,
+        mode: None,
+        role: None,
+        name,
+        clips: Vec::new(),
+        transitions: Vec::new(),
+        locked: false,
+        hidden: false,
+        muted: false,
+        solo: false,
+        sync_lock: None,
+        solo_safe: None,
+        group_id: None,
+        audio_rack: None,
+        plugin_rack: None,
+        output: None,
+        automation: None,
+        automation_mode: None,
+        sends: None,
+        surround_pan: None,
+        extra: BTreeMap::new(),
+    }
 }
 
-/// State shown in the bottom timeline panel.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TimelineState {
-    /// Playhead position in seconds, mirrored from the transport.
-    pub playhead_seconds: f64,
+fn default_transform() -> model::Transform {
+    model::Transform {
+        position: model::Point { x: 0.5, y: 0.5 },
+        scale: model::Point { x: 1.0, y: 1.0 },
+        rotation: 0.0,
+        anchor: model::Point { x: 0.5, y: 0.5 },
+        opacity: 1.0,
+        border_radius: None,
+        fit_mode: None,
+        rotate_3d: None,
+        perspective: None,
+        transform_style: None,
+        crop: None,
+        extra: BTreeMap::new(),
+    }
 }
 
-/// State shown in the right inspector panel.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct InspectorState {
-    pub selected_clip_id: Option<String>,
+/// Minimal constructible [`model::ProjectFile`] for a welcome-screen
+/// `NewProject` choice: schema `1.2.0`, one empty track per
+/// [`welcome::DefaultProjectState`] track (video + audio), 48 kHz stereo.
+fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectFile {
+    let spec = state.spec;
+    let now = now_ms();
+    let tracks = state
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, track)| {
+            let track_type = match track.kind {
+                welcome::TrackKind::Video => model::TrackType::Video,
+                welcome::TrackKind::Audio => model::TrackType::Audio,
+            };
+            empty_track(format!("track-{}", i + 1), track_type, track.name.clone())
+        })
+        .collect();
+    model::ProjectFile {
+        version: model::SCHEMA_VERSION.to_string(),
+        minimum_reader_version: None,
+        capabilities: None,
+        project: model::Project {
+            id: format!("native-{}-{now}", std::process::id()),
+            name: "Untitled".to_string(),
+            created_at: now,
+            modified_at: now,
+            settings: model::ProjectSettings {
+                width: spec.width as i64,
+                height: spec.height as i64,
+                frame_rate: spec.fps as f64,
+                sample_rate: 48_000,
+                channels: 2,
+                channel_layout: None,
+                working_color_space: None,
+                sequence_color_space: None,
+                color_management: None,
+                aces_output: None,
+                ocio: None,
+                graphics_white_nits: None,
+                start_timecode: None,
+                pixel_aspect_ratio: None,
+                field_order: None,
+                vr: None,
+                extra: BTreeMap::new(),
+            },
+            media_library: model::MediaLibrary {
+                items: Vec::new(),
+                ingest_preset: None,
+                desktop_ingest: None,
+                extra: BTreeMap::new(),
+            },
+            timeline: model::Timeline {
+                tracks,
+                subtitles: Vec::new(),
+                duration: 0.0,
+                markers: Vec::new(),
+                beat_markers: None,
+                beat_analysis: None,
+                background_fill_mode: None,
+                layout_background_color: None,
+                master_audio_rack: None,
+                master_plugin_rack: None,
+                audio_buses: None,
+                mixer_snapshots: None,
+                extra: BTreeMap::new(),
+            },
+            text_clips: None,
+            shape_clips: None,
+            svg_clips: None,
+            sticker_clips: None,
+            sequences: None,
+            active_sequence_id: None,
+            open_sequence_ids: None,
+            compound_clips: None,
+            nested_instances: None,
+            motion_compositions: None,
+            motion_instances: None,
+            generated_shaders: None,
+            graphic_instances: None,
+            bins: None,
+            smart_bins: None,
+            capabilities: None,
+            minimum_reader_version: None,
+            extra: BTreeMap::new(),
+        },
+        extra: BTreeMap::new(),
+    }
 }
 
-/// Root application state for the native editor shell.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Typed media item for a pooled file. Dimensions are the composition
+/// size (the pool probes duration only, not raster size).
+fn model_media_item(
+    item: &media_pool::MediaItem,
+    model_id: String,
+    dims: (u32, u32),
+) -> model::MediaItem {
+    let media_type = match item.kind {
+        media_pool::MediaKind::Audio => model::MediaType::Audio,
+        media_pool::MediaKind::Image => model::MediaType::Image,
+        media_pool::MediaKind::Video | media_pool::MediaKind::Unknown => model::MediaType::Video,
+    };
+    model::MediaItem {
+        id: model_id,
+        name: item.name.clone(),
+        media_type,
+        file_handle: None,
+        blob: None,
+        metadata: model::MediaMetadata {
+            duration: item.duration_sec.unwrap_or(0.0),
+            width: dims.0 as i64,
+            height: dims.1 as i64,
+            frame_rate: 0.0,
+            codec: String::new(),
+            ..Default::default()
+        },
+        thumbnail_url: None,
+        waveform_data: None,
+        channel_preset: None,
+        channel_layout: None,
+        filmstrip_thumbnails: None,
+        is_placeholder: None,
+        original_url: None,
+        native_source: Some(model::NativeSource {
+            path: item.path.to_string_lossy().into_owned(),
+            codec: String::new(),
+            width: dims.0 as i64,
+            height: dims.1 as i64,
+            frame_rate: 0.0,
+            rotation: None,
+            extra: BTreeMap::new(),
+        }),
+        source_file: None,
+        copied_from: None,
+        is_pending: None,
+        kieai_error: None,
+        kieai_task_id: None,
+        markers: None,
+        color_interpretation: None,
+        interpretation: None,
+        vr_properties: None,
+        thumbnail_pixel_aspect: None,
+        raw: None,
+        bin_id: None,
+        label: None,
+        comment: None,
+        description: None,
+        scene: None,
+        shot: None,
+        take: None,
+        good_take: None,
+        keywords: None,
+        log_comment: None,
+        reel: None,
+        xmp_source: None,
+        imported_at: None,
+        subclip: None,
+        proxy: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Typed clip for a pooled file appended to the timeline.
+fn model_clip_for_pool(
+    clip_id: String,
+    media_id: String,
+    track_id: String,
+    label: String,
+    start_time: f64,
+    duration: f64,
+) -> model::Clip {
+    model::Clip {
+        id: clip_id,
+        media_id,
+        track_id,
+        start_time,
+        duration,
+        in_point: 0.0,
+        out_point: duration,
+        effects: Vec::new(),
+        audio_effects: Vec::new(),
+        transform: default_transform(),
+        blend_mode: None,
+        blend_opacity: None,
+        color_grading: None,
+        volume: 1.0,
+        surround_pan: None,
+        channel_map: None,
+        fade: None,
+        automation: None,
+        keyframes: Vec::new(),
+        speed: None,
+        reversed: None,
+        smooth_slow_mo: None,
+        time_interpolation: None,
+        interpolation_quality: None,
+        stabilization: None,
+        emphasis_animation: None,
+        chroma_key: None,
+        object_removal: None,
+        speed_keyframes: None,
+        freeze_frames: None,
+        pitch_correction: None,
+        color_interpretation: None,
+        ocio_input_space: None,
+        audio_type: None,
+        audio_track_index: None,
+        label: Some(label),
+        markers: None,
+        metadata: None,
+        group_id: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+/// Root application state. Not `Clone`/`Serialize`: several fields own
+/// live handles (preview texture channel, media-pool probe channel,
+/// undo shared clips, MCP state).
 pub struct NativeEditorApp {
-    pub preview: PreviewState,
-    pub timeline: TimelineState,
-    pub inspector: InspectorState,
+    pub screen: welcome::AppScreen,
+    pub welcome: welcome::WelcomeState,
+    /// Slot consumed by [`welcome::apply_welcome_action`] for
+    /// `NewProject` (kept after creation; overwritten on the next one).
+    welcome_default: Option<welcome::DefaultProjectState>,
+    /// Raw loaded project (`project_io::load_project` value); save
+    /// source of truth when no typed model is available.
+    pub project: Option<project_io::ProjectModel>,
+    /// Typed mirror of `project.value`, when it parses as
+    /// [`model::ProjectFile`].
+    pub project_file: Option<model::ProjectFile>,
+    pub preview: PreviewPane,
+    pub timeline: timeline::TimelineState,
+    /// Mirror clips painted by `timeline::timeline_ui`.
+    pub timeline_clips: Vec<timeline::TimelineClip>,
+    clip_media: Vec<ClipMediaRef>,
+    /// Canonical transport (see module docs for the preview bridge).
+    pub transport: transport::TransportState,
+    /// Zoom state for `transport::handle_shortcuts`; synced with
+    /// `timeline.px_per_sec` each frame (this field is authoritative
+    /// between frames).
+    pub timeline_view: transport::TimelineViewState,
+    pub media_pool: media_pool::MediaPool,
+    pub settings: settings::Settings,
+    pub i18n: i18n::I18n,
+    /// Timeline index of the selected clip (`timeline.selected` mirrors it).
+    pub selected_clip: Option<usize>,
+    pub inspector_props: Option<inspector::ClipProps>,
+    /// Selection the current `inspector_props` were built from.
+    inspector_synced_to: Option<usize>,
+    settings_open: bool,
+    status_line: String,
+    /// Native text clips (overlay + inspector text sync). Not yet
+    /// persisted to the typed model on save (see `save_project`).
+    text_clips: Vec<text_clip::TextClip>,
+    undo_stack: undo::CommandStack,
+    /// Shared-handle mirror the undo commands mutate; synced with
+    /// `timeline_clips` around drag/undo/redo/add operations.
+    undo_clips: undo::SharedClips<timeline::TimelineClip>,
+    waveform_peaks: Vec<f32>,
+    waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
+    waveform_for: Option<PathBuf>,
+    mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
+    last_theme_applied: Option<bool>,
 }
 
 impl NativeEditorApp {
+    fn blank(settings: settings::Settings) -> Self {
+        let i18n = i18n::I18n::new(&settings.language);
+        Self {
+            screen: welcome::AppScreen::default(),
+            welcome: welcome::WelcomeState::new(),
+            welcome_default: None,
+            project: None,
+            project_file: None,
+            preview: PreviewPane::default(),
+            timeline: timeline::TimelineState::default(),
+            timeline_clips: Vec::new(),
+            clip_media: Vec::new(),
+            transport: transport::TransportState::default(),
+            timeline_view: transport::TimelineViewState::default(),
+            media_pool: media_pool::MediaPool::new(),
+            settings,
+            i18n,
+            selected_clip: None,
+            inspector_props: None,
+            inspector_synced_to: None,
+            settings_open: false,
+            status_line: "Welcome".to_string(),
+            text_clips: Vec::new(),
+            undo_stack: undo::CommandStack::new(),
+            undo_clips: Rc::new(RefCell::new(Vec::new())),
+            waveform_peaks: Vec::new(),
+            waveform_rx: None,
+            waveform_for: None,
+            mcp_state: None,
+            last_theme_applied: None,
+        }
+    }
+
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        Self::default()
+        let mut app = Self::blank(settings::Settings::load());
+        app.start_mcp();
+        app
+    }
+
+    /// Preview-spike entry preserved from the old `main.rs`: editor
+    /// screen with one media file loaded into the preview pane
+    /// (`main` parses `<media-path> <width> <height> [duration] [fps]`).
+    pub fn with_preview_source(
+        path: impl Into<PathBuf>,
+        width: u32,
+        height: u32,
+        duration_sec: f64,
+        fps: f64,
+    ) -> Self {
+        let mut app = Self::blank(settings::Settings::load());
+        app.start_mcp();
+        app.screen = welcome::AppScreen::Editor;
+        if fps.is_finite() && fps > 0.0 {
+            app.transport.set_fps(fps);
+        }
+        if duration_sec.is_finite() && duration_sec > 0.0 {
+            app.transport.set_duration(duration_sec);
+        }
+        app.preview.transport.duration_sec = app.transport.duration_sec;
+        app.preview.transport.frame_rate = app.transport.frame_rate();
+        app.preview.set_source(path, width, height);
+        app.status_line = "Preview spike source loaded (no project)".to_string();
+        app
+    }
+
+    fn start_mcp(&mut self) {
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        // Loopback bind + endpoint file; failure logs inside and returns
+        // None — the editor must run without MCP either way.
+        let _ = mcp_server::start_native_mcp(state.clone());
+        self.mcp_state = Some(state);
+    }
+
+    fn update_mcp(&self) {
+        let Some(state) = &self.mcp_state else {
+            return;
+        };
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.route = match self.screen {
+            welcome::AppScreen::Welcome => "welcome".to_string(),
+            welcome::AppScreen::Editor => "editor".to_string(),
+        };
+        guard.project_name = self
+            .project_file
+            .as_ref()
+            .map(|f| f.project.name.clone())
+            .or_else(|| {
+                self.project
+                    .as_ref()
+                    .and_then(|p| p.name.clone())
+            });
+        guard.playhead_sec = self.transport.playhead_sec;
+    }
+
+    fn sync_undo_clips_from_timeline(&mut self) {
+        *self.undo_clips.borrow_mut() = self.timeline_clips.clone();
+    }
+
+    fn composition_dims(&self) -> (u32, u32) {
+        if let Some(f) = &self.project_file {
+            let (w, h) = (f.project.settings.width, f.project.settings.height);
+            if w > 0 && h > 0 && w <= u32::MAX as i64 && h <= u32::MAX as i64 {
+                return (w as u32, h as u32);
+            }
+        }
+        (1920, 1080)
+    }
+
+    // -- menus ---------------------------------------------------------
+
+    fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button(self.i18n.t("File", &[]), |ui| {
+                    if ui.button(self.i18n.t("New Project", &[])).clicked() {
+                        self.screen = welcome::AppScreen::Welcome;
+                        self.welcome.refresh();
+                        self.status_line =
+                            "Choose a format or open a recent project.".to_string();
+                    }
+                    if ui.button(self.i18n.t("Open...", &[])).clicked() {
+                        if let Some(path) = project_io::open_project_dialog() {
+                            self.open_project_path(path);
+                        }
+                    }
+                    if ui.button(self.i18n.t("Save", &[])).clicked() {
+                        self.save_project();
+                    }
+                    ui.separator();
+                    if ui.button(self.i18n.t("Export MP4...", &[])).clicked() {
+                        self.status_line = "Export stub: export::run_export exists, but its \
+                            Pipe input is closed empty (no compositor frame feeder yet) \
+                            — see export.rs"
+                            .to_string();
+                    }
+                    if ui.button(self.i18n.t("Settings", &[])).clicked() {
+                        self.settings_open = true;
+                    }
+                    ui.separator();
+                    if ui.button(self.i18n.t("Quit", &[])).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button(self.i18n.t("Edit", &[]), |ui| {
+                    if ui
+                        .add_enabled(
+                            self.undo_stack.can_undo(),
+                            egui::Button::new(self.i18n.t("Undo", &[])),
+                        )
+                        .clicked()
+                    {
+                        self.do_undo();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.undo_stack.can_redo(),
+                            egui::Button::new(self.i18n.t("Redo", &[])),
+                        )
+                        .clicked()
+                    {
+                        self.do_redo();
+                    }
+                    ui.separator();
+                    if ui.button(self.i18n.t("Add Text Clip", &[])).clicked() {
+                        self.add_text_clip();
+                    }
+                });
+                ui.menu_button(self.i18n.t("View", &[]), |ui| {
+                    if ui.button(self.i18n.t("Zoom In", &[])).clicked() {
+                        self.timeline_view.zoom_in();
+                    }
+                    if ui.button(self.i18n.t("Zoom Out", &[])).clicked() {
+                        self.timeline_view.zoom_out();
+                    }
+                    if ui.button(self.i18n.t("Reset Zoom", &[])).clicked() {
+                        self.timeline_view.reset_zoom();
+                    }
+                });
+                ui.menu_button(self.i18n.t("Help", &[]), |ui| {
+                    if ui.button(self.i18n.t("About OpenEditor", &[])).clicked() {
+                        self.status_line =
+                            format!("OpenEditor Native {} (egui)", env!("CARGO_PKG_VERSION"));
+                    }
+                });
+                // Escape hatch from the welcome screen when a project is
+                // already loaded (the welcome screen itself has no cancel).
+                if self.screen.is_welcome()
+                    && (self.project.is_some() || self.project_file.is_some())
+                    && ui.button(self.i18n.t("Back to Editor", &[])).clicked()
+                {
+                    self.screen = welcome::AppScreen::Editor;
+                }
+                ui.separator();
+                ui.label(self.status_line.as_str());
+            });
+        });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        // Clone the translator so the closure does not borrow `self`
+        // while `self.settings` is borrowed mutably.
+        let translator = self.i18n.clone();
+        let changed = settings::render_settings_window(
+            ctx,
+            &mut self.settings,
+            &mut self.settings_open,
+            |key: &str| translator.t(key, &[]),
+        );
+        if changed {
+            let language = self.settings.language.clone();
+            if language != self.i18n.locale() {
+                self.i18n.set_locale(&language);
+            }
+            let _ = self.settings.save();
+        }
+    }
+
+    // -- welcome / project lifecycle -----------------------------------
+
+    fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
+        let was_welcome = self.screen.is_welcome();
+        let hook =
+            welcome::apply_welcome_action(&mut self.screen, &mut self.welcome_default, action);
+        match hook {
+            Some(path) => {
+                // apply_welcome_action already entered the editor; fall
+                // back to the welcome screen if the load fails.
+                if !self.open_project_path(path) {
+                    self.screen = welcome::AppScreen::Welcome;
+                    self.welcome.refresh();
+                }
+            }
+            None => {
+                if was_welcome && self.screen.is_editor() {
+                    self.new_project_from_welcome();
+                }
+            }
+        }
+    }
+
+    fn new_project_from_welcome(&mut self) {
+        let Some(state) = self.welcome_default.clone() else {
+            self.screen = welcome::AppScreen::Welcome;
+            return;
+        };
+        let spec = state.spec;
+        let file = minimal_project_file(&state);
+        let value = serde_json::to_value(&file).unwrap_or(Value::Null);
+        self.project_file = Some(file);
+        self.project = Some(project_io::ProjectModel::from_value(
+            PathBuf::new(),
+            value,
+        ));
+        self.rebuild_from_project();
+        self.status_line = format!(
+            "New project ({}x{} @{} fps) — unsaved",
+            spec.width, spec.height, spec.fps
+        );
+    }
+
+    /// Load `path` via [`project_io::load_project`]; on success the
+    /// editor shows the rebuilt timeline. Returns success.
+    fn open_project_path(&mut self, path: PathBuf) -> bool {
+        match project_io::load_project(&path) {
+            Ok(model) => {
+                self.project_file = serde_json::from_value(model.value.clone()).ok();
+                let name = model
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Untitled".to_string());
+                self.project = Some(model);
+                self.rebuild_from_project();
+                self.screen = welcome::AppScreen::Editor;
+                self.status_line = format!("Opened {name} ({})", path.display());
+                true
+            }
+            Err(e) => {
+                self.status_line = format!("Open failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Rebuild every mirror (timeline clips, media pool, native text
+    /// clips, transport duration/fps, preview source) from the current
+    /// project. Falls back to `ProjectModel.duration_seconds` when the
+    /// typed parse failed.
+    fn rebuild_from_project(&mut self) {
+        self.media_pool.clear();
+        self.timeline_clips.clear();
+        self.clip_media.clear();
+        self.text_clips.clear();
+        self.selected_clip = None;
+        self.inspector_props = None;
+        self.inspector_synced_to = None;
+        self.undo_stack.clear();
+        self.preview.clear_source();
+        self.waveform_peaks.clear();
+        self.waveform_rx = None;
+        self.waveform_for = None;
+        self.transport = transport::TransportState::default();
+        self.timeline_view = transport::TimelineViewState::default();
+        self.timeline = timeline::TimelineState::default();
+
+        let mut duration = self
+            .project
+            .as_ref()
+            .and_then(|p| p.duration_seconds)
+            .unwrap_or(0.0);
+
+        if let Some(f) = &self.project_file {
+            let fps = f.project.settings.frame_rate;
+            if fps.is_finite() && fps > 0.0 {
+                self.transport.set_fps(fps);
+            }
+            for item in &f.project.media_library.items {
+                if let Some(path) = media_path(item) {
+                    self.media_pool.add_path(&path);
+                }
+            }
+            for (track_idx, track) in f.project.timeline.tracks.iter().enumerate() {
+                for clip in &track.clips {
+                    let media = f
+                        .project
+                        .media_library
+                        .items
+                        .iter()
+                        .find(|m| m.id == clip.media_id);
+                    let label = clip
+                        .label
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| media.map(|m| m.name.clone()))
+                        .unwrap_or_else(|| clip.id.clone());
+                    let kind = inspector_kind_for(
+                        media.map(|m| m.media_type),
+                        track.track_type,
+                    );
+                    self.timeline_clips.push(timeline::TimelineClip::new(
+                        track_idx,
+                        clip.start_time as f32,
+                        clip.duration as f32,
+                        label,
+                        color_for_kind(kind),
+                    ));
+                    self.clip_media.push(ClipMediaRef {
+                        model_clip_id: Some(clip.id.clone()),
+                        model_media_id: Some(clip.media_id.clone()),
+                        path: media.and_then(media_path),
+                        kind,
+                        text_id: None,
+                    });
+                }
+            }
+            if let Some(texts) = &f.project.text_clips {
+                for tc in texts {
+                    let mut style = text_clip::TextClipStyle::default();
+                    style.text = tc.text.clone();
+                    if tc.style.font_size.is_finite() && tc.style.font_size > 0.0 {
+                        style.font_size_px = tc.style.font_size as f32;
+                    }
+                    if let Some(color) = parse_hex_color(&tc.style.color) {
+                        style.color = color;
+                    }
+                    if let Some(bg) = tc
+                        .style
+                        .background_color
+                        .as_deref()
+                        .and_then(parse_hex_color)
+                    {
+                        style.bg = Some(bg);
+                    }
+                    style.align = match tc.style.text_align.as_str() {
+                        "left" => text_clip::TextAlign::Left,
+                        "right" => text_clip::TextAlign::Right,
+                        _ => text_clip::TextAlign::Center,
+                    };
+                    self.text_clips.push(text_clip::TextClip {
+                        id: tc.id.clone(),
+                        start_time: tc.start_time,
+                        duration: tc.duration,
+                        style,
+                    });
+                    let track_idx = f
+                        .project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .position(|t| t.id == tc.track_id)
+                        .unwrap_or(0);
+                    self.timeline_clips.push(timeline::TimelineClip::new(
+                        track_idx,
+                        tc.start_time as f32,
+                        tc.duration as f32,
+                        tc.text.clone(),
+                        color_for_kind(inspector::ClipKind::Text),
+                    ));
+                    self.clip_media.push(ClipMediaRef {
+                        model_clip_id: Some(tc.id.clone()),
+                        model_media_id: None,
+                        path: None,
+                        kind: inspector::ClipKind::Text,
+                        text_id: Some(tc.id.clone()),
+                    });
+                }
+            }
+            if f.project.timeline.duration.is_finite() && f.project.timeline.duration > 0.0 {
+                duration = f.project.timeline.duration;
+            }
+        }
+
+        let max_end = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec() as f64)
+            .fold(0.0, f64::max);
+        if max_end > duration {
+            duration = max_end;
+        }
+        self.transport.set_duration(duration);
+        self.timeline.duration_sec = duration as f32;
+        self.timeline_view.px_per_sec = timeline::DEFAULT_PX_PER_SEC;
+        self.timeline.px_per_sec = self.timeline_view.px_per_sec;
+        self.sync_undo_clips_from_timeline();
+
+        let first_visual = self.clip_media.iter().position(|m| {
+            m.path.is_some()
+                && matches!(
+                    m.kind,
+                    inspector::ClipKind::Video | inspector::ClipKind::Image
+                )
+        });
+        if let Some(idx) = first_visual {
+            self.load_preview_for_selection(idx);
+        }
+    }
+
+    /// Push mirror start/duration edits back into the typed project by
+    /// model clip id (loaded clips and pool-added clips), and refresh
+    /// `modifiedAt` / timeline duration. Native text clips are not
+    /// written back yet (known stub).
+    fn sync_typed_from_mirror(&mut self) {
+        let Some(f) = &mut self.project_file else {
+            return;
+        };
+        f.project.modified_at = now_ms();
+        let max_end = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec() as f64)
+            .fold(0.0, f64::max);
+        let duration = self.transport.duration_sec.max(max_end);
+        if duration > 0.0 {
+            f.project.timeline.duration = duration;
+        }
+        for (i, clip) in self.timeline_clips.iter().enumerate() {
+            let Some(cid) = self
+                .clip_media
+                .get(i)
+                .and_then(|m| m.model_clip_id.as_deref())
+            else {
+                continue;
+            };
+            let mut found = false;
+            for track in &mut f.project.timeline.tracks {
+                if found {
+                    break;
+                }
+                if let Some(mc) = track.clips.iter_mut().find(|c| c.id == cid) {
+                    mc.start_time = clip.start_sec as f64;
+                    mc.duration = clip.duration_sec as f64;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    fn save_project(&mut self) {
+        if self.project.is_none() && self.project_file.is_none() {
+            self.status_line =
+                "No project to save. Use File > Open or create one from the welcome screen."
+                    .to_string();
+            return;
+        }
+        self.sync_typed_from_mirror();
+        let value = match &self.project_file {
+            Some(f) => match serde_json::to_value(f) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status_line = format!("Save failed (serialize): {e}");
+                    return;
+                }
+            },
+            None => self
+                .project
+                .as_ref()
+                .map(|p| p.value.clone())
+                .unwrap_or(Value::Null),
+        };
+        let existing = self.project.as_ref().and_then(|p| {
+            if p.path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(p.path.clone())
+            }
+        });
+        let default_name = self
+            .project_file
+            .as_ref()
+            .map(|f| format!("{}.oreel", f.project.name))
+            .unwrap_or_else(|| project_io::DEFAULT_PROJECT_FILE_NAME.to_string());
+        let target = match existing {
+            Some(p) => Some(p),
+            None => project_io::save_project_dialog(&default_name),
+        };
+        let Some(path) = target else {
+            self.status_line = "Save cancelled".to_string();
+            return;
+        };
+        match project_io::save_project(&path, &value) {
+            Ok(()) => {
+                self.project = Some(project_io::ProjectModel::from_value(path.clone(), value));
+                self.status_line = format!("Saved {}", path.display());
+            }
+            Err(e) => {
+                self.status_line = format!("Save failed: {e}");
+            }
+        }
+    }
+
+    // -- selection / preview / waveform --------------------------------
+
+    fn load_preview_for_selection(&mut self, idx: usize) {
+        let Some(meta) = self.clip_media.get(idx).cloned() else {
+            return;
+        };
+        let Some(path) = meta.path.clone() else {
+            return;
+        };
+        self.spawn_waveform(path.clone());
+        if !matches!(
+            meta.kind,
+            inspector::ClipKind::Video | inspector::ClipKind::Image
+        ) {
+            return;
+        }
+        if self.preview.source().map(|s| s.path.clone()) == Some(path.clone()) {
+            return;
+        }
+        let (w, h) = self.composition_dims();
+        self.preview.transport.duration_sec = self.transport.duration_sec;
+        self.preview.transport.frame_rate = self.transport.frame_rate();
+        self.preview.set_source(path, w, h);
+    }
+
+    fn spawn_waveform(&mut self, path: PathBuf) {
+        if self.waveform_for.as_deref() == Some(path.as_path())
+            && (self.waveform_rx.is_some() || !self.waveform_peaks.is_empty())
+        {
+            return;
+        }
+        self.waveform_peaks.clear();
+        self.waveform_rx = Some(waveform::decode_peaks_for_media(path.clone(), 128));
+        self.waveform_for = Some(path);
+    }
+
+    fn poll_waveform(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.waveform_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(peaks) => {
+                self.waveform_peaks = peaks;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.waveform_rx = Some(rx);
+                // Result lands soon; ask egui to repaint (mirrors
+                // preview::PreviewPane::poll) rather than spin.
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// Keep `inspector_props` bound to the selected mirror clip: rebuild
+    /// on selection change, sync edits (name, text content) back into
+    /// the mirror clip / native text clip otherwise.
+    fn reconcile_inspector(&mut self) {
+        let Some(idx) = self.selected_clip else {
+            self.inspector_props = None;
+            self.inspector_synced_to = None;
+            return;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.selected_clip = None;
+            self.inspector_props = None;
+            self.inspector_synced_to = None;
+            return;
+        }
+        if self.inspector_synced_to != Some(idx) || self.inspector_props.is_none() {
+            let label = self.timeline_clips[idx].label.clone();
+            let meta = self.clip_media.get(idx).cloned();
+            let kind = meta
+                .as_ref()
+                .map(|m| m.kind)
+                .unwrap_or(inspector::ClipKind::Video);
+            let mut props = inspector::ClipProps::new(kind, label);
+            if kind == inspector::ClipKind::Text {
+                if let Some(tid) = meta.as_ref().and_then(|m| m.text_id.as_deref()) {
+                    if let Some(tc) = self.text_clips.iter().find(|c| c.id == tid) {
+                        props.text_content = tc.style.text.clone();
+                    }
+                }
+            }
+            self.inspector_props = Some(props);
+            self.inspector_synced_to = Some(idx);
+            return;
+        }
+        let Some(props) = self.inspector_props.clone() else {
+            return;
+        };
+        self.timeline_clips[idx].label = props.name.clone();
+        if props.kind == inspector::ClipKind::Text {
+            let tid = self
+                .clip_media
+                .get(idx)
+                .and_then(|m| m.text_id.clone());
+            if let Some(tid) = tid {
+                if let Some(tc) = self.text_clips.iter_mut().find(|c| c.id == tid) {
+                    tc.style.text = props.text_content.clone();
+                }
+            }
+        }
+    }
+
+    // -- editing actions -----------------------------------------------
+
+    fn ensure_model_track(
+        &mut self,
+        want: inspector::ClipKind,
+    ) -> Option<(usize, String)> {
+        let f = self.project_file.as_mut()?;
+        let matches_kind = |t: &model::Track| match want {
+            inspector::ClipKind::Audio => t.track_type == model::TrackType::Audio,
+            inspector::ClipKind::Image => t.track_type == model::TrackType::Image,
+            inspector::ClipKind::Text => matches!(
+                t.track_type,
+                model::TrackType::Text | model::TrackType::Graphics
+            ),
+            inspector::ClipKind::Video => matches!(
+                t.track_type,
+                model::TrackType::Video
+                    | model::TrackType::Image
+                    | model::TrackType::Graphics
+            ),
+        };
+        if let Some(i) = f.project.timeline.tracks.iter().position(|t| matches_kind(t)) {
+            return Some((i, f.project.timeline.tracks[i].id.clone()));
+        }
+        let idx = f.project.timeline.tracks.len();
+        let name = format!("{} {}", want.label(), idx);
+        f.project
+            .timeline
+            .tracks
+            .push(empty_track(format!("track-{}", idx + 1), track_type_for_kind(want), name));
+        Some((idx, f.project.timeline.tracks[idx].id.clone()))
+    }
+
+    fn add_pool_item(&mut self, id: media_pool::MediaId) {
+        let Some(item) = self.media_pool.get(id).cloned() else {
+            return;
+        };
+        let duration_f64 = item
+            .duration_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(5.0);
+        let kind = match item.kind {
+            media_pool::MediaKind::Audio => inspector::ClipKind::Audio,
+            media_pool::MediaKind::Image => inspector::ClipKind::Image,
+            media_pool::MediaKind::Video | media_pool::MediaKind::Unknown => {
+                inspector::ClipKind::Video
+            }
+        };
+        // Append after the current end of the timeline (no collision
+        // handling — the timeline widget allows overlaps by design).
+        let start = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec())
+            .fold(0.0f32, f32::max);
+        let duration = duration_f64 as f32;
+
+        let model_media_id = format!("{id}");
+        let mut clip_counter = self.timeline_clips.len() + 1;
+        let model_clip_id = loop {
+            let candidate = format!("clip-{model_media_id}-{clip_counter}");
+            let taken = self.project_file.as_ref().is_some_and(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .any(|c| c.id == candidate)
+            });
+            if !taken {
+                break candidate;
+            }
+            clip_counter += 1;
+        };
+
+        let (track_idx, track_id) = self
+            .ensure_model_track(kind)
+            .unwrap_or_else(|| (0, "track-1".to_string()));
+        if let Some(f) = &mut self.project_file {
+            if !f
+                .project
+                .media_library
+                .items
+                .iter()
+                .any(|m| m.id == model_media_id)
+            {
+                let dims = (
+                    f.project.settings.width.max(0) as u32,
+                    f.project.settings.height.max(0) as u32,
+                );
+                let dims = if dims.0 > 0 && dims.1 > 0 {
+                    dims
+                } else {
+                    (1920, 1080)
+                };
+                f.project
+                    .media_library
+                    .items
+                    .push(model_media_item(&item, model_media_id.clone(), dims));
+            }
+            if track_idx < f.project.timeline.tracks.len() {
+                f.project.timeline.tracks[track_idx].clips.push(model_clip_for_pool(
+                    model_clip_id.clone(),
+                    model_media_id.clone(),
+                    track_id.clone(),
+                    item.name.clone(),
+                    start as f64,
+                    duration_f64,
+                ));
+            }
+        }
+
+        let idx = self.timeline_clips.len();
+        self.timeline_clips.push(timeline::TimelineClip::new(
+            track_idx,
+            start,
+            duration,
+            item.name.clone(),
+            color_for_kind(kind),
+        ));
+        self.clip_media.push(ClipMediaRef {
+            model_clip_id: Some(model_clip_id),
+            model_media_id: Some(model_media_id),
+            path: Some(item.path.clone()),
+            kind,
+            text_id: None,
+        });
+
+        let end = start as f64 + duration_f64;
+        if end > self.transport.duration_sec {
+            self.transport.set_duration(end);
+        }
+        self.selected_clip = Some(idx);
+        self.inspector_synced_to = None;
+        self.reconcile_inspector();
+        self.load_preview_for_selection(idx);
+        self.sync_undo_clips_from_timeline();
+        self.status_line = format!("Added {} to timeline at {:.2}s", item.name, start);
+    }
+
+    fn add_text_clip(&mut self) {
+        let clip =
+            text_clip::add_text_clip_at_playhead(&mut self.text_clips, self.transport.playhead_sec);
+        let idx = self.timeline_clips.len();
+        self.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            clip.start_time as f32,
+            clip.duration as f32,
+            clip.style.text.clone(),
+            color_for_kind(inspector::ClipKind::Text),
+        ));
+        self.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: None,
+            kind: inspector::ClipKind::Text,
+            text_id: Some(clip.id.clone()),
+        });
+        let end = clip.end_time();
+        if end > self.transport.duration_sec {
+            self.transport.set_duration(end);
+        }
+        self.selected_clip = Some(idx);
+        self.inspector_synced_to = None;
+        self.reconcile_inspector();
+        self.sync_undo_clips_from_timeline();
+        self.status_line = format!(
+            "Added text clip \"{}\" at {:.2}s (not yet persisted in model save)",
+            clip.style.text, clip.start_time
+        );
+    }
+
+    fn do_undo(&mut self) {
+        if self.undo_stack.undo() {
+            self.timeline_clips = self.undo_clips.borrow().clone();
+            self.status_line = "Undo".to_string();
+        }
+    }
+
+    fn do_redo(&mut self) {
+        if self.undo_stack.redo() {
+            self.timeline_clips = self.undo_clips.borrow().clone();
+            self.status_line = "Redo".to_string();
+        }
+    }
+
+    // -- editor layout ---------------------------------------------------
+
+    fn editor_ui(&mut self, ctx: &egui::Context) {
+        // Zoom: `timeline_view` is authoritative; the timeline widget
+        // sanitizes `px_per_sec` each frame, so copy back afterwards.
+        self.timeline.px_per_sec = self.timeline_view.px_per_sec;
+        transport::handle_shortcuts(ctx, &mut self.transport, &mut self.timeline_view);
+        self.timeline.px_per_sec = self.timeline_view.px_per_sec;
+
+        // Canonical tick (shuttle rate / looping honoured here; the
+        // preview pane's own tick is disabled by the bridge below).
+        let dt = ctx.input(|i| i.predicted_dt).as_secs_f64();
+        self.transport.tick(dt);
+
+        self.reconcile_inspector();
+
+        // Left: media pool (panel first; actions applied right after).
+        let mut pool_actions: Vec<media_pool::MediaPoolAction> = Vec::new();
+        egui::SidePanel::left("media_pool_panel")
+            .default_width(260.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                // rfd 0.15 blocking pick_files -> Vec<PathBuf> (see the
+                // note in project_io.rs on the blocking dialog API).
+                let mut pick_files = || -> Vec<PathBuf> {
+                    rfd::FileDialog::new()
+                        .set_title("Import media")
+                        .pick_files()
+                        .unwrap_or_default()
+                };
+                pool_actions = self.media_pool.show_panel(ui, &mut pick_files);
+            });
+        for action in pool_actions {
+            if let media_pool::MediaPoolAction::AddToTimeline(id) = action {
+                self.add_pool_item(id);
+            }
+        }
+
+        // Right: inspector (owns its SidePanel "inspector_panel").
+        inspector::render_inspector_panel(ctx, &mut self.inspector_props);
+
+        // Bottom: timeline.
+        self.timeline.selected = self.selected_clip;
+        self.timeline.duration_sec = self.transport.duration_sec as f32;
+        self.timeline.playhead_sec = self.transport.playhead_sec as f32;
+        let starts_before: Vec<f32> = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.start_sec)
+            .collect();
+        let mut outcome = timeline::TimelineOutcome::default();
+        egui::TopBottomPanel::bottom("timeline_panel")
+            .default_height(220.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(self.i18n.t("Timeline", &[]));
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.timeline.px_per_sec,
+                            timeline::MIN_PX_PER_SEC..=timeline::MAX_PX_PER_SEC,
+                        )
+                        .text("px/s"),
+                    );
+                    ui.label(format!("{} clips", self.timeline_clips.len()));
+                });
+                outcome =
+                    timeline::timeline_ui(ui, &mut self.timeline, &mut self.timeline_clips);
+            });
+        self.timeline_view.px_per_sec = self.timeline.px_per_sec;
+
+        if let Some(sec) = outcome.seeked_to {
+            self.transport.seek_clamped(sec as f64);
+        }
+        if outcome.selected != self.selected_clip {
+            self.selected_clip = outcome.selected;
+            if let Some(idx) = self.selected_clip {
+                self.load_preview_for_selection(idx);
+            }
+        }
+        // The slice timeline widget reports Delete but leaves removal
+        // to the caller: drop the clip from both index-aligned vecs and
+        // reset history (recorded move commands are index-based and
+        // would target the wrong clips after a removal). Duplicate /
+        // split requests are not wired yet (flags ignored).
+        if outcome.delete_requested {
+            if let Some(idx) = self.selected_clip {
+                if idx < self.timeline_clips.len() {
+                    self.timeline_clips.remove(idx);
+                    if idx < self.clip_media.len() {
+                        self.clip_media.remove(idx);
+                    }
+                    self.selected_clip = None;
+                    self.inspector_props = None;
+                    self.inspector_synced_to = None;
+                    self.undo_stack.clear();
+                    self.sync_undo_clips_from_timeline();
+                    self.status_line = "Deleted clip".to_string();
+                }
+            }
+        }
+        if let Some(mv) = outcome.moved_clip {
+            if let Some(&from) = starts_before.get(mv.clip_index) {
+                if (from - mv.start_sec).abs() > 1e-6 {
+                    self.sync_undo_clips_from_timeline();
+                    let shared = self.undo_clips.clone();
+                    self.undo_stack.execute(Box::new(
+                        undo::MoveClipCommand::<timeline::TimelineClip>::with_apply(
+                            shared,
+                            mv.clip_index.to_string(),
+                            from as f64,
+                            mv.start_sec as f64,
+                            apply_timeline_move,
+                        ),
+                    ));
+                    self.timeline_clips = self.undo_clips.borrow().clone();
+                    self.status_line = format!(
+                        "Moved clip {} to {:.2}s",
+                        mv.clip_index, mv.start_sec
+                    );
+                }
+            }
+        }
+
+        // Central (last): preview + waveform + text overlay.
+        self.central_preview_ui(ctx);
+    }
+
+    /// Central panel with the preview bridge (see module docs):
+    /// canonical transport is copied into `preview.transport` before
+    /// `preview.ui()`, with `playing` forced false so the pane's
+    /// internal 1x tick cannot double-advance or fight shuttle/loop
+    /// semantics (the canonical `tick` already ran this frame). After
+    /// the pane draws, its own controls are reconciled back: Play
+    /// button -> `transport.play()`; seek slider / step buttons ->
+    /// seek + pause. Note the pane's Play/Pause label therefore reads
+    /// "Play" while canonically playing; the status line below carries
+    /// the true canonical state.
+    fn central_preview_ui(&mut self, ctx: &egui::Context) {
+        let mirrored_playhead = self.transport.playhead_sec;
+        self.preview.transport.playhead_sec = self.transport.playhead_sec;
+        self.preview.transport.duration_sec = self.transport.duration_sec;
+        self.preview.transport.frame_rate = self.transport.frame_rate();
+        self.preview.transport.playing = false;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let avail = ui.available_size();
+            let area = ui.available_rect_before_wrap();
+            let reserve = if self.waveform_peaks.is_empty() {
+                28.0
+            } else {
+                64.0
+            };
+            let preview_h = (avail.y - reserve).max(60.0);
+            let _ = ui.allocate_ui(egui::vec2(avail.x, preview_h), |ui| {
+                self.preview.ui(ui);
+            });
+
+            if !self.waveform_peaks.is_empty() {
+                let progress = if self.transport.duration_sec > 0.0 {
+                    (self.transport.playhead_sec / self.transport.duration_sec) as f32
+                } else {
+                    0.0
+                };
+                waveform::render_waveform(ui, &self.waveform_peaks, progress, 32.0);
+            }
+            ui.label(format!(
+                "{} | {:.2}s / {:.2}s | rate {:.1}x{}",
+                if self.transport.playing {
+                    "Playing"
+                } else {
+                    "Paused"
+                },
+                self.transport.playhead_sec,
+                self.transport.duration_sec,
+                self.transport.rate,
+                if self.transport.loop_enabled {
+                    " | loop"
+                } else {
+                    ""
+                },
+            ));
+
+            // Text overlay over the (approximate) fitted picture rect:
+            // the allocated preview area minus its own transport bar
+            // (~42px). PreviewPane does not expose its picture rect, so
+            // this is an estimate — close, but it can drift when the
+            // pane shows its error label row.
+            let overlay_h = (preview_h - 42.0).max(0.0);
+            if overlay_h > 0.0 && !self.text_clips.is_empty() {
+                let rect = egui::Rect::from_min_size(
+                    area.min,
+                    egui::vec2(area.width(), overlay_h),
+                );
+                text_clip::render_preview_overlay(
+                    ui.painter(),
+                    rect,
+                    &self.text_clips,
+                    self.transport.playhead_sec,
+                );
+            }
+        });
+
+        if self.preview.transport.playing {
+            self.transport.play();
+        } else if (self.preview.transport.playhead_sec - mirrored_playhead).abs() > 1e-9 {
+            self.transport
+                .seek_clamped(self.preview.transport.playhead_sec);
+            self.transport.pause();
+        }
     }
 }
 
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Top menu bar (outermost panel, added first).
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    ui.button("New Project...");
-                    ui.button("Open...");
-                    ui.button("Save");
-                });
-                ui.menu_button("Edit", |ui| {
-                    ui.button("Undo");
-                    ui.button("Redo");
-                });
-                ui.menu_button("View", |ui| {
-                    ui.button("Timeline");
-                    ui.button("Inspector");
-                });
-                ui.menu_button("Help", |ui| {
-                    ui.button("About OpenEditor");
-                });
-            });
-        });
+        if self.last_theme_applied != Some(self.settings.theme_dark) {
+            settings::apply_theme(ctx, self.settings.theme_dark);
+            self.last_theme_applied = Some(self.settings.theme_dark);
+        }
+        self.poll_waveform(ctx);
+        self.update_mcp();
 
-        // Right inspector panel.
-        egui::SidePanel::right("inspector_panel")
-            .default_width(280.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.heading("Inspector");
-                match &self.inspector.selected_clip_id {
-                    Some(id) => {
-                        ui.label(format!("Selected clip: {id}"));
-                    }
-                    None => {
-                        ui.label("No clip selected");
-                    }
-                }
-            });
+        match self.screen {
+            welcome::AppScreen::Welcome => {
+                self.menu_bar(ctx);
+                self.settings_window(ctx);
+                let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
+                self.handle_welcome_action(action);
+            }
+            welcome::AppScreen::Editor => {
+                self.menu_bar(ctx);
+                self.settings_window(ctx);
+                self.editor_ui(ctx);
+            }
+        }
+    }
+}
 
-        // Bottom timeline panel.
-        egui::TopBottomPanel::bottom("timeline_panel")
-            .default_height(220.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.heading("Timeline");
-                ui.label("Timeline placeholder");
-                ui.label(format!(
-                    "Playhead: {:.2}s",
-                    self.timeline.playhead_seconds
-                ));
-            });
+/// Run the editor with default window options. Used by the thin
+/// `main.rs` (which only adapts the optional preview-spike CLI args).
+pub fn run_native() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OpenEditor Native",
+        options,
+        Box::new(|cc| Ok(Box::new(NativeEditorApp::new(cc)))),
+    )
+}
 
-        // Central preview area (always added last).
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let transport_height = 40.0;
-            let available = ui.available_size();
-            let preview_height = (available.y - transport_height).max(0.0);
-            let desired = egui::vec2(available.x, preview_height);
-            let (rect, _response) =
-                ui.allocate_exact_size(desired, egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(
-                rect,
-                egui::Rounding::ZERO,
-                egui::Color32::from_gray(24),
-            );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Program",
-                egui::FontId::proportional(18.0),
-                egui::Color32::LIGHT_GRAY,
-            );
+/// Run an already-constructed app (preview-spike CLI path in `main.rs`).
+pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OpenEditor Native",
+        options,
+        Box::new(move |_cc| Ok(Box::new(app))),
+    )
+}
 
-            ui.horizontal(|ui| {
-                if ui.button("Skip to start").clicked() {
-                    self.preview.transport.playhead_seconds = 0.0;
-                    self.timeline.playhead_seconds = 0.0;
-                }
-                if ui.button("Play").clicked() {
-                    self.preview.transport.playback = PlaybackState::Playing;
-                }
-                if ui.button("Pause").clicked() {
-                    self.preview.transport.playback = PlaybackState::Paused;
-                }
-                if ui.button("Stop").clicked() {
-                    self.preview.transport.playback = PlaybackState::Stopped;
-                }
-                ui.label(format!(
-                    "{:.2}s",
-                    self.preview.transport.playhead_seconds
-                ));
-            });
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_project_file_has_spec_dims_version_and_two_tracks() {
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        assert_eq!(file.version, model::SCHEMA_VERSION);
+        assert_eq!(file.project.settings.width, 1080);
+        assert_eq!(file.project.settings.height, 1920);
+        assert_eq!(file.project.settings.frame_rate, 30.0);
+        assert_eq!(file.project.timeline.tracks.len(), 2);
+        assert_eq!(file.project.timeline.tracks[0].track_type, model::TrackType::Video);
+        assert_eq!(file.project.timeline.tracks[1].track_type, model::TrackType::Audio);
+        assert!(file.project.timeline.tracks.iter().all(|t| t.clips.is_empty()));
+
+        // Serialises and re-parses as a typed ProjectFile.
+        let value = serde_json::to_value(&file).expect("serialize minimal project");
+        let reparsed: model::ProjectFile =
+            serde_json::from_value(value).expect("re-parse minimal project");
+        assert_eq!(reparsed, file);
+    }
+
+    #[test]
+    fn apply_timeline_move_sets_index_and_ignores_bad_ids() {
+        let mut clips = vec![
+            timeline::TimelineClip::new(0, 1.0, 4.0, "a", egui::Color32::RED),
+            timeline::TimelineClip::new(0, 9.0, 2.0, "b", egui::Color32::GREEN),
+        ];
+        apply_timeline_move(&mut clips, "1", 3.5);
+        assert_eq!(clips[1].start_sec, 3.5);
+        assert_eq!(clips[0].start_sec, 1.0);
+        apply_timeline_move(&mut clips, "nope", 7.0);
+        apply_timeline_move(&mut clips, "99", 7.0);
+        assert_eq!(clips[0].start_sec, 1.0);
+        assert_eq!(clips[1].start_sec, 3.5);
+        apply_timeline_move(&mut clips, "0", -2.0);
+        assert_eq!(clips[0].start_sec, 0.0, "negative start clamps to zero");
+    }
+
+    #[test]
+    fn hex_color_parsing() {
+        let parsed = parse_hex_color("#ff8000").expect("valid hex");
+        assert!((parsed[0] - 1.0).abs() < 1e-6);
+        assert!((parsed[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(parsed[2], 0.0);
+        assert_eq!(parsed[3], 1.0);
+        assert_eq!(parse_hex_color("00ff00").map(|c| c[1]), Some(1.0));
+        assert_eq!(parse_hex_color("#fff"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn inspector_kind_mapping_covers_media_and_tracks() {
+        assert_eq!(
+            inspector_kind_for(Some(model::MediaType::Audio), model::TrackType::Video),
+            inspector::ClipKind::Audio
+        );
+        assert_eq!(
+            inspector_kind_for(None, model::TrackType::Text),
+            inspector::ClipKind::Text
+        );
+        assert_eq!(
+            inspector_kind_for(None, model::TrackType::Graphics),
+            inspector::ClipKind::Video
+        );
     }
 }

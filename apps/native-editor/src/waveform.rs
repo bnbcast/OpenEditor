@@ -162,7 +162,7 @@ pub fn render_waveform(
         };
         let mut bar_height = amplitude * rect.height();
         if amplitude > 0.0 && bar_height < 1.0 {
-            bar_height = 1.0.min(rect.height());
+            bar_height = 1.0f32.min(rect.height());
         }
         if bar_height <= 0.0 || bar_width <= 0.0 {
             continue;

@@ -22,24 +22,28 @@
 //! An optional mixdown WAV ([`build_ffmpeg_args`] `wav_path`) joins as the
 //! second input and is encoded to AAC; without it the export is video-only.
 //!
-//! Scope / TODO (no full pipeline is claimed here): [`run_export`] spawns
-//! ffmpeg, closes its stdin immediately, drains stderr to the progress
-//! callback, and reports the exit status. Closing stdin *is* the frame
-//! feeding placeholder -- with [`VideoInputSpec::Pipe`] nothing writes raw
-//! frames yet, so a real ffmpeg run gets EOF and fails rather than producing
-//! a video. When the native compositor can deliver frames, feed them by
-//! moving the stderr reader onto its own thread (the way
-//! `export_pipe.rs::spawn_line_reader` does in the Tauri crate) so frame
-//! writes on the calling thread cannot deadlock against a full stderr pipe,
-//! write one raw RGBA frame per step to the child's stdin, then drop stdin
-//! to signal EOF. [`VideoInputSpec::PngSequence`] is usable today only for
-//! PNG files a caller has already rendered; this module does not render
-//! frames or write those files.
+//! Scope / limitations (no full pipeline is claimed here): [`run_export`]
+//! spawns ffmpeg, closes its stdin immediately, drains stderr to the
+//! progress callback, and reports the exit status -- that stdin drop is a
+//! placeholder, so a real ffmpeg run given [`VideoInputSpec::Pipe`]
+//! through it gets immediate EOF and fails rather than producing a
+//! video. [`run_export_pipe_frames`] is the frame-feeding variant: a
+//! writer thread feeds one provider-supplied raw RGBA frame at a time to
+//! the child's stdin (dropping stdin after the last frame signals EOF)
+//! while a second thread drains stderr into the progress callback, so a
+//! blocked stdin write cannot deadlock against a full stderr pipe (the
+//! way `export_pipe.rs::spawn_line_reader` does in the Tauri crate). The
+//! provider runs synchronously on the writer thread, in frame order, so
+//! its latency directly throttles the pipe: there is no prefetching, no
+//! parallel rendering, and encoding is a single serial ffmpeg process
+//! (no parallel segments). [`VideoInputSpec::PngSequence`] is usable only
+//! for PNG files a caller has already rendered; this module does not
+//! render frames or write those files.
 
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -120,9 +124,9 @@ impl ExportSettings {
 /// Where the video frames come from.
 ///
 /// - [`VideoInputSpec::Pipe`]: raw RGBA frames on ffmpeg's stdin
-///   (`pipe:0`), exactly like the Tauri frame pipe. Nothing feeds frames
-///   yet (see the module TODO), so this variant builds the right argv but
-///   [`run_export`] currently closes stdin empty.
+///   (`pipe:0`), exactly like the Tauri frame pipe. Feed it with
+///   [`run_export_pipe_frames`]; [`run_export`] closes stdin empty, so a
+///   pipe run through it gets immediate EOF.
 /// - [`VideoInputSpec::PngSequence`]: a printf-style image2 pattern such as
 ///   `frames/frame-%06d.png` naming PNGs the caller has already rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,8 +405,8 @@ fn ffmpeg_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
 /// Spawn ffmpeg with `args`, drain its stderr to `on_progress`, and wait for
 /// it to exit.
 ///
-/// Stdin is piped and immediately dropped (see the module TODO: this is the
-/// frame-feeding placeholder -- it gives a real ffmpeg immediate EOF on the
+/// Stdin is piped and immediately dropped (the frame-feeding placeholder
+/// described in the module docs -- it gives a real ffmpeg immediate EOF on the
 /// pipe instead of a hang). Stdout is discarded (`Stdio::null()`); all
 /// diagnostics and `-progress` output arrive on stderr, which is read line
 /// by line on this thread until EOF, then the child is waited on. Reading
@@ -412,6 +416,9 @@ fn ffmpeg_program_from<F: Fn(&str) -> Option<OsString>>(get: F) -> OsString {
 ///
 /// `on_progress` is called once per stderr line and must not panic; a panic
 /// would unwind past the child without waiting for it.
+///
+/// To actually feed raw frames, use [`run_export_pipe_frames`] instead;
+/// this function is the PNG-sequence / no-frame-input path.
 pub fn run_export<F>(
     settings: &ExportSettings,
     input: &VideoInputSpec,
@@ -424,6 +431,199 @@ where
     let args = build_ffmpeg_args(settings, input, wav_path)?;
     let program = ffmpeg_program();
     spawn_and_wait(&program, &args, &mut on_progress)
+}
+
+/// Exact byte count of one 8-bit RGBA frame, or `None` for zero/overflowing
+/// dimensions.
+fn expected_rgba_frame_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// Validate one provider-supplied frame buffer against the expected RGBA
+/// size for `width`x`height`.
+fn validate_rgba_frame_len(
+    frame_index: u64,
+    actual_len: usize,
+    expected_len: usize,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if actual_len == expected_len {
+        Ok(())
+    } else {
+        Err(format!(
+            "frame {frame_index} has {actual_len} bytes, expected {expected_len} \
+             for a {width}x{height} RGBA frame"
+        ))
+    }
+}
+
+/// Spawn ffmpeg with the [`VideoInputSpec::Pipe`] argv and feed it raw
+/// RGBA frames on stdin while [`ExportProgress`] is drained from stderr.
+///
+/// `frame_provider(frame_index)` is called synchronously, in order
+/// `0..total_frames`, on the writer thread; each returned buffer must be
+/// exactly `width * height * 4` bytes for `settings` (see
+/// `validate_rgba_frame_len`). Writing the frames from a dedicated
+/// thread while a second thread drains stderr keeps a full stderr pipe
+/// from deadlocking against a blocked stdin write; dropping stdin after
+/// the last frame signals EOF to ffmpeg. `on_progress` is therefore
+/// called from the stderr reader thread, not the calling thread, and
+/// must not panic.
+///
+/// Failure handling: a provider error, a wrong-sized frame, or a broken
+/// stdin pipe stops the writer, stdin is dropped, stderr is drained to
+/// EOF, and the child is still waited on -- the writer error is then
+/// reported (combined with ffmpeg's exit status and stderr tail when
+/// present) even if ffmpeg exits successfully on the truncated input,
+/// so a partial export is never reported as success. `total_frames == 0`
+/// and invalid `settings` are rejected before ffmpeg is spawned, and the
+/// provider is not called in those cases.
+///
+/// This is one serial ffmpeg process fed frame-by-frame in order: there
+/// is no parallel/segmented encoding and no prefetching ahead of the
+/// provider, so a slow provider directly throttles the encode. There is
+/// also no cancellation token; stop early by making the provider return
+/// an error (its error is reported as above).
+pub fn run_export_pipe_frames<F, P>(
+    settings: &ExportSettings,
+    total_frames: u64,
+    frame_provider: F,
+    wav_path: Option<&Path>,
+    on_progress: P,
+) -> Result<ExitStatus, String>
+where
+    F: FnMut(u64) -> Result<Vec<u8>, String> + Send,
+    P: FnMut(ExportProgress) + Send,
+{
+    let args = build_ffmpeg_args(settings, &VideoInputSpec::Pipe, wav_path)?;
+    if total_frames == 0 {
+        return Err("total_frames must be positive (got 0)".to_string());
+    }
+    let expected_len = expected_rgba_frame_bytes(settings.width, settings.height).ok_or_else(|| {
+        format!(
+            "invalid frame dimensions {}x{} (zero or overflowing size)",
+            settings.width, settings.height
+        )
+    })?;
+    let program = ffmpeg_program();
+    let mut child = Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "failed to spawn ffmpeg program '{}': {e}",
+                program.to_string_lossy()
+            )
+        })?;
+
+    let (Some(stdin), Some(stderr)) = (child.stdin.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("ffmpeg stdin/stderr pipe unavailable".to_string());
+    };
+    let (width, height) = (settings.width, settings.height);
+
+    let (writer_outcome, tail) = std::thread::scope(|scope| {
+        let reader_handle = scope.spawn(move || {
+            let mut progress_sink = on_progress;
+            drain_stderr(stderr, &mut progress_sink)
+        });
+        let writer_handle = scope.spawn(move || -> Result<(), String> {
+            let mut stdin = stdin;
+            let mut frame_provider = frame_provider;
+            for frame_index in 0..total_frames {
+                let frame = frame_provider(frame_index).map_err(|e| {
+                    format!("frame provider failed at frame {frame_index}: {e}")
+                })?;
+                validate_rgba_frame_len(
+                    frame_index,
+                    frame.len(),
+                    expected_len,
+                    width,
+                    height,
+                )?;
+                stdin.write_all(&frame).map_err(|e| {
+                    format!("failed to write frame {frame_index} to ffmpeg stdin: {e}")
+                })?;
+            }
+            stdin
+                .flush()
+                .map_err(|e| format!("failed to flush ffmpeg stdin: {e}"))?;
+            Ok(())
+            // `stdin` is dropped here, signalling EOF to ffmpeg.
+        });
+        let writer_outcome = match writer_handle.join() {
+            Ok(outcome) => outcome,
+            Err(_) => Err("export frame writer thread panicked".to_string()),
+        };
+        let tail = match reader_handle.join() {
+            Ok(tail) => tail,
+            Err(_) => VecDeque::new(),
+        };
+        (writer_outcome, tail)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for ffmpeg: {e}"))?;
+    let tail_lines: Vec<String> = tail.into_iter().collect();
+    match writer_outcome {
+        Ok(()) if status.success() => Ok(status),
+        Ok(()) if tail_lines.is_empty() => Err(format!(
+            "ffmpeg exited with {status} (no stderr output)"
+        )),
+        Ok(()) => Err(format!(
+            "ffmpeg exited with {status}:\n{}",
+            tail_lines.join("\n")
+        )),
+        Err(writer_error) => {
+            let mut message = writer_error;
+            if !status.success() {
+                message.push_str(&format!("; ffmpeg exited with {status}"));
+            }
+            if !tail_lines.is_empty() {
+                message.push('\n');
+                message.push_str(&tail_lines.join("\n"));
+            }
+            Err(message)
+        }
+    }
+}
+
+/// Drain one ffmpeg stderr stream line-by-line into `on_progress`, keeping
+/// the last 20 lines for error reporting.
+fn drain_stderr<R, F>(stderr: R, on_progress: &mut F) -> VecDeque<String>
+where
+    R: Read,
+    F: FnMut(ExportProgress),
+{
+    let mut reader = BufReader::new(stderr);
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(20);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let owned = line.trim_end_matches(&['\n', '\r'][..]).to_string();
+                tail.push_back(owned.clone());
+                if tail.len() > 20 {
+                    tail.pop_front();
+                }
+                on_progress(parse_progress_line(&owned));
+            }
+        }
+    }
+    tail
 }
 
 /// Core of [`run_export`] with the program already resolved: spawn, drain
@@ -450,8 +650,9 @@ where
             )
         })?;
 
-    // Frame-feeding placeholder (module TODO): close stdin now so ffmpeg
-    // sees EOF instead of waiting on a pipe nobody writes to. Dropping the
+    // Frame-feeding placeholder: close stdin now so ffmpeg sees EOF
+    // instead of waiting on a pipe nobody writes to (`run_export_pipe_frames`
+    // is the variant that actually writes frames). Dropping the
     // handle is also what a finished `export_pipe.rs` job does via
     // `export_end_input`.
     drop(child.stdin.take());
@@ -466,23 +667,7 @@ where
         };
     };
 
-    let mut reader = BufReader::new(stderr);
-    let mut tail: VecDeque<String> = VecDeque::with_capacity(20);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let owned = line.trim_end_matches(&['\n', '\r'][..]).to_string();
-                tail.push_back(owned.clone());
-                if tail.len() > 20 {
-                    tail.pop_front();
-                }
-                on_progress(parse_progress_line(&owned));
-            }
-        }
-    }
+    let tail = drain_stderr(stderr, on_progress);
 
     let status = child
         .wait()
@@ -811,6 +996,66 @@ mod tests {
         assert!(err.contains("failed to spawn"), "{err}");
         assert!(err.contains("openreel-t513-no-such-ffmpeg-program"), "{err}");
         assert_eq!(lines, 0);
+    }
+
+    #[test]
+    fn pipe_runner_rejects_zero_frames_before_spawning_and_provider() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let err = run_export_pipe_frames(
+            &settings(),
+            0,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            None,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("total_frames 0 must fail before spawn");
+        assert!(err.contains("total_frames"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn pipe_runner_rejects_invalid_settings_before_spawning_and_provider() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let mut s = settings();
+        s.width = 0;
+        let err = run_export_pipe_frames(
+            &s,
+            90,
+            move |_index: u64| -> Result<Vec<u8>, String> {
+                provider_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+            None,
+            |_p: ExportProgress| {},
+        )
+        .expect_err("invalid settings must fail before spawn");
+        assert!(err.contains("width"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+    }
+
+    #[test]
+    fn rgba_frame_len_validation_and_expected_bytes() {
+        assert_eq!(expected_rgba_frame_bytes(1920, 1080), Some(1920 * 1080 * 4));
+        assert_eq!(expected_rgba_frame_bytes(0, 10), None);
+        assert_eq!(expected_rgba_frame_bytes(10, 0), None);
+        assert_eq!(expected_rgba_frame_bytes(u32::MAX, u32::MAX), None);
+
+        assert!(validate_rgba_frame_len(3, 16, 16, 2, 2).is_ok());
+        let err = validate_rgba_frame_len(3, 12, 16, 2, 2).expect_err("short frame must fail");
+        assert!(err.contains("frame 3"), "{err}");
+        assert!(err.contains("12 bytes"), "{err}");
+        assert!(err.contains("2x2"), "{err}");
     }
 
     #[test]

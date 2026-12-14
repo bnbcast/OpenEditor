@@ -19,6 +19,28 @@
 //! );
 //! ```
 //!
+//! T529 spec names / integrator shims (this module only — `preview.rs`
+//! and `app.rs` are intentionally untouched so the T523 integrator can
+//! wire without conflicting with in-flight work there): the canonical
+//! entry points are [`visible_text_clips`], [`render_text_overlay`],
+//! [`preview_overlay_for`], and [`make_text_clip_at`]; the pre-existing
+//! T512 names (`visible_clips`, `render_preview_overlay`,
+//! `create_text_clip_at_playhead`) remain and delegate to the same logic.
+//! `PreviewPane` currently has no text-clip field and its `ui()` does not
+//! call the overlay yet. The integrator's one-call wiring (after the
+//! texture/placeholder is drawn in `PreviewPane::ui`, using the fitted
+//! texture rect when a frame was drawn and the pane rect otherwise) is:
+//!
+//! ```ignore
+//! crate::text_clip::preview_overlay_for(
+//!     ui.painter(),
+//!     pane_rect,              // allocated picture-area rect
+//!     picture_rect,           // Some(fitted_rect) if drawn, else None
+//!     &self.text_clips,       // field added to PreviewPane by integrator
+//!     self.transport.playhead_sec,
+//! );
+//! ```
+//!
 //! Times are `f64` seconds throughout, matching `preview::TransportState`
 //! and `model::TextClip::{start_time, duration}`. Note this module's
 //! [`TextClip`] is the *native preview* clip; `model::TextClip` is the
@@ -60,7 +82,10 @@ pub const BG_PADDING_Y_PX: f32 = 4.0;
 pub const STACK_GAP_PX: f32 = 8.0;
 
 /// Drop-shadow color painted behind overlay text.
-pub const SHADOW_COLOR: Color32 = Color32::from_rgba_unmultiplied(0, 0, 0, 160);
+/// `from_rgba_premultiplied` is `const` in egui 0.29 (unlike
+/// `from_rgba_unmultiplied`) and yields the same bytes for black:
+/// premultiplying 0 stays 0.
+pub const SHADOW_COLOR: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 160);
 
 /// Same sanitize rule as `preview.rs::sanitize_sec`: non-finite or negative
 /// times become `0.0`. (That helper is private to `preview.rs`.)
@@ -303,6 +328,12 @@ pub struct TextClip {
     pub style: TextClipStyle,
 }
 
+/// Editor-state name for a native text clip (T529): an alias, not a second
+/// model — `Vec<TextClipState>` and `Vec<TextClip>` are the same list, so
+/// no mapping is needed between the creation action
+/// ([`make_text_clip_at`]) and the preview overlay ([`visible_text_clips`]).
+pub type TextClipState = TextClip;
+
 impl TextClip {
     /// Construct with sanitized placement: start clamped to `>= 0`
     /// (non-finite -> 0), duration falling back to
@@ -348,6 +379,18 @@ pub fn visible_clips<'a>(clips: &'a [TextClip], time_sec: f64) -> Vec<&'a TextCl
         .iter()
         .filter(|clip| clip.is_visible_at(time_sec))
         .collect()
+}
+
+/// T529 spec name for [`visible_clips`]: the clips visible at the
+/// playhead, in slice order. Pure filter — a clip is visible iff
+/// `start_time <= playhead_sec < start_time + duration` (half-open:
+/// visible at its start instant, gone at its end instant; non-finite
+/// playhead/clip times and non-positive durations are never visible).
+pub fn visible_text_clips<'a>(
+    clips: &'a [TextClip],
+    playhead_sec: f64,
+) -> Vec<&'a TextClip> {
+    visible_clips(clips, playhead_sec)
 }
 
 /// Half-open interval overlap for `[a_start, a_start+a_dur)` vs
@@ -407,6 +450,24 @@ pub fn next_text_clip_id(existing: &[TextClip]) -> String {
     }
 }
 
+/// Pure placement for a new clip with `style` at the playhead: duration
+/// [`DEFAULT_DURATION_SEC`], start nudged forward by [`find_free_start`]
+/// until it overlaps no clip in `existing`. Does not mutate `existing`.
+pub fn create_text_clip_at_playhead_with_style(
+    id: impl Into<String>,
+    playhead_sec: f64,
+    style: TextClipStyle,
+    existing: &[TextClip],
+) -> TextClip {
+    let start = find_free_start(playhead_sec, DEFAULT_DURATION_SEC, existing);
+    TextClip {
+        id: id.into(),
+        start_time: start,
+        duration: DEFAULT_DURATION_SEC,
+        style,
+    }
+}
+
 /// Pure placement for a new default-styled clip at the playhead: text
 /// `"New Title"`, duration [`DEFAULT_DURATION_SEC`], start nudged forward
 /// by [`find_free_start`] until it overlaps no clip in `existing`.
@@ -416,13 +477,27 @@ pub fn create_text_clip_at_playhead(
     playhead_sec: f64,
     existing: &[TextClip],
 ) -> TextClip {
-    let start = find_free_start(playhead_sec, DEFAULT_DURATION_SEC, existing);
-    TextClip {
-        id: id.into(),
-        start_time: start,
-        duration: DEFAULT_DURATION_SEC,
-        style: TextClipStyle::default(),
-    }
+    create_text_clip_at_playhead_with_style(
+        id,
+        playhead_sec,
+        TextClipStyle::default(),
+        existing,
+    )
+}
+
+/// Create-text-clip action (T529): a new [`TextClipState`] carrying
+/// `style` at the playhead, with the default
+/// [`DEFAULT_DURATION_SEC`] duration and the playhead sanitized
+/// (`>= 0`, non-finite -> 0). Pure; inserts nothing.
+///
+/// The id is the placeholder `"text-1"` (`next_text_clip_id(&[])`): this
+/// two-argument form sees no existing clips, so it cannot guarantee
+/// uniqueness or avoid overlaps. For insertion into a live list use
+/// [`add_text_clip_at_playhead`] (default style) or
+/// [`create_text_clip_at_playhead_with_style`] with
+/// `next_text_clip_id(&clips)` and the live slice.
+pub fn make_text_clip_at(playhead_sec: f64, style: TextClipStyle) -> TextClipState {
+    create_text_clip_at_playhead_with_style(next_text_clip_id(&[]), playhead_sec, style, &[])
 }
 
 /// Workflow entry point (“Add text”): create a default `"New Title"` clip
@@ -498,6 +573,58 @@ pub fn render_preview_overlay(painter: &Painter, rect: Rect, clips: &[TextClip],
         );
         painter.galley(origin, galley, color);
     }
+}
+
+/// T529 spec name for [`render_preview_overlay`]: draw every clip visible
+/// at `playhead_sec` over `rect`. See that function for stacking,
+/// shadow/background, and empty-text behaviour.
+pub fn render_text_overlay(
+    painter: &Painter,
+    rect: Rect,
+    clips: &[TextClip],
+    playhead_sec: f64,
+) {
+    render_preview_overlay(painter, rect, clips, playhead_sec);
+}
+
+/// Picture rect to paint the overlay into: the fitted (letterboxed)
+/// texture `picture_rect` when a frame was drawn, else the allocated
+/// `pane_rect`. Pure.
+pub fn overlay_rect_for(pane_rect: Rect, picture_rect: Option<Rect>) -> Rect {
+    picture_rect.unwrap_or(pane_rect)
+}
+
+/// Integrator entry point (T529) for painting text over the preview pane:
+/// resolves [`overlay_rect_for`] and delegates to [`render_text_overlay`].
+///
+/// Not yet called from `preview.rs` (confined to this module; the T523
+/// integrator owns that wiring). Intended call site — after the texture
+/// (or placeholder) is drawn in `PreviewPane::ui`, passing the fitted
+/// texture rect as `picture_rect` when a frame was drawn and `None`
+/// otherwise:
+///
+/// ```ignore
+/// crate::text_clip::preview_overlay_for(
+///     ui.painter(),
+///     pane_rect,
+///     picture_rect, // Option<Rect>: Some(fitted) when drawn, else None
+///     &self.text_clips,
+///     self.transport.playhead_sec,
+/// );
+/// ```
+pub fn preview_overlay_for(
+    painter: &Painter,
+    pane_rect: Rect,
+    picture_rect: Option<Rect>,
+    clips: &[TextClip],
+    playhead_sec: f64,
+) {
+    render_text_overlay(
+        painter,
+        overlay_rect_for(pane_rect, picture_rect),
+        clips,
+        playhead_sec,
+    );
 }
 
 #[cfg(test)]
@@ -654,6 +781,30 @@ mod tests {
         assert!(visible_clips(&clips, 8.0).is_empty());
     }
 
+    #[test]
+    fn visible_text_clips_is_half_open_at_both_boundaries() {
+        // T529: visible iff start <= playhead < start + duration.
+        let clips = vec![clip("a", 2.0, 3.0), clip("b", 0.0, 10.0)]; // a: [2, 5)
+        let ids = |t: f64| -> Vec<&str> {
+            visible_text_clips(&clips, t).iter().map(|c| c.id.as_str()).collect()
+        };
+        assert_eq!(ids(1.999), ["b"], "just before a starts");
+        assert_eq!(ids(2.0), ["a", "b"], "at a's start instant (inclusive)");
+        assert_eq!(ids(4.999), ["a", "b"], "just before a ends");
+        assert_eq!(ids(5.0), ["b"], "at a's end instant (exclusive)");
+        assert!(visible_text_clips(&clips, f64::NAN).is_empty());
+        assert!(visible_text_clips(&[], 0.0).is_empty());
+
+        // A raw zero-duration clip is never visible via the filter either.
+        let raw = vec![TextClip {
+            id: "z".into(),
+            start_time: 0.0,
+            duration: 0.0,
+            style: TextClipStyle::default(),
+        }];
+        assert!(visible_text_clips(&raw, 0.0).is_empty());
+    }
+
     // -- placement / overlap logic ------------------------------------------------
 
     #[test]
@@ -704,6 +855,48 @@ mod tests {
         assert_eq!(c.start_time, 2.0);
     }
 
+    fn custom_style() -> TextClipStyle {
+        TextClipStyle {
+            text: "Lower third".to_string(),
+            font_size_px: 32.0,
+            color: [1.0, 0.8, 0.0, 1.0],
+            align: TextAlign::Left,
+            bg: Some([0.0, 0.0, 0.0, 0.5]),
+        }
+    }
+
+    #[test]
+    fn make_text_clip_at_carries_given_style_at_playhead() {
+        let style = custom_style();
+        let state: TextClipState = make_text_clip_at(2.5, style.clone());
+        assert_eq!(state.start_time, 2.5);
+        assert_eq!(state.end_time(), 2.5 + DEFAULT_DURATION_SEC);
+        assert_eq!(state.duration, DEFAULT_DURATION_SEC);
+        assert_eq!(state.style, style);
+        assert_eq!(state.id, "text-1", "documented placeholder id");
+        assert!(state.is_visible_at(2.5));
+    }
+
+    #[test]
+    fn make_text_clip_at_sanitizes_bad_playhead() {
+        assert_eq!(make_text_clip_at(-3.0, TextClipStyle::default()).start_time, 0.0);
+        assert_eq!(make_text_clip_at(f64::NAN, TextClipStyle::default()).start_time, 0.0);
+        assert_eq!(
+            make_text_clip_at(f64::INFINITY, TextClipStyle::default()).start_time,
+            0.0
+        );
+    }
+
+    #[test]
+    fn create_with_style_preserves_style_and_shifts_past_overlap() {
+        let existing = vec![clip("a", 2.0, 1.0)]; // [2, 3)
+        let style = custom_style();
+        let c = create_text_clip_at_playhead_with_style("id-9", 2.5, style.clone(), &existing);
+        assert_eq!(c.id, "id-9");
+        assert_eq!(c.start_time, 3.0);
+        assert_eq!(c.style, style);
+    }
+
     #[test]
     fn find_free_start_skips_only_overlapping_clips() {
         let existing = vec![clip("past", 0.0, 1.0), clip("future", 20.0, 5.0)];
@@ -736,6 +929,14 @@ mod tests {
         assert_eq!(next_text_clip_id(&clips), "text-3");
         let gappy = vec![clip("text-2", 0.0, 1.0)];
         assert_eq!(next_text_clip_id(&gappy), "text-3");
+    }
+
+    #[test]
+    fn overlay_rect_for_prefers_fitted_picture_rect_else_pane_rect() {
+        let pane = preview();
+        let fitted = Rect::from_min_max(Pos2::new(100.0, 20.0), Pos2::new(700.0, 430.0));
+        assert_eq!(overlay_rect_for(pane, Some(fitted)), fitted);
+        assert_eq!(overlay_rect_for(pane, None), pane);
     }
 
     #[test]

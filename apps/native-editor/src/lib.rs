@@ -8,22 +8,32 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod captions;
+pub mod effects;
 pub mod export;
+pub mod export_dialog;
+pub mod export_queue;
+pub mod fonts;
 pub mod i18n;
 pub mod inspector;
 pub mod mcp_server;
 pub mod media_pool;
+pub mod mixer;
 pub mod model;
 pub mod preview;
 pub mod project_io;
 pub mod settings;
+pub mod shortcuts_help;
+pub mod templates;
 pub mod text_clip;
 pub mod timeline;
+pub mod transitions;
 pub mod transport;
 pub mod undo;
 pub mod waveform;
 pub mod welcome;
 
+pub use app::NativeEditorApp;
 pub use project_io::{
     load_project, open_project_dialog, save_project, save_project_dialog, ProjectIoError,
     ProjectModel,

@@ -4,9 +4,11 @@
 //! [`ClipPropsView`] passed as `&mut`: edits mutate the struct in place and
 //! emit no side effects (no events, persistence, or rendering changes).
 //!
-//! The T500 model has not landed yet, so [`ClipPropsView`] is defined locally
-//! in this module. When the model lands, drop the local struct (and the
-//! [`ClipProps`] alias) and point these widgets at the model type instead.
+//! [`ClipPropsView`] is defined locally in this module as a standalone view
+//! struct (the T500 model has since landed as [`crate::model`]). The
+//! `from_model_clip*` / `apply_to_model_clip` adapters on [`ClipPropsView`]
+//! bind the view to [`crate::model::Clip`] without replacing the standalone
+//! struct or its widgets-facing API.
 //!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
@@ -19,6 +21,7 @@
 //! });
 //! ```
 
+use crate::model;
 use egui::{DragValue, Grid, ScrollArea, SidePanel, Slider, TextEdit};
 
 /// Minimum clip scale, in percent.
@@ -57,6 +60,20 @@ pub fn clamp_opacity(value: f32) -> f32 {
         value.clamp(MIN_OPACITY, MAX_OPACITY)
     } else {
         MAX_OPACITY
+    }
+}
+
+/// Multiplicative alpha factor for a clip's `blend_opacity`.
+///
+/// TS ground truth: `blendOpacity` is stored on a `0..100` scale and the
+/// renderers apply `clamp(blendOpacity / 100, 0, 1)` on top of
+/// `transform.opacity` (`packages/core/src/video/video-engine.ts`,
+/// `packages/core/src/graphics/blend-opacity.ts`). An absent or
+/// non-finite value is neutral (`1.0`), mirroring TS.
+fn blend_opacity_factor(blend_opacity: Option<f64>) -> f64 {
+    match blend_opacity {
+        Some(value) if value.is_finite() => (value / 100.0).clamp(0.0, 1.0),
+        _ => 1.0,
     }
 }
 
@@ -118,9 +135,40 @@ impl ClipKind {
     }
 }
 
+/// Resolve a clip kind from the referenced media item's type
+/// (`Clip.media_id` -> `MediaItem.media_type` context).
+impl From<model::MediaType> for ClipKind {
+    fn from(media_type: model::MediaType) -> Self {
+        match media_type {
+            model::MediaType::Video => Self::Video,
+            model::MediaType::Audio => Self::Audio,
+            model::MediaType::Image => Self::Image,
+        }
+    }
+}
+
+/// Resolve a clip kind from the owning track's type (track context).
+///
+/// `TrackType::Graphics` (shape/SVG/sticker clips) has no dedicated
+/// inspector kind; it maps to [`ClipKind::Image`] as the closest visual,
+/// non-text kind.
+impl From<model::TrackType> for ClipKind {
+    fn from(track_type: model::TrackType) -> Self {
+        match track_type {
+            model::TrackType::Video => Self::Video,
+            model::TrackType::Audio => Self::Audio,
+            model::TrackType::Image => Self::Image,
+            model::TrackType::Text => Self::Text,
+            model::TrackType::Graphics => Self::Image,
+        }
+    }
+}
+
 /// Editable properties of the selected clip, as shown in the inspector.
 ///
-/// Local stand-in for the T500 model type until it lands.
+/// Standalone view struct for the inspector widgets; bind it to the
+/// landed model type with [`ClipPropsView::from_model_clip`] /
+/// [`ClipPropsView::apply_to_model_clip`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipPropsView {
     /// Clip display name.
@@ -135,7 +183,10 @@ pub struct ClipPropsView {
     pub scale_percent: f32,
     /// Clip rotation in degrees, clamped to `-180..=180`.
     pub rotation_degrees: f32,
-    /// Clip opacity, clamped to `0..=1`.
+    /// Effective (rendered) clip opacity, clamped to `0..=1`: the product
+    /// of `transform.opacity` and the `blend_opacity / 100` factor. See
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
+    /// and [`apply_to_model_clip`](Self::apply_to_model_clip).
     pub opacity: f32,
     /// Clip volume (linear gain, `0..=1`); only meaningful for audio clips.
     pub volume: f32,
@@ -176,6 +227,128 @@ impl ClipPropsView {
         self.rotation_degrees = clamp_rotation_degrees(self.rotation_degrees);
         self.opacity = clamp_opacity(self.opacity);
         self.volume = clamp_volume(self.volume);
+    }
+
+    /// Build a view from a model clip.
+    ///
+    /// [`model::Clip`] has no `name`, kind, or text field — the name and
+    /// kind live on the referenced `MediaItem` (resolved via `media_id`)
+    /// or its track, and text content lives on the separate
+    /// [`model::TextClip`]. This convenience form therefore uses
+    /// `clip.media_id` as the display name and defaults `kind` to
+    /// [`ClipKind::Video`]; prefer
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
+    /// when the caller has resolved that context.
+    ///
+    /// Field mapping (see [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// for write-back): `position_x`/`position_y` from
+    /// `transform.position.x`/`.y`, `scale_percent` from
+    /// `transform.scale.x * 100` (percent; `scale.y` has no view field),
+    /// `rotation_degrees` from `transform.rotation`, `opacity` as the
+    /// effective rendered opacity
+    /// `transform.opacity * (blend_opacity / 100)` — `blend_opacity` is
+    /// on TS's `0..100` scale, absent/non-finite counts as a factor of
+    /// `1.0`, and the factor is clamped to `0..=1` — and `volume` from
+    /// `clip.volume`. Bounded fields are clamped by
+    /// [`sanitize`](Self::sanitize).
+    pub fn from_model_clip(clip: &model::Clip) -> Self {
+        Self::from_model_clip_with_kind(clip, ClipKind::Video)
+    }
+
+    /// Build a view from a model clip with an explicit kind context.
+    ///
+    /// Use this when the kind was resolved from the media item
+    /// (`clip.media_id` -> `MediaItem.media_type`, see
+    /// `ClipKind::from(model::MediaType)`) or from the owning track
+    /// (`model::TrackType`). The name falls back to `clip.media_id`.
+    pub fn from_model_clip_with_kind(clip: &model::Clip, kind: ClipKind) -> Self {
+        Self::from_model_clip_with_context(clip, kind, clip.media_id.clone())
+    }
+
+    /// Build a view from a model clip with explicit kind and name context.
+    ///
+    /// `name` should be the referenced media item's name when the caller
+    /// has resolved `clip.media_id`; `text_content` is left empty because
+    /// [`model::Clip`] carries no text (see [`model::TextClip`]).
+    pub fn from_model_clip_with_context(
+        clip: &model::Clip,
+        kind: ClipKind,
+        name: impl Into<String>,
+    ) -> Self {
+        // Effective rendered opacity: TS multiplies `transform.opacity`
+        // by the `blend_opacity / 100` factor (see `blend_opacity_factor`).
+        let opacity = clip.transform.opacity * blend_opacity_factor(clip.blend_opacity);
+        let mut view = Self {
+            name: name.into(),
+            kind,
+            position_x: clip.transform.position.x as f32,
+            position_y: clip.transform.position.y as f32,
+            scale_percent: clip.transform.scale.x as f32 * 100.0,
+            rotation_degrees: clip.transform.rotation as f32,
+            opacity: opacity as f32,
+            volume: clip.volume as f32,
+            text_content: String::new(),
+        };
+        view.sanitize();
+        view
+    }
+
+    /// Write this view's editable fields back into a model clip.
+    ///
+    /// Writes `clip.volume` and the `transform` fields
+    /// `position.x`/`.y`, `scale.x`/`.y` (the single `scale_percent`
+    /// applied uniformly, divided by 100), `rotation`, and `opacity`.
+    /// Values are clamped exactly as in [`sanitize`](Self::sanitize)
+    /// without mutating `self`.
+    ///
+    /// Opacity: `clip.blend_opacity` is preserved untouched — it stays
+    /// on TS's `0..100` scale (or `None`), because TS consumers render
+    /// `transform.opacity * blend_opacity / 100`, so writing the view's
+    /// `0..=1` opacity into both fields would double-apply it. Instead
+    /// `transform.opacity = view_opacity / factor`, where `factor` is
+    /// the clamped `blend_opacity / 100` (or `1.0` when absent), clamped
+    /// to `0..=1`. Two consequences: if `factor < 1` and the view opacity
+    /// exceeds it, `transform.opacity` saturates at `1.0` and the
+    /// achievable effective opacity maxes out at `factor`; if
+    /// `factor == 0` (`blend_opacity` of `0`, clamped from below) the
+    /// clip renders always transparent, so `transform.opacity` is left
+    /// unchanged and this slider is effectively inert until the blend
+    /// opacity is raised elsewhere.
+    ///
+    /// `name`, `kind`, and `text_content` have no [`model::Clip`] field
+    /// to write to (name/kind come from the media/track context, text
+    /// lives on [`model::TextClip`]), so they are view-only here; all
+    /// other model fields (identity, timing, effects, anchor, ...)
+    /// are left untouched.
+    pub fn apply_to_model_clip(&self, clip: &mut model::Clip) {
+        let position_x = if self.position_x.is_finite() {
+            self.position_x
+        } else {
+            0.0
+        };
+        let position_y = if self.position_y.is_finite() {
+            self.position_y
+        } else {
+            0.0
+        };
+        let scale = clamp_scale_percent(self.scale_percent) / 100.0;
+        let opacity = clamp_opacity(self.opacity);
+
+        clip.volume = clamp_volume(self.volume) as f64;
+        // `clip.blend_opacity` is deliberately not written: TS applies it
+        // (on its 0..100 scale) on top of `transform.opacity`, so only
+        // `transform.opacity` is back-solved from the view's effective
+        // opacity. A zero factor renders always transparent regardless of
+        // `transform.opacity`; leave it unchanged (slider inert).
+        let factor = blend_opacity_factor(clip.blend_opacity);
+        if factor > 0.0 {
+            clip.transform.opacity = (opacity as f64 / factor).clamp(0.0, 1.0);
+        }
+        clip.transform.position.x = position_x as f64;
+        clip.transform.position.y = position_y as f64;
+        clip.transform.scale.x = scale as f64;
+        clip.transform.scale.y = scale as f64;
+        clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
     }
 }
 
@@ -430,5 +603,233 @@ mod tests {
         assert!(ClipKind::Text.is_visual());
         assert!(ClipKind::Text.is_text());
         assert!(!ClipKind::Video.is_text());
+    }
+
+    /// Fully constructed model clip (no `Default` on `model::Clip` /
+    /// `model::Transform`, so every field is spelled out).
+    fn sample_model_clip() -> crate::model::Clip {
+        use std::collections::BTreeMap;
+
+        crate::model::Clip {
+            id: "clip-1".to_string(),
+            media_id: "media-1".to_string(),
+            track_id: "track-1".to_string(),
+            start_time: 1.0,
+            duration: 4.0,
+            in_point: 0.0,
+            out_point: 4.0,
+            effects: Vec::new(),
+            audio_effects: Vec::new(),
+            transform: crate::model::Transform {
+                position: crate::model::Point { x: 12.5, y: -7.25 },
+                scale: crate::model::Point { x: 1.5, y: 1.5 },
+                rotation: -30.0,
+                anchor: crate::model::Point { x: 0.5, y: 0.5 },
+                opacity: 0.8,
+                border_radius: None,
+                fit_mode: None,
+                rotate_3d: None,
+                perspective: None,
+                transform_style: None,
+                crop: None,
+                extra: BTreeMap::default(),
+            },
+            blend_mode: None,
+            // TS 0..100 scale: factor 0.5, so effective opacity is
+            // transform.opacity (0.8) * 0.5 = 0.4.
+            blend_opacity: Some(50.0),
+            color_grading: None,
+            volume: 0.6,
+            surround_pan: None,
+            channel_map: None,
+            fade: None,
+            automation: None,
+            keyframes: Vec::new(),
+            speed: None,
+            reversed: None,
+            smooth_slow_mo: None,
+            time_interpolation: None,
+            interpolation_quality: None,
+            stabilization: None,
+            emphasis_animation: None,
+            chroma_key: None,
+            object_removal: None,
+            speed_keyframes: None,
+            freeze_frames: None,
+            pitch_correction: None,
+            color_interpretation: None,
+            ocio_input_space: None,
+            audio_type: None,
+            audio_track_index: None,
+            label: None,
+            markers: None,
+            metadata: None,
+            group_id: None,
+            extra: BTreeMap::default(),
+        }
+    }
+
+    #[test]
+    fn from_model_clip_maps_model_fields() {
+        let clip = sample_model_clip();
+
+        let view = ClipPropsView::from_model_clip(&clip);
+        // No name/kind on model::Clip: media_id fallback + Video default.
+        assert_eq!(view.name, "media-1");
+        assert_eq!(view.kind, ClipKind::Video);
+        assert_eq!(view.position_x, 12.5);
+        assert_eq!(view.position_y, -7.25);
+        assert_eq!(view.scale_percent, 150.0); // transform.scale.x 1.5 * 100
+        assert_eq!(view.rotation_degrees, -30.0);
+        // Effective opacity: transform.opacity 0.8 * (blend_opacity 50 / 100).
+        assert!((view.opacity - 0.4).abs() < 1e-6, "opacity = {}", view.opacity);
+        assert_eq!(view.volume, 0.6);
+        assert_eq!(view.text_content, "");
+
+        // Caller-supplied media/track context wins over the defaults.
+        let audio =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
+        assert_eq!(audio.kind, ClipKind::Audio);
+        assert_eq!(audio.name, "take.wav");
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Image).name,
+            "media-1"
+        );
+    }
+
+    #[test]
+    fn model_clip_round_trip_through_view() {
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video);
+        // View-only: model::Clip has no name field to write this back to.
+        view.name = "Renamed".to_string();
+        view.position_x = 20.0;
+        view.position_y = -3.0;
+        view.scale_percent = 200.0;
+        view.rotation_degrees = 45.0;
+        view.opacity = 0.2;
+        view.volume = 0.75;
+
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(clip.transform.position.x, 20.0);
+        assert_eq!(clip.transform.position.y, -3.0);
+        assert_eq!(clip.transform.scale.x, 2.0); // 200% / 100
+        assert_eq!(clip.transform.scale.y, 2.0);
+        assert_eq!(clip.transform.rotation, 45.0);
+        // Back-solved: view 0.2 / factor (50 / 100 = 0.5) = 0.4, with the
+        // blend opacity itself preserved untouched on its 0..100 scale.
+        assert!(
+            (clip.transform.opacity - 0.4).abs() < 1e-9,
+            "transform.opacity = {}",
+            clip.transform.opacity
+        );
+        assert_eq!(clip.blend_opacity, Some(50.0));
+        assert_eq!(clip.volume, 0.75);
+        // Identity/timing untouched by the adapter.
+        assert_eq!(clip.id, "clip-1");
+        assert_eq!(clip.media_id, "media-1");
+        assert_eq!(clip.track_id, "track-1");
+        assert_eq!(clip.start_time, 1.0);
+        assert_eq!(clip.duration, 4.0);
+
+        // Model -> view again yields the edited values (round trip).
+        let view2 = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Video);
+        assert_eq!(view2.position_x, 20.0);
+        assert_eq!(view2.position_y, -3.0);
+        assert_eq!(view2.scale_percent, 200.0);
+        assert_eq!(view2.rotation_degrees, 45.0);
+        assert!((view2.opacity - 0.2).abs() < 1e-6, "opacity = {}", view2.opacity);
+        assert_eq!(view2.volume, 0.75);
+    }
+
+    #[test]
+    fn blend_opacity_factor_matches_ts_scale() {
+        // 0..100 scale -> 0..1 factor, clamped; absent/non-finite neutral.
+        assert_eq!(blend_opacity_factor(Some(50.0)), 0.5);
+        assert_eq!(blend_opacity_factor(Some(100.0)), 1.0);
+        assert_eq!(blend_opacity_factor(Some(0.0)), 0.0);
+        assert_eq!(blend_opacity_factor(Some(250.0)), 1.0);
+        assert_eq!(blend_opacity_factor(Some(-5.0)), 0.0);
+        assert_eq!(blend_opacity_factor(None), 1.0);
+        assert_eq!(blend_opacity_factor(Some(f64::NAN)), 1.0);
+    }
+
+    #[test]
+    fn blend_opacity_none_writes_transform_opacity_directly() {
+        let mut clip = sample_model_clip();
+        clip.blend_opacity = None;
+
+        let view = ClipPropsView::from_model_clip(&clip);
+        // Effective opacity is transform.opacity itself (0.8).
+        assert!((view.opacity - 0.8).abs() < 1e-6, "opacity = {}", view.opacity);
+
+        let mut view = view;
+        view.opacity = 0.3;
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(clip.blend_opacity, None);
+        assert!(
+            (clip.transform.opacity - 0.3).abs() < 1e-9,
+            "transform.opacity = {}",
+            clip.transform.opacity
+        );
+    }
+
+    #[test]
+    fn blend_opacity_zero_leaves_transform_opacity_unchanged() {
+        let mut clip = sample_model_clip();
+        clip.blend_opacity = Some(0.0);
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        // Rendered always transparent at a zero blend factor.
+        assert_eq!(view.opacity, 0.0);
+
+        view.opacity = 0.6;
+        view.apply_to_model_clip(&mut clip);
+
+        // Slider is inert: transform.opacity is left as it was.
+        assert_eq!(clip.transform.opacity, 0.8);
+        assert_eq!(clip.blend_opacity, Some(0.0));
+    }
+
+    #[test]
+    fn blend_opacity_factor_below_view_clamps_transform_at_one() {
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        // View opacity 0.8 exceeds the 0.5 factor: 0.8 / 0.5 = 1.6,
+        // clamped to 1.0, so the effective opacity saturates at 0.5.
+        view.opacity = 0.8;
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(clip.transform.opacity, 1.0);
+        assert_eq!(clip.blend_opacity, Some(50.0));
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view2.opacity, 0.5);
+    }
+
+    #[test]
+    fn kind_from_media_and_track_type_context() {
+        assert_eq!(
+            ClipKind::from(crate::model::MediaType::Video),
+            ClipKind::Video
+        );
+        assert_eq!(
+            ClipKind::from(crate::model::MediaType::Audio),
+            ClipKind::Audio
+        );
+        assert_eq!(
+            ClipKind::from(crate::model::MediaType::Image),
+            ClipKind::Image
+        );
+        assert_eq!(
+            ClipKind::from(crate::model::TrackType::Text),
+            ClipKind::Text
+        );
+        // No dedicated graphics kind: closest visual, non-text kind.
+        assert_eq!(
+            ClipKind::from(crate::model::TrackType::Graphics),
+            ClipKind::Image
+        );
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "editor-core"
+version = "2.0.2"
+description = "Tauri-free editor core (Wave 0: default-path export argv builder)"
+authors = ["OpenEditor contributors"]
+edition = "2021"
+license = "MIT"
+
+# Tauri-free by construction (see ci-logs/NATIVE-CORE-SHARING.md, Option B):
+# serde/serde_json + std only -- no tauri, tokio, egui, keyring or windows.
+# Standalone crate for now (no Cargo workspace yet, Step 0); shells consume
+# it via path dependencies.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

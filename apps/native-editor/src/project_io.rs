@@ -9,6 +9,12 @@
 //!   is atomic: the JSON is fully written (and flushed to disk) to a temp
 //!   sibling in the destination directory, then renamed over the target, so
 //!   a crash or write failure mid-save never corrupts the previous file.
+//! * Typed-model load/save ([`load_project_model`],
+//!   [`save_project_model`]) over `crate::model::ProjectFile`, plus
+//!   [`default_project_file`] building a minimal new project from a
+//!   [`crate::welcome::NewProjectSpec`]. Loading falls back to wrapping a
+//!   bare `model::Project` document in a fresh envelope when the file has
+//!   no `{version, project}` envelope.
 //!
 //! # Threading caveat (blocking dialogs)
 //!
@@ -33,26 +39,31 @@
 //! from `update()` instead; the load/save functions here are dialog-free and
 //! safe to call from anywhere.
 //!
-//! # Project model (provisional)
+//! # Typed model vs. raw value
 //!
-//! [`ProjectModel`] is a minimal stand-in: the raw `serde_json::Value` of
-//! the file plus trivially extracted `name` / `duration_seconds`. T500's
-//! typed model (`model.rs`: `ProjectFile` / `Project`) has landed in this
-//! crate but `lib.rs` does not declare `pub mod model;` yet, so this
-//! module deliberately does not depend on it (the Value-based loader also
-//! stays permissive about legacy/partial files the typed model would
-//! reject). Once the integrator wires `model` in, `load_project` should
-//! additionally parse the value into `model::ProjectFile` (same on-disk
-//! format); until then callers should treat [`ProjectModel::value`] as
-//! the source of truth.
+//! [`ProjectModel`] is the permissive stand-in: the raw
+//! `serde_json::Value` of the file plus trivially extracted
+//! `name` / `duration_seconds`. The typed helpers
+//! ([`load_project_model`] / [`save_project_model`] /
+//! [`default_project_file`]) work with the typed model in
+//! `crate::model` (`ProjectFile` / `Project`, declared in `lib.rs`).
+//! Prefer the typed pair when the caller holds or needs a typed
+//! project; keep the Value-based pair for legacy/partial files the
+//! typed model would reject, and treat [`ProjectModel::value`] as the
+//! source of truth there.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+use crate::model;
+use crate::welcome::NewProjectSpec;
 
 /// Display name of the project-file filter shown in native dialogs.
 pub const PROJECT_FILTER_NAME: &str = "OpenReel Project";
@@ -67,7 +78,8 @@ pub const PROJECT_EXTENSIONS: &[&str] = &["oreel", "openreel", "json"];
 /// passes an empty name.
 pub const DEFAULT_PROJECT_FILE_NAME: &str = "untitled.oreel";
 
-/// Errors returned by [`load_project`] / [`save_project`].
+/// Errors returned by [`load_project`] / [`save_project`] and by
+/// [`load_project_model`] / [`save_project_model`].
 #[derive(Debug)]
 pub enum ProjectIoError {
     /// Filesystem failure (read, write, rename, ...).
@@ -303,6 +315,177 @@ pub fn save_project(path: impl AsRef<Path>, value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Load the project file at `path` as a typed
+/// [`model::ProjectFile`]: the file bytes are parsed with
+/// `serde_json::from_slice`. Files holding a bare `model::Project`
+/// document (no `{version, project}` envelope) are accepted too and
+/// wrapped in a fresh envelope at [`model::SCHEMA_VERSION`]. Filesystem
+/// failures map to [`ProjectIoError::Io`]; when neither shape parses,
+/// the envelope parse error is returned as [`ProjectIoError::Json`]
+/// (the envelope is the primary on-disk format, so its diagnostic is
+/// the more useful one).
+pub fn load_project_model(path: impl AsRef<Path>) -> Result<model::ProjectFile> {
+    let bytes = fs::read(path)?;
+    match serde_json::from_slice::<model::ProjectFile>(&bytes) {
+        Ok(file) => Ok(file),
+        Err(envelope_err) => match serde_json::from_slice::<model::Project>(&bytes) {
+            Ok(project) => Ok(model::ProjectFile {
+                version: model::SCHEMA_VERSION.to_owned(),
+                minimum_reader_version: None,
+                capabilities: None,
+                project,
+                extra: BTreeMap::new(),
+            }),
+            Err(_) => Err(envelope_err.into()),
+        },
+    }
+}
+
+/// Save `file` to `path` atomically: serialize it to a JSON value first
+/// (so a serialization error cannot disturb an existing save), then
+/// delegate to [`save_project`]'s atomic write/rename.
+pub fn save_project_model(path: impl AsRef<Path>, file: &model::ProjectFile) -> Result<()> {
+    let value = serde_json::to_value(file)?;
+    save_project(path, &value)
+}
+
+/// A minimal valid [`model::ProjectFile`] for a new project with the
+/// given welcome-screen `spec`: settings take `spec.width` /
+/// `spec.height` / `spec.fps` plus the usual 48 kHz stereo audio
+/// defaults, the media library is empty, and the timeline holds one
+/// empty video track (`"Video 1"`) and one empty audio track
+/// (`"Audio 1"`), mirroring `welcome::DefaultProjectState`. Project
+/// and track ids are freshly generated on every call; `created_at` /
+/// `modified_at` are the current epoch milliseconds.
+pub fn default_project_file(spec: NewProjectSpec) -> model::ProjectFile {
+    let now_ms = epoch_millis_now();
+    let project = model::Project {
+        id: fresh_id("project"),
+        name: "Untitled Project".to_string(),
+        created_at: now_ms,
+        modified_at: now_ms,
+        settings: model::ProjectSettings {
+            width: i64::from(spec.width),
+            height: i64::from(spec.height),
+            frame_rate: f64::from(spec.fps),
+            sample_rate: 48_000,
+            channels: 2,
+            channel_layout: None,
+            working_color_space: None,
+            sequence_color_space: None,
+            color_management: None,
+            aces_output: None,
+            ocio: None,
+            graphics_white_nits: None,
+            start_timecode: None,
+            pixel_aspect_ratio: None,
+            field_order: None,
+            vr: None,
+            extra: BTreeMap::new(),
+        },
+        media_library: model::MediaLibrary {
+            items: Vec::new(),
+            ingest_preset: None,
+            desktop_ingest: None,
+            extra: BTreeMap::new(),
+        },
+        timeline: model::Timeline {
+            tracks: vec![
+                empty_track(fresh_id("track-video"), model::TrackType::Video, "Video 1"),
+                empty_track(fresh_id("track-audio"), model::TrackType::Audio, "Audio 1"),
+            ],
+            subtitles: Vec::new(),
+            duration: 0.0,
+            markers: Vec::new(),
+            beat_markers: None,
+            beat_analysis: None,
+            background_fill_mode: None,
+            layout_background_color: None,
+            master_audio_rack: None,
+            master_plugin_rack: None,
+            audio_buses: None,
+            mixer_snapshots: None,
+            extra: BTreeMap::new(),
+        },
+        text_clips: None,
+        shape_clips: None,
+        svg_clips: None,
+        sticker_clips: None,
+        sequences: None,
+        active_sequence_id: None,
+        open_sequence_ids: None,
+        compound_clips: None,
+        nested_instances: None,
+        motion_compositions: None,
+        motion_instances: None,
+        generated_shaders: None,
+        graphic_instances: None,
+        bins: None,
+        smart_bins: None,
+        capabilities: None,
+        minimum_reader_version: None,
+        extra: BTreeMap::new(),
+    };
+    model::ProjectFile {
+        version: model::SCHEMA_VERSION.to_owned(),
+        minimum_reader_version: None,
+        capabilities: None,
+        project,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// One empty track ("standard" mode, no clips/transitions/racks) for
+/// [`default_project_file`].
+fn empty_track(id: String, track_type: model::TrackType, name: &str) -> model::Track {
+    model::Track {
+        id,
+        track_type,
+        mode: Some("standard".to_string()),
+        role: None,
+        name: name.to_owned(),
+        clips: Vec::new(),
+        transitions: Vec::new(),
+        locked: false,
+        hidden: false,
+        muted: false,
+        solo: false,
+        sync_lock: None,
+        solo_safe: None,
+        group_id: None,
+        audio_rack: None,
+        plugin_rack: None,
+        output: None,
+        automation: None,
+        automation_mode: None,
+        sends: None,
+        surround_pan: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+static PROJECT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A process-unique id like `"project-<pid>-<nanos>-<counter>"` (this
+/// crate has no uuid dependency; ids only need to be unique strings).
+fn fresh_id(prefix: &str) -> String {
+    let counter = PROJECT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}-{}-{nanos}-{counter}", std::process::id())
+}
+
+/// Current epoch milliseconds for `created_at` / `modified_at`
+/// (`0` if the system clock is somehow before the epoch).
+fn epoch_millis_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// Write all bytes to `file`, flush, and sync it to disk.
 fn write_and_sync(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
@@ -367,7 +550,33 @@ fn sync_parent_dir(parent: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ProjectFile, TrackType};
+    use crate::welcome::NewProjectSpec;
     use serde_json::json;
+
+    // Real compat fixture (envelope schema 1.2.0), same relative path
+    // style as the model tests: this file sits in src/ next to model.rs,
+    // so ../../../ goes src/ -> crate -> apps/ -> repo root.
+    const W5_JSON: &str =
+        include_str!("../../../apps/web/src/test/fixtures/compat/w5.openreel.json");
+
+    /// Unique empty directory under the OS temp dir for one test.
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "openreel-native-editor-{tag}-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn save_load_round_trip_extracts_envelope_fields_and_replaces_atomically() {
@@ -439,5 +648,100 @@ mod tests {
             std::process::id()
         ));
         assert!(load_project(&path).is_err());
+    }
+
+    #[test]
+    fn default_project_file_round_trips_through_save_and_load_model() {
+        let dir = temp_test_dir("t528-default");
+
+        // Vertical spec (1080x1920 @ 30 fps) maps into the settings,
+        // with 48 kHz stereo audio defaults.
+        let file = default_project_file(NewProjectSpec::vertical());
+        assert_eq!(file.version, model::SCHEMA_VERSION);
+        assert_eq!(file.project.settings.width, 1080);
+        assert_eq!(file.project.settings.height, 1920);
+        assert_eq!(file.project.settings.frame_rate, 30.0);
+        assert_eq!(file.project.settings.sample_rate, 48_000);
+        assert_eq!(file.project.settings.channels, 2);
+        assert!(!file.project.id.is_empty());
+        assert!(file.project.media_library.items.is_empty());
+
+        // One empty video track and one empty audio track.
+        let tracks = &file.project.timeline.tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].track_type, TrackType::Video);
+        assert_eq!(tracks[0].name, "Video 1");
+        assert!(tracks[0].clips.is_empty());
+        assert_eq!(tracks[1].track_type, TrackType::Audio);
+        assert_eq!(tracks[1].name, "Audio 1");
+        assert!(tracks[1].clips.is_empty());
+        assert_eq!(file.project.timeline.duration, 0.0);
+
+        // Every call gets fresh ids.
+        let other = default_project_file(NewProjectSpec::vertical());
+        assert_ne!(other.project.id, file.project.id);
+        assert_ne!(other.project.timeline.tracks[0].id, tracks[0].id);
+
+        // Typed save -> typed load round-trips exactly, atomically
+        // (no temp/backup litter left behind).
+        let path = dir.join("untitled.oreel");
+        save_project_model(&path, &file).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let loaded = load_project_model(&path).unwrap();
+        assert_eq!(loaded, file);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_project_model_wraps_bare_project_and_rejects_bad_files() {
+        let dir = temp_test_dir("t528-bare");
+
+        // Bare `Project` document (no envelope): wrapped at the
+        // current schema version, project content unchanged.
+        let bare = default_project_file(NewProjectSpec::horizontal()).project;
+        let bare_path = dir.join("bare.json");
+        fs::write(&bare_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+        let loaded = load_project_model(&bare_path).unwrap();
+        assert_eq!(loaded.version, model::SCHEMA_VERSION);
+        assert_eq!(loaded.project, bare);
+
+        // Missing file, invalid JSON, and valid JSON in neither shape
+        // are all errors.
+        assert!(load_project_model(dir.join("missing.oreel")).is_err());
+        let bad_path = dir.join("bad.oreel");
+        fs::write(&bad_path, b"not json").unwrap();
+        assert!(load_project_model(&bad_path).is_err());
+        let wrong_path = dir.join("wrong.json");
+        fs::write(&wrong_path, br#"{"hello": 1}"#).unwrap();
+        assert!(load_project_model(&wrong_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w5_fixture_parses_and_loads_as_project_file() {
+        // Direct parse of the include_str fixture (same path style as
+        // the model tests).
+        let parsed: ProjectFile =
+            serde_json::from_slice(W5_JSON.as_bytes()).expect("w5 fixture must parse");
+        assert_eq!(parsed.version, "1.2.0");
+        assert_eq!(parsed.project.name, "Compat w5");
+        assert_eq!(parsed.project.settings.width, 1280);
+        assert_eq!(parsed.project.timeline.tracks.len(), 5);
+
+        // The same bytes through the file loader, then a typed
+        // save/load round-trip of the loaded model.
+        let dir = temp_test_dir("t528-w5");
+        let path = dir.join("w5.openreel.json");
+        fs::write(&path, W5_JSON).unwrap();
+        let loaded = load_project_model(&path).unwrap();
+        assert_eq!(loaded, parsed);
+
+        let roundtrip_path = dir.join("w5-roundtrip.oreel");
+        save_project_model(&roundtrip_path, &loaded).unwrap();
+        assert_eq!(load_project_model(&roundtrip_path).unwrap(), parsed);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
