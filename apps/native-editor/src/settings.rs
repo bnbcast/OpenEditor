@@ -37,7 +37,10 @@
 //! `"Render cache directory"`, `"Render cache max size"`), plus the
 //! T1755 keys (`"Autosave interval (s)"`, `"Audio output device"`,
 //! `"Default audio channels"`, `"System default"`, `"Use file"`),
-//! plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`).
+//! plus the T1843 MCP keys (`"MCP"`, `"MCP allowed roots"`), the
+//! T2322 `"Require confirmation for mutating MCP tools"` key, and
+//! the T2323 font keys (`"Fonts"`, `"Install font…"`,
+//! `"User fonts folder"`).
 //! Keys not yet in
 //! `en.json` fall back to the source string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
@@ -606,6 +609,18 @@ pub struct Settings {
     /// it to take effect.
     #[serde(default)]
     pub mcp_allowed_roots: Vec<String>,
+    /// Whether mutating MCP tools require confirmation (T2322,
+    /// the T2316 follow-up to the T2012 `call_tool` gate): `true`
+    /// copies `McpConfirmationPolicy::ConfirmMutations` into the
+    /// live MCP state at start / on settings save (`app.rs`), blocking
+    /// delete/trim/split/seek/select calls until confirmation is
+    /// supplied out-of-band; `false` (the default, and the missing-
+    /// field value for older settings JSON -> `#[serde(default)]` on
+    /// `bool`, like `theme_auto`) is `McpConfirmationPolicy::AllowAll`,
+    /// the pre-existing production behavior. Plain `bool`, no
+    /// sanitizing needed.
+    #[serde(default)]
+    pub mcp_require_confirmation: bool,
 }
 
 impl Default for Settings {
@@ -643,6 +658,7 @@ impl Default for Settings {
             render_cache_max_bytes: DEFAULT_RENDER_CACHE_MAX_BYTES,
             render_cache_enabled: true,
             mcp_allowed_roots: Vec::new(),
+            mcp_require_confirmation: false,
         }
     }
 }
@@ -833,7 +849,8 @@ impl Settings {
     /// order; existence is not checked — the T1663 lexical
     /// guard decides at use; see [`sanitize_mcp_allowed_roots`]).
     /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
-    /// `window_maximized`, and `render_cache_enabled` are
+    /// `window_maximized`, `render_cache_enabled`, and
+    /// `mcp_require_confirmation` (T2322) are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
     /// re-sanitized via `OnboardingState::sanitized()` (drop `Done`,
     /// dedupe `completed` keeping first-occurrence order; no other
@@ -1050,6 +1067,14 @@ impl Settings {
     /// required — the T1663 lexical guard decides at use.
     pub fn set_mcp_allowed_roots(&mut self, roots: Vec<String>) {
         self.mcp_allowed_roots = sanitize_mcp_allowed_roots(roots);
+    }
+
+    /// Set whether mutating MCP tools require confirmation
+    /// (T2322; plain `bool`, no sanitizing — the `app.rs`
+    /// integrator copies it into the live MCP state's
+    /// `McpConfirmationPolicy` at start / on settings save).
+    pub fn set_mcp_require_confirmation(&mut self, require_confirmation: bool) {
+        self.mcp_require_confirmation = require_confirmation;
     }
 
     /// Append one MCP allowed root (trimmed) and return whether
@@ -1982,7 +2007,7 @@ pub fn tab_for_group_title(title: &str) -> usize {
         "Audio" | "Voiceover" => 1,
         "Export" => 2,
         "AI" | "Whisper" => 3,
-        "System" | "MCP" | "Render cache" | "Window" => 4,
+        "System" | "MCP" | "Render cache" | "Window" | "Fonts" => 4,
         _ => 0,
     }
 }
@@ -2044,6 +2069,44 @@ pub fn set_settings_current_tab(ctx: &egui::Context, index: usize) {
 /// does not revert, clear, or save any setting.
 pub fn reset_settings_current_tab(ctx: &egui::Context) {
     set_settings_current_tab(ctx, 0);
+}
+
+/// egui temp-data id under which the System tab's "Install font…"
+/// button latches its request (`bool`, T2323, MIGRATION 3.17.5
+/// remainder) — the action channel for a button that needs a file
+/// dialog: [`show_settings_window`] returns only the `changed`
+/// bool, and this window opens no dialogs itself (app-side picker
+/// hosting, mirroring the captions/LUT pattern), so the button
+/// latches here and the app shell consumes it via
+/// [`take_install_font_requested`] in the same frame and runs its
+/// picker. Session-only temp data, like
+/// [`SETTINGS_TAB_TEMP_ID_STR`].
+pub const SETTINGS_INSTALL_FONT_TEMP_ID_STR: &str = "openeditor.settings.install_font_requested";
+
+/// Latch an "Install font…" request (see
+/// [`SETTINGS_INSTALL_FONT_TEMP_ID_STR`]): writes `true` via
+/// `ctx.data_mut(|data| data.insert_temp(.., true))`.
+pub fn request_install_font(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(SETTINGS_INSTALL_FONT_TEMP_ID_STR), true);
+    });
+}
+
+/// Consume a latched "Install font…" request: returns the stored
+/// flag (default `false`) and clears it back to `false`, so one
+/// click yields exactly one `true` for the app shell's picker.
+pub fn take_install_font_requested(ctx: &egui::Context) -> bool {
+    let requested = ctx
+        .data(|data| {
+            data.get_temp::<bool>(egui::Id::new(SETTINGS_INSTALL_FONT_TEMP_ID_STR))
+        })
+        .unwrap_or(false);
+    if requested {
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(SETTINGS_INSTALL_FONT_TEMP_ID_STR), false);
+        });
+    }
+    requested
 }
 
 /// Title of the settings tab at `index` in [`SETTINGS_TABS`]
@@ -2529,6 +2592,21 @@ fn show_settings_window(
                         .collect(),
                 );
             }
+
+            // T2322: plain-bool checkbox like `render_cache_enabled`
+            // above; the clone-compare `changed` below makes the
+            // app.rs wrapper persist it and copy it into the live
+            // MCP state's confirmation policy.
+            ui.checkbox(
+                &mut settings.mcp_require_confirmation,
+                translate("Require confirmation for mutating MCP tools"),
+            );
+            ui.label(
+                egui::RichText::new(translate(
+                    "MCP clients must confirm delete/trim/split/seek/select calls",
+                ))
+                .weak(),
+            );
         }
 
         // Tab 4 System: the Render cache heading block.
@@ -2601,6 +2679,36 @@ fn show_settings_window(
             // is integrator work in app.rs, mirroring the mixer
             // pattern. Until then these are persisted preferences
             // only (see the field docs).
+        }
+
+        // Tab 4 System: the Fonts heading block (T2323, MIGRATION
+        // 3.17.5 remainder). Display + request only: the install
+        // needs a file dialog, and this window opens none (the
+        // app shell hosts pickers — captions/LUT precedent;
+        // `show_settings_window` returns only `changed`, so the
+        // button latches [`request_install_font`] and
+        // `app.rs::settings_window` consumes it the same frame to
+        // run its font picker). Installed fonts land in
+        // `fonts::user_fonts_dir()`; the app's watcher poll picks
+        // folder changes up (including installs made elsewhere)
+        // and reloads the fallback font.
+        if current_tab == 4 {
+            // --- Fonts (T2323) ---
+            ui.separator();
+            ui.label(translate("Fonts"));
+            ui.label(format!(
+                "{}: {}",
+                translate("User fonts folder"),
+                crate::fonts::user_fonts_dir().display()
+            ));
+            if ui.button(translate("Install font…")).clicked() {
+                request_install_font(ctx);
+            }
+            ui.label(
+                egui::RichText::new(translate("Installed fonts are picked up automatically"))
+                    .small()
+                    .weak(),
+            );
         }
 
         // Tab 4 System: the Window heading block.
@@ -2735,6 +2843,8 @@ mod tests {
         assert!(settings.render_cache_enabled);
         // MCP default (T1843): no allowed roots.
         assert!(settings.mcp_allowed_roots.is_empty());
+        // MCP confirmation default (T2322): `false` = AllowAll.
+        assert!(!settings.mcp_require_confirmation);
     }
 
     #[test]
@@ -2766,6 +2876,7 @@ mod tests {
             render_cache_max_bytes: 10 * 1024 * 1024 * 1024,
             render_cache_enabled: false,
             mcp_allowed_roots: vec!["/tmp/mcp-a".to_string(), "/tmp/mcp-b".to_string()],
+            mcp_require_confirmation: true,
             // `onboarding_state` (T908) added after this literal was
             // written: `..Default` keeps it compiling and pins the
             // expected value to the fresh onboarding default.
@@ -2830,6 +2941,10 @@ mod tests {
         assert!(text.contains("\"mcp_allowed_roots\""), "json: {text}");
         assert!(text.contains("\"/tmp/mcp-a\""), "json: {text}");
         assert!(text.contains("\"/tmp/mcp-b\""), "json: {text}");
+        assert!(
+            text.contains("\"mcp_require_confirmation\": true"),
+            "json: {text}"
+        );
 
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded, expected);
@@ -3212,6 +3327,10 @@ mod tests {
         );
         assert!(text.contains("\"render_cache_enabled\": true"), "json: {text}");
         assert!(text.contains("\"mcp_allowed_roots\": []"), "json: {text}");
+        assert!(
+            text.contains("\"mcp_require_confirmation\": false"),
+            "json: {text}"
+        );
         assert!(text.contains("\"theme_auto\": false"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
@@ -3268,6 +3387,8 @@ mod tests {
         assert!(loaded.render_cache_enabled);
         // Pre-T1843 shape: no `mcp_allowed_roots` key at all -> empty.
         assert!(loaded.mcp_allowed_roots.is_empty());
+        // Pre-T2322 shape: no `mcp_require_confirmation` key -> `false`.
+        assert!(!loaded.mcp_require_confirmation);
 
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
@@ -3864,6 +3985,64 @@ mod tests {
     }
 
     #[test]
+    fn mcp_require_confirmation_setter_roundtrip_and_legacy_default_false() {
+        // T2322: default `false` = AllowAll (pre-existing behavior);
+        // the plain-bool setter flips it verbatim and the serde
+        // roundtrip preserves `true`, by raw parse, by lenient
+        // import, and by file load alike.
+        let mut settings = Settings::default();
+        assert!(!settings.mcp_require_confirmation);
+        settings.set_mcp_require_confirmation(true);
+        assert!(settings.mcp_require_confirmation);
+        settings.set_mcp_require_confirmation(false);
+        assert!(!settings.mcp_require_confirmation);
+        settings.set_mcp_require_confirmation(true);
+        assert!(settings.mcp_require_confirmation);
+
+        let text =
+            serde_json::to_string_pretty(&settings).expect("MCP confirmation settings serialize");
+        assert!(
+            text.contains("\"mcp_require_confirmation\": true"),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("MCP confirmation settings JSON parses back");
+        assert_eq!(parsed, settings);
+        let lenient =
+            settings_from_json_lenient(&text).expect("lenient MCP confirmation import parses");
+        assert_eq!(lenient, settings);
+
+        // Legacy JSON without the field (and the empty object) ->
+        // `false`, by raw parse and by file load alike, so old
+        // settings files keep the AllowAll behavior unchanged.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy confirmation-less JSON parses");
+            assert!(!legacy.mcp_require_confirmation, "json: {json}");
+        }
+
+        let dir = temp_dir("mcp-require-confirmation");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false}"#,
+        )
+        .expect("write legacy confirmation-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(!loaded.mcp_require_confirmation);
+
+        std::fs::write(&path, r#"{"mcp_require_confirmation": true}"#)
+            .expect("write confirmation file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(loaded.mcp_require_confirmation);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn voiceover_muted_while_recording_setter() {
         let mut settings = Settings::default();
         assert!(settings.voiceover_muted_while_recording);
@@ -4356,6 +4535,23 @@ mod tests {
             data.insert_temp(egui::Id::new("openeditor.settings.tab"), 999usize);
         });
         assert_eq!(settings_current_tab(&ctx), last);
+    }
+
+    #[test]
+    fn install_font_request_temp_defaults_false_and_takes_once() {
+        // T2323: the System-tab "Install font…" latch defaults
+        // false, one request yields exactly one `true` take, and
+        // the Fonts heading groups under the System tab (4).
+        assert_eq!(
+            SETTINGS_INSTALL_FONT_TEMP_ID_STR,
+            "openeditor.settings.install_font_requested"
+        );
+        let ctx = egui::Context::default();
+        assert!(!take_install_font_requested(&ctx));
+        request_install_font(&ctx);
+        assert!(take_install_font_requested(&ctx));
+        assert!(!take_install_font_requested(&ctx));
+        assert_eq!(tab_for_group_title("Fonts"), 4);
     }
 
     #[test]

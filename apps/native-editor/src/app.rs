@@ -92,6 +92,13 @@
 //!   non-fatal. [`Self::blank`] / headless tests bypass this
 //!   (`font_rx == None`). The synchronous
 //!   [`crate::fonts::try_load_fonts`] API is kept for other callers.
+//!   T2323 (3.17.5 remainder): `poll_font` also polls
+//!   [`crate::fonts::poll_user_fonts_changed`] (throttled) against
+//!   `font_user_snapshot` and respawns the loader on any diff, and
+//!   the Settings System-tab "Install font…" button (latched via
+//!   `settings::request_install_font`, consumed in
+//!   [`Self::settings_window`]) runs the app-side font picker into
+//!   [`Self::install_font_from_path`].
 //! - Unsaved changes (T619): the `dirty` flag is set by timeline /
 //!   inspector edits (move / trim / delete outcomes, inspector sync-back
 //!   changes, add clip, undo / redo) and cleared by a successful save or
@@ -1416,6 +1423,49 @@ pub(crate) fn browse_project_target(picked: Option<PathBuf>) -> BrowseOutcome {
     }
 }
 
+/// Label for the menu-bar project switcher button (T2315,
+/// MIGRATION 2.8/1.5): the trimmed project name, `"{name}*"` while
+/// dirty (the pre-T2315 plain identity label's convention, and
+/// [`window_title`]'s `*` marker without its suffix). `None` or a
+/// blank/whitespace name -> `None` (no switcher affordance, e.g. a
+/// fresh Welcome with no project loaded). Pure.
+pub(crate) fn switcher_label(display_name: Option<&str>, dirty: bool) -> Option<String> {
+    let name = display_name?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(if dirty {
+        format!("{name}*")
+    } else {
+        name.to_string()
+    })
+}
+
+/// Rows offered by the in-editor project switcher (T2315,
+/// MIGRATION 2.8): `ordered` — the welcome display order (pinned
+/// first, see `welcome::WelcomeState::ordered_recents`) — minus
+/// the project currently open, matched by plain `Path` equality
+/// (the welcome module's convention: no canonicalisation or
+/// case-folding), since re-opening the current project from its
+/// own switcher would only reload it. A `None` or empty
+/// `current_path` (a pathless new project) excludes nothing.
+/// Pure.
+pub(crate) fn switcher_rows(
+    ordered: &[welcome::RecentProject],
+    current_path: Option<&std::path::Path>,
+) -> Vec<welcome::RecentProject> {
+    ordered
+        .iter()
+        .filter(|project| match current_path {
+            Some(current) if !current.as_os_str().is_empty() => {
+                project.path.as_path() != current
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
 /// Supported media files directly inside `dir` (T2303, MIGRATION
 /// 1.9): the pure scan behind `import_media_folder`'s folder
 /// picker (`project_io::pick_folder`). Top level only (no
@@ -2511,6 +2561,22 @@ pub struct NativeEditorApp {
     /// keeps it and schedules a repaint. `None` in [`Self::blank`]
     /// (headless tests and the preview spike spawn no loader).
     font_rx: Option<std::sync::mpsc::Receiver<Option<(PathBuf, Vec<u8>)>>>,
+    /// Caller-held store for the user-fonts watcher poll (T2323,
+    /// MIGRATION 3.17.5): the last
+    /// [`crate::fonts::snapshot_user_fonts`] stamp list, diffed by
+    /// [`crate::fonts::poll_user_fonts_changed`] inside
+    /// `poll_font_watch`. Seeded from the real snapshot in
+    /// [`Self::new`] (so pre-existing user fonts are not reported
+    /// "added" on the first poll); empty in [`Self::blank`]
+    /// (disk-free headless construction — the first watch poll
+    /// then reports current user fonts as added, which only
+    /// respawns a loader when none is pending).
+    font_user_snapshot: Vec<crate::fonts::FontFileStamp>,
+    /// Last watcher-poll instant (T2323): `poll_font_watch` runs
+    /// the filesystem snapshot at most once per
+    /// `FONT_WATCH_INTERVAL`, never per frame. `None` in
+    /// [`Self::blank`] (first poll runs immediately).
+    font_watch_last_poll: Option<Instant>,
     /// Media-pool thumbnail pump (T2043): lazily created channel
     /// pair (`ensure_thumb_channel`; both `None` in `blank` until
     /// the first `poll_thumbnails`), ids with a grab worker in
@@ -2918,6 +2984,10 @@ impl NativeEditorApp {
             waveform_rx: None,
             waveform_for: None,
             font_rx: None,
+            // T2323: disk-free seeds (see the field docs); `new`
+            // overwrites the snapshot with the real stamp list.
+            font_user_snapshot: Vec::new(),
+            font_watch_last_poll: None,
             thumb_tx: None,
             thumb_rx: None,
             thumb_inflight: HashSet::new(),
@@ -3052,6 +3122,10 @@ impl NativeEditorApp {
         // from there. A missing font remains non-fatal (built-ins stay
         // in effect, as before). `try_load_fonts` stays public for
         // other callers; this app no longer calls it.
+        // T2323: seed the watcher store before spawning so fonts
+        // already installed are the baseline (not "added" on the
+        // first watch poll); one `read_dir` + stat per user font.
+        app.font_user_snapshot = crate::fonts::snapshot_user_fonts();
         app.font_rx = Some(crate::fonts::spawn_font_loader());
         // T1300 startup: sync the key-presence flags from the OS
         // keychain (presence bool only — the key string is never
@@ -3158,6 +3232,15 @@ impl NativeEditorApp {
                 .iter()
                 .map(|root| PathBuf::from(root.as_str())),
         );
+        // T2322: seed the confirmation policy from Settings
+        // (`false` = AllowAll, the pre-existing behavior); live
+        // edits are copied in by `apply_mcp_confirmation_policy`
+        // on every settings save.
+        initial.set_confirmation_policy(if self.settings.mcp_require_confirmation {
+            mcp_server::McpConfirmationPolicy::ConfirmMutations
+        } else {
+            mcp_server::McpConfirmationPolicy::AllowAll
+        });
         let state = Arc::new(Mutex::new(initial));
         // Loopback bind + endpoint file; failure logs inside and returns
         // None — the editor must run without MCP either way.
@@ -3187,6 +3270,31 @@ impl NativeEditorApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_allowed_roots(roots);
+    }
+
+    /// T2322 settings twin-sync (Settings -> live MCP state):
+    /// copy `settings.mcp_require_confirmation` into the running
+    /// MCP server's confirmation policy (`true` ->
+    /// `McpConfirmationPolicy::ConfirmMutations`, `false` ->
+    /// `McpConfirmationPolicy::AllowAll`), so toggle edits in the
+    /// settings window take effect without restarting the MCP
+    /// server (mirrors `apply_mcp_allowed_roots` in the same
+    /// `settings_window` changed branch). No-op before
+    /// `start_mcp` (`mcp_state: None` under `blank`/tests that
+    /// never started MCP; `start_mcp` seeds the policy itself).
+    fn apply_mcp_confirmation_policy(&mut self) {
+        let Some(state) = self.mcp_state.clone() else {
+            return;
+        };
+        let policy = if self.settings.mcp_require_confirmation {
+            mcp_server::McpConfirmationPolicy::ConfirmMutations
+        } else {
+            mcp_server::McpConfirmationPolicy::AllowAll
+        };
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_confirmation_policy(policy);
     }
 
     fn update_mcp(&mut self) {
@@ -4079,6 +4187,13 @@ impl NativeEditorApp {
                 // verified chords as tooltips (`app_shortcut_for`:
                 // Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo, matching
                 // the Edit item hints).
+                // T2315 (MIGRATION 2.8/1.5): that identity label is
+                // now the in-editor project switcher — a menu
+                // button over the welcome recents (pinned first)
+                // minus the open project, plus a footer item that
+                // switches to the Welcome screen (the switcher
+                // popover/current-project affordance the
+                // welcome-only recents were missing; see below).
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
@@ -4102,15 +4217,62 @@ impl NativeEditorApp {
                         {
                             self.do_undo();
                         }
-                        if let Some(name) = self.project_display_name() {
-                            let name = name.trim();
-                            if !name.is_empty() {
-                                ui.label(if self.dirty {
-                                    format!("{name}*")
+                        // T2315 (MIGRATION 2.8/1.5): the identity
+                        // label is the project switcher. A row
+                        // click opens that project exactly like
+                        // File > Open (`open_project_path`, lock
+                        // handling included; no dirty guard, same
+                        // as File > Open), and the footer item
+                        // switches to Welcome exactly like File >
+                        // New Project. `poll_scan` is drained here
+                        // (editor only — the Welcome render polls
+                        // already) so a scan started at startup
+                        // lands even if Welcome was never shown.
+                        if !self.screen.is_welcome() {
+                            self.welcome.poll_scan();
+                        }
+                        if let Some(label) =
+                            switcher_label(self.project_display_name().as_deref(), self.dirty)
+                        {
+                            let current_path = self.project.as_ref().and_then(|p| {
+                                if p.path.as_os_str().is_empty() {
+                                    None
                                 } else {
-                                    name.to_owned()
-                                });
-                            }
+                                    Some(p.path.clone())
+                                }
+                            });
+                            let rows = switcher_rows(
+                                &self.welcome.ordered_recents(),
+                                current_path.as_deref(),
+                            );
+                            ui.menu_button(label, |ui| {
+                                if rows.is_empty() {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            self.i18n.t("No recent projects", &[]),
+                                        ),
+                                    );
+                                } else {
+                                    for recent in &rows {
+                                        if ui.button(recent.name.clone()).clicked() {
+                                            self.open_project_path(recent.path.clone());
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(self.i18n.t("Switch to Welcome screen…", &[]))
+                                    .clicked()
+                                {
+                                    self.screen = welcome::AppScreen::Welcome;
+                                    self.welcome.refresh();
+                                    self.welcome_recovery_checked_for = None;
+                                    self.status_line =
+                                        "Choose a format or open a recent project."
+                                            .to_string();
+                                }
+                            });
                         }
                     },
                 );
@@ -4131,6 +4293,15 @@ impl NativeEditorApp {
             &mut self.settings_open,
             |key: &str| translator.t(key, &[]),
         );
+        // T2323: the System-tab "Install font…" button latches a
+        // temp-data request inside the settings render (that
+        // window returns only `changed` and opens no dialogs);
+        // consume it here, same frame, and run the app-side
+        // picker (`pick_and_install_font`, captions/LUT hosting
+        // precedent).
+        if settings::take_install_font_requested(ctx) {
+            self.pick_and_install_font();
+        }
         if changed {
             let language = self.settings.language.clone();
             if language != self.i18n.locale() {
@@ -4146,6 +4317,11 @@ impl NativeEditorApp {
             // `mcp_allowed_roots`); takes effect in the running
             // server without a restart.
             self.apply_mcp_allowed_roots();
+            // T2322: same live twin-sync for the MCP confirmation
+            // policy (the settings window may have toggled
+            // `mcp_require_confirmation`); takes effect in the
+            // running server without a restart.
+            self.apply_mcp_confirmation_policy();
         }
     }
 
@@ -6166,10 +6342,12 @@ impl NativeEditorApp {
     /// this window (T2155 pattern, `write_back_speed_if_changed`).
     /// Honest scope: this hosts the constant-rate panel only — ramp
     /// keys (`speed_keyframes`) keep their inspector summary section
-    /// and are not edited here, and the timeline mirror's duration is
-    /// not re-stretched (`timeline_ops::rate_stretch_clip` remains a
-    /// separate seam; the mirror's `speed_rate` is not seeded from the
-    /// model on rebuild today).
+    /// and are not edited here. A rate change re-stretches the
+    /// selected timeline mirror via
+    /// `timeline_ops::rate_stretch_clip` in
+    /// `write_back_speed_if_changed` (T2325; single-clip, no ripple —
+    /// see that helper), and `rebuild_from_project` seeds each
+    /// mirror's `speed_rate` from the model clip's `speed`.
     fn speed_window(&mut self, ctx: &egui::Context) {
         if !self.speed_open {
             return;
@@ -6410,8 +6588,26 @@ impl NativeEditorApp {
     /// `Some(..)` spellings of the panel state, and only then
     /// `mark_dirty` (the T1248 §0.2 autosave-snapshot ordering: the
     /// snapshot must already contain the edit). Only those three
-    /// fields are written — `speed_keyframes` and every other field
-    /// are untouched.
+    /// model fields are written — `speed_keyframes` and every other
+    /// field are untouched.
+    ///
+    /// Mirror re-stretch (T2325, MIGRATION 3.4.10 remainder): when
+    /// the canonical rate actually changed (reverse/pitch-only edits
+    /// never stretch — they do not affect duration), the selected
+    /// mirror clip is re-stretched BEFORE `mark_dirty`, so the
+    /// autosave snapshot `mark_dirty` may refresh (which syncs
+    /// mirror duration into the model via
+    /// `sync_typed_from_mirror`) already carries the new occupancy.
+    /// The old rate is the canonical seeded rate captured above
+    /// (`existing_state.rate`), aligned onto the mirror first so
+    /// `timeline_ops::rate_stretch_clip` — which reads its old rate
+    /// from the mirror's sanitized `speed_rate` — stretches
+    /// old→new even if a mirror drifted. That op is single-clip
+    /// with `start_sec` anchored and no ripple/collision handling
+    /// (its module docs): followers keep their starts and may now
+    /// overlap. The undo mirror is synced after a successful
+    /// stretch, and the transport widens if the stretched end runs
+    /// past it (the pool-add pattern), so the tail stays paintable.
     ///
     /// Identity resolution mirrors the T2098 seed exactly
     /// (`selected_model_clip_id`, then the same track-then-clip `id`
@@ -6441,6 +6637,11 @@ impl NativeEditorApp {
         if panel_state == existing_state {
             return false;
         }
+        // T2325: capture the canonical OLD rate before the model
+        // write; only a real rate change re-stretches the mirror
+        // below (reverse/pitch-only edits leave duration alone).
+        let old_rate = existing_state.rate;
+        let rate_changed = panel_state.rate != existing_state.rate;
         let Some(file) = self.project_file.as_mut() else {
             return false;
         };
@@ -6461,6 +6662,31 @@ impl NativeEditorApp {
         }
         if !written {
             return false;
+        }
+        // T2325: re-stretch the selected mirror (same index
+        // `selected_model_clip_id` resolved) old->new, before
+        // `mark_dirty`. Align the mirror's old rate to the
+        // canonical model rate first — `rate_stretch_clip` reads
+        // the old rate from the mirror — then stretch. Single-clip,
+        // start-anchored, no ripple (see the doc above).
+        if rate_changed {
+            if let Some(idx) = self.selected_clip {
+                if let Some(mirror) = self.timeline_clips.get_mut(idx) {
+                    mirror.speed_rate =
+                        timeline::sanitize_speed_rate(old_rate as f32);
+                }
+                if crate::timeline_ops::rate_stretch_clip(
+                    &mut self.timeline_clips,
+                    idx,
+                    panel_state.rate,
+                ) {
+                    self.sync_undo_clips_from_timeline();
+                    let end = self.timeline_clips[idx].end_sec() as f64;
+                    if end > self.transport.duration_sec {
+                        self.transport.set_duration(end);
+                    }
+                }
+            }
         }
         self.mark_dirty();
         true
@@ -9760,7 +9986,16 @@ impl NativeEditorApp {
                     )
                     .with_keyframes(crate::keyframes::derived_keyframe_secs_from_model(
                         &clip.keyframes,
-                    ));
+                    ))
+                    // T2325 (MIGRATION 3.4.10 remainder): seed the
+                    // mirror rate from the model clip's canonical
+                    // speed (`speed_state_for_model_clip`: `None` ->
+                    // 1.0, clamped) so the badge paints and a later
+                    // panel edit stretches from the right old rate.
+                    // No duration rescale here: the model `duration`
+                    // is already the timeline occupancy the mirror
+                    // duration paints.
+                    .with_speed_rate(speed_state_for_model_clip(clip).rate as f32);
                     // Cached peaks (3B-1 item 6, T1496 pattern):
                     // cache-only lookup at the pool bucket count, no
                     // decode spawn in rebuild (the waveform worker
@@ -10953,41 +11188,180 @@ impl NativeEditorApp {
     /// every frame anyway, but the timer guarantees the welcome
     /// screen wakes to swap fonts as soon as the read lands instead
     /// of sitting on stale frames.
+    ///
+    /// T2323 (MIGRATION 3.17.5 remainder): after the drain above
+    /// (or instead of it when no loader is pending — the steady
+    /// state this poll used to early-return on), `poll_font_watch`
+    /// polls the user-fonts folder (throttled) and respawns the
+    /// loader on any added/removed/changed stamp, so fonts
+    /// installed while the editor runs — by the Settings picker
+    /// or by any other tool — are picked up without a restart.
     fn poll_font(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.font_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Some((path, bytes))) => {
-                if crate::fonts::register_font(ctx, &path, bytes) {
-                    eprintln!(
-                        "openeditor-native: loaded system font {} as CJK fallback",
-                        path.display()
+        if let Some(rx) = self.font_rx.take() {
+            match rx.try_recv() {
+                Ok(Some((path, bytes))) => {
+                    if crate::fonts::register_font(ctx, &path, bytes) {
+                        eprintln!(
+                            "openeditor-native: loaded system font {} as CJK fallback",
+                            path.display()
+                        );
+                        ctx.request_repaint();
+                    } else {
+                        eprintln!(
+                            "openeditor-native: system font {} was empty; using egui built-in fonts",
+                            path.display()
+                        );
+                    }
+                }
+                Ok(None) => {
+                    crate::fonts::record_font_load_failed(
+                        "no readable system CJK font candidate",
                     );
-                    ctx.request_repaint();
-                } else {
                     eprintln!(
-                        "openeditor-native: system font {} was empty; using egui built-in fonts",
-                        path.display()
+                        "openeditor-native: no system CJK font found; using egui built-in fonts"
                     );
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    crate::fonts::record_font_load_failed(
+                        "font loader disconnected before sending",
+                    );
+                    eprintln!(
+                        "openeditor-native: system font loader disconnected; using egui built-in fonts"
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.font_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
             }
-            Ok(None) => {
-                crate::fonts::record_font_load_failed("no readable system CJK font candidate");
-                eprintln!(
-                    "openeditor-native: no system CJK font found; using egui built-in fonts"
-                );
+        }
+        self.poll_font_watch();
+    }
+
+    /// (Re)spawn the async font loader if none is pending
+    /// (T2323): the single reload path shared by the watcher
+    /// poll and the install flow. A still-pending loader is
+    /// left alone — its thread resolves candidates when it
+    /// runs and sends once; replacing `font_rx` would drop the
+    /// pending receiver (that send then fails silently) to
+    /// spawn a duplicate read. The arrival is registered by
+    /// the next `poll_font` drain, exactly like the startup
+    /// load. No `ctx` needed: the read half records nothing.
+    fn request_font_reload(&mut self) {
+        if self.font_rx.is_none() {
+            self.font_rx = Some(crate::fonts::spawn_font_loader());
+        }
+    }
+
+    /// Watcher poll (T2323, MIGRATION 3.17.5): at most once per
+    /// `FONT_WATCH_INTERVAL` (a `read_dir` + one stat per user
+    /// font per poll — never per frame), snapshot-diff the
+    /// per-user fonts folder via
+    /// [`crate::fonts::poll_user_fonts_changed`] against
+    /// `font_user_snapshot`; any non-empty diff respawns the
+    /// loader via [`Self::request_font_reload`] (a pending
+    /// loader is not replaced — see there). The store is
+    /// replaced by the poll itself, so each change triggers
+    /// one reload. Called at the tail of [`Self::poll_font`],
+    /// so it runs on the welcome screen too.
+    fn poll_font_watch(&mut self) {
+        const FONT_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        if let Some(last) = self.font_watch_last_poll {
+            if now.duration_since(last) < FONT_WATCH_INTERVAL {
+                return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                crate::fonts::record_font_load_failed("font loader disconnected before sending");
-                eprintln!(
-                    "openeditor-native: system font loader disconnected; using egui built-in fonts"
-                );
+        }
+        self.font_watch_last_poll = Some(now);
+        let diff = crate::fonts::poll_user_fonts_changed(&mut self.font_user_snapshot);
+        if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty() {
+            self.request_font_reload();
+        }
+    }
+
+    /// Install the font file at `path` into the per-user fonts
+    /// directory and reload (T2323): the production entry
+    /// behind `pick_and_install_font`. Delegates to
+    /// `install_font_with` with the real
+    /// [`crate::fonts::install_font_file`].
+    fn install_font_from_path(&mut self, path: &std::path::Path) -> Result<PathBuf, String> {
+        self.install_font_with(path, &crate::fonts::install_font_file)
+    }
+
+    /// `install_font_from_path` core over an injected installer
+    /// (tests pass `install_font_file_into` with a temp dir so
+    /// they never touch the real user fonts folder).
+    ///
+    /// Order: [`crate::fonts::validate_font_file`] first — the
+    /// library's `install_font_file` performs NO content
+    /// validation (fonts.rs module docs: fake bytes install
+    /// happily), and `register_font` would accept any non-empty
+    /// garbage, so the app refuses a bad sfnt magic here with
+    /// the validator's error verbatim (status_line + Err)
+    /// before anything touches the user folder or the loader.
+    /// The installer then applies its own rules (extension,
+    /// regular file, size cap, never-overwrite collision —
+    /// see `install_font_file_into`); its errors likewise land
+    /// on `status_line` verbatim. On success the watcher store
+    /// is re-synced (`snapshot_user_fonts`) so the next watch
+    /// poll does not re-report this install, the loader is
+    /// respawned (`request_font_reload`), and `status_line`
+    /// names source and destination.
+    fn install_font_with(
+        &mut self,
+        path: &std::path::Path,
+        install: &dyn Fn(&std::path::Path) -> Result<PathBuf, String>,
+    ) -> Result<PathBuf, String> {
+        if let Err(error) = crate::fonts::validate_font_file(path) {
+            self.status_line = error.clone();
+            return Err(error);
+        }
+        match install(path) {
+            Ok(dest) => {
+                self.font_user_snapshot = crate::fonts::snapshot_user_fonts();
+                self.request_font_reload();
+                self.status_line =
+                    format!("Installed font {} to {}", path.display(), dest.display());
+                Ok(dest)
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.font_rx = Some(rx);
-                ctx.request_repaint_after(Duration::from_millis(100));
+            Err(error) => {
+                self.status_line = error.clone();
+                Err(error)
             }
+        }
+    }
+
+    /// Install-font dialog (T2323): the native open picker over
+    /// font files (`.ttf`/`.otf`/`.ttc`, the extensions
+    /// `install_font_file` accepts), seeded from
+    /// `settings.last_open_dir` like the captions import
+    /// picker, mirrored directly (project_io has no font
+    /// picker; the LUT/share rfd pattern). A pick feeds
+    /// `install_font_from_path` (its result — success or the
+    /// verbatim validation/install error — is already on
+    /// `status_line`); a cancel leaves state untouched.
+    /// Android keeps the stub status line (no rfd backend).
+    fn pick_and_install_font(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Install font")
+                .add_filter("Font files", &["ttf", "otf", "ttc"]);
+            if let Some(dir) = self
+                .settings
+                .last_open_dir
+                .as_deref()
+                .map(std::path::Path::new)
+            {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.pick_file() {
+                let _ = self.install_font_from_path(&path);
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.status_line = "File picker not available on Android yet".to_string();
         }
     }
 
@@ -14234,6 +14608,51 @@ mod tests {
     }
 
     #[test]
+    fn switcher_label_trims_and_stars_only_when_dirty() {
+        // T2315 (MIGRATION 2.8/1.5): the T2289 identity label,
+        // extracted — blank/absent names show no switcher, dirty
+        // projects carry the `*` marker.
+        assert_eq!(switcher_label(Some("My Film"), false), Some("My Film".to_string()));
+        assert_eq!(switcher_label(Some("My Film"), true), Some("My Film*".to_string()));
+        assert_eq!(switcher_label(Some("  My Film  "), false), Some("My Film".to_string()));
+        assert_eq!(switcher_label(Some(""), false), None);
+        assert_eq!(switcher_label(Some("   "), true), None);
+        assert_eq!(switcher_label(None, false), None);
+    }
+
+    #[test]
+    fn switcher_rows_exclude_only_the_current_project() {
+        // T2315 (MIGRATION 2.8): pinned-first order is the caller's
+        // (`ordered_recents`); the switcher drops only the open
+        // project (plain path equality), and a pathless current
+        // project excludes nothing.
+        let recent = |name: &str| welcome::RecentProject {
+            name: name.to_string(),
+            path: PathBuf::from(format!("/projects/{name}.oreel")),
+            modified: None,
+        };
+        let ordered = vec![recent("pinned"), recent("current"), recent("older")];
+        let rows = switcher_rows(
+            &ordered,
+            Some(std::path::Path::new("/projects/current.oreel")),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "pinned");
+        assert_eq!(rows[1].name, "older");
+
+        assert_eq!(switcher_rows(&ordered, None).len(), 3);
+        assert_eq!(
+            switcher_rows(&ordered, Some(std::path::Path::new(""))).len(),
+            3
+        );
+        assert_eq!(
+            switcher_rows(&ordered, Some(std::path::Path::new("/elsewhere.oreel"))).len(),
+            3
+        );
+        assert!(switcher_rows(&[], None).is_empty());
+    }
+
+    #[test]
     fn media_files_in_folder_scans_top_level_supported_only() {
         // T2303 (MIGRATION 1.9): the pure scan behind
         // `import_media_folder` — top-level supported media files
@@ -15444,6 +15863,120 @@ mod tests {
     }
 
     #[test]
+    fn speed_rebuild_seeds_mirror_speed_rate_from_model() {
+        // T2325: `rebuild_from_project` seeds each mirror's
+        // `speed_rate` from the model clip's canonical `speed`
+        // (`None` -> 1.0) without rescaling its duration (the model
+        // duration is already the timeline occupancy).
+        let (app, _state_a, _state_b) = app_with_speed_model_clips();
+        assert_eq!(app.timeline_clips[0].speed_rate, 2.0, "clip A speed 2.0 seeded");
+        assert_eq!(app.timeline_clips[1].speed_rate, 0.5, "clip B speed 0.5 seeded");
+        assert_eq!(app.timeline_clips[2].speed_rate, 1.0, "clip C None seeds 1.0");
+        for clip in &app.timeline_clips {
+            assert_eq!(clip.duration_sec, 3.0, "seeding must not rescale duration");
+        }
+        assert!(!app.dirty, "rebuild seeding alone must not dirty");
+    }
+
+    #[test]
+    fn speed_write_back_rate_change_restretches_selected_mirror() {
+        // T2325: a rate edit persists to the model AND re-stretches
+        // the selected mirror per `rate_stretch_clip` semantics
+        // (duration * old_rate / new_rate, start anchored): clip A
+        // 3s at 2.0x (6s of source) slowed to 1.0x occupies 6s.
+        // Followers keep their starts (single-clip, no ripple),
+        // the undo mirror syncs, and a second run is a no-op.
+        let (mut app, _state_a, _state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0);
+        assert_eq!(app.timeline_clips[0].speed_rate, 2.0);
+
+        app.speed_state.set_rate(1.0);
+        assert!(app.write_back_speed_if_changed());
+        assert!(app.dirty, "write-back must dirty");
+
+        let mirror = &app.timeline_clips[0];
+        assert_eq!(mirror.duration_sec, 6.0, "3.0 * 2.0 / 1.0 stretched");
+        assert_eq!(mirror.speed_rate, 1.0);
+        assert_eq!(mirror.start_sec, 0.0, "start is the anchor");
+        assert_eq!(
+            app.timeline_clips[1].start_sec, 3.0,
+            "follower start untouched (no ripple in rate_stretch_clip)"
+        );
+        assert_eq!(app.timeline_clips[1].duration_sec, 3.0);
+        assert_eq!(app.timeline_clips[1].speed_rate, 0.5);
+        assert_eq!(
+            app.undo_clips.borrow()[0].duration_sec, 6.0,
+            "undo mirror synced after the stretch"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(clip_a.speed, Some(1.0), "model speed persisted");
+
+        // Idempotent: canonical equality -> no re-stretch.
+        assert!(!app.write_back_speed_if_changed());
+        assert_eq!(app.timeline_clips[0].duration_sec, 6.0);
+    }
+
+    #[test]
+    fn speed_write_back_reverse_pitch_only_does_not_stretch() {
+        // T2325 guard: reverse/pitch edits persist to the model but
+        // never re-stretch the mirror (duration is rate-only math).
+        let (mut app, _state_a, _state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        // Clip A seeds (2.0, reversed=true, pitch=false); flip only
+        // the two toggles, keep the rate.
+        app.speed_state.reverse = false;
+        app.speed_state.pitch_correction = true;
+        assert!(app.write_back_speed_if_changed());
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0, "no stretch");
+        assert_eq!(app.timeline_clips[0].speed_rate, 2.0, "rate untouched");
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(clip_a.speed, Some(2.0));
+        assert_eq!(clip_a.reversed, Some(false));
+        assert_eq!(clip_a.pitch_correction, Some(true));
+    }
+
+    #[test]
+    fn speed_write_back_slow_down_past_end_widens_transport() {
+        // T2325: slowing the last clip past the timeline end widens
+        // the transport (pool-add pattern) so the stretched tail
+        // stays paintable. Clip C: 3s at canonical 1.0x (None)
+        // starting at 6s; at 0.5x it occupies 6s -> ends at 12s.
+        let (mut app, _state_a, _state_b) = app_with_speed_model_clips();
+        app.selected_clip = Some(2);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.transport.duration_sec, 9.0, "rebuild max end");
+
+        app.speed_state.set_rate(0.5);
+        assert!(app.write_back_speed_if_changed());
+        assert_eq!(app.timeline_clips[2].duration_sec, 6.0, "3.0 * 1.0 / 0.5");
+        assert_eq!(app.timeline_clips[2].start_sec, 6.0, "start anchored");
+        assert_eq!(app.timeline_clips[2].speed_rate, 0.5);
+        assert_eq!(app.transport.duration_sec, 12.0, "widened to stretched end");
+    }
+
+    #[test]
     fn blank_export_fields_start_idle() {
         let app = NativeEditorApp::blank(settings::Settings::default());
         assert!(!app.export_open);
@@ -16034,6 +16567,72 @@ mod tests {
         assert!(guard
             .guard_path(std::path::Path::new("/tmp/bar/clip.mp4"))
             .is_err());
+    }
+
+    #[test]
+    fn mcp_require_confirmation_copy_into_live_state_and_live_update() {
+        // T2322: `apply_mcp_confirmation_policy` (the settings-save
+        // copy `start_mcp` also seeds from) pushes
+        // `settings.mcp_require_confirmation` into the live MCP
+        // state's confirmation policy under its lock. Settings
+        // default is `false` = AllowAll (pinned first); a later
+        // settings toggle re-copied replaces the policy in the
+        // running server, no restart.
+        let settings = settings::Settings::default();
+        assert!(
+            !settings.mcp_require_confirmation,
+            "settings default: AllowAll (no confirmation required)"
+        );
+        let mut app = NativeEditorApp::blank(settings);
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        assert_eq!(
+            state.lock().expect("mcp state lock").confirmation_policy,
+            mcp_server::McpConfirmationPolicy::AllowAll
+        );
+        app.mcp_state = Some(state.clone());
+
+        app.apply_mcp_confirmation_policy();
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert_eq!(
+                guard.confirmation_policy,
+                mcp_server::McpConfirmationPolicy::AllowAll
+            );
+        }
+
+        // Live update: toggle the setting on, re-copy (the
+        // `settings_window` changed-branch call site), and the
+        // running state follows immediately.
+        app.settings.set_mcp_require_confirmation(true);
+        app.apply_mcp_confirmation_policy();
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert_eq!(
+                guard.confirmation_policy,
+                mcp_server::McpConfirmationPolicy::ConfirmMutations
+            );
+            assert!(mcp_server::mcp_tool_requires_confirmation(
+                guard.confirmation_policy,
+                "delete_clip"
+            ));
+            assert!(!mcp_server::mcp_tool_requires_confirmation(
+                guard.confirmation_policy,
+                "list_clips"
+            ));
+        }
+
+        // Toggling back off restores AllowAll in the live state.
+        app.settings.set_mcp_require_confirmation(false);
+        app.apply_mcp_confirmation_policy();
+        let guard = state.lock().expect("mcp state lock");
+        assert_eq!(
+            guard.confirmation_policy,
+            mcp_server::McpConfirmationPolicy::AllowAll
+        );
+        assert!(!mcp_server::mcp_tool_requires_confirmation(
+            guard.confirmation_policy,
+            "delete_clip"
+        ));
     }
 
     #[test]
@@ -18048,6 +18647,114 @@ mod tests {
         app.poll_font(&ctx);
         assert!(app.font_rx.is_none());
         assert_recorded_failure();
+    }
+
+    #[test]
+    fn poll_font_watch_unchanged_no_reload_changed_respawns_loader() {
+        // T2323: seed the store from the real snapshot (the `new`
+        // startup path), so an unchanged folder polls empty and
+        // spawns nothing; a fake stamp that is no longer on disk
+        // polls as `removed` and respawns the loader. The fake
+        // stamp makes the changed case deterministic whatever the
+        // host's real user-fonts folder holds.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.font_rx.is_none());
+        app.font_user_snapshot = crate::fonts::snapshot_user_fonts();
+        app.poll_font_watch();
+        assert!(app.font_rx.is_none(), "unchanged snapshot must not reload");
+        assert!(app.font_watch_last_poll.is_some());
+
+        app.font_user_snapshot
+            .push(crate::fonts::FontFileStamp {
+                path: PathBuf::from("no-such-t2323-user-font.ttf"),
+                len_bytes: 1,
+                modified_secs: 1,
+                modified_nanos: 0,
+            });
+        // Throttled: an immediate second poll takes no snapshot,
+        // so the fake stamp survives and no loader spawns yet.
+        app.poll_font_watch();
+        assert!(app.font_rx.is_none(), "throttled poll must not snapshot");
+        // Force the interval past (same-module field access) and
+        // poll again: `removed` diff respawns the loader.
+        app.font_watch_last_poll = None;
+        app.poll_font_watch();
+        assert!(app.font_rx.is_some(), "changed snapshot must respawn loader");
+    }
+
+    #[test]
+    fn install_font_from_path_rejects_garbage_verbatim_without_reload() {
+        // T2323: the library `install_font_file` does no content
+        // validation, so the app flow's `validate_font_file`
+        // pre-check is what refuses garbage bytes — with the
+        // validator's error verbatim on `status_line` + Err,
+        // before the real user fonts dir or the loader is touched.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!("BadT2323-{nanos}.ttf");
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, b"NOTAFONT-garbage-bytes").expect("garbage fixture");
+        let expected =
+            crate::fonts::validate_font_file(&path).expect_err("garbage magic rejected");
+
+        assert_eq!(app.install_font_from_path(&path).unwrap_err(), expected);
+        assert_eq!(app.status_line, expected);
+        assert!(app.font_rx.is_none(), "rejection must not request a reload");
+        assert!(
+            !crate::fonts::user_fonts_dir().join(&name).is_file(),
+            "rejection must not install into the real user fonts dir"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn install_font_with_valid_magic_installs_to_injected_dir_and_requests_reload() {
+        // T2323 success path, over the injected installer
+        // (`install_font_file_into` into a temp dir — fixture
+        // bytes mirror fonts.rs's own install tests, here with a
+        // real sfnt magic so the app validator accepts): copies
+        // into the injected dir, reports on `status_line`, and
+        // respawns the loader. The production
+        // `install_font_from_path` only swaps this installer for
+        // `fonts::install_font_file`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "openreel-t2323-font-install-{}-{nanos}",
+            std::process::id()
+        ));
+        let src_dir = root.join("src");
+        let dest_dir = root.join("userfonts");
+        std::fs::create_dir_all(&src_dir).expect("temp src dir");
+        let source = src_dir.join("GoodT2323.ttf");
+        let fixture: [u8; 8] = [0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0];
+        std::fs::write(&source, fixture).expect("font fixture");
+        let dest_dir_for_install = dest_dir.clone();
+
+        let dest = app
+            .install_font_with(&source, &move |path: &std::path::Path| {
+                crate::fonts::install_font_file_into(path, &dest_dir_for_install)
+            })
+            .expect("valid-magic font installs");
+
+        assert_eq!(dest, dest_dir.join("GoodT2323.ttf"));
+        assert_eq!(std::fs::read(&dest).expect("installed bytes"), fixture);
+        assert_eq!(
+            app.status_line,
+            format!(
+                "Installed font {} to {}",
+                source.display(),
+                dest.display()
+            )
+        );
+        assert!(app.font_rx.is_some(), "install must request a font reload");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
