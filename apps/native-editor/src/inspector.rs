@@ -49,15 +49,50 @@
 //! row + curve preview over a `crate::speed::SpeedState` — ramp
 //! *editing* stays in the speed panel; this section only previews a
 //! ramp and applies base-speed presets. Mounted in
-//! [`render_inspector`] after Timing for Video/Audio clips (T2285):
-//! the view carries a seeded `speed_rate` +
-//! `speed_keyframes` snapshot, preset clicks edit the view rate
-//! only, and [`ClipPropsView::apply_to_model_clip`] deliberately
-//! has no speed write-back (seam — persistence is the app Speed
-//! window's, T2244). [`align_position`] /
+//! [`render_inspector`] after Timing for Video/Audio clips (T2285).
+//! The base rate is model-backed (T2335, closing the T2285 seam):
+//! the view carries a seeded `speed_rate`, preset clicks edit it,
+//! and [`ClipPropsView::apply_to_model_clip`] writes
+//! `clip.speed = Some(rate)` on a sanitized diff (see
+//! [`clip_speed_rate_from_model`]), so an inspector preset persists
+//! through the app's `has_unsynced_changes` gate exactly like a
+//! pan/volume edit (T2233 pattern) — the app Speed window (T2244)
+//! writes the same model field, and both sides canonical-compare
+//! against the same seeded-rate derivation, so neither write-back
+//! churns a representation-only difference. Ramp keys stay
+//! preview-only: the section never edits them and
+//! `apply_to_model_clip` preserves `clip.speed_keyframes`
+//! untouched. [`align_position`] /
 //! [`render_alignment_row`] plus [`AlignOp`] move a clip's canvas
 //! position to the conventional `0.0` / `0.5` / `1.0` stops (distinct
 //! from the text `align` string).
+//!
+//! Transition section (T2331, migration 3.6.4):
+//! [`render_transition_snapshot_section`] mounts the lib inspector
+//! section (`crate::transitions::render_transition_section`, T1835)
+//! in [`render_inspector`] after Speed for Video/Audio clips. The
+//! lib section edits a `TransitionsState` (a per-track cuts map),
+//! not a per-clip view, so the wrapper seeds a transient state from
+//! the view's [`ClipPropsView::transition`] /
+//! [`ClipPropsView::transition_cut_index`] snapshot, renders, and
+//! copies the selected cut back — the T2285 Speed pattern.
+//! `model::Clip` has no transition fields (they live on
+//! `model::Track::transitions`) and `from_model_clip_with_context`
+//! receives no track context, so `from_model_clip*` cannot seed the
+//! snapshot (both fields start `None`); callers holding the owning
+//! track seed them (see the field docs).
+//! [`ClipPropsView::apply_to_model_clip`] deliberately has no
+//! transition write-back (it takes a `&mut model::Clip`, which has
+//! nowhere to store a transition) — edits here are view-only and
+//! excluded from both `changed_fields` lists, and persisting a cut
+//! remains the Transitions window's job
+//! (`crate::transitions::apply_transition_cuts_to_track` at the app
+//! boundary, T2303). No preset row is rendered: the lib preset fns
+//! (`crate::transitions::apply_preset_to_state`) operate on a
+//! caller-supplied preset list (per-user config via
+//! `crate::transitions::load_presets`), and there is no built-in
+//! preset list to mirror `crate::speed::SPEED_PRESETS` — the
+//! inspector invents none and does no file IO in render.
 //!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
@@ -287,6 +322,14 @@ pub const ALIGN_POSITION_MAX: f32 = 1.0;
 /// (`crate::speed::render_speed_panel`).
 pub const SPEED_RAMP_SUMMARY_NOTE: &str =
     "Ramp preview only — edit speed ramps in the Speed panel; presets set the base speed";
+/// Honest scope note shown in the Transition section (T2331):
+/// transitions are stored on the track (`model::Track::transitions`),
+/// not on the clip, so this section's edits are view state only —
+/// persisting a cut is the Transitions window's job (its track
+/// upsert at the app boundary, T2303; see
+/// [`ClipPropsView::transition`]).
+pub const TRANSITION_VIEW_ONLY_NOTE: &str =
+    "View-only — transitions live on the track; edit them in the Transitions window";
 /// Media-id prefix marking a nest (compound) clip in the TS model: a
 /// clip whose `media_id` is `compound:<sequenceId>` nests that
 /// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
@@ -535,6 +578,31 @@ pub fn set_clip_pan(clip: &mut model::Clip, pan: f32) {
         metadata: None,
         extra: std::collections::BTreeMap::new(),
     });
+}
+
+/// Read a clip's base playback rate from `model::Clip::speed` (T2335).
+///
+/// Canonical model-side read for the inspector's model-backed
+/// [`ClipPropsView::speed_rate`], mirroring the pan canonical read
+/// ([`clip_pan_from_model`], T2233) and the app Speed window's seed
+/// derivation (`speed_state_for_model_clip` in `app.rs`, T2244): the
+/// stored rate with the `None` spelling read as
+/// [`crate::speed::DEFAULT_RATE`], clamped via
+/// [`crate::speed::clamp_rate`] (non-finite -> default, finite ->
+/// `0.1..=4.0`) — exactly what `SpeedState::new` does with the same
+/// stored value. Because both sides of every speed comparison pass
+/// through this derivation (the view side via `clamp_rate` in
+/// [`sanitize`](ClipPropsView::sanitize) / the compare sites), a
+/// representation-only difference — a `None` model speed vs a seeded
+/// `1.0` view rate, or an out-of-range stored rate vs its clamped
+/// seed — compares clean and never churns a write:
+/// [`ClipPropsView::apply_to_model_clip`] writes `Some(rate)` only
+/// on a sanitized diff, and [`changed_fields`] reports
+/// `"speed_rate"` only then. Ramp keys are not read here (they are
+/// preview-only in this panel — see
+/// [`ClipPropsView::speed_keyframes`]).
+pub fn clip_speed_rate_from_model(clip: &model::Clip) -> f64 {
+    crate::speed::clamp_rate(clip.speed.unwrap_or(crate::speed::DEFAULT_RATE))
 }
 
 /// Clamp stabilization smoothness into `0..=1`.
@@ -1394,17 +1462,25 @@ pub struct ClipPropsView {
     /// [`sanitize`](Self::sanitize) (non-finite -> `1.0`); only shown
     /// for Video/Audio clips (see [`render_inspector`]).
     ///
-    /// Seeded from `model::Clip::speed` by `from_model_clip*`
-    /// (`None` -> [`crate::speed::DEFAULT_RATE`], mirroring the app
-    /// Speed window's `speed_state_for_model_clip`, T2244). View-only
-    /// seam (T2285):
-    /// [`apply_to_model_clip`](Self::apply_to_model_clip) deliberately
-    /// does not write it back to `clip.speed` — the inspector preset
-    /// row edits this field only (via a transient
-    /// [`crate::speed::SpeedState`] copied back after the section
-    /// renders), while persistence is owned by the app Speed window.
-    /// Rebuilding the view therefore reseeds it from the model, and
-    /// it is never reported by either `changed_fields` list.
+    /// Seeded from `model::Clip::speed` by `from_model_clip*` via
+    /// [`clip_speed_rate_from_model`] (`None` ->
+    /// [`crate::speed::DEFAULT_RATE`], mirroring the app Speed
+    /// window's `speed_state_for_model_clip`, T2244).
+    ///
+    /// Model-backed (T2335, closing the T2285 view-only seam):
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) writes
+    /// `clip.speed = Some(rate)` when the sanitized rate differs
+    /// from [`clip_speed_rate_from_model`] (and leaves the stored
+    /// spelling untouched when they compare equal), and both
+    /// `changed_fields` lists report `"speed_rate"` on a diff (the
+    /// entry is named for this view field, like `start_sec` /
+    /// `scale_x_percent`, not for the model field `speed`), so a
+    /// preset-only edit dirties the view ([`has_unsynced_changes`])
+    /// until applied. The inspector preset row edits this field
+    /// (via a transient [`crate::speed::SpeedState`] copied back
+    /// after the section renders); the app Speed window writes the
+    /// same model field with the same canonical compare, so the
+    /// two surfaces agree on what "unchanged" means.
     pub speed_rate: f64,
     /// Sanitized speed-ramp keyframe snapshot for the Speed
     /// section's curve preview, seeded from
@@ -1415,9 +1491,67 @@ pub struct ClipPropsView {
     /// the section renders a preview of these keys and offers no
     /// ramp editing, and [`apply_to_model_clip`](Self::apply_to_model_clip)
     /// never writes them back (the model's ramp is preserved
-    /// untouched; see [`speed_rate`](Self::speed_rate) for the seam).
+    /// untouched), nor is this snapshot reported by either
+    /// `changed_fields` list — unlike [`speed_rate`](Self::speed_rate),
+    /// which is model-backed since T2335. Ramp editing/writing is
+    /// the speed panel's ([`apply_speed_keyframes_to_model`]).
     /// Sanitized by [`sanitize`](Self::sanitize).
     pub speed_keyframes: Vec<crate::speed::SpeedKey>,
+    /// Cut-transition snapshot for the Transition section (T2331):
+    /// the transition governing this clip's seeded cut, as a
+    /// [`crate::transitions::CutTransition`] (kind + duration);
+    /// `None` when no snapshot was seeded (the lib section then
+    /// shows its weak `"No transition selected"` label). Only shown
+    /// for Video/Audio clips (see [`render_inspector`]).
+    ///
+    /// Cannot be seeded by `from_model_clip*`: `model::Clip` has no
+    /// transition fields — transitions live on
+    /// `model::Track::transitions` (`model::Transition`, matched by
+    /// clip ids) — and `from_model_clip_with_context` receives only
+    /// the clip, kind, and name, with no track or transitions list
+    /// to read. It therefore starts `None` there and in
+    /// [`ClipPropsView::new`]; callers holding the owning track seed
+    /// it via `crate::transitions::transition_for_clip` (for the
+    /// relevant [`crate::transitions::TransitionEdge`]) or from
+    /// `crate::transitions::transition_cuts_from_track`, together
+    /// with [`transition_cut_index`](Self::transition_cut_index).
+    /// Sanitized per-kind by [`sanitize`](Self::sanitize) via
+    /// `CutTransition::sanitize_per_kind`.
+    ///
+    /// View-only seam (T2331, like `speed_keyframes`/`font_family` —
+    /// unlike `speed_rate`, which is model-backed since T2335): the
+    /// Transition section edits this field only (via a transient
+    /// `TransitionsState` copied back after the section renders —
+    /// see [`render_transition_snapshot_section`]), and
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// deliberately does not write it back: it takes a
+    /// `&mut model::Clip`, which has no transition storage, while a
+    /// real write-back must upsert a `model::Transition` on the
+    /// owning track (`crate::transitions::apply_transition_cuts_to_track`,
+    /// app boundary, T2303). Rebuilding the view therefore reseeds
+    /// it to `None`, and it is never reported by either
+    /// `changed_fields` list.
+    pub transition: Option<crate::transitions::CutTransition>,
+    /// Cut index of [`transition`](Self::transition) on its owning
+    /// track (cut `i` sits between clips `i` and `i + 1`), or `None`
+    /// when unknown/unseeded; shown by the lib section as
+    /// `"Cut {i + 1}"`. Seeded only by callers holding the owning
+    /// track (e.g. from
+    /// `crate::transitions::transition_cuts_from_track`) alongside
+    /// [`transition`](Self::transition) — `from_model_clip*` has no
+    /// track context to derive it from (see that field), so it
+    /// starts `None` there and in [`ClipPropsView::new`]. When
+    /// `None`, the section's transient state selects cut `0`, so a
+    /// duration drag on an unseeded view records a view-only draft
+    /// at cut `0` (see [`TRANSITION_VIEW_ONLY_NOTE`]); that
+    /// copy-back is the only way this field becomes `Some` inside
+    /// the inspector. Like [`transition`](Self::transition), it is
+    /// view-only: never written back by
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip) and never
+    /// reported by either `changed_fields` list. No sanitize clamp
+    /// applies (any `usize` is a valid label index; the lib section
+    /// saturating-adds it).
+    pub transition_cut_index: Option<usize>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -1549,6 +1683,8 @@ impl ClipPropsView {
             muted: false,
             speed_rate: crate::speed::DEFAULT_RATE,
             speed_keyframes: Vec::new(),
+            transition: None,
+            transition_cut_index: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1591,6 +1727,13 @@ impl ClipPropsView {
         self.pan = clamp_pan(self.pan);
         self.speed_rate = crate::speed::clamp_rate(self.speed_rate);
         self.speed_keyframes = crate::speed::sanitize_speed_keys(&self.speed_keyframes);
+        // Transition snapshot (T2331): per-kind duration clamp
+        // (nested inside the global panel range, like the lib
+        // section's drag bound). `transition_cut_index` needs no
+        // clamp (see its field docs).
+        if let Some(cut) = self.transition.as_mut() {
+            cut.sanitize_per_kind();
+        }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
         // Font family (T2304): trimmed, blank -> model default. The
@@ -1832,6 +1975,11 @@ impl ClipPropsView {
     /// -> `StabilizationState::default`) and written back by
     /// [`apply_to_model_clip`](Self::apply_to_model_clip) via
     /// [`stabilization_to_model`] (T2057; see [`StabilizationState`]).
+    /// `speed_rate` is seeded from `clip.speed` via
+    /// [`clip_speed_rate_from_model`] (`None` -> `1.0×`) and written
+    /// back by [`apply_to_model_clip`](Self::apply_to_model_clip) on
+    /// a sanitized diff (T2335; see [`speed_rate`](Self::speed_rate));
+    /// `speed_keyframes` are seeded as a preview snapshot only.
     /// The T1728 display snapshots
     /// are read here, though: [`group_id`](Self::group_id) from
     /// `clip.group_id` (see [`linked_group_id`]) and
@@ -1840,7 +1988,12 @@ impl ClipPropsView {
     /// [`nested_sequence_info`]. [`audio_fx`](Self::audio_fx) likewise
     /// starts from the empty default: `model::Clip` has no rack field
     /// to read (the rack lives on the track / timeline master — see
-    /// the field docs). Bounded fields are clamped by
+    /// the field docs). The Transition snapshot
+    /// ([`transition`](Self::transition) /
+    /// [`transition_cut_index`](Self::transition_cut_index), T2331)
+    /// likewise starts unseeded: `model::Clip` has no transition
+    /// fields and this context carries no track to read them from
+    /// (see those fields). Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -1914,14 +2067,23 @@ impl ClipPropsView {
             // on write-back, never guessed at.
             pan: clip_pan_from_model(clip),
             muted: false,
-            // Speed snapshot (T2285): base rate from `clip.speed`
-            // (`None` -> neutral `1.0×`, as in the app Speed window's
-            // seeding; `sanitize` below clamps it into `0.1..=4.0`)
-            // and the ramp keys sanitized onto `SpeedKey`s. Both are
-            // view-only here — `apply_to_model_clip` writes neither
-            // back (see `speed_rate`).
-            speed_rate: clip.speed.unwrap_or(crate::speed::DEFAULT_RATE),
+            // Speed snapshot (T2285 seed, T2335 write-back): base
+            // rate from `clip.speed` via the canonical read
+            // (`None` -> neutral `1.0×`, clamped `0.1..=4.0`, as in
+            // the app Speed window's seeding) and the ramp keys
+            // sanitized onto `SpeedKey`s. The rate is model-backed
+            // (`apply_to_model_clip` writes it on a sanitized diff
+            // — see `speed_rate`); the keys stay preview-only and
+            // are never written back.
+            speed_rate: clip_speed_rate_from_model(clip),
             speed_keyframes: speed_keyframes_from_model(clip),
+            // `model::Clip` has no transition fields and this
+            // context carries no track/transitions list, so the
+            // Transition snapshot starts unseeded (`None`/`None`) —
+            // callers holding the owning track seed both fields
+            // (see `transition`).
+            transition: None,
+            transition_cut_index: None,
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2041,14 +2203,33 @@ impl ClipPropsView {
     /// timeline master — so persistence goes through
     /// `crate::audio_rack::AudioRackPanelState::apply_to_model` at the
     /// app boundary, not through this adapter.
-    /// [`speed_rate`](Self::speed_rate) / [`speed_keyframes`](Self::speed_keyframes)
-    /// are likewise not written (T2285 seam): the Speed section is a
-    /// seeded preview whose preset row edits the view rate only, so
-    /// `clip.speed` / `clip.speed_keyframes` are preserved untouched
-    /// here — persistence is the app Speed window's write-back
-    /// (T2244); wiring it into this adapter is a follow-up. All other
-    /// model fields (identity, in/out points, anchor, other effects,
-    /// ...) are left untouched.
+    /// [`speed_rate`](Self::speed_rate) is written here (T2335,
+    /// closing the T2285 seam; T2233 pan pattern): when the
+    /// `clamp_rate`-sanitized view rate differs from the canonical
+    /// model read ([`clip_speed_rate_from_model`] — the same
+    /// derivation the app Speed window seeds from, T2244),
+    /// `clip.speed = Some(rate)`; on a sanitized-equal compare the
+    /// stored spelling is left untouched, so a seeded `1.0` never
+    /// materializes a `Some(1.0)` over a model `None` (and an
+    /// out-of-range stored rate is not churned to its clamped
+    /// spelling) just because another field was applied. Both
+    /// `changed_fields` lists report `"speed_rate"` on the same
+    /// diff, so a preset-only edit passes the app write-back gate
+    /// (`has_unsynced_changes`). [`speed_keyframes`](Self::speed_keyframes),
+    /// by contrast, are still never written: the Speed section
+    /// previews the ramp and offers no key editing, so
+    /// `clip.speed_keyframes` is preserved untouched here (ramp
+    /// writing is [`apply_speed_keyframes_to_model`]'s, via the
+    /// speed panel). [`transition`](Self::transition) /
+    /// [`transition_cut_index`](Self::transition_cut_index) are
+    /// likewise not written (T2331 seam): a `model::Clip` has no
+    /// transition storage and this adapter takes no track, so a cut
+    /// can only be persisted by upserting a `model::Transition` on
+    /// the owning track at the app boundary
+    /// (`crate::transitions::apply_transition_cuts_to_track`, T2303);
+    /// the model's track transitions are untouched here. All other
+    /// model fields (identity, in/out points, anchor, other
+    /// effects, ...) are left untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
     /// moves this clip's end (`start_time + duration`) but never
@@ -2085,6 +2266,17 @@ impl ClipPropsView {
         // in the target list — including a reset to center, which
         // keeps the effect at `value: 0` (web upsert semantics).
         set_clip_pan(clip, self.pan);
+        // Speed write-back (T2335, T2233 pan pattern): write
+        // `Some(rate)` only on a sanitized diff against the
+        // canonical model read, so an untouched/neutral rate
+        // (`None` model vs seeded `1.0` view, or an out-of-range
+        // stored rate vs its clamped seed) is never churned by an
+        // unrelated apply. `speed_keyframes` are deliberately not
+        // written (preview-only — see the doc comment).
+        let speed_rate = crate::speed::clamp_rate(self.speed_rate);
+        if speed_rate != clip_speed_rate_from_model(clip) {
+            clip.speed = Some(speed_rate);
+        }
         // Timing: plain trim of this clip only — neighbouring clips
         // (and this clip's in/out points) are never moved here.
         clip.start_time = clamp_start_sec(self.start_sec);
@@ -2108,10 +2300,12 @@ impl ClipPropsView {
         // written: `model::Clip` has no such routing flag — only the
         // start/duration pair it produced, written above.
         clip.transform.rotation = clamp_rotation_degrees(self.rotation_degrees) as f64;
-        // `speed_rate`/`speed_keyframes` are deliberately not written
-        // (T2285 seam, see the doc comment): the inspector Speed
-        // section is a view-only preview/preset row, and the model
-        // clip's speed fields are preserved untouched here.
+        // `speed_keyframes` are deliberately not written (preview
+        // only, see the doc comment); the base `speed` was written
+        // above on a sanitized diff (T2335).
+        // `transition`/`transition_cut_index` are likewise
+        // deliberately not written (T2331 seam, see the doc
+        // comment): a model clip has no transition storage.
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -2169,18 +2363,25 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// Scope is exactly the fields [`ClipPropsView::apply_to_model_clip`]
 /// writes, in this deterministic order: `start_sec`, `duration_sec`,
 /// `position_x`, `position_y`, `scale_x_percent`, `scale_y_percent`,
-/// `rotation_degrees`, `opacity`, `volume`, `pan`,
-/// `stabilization_enabled`, `stabilization_smoothness`. View-only
-/// fields have no model value to compare against and are never
-/// reported: `name` / `kind` (media/track context), the legacy
+/// `rotation_degrees`, `opacity`, `volume`, `pan`, `speed_rate`
+/// (T2335), `stabilization_enabled`, `stabilization_smoothness`.
+/// View-only fields have no model value to compare against and are
+/// never reported: `name` / `kind` (media/track context), the legacy
 /// `scale_percent` mirror (ignored on write-back, derived from
 /// `scale_x_percent` by [`ClipPropsView::sanitize`]),
 /// `lock_aspect` / `lock_ratio`, `preserve_end` (the Timing Start-row
 /// routing flag; only the start/duration pair it produces is
-/// model-backed), `muted`, `speed_rate` / `speed_keyframes` (the
-/// Speed section's seeded view-only snapshot, T2285 — not written
-/// back by [`ClipPropsView::apply_to_model_clip`], so they have no
-/// model-backed entry here), and `text_content` / `font_size` /
+/// model-backed), `muted`, `speed_keyframes` (the Speed section's
+/// preview-only ramp snapshot, T2285 — never edited by the section
+/// and not written back by [`ClipPropsView::apply_to_model_clip`],
+/// so it has no model-backed entry here; the base rate
+/// `speed_rate` *is* model-backed since T2335, see below),
+/// `transition` / `transition_cut_index` (the Transition section's
+/// caller-seeded view-only snapshot, T2331 — not written back by
+/// [`ClipPropsView::apply_to_model_clip`], and `model::Clip` has no
+/// transition field to compare against, so neither has a
+/// model-backed entry here), and
+/// `text_content` / `font_size` /
 /// `font_family` / `align` / `show_background` / `background_color`
 /// (plus the `font_entries` picker cache, which is not clip state).
 ///
@@ -2206,6 +2407,17 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// ([`has_unsynced_changes`] is `true`) until `apply_to_model_clip`
 /// upserts the `"pan"` effect, and a freshly seeded view reports no
 /// `pan` entry (absent/disabled effect == center).
+///
+/// Speed (T2335): `speed_rate` compares the `clamp_rate`-sanitized
+/// view rate against [`clip_speed_rate_from_model`] (the same
+/// canonical derivation `from_model_clip*` seeds from and the app
+/// Speed window's `speed_state_for_model_clip` uses), so a
+/// preset-only edit dirties the view until `apply_to_model_clip`
+/// writes `clip.speed`, and a freshly seeded view reports no entry
+/// (`None` model speed == seeded `1.0`; an out-of-range stored rate
+/// == its clamped seed). The entry is named for the view field —
+/// the list's convention (`start_sec`, `scale_x_percent`, ...) —
+/// not for the model field `speed`.
 ///
 /// Stabilization (T2057): `stabilization_enabled` compares
 /// `view.stabilization.enabled` verbatim against the model-derived
@@ -2274,6 +2486,13 @@ pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static 
     if clamp_pan(view.pan) != clip_pan_from_model(clip) {
         changed.push("pan");
     }
+    // Speed (T2335): compare the sanitized view rate against the
+    // canonical model read (the derivation `from_model_clip*` seeds
+    // from), so a preset-only edit passes the app write-back gate
+    // (`has_unsynced_changes`) and a freshly seeded view is clean.
+    if crate::speed::clamp_rate(view.speed_rate) != clip_speed_rate_from_model(clip) {
+        changed.push("speed_rate");
+    }
     // Stabilization (T2057): compare the view's sanitized state against
     // the model-derived state (`stabilization_from_model`, the same
     // derivation `from_model_clip*` seeds from), so a freshly seeded
@@ -2307,8 +2526,8 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// exact-`==` comparison of [`changed_fields`] — `start_sec`,
 /// `duration_sec`, `position_x`, `position_y`, `scale_x_percent`,
 /// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume`, `pan`
-/// (T2233), `stabilization_enabled`, `stabilization_smoothness`
-/// (T2057) —
+/// (T2233), `speed_rate` (T2335), `stabilization_enabled`,
+/// `stabilization_smoothness` (T2057) —
 /// with `baseline` in place of the model clip (its stabilization
 /// fields in place of the model-derived state), plus one addition:
 /// `font_family` (T2304), reported here (both sides sanitized via
@@ -2363,6 +2582,13 @@ fn changed_fields_between_views(
     }
     if clamp_pan(current.pan) != clamp_pan(baseline.pan) {
         changed.push("pan");
+    }
+    // Speed (T2335): same entry as `changed_fields`, with the
+    // baseline view's rate in place of the canonical model read.
+    if crate::speed::clamp_rate(current.speed_rate)
+        != crate::speed::clamp_rate(baseline.speed_rate)
+    {
+        changed.push("speed_rate");
     }
     // Stabilization (T2057): same two entries as `changed_fields`, with
     // the baseline view's stabilization in place of the model-derived
@@ -2430,12 +2656,17 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// external model changes would need baseline-snapshot tracking by
 /// the caller, beyond this helper. Context and view-only
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
-/// `preserve_end`, `muted`, text fields) is preserved — a wholesale
+/// `preserve_end`, `muted`, text fields, the transition snapshot)
+/// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
-/// `"pan"` effect) and stabilization (T2057) are model-backed, so
-/// they are canonicalized with the other model-backed fields above
-/// (a differing pan/stabilization edit makes the view dirty and
-/// blocks the refresh). This fn is model-to-view only:
+/// `"pan"` effect), stabilization (T2057), and the base speed rate
+/// (T2335, seeded via [`clip_speed_rate_from_model`]) are
+/// model-backed, so they are canonicalized with the other
+/// model-backed fields above (a differing pan/stabilization/speed
+/// edit makes the view dirty and blocks the refresh); the
+/// preview-only `speed_keyframes` snapshot is *not* canonicalized
+/// here — it is preserved like the other view-only state, since
+/// the Speed section never edits it. This fn is model-to-view only:
 /// `clip` is never written; writing view edits back still goes
 /// through [`ClipPropsView::apply_to_model_clip`].
 pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> bool {
@@ -2458,6 +2689,13 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     // seeded from the `"pan"` effect), so a clean refresh
     // canonicalizes it like the other fields above.
     view.pan = fresh.pan;
+    // Speed rate is model-backed since T2335 (in the
+    // `changed_fields` set, seeded via `clip_speed_rate_from_model`),
+    // so a clean refresh canonicalizes it like pan above —
+    // `fresh.speed_rate` is already sanitize-clamped by
+    // `from_model_clip*`. `speed_keyframes` stay preview-only and
+    // are deliberately not copied (preserved, like view-only state).
+    view.speed_rate = fresh.speed_rate;
     // Stabilization is model-backed since T2057 (in the
     // `changed_fields` set), so a clean refresh canonicalizes it like
     // the other fields above instead of preserving the raw value.
@@ -2670,7 +2908,9 @@ pub fn render_alignment_row(ui: &mut egui::Ui, view: &mut ClipPropsView) {
 /// preset writes the **base speed** (`state.rate`, via
 /// [`crate::speed::SpeedState::set_rate`]) and leaves any ramp keys
 /// untouched — the caller persists `state.rate` to `model::Clip::speed`
-/// and the keys via [`apply_speed_keyframes_to_model`] as it sees fit.
+/// and the keys via [`apply_speed_keyframes_to_model`] as it sees fit
+/// (in [`render_inspector`] the copied-back base rate persists via
+/// [`ClipPropsView::apply_to_model_clip`], T2335; the keys never do).
 /// When the sanitized `keys` are non-empty the ramp is drawn with
 /// [`crate::speed::paint_speed_curve`] over `[0, duration_sec]` at
 /// [`crate::speed::SPEED_CURVE_PREVIEW_HEIGHT`]; when they are empty
@@ -2766,6 +3006,63 @@ pub fn render_speed_ramp_section(
         rate: state.rate,
     }];
     render_speed_ramp_section_with_keys(ui, state, duration_sec, &preview_keys);
+}
+
+/// Render the Transition section for a clip view (T2331, migration
+/// 3.6.4): mounts the lib inspector section
+/// ([`crate::transitions::render_transition_section`], T1835) over a
+/// transient [`crate::transitions::TransitionsState`] seeded from
+/// the view's transition snapshot, then copies the selected cut
+/// back into the view.
+///
+/// The lib section edits a per-track cuts map, while this view is
+/// per-clip, so the state is built fresh per render (the T2285
+/// Speed mount pattern): `selected_cut` starts at
+/// [`ClipPropsView::transition_cut_index`] (or `0` when unseeded)
+/// and the seeded cut is [`ClipPropsView::transition`], inserted
+/// via `TransitionsState::set_cut` when present (per-kind sanitized
+/// on the way in). Copy-back mirrors the seeding:
+/// `view.transition` becomes the transient state's selected cut
+/// (`None` when none is stored there — the lib section's weak
+/// `"No transition selected"` case, which inserts nothing until
+/// the user drags), and `transition_cut_index` becomes
+/// `Some(selected_cut)` only when a cut is present after the
+/// render, so a caller-seeded index for an unstored cut is
+/// preserved.
+///
+/// Honest scope: this is view state only (see
+/// [`TRANSITION_VIEW_ONLY_NOTE`], always shown). `model::Clip` has
+/// no transition storage and [`ClipPropsView::apply_to_model_clip`]
+/// takes no track, so nothing here is persisted — a real edit
+/// upserts a `model::Transition` on the owning track at the app
+/// boundary (the Transitions window, T2303). The inspector also
+/// does not know which track (or cut order) the clip sits on:
+/// `from_model_clip*` seeds neither field (see
+/// [`ClipPropsView::transition`]), so an unseeded section's
+/// `"Cut 1"` label and any duration draft it records are
+/// placeholders until a caller holding the owning track seeds the
+/// snapshot pair. No preset row: the lib preset fns
+/// (`crate::transitions::apply_preset_to_state`) need a
+/// caller-supplied preset list (per-user config,
+/// `crate::transitions::load_presets`) and the lib has no built-in
+/// list to mirror `SPEED_PRESETS` — see the module docs.
+pub fn render_transition_snapshot_section(ui: &mut egui::Ui, view: &mut ClipPropsView) {
+    if let Some(cut) = view.transition.as_mut() {
+        cut.sanitize_per_kind();
+    }
+    let selected_cut = view.transition_cut_index.unwrap_or(0);
+    let mut state = crate::transitions::TransitionsState::default();
+    state.selected_cut = selected_cut;
+    if let Some(cut) = view.transition {
+        state.set_cut(selected_cut, cut);
+    }
+    crate::transitions::render_transition_section(ui, &mut state);
+    let cut = state.get(state.selected_cut);
+    if cut.is_some() {
+        view.transition_cut_index = Some(state.selected_cut);
+    }
+    view.transition = cut;
+    ui.label(egui::RichText::new(TRANSITION_VIEW_ONLY_NOTE).small().weak());
 }
 
 /// Serialize the transform + timing subset of a [`ClipPropsView`] as
@@ -3066,25 +3363,30 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 1. `"Timing"` — every kind.
 /// 2. `"Speed"` — Video/Audio clips only, via
 ///    [`render_speed_ramp_section_with_keys`] (mounted T2285; a
-///    seeded preview/preset row over the view's speed snapshot —
-///    see [`ClipPropsView::speed_rate`]).
-/// 3. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
-/// 4. `"Linked"` — only when the view carries a linked-group
+///    preset row over the view's model-backed base rate (T2335)
+///    plus a preview-only ramp snapshot — see
+///    [`ClipPropsView::speed_rate`]).
+/// 3. `"Transition"` — Video/Audio clips only, via
+///    [`render_transition_snapshot_section`] (mounted T2331; the
+///    lib section over a transient state seeded from the view's
+///    transition snapshot — see [`ClipPropsView::transition`]).
+/// 4. `"Transform"` — visual kinds only ([`ClipKind::is_visual`]).
+/// 5. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 5. `"Nested sequence"` — only when the view carries a nested-
+/// 6. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
-/// 6. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 7. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
-/// 7. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 8. `"Audio effects"` — audio-carrying kinds, via
+/// 8. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 9. `"Audio effects"` — audio-carrying kinds, via
 ///    [`render_audio_effects_section`].
-/// 9. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 10. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–9 that its kind/snapshots
+/// clip renders only the subset in rows 1–10 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data only (T2106): nothing renders tabs from this list yet —
@@ -3093,6 +3395,7 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Timing",
     "Speed",
+    "Transition",
     "Transform",
     "Linked",
     "Nested sequence",
@@ -3150,8 +3453,9 @@ pub fn inspector_section_count() -> usize {
 ///
 /// This fn does not decide which sections are *rendered* for a given
 /// clip: that gating stays in [`render_inspector`] (Timing for every
-/// kind, Speed for Video/Audio clips, Transform for visual kinds,
-/// Linked / Nested sequence when the view carries those snapshots,
+/// kind, Speed and Transition for Video/Audio clips, Transform for
+/// visual kinds, Linked / Nested sequence when the view carries
+/// those snapshots,
 /// Stabilization for video, Audio and Audio effects for
 /// audio-carrying kinds, Text for text clips). A
 /// tab's title may therefore name a section the current clip does not
@@ -3174,7 +3478,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `9` — one tab per section title, so tab index == section index (see
+/// `10` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -3695,19 +3999,22 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 });
             ui.add_space(8.0);
 
-            // Speed (T2285): the ramp summary section, placed after
-            // Timing (its temporal neighbour) and before Transform —
-            // no summary-only stub rendered here before, so this is
-            // the section's first mount in the panel. Video/Audio
-            // only: still-image and text clips carry no playback
-            // rate to preview. The section fn mutates only the
-            // transient `SpeedState` (preset clicks set its rate;
-            // the ramp keys are an immutable preview slice), so the
-            // rate is copied back into the view field it was seeded
-            // from. Honest scope: that copy-back is view state only —
-            // `apply_to_model_clip` has no speed write-back (seam,
-            // see `speed_rate`), and ramp editing/persistence remain
-            // the app Speed window's (T2244); the section's own
+            // Speed (T2285 mount, T2335 write-back): the ramp
+            // summary section, placed after Timing (its temporal
+            // neighbour) and before Transform. Video/Audio only:
+            // still-image and text clips carry no playback rate to
+            // preview. The section fn mutates only the transient
+            // `SpeedState` (preset clicks set its rate; the ramp
+            // keys are an immutable preview slice), so the rate is
+            // copied back into the view field it was seeded from.
+            // That copy-back now persists: `speed_rate` is in the
+            // `changed_fields` set, so the app's post-render
+            // `has_unsynced_changes` gate writes it to
+            // `clip.speed` via `apply_to_model_clip` (same model
+            // field the app Speed window writes, T2244, with the
+            // same canonical compare). Ramp *keys* stay
+            // preview-only — editing/persisting them remains the
+            // speed panel's; the section's own
             // `SPEED_RAMP_SUMMARY_NOTE` says as much in-panel.
             if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
                 let mut speed_state = crate::speed::SpeedState::with_rate(clip.speed_rate);
@@ -3718,6 +4025,24 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     &clip.speed_keyframes,
                 );
                 clip.speed_rate = speed_state.rate;
+                ui.add_space(8.0);
+            }
+
+            // Transition (T2331): the lib inspector section,
+            // placed after Speed (its temporal neighbour) and
+            // before Transform. Video/Audio only, like Speed:
+            // still-image and text clips have no cut transition to
+            // show. The wrapper seeds a transient
+            // `TransitionsState` from the view's snapshot pair,
+            // renders the lib section, and copies the selected cut
+            // back — view state only, unlike the Speed rate above:
+            // `apply_to_model_clip` has no transition write-back (a
+            // clip has nowhere to store a transition; see
+            // `transition`), persistence stays with the Transitions
+            // window's track upsert (T2303), and the section's own
+            // `TRANSITION_VIEW_ONLY_NOTE` says as much in-panel.
+            if matches!(clip.kind, ClipKind::Video | ClipKind::Audio) {
+                render_transition_snapshot_section(ui, clip);
                 ui.add_space(8.0);
             }
 
@@ -7205,6 +7530,9 @@ mod tests {
         // A stabilization-only edit is model-backed too (T2057), so it
         // also blocks the refresh via `has_unsynced_changes`.
         view.stabilization.smoothness = 0.9;
+        // Likewise a speed-rate-only edit (model-backed since
+        // T2335): it dirties the view and blocks the refresh.
+        view.speed_rate = 2.5;
         let before = view.clone();
 
         assert!(has_unsynced_changes(&view, &clip));
@@ -7213,6 +7541,7 @@ mod tests {
         assert_eq!(view.volume, 0.9);
         assert_eq!(view.stabilization.smoothness, 0.9);
         assert_eq!(view.pan, -0.5);
+        assert_eq!(view.speed_rate, 2.5);
     }
 
     #[test]
@@ -7251,6 +7580,16 @@ mod tests {
         // effect (center), so a NaN write sanitizes clean too, and a
         // clean refresh canonicalizes it below.
         view.pan = f32::NAN;
+        // Speed rate is model-backed since T2335: the model clip
+        // has no `speed` (`None` -> `1.0`), so a NaN write sanitizes
+        // clean too and canonicalizes below. The preview-only ramp
+        // snapshot is not in the model-backed set, so it is
+        // preserved untouched by the refresh.
+        view.speed_rate = f64::NAN;
+        view.speed_keyframes = vec![crate::speed::SpeedKey {
+            time_sec: 0.0,
+            rate: 0.5,
+        }];
         assert!(!has_unsynced_changes(&view, &clip));
 
         assert!(refreshed_from_model(&mut view, &clip));
@@ -7265,8 +7604,11 @@ mod tests {
         assert_eq!(view.opacity, 1.0);
         assert_eq!(view.volume, 1.0);
         assert_eq!(view.pan, DEFAULT_PAN);
+        assert_eq!(view.speed_rate, crate::speed::DEFAULT_RATE);
         assert_eq!(view.stabilization, StabilizationState::default());
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        // Preview-only ramp snapshot preserved, not canonicalized.
+        assert_eq!(view.speed_keyframes.len(), 1);
 
         // Context / view-only state preserved, not rebuilt away.
         assert_eq!(view.name, "take.wav");
@@ -7617,27 +7959,109 @@ mod tests {
     }
 
     #[test]
-    fn speed_view_edits_are_not_written_back_to_model_clip() {
-        // T2285 seam, pinned: inspector Speed edits are view-only.
-        // `apply_to_model_clip` has no speed handling, so the model's
-        // `speed` / `speed_keyframes` survive a view edit untouched
-        // (persistence is the app Speed window's, T2244).
+    fn speed_rate_edits_write_back_to_model_clip_and_dirty_until_applied() {
+        // T2335 (closing the T2285 seam, T2233 pan pattern): the base
+        // rate is model-backed — a preset edit dirties the view via
+        // `changed_fields` (`"speed_rate"`), `apply_to_model_clip`
+        // writes `clip.speed = Some(rate)`, and the view then reads
+        // clean, exactly like pan. Ramp keys stay preview-only:
+        // clearing the view snapshot neither writes nor reports.
         let mut clip = sample_model_clip();
         clip.speed = Some(1.5);
         clip.speed_keyframes = Some(vec![sample_speed_keyframe("a", 0.0, 0.5, "linear")]);
         let model_keys_before = clip.speed_keyframes.clone();
         let mut view = ClipPropsView::from_model_clip(&clip);
+        let baseline = view.clone();
+        // A freshly seeded view is clean (no speed dirty entry).
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
         view.speed_rate = 3.0;
         view.speed_keyframes.clear();
-        view.apply_to_model_clip(&mut clip);
+        assert_eq!(changed_fields(&view, &clip), vec!["speed_rate"]);
+        assert!(has_unsynced_changes(&view, &clip));
+        // The between-views list mirrors `changed_fields` for speed.
+        assert_eq!(
+            changed_fields_between_views(&view, &baseline),
+            vec!["speed_rate"]
+        );
+        assert!(inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 1);
+        // Nothing reaches the model before the apply.
         assert_eq!(clip.speed, Some(1.5));
+
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(3.0));
+        // Keys are never written back, even when the view snapshot
+        // was cleared.
         assert_eq!(clip.speed_keyframes, model_keys_before);
-        // View-only fields are never reported as unsynced changes.
-        let changed = changed_fields(&view, &clip);
-        assert!(!changed.contains(&"speed_rate"), "changed = {changed:?}");
-        assert!(
-            !changed.contains(&"speed_keyframes"),
-            "changed = {changed:?}"
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        // Model -> view again: the preset persists.
+        let view2 = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view2.speed_rate, 3.0);
+        assert_eq!(view2.speed_keyframes.len(), 1);
+    }
+
+    #[test]
+    fn speed_rate_write_back_is_canonical_and_skips_sanitized_equal() {
+        // T2335 canonical compare (mirrors the app Speed window's
+        // `speed_state_for_model_clip` derivation, T2244): a
+        // representation-only difference never writes or dirties —
+        // `None` vs the seeded `1.0`, or an out-of-range stored rate
+        // vs its clamped seed — while a real diff writes the
+        // sanitized rate.
+        let mut clip = sample_model_clip();
+        assert_eq!(clip.speed, None);
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.speed_rate, crate::speed::DEFAULT_RATE);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, None, "neutral rate must not churn None");
+
+        // Non-finite view rate sanitizes onto the seeded default.
+        view.speed_rate = f64::NAN;
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, None);
+
+        // Out-of-range stored rate: seed and view both clamp to the
+        // max, so still clean and the raw spelling is preserved.
+        clip.speed = Some(99.0);
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.speed_rate, crate::speed::MAX_RATE);
+        assert_eq!(clip_speed_rate_from_model(&clip), crate::speed::MAX_RATE);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(99.0));
+
+        // A real diff writes the *sanitized* rate: out-of-range view
+        // input clamps, non-finite falls back to the default.
+        clip.speed = Some(1.5);
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.speed_rate = 99.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["speed_rate"]);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(crate::speed::MAX_RATE));
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.speed_rate = f64::NAN;
+        assert_eq!(changed_fields(&view, &clip), vec!["speed_rate"]);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(crate::speed::DEFAULT_RATE));
+
+        // `None` model + a real preset edit materializes `Some(..)`.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.speed_rate = 2.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["speed_rate"]);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.speed, Some(2.0));
+        assert_eq!(
+            ClipPropsView::from_model_clip(&clip).speed_rate,
+            2.0,
+            "preset round-trips model -> view"
         );
     }
 
@@ -7670,6 +8094,139 @@ mod tests {
             let view = selected.expect("selection survives render");
             assert_eq!(view.speed_rate, 2.0, "kind = {kind:?}");
             assert_eq!(view.speed_keyframes.len(), 2, "kind = {kind:?}");
+        }
+    }
+
+    #[test]
+    fn transition_fields_default_unseeded_and_sanitize_per_kind() {
+        // T2331: `model::Clip` has no transition fields and
+        // `from_model_clip*` receives no track context, so every
+        // constructor starts the Transition snapshot unseeded.
+        let clip = sample_model_clip();
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.transition, None);
+        assert_eq!(view.transition_cut_index, None);
+        assert_eq!(
+            ClipPropsView::new(ClipKind::Video, "clip").transition,
+            None
+        );
+        assert_eq!(
+            ClipPropsView::new(ClipKind::Video, "clip").transition_cut_index,
+            None
+        );
+        assert_eq!(ClipPropsView::default().transition, None);
+        assert_eq!(ClipPropsView::default().transition_cut_index, None);
+
+        // Sanitize repairs a dirty snapshot in place with the
+        // per-kind clamp (Flash caps at 1.0s; FilmBurn floors at
+        // 0.25s), leaving a caller-seeded cut index untouched.
+        let mut dirty = ClipPropsView::new(ClipKind::Video, "clip");
+        dirty.transition = Some(crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::Flash,
+            duration_sec: 2.0,
+        });
+        dirty.transition_cut_index = Some(3);
+        dirty.sanitize();
+        assert_eq!(
+            dirty.transition,
+            Some(crate::transitions::CutTransition {
+                kind: crate::transitions::TransitionKind::Flash,
+                duration_sec: 1.0,
+            })
+        );
+        assert_eq!(dirty.transition_cut_index, Some(3));
+
+        dirty.transition = Some(crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::FilmBurn,
+            duration_sec: 0.1,
+        });
+        dirty.sanitize();
+        assert_eq!(dirty.transition.map(|cut| cut.duration_sec), Some(0.25));
+    }
+
+    #[test]
+    fn transition_view_edits_are_not_written_back_to_model_clip() {
+        // T2331 seam, pinned: inspector Transition edits are
+        // view-only. `apply_to_model_clip` has no transition
+        // handling — a model clip has no transition storage (cuts
+        // live on the track) — so neither `changed_fields` list
+        // reports the snapshot and a transition-only edit never
+        // dirties the view against the model or a baseline view.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        let baseline = view.clone();
+        view.transition = Some(crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::DipToBlack,
+            duration_sec: 0.5,
+        });
+        view.transition_cut_index = Some(2);
+        assert!(
+            !has_unsynced_changes(&view, &clip),
+            "transition-only edit must not count as unsynced"
+        );
+        assert!(
+            !inspector_view_is_modified(&view, &baseline),
+            "transition-only edit must not count against a baseline view"
+        );
+        view.apply_to_model_clip(&mut clip);
+        let changed = changed_fields(&view, &clip);
+        assert!(
+            !changed.contains(&"transition"),
+            "changed = {changed:?}"
+        );
+        assert!(
+            !changed.contains(&"transition_cut_index"),
+            "changed = {changed:?}"
+        );
+    }
+
+    #[test]
+    fn render_inspector_with_transition_clip_does_not_panic() {
+        // T2331 smoke: the full panel mounts the Transition section
+        // for a Video/Audio clip carrying a caller-seeded snapshot
+        // pair (`from_model_clip*` cannot derive one — see
+        // `transition`). No clicks in a headless pass, so the seeded
+        // snapshot survives the render copy-back unchanged, and an
+        // unseeded view stays unseeded (the lib section inserts
+        // nothing until the user drags). Image/Text clips skip the
+        // section (Video/Audio gate, like Speed) but keep any seeded
+        // fields untouched.
+        let clip = sample_model_clip();
+        let seeded = crate::transitions::CutTransition {
+            kind: crate::transitions::TransitionKind::Crossfade,
+            duration_sec: 1.5,
+        };
+        for kind in [
+            ClipKind::Video,
+            ClipKind::Audio,
+            ClipKind::Image,
+            ClipKind::Text,
+        ] {
+            let mut view = ClipPropsView::from_model_clip_with_kind(&clip, kind);
+            view.transition = Some(seeded);
+            view.transition_cut_index = Some(2);
+            let mut selected = Some(view);
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+            let view = selected.expect("selection survives render");
+            assert_eq!(view.transition, Some(seeded), "kind = {kind:?}");
+            assert_eq!(view.transition_cut_index, Some(2), "kind = {kind:?}");
+
+            let view = ClipPropsView::from_model_clip_with_kind(&clip, kind);
+            let mut selected = Some(view);
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+            let view = selected.expect("selection survives render");
+            assert_eq!(view.transition, None, "kind = {kind:?}");
+            assert_eq!(view.transition_cut_index, None, "kind = {kind:?}");
         }
     }
 
@@ -7920,13 +8477,15 @@ mod tests {
     #[test]
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
-        // order (Timing / Speed / Transform / Linked / Nested
-        // sequence / Stabilization / Audio / Audio effects / Text).
+        // order (Timing / Speed / Transition / Transform / Linked /
+        // Nested sequence / Stabilization / Audio / Audio effects /
+        // Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
                 "Timing",
                 "Speed",
+                "Transition",
                 "Transform",
                 "Linked",
                 "Nested sequence",
@@ -7937,7 +8496,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 9);
+        assert_eq!(inspector_section_count(), 10);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -7948,13 +8507,14 @@ mod tests {
         // Specific known mappings read from `render_inspector`.
         assert_eq!(inspector_section_tab("Timing"), 0);
         assert_eq!(inspector_section_tab("Speed"), 1);
-        assert_eq!(inspector_section_tab("Transform"), 2);
-        assert_eq!(inspector_section_tab("Linked"), 3);
-        assert_eq!(inspector_section_tab("Nested sequence"), 4);
-        assert_eq!(inspector_section_tab("Stabilization"), 5);
-        assert_eq!(inspector_section_tab("Audio"), 6);
-        assert_eq!(inspector_section_tab("Audio effects"), 7);
-        assert_eq!(inspector_section_tab("Text"), 8);
+        assert_eq!(inspector_section_tab("Transition"), 2);
+        assert_eq!(inspector_section_tab("Transform"), 3);
+        assert_eq!(inspector_section_tab("Linked"), 4);
+        assert_eq!(inspector_section_tab("Nested sequence"), 5);
+        assert_eq!(inspector_section_tab("Stabilization"), 6);
+        assert_eq!(inspector_section_tab("Audio"), 7);
+        assert_eq!(inspector_section_tab("Audio effects"), 8);
+        assert_eq!(inspector_section_tab("Text"), 9);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -7967,7 +8527,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 9);
+        assert_eq!(inspector_tab_count(), 10);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -7977,6 +8537,7 @@ mod tests {
         let expected_titles = [
             "Timing",
             "Speed",
+            "Transition",
             "Transform",
             "Linked",
             "Nested sequence",
@@ -8007,7 +8568,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [9, 10, 100, usize::MAX] {
+        for tab in [10, 11, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -8033,6 +8594,7 @@ mod tests {
         let render_markers = [
             "CollapsingHeader::new(\"Timing\")",
             "render_speed_ramp_section_with_keys(",
+            "render_transition_snapshot_section(ui, clip)",
             "CollapsingHeader::new(\"Transform\")",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",

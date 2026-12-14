@@ -122,6 +122,13 @@
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
 //!   via the hover response. Markers past the painted timeline end
 //!   are skipped.
+//! - Transition spans (T2329): `(start_sec, end_sec, track)` entries
+//!   in [`TimelineState::transition_spans`] paint as translucent
+//!   amber overlays (with edge lines at both ends) on their track
+//!   rows, after the clips and before the playhead (see
+//!   [`transition_span_rect`]). The caller derives the spans, e.g.
+//!   the centred window `[cut - duration / 2, cut + duration / 2]`
+//!   of `crate::transitions`; empty (the default) paints nothing.
 //! - Viewport culling (painting since PERF-AUDIT-T742 §1, clip
 //!   interaction since T1210/INTERACTION-CULL-DESIGN Option A):
 //!   ticks, markers and clips outside the visible time range
@@ -1308,6 +1315,22 @@ pub struct TimelineState {
     /// (non-finite/negative read as `0.0`; past the painted timeline
     /// end are skipped), so no invariant is required of the caller.
     pub markers: Vec<crate::markers::MarkerView>,
+    /// Transition spans to paint over their track rows (T2329,
+    /// MIGRATION 3.6.4): `(start_sec, end_sec, track)` triples
+    /// locating one transition zone per entry, painted as a
+    /// translucent overlay with edge lines at both ends after the
+    /// clips and before the playhead (see [`transition_span_rect`]).
+    /// Empty by default (nothing painted, exactly the pre-T2329
+    /// behaviour); the caller owns the list and may set/replace it
+    /// between frames (e.g. `app.rs` derives one centred span
+    /// `[cut - duration / 2, cut + duration / 2]` per stored cut of
+    /// `crate::transitions::TransitionsState`, mirroring that
+    /// module's centred-window semantics). Spans are sanitized when
+    /// painted: a span on a track at/past the painted row count, or
+    /// with non-finite/empty/inverted bounds, is skipped, and the
+    /// painted rect is clipped to the widget canvas — so no
+    /// invariant is required of the caller.
+    pub transition_spans: Vec<(f32, f32, usize)>,
     /// Selected clip as an index into the clips slice, if any.
     /// This remains the primary/anchor selection: the widget's
     /// drags, trims, delete/duplicate/split keys, context menu and
@@ -1413,6 +1436,7 @@ impl Default for TimelineState {
             duration_sec: 0.0,
             snap_enabled: true,
             markers: Vec::new(),
+            transition_spans: Vec::new(),
             selected: None,
             selection_set: SelectionSet::default(),
             tool: TimelineTool::Select,
@@ -5752,6 +5776,92 @@ pub fn empty_timeline_hint(clip_count: usize) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
+// Transition spans on the track rows (T2329)
+// ---------------------------------------------------------------------------
+
+/// Fill colour of a painted transition span (T2329): translucent
+/// amber over the clips. No transition colour existed in this module
+/// or in `crate::transitions` before T2329 (the transitions panel
+/// paints no spans), so this is the amber fallback the gap spec
+/// calls for. Pure.
+pub fn transition_span_fill_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(245, 197, 66, 90)
+}
+
+/// Edge-line colour of a painted transition span (T2329): the same
+/// amber as [`transition_span_fill_color`] at higher alpha, so the
+/// span's start/end lines read over any clip fill. Pure.
+pub fn transition_span_edge_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(245, 197, 66, 210)
+}
+
+/// Paint rect for one transition span `(start_sec, end_sec)` on
+/// `track` (T2329): the span's time range mapped through
+/// [`x_at_sec`] at `origin_x`/`px_per_sec`, vertically the clip
+/// inset of that track's row (`track_row_top_y(canvas_min_y, track)
+/// + 3.0` down to `+ TRACK_HEIGHT - 3.0`, exactly the inset
+/// `clip_pixel_rect` paints clips at), intersected with `canvas`
+/// (the widget canvas rect, so a span hanging past either canvas
+/// edge is clipped to it). Pure.
+///
+/// `None` — the span paints nothing — when the zoom is invalid
+/// (see `px_per_sec_is_valid`), either bound or any geometry input
+/// (`origin_x`, `canvas_min_y`, `canvas` corners) is non-finite,
+/// the span is empty/inverted (`end_sec <= start_sec`), both bounds
+/// clamp to the same x (e.g. a span wholly before time zero), or
+/// the rect does not intersect `canvas` with positive area. Times
+/// before zero clamp to `origin_x` via [`x_at_sec`], so a centred
+/// span `[cut - duration / 2, cut + duration / 2]` reaching before
+/// the timeline start still paints its in-range part. The `track`
+/// row itself is not range-checked here (this helper knows no row
+/// count); the paint pass skips spans on tracks at/past the
+/// painted rows.
+pub fn transition_span_rect(
+    start_sec: f32,
+    end_sec: f32,
+    track: usize,
+    origin_x: f32,
+    px_per_sec: f32,
+    canvas_min_y: f32,
+    canvas: Rect,
+) -> Option<Rect> {
+    if !px_per_sec_is_valid(px_per_sec)
+        || !start_sec.is_finite()
+        || !end_sec.is_finite()
+        || end_sec <= start_sec
+        || !origin_x.is_finite()
+        || !canvas_min_y.is_finite()
+        || !canvas.min.x.is_finite()
+        || !canvas.min.y.is_finite()
+        || !canvas.max.x.is_finite()
+        || !canvas.max.y.is_finite()
+    {
+        return None;
+    }
+    let x0 = x_at_sec(start_sec, origin_x, px_per_sec);
+    let x1 = x_at_sec(end_sec, origin_x, px_per_sec);
+    if !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
+        return None;
+    }
+    let row_top = track_row_top_y(canvas_min_y, track);
+    let rect = Rect::from_min_max(
+        Pos2::new(x0, row_top + 3.0),
+        Pos2::new(x1, row_top + TRACK_HEIGHT - 3.0),
+    );
+    let clipped = rect.intersect(canvas);
+    if !clipped.min.x.is_finite()
+        || !clipped.min.y.is_finite()
+        || !clipped.max.x.is_finite()
+        || !clipped.max.y.is_finite()
+        || clipped.width() <= 0.0
+        || clipped.height() <= 0.0
+    {
+        return None;
+    }
+    Some(clipped)
+}
+
+// ---------------------------------------------------------------------------
 // Waveform strips (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
@@ -7405,6 +7515,52 @@ pub fn timeline_ui_readonly(
                 }
             }
 
+            // Transition spans (T2329, MIGRATION 3.6.4): a
+            // translucent amber overlay (plus edge lines at both
+            // ends) per `state.transition_spans` entry, painted
+            // after the clips above — so a transition zone crossing
+            // a cut boundary is visible over both neighbouring
+            // clips (and over any gap between them) instead of
+            // being invisible as before — and before the overview,
+            // track headers and playhead below, which still paint
+            // on top. Spans on a track at/past the painted rows are
+            // skipped; the rect itself is clipped to the canvas by
+            // `transition_span_rect`. An empty `transition_spans`
+            // (the default) iterates zero times and paints exactly
+            // as before T2329.
+            for &(span_start_sec, span_end_sec, span_track) in &state.transition_spans {
+                if span_track >= rows {
+                    continue;
+                }
+                let Some(rect) = transition_span_rect(
+                    span_start_sec,
+                    span_end_sec,
+                    span_track,
+                    origin_x,
+                    px_per_sec,
+                    canvas.min.y,
+                    canvas,
+                ) else {
+                    continue;
+                };
+                painter.rect_filled(rect, Rounding::same(3.0), transition_span_fill_color());
+                let edge_stroke = Stroke::new(1.0_f32, transition_span_edge_color());
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.min.x, rect.min.y),
+                        Pos2::new(rect.min.x, rect.max.y),
+                    ],
+                    edge_stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.max.x, rect.min.y),
+                        Pos2::new(rect.max.x, rect.max.y),
+                    ],
+                    edge_stroke,
+                );
+            }
+
             // Waveform overview strip (T1487): paint-only mirrored
             // minimap merged from every clip's precomputed peaks (raw
             // `(start_sec, duration_sec)` spans, as clip painting uses),
@@ -8607,6 +8763,123 @@ mod tests {
         );
         // Empty rows fall back to the existing `Track N` header name.
         assert_eq!(state.track_name(2), "Track 3");
+    }
+
+    #[test]
+    fn transition_span_rect_table() {
+        // T2329: the pure paint geometry for one transition span.
+        // Baseline geometry: origin_x=100, 10px/s, canvas_min_y=0, so
+        // track 0's row top is OVERVIEW+ RULER + GAP = 60 and its
+        // clip-inset rect spans y=63..93 (track 1 pitches +40).
+        assert!(
+            TimelineState::default().transition_spans.is_empty(),
+            "default state paints no transition spans (pre-T2329 behaviour)"
+        );
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 200.0));
+        let rect = |min_x: f32, max_x: f32, track: usize| {
+            let top = track_row_top_y(0.0, track) + 3.0;
+            Some(Rect::from_min_max(
+                Pos2::new(min_x, top),
+                Pos2::new(max_x, top + TRACK_HEIGHT - 6.0),
+            ))
+        };
+        // (start_sec, end_sec, track) -> expected rect.
+        let cases: [(f32, f32, usize, Option<Rect>); 5] = [
+            // A normal centred span on track 0: 1s..3s at 10px/s.
+            (1.0, 3.0, 0, rect(110.0, 130.0, 0)),
+            // Same span one row down pitches with the track row.
+            (1.0, 3.0, 1, rect(110.0, 130.0, 1)),
+            // Hanging past the canvas right edge clips to it.
+            (39.0, 50.0, 0, rect(490.0, 500.0, 0)),
+            // Reaching before time zero clamps to the origin (x_at_sec).
+            (-1.0, 1.0, 0, rect(100.0, 110.0, 0)),
+            // Wholly past the canvas paints nothing.
+            (60.0, 70.0, 0, None),
+        ];
+        for (start_sec, end_sec, track, expected) in cases {
+            assert_eq!(
+                transition_span_rect(start_sec, end_sec, track, 100.0, 10.0, 0.0, canvas),
+                expected,
+                "span {start_sec}..{end_sec} on track {track}"
+            );
+        }
+        // Wholly before a canvas that starts right of the span.
+        let right_canvas = Rect::from_min_max(Pos2::new(200.0, 0.0), Pos2::new(500.0, 200.0));
+        assert_eq!(
+            transition_span_rect(1.0, 3.0, 0, 100.0, 10.0, 0.0, right_canvas),
+            None
+        );
+        // Empty/inverted spans, a span wholly before time zero (both
+        // bounds clamp to the origin x), and non-finite bounds.
+        for (start_sec, end_sec) in [
+            (2.0, 2.0),
+            (3.0, 1.0),
+            (-2.0, -1.0),
+            (f32::NAN, 1.0),
+            (1.0, f32::NAN),
+            (f32::NEG_INFINITY, 1.0),
+            (1.0, f32::INFINITY),
+        ] {
+            assert_eq!(
+                transition_span_rect(start_sec, end_sec, 0, 100.0, 10.0, 0.0, canvas),
+                None,
+                "degenerate span {start_sec}..{end_sec}"
+            );
+        }
+        // Invalid zoom and non-finite geometry paint nothing.
+        for bad_zoom in [0.0, -10.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                transition_span_rect(1.0, 3.0, 0, 100.0, bad_zoom, 0.0, canvas),
+                None,
+                "bad zoom {bad_zoom}"
+            );
+        }
+        assert_eq!(
+            transition_span_rect(1.0, 3.0, 0, f32::NAN, 10.0, 0.0, canvas),
+            None
+        );
+        assert_eq!(
+            transition_span_rect(1.0, 3.0, 0, 100.0, 10.0, f32::INFINITY, canvas),
+            None
+        );
+    }
+
+    #[test]
+    fn timeline_widget_paints_transition_spans_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // Two adjacent clips on track 0 (one cut between them) plus
+        // degenerate/out-of-range spans that must be skipped, not
+        // panic: a NaN bound, an inverted span, and a span on a
+        // track past the single painted row.
+        let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.transition_spans = vec![
+            (3.5, 4.5, 0),
+            (f32::NAN, 1.0, 0),
+            (6.0, 5.0, 0),
+            (0.0, 1.0, 5),
+        ];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        // The widget ran its paint pass (one row sized the headers)
+        // and left the caller's spans untouched.
+        assert_eq!(state.track_mixer.len(), 1);
+        assert_eq!(state.transition_spans.len(), 4);
+        assert_eq!(state.transition_spans[0], (3.5, 4.5, 0));
     }
 
     #[test]
