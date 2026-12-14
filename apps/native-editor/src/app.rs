@@ -1534,18 +1534,61 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
     }
 }
 
-/// Typed media item for a pooled file. Dimensions are the composition
-/// size (the pool probes duration only, not raster size).
+/// Channel preset stamped on a newly imported media item (T2315,
+/// MIGRATION 3.11.2): mirrors the web media-import rule
+/// (`apps/web/src/stores/project/media-slice.ts` — a mono/stereo
+/// `Preferences > Default audio channels` default is stamped as
+/// the item's `channelPreset` only when the file carries audio).
+/// `file`/`None`/unknown presets mean "follow each file" and stamp
+/// nothing, as does audio-less media. The preset is validated with
+/// the settings normalizer first (`" Stereo "` -> `"stereo"`,
+/// `"5.1"` -> unknown). Pure.
+pub(crate) fn channel_preset_for_import(
+    default_preset: Option<&str>,
+    has_audio: bool,
+) -> Option<String> {
+    if !has_audio {
+        return None;
+    }
+    match settings::normalize_default_audio_channels(default_preset) {
+        Some(preset @ ("mono" | "stereo")) => Some(preset.to_string()),
+        _ => None,
+    }
+}
+
+/// Typed media item for a pooled file, with no channel preset (see
+/// [`model_media_item_with_channel_preset`]).
 fn model_media_item(
     item: &media_pool::MediaItem,
     model_id: String,
     dims: (u32, u32),
+) -> model::MediaItem {
+    model_media_item_with_channel_preset(item, model_id, dims, None)
+}
+
+/// Typed media item for a pooled file. Dimensions are the composition
+/// size (the pool probes duration only, not raster size).
+/// `default_preset` is the persisted channels-default preference
+/// (`Settings::default_audio_channels`); it is stamped via
+/// [`channel_preset_for_import`] using the item's probed `has_audio`
+/// when known, falling back to the extension-classified kind
+/// (unprobed audio files count as carrying audio, unprobed
+/// video/image files do not).
+fn model_media_item_with_channel_preset(
+    item: &media_pool::MediaItem,
+    model_id: String,
+    dims: (u32, u32),
+    default_preset: Option<&str>,
 ) -> model::MediaItem {
     let media_type = match item.kind {
         media_pool::MediaKind::Audio => model::MediaType::Audio,
         media_pool::MediaKind::Image => model::MediaType::Image,
         media_pool::MediaKind::Video | media_pool::MediaKind::Unknown => model::MediaType::Video,
     };
+    let has_audio = item
+        .has_audio
+        .unwrap_or(item.kind == media_pool::MediaKind::Audio);
+    let channel_preset = channel_preset_for_import(default_preset, has_audio);
     model::MediaItem {
         id: model_id,
         name: item.name.clone(),
@@ -1562,7 +1605,7 @@ fn model_media_item(
         },
         thumbnail_url: None,
         waveform_data: None,
-        channel_preset: None,
+        channel_preset,
         channel_layout: None,
         filmstrip_thumbnails: None,
         is_placeholder: None,
@@ -2772,6 +2815,18 @@ pub struct NativeEditorApp {
     /// owned by the caller per `render_shapes_panel_with_zorder`;
     /// reset on project rebuild.
     shape_selected: Option<usize>,
+    /// T2319 wgpu-surface heal (ui-audit-window-surface): whether the
+    /// one-shot first-frame `InnerSize` nudge (see `update`) has been
+    /// sent; `false` in `blank`.
+    surface_inner_size_sent: bool,
+    /// Maximized state seen on the previous frame (T2319), for
+    /// detecting a maximized -> restored transition; `false` in
+    /// `blank`.
+    surface_was_maximized: bool,
+    /// Pending second step of the T2319 two-frame size nudge: the
+    /// pre-nudge inner size (points) to restore on the next frame;
+    /// `None` when no nudge is in flight (`blank` seed).
+    surface_nudge_restore: Option<egui::Vec2>,
 }
 
 impl NativeEditorApp {
@@ -2961,6 +3016,9 @@ impl NativeEditorApp {
             shape_overlay_clips: Vec::new(),
             shapes_open: false,
             shape_selected: None,
+            surface_inner_size_sent: false,
+            surface_was_maximized: false,
+            surface_nudge_restore: None,
         }
     }
 
@@ -4698,7 +4756,12 @@ impl NativeEditorApp {
                 f.project
                     .media_library
                     .items
-                    .push(model_media_item(&item, model_media_id.clone(), dims));
+                    .push(model_media_item_with_channel_preset(
+                        &item,
+                        model_media_id.clone(),
+                        dims,
+                        self.settings.default_audio_channels.as_deref(),
+                    ));
             }
             if track_idx < f.project.timeline.tracks.len() {
                 // `placement.source_in_sec` is always 0.0 today
@@ -6036,7 +6099,7 @@ impl NativeEditorApp {
             .transitions_state
             .cuts
             .iter()
-            .filter_map(|(&index, cut)| match before.get(index) {
+            .filter_map(|(&index, cut)| match before.get(&index) {
                 Some(previous) if previous == cut => None,
                 // Pure materialization by the render's
                 // `sync_cut_count` (see doc): not an edit.
@@ -11620,7 +11683,12 @@ impl NativeEditorApp {
                 f.project
                     .media_library
                     .items
-                    .push(model_media_item(&item, model_media_id.clone(), dims));
+                    .push(model_media_item_with_channel_preset(
+                        &item,
+                        model_media_id.clone(),
+                        dims,
+                        self.settings.default_audio_channels.as_deref(),
+                    ));
             }
             if track_idx < f.project.timeline.tracks.len() {
                 f.project.timeline.tracks[track_idx].clips.push(model_clip_for_pool(
@@ -13309,8 +13377,116 @@ impl NativeEditorApp {
     }
 }
 
+/// Whether a wgpu-surface heal size nudge is owed this frame (T2319,
+/// `ci-logs/ui-audit-window-surface.md` §4 option A): on the first
+/// frame (`first_frame_done == false`, i.e.
+/// `surface_inner_size_sent` not yet set) or on a maximized ->
+/// restored transition (`was_max && !now_max`). Entering maximized,
+/// staying maximized, and steady windowed frames owe nothing — the
+/// heal covers only the startup/restore sequences where the final
+/// size lands without a processed `Resized` (audit §2.2).
+///
+/// Pure decision only: `update` additionally defers the actual send
+/// while maximized or when the live inner size is unknown/degenerate
+/// (neither consumes `surface_inner_size_sent`, so the nudge stays
+/// owed until it really goes out). Pure; no I/O.
+fn surface_resize_needed(first_frame_done: bool, was_max: bool, now_max: bool) -> bool {
+    !first_frame_done || (was_max && !now_max)
+}
+
+/// First step of the T2319 two-frame size nudge (points): the current
+/// inner size grown by 1 pt per axis (≥1 physical px per axis at any
+/// scale factor ≥ 1.0; grown, not shrunk, so no minimum-size clamp
+/// can absorb it).
+///
+/// Why not send the current size unchanged? Vendored path for
+/// `ViewportCommand::InnerSize`: `egui_winit::process_viewport_commands`
+/// (`egui-winit-0.29.1 lib.rs:1345`) -> `Window::request_inner_size`
+/// (`winit-0.30.13 windows/window.rs:236`, which calls `set_size`
+/// unconditionally — no equal-size guard; only its maximized-flag
+/// clear is gated on a size change, :243) -> `SetWindowPos`
+/// (`window_state.rs:465`) -> Windows `WM_SIZE` -> `WindowEvent::Resized`
+/// (`event_loop.rs:1397`, also unconditional) -> eframe
+/// `on_window_resized` (`wgpu_integration.rs:769`; glow twin
+/// `glow_integration.rs:767`) -> `Painter::on_window_resized`
+/// (`egui-wgpu-0.29.1 winit.rs:396`) -> `configure_surface` (:342).
+/// But `WM_SIZE` generation for an identical rect is Windows-internal
+/// (not in the vendored sources) and may be coalesced away (audit §4
+/// caveat) — exactly the stable-window/short-surface case being
+/// healed. A guaranteed real size change traverses every layer, so:
+/// step 1 sends this nudged size, step 2 (next frame,
+/// `surface_nudge_restore`) sends the exact pre-nudge size back; each
+/// step's `Resized` reconfigures the surface, ending at the correct
+/// size after a 1-frame 1 pt flicker. Pure; no I/O.
+fn surface_nudge_size(current: egui::Vec2) -> egui::Vec2 {
+    current + egui::vec2(1.0, 1.0)
+}
+
+/// Whether a live inner size (points) can be nudged (T2319): finite
+/// and positive on both axes. A `None` (unknown/minimized — egui-winit
+/// reports no inner rect while minimized) or degenerate size defers
+/// the heal to a later frame instead of sending a bogus command.
+/// Pure; no I/O.
+fn surface_size_usable(size: egui::Vec2) -> bool {
+    size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0
+}
+
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // T2319: wgpu-surface heal (ui-audit-window-surface §2.2/§4A):
+        // eframe 0.29 configures the swapchain at creation and only
+        // reconfigures on `WindowEvent::Resized` (the per-frame size
+        // recheck is Linux-only); a startup/restore size that lands
+        // without a processed `Resized` (hidden window + monitor
+        // clamp) leaves the surface permanently short (white strips).
+        // Force the event path via the two-frame `InnerSize` nudge
+        // (see `surface_nudge_size`): once on the first frame and once
+        // on a maximized -> restored transition. Viewport info is
+        // refreshed live from the OS window each frame
+        // (`egui_winit::update_viewport_info` reads `inner_size()` /
+        // `is_maximized()`), so `inner_rect` / `maximized` here are
+        // the window's actual current state. The send is deferred
+        // (without consuming the one-shot) while maximized — a size
+        // request must not fight the maximized state — or with no
+        // usable live size; a pending step-2 restore likewise waits
+        // out a maximized frame.
+        {
+            let (now_maximized, current_size) = ctx.input(|i| {
+                let viewport = i.viewport();
+                (
+                    viewport.maximized.unwrap_or(false),
+                    viewport.inner_rect.map(|r| r.size()),
+                )
+            });
+            if !now_maximized {
+                if let Some(restore_size) = self.surface_nudge_restore.take() {
+                    // Nudge step 2: back to the exact pre-nudge size;
+                    // this second real size change reconfigures the
+                    // surface at the correct size. (A user resize in
+                    // the one-frame gap is overridden by this restore
+                    // — the accepted cost of the two-frame nudge.)
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore_size));
+                } else if surface_resize_needed(
+                    self.surface_inner_size_sent,
+                    self.surface_was_maximized,
+                    now_maximized,
+                ) {
+                    if let Some(size) = current_size.filter(|s| surface_size_usable(*s)) {
+                        // Nudge step 1: grow by 1 pt/axis so the size
+                        // really changes (see `surface_nudge_size`).
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                            surface_nudge_size(size),
+                        ));
+                        self.surface_nudge_restore = Some(size);
+                        self.surface_inner_size_sent = true;
+                        // Guarantee the step-2 frame runs even if the
+                        // app would otherwise idle.
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            self.surface_was_maximized = now_maximized;
+        }
         // T2276: re-assert the timeline focus lock first in the
         // pass (editor screen only — the canvas registry is stale
         // on Welcome), so the stored filter is read by the next
@@ -13990,6 +14166,71 @@ mod tests {
             BrowseOutcome::Picked(picked)
         );
         assert_eq!(browse_project_target(None), BrowseOutcome::Cancelled);
+    }
+
+    #[test]
+    fn channel_preset_for_import_mirrors_web_import_rule() {
+        // T2315 (MIGRATION 3.11.2): mono/stereo defaults stamp only
+        // audio-carrying media; "file" (follow the file), the unset
+        // system default, and unknown values stamp nothing.
+        assert_eq!(
+            channel_preset_for_import(Some("mono"), true),
+            Some("mono".to_string())
+        );
+        assert_eq!(
+            channel_preset_for_import(Some("stereo"), true),
+            Some("stereo".to_string())
+        );
+        // Normalizer trims/case-folds, as the settings setter does.
+        assert_eq!(
+            channel_preset_for_import(Some(" Stereo "), true),
+            Some("stereo".to_string())
+        );
+        assert_eq!(channel_preset_for_import(Some("mono"), false), None);
+        assert_eq!(channel_preset_for_import(Some("stereo"), false), None);
+        assert_eq!(channel_preset_for_import(Some("file"), true), None);
+        assert_eq!(channel_preset_for_import(None, true), None);
+        assert_eq!(channel_preset_for_import(Some("5.1"), true), None);
+        assert_eq!(channel_preset_for_import(Some(""), true), None);
+    }
+
+    #[test]
+    fn model_media_item_with_channel_preset_stamps_audio_items_only() {
+        // T2315 (MIGRATION 3.11.2): the stamp reaches the typed
+        // model item — an unprobed audio-kind file counts as
+        // carrying audio, an explicit probed `has_audio` wins both
+        // ways, and the plain `model_media_item` wrapper stamps
+        // nothing (its pre-T2315 behaviour).
+        let audio = media_pool::MediaItem::new("take.wav");
+        let item = model_media_item_with_channel_preset(
+            &audio,
+            "media-a".to_string(),
+            (1280, 720),
+            Some("mono"),
+        );
+        assert_eq!(item.channel_preset.as_deref(), Some("mono"));
+
+        let mut video = media_pool::MediaItem::new("clip.mp4");
+        video.has_audio = Some(true);
+        let item = model_media_item_with_channel_preset(
+            &video,
+            "media-v".to_string(),
+            (1280, 720),
+            Some("stereo"),
+        );
+        assert_eq!(item.channel_preset.as_deref(), Some("stereo"));
+
+        video.has_audio = Some(false);
+        let item = model_media_item_with_channel_preset(
+            &video,
+            "media-v".to_string(),
+            (1280, 720),
+            Some("stereo"),
+        );
+        assert_eq!(item.channel_preset, None);
+
+        let item = model_media_item(&audio, "media-a".to_string(), (1280, 720));
+        assert_eq!(item.channel_preset, None);
     }
 
     #[test]
@@ -21962,5 +22203,57 @@ mod tests {
         );
         assert!(app.coach_started, "tour starts on the editor screen");
         assert_eq!(app.active_coach, Some(0));
+    }
+
+    #[test]
+    fn surface_resize_needed_table() {
+        // (first_frame_done, was_maximized, now_maximized, expected)
+        let cases = [
+            (false, false, false, true), // first frame, windowed
+            (false, false, true, true), // first frame, maximized: owed
+            // (`update` defers the send while maximized, without
+            // consuming the one-shot)
+            (false, true, false, true),
+            (false, true, true, true),
+            (true, false, false, false), // steady windowed frames: none
+            (true, false, true, false), // entering maximized: its own
+            // `Resized` reconfigures the surface
+            (true, true, false, true), // maximized -> restored (T2319)
+            (true, true, true, false), // staying maximized
+        ];
+        for (first_frame_done, was_max, now_max, expected) in cases {
+            assert_eq!(
+                surface_resize_needed(first_frame_done, was_max, now_max),
+                expected,
+                "first_frame_done={first_frame_done} was_max={was_max} now_max={now_max}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_nudge_size_grows_one_point_per_axis() {
+        assert_eq!(
+            surface_nudge_size(egui::vec2(1440.0, 864.0)),
+            egui::vec2(1441.0, 865.0)
+        );
+        assert_eq!(surface_nudge_size(egui::vec2(1.0, 1.0)), egui::vec2(2.0, 2.0));
+    }
+
+    #[test]
+    fn surface_size_usable_rejects_degenerate_sizes() {
+        assert!(surface_size_usable(egui::vec2(1440.0, 864.0)));
+        assert!(!surface_size_usable(egui::vec2(0.0, 864.0)));
+        assert!(!surface_size_usable(egui::vec2(1440.0, 0.0)));
+        assert!(!surface_size_usable(egui::vec2(-1.0, 864.0)));
+        assert!(!surface_size_usable(egui::vec2(f32::NAN, 864.0)));
+        assert!(!surface_size_usable(egui::vec2(1440.0, f32::INFINITY)));
+    }
+
+    #[test]
+    fn blank_surface_heal_fields_start_unset() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.surface_inner_size_sent);
+        assert!(!app.surface_was_maximized);
+        assert_eq!(app.surface_nudge_restore, None);
     }
 }
