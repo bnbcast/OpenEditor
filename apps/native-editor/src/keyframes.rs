@@ -807,12 +807,12 @@ pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Ve
         let x = rect.left() + fraction * rect.width();
         painter.line_segment(
             [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.0, slab_colors.grid),
+            egui::Stroke::new(1.0_f32, slab_colors.grid),
         );
         let y = rect.bottom() - fraction * rect.height();
         painter.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(1.0, slab_colors.grid),
+            egui::Stroke::new(1.0_f32, slab_colors.grid),
         );
     }
 
@@ -827,7 +827,7 @@ pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Ve
         .collect();
     painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
         points,
-        egui::Stroke::new(2.0, EASING_CURVE_COLOR),
+        egui::Stroke::new(2.0_f32, EASING_CURVE_COLOR),
     )));
 }
 

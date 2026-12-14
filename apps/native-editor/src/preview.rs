@@ -4149,7 +4149,7 @@ impl PreviewPane {
                                 glyph_center,
                                 glyph_radius,
                                 Color32::TRANSPARENT,
-                                Stroke::new(1.5, Color32::from_gray(120)),
+                                Stroke::new(1.5_f32, Color32::from_gray(120)),
                             );
                             let triangle = vec![
                                 Pos2::new(

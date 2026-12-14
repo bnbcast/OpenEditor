@@ -792,7 +792,7 @@ fn paint_waveform_overview_painter(
             egui::pos2(rect.left(), center_y),
             egui::pos2(rect.right(), center_y),
         ],
-        egui::Stroke::new(1.0, colors.overview_min),
+        egui::Stroke::new(1.0_f32, colors.overview_min),
     );
 
     // One overview column per pixel across the width, capped exactly
@@ -813,7 +813,7 @@ fn paint_waveform_overview_painter(
                     egui::pos2(x, center_y - hi * half_height),
                     egui::pos2(x, center_y + hi * half_height),
                 ],
-                egui::Stroke::new(1.0, colors.overview_max),
+                egui::Stroke::new(1.0_f32, colors.overview_max),
             );
             if lo > 0.0 {
                 painter.line_segment(
@@ -821,7 +821,7 @@ fn paint_waveform_overview_painter(
                         egui::pos2(x, center_y - lo * half_height),
                         egui::pos2(x, center_y + lo * half_height),
                     ],
-                    egui::Stroke::new(1.0, colors.overview_min),
+                    egui::Stroke::new(1.0_f32, colors.overview_min),
                 );
             }
         }

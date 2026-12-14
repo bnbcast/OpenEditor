@@ -56,6 +56,7 @@
 //! [`intersects_viewport`], [`clip_interaction_needed`],
 //! [`first_tick_at_or_after`], [`marker_x`],
 //! [`marker_x_positions`], [`marker_hover_text`],
+//! [`clip_tooltip_text`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
 //! [`for_each_keyframe_diamond`],
@@ -125,6 +126,11 @@
 //!   diamond's ruler column shows its label ([`marker_hover_text`])
 //!   via the hover response. Markers past the painted timeline end
 //!   are skipped.
+//! - Clips (T2399): hovering a clip shows [`clip_tooltip_text`]
+//!   (its painted [`TimelineClip::display_label`], duration, and
+//!   1-based track) via the clip interact response, so clips too
+//!   narrow for their painted label (the `> 44.0`px paint gate)
+//!   are still identifiable at low zoom.
 //! - Transition spans (T2329): `(start_sec, end_sec, track)` entries
 //!   in [`TimelineState::transition_spans`] paint as translucent
 //!   amber overlays (with edge lines at both ends) on their track
@@ -5767,6 +5773,27 @@ pub fn marker_hover_text(marker: &crate::markers::MarkerView) -> String {
     }
 }
 
+/// Tooltip text for hovering a clip (T2399): its painted name
+/// ([`TimelineClip::display_label`], so a non-normal speed badge
+/// rides along), its duration via [`format_timecode`] (truncating
+/// fractional seconds, sanitizing negative/non-finite to `00:00`,
+/// rolling to `HH:MM:SS` at an hour), and its 1-based track via
+/// [`default_track_name`] — `"Intro — 01:05 · Track 2"`. A clip
+/// whose display label is blank/whitespace-only falls back to the
+/// generic `"Clip"` name. This is the hover identity for clips too
+/// narrow to paint their label (the paint pass gates labels at
+/// `> 44.0`px wide), where the bar alone is anonymous. Pure.
+pub fn clip_tooltip_text(clip: &TimelineClip) -> String {
+    let display_label = clip.display_label();
+    let name = display_label.trim();
+    let name = if name.is_empty() { "Clip" } else { name };
+    format!(
+        "{name} — {} · {}",
+        format_timecode(clip.duration_sec),
+        default_track_name(clip.track)
+    )
+}
+
 /// Timeline length to paint/use: the largest of the declared duration,
 /// every clip's rate-aware end ([`TimelineClip::effective_end`], so a
 /// sped clip contributes `start + duration / rate`), and `0.0`
@@ -6716,6 +6743,17 @@ pub fn timeline_ui_readonly(
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
             let response = ui.interact(clip_interact_rect, clip_id, Sense::click_and_drag());
+            // Clip hover tooltip (T2399): name + duration + track for
+            // bars too narrow to paint their label (see the paint
+            // pass's `> 44.0`px gate); only while hovered, like the
+            // marker tooltip below. `on_hover_text` consumes and
+            // returns the response (egui 0.29), so rebind it — the
+            // click/drag/context-menu handling below is unchanged.
+            let response = if response.hovered() {
+                response.on_hover_text(clip_tooltip_text(clip))
+            } else {
+                response
+            };
             if blade_mode && response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
             }
@@ -11597,6 +11635,45 @@ mod tests {
         assert_eq!(marker_hover_text(&marker(65.0, "  ", "")), "01:05");
         assert_eq!(marker_hover_text(&marker(-1.0, "Intro", "")), "Intro (00:00)");
         assert_eq!(marker_hover_text(&marker(f64::NAN, "Intro", "")), "Intro (00:00)");
+    }
+
+    #[test]
+    fn clip_tooltip_text_shows_label_duration_and_track() {
+        // T2399 table: named clip — trimmed display label, duration
+        // via `format_timecode`, 1-based track (`default_track_name`).
+        let named = TimelineClip::new(1, 10.0, 65.0, "Intro", Color32::BLACK);
+        assert_eq!(clip_tooltip_text(&named), "Intro — 01:05 · Track 2");
+        // Surrounding whitespace in the label is trimmed.
+        let padded = TimelineClip::new(0, 0.0, 5.0, "  Intro  ", Color32::BLACK);
+        assert_eq!(clip_tooltip_text(&padded), "Intro — 00:05 · Track 1");
+        // Absent/blank name falls back to the generic "Clip".
+        let unnamed = TimelineClip::new(2, 0.0, 5.0, "", Color32::BLACK);
+        assert_eq!(clip_tooltip_text(&unnamed), "Clip — 00:05 · Track 3");
+        let blank = TimelineClip::new(0, 0.0, 5.0, "   ", Color32::BLACK);
+        assert_eq!(clip_tooltip_text(&blank), "Clip — 00:05 · Track 1");
+        // Duration formatting reuses `format_timecode`: fractional
+        // truncation, minute/hour rollover.
+        let table: [(f32, &str); 4] = [
+            (0.0, "clip — 00:00 · Track 1"),
+            (59.9, "clip — 00:59 · Track 1"),
+            (60.0, "clip — 01:00 · Track 1"),
+            (3600.0, "clip — 01:00:00 · Track 1"),
+        ];
+        for (duration_sec, expected) in table {
+            let c = TimelineClip::new(0, 0.0, duration_sec, "clip", Color32::BLACK);
+            assert_eq!(clip_tooltip_text(&c), expected, "duration_sec={duration_sec}");
+        }
+        // Negative/non-finite durations (direct pub-field writes,
+        // bypassing `new`'s sanitizer) read as 00:00.
+        let mut bad_duration = clip(0, 0.0, 5.0);
+        bad_duration.duration_sec = -30.0;
+        assert_eq!(clip_tooltip_text(&bad_duration), "clip — 00:00 · Track 1");
+        bad_duration.duration_sec = f32::NAN;
+        assert_eq!(clip_tooltip_text(&bad_duration), "clip — 00:00 · Track 1");
+        // The painted speed badge rides along via `display_label`.
+        let rated =
+            TimelineClip::new(2, 0.0, 4.0, "Intro", Color32::BLACK).with_speed_rate(2.0);
+        assert_eq!(clip_tooltip_text(&rated), "Intro ×2.0 — 00:04 · Track 3");
     }
 
     // -- keyframe diamonds (T602) -------------------------------------------

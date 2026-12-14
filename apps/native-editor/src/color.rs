@@ -1205,7 +1205,7 @@ pub fn paint_histogram(ui: &mut Ui, hist: &RgbaHistogram, size: Vec2) {
     ] {
         painter.add(Shape::Path(PathShape::line(
             histogram_channel_points(rect, bins, max),
-            Stroke::new(1.0, color),
+            Stroke::new(1.0_f32, color),
         )));
     }
 }

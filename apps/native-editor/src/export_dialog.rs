@@ -1453,6 +1453,33 @@ pub struct ExportDialogState {
     /// it to `Info`. Dialog-state only and not persisted/restored,
     /// exactly like [`Self::preset_status`].
     pub preset_status_kind: PresetStatusKind,
+    /// Name of the last named preset successfully loaded or saved
+    /// (default `None`; [`Self::new`] also starts `None`, and
+    /// [`Self::reset`] clears it back to `None`). Shown as the preset
+    /// combo-box's selected text via [`preset_combo_label`], so the
+    /// user can see which preset most recently supplied the settings
+    /// instead of a permanent `"Select preset"` prompt.
+    ///
+    /// Set exactly on the success arms of
+    /// [`Self::apply_named_preset_from`] (`Ok(Some(..))`, to the
+    /// trimmed loaded name -- the by-index
+    /// [`Self::apply_named_preset_at`] delegates there, so it
+    /// inherits this) and [`Self::save_current_preset_to`] (`Ok`,
+    /// to the trimmed saved name). Every failure arm (not-found,
+    /// malformed file, out-of-range index, blank save name) leaves
+    /// it unchanged: the settings were not replaced, so the last
+    /// loaded/saved name still describes them. It is likewise left
+    /// untouched by [`Self::refresh_presets_from`] and
+    /// [`Self::restore_settings_json`].
+    ///
+    /// Known limitation (honest by design, T2400): this is a
+    /// *last-loaded/saved* label, not live-sync. Manual edits to
+    /// `settings` elsewhere in the dialog are not tracked and do not
+    /// clear it, so after such an edit the combo may still name a
+    /// preset the current settings have diverged from, until the
+    /// next successful load/save (or [`Self::reset`]). Dialog-state
+    /// only and not persisted/restored (see [`Self::preset_names`]).
+    pub current_preset_name: Option<String>,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -1478,6 +1505,30 @@ pub fn named_preset_at(state: &ExportDialogState, index: usize) -> Option<&str> 
     state.preset_names.get(index).map(String::as_str)
 }
 
+/// Selected text for the preset picker combo-box: the name of the
+/// last successfully loaded/saved preset
+/// ([`ExportDialogState::current_preset_name`]) when there is one,
+/// else the fixed `"Select preset"` prompt. The combo remains a
+/// transient action menu (choosing an entry applies it immediately);
+/// this label is the only persistent selection cue, which is why it
+/// shows the last loaded/saved name rather than a fixed prompt
+/// (T2400). Pure.
+///
+/// `Some("")` also falls back to the prompt, defensively: the
+/// apply/save cores only ever store a trimmed non-empty name, so an
+/// empty value can only come from direct field assignment. A
+/// non-empty name is returned verbatim (no trimming here -- stored
+/// values are already trimmed by those cores). Manual settings
+/// edits do not clear the stored name (see
+/// [`ExportDialogState::current_preset_name`]'s limitation note), so
+/// this label is "last loaded/saved", not a live-sync indicator.
+pub fn preset_combo_label(current: Option<&str>) -> &str {
+    match current {
+        Some(name) if !name.is_empty() => name,
+        _ => "Select preset",
+    }
+}
+
 impl ExportDialogState {
     /// State with the given settings and no export in flight.
     pub fn new(settings: ExportSettings) -> Self {
@@ -1495,6 +1546,7 @@ impl ExportDialogState {
             preset_name_draft: String::new(),
             preset_status: None,
             preset_status_kind: PresetStatusKind::Info,
+            current_preset_name: None,
             started: false,
             progress: None,
             result: None,
@@ -1554,8 +1606,8 @@ impl ExportDialogState {
     /// doc), re-supplied via [`Self::set_source_dimensions`] on the
     /// next open rather than restored from a snapshot. The
     /// named-preset UI fields (`preset_names` / `preset_name_draft` /
-    /// `preset_status` / `preset_status_kind`) are likewise
-    /// deliberately *not* included:
+    /// `preset_status` / `preset_status_kind` / `current_preset_name`)
+    /// are likewise deliberately *not* included:
     /// they are picker state over the separate named-presets file
     /// (see [`Self::preset_names`]), re-populated via
     /// [`Self::refresh_presets`] on the next open. The dialog-only HDR
@@ -1577,7 +1629,7 @@ impl ExportDialogState {
     /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
     /// `source_dimensions`, the named-preset fields
     /// (`preset_names`/`preset_name_draft`/`preset_status`/
-    /// `preset_status_kind`), and
+    /// `preset_status_kind`/`current_preset_name`), and
     /// `started`/`progress`/`result` are left untouched (restoring
     /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
     /// nor touches the export range, the HDR choices, the source
@@ -1657,7 +1709,8 @@ impl ExportDialogState {
     /// again. On `Err`: `preset_names` is cleared to empty and
     /// `preset_status` becomes the error truncated via
     /// [`truncate_preset_status`] to [`PRESET_STATUS_MAX_CHARS`]
-    /// characters. `settings`, `preset_name_draft`, the dialog-only
+    /// characters. `settings`, `preset_name_draft`,
+    /// `current_preset_name`, the dialog-only
     /// toggles/range/source dimensions and the run state are never
     /// touched.
     pub fn refresh_presets_from(&mut self, path: &Path) {
@@ -1688,14 +1741,18 @@ impl ExportDialogState {
     /// `name` is trimmed (the stored key is trimmed, as in
     /// [`save_named_export_preset`]) and that trimmed name is the one
     /// interpolated into the status strings below. On `Ok(Some)`:
-    /// only `settings` is replaced and `preset_status` becomes
+    /// `settings` is replaced, `current_preset_name` becomes the
+    /// trimmed `name` (the combo's selected text, via
+    /// [`preset_combo_label`]), and `preset_status` becomes
     /// exactly `"Loaded preset {name}"`. On `Ok(None)` (missing file
     /// or missing name -- a blank trimmed name lands here too):
     /// `preset_status` becomes exactly `"Preset not found: {name}"`.
     /// On `Err` (malformed file / bad entry): `preset_status` becomes
     /// the error truncated via [`truncate_preset_status`]. Both
-    /// failure arms return `false` and leave `settings` untouched, as
-    /// do all arms leave `preset_names`/`preset_name_draft`, the
+    /// failure arms return `false` and leave `settings` untouched
+    /// (and `current_preset_name` unchanged, since the settings it
+    /// names are still in place), as do all arms leave
+    /// `preset_names`/`preset_name_draft`, the
     /// dialog-only toggles/range/source dimensions and the run state
     /// untouched.
     pub fn apply_named_preset_from(&mut self, path: &Path, name: &str) -> bool {
@@ -1703,6 +1760,7 @@ impl ExportDialogState {
         match load_named_export_preset(path, name) {
             Ok(Some(settings)) => {
                 self.settings = settings;
+                self.current_preset_name = Some(name.to_string());
                 self.set_preset_status_info(format!("Loaded preset {name}"));
                 true
             }
@@ -1728,7 +1786,8 @@ impl ExportDialogState {
     /// The name is resolved by cloning `preset_names[index]` (the
     /// clone is needed because the delegate takes `&mut self`) and
     /// the call then delegates verbatim to
-    /// [`Self::apply_named_preset`], inheriting its trimming and
+    /// [`Self::apply_named_preset`], inheriting its trimming, its
+    /// `current_preset_name` update on success, and
     /// its exact `preset_status` outcomes (`"Loaded preset {name}"`
     /// on success, `"Preset not found: {name}"` for a listed name
     /// with no file entry, the truncated file error otherwise).
@@ -1786,9 +1845,11 @@ impl ExportDialogState {
     /// writes nothing. On `Err` from the save (e.g. a malformed
     /// existing presets file, which is never clobbered):
     /// `preset_status` becomes the error truncated via
-    /// [`truncate_preset_status`], `preset_names` is left untouched,
-    /// and the result is `false`. On `Ok`: [`Self::refresh_presets_from`]
+    /// [`truncate_preset_status`], `preset_names` is left untouched
+    /// (and `current_preset_name` unchanged), and the result is
+    /// `false`. On `Ok`: [`Self::refresh_presets_from`]
     /// repopulates `preset_names` from the just-written file, then
+    /// `current_preset_name` becomes the trimmed `name` and
     /// `preset_status` becomes exactly `"Saved preset {name}"` (set
     /// after the refresh, whose success arm would otherwise clear
     /// it) and the result is `true`. `settings` and
@@ -1803,6 +1864,7 @@ impl ExportDialogState {
         match save_named_export_preset(path, name, self) {
             Ok(()) => {
                 self.refresh_presets_from(path);
+                self.current_preset_name = Some(name.to_string());
                 self.set_preset_status_info(format!("Saved preset {name}"));
                 true
             }
@@ -1848,8 +1910,11 @@ impl ExportDialogState {
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
     /// the dialog-only HDR choices (`hdr_color_primaries`/
     /// `hdr_color_transfer`/`hdr_color_space` back to `None`), and
-    /// the named-preset draft/status (`preset_name_draft` back to
-    /// empty, `preset_status` back to `None`), back to a pristine
+    /// the named-preset draft/status/last-loaded name
+    /// (`preset_name_draft` back to
+    /// empty, `preset_status` back to `None`,
+    /// `current_preset_name` back to `None` -- the preset combo
+    /// returns to its `"Select preset"` prompt), back to a pristine
     /// dialog. Settings are kept (the toggles and range are not
     /// settings, so they are not kept), as are the caller-supplied
     /// `source_dimensions` (external context the caller re-supplies
@@ -1857,7 +1922,8 @@ impl ExportDialogState {
     /// undo) and the `preset_names` list (external named-presets-file
     /// state the caller re-populates via [`Self::refresh_presets`],
     /// likewise not a dialog edit to undo -- only the in-progress
-    /// draft name and the last operation's status are dialog edits).
+    /// draft name, the last operation's status and the last-loaded
+    /// preset name are dialog edits).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
@@ -1871,6 +1937,7 @@ impl ExportDialogState {
         self.hdr_color_space = None;
         self.preset_name_draft.clear();
         self.clear_preset_status();
+        self.current_preset_name = None;
     }
 
     /// Effective export range `(start_sec, end_sec)` for a timeline of
@@ -2618,9 +2685,14 @@ fn render_hdr_combo(
 ///
 /// Behavior: choosing a combo entry applies that preset immediately
 /// via [`ExportDialogState::apply_named_preset`] (default file,
-/// [`presets_file_path`]) -- the combo is a transient action menu
-/// with a fixed `"Select preset"` prompt, since the state carries no
-/// persistent selection field -- and clicking `"Save preset"` saves
+/// [`presets_file_path`]) -- the combo is a transient action menu,
+/// but its selected text is [`preset_combo_label`] over
+/// `state.current_preset_name`: the last successfully loaded/saved
+/// preset name, or the `"Select preset"` prompt when none has been
+/// loaded/saved yet (T2400). That label is last-loaded state, not
+/// live-sync: manual settings edits elsewhere do not clear it (see
+/// [`ExportDialogState::current_preset_name`]). Clicking
+/// `"Save preset"` saves
 /// the current settings under `state.preset_name_draft` via
 /// [`ExportDialogState::save_current_preset`]; both report through
 /// `preset_status`, rendered below the row as a small label whose
@@ -2643,7 +2715,7 @@ pub fn render_presets_section(ui: &mut Ui, state: &mut ExportDialogState) {
     let mut save_clicked = false;
     ui.horizontal(|ui| {
         egui::ComboBox::from_label("Preset")
-            .selected_text("Select preset")
+            .selected_text(preset_combo_label(state.current_preset_name.as_deref()))
             .show_ui(ui, |ui| {
                 for name in &preset_options {
                     if ui.selectable_label(false, name.as_str()).clicked() {
@@ -3591,6 +3663,7 @@ mod tests {
             "colorTransfer",
             "colorSpace",
             "source_dimensions",
+            "current_preset_name",
         ] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
@@ -5083,6 +5156,14 @@ mod tests {
             PresetStatusKind::Info,
             "new() starts with the default (Info) status kind"
         );
+        assert_eq!(
+            state.current_preset_name, None,
+            "new() starts with no last-loaded preset (combo prompt)"
+        );
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "Select preset"
+        );
 
         // Save (name trimmed, as the file helper also trims): status
         // is the exact Saved string, the list is refreshed, and the
@@ -5099,6 +5180,11 @@ mod tests {
             "save success is an Info status"
         );
         assert_eq!(state.preset_names, vec!["web".to_string()]);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "a successful save records the trimmed name as last-loaded"
+        );
         assert_eq!(
             load_named_export_preset(&path, "web").expect("saved preset loads"),
             Some(settings.clone())
@@ -5117,6 +5203,11 @@ mod tests {
             state.preset_names,
             vec!["archive".to_string(), "web".to_string()],
             "the post-save refresh lists both presets sorted"
+        );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("archive"),
+            "the second save replaces the last-loaded/saved name"
         );
 
         // Apply replaces only the settings (exact Loaded status) and
@@ -5138,8 +5229,19 @@ mod tests {
             state.preset_names,
             vec!["archive".to_string(), "web".to_string()]
         );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "a successful apply records the loaded name for the combo label"
+        );
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "web",
+            "the combo label shows the just-loaded preset, not the prompt"
+        );
 
-        // Missing name: exact not-found status, settings untouched.
+        // Missing name: exact not-found status, settings untouched,
+        // and the last-loaded name unchanged (settings still match it).
         let before = state.settings.clone();
         assert!(!state.apply_named_preset_from(&path, "nope"));
         assert_eq!(
@@ -5152,6 +5254,11 @@ mod tests {
             "a missing preset is an Error status"
         );
         assert_eq!(state.settings, before);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "a failed apply leaves the last-loaded name unchanged"
+        );
 
         // Blank save names: exact empty-name status, nothing written.
         for blank in ["", "   ", "\t\n"] {
@@ -5172,6 +5279,11 @@ mod tests {
             vec!["archive".to_string(), "web".to_string()],
             "blank saves must not add entries"
         );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "blank (failed) saves leave the last-loaded name unchanged"
+        );
 
         // Refresh over a missing file is Ok(empty): names cleared and
         // the stale status cleared too.
@@ -5182,6 +5294,11 @@ mod tests {
             state.preset_status_kind,
             PresetStatusKind::Info,
             "clearing the status resets its kind to the default Info"
+        );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "refresh does not clear the last-loaded name"
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -5227,6 +5344,10 @@ mod tests {
         // settings untouched.
         assert!(!state.apply_named_preset_from(&path, "web"));
         assert_eq!(state.settings, settings_before);
+        assert_eq!(
+            state.current_preset_name, None,
+            "a malformed-file apply failure sets no last-loaded name"
+        );
         let status = state.preset_status.clone().expect("failed apply sets status");
         assert!(
             status.starts_with("invalid named export presets in "),
@@ -5242,6 +5363,10 @@ mod tests {
         // the (unrefreshed) name list is left untouched.
         state.preset_names = vec!["keep".to_string()];
         assert!(!state.save_current_preset_to(&path, "web"));
+        assert_eq!(
+            state.current_preset_name, None,
+            "a malformed-file save failure sets no last-loaded name"
+        );
         assert_eq!(state.preset_names, vec!["keep".to_string()]);
         let status = state.preset_status.clone().expect("failed save sets status");
         assert!(
@@ -5273,11 +5398,13 @@ mod tests {
             assert!(state.preset_name_draft.is_empty());
             assert_eq!(state.preset_status, None);
             assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
+            assert_eq!(state.current_preset_name, None);
         }
 
         let mut state = ExportDialogState::default();
         state.preset_names = vec!["web".to_string()];
         state.preset_name_draft = "draft".to_string();
+        state.current_preset_name = Some("web".to_string());
         state.set_preset_status_info("Saved preset web");
 
         // The preset fields are dialog UI state over the separate
@@ -5291,6 +5418,7 @@ mod tests {
             "preset_name_draft",
             "preset_status",
             "preset_status_kind",
+            "current_preset_name",
         ] {
             assert!(!object.contains_key(field), "{field} leaked");
         }
@@ -5307,9 +5435,14 @@ mod tests {
             Some("Saved preset web")
         );
         assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "restore leaves the last-loaded name untouched"
+        );
 
-        // Reset clears draft + status but keeps the name list (and,
-        // as always, the settings).
+        // Reset clears draft + status + last-loaded name but keeps
+        // the name list (and, as always, the settings).
         let settings_before_reset = state.settings.clone();
         state.reset();
         assert!(state.preset_name_draft.is_empty());
@@ -5318,6 +5451,14 @@ mod tests {
             state.preset_status_kind,
             PresetStatusKind::Info,
             "reset clears the status kind back to the default Info"
+        );
+        assert_eq!(
+            state.current_preset_name, None,
+            "reset clears the last-loaded name (combo prompt returns)"
+        );
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "Select preset"
         );
         assert_eq!(
             state.preset_names,
@@ -5337,6 +5478,7 @@ mod tests {
         let mut state = ExportDialogState::default();
         state.preset_names = vec!["archive".to_string(), "web".to_string()];
         state.preset_name_draft = "my-draft".to_string();
+        state.current_preset_name = Some("web".to_string());
         state.set_preset_status_info("Saved preset web");
         let before = state.clone();
 
@@ -5368,6 +5510,44 @@ mod tests {
         assert_eq!(
             state, before_error,
             "error-status render must not mutate on no-click"
+        );
+    }
+
+    #[test]
+    fn preset_combo_label_shows_last_loaded_name_or_select_prompt() {
+        // T2400: the combo label is `preset_combo_label` over
+        // `current_preset_name` -- the last loaded/saved name when
+        // set, the `"Select preset"` prompt when not (an empty
+        // `Some` cannot arise from the apply/save cores, which trim
+        // and reject blanks, but falls back to the prompt too).
+        for (current, expected) in [
+            (None, "Select preset"),
+            (Some("web"), "web"),
+            (Some("archive"), "archive"),
+            (Some(""), "Select preset"),
+        ] {
+            assert_eq!(preset_combo_label(current), expected, "{current:?}");
+        }
+
+        // Through the state field, exactly as `render_presets_section`
+        // derives the combo's selected text.
+        let mut state = ExportDialogState::default();
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "Select preset",
+            "no preset loaded/saved yet -> prompt"
+        );
+        state.current_preset_name = Some("web".to_string());
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "web",
+            "a loaded/saved preset shows by name"
+        );
+        state.reset();
+        assert_eq!(
+            preset_combo_label(state.current_preset_name.as_deref()),
+            "Select preset",
+            "reset clears the last-loaded name back to the prompt"
         );
     }
 
@@ -5429,6 +5609,11 @@ mod tests {
             state.preset_names,
             vec!["archive".to_string(), "web".to_string()]
         );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("web"),
+            "apply-at delegates to the name-based apply, recording the loaded name"
+        );
 
         assert!(state.apply_named_preset_at_from(&path, 0), "index 0 is archive");
         assert_eq!(state.settings, archive);
@@ -5437,6 +5622,11 @@ mod tests {
             Some("Loaded preset archive")
         );
         assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("archive"),
+            "a second apply-at replaces the last-loaded name"
+        );
 
         // Out-of-range index: exact status, `false`, and settings /
         // draft / names untouched (resolved before any file access).
@@ -5457,6 +5647,11 @@ mod tests {
             state.preset_names,
             vec!["archive".to_string(), "web".to_string()]
         );
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("archive"),
+            "an out-of-range apply-at leaves the last-loaded name unchanged"
+        );
 
         // A listed name with no file entry delegates to the exact
         // not-found outcome, settings untouched.
@@ -5468,6 +5663,11 @@ mod tests {
         );
         assert_eq!(state.preset_status_kind, PresetStatusKind::Error);
         assert_eq!(state.settings, before);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("archive"),
+            "a not-found apply-at leaves the last-loaded name unchanged"
+        );
 
         // A malformed file at a valid index delegates to the file
         // error arm: `false`, status names the file, settings and
@@ -5487,6 +5687,11 @@ mod tests {
             "apply-at reports the file error: {status:?}"
         );
         assert_eq!(state.preset_status_kind, PresetStatusKind::Error);
+        assert_eq!(
+            state.current_preset_name.as_deref(),
+            Some("archive"),
+            "a malformed-file apply-at leaves the last-loaded name unchanged"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5518,6 +5723,7 @@ mod tests {
             );
             assert_eq!(state.settings, settings_before, "{index}");
             assert_eq!(state.preset_names, vec!["web".to_string()], "{index}");
+            assert_eq!(state.current_preset_name, None, "{index}");
         }
 
         assert!(!state.apply_named_preset_at(usize::MAX));
@@ -5539,6 +5745,7 @@ mod tests {
         assert_eq!(empty.preset_status_kind, PresetStatusKind::Error);
         assert_eq!(empty.settings, empty_settings);
         assert!(empty.preset_names.is_empty());
+        assert_eq!(empty.current_preset_name, None);
     }
 
     #[test]

@@ -2768,7 +2768,16 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// (T2202, height-capped to leave room for the recents section),
 /// so cards past the window's edges stay scrollable-reachable
 /// instead of clipped with no affordance — the gallery grid's
-/// single-row layout itself is `templates.rs`-side state. Each
+/// single-row layout itself is `templates.rs`-side state. The
+/// whole welcome column additionally renders inside a page-level
+/// vertical `ScrollArea` (T2401): at small window heights the
+/// recents / actions rows below the gallery stay reachable by
+/// scrolling the page (wheel over the gallery still goes to the
+/// gallery's own viewport), and the gallery cap is computed from
+/// the outer height captured before that scroll area. Content a
+/// caller renders above `show_welcome` in the same panel (the app
+/// shell's new-project form) sits outside the page scroll area
+/// and stays fixed. Each
 /// recent row also has a small Remove button: clicking it removes
 /// that row from `state.recent` for this session (via
 /// [`WelcomeState::remove_recent_project`], applied after the
@@ -2908,250 +2917,310 @@ pub fn show_welcome_with_thumb_loader(
         keyboard_enter_requested = enter;
     }
 
-    ui.vertical_centered(|ui| {
-        ui.add_space(24.0);
-        ui.heading(
-            egui::RichText::new("OpenEditor")
-                .size(36.0)
-                .strong(),
-        );
-        ui.label("Create a new project, start from a template, or open a recent one.");
-
-        // Crash-recovery offer banner (T842), at the top of the
-        // panel. Deferred like the other state changes: the buttons
-        // only record the click here; accept/dismiss are applied
-        // after the layout closure below.
-        if let RecoveryPrompt::Offer { autosave_path, .. } = &state.recovery {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(RECOVERY_BANNER_TEXT).strong());
-            ui.label(autosave_path.display().to_string());
-            ui.horizontal(|ui| {
-                if ui.button(RECOVERY_RECOVER_TEXT).clicked() {
-                    recovery_accept_requested = true;
-                }
-                if ui.button(RECOVERY_DISMISS_TEXT).clicked() {
-                    recovery_dismiss_requested = true;
-                }
-            });
-            ui.add_space(8.0);
-        }
-        ui.add_space(16.0);
-
-        ui.label(egui::RichText::new("New project").size(18.0).strong());
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            // T2384 (R1): centre the card row under its centred
-            // heading. The outer `vertical_centered` centres each
-            // widget, but this `horizontal` row takes the full
-            // width and left-packs its cards, so the heading
-            // floated centred over a left-aligned row (and off
-            // the centred 420 px form column above in the app
-            // shell). Lead with half the slack: the row's width
-            // is the cards' min size plus the inter-card item
-            // spacing; when the panel is narrower than the row
-            // the lead is 0 and the layout is exactly as before.
-            let card_min_size = egui::vec2(190.0, 140.0);
-            let card_count = ProjectFormat::ALL.len() as f32;
-            let cards_width = card_min_size.x * card_count
-                + ui.ctx().style().spacing.item_spacing.x * (card_count - 1.0);
-            let leading_space = ((ui.available_width() - cards_width) / 2.0).max(0.0);
-            ui.add_space(leading_space);
-            for format in ProjectFormat::ALL {
-                let spec = format.spec();
-                let card_text = format!(
-                    "{}\n{}\n{} · {} fps\n{}",
-                    format.label(),
-                    format.aspect_label(),
-                    format.dimensions_label(),
-                    spec.fps,
-                    format.description(),
+    // Page-level scroll (T2401, T2384 residual): wrap the whole
+    // welcome column in a vertical `ScrollArea` so the recents /
+    // actions rows below the gallery stay reachable at small
+    // window heights (previously they fell below the fold with no
+    // scroll affordance; only the gallery had its own viewport,
+    // T2202). The gallery's nested both-axis `ScrollArea` inside
+    // keeps its own viewport: egui routes the wheel to the
+    // innermost hovered scroll area, so wheel-over-gallery still
+    // scrolls the gallery and wheel elsewhere scrolls the page.
+    // `auto_shrink([false, true])` mirrors the gallery viewport's
+    // params (T2202): full width, and the height shrinks to the
+    // content when it fits (so a caller rendering below this
+    // column in the same panel keeps that content in place when
+    // the column fits) while filling the available height and
+    // scrolling when it does not. Content a caller renders
+    // *above* `show_welcome` in the same panel (the app shell's
+    // new-project form, `show_welcome_with_new_project_form`) is
+    // outside this scroll area and stays fixed — acceptable: the
+    // form is the primary action and stays always visible. The
+    // keyboard-navigation read above runs before this wrapper and
+    // is unaffected: a vertical `ScrollArea` consumes the wheel
+    // only (arrows/Enter are read pre-layout, above).
+    //
+    // The gallery height cap below must not read the inner
+    // `ui.available_height()` alone: inside a scroll area that is
+    // the viewport height minus what is above the cursor on some
+    // egui generations and unbounded on others, so capture the
+    // outer available height before entering the scroll area and
+    // subtract the height consumed above the gallery (measured
+    // inside, from the column top — scroll-offset invariant) at
+    // the cap site, preserving the pre-T2401 cap semantics.
+    let page_height = ui.available_height();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.heading(
+                    egui::RichText::new("OpenEditor")
+                        .size(36.0)
+                        .strong(),
                 );
-                let card =
-                    egui::Button::new(egui::RichText::new(card_text)).min_size(card_min_size);
-                if ui.add(card).clicked() {
-                    action = WelcomeAction::NewProject(spec);
+                ui.label("Create a new project, start from a template, or open a recent one.");
+
+                // Crash-recovery offer banner (T842), at the top of the
+                // panel. Deferred like the other state changes: the buttons
+                // only record the click here; accept/dismiss are applied
+                // after the layout closure below.
+                if let RecoveryPrompt::Offer { autosave_path, .. } = &state.recovery {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(RECOVERY_BANNER_TEXT).strong());
+                    ui.label(autosave_path.display().to_string());
+                    ui.horizontal(|ui| {
+                        if ui.button(RECOVERY_RECOVER_TEXT).clicked() {
+                            recovery_accept_requested = true;
+                        }
+                        if ui.button(RECOVERY_DISMISS_TEXT).clicked() {
+                            recovery_dismiss_requested = true;
+                        }
+                    });
+                    ui.add_space(8.0);
                 }
-            }
-        });
+                ui.add_space(16.0);
 
-        // Templates gallery (T631), below the format cards. It
-        // renders its own heading/pills/grid; a picked template maps
-        // to `WelcomeAction::UseTemplate` (see the `From` impl).
-        //
-        // T2202 scroll viewport: this call used to be bare in the
-        // panel (no `ScrollArea` anywhere on the welcome path), and
-        // live GUI checks (`gui-check-3.png` / `gui-check-7.png`)
-        // showed the card row running past the window's bottom and
-        // right edges with no scroll affordance — later cards were
-        // clipped unreachable. The gallery grid itself lays its
-        // cards out in one endless row (its `egui::Grid` never calls
-        // `end_row()` — see the `templates.rs` gallery; the proper
-        // wrap-to-column-count fix belongs there), so the welcome
-        // side scrolls both axes: cards past the right edge stay
-        // reachable, and the height cap (remaining height minus a
-        // reserve for the recents section below, floored so the
-        // gallery keeps a usable viewport at small heights) keeps
-        // the gallery from painting over the fold.
-        ui.add_space(24.0);
-        // T2384 (R1): the reserve below the gallery is measured
-        // from the recents section that actually follows (see the
-        // layout after the `ScrollArea`) instead of the flat
-        // 200 px T2202 used. The flat reserve over-estimated the
-        // empty-list section (the first-run screenshot case: its
-        // true height is ~120 px, so the cap landed on the
-        // 240 px floor and cut the first template row after its
-        // title line) and under-estimated a populated list
-        // (each row is a [`THUMB_SLOT_HEIGHT`] thumbnail), which
-        // pushed recents past the fold. Pieces, top to bottom:
-        // the 24 px space above "Recent projects", its header
-        // row, the 8 px space, the rows (or the single
-        // loading/empty/no-match label), the 16 px space and
-        // the Open/Browse actions row; the 28 px figures cover
-        // the tallest widget in each horizontal row (18 pt
-        // heading / buttons), and the final term covers the
-        // inter-widget item spacing between those blocks. The
-        // visible-row count is the same query the rows below
-        // render through, read before the gallery paints.
-        const GALLERY_MIN_HEIGHT: f32 = 240.0;
-        let visible_recent_rows = state.visible_ordered_recent_indices().len();
-        let recents_rows_height = if visible_recent_rows > 0 {
-            visible_recent_rows as f32 * THUMB_SLOT_HEIGHT
-                + (visible_recent_rows - 1) as f32 * ui.ctx().style().spacing.item_spacing.y
-        } else {
-            // One status label line (loading / empty / no-match).
-            24.0
-        };
-        let gallery_recents_reserve_height =
-            24.0 + 28.0 + 8.0 + recents_rows_height + 16.0 + 28.0 + 12.0;
-        let gallery_max_height =
-            (ui.available_height() - gallery_recents_reserve_height).max(GALLERY_MIN_HEIGHT);
-        let templates_action = egui::ScrollArea::both()
-            .auto_shrink([false, true])
-            .max_height(gallery_max_height)
-            .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
-            .inner;
-        let mapped_action = WelcomeAction::from(templates_action);
-        if !mapped_action.is_none() {
-            action = mapped_action;
-        }
-
-        ui.add_space(24.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Recent projects").size(18.0).strong());
-            if ui.button("Refresh").clicked() {
-                refresh_requested = true;
-            }
-            // Recents search (T875), in the section header: bound
-            // directly to the query the rows below filter through.
-            // Disabled while the list is empty (T2252, from the T2202
-            // audit): egui still paints the field — greyed text/hint,
-            // like the bottom Open button below — but it cannot take
-            // focus or edits that would only filter nothing.
-            ui.add_enabled(
-                !state.recent.is_empty(),
-                egui::TextEdit::singleline(&mut state.recents_query)
-                    .hint_text(RECENTS_SEARCH_HINT_TEXT)
-                    .desired_width(220.0),
-            );
-        });
-        ui.add_space(8.0);
-
-        // Render through full-list indices in pinned-first display
-        // order (see `WelcomeState::visible_ordered_recent_indices`,
-        // built on [`WelcomeState::ordered_recents`]), so
-        // `clicked_row`, the row Open/Remove/Pin buttons and the
-        // thumb-texture lookup (resolved over the full list above)
-        // all keep their original-index meaning under an active
-        // filter and a non-empty pin list.
-        let visible_indices = state.visible_ordered_recent_indices();
-        if state.is_scan_pending() && state.recent.is_empty() {
-            // First async scan still in flight (T1132): loading
-            // placeholder, not the empty text. A pending refresh
-            // with rows already listed falls through to them.
-            ui.label(LOADING_RECENT_TEXT);
-        } else if state.recent.is_empty() {
-            ui.label(EMPTY_RECENT_TEXT);
-        } else if visible_indices.is_empty() {
-            ui.label(NO_MATCHING_RECENT_TEXT);
-        } else {
-            let selected_index = state.selected;
-            for index in visible_indices {
-                let project = &state.recent[index];
-                // Read before the row closure (like `selected_index`
-                // above), so the nested closure only captures the
-                // `bool`, never `state` itself.
-                let project_is_pinned = state.is_pinned(&project.path);
+                ui.label(egui::RichText::new("New project").size(18.0).strong());
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let texture = thumb_textures
-                        .get(index)
-                        .and_then(|texture| texture.as_ref());
-                    show_thumb_slot(ui, texture);
-                    if ui
-                        .selectable_label(selected_index == Some(index), project.name.as_str())
-                        .clicked()
-                    {
-                        clicked_row = Some(index);
-                    }
-                    ui.label(format!("Modified {}", project.modified_label()));
-                    if ui.button("Open").clicked() {
-                        open_path = Some(project.path.clone());
-                    }
-                    if ui
-                        .button("Remove")
-                        .on_hover_text(
-                            "Remove from the recent list (does not delete the file)",
-                        )
-                        .clicked()
-                    {
-                        remove_path = Some(project.path.clone());
-                    }
-                    // Pin/Unpin toggle (labelled from the current
-                    // pin state): deferred like Remove — the click
-                    // only records the path here; `pin` / `unpin`
-                    // (and the `PinToggle` action) are applied
-                    // after the layout closure.
-                    let pin_label = if project_is_pinned { "Unpin" } else { "Pin" };
-                    let pin_hover = if project_is_pinned {
-                        "Unpin from the top of the recent list"
-                    } else {
-                        "Pin to the top of the recent list"
-                    };
-                    if ui.button(pin_label).on_hover_text(pin_hover).clicked() {
-                        pin_toggle_path = Some(project.path.clone());
+                    // T2384 (R1): centre the card row under its centred
+                    // heading. The outer `vertical_centered` centres each
+                    // widget, but this `horizontal` row takes the full
+                    // width and left-packs its cards, so the heading
+                    // floated centred over a left-aligned row (and off
+                    // the centred 420 px form column above in the app
+                    // shell). Lead with half the slack: the row's width
+                    // is the cards' min size plus the inter-card item
+                    // spacing; when the panel is narrower than the row
+                    // the lead is 0 and the layout is exactly as before.
+                    let card_min_size = egui::vec2(190.0, 140.0);
+                    let card_count = ProjectFormat::ALL.len() as f32;
+                    let cards_width = card_min_size.x * card_count
+                        + ui.ctx().style().spacing.item_spacing.x * (card_count - 1.0);
+                    let leading_space = ((ui.available_width() - cards_width) / 2.0).max(0.0);
+                    ui.add_space(leading_space);
+                    for format in ProjectFormat::ALL {
+                        let spec = format.spec();
+                        let card_text = format!(
+                            "{}\n{}\n{} · {} fps\n{}",
+                            format.label(),
+                            format.aspect_label(),
+                            format.dimensions_label(),
+                            spec.fps,
+                            format.description(),
+                        );
+                        let card =
+                            egui::Button::new(egui::RichText::new(card_text)).min_size(card_min_size);
+                        if ui.add(card).clicked() {
+                            action = WelcomeAction::NewProject(spec);
+                        }
                     }
                 });
-            }
-        }
 
-        ui.add_space(16.0);
-        // Welcome actions (T2196): Open (selection-gated, as before)
-        // beside Browse (always enabled — it is the way to open a
-        // project outside the scanned recents list). Browse only
-        // records the deferred flag; the action is resolved after
-        // the closure like the Open path below.
-        ui.horizontal(|ui| {
-            let can_open = state.selected_project().is_some();
-            if ui
-                .add_enabled(can_open, egui::Button::new("Open"))
-                .clicked()
-            {
-                if let Some(project) = state.selected_project() {
-                    open_path = Some(project.path.clone());
+                // Templates gallery (T631), below the format cards. It
+                // renders its own heading/pills/grid; a picked template maps
+                // to `WelcomeAction::UseTemplate` (see the `From` impl).
+                //
+                // T2202 scroll viewport: this call used to be bare in the
+                // panel (no `ScrollArea` anywhere on the welcome path), and
+                // live GUI checks (`gui-check-3.png` / `gui-check-7.png`)
+                // showed the card row running past the window's bottom and
+                // right edges with no scroll affordance — later cards were
+                // clipped unreachable. The gallery grid itself lays its
+                // cards out in one endless row (its `egui::Grid` never calls
+                // `end_row()` — see the `templates.rs` gallery; the proper
+                // wrap-to-column-count fix belongs there), so the welcome
+                // side scrolls both axes: cards past the right edge stay
+                // reachable, and the height cap (remaining height minus a
+                // reserve for the recents section below, floored so the
+                // gallery keeps a usable viewport at small heights) keeps
+                // the gallery from painting over the fold.
+                //
+                // T2401: this viewport now nests inside the page-level
+                // vertical `ScrollArea` wrapping the whole column (see
+                // the wrapper comment at the layout entry). Wheel over
+                // the gallery goes to this innermost area; wheel
+                // elsewhere scrolls the page to the recents below. The
+                // cap therefore no longer reads the inner
+                // `ui.available_height()` (see below).
+                ui.add_space(24.0);
+                // T2384 (R1): the reserve below the gallery is measured
+                // from the recents section that actually follows (see the
+                // layout after the `ScrollArea`) instead of the flat
+                // 200 px T2202 used. The flat reserve over-estimated the
+                // empty-list section (the first-run screenshot case: its
+                // true height is ~120 px, so the cap landed on the
+                // 240 px floor and cut the first template row after its
+                // title line) and under-estimated a populated list
+                // (each row is a [`THUMB_SLOT_HEIGHT`] thumbnail), which
+                // pushed recents past the fold. Pieces, top to bottom:
+                // the 24 px space above "Recent projects", its header
+                // row, the 8 px space, the rows (or the single
+                // loading/empty/no-match label), the 16 px space and
+                // the Open/Browse actions row; the 28 px figures cover
+                // the tallest widget in each horizontal row (18 pt
+                // heading / buttons), and the final term covers the
+                // inter-widget item spacing between those blocks. The
+                // visible-row count is the same query the rows below
+                // render through, read before the gallery paints.
+                const GALLERY_MIN_HEIGHT: f32 = 240.0;
+                let visible_recent_rows = state.visible_ordered_recent_indices().len();
+                let recents_rows_height = if visible_recent_rows > 0 {
+                    visible_recent_rows as f32 * THUMB_SLOT_HEIGHT
+                        + (visible_recent_rows - 1) as f32 * ui.ctx().style().spacing.item_spacing.y
+                } else {
+                    // One status label line (loading / empty / no-match).
+                    24.0
+                };
+                let gallery_recents_reserve_height =
+                    24.0 + 28.0 + 8.0 + recents_rows_height + 16.0 + 28.0 + 12.0;
+                // T2401 cap basis: `page_height` was captured before
+                // the page-level `ScrollArea::vertical` (inside it,
+                // `available_height()` is the scroll viewport's
+                // remainder — generation-dependent — not the panel's).
+                // Subtracting the cursor advance from the column top
+                // to this point (scroll-offset invariant: both ends
+                // shift together) recovers the pre-T2401
+                // `available_height()` the old formula used, so the
+                // reserve + floor semantics are unchanged. No
+                // `templates.rs` change is needed: `show_templates_gallery`
+                // takes no height parameter and reads no height (only
+                // the width, for its column count) — this welcome-side
+                // `ScrollArea::both().max_height(..)` is the sole cap.
+                let consumed_above_gallery =
+                    ui.next_widget_position().y - ui.min_rect().min.y;
+                let gallery_max_height = (page_height - consumed_above_gallery
+                    - gallery_recents_reserve_height)
+                    .max(GALLERY_MIN_HEIGHT);
+                let templates_action = egui::ScrollArea::both()
+                    .auto_shrink([false, true])
+                    .max_height(gallery_max_height)
+                    .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
+                    .inner;
+                let mapped_action = WelcomeAction::from(templates_action);
+                if !mapped_action.is_none() {
+                    action = mapped_action;
                 }
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                if ui.button(BROWSE_PROJECT_TEXT).clicked() {
-                    browse_requested = true;
+
+                ui.add_space(24.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Recent projects").size(18.0).strong());
+                    if ui.button("Refresh").clicked() {
+                        refresh_requested = true;
+                    }
+                    // Recents search (T875), in the section header: bound
+                    // directly to the query the rows below filter through.
+                    // Disabled while the list is empty (T2252, from the T2202
+                    // audit): egui still paints the field — greyed text/hint,
+                    // like the bottom Open button below — but it cannot take
+                    // focus or edits that would only filter nothing.
+                    ui.add_enabled(
+                        !state.recent.is_empty(),
+                        egui::TextEdit::singleline(&mut state.recents_query)
+                            .hint_text(RECENTS_SEARCH_HINT_TEXT)
+                            .desired_width(220.0),
+                    );
+                });
+                ui.add_space(8.0);
+
+                // Render through full-list indices in pinned-first display
+                // order (see `WelcomeState::visible_ordered_recent_indices`,
+                // built on [`WelcomeState::ordered_recents`]), so
+                // `clicked_row`, the row Open/Remove/Pin buttons and the
+                // thumb-texture lookup (resolved over the full list above)
+                // all keep their original-index meaning under an active
+                // filter and a non-empty pin list.
+                let visible_indices = state.visible_ordered_recent_indices();
+                if state.is_scan_pending() && state.recent.is_empty() {
+                    // First async scan still in flight (T1132): loading
+                    // placeholder, not the empty text. A pending refresh
+                    // with rows already listed falls through to them.
+                    ui.label(LOADING_RECENT_TEXT);
+                } else if state.recent.is_empty() {
+                    ui.label(EMPTY_RECENT_TEXT);
+                } else if visible_indices.is_empty() {
+                    ui.label(NO_MATCHING_RECENT_TEXT);
+                } else {
+                    let selected_index = state.selected;
+                    for index in visible_indices {
+                        let project = &state.recent[index];
+                        // Read before the row closure (like `selected_index`
+                        // above), so the nested closure only captures the
+                        // `bool`, never `state` itself.
+                        let project_is_pinned = state.is_pinned(&project.path);
+                        ui.horizontal(|ui| {
+                            let texture = thumb_textures
+                                .get(index)
+                                .and_then(|texture| texture.as_ref());
+                            show_thumb_slot(ui, texture);
+                            if ui
+                                .selectable_label(selected_index == Some(index), project.name.as_str())
+                                .clicked()
+                            {
+                                clicked_row = Some(index);
+                            }
+                            ui.label(format!("Modified {}", project.modified_label()));
+                            if ui.button("Open").clicked() {
+                                open_path = Some(project.path.clone());
+                            }
+                            if ui
+                                .button("Remove")
+                                .on_hover_text(
+                                    "Remove from the recent list (does not delete the file)",
+                                )
+                                .clicked()
+                            {
+                                remove_path = Some(project.path.clone());
+                            }
+                            // Pin/Unpin toggle (labelled from the current
+                            // pin state): deferred like Remove — the click
+                            // only records the path here; `pin` / `unpin`
+                            // (and the `PinToggle` action) are applied
+                            // after the layout closure.
+                            let pin_label = if project_is_pinned { "Unpin" } else { "Pin" };
+                            let pin_hover = if project_is_pinned {
+                                "Unpin from the top of the recent list"
+                            } else {
+                                "Pin to the top of the recent list"
+                            };
+                            if ui.button(pin_label).on_hover_text(pin_hover).clicked() {
+                                pin_toggle_path = Some(project.path.clone());
+                            }
+                        });
+                    }
                 }
-            }
-            #[cfg(target_os = "android")]
-            {
-                ui.add_enabled(false, egui::Button::new(BROWSE_PROJECT_TEXT))
-                    .on_hover_text("File picker not available on Android yet");
-            }
+
+                ui.add_space(16.0);
+                // Welcome actions (T2196): Open (selection-gated, as before)
+                // beside Browse (always enabled — it is the way to open a
+                // project outside the scanned recents list). Browse only
+                // records the deferred flag; the action is resolved after
+                // the closure like the Open path below.
+                ui.horizontal(|ui| {
+                    let can_open = state.selected_project().is_some();
+                    if ui
+                        .add_enabled(can_open, egui::Button::new("Open"))
+                        .clicked()
+                    {
+                        if let Some(project) = state.selected_project() {
+                            open_path = Some(project.path.clone());
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if ui.button(BROWSE_PROJECT_TEXT).clicked() {
+                            browse_requested = true;
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        ui.add_enabled(false, egui::Button::new(BROWSE_PROJECT_TEXT))
+                            .on_hover_text("File picker not available on Android yet");
+                    }
+                });
+            });
         });
-    });
 
     // Persist the gallery's pill selection (see the copy note above).
     state.templates_state = templates_state;
@@ -4527,6 +4596,44 @@ mod tests {
             assert_eq!(action, WelcomeAction::None);
             assert!(state.recent.is_empty());
             assert_eq!(state.selected, None);
+            assert_eq!(state.templates_state, TemplatesState::default());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_welcome_page_scroll_without_clicks() {
+        // T2401 render smoke (mirrors the templates-scroll smoke
+        // above): the whole welcome column now renders inside a
+        // page-level vertical `ScrollArea` (with the gallery's own
+        // both-axis viewport nested inside it, its height cap now
+        // derived from the outer height captured before the page
+        // scroll). A no-input frame — the headless harness has a
+        // zero-size viewport, exercising the page scroll area at
+        // zero height and the gallery cap's floor — renders without
+        // panicking, emits no action, and leaves state (including
+        // the gallery pill filter written back after the layout
+        // closure) unchanged. Populated recents exercise the
+        // cap's non-empty reserve branch.
+        let dir = temp_fixture_dir("page-scroll-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        state.recent = vec![
+            recent("a.oreel", Some(at(20))),
+            recent("b.oreel", Some(at(10))),
+        ];
+        state.selected = Some(0);
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                action = show_welcome_panel(ctx, &mut state);
+            });
+            assert_eq!(action, WelcomeAction::None);
+            assert_eq!(state.recent.len(), 2);
+            assert_eq!(state.selected, Some(0));
             assert_eq!(state.templates_state, TemplatesState::default());
         }
 
