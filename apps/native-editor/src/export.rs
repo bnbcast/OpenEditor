@@ -14349,7 +14349,10 @@ mod tests {
             );
             export_spec_fx_parse(value)
         };
-        let find = |audio: &[crate::audio_mixdown::MixdownClip], source: &str| {
+        fn find<'a>(
+            audio: &'a [crate::audio_mixdown::MixdownClip],
+            source: &str,
+        ) -> &'a crate::audio_mixdown::MixdownClip {
             match audio
                 .iter()
                 .find(|clip| clip.source == PathBuf::from(source))
@@ -14357,7 +14360,7 @@ mod tests {
                 Some(clip) => clip,
                 None => panic!("no mixdown clip for {source}: {audio:?}"),
             }
-        };
+        }
 
         // audioFade === true: A keeps its longer 0.9 fade-out, B
         // gains fade_in = D/2 = 0.5 (no acrossfade; audio specs
