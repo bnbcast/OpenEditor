@@ -9,14 +9,14 @@
 //! ## INTEGRATOR WIRING (do not edit here; `commands/mod.rs` + `lib.rs` own it)
 //!
 //! 1. Declare the module in `src/commands/mod.rs`:
-//!    ```rust
+//!    ```text
 //!    pub mod mcp_files;
 //!    ```
 //! 2. Append ALL of these to the SINGLE existing
 //!    `tauri::generate_handler![...]` list in `crate::run` (`src/lib.rs`).
 //!    T25 already wired that one handler with ~129 commands — do NOT add a
 //!    second `generate_handler!` / `.invoke_handler(...)`:
-//!    ```rust
+//!    ```text
 //!    commands::mcp_files::mcp_app_info,
 //!    commands::mcp_files::mcp_files_resolve,
 //!    commands::mcp_files::mcp_files_resolve_files,

@@ -5,7 +5,7 @@
 //!
 //! 1. Declare the module in `src/commands/mod.rs`:
 //!
-//!    ```rust
+//!    ```text
 //!    pub mod window;
 //!    ```
 //!
@@ -30,7 +30,7 @@
 //!
 //!    (a) Builder-wide (also covers windows created after startup):
 //!
-//!    ```rust
+//!    ```text
 //!    use tauri::Manager as _;
 //!    tauri::Builder::default()
 //!        .on_window_event(|window, event| {
@@ -52,7 +52,7 @@
 //!    (b) Per-window listeners for windows existing at `.setup()` time
 //!    (windows created later need another `install_close_guard` call):
 //!
-//!    ```rust
+//!    ```text
 //!    .setup(|app| {
 //!        commands::window::install_close_guard(app.handle());
 //!        Ok(())
@@ -64,7 +64,7 @@
 //!    (Cmd+Q / `AppHandle::exit`) through the same guard instead of exiting
 //!    past unsaved work:
 //!
-//!    ```rust
+//!    ```text
 //!    use tauri::Manager as _;
 //!    app.run(|app_handle, event| {
 //!        if let tauri::RunEvent::ExitRequested { api, .. } = event {

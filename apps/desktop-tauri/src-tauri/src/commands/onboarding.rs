@@ -5,12 +5,12 @@
 //! INTEGRATOR WIRING (do not edit here; `src/lib.rs` owns registration):
 //!
 //! 1. Declare the module in `src/commands/mod.rs`:
-//!    ```rust
+//!    ```text
 //!    pub mod onboarding;
 //!    ```
 //! 2. Add ALL of these to the single `tauri::generate_handler![...]` list in
 //!    `crate::run` (`src/lib.rs`):
-//!    ```rust
+//!    ```text
 //!    commands::onboarding::onboarding_get_state,
 //!    commands::onboarding::onboarding_set_state,
 //!    commands::onboarding::onboarding_skip,
