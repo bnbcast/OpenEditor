@@ -14166,9 +14166,14 @@ impl NativeEditorApp {
     /// transport is forced paused each frame (the editor's shortcuts/
     /// tick/audio sync already ran earlier this frame, so a spacebar
     /// press in Source mode can advance the timeline cursor by one tick
-    /// before this pause lands — documented limitation; source playback
-    /// is video-only, preview audio stays slaved to the canonical
-    /// programme transport). Entering Source loads the clip's media
+    /// before this pause lands — documented limitation). Preview
+    /// audio is NOT slaved to the canonical transport here since
+    /// T2397: `sync_preview_audio` delegates to
+    /// `sync_source_preview_audio` in Source (the selected clip's
+    /// file at the pane playhead, under the pane transport; the
+    /// programme render check is deferred until Program resumes),
+    /// with the same one-frame lag as the video bridge. Entering
+    /// Source loads the clip's media
     /// from its start (`load_source` resets the pane playhead);
     /// `load_preview_for_selection` keeps the pane file following the
     /// timeline selection in both tabs, and the stale check below
@@ -14180,7 +14185,18 @@ impl NativeEditorApp {
     fn central_preview_ui(&mut self, ctx: &egui::Context) {
         let source_target = self.preview_source_target();
         let source_enabled = source_target.is_some();
+        let tab_before = self.preview_tab;
         self.preview_tab = preview_tab_after(self.preview_tab, None, source_enabled);
+        // T2397: leaving Source via the forced fallback (selection
+        // lost) gates the sink off now; the next `sync_preview_audio`
+        // re-slaves it to the canonical transport, where the D4
+        // play-edge render check restores the programme (a displaced
+        // programme WAV is re-rendered there, never reloaded here).
+        if audio_source_action(tab_before, self.preview_tab)
+            == AudioSourceAction::RestoreProgramme
+        {
+            self.audio_preview.pause();
+        }
         let mirrored_playhead = self.transport.playhead_sec;
         if self.preview_tab == PreviewTab::Source {
             self.transport.pause();
@@ -14295,7 +14311,22 @@ impl NativeEditorApp {
             });
             let new_tab = preview_tab_after(self.preview_tab, clicked_tab, source_enabled);
             if new_tab != self.preview_tab {
+                let tab_before = self.preview_tab;
                 self.preview_tab = new_tab;
+                // T2397: either crossing gates the sink this frame
+                // (the load/reload itself is owned by
+                // `sync_preview_audio` / `sync_source_preview_audio`
+                // next frame, deduped by `audio_source_key`):
+                // entering Source stops canonical programme audio
+                // now; returning to Program stops Source audio
+                // before the D4 render check runs on the next play
+                // edge. `pause()` is a bare atomic gate store when
+                // no engine exists yet — it spawns nothing.
+                match audio_source_action(tab_before, new_tab) {
+                    AudioSourceAction::LoadSourceAtPanePlayhead
+                    | AudioSourceAction::RestoreProgramme => self.audio_preview.pause(),
+                    AudioSourceAction::Keep => {}
+                }
                 if new_tab == PreviewTab::Source {
                     self.transport.pause();
                     if let Some(want) = source_target.clone() {
@@ -22335,6 +22366,119 @@ mod tests {
         assert!(!app.audio_preview.is_playing());
         assert!(app.audio_programme_pending.is_none());
         assert_eq!(app.audio_programme_loaded_hash, None);
+    }
+
+    #[test]
+    fn audio_source_action_table_and_blank_seed() {
+        // T2397: only the two crossings owe the sink an action;
+        // same-tab frames (the overwhelmingly common case) keep.
+        // Mirrors the T2291 `preview_tab_after` table shape.
+        assert_eq!(
+            audio_source_action(PreviewTab::Program, PreviewTab::Source),
+            AudioSourceAction::LoadSourceAtPanePlayhead
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Source, PreviewTab::Program),
+            AudioSourceAction::RestoreProgramme
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Program, PreviewTab::Program),
+            AudioSourceAction::Keep
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Source, PreviewTab::Source),
+            AudioSourceAction::Keep
+        );
+        // Blank seed: no Source load is awaiting a `Loaded`.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.audio_source_awaiting_load);
+    }
+
+    #[test]
+    fn sync_preview_audio_source_tab_bogus_clip_unloads_without_displacing_programme() {
+        // T2397 headless evidence: in Source with a selected clip
+        // whose file does not exist, the sync must latch the wanted
+        // path as the dedupe key, unload (never loaded/playing, no
+        // engine spawned), record the PANE snapshot (rate 1.0) as
+        // the diff baseline, and — because no load was issued —
+        // leave the programme loaded hash untouched (displacement
+        // invalidation is tied to an actual load, see the real-file
+        // test below). The canonical transport state is irrelevant
+        // here: the Source branch never reads it.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.preview_tab = PreviewTab::Source;
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(PathBuf::from("openreel-t2397-no-such-clip.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        app.audio_programme_loaded_hash = Some(7);
+        // Pane paused, so the diff is None and no PlayAt spawns the
+        // engine; the snapshot assertion below still pins the pane
+        // origin (playhead 2.0, rate 1.0 — the canonical transport
+        // is paused at 0.0 rate 1.0 in this blank app, so a
+        // canonical snapshot would read playhead 0.0).
+        app.preview.transport.playhead_sec = 2.0;
+        app.preview.transport.duration_sec = 9.0;
+        app.sync_preview_audio(&egui::Context::default());
+        assert_eq!(
+            app.audio_source_key,
+            Some(PathBuf::from("openreel-t2397-no-such-clip.mov"))
+        );
+        assert!(!app.audio_preview.is_loaded());
+        assert!(!app.audio_preview.is_playing());
+        assert!(!app.audio_preview.is_ready(), "unload spawns no engine");
+        assert!(!app.audio_source_awaiting_load);
+        assert_eq!(app.audio_programme_loaded_hash, Some(7));
+        assert!(app.audio_snapshot.is_some());
+        let snapshot = app.audio_snapshot.expect("pane snapshot recorded");
+        assert!(!snapshot.playing);
+        assert_eq!(snapshot.rate, 1.0);
+        assert_eq!(snapshot.playhead_sec, 2.0);
+        // Second frame: dedupe key matches, still no load attempt.
+        app.sync_preview_audio(&egui::Context::default());
+        assert!(!app.audio_preview.is_loaded());
+        assert!(!app.audio_source_awaiting_load);
+    }
+
+    #[test]
+    fn sync_preview_audio_source_tab_real_file_displaces_programme() {
+        // T2397 displacement evidence (synchronous state only — the
+        // decode/`Loaded` lands on the engine thread and is not
+        // asserted): in Source with a real selected file and a
+        // programme hash loaded, the first sync issues the Source
+        // load, arms the awaiting late-start, and invalidates the
+        // programme reuse (loaded hash cleared, stale armed,
+        // programme awaiting cleared) so the next Program play edge
+        // re-renders instead of "reusing" the Source file.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.preview_tab = PreviewTab::Source;
+        let source_path = std::env::temp_dir().join("openreel-t2397-source.wav");
+        std::fs::write(&source_path, vec![0_u8; 44]).expect("write stub source file");
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: None,
+            model_media_id: None,
+            path: Some(source_path.clone()),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        app.audio_programme_loaded_hash = Some(7);
+        app.audio_programme_awaiting_load = true;
+        app.audio_programme_stale = false;
+        app.sync_preview_audio(&egui::Context::default());
+        assert_eq!(app.audio_source_key, Some(source_path.clone()));
+        // No awaiting assert: the invalid stub WAV may error-settle
+        // on the engine thread and drain as an EngineError within
+        // this same sync on a fast machine; the displacement state
+        // below is settling-independent.
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert!(!app.audio_programme_awaiting_load);
+        assert!(app.audio_programme_stale);
+        let _ = std::fs::remove_file(&source_path);
     }
 
     #[test]
