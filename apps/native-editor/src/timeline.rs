@@ -314,7 +314,7 @@
 
 use egui::{
     Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Shape, Stroke,
-    TextureId, Ui, Vec2,
+    TextureId, Ui, Vec2, Visuals,
 };
 
 use std::borrow::Cow;
@@ -1016,8 +1016,100 @@ pub fn track_header_button_active_color(button: TrackHeaderButton) -> Color32 {
 /// Fill colour of an inactive (off) track-header mini button: dark
 /// grey for every button (see the header painting in
 /// [`timeline_ui_readonly`]). Pure.
+///
+/// The widget now paints inactive buttons from
+/// [`TimelinePalette::header_button_inactive`] (T2235), which equals
+/// this value in the dark branch and follows
+/// [`Visuals::code_bg_color`] in light; this fn remains the
+/// standalone dark value (and the text-contrast pin below).
 pub fn track_header_button_inactive_color() -> Color32 {
     Color32::from_rgb(52, 52, 60)
+}
+
+/// Theme-aware chrome colours for the timeline widget (T2235, theme
+/// audit finding 2): canvas, ruler, track-header gutter, grid lines
+/// and tick/label text — everything the widget used to hardcode as
+/// a dark palette, so the timeline no longer stays a dark island in
+/// the light theme. Semantic colours are deliberately NOT in here:
+/// the red playhead, the white selection outline/keyframe diamonds,
+/// clip and marker fills (caller/content colours) and the active
+/// M/S/Lock/Eye indicator hues
+/// ([`track_header_button_active_color`]) keep their hues in both
+/// themes, as do the alpha-black/white overlay strokes (header and
+/// clip outlines, trim handles), which read on either background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelinePalette {
+    /// Whole-canvas background.
+    pub(crate) canvas_bg: Color32,
+    /// Ruler strip background; also the header corner above the
+    /// gutter and the waveform-overview strip background (all three
+    /// shared this colour in the legacy dark paint).
+    pub(crate) ruler_bg: Color32,
+    /// Track-header row background in the left gutter.
+    pub(crate) header_bg: Color32,
+    /// Alternating (even) track-row background.
+    pub(crate) track_row_alt: Color32,
+    /// Track-row separator strokes.
+    pub(crate) grid_line: Color32,
+    /// Ruler baseline and gutter separator strokes.
+    pub(crate) border: Color32,
+    /// Ruler timecode label text.
+    pub(crate) tick_label: Color32,
+    /// Minor ruler tick strokes.
+    pub(crate) minor_tick: Color32,
+    /// Major ruler tick strokes.
+    pub(crate) major_tick: Color32,
+    /// Track-header name text.
+    pub(crate) header_text: Color32,
+    /// Empty-timeline hint text.
+    pub(crate) hint_text: Color32,
+    /// Inactive track-header mini-button fill.
+    pub(crate) header_button_inactive: Color32,
+}
+
+/// Chrome palette for `visuals` (T2235): the dark branch returns the
+/// EXACT legacy hardcoded colours (pixel-identical dark rendering,
+/// pinned by `timeline_palette_dark_branch_equals_legacy_constants`)
+/// regardless of any customised dark [`Visuals`] fields; the light
+/// branch seeds every field from the live visuals so a customised
+/// light theme flows through — `panel_fill` for the canvas,
+/// `code_bg_color` (darkened) for ruler/header/button surfaces,
+/// `window_stroke.color` (darkened) for grid/border/ticks,
+/// `text_color()` for tick labels and header names, and
+/// `weak_text_color()` (darkened, so the muted hint keeps contrast
+/// on the light canvas) for the empty-timeline hint. Pure.
+pub(crate) fn timeline_palette(visuals: &Visuals) -> TimelinePalette {
+    if visuals.dark_mode {
+        TimelinePalette {
+            canvas_bg: Color32::from_rgb(28, 28, 32),
+            ruler_bg: Color32::from_rgb(38, 38, 44),
+            header_bg: Color32::from_rgb(32, 32, 37),
+            track_row_alt: Color32::from_rgb(34, 34, 39),
+            grid_line: Color32::from_rgb(52, 52, 60),
+            border: Color32::from_rgb(70, 70, 80),
+            tick_label: Color32::from_rgb(190, 190, 200),
+            minor_tick: Color32::from_rgb(110, 110, 122),
+            major_tick: Color32::from_rgb(170, 170, 182),
+            header_text: Color32::from_rgb(200, 200, 210),
+            hint_text: Color32::from_rgb(150, 150, 162),
+            header_button_inactive: Color32::from_rgb(52, 52, 60),
+        }
+    } else {
+        TimelinePalette {
+            canvas_bg: visuals.panel_fill,
+            ruler_bg: darken(visuals.code_bg_color, 0.06),
+            header_bg: darken(visuals.code_bg_color, 0.10),
+            track_row_alt: darken(visuals.panel_fill, 0.07),
+            grid_line: visuals.window_stroke.color,
+            border: darken(visuals.window_stroke.color, 0.25),
+            tick_label: visuals.text_color(),
+            minor_tick: darken(visuals.window_stroke.color, 0.08),
+            major_tick: darken(visuals.window_stroke.color, 0.32),
+            header_text: visuals.text_color(),
+            hint_text: darken(visuals.weak_text_color(), 0.25),
+            header_button_inactive: visuals.code_bg_color,
+        }
+    }
 }
 
 fn header_name_text(name: &str) -> String {
@@ -5817,6 +5909,14 @@ pub fn timeline_ui_readonly(
     state: &mut TimelineState,
     clips: &[TimelineClip],
 ) -> TimelineOutcome {
+    // T2235: theme-aware chrome palette read once at widget entry
+    // from the live visuals; the dark branch is the legacy hardcoded
+    // palette, so dark rendering is pixel-identical to before. The
+    // `Copy` palette is captured by the scroll-area closure below
+    // and consumed by the paint pass; semantic colours (playhead,
+    // selection, clip/marker fills, active header indicators) are
+    // not part of it and stay fixed in both themes.
+    let palette = timeline_palette(ui.visuals());
     let mut outcome = TimelineOutcome::default();
     let previous_selection = state.selected;
 
@@ -6614,18 +6714,18 @@ pub fn timeline_ui_readonly(
             painter.rect_filled(
                 canvas,
                 Rounding::same(4.0),
-                Color32::from_rgb(28, 28, 32),
+                palette.canvas_bg,
             );
 
             // Ruler background + baseline.
             painter.rect_filled(
                 ruler_rect,
                 Rounding::same(4.0),
-                Color32::from_rgb(38, 38, 44),
+                palette.ruler_bg,
             );
             painter.line_segment(
                 [Pos2::new(ruler_rect.min.x, ruler_rect.max.y), ruler_rect.max],
-                Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
+                Stroke::new(1.0_f32, palette.border),
             );
 
             // Track row backgrounds.
@@ -6635,7 +6735,7 @@ pub fn timeline_ui_readonly(
                     painter.rect_filled(
                         row,
                         Rounding::ZERO,
-                        Color32::from_rgb(34, 34, 39),
+                        palette.track_row_alt,
                     );
                 }
                 painter.line_segment(
@@ -6643,7 +6743,7 @@ pub fn timeline_ui_readonly(
                         Pos2::new(row.min.x, row.max.y),
                         Pos2::new(row.max.x, row.max.y),
                     ],
-                    Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 60)),
+                    Stroke::new(1.0_f32, palette.grid_line),
                 );
             }
 
@@ -6654,20 +6754,22 @@ pub fn timeline_ui_readonly(
             // Header corner: gutter-width block above the headers,
             // spanning both the overview strip and the ruler heights
             // (T1487) so no canvas background shows beside either strip.
+            // Paints `ruler_bg` (the legacy corner colour, distinct
+            // from the track-header `header_bg` rows below).
             painter.rect_filled(
                 Rect::from_min_size(
                     canvas.min,
                     Vec2::new(TRACK_HEADER_WIDTH, OVERVIEW_HEIGHT + RULER_HEIGHT),
                 ),
                 Rounding::ZERO,
-                Color32::from_rgb(38, 38, 44),
+                palette.ruler_bg,
             );
             for track in 0..rows {
                 let header_rect = track_header_rect(canvas.min, track);
                 painter.rect_filled(
                     header_rect,
                     Rounding::ZERO,
-                    Color32::from_rgb(32, 32, 37),
+                    palette.header_bg,
                 );
                 painter.rect_stroke(
                     header_rect,
@@ -6682,15 +6784,17 @@ pub fn timeline_ui_readonly(
                     Align2::LEFT_TOP,
                     header_name_text(&state.track_name(track)),
                     FontId::proportional(11.0),
-                    Color32::from_rgb(200, 200, 210),
+                    palette.header_text,
                 );
                 for button in TrackHeaderButton::ALL {
                     let button_rect = track_header_button_rect(header_rect, button);
                     let active = state.track_header_button_active(track, button);
                     let fill = if active {
+                        // Semantic indicator hues (mute/solo/lock/eye)
+                        // stay fixed in both themes.
                         track_header_button_active_color(button)
                     } else {
-                        track_header_button_inactive_color()
+                        palette.header_button_inactive
                     };
                     painter.rect_filled(button_rect, Rounding::same(2.0), fill);
                     painter.rect_stroke(
@@ -6712,7 +6816,7 @@ pub fn timeline_ui_readonly(
                     Pos2::new(origin_x, canvas.min.y),
                     Pos2::new(origin_x, canvas.max.y),
                 ],
-                Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
+                Stroke::new(1.0_f32, palette.border),
             );
 
             // Visible time range for painting culling
@@ -6748,7 +6852,7 @@ pub fn timeline_ui_readonly(
                             Pos2::new(x, ruler_rect.max.y),
                             Pos2::new(x, ruler_rect.max.y - 5.0),
                         ],
-                        Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 122)),
+                        Stroke::new(1.0_f32, palette.minor_tick),
                     );
                     tick += minor_step;
                     count += 1;
@@ -6764,14 +6868,14 @@ pub fn timeline_ui_readonly(
                             Pos2::new(x, ruler_rect.max.y),
                             Pos2::new(x, ruler_rect.max.y - 10.0),
                         ],
-                        Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 182)),
+                        Stroke::new(1.0_f32, palette.major_tick),
                     );
                     painter.text(
                         Pos2::new(x + 3.0, ruler_rect.min.y + 3.0),
                         Align2::LEFT_TOP,
                         format_timecode(tick),
                         FontId::monospace(10.0),
-                        Color32::from_rgb(190, 190, 200),
+                        palette.tick_label,
                     );
                     tick += major_step;
                     count += 1;
@@ -6843,7 +6947,7 @@ pub fn timeline_ui_readonly(
                     Align2::CENTER_CENTER,
                     hint,
                     FontId::proportional(12.0),
-                    Color32::from_rgb(150, 150, 162),
+                    palette.hint_text,
                 );
             }
 
@@ -7009,7 +7113,7 @@ pub fn timeline_ui_readonly(
             painter.rect_filled(
                 overview_rect,
                 Rounding::ZERO,
-                Color32::from_rgb(38, 38, 44),
+                palette.ruler_bg,
             );
         }
         if content_duration.is_finite() && content_duration > 0.0 {
@@ -13048,5 +13152,83 @@ mod tests {
         outcome.moved_clip = Some(mv);
         apply_move_and_trim(&mut clips, &outcome);
         assert_eq!(clips, before);
+    }
+
+    // -- theme chrome palette (T2235) -------------------------------------
+    // Dark branch = the exact legacy hardcoded paint colours, so dark
+    // rendering is pixel-identical; light branch is seeded from the
+    // live `Visuals` fields. egui's default visuals are dark
+    // (`Visuals::default() == Visuals::dark()` in 0.29), so the
+    // headless widget tests above that paint under a default
+    // `Context` keep exercising the dark branch unchanged.
+
+    #[test]
+    fn timeline_palette_dark_branch_equals_legacy_constants() {
+        let palette = timeline_palette(&Visuals::dark());
+        assert_eq!(palette.canvas_bg, Color32::from_rgb(28, 28, 32));
+        assert_eq!(palette.ruler_bg, Color32::from_rgb(38, 38, 44));
+        assert_eq!(palette.header_bg, Color32::from_rgb(32, 32, 37));
+        assert_eq!(palette.track_row_alt, Color32::from_rgb(34, 34, 39));
+        assert_eq!(palette.grid_line, Color32::from_rgb(52, 52, 60));
+        assert_eq!(palette.border, Color32::from_rgb(70, 70, 80));
+        assert_eq!(palette.tick_label, Color32::from_rgb(190, 190, 200));
+        assert_eq!(palette.minor_tick, Color32::from_rgb(110, 110, 122));
+        assert_eq!(palette.major_tick, Color32::from_rgb(170, 170, 182));
+        assert_eq!(palette.header_text, Color32::from_rgb(200, 200, 210));
+        assert_eq!(palette.hint_text, Color32::from_rgb(150, 150, 162));
+        assert_eq!(
+            palette.header_button_inactive,
+            track_header_button_inactive_color()
+        );
+        // Invariant: customised dark visuals fields do not leak into
+        // the timeline chrome (the legacy paint ignored visuals).
+        let mut custom = Visuals::dark();
+        custom.panel_fill = Color32::from_rgb(200, 0, 0);
+        custom.code_bg_color = Color32::from_rgb(0, 200, 0);
+        assert_eq!(timeline_palette(&custom), palette);
+    }
+
+    #[test]
+    fn timeline_palette_light_branch_differs_and_is_visuals_seeded() {
+        let visuals = Visuals::light();
+        let light = timeline_palette(&visuals);
+        let dark = timeline_palette(&Visuals::dark());
+        assert_ne!(light, dark);
+        assert_ne!(light.canvas_bg, dark.canvas_bg);
+        assert_ne!(light.ruler_bg, dark.ruler_bg);
+        assert_ne!(light.header_bg, dark.header_bg);
+        assert_ne!(light.track_row_alt, dark.track_row_alt);
+        assert_ne!(light.grid_line, dark.grid_line);
+        assert_ne!(light.border, dark.border);
+        assert_ne!(light.tick_label, dark.tick_label);
+        assert_ne!(light.minor_tick, dark.minor_tick);
+        assert_ne!(light.major_tick, dark.major_tick);
+        assert_ne!(light.header_text, dark.header_text);
+        assert_ne!(light.hint_text, dark.hint_text);
+        assert_ne!(light.header_button_inactive, dark.header_button_inactive);
+        // Directly seeded fields track the supplied visuals...
+        assert_eq!(light.canvas_bg, visuals.panel_fill);
+        assert_eq!(light.tick_label, visuals.text_color());
+        assert_eq!(light.header_text, visuals.text_color());
+        assert_eq!(light.grid_line, visuals.window_stroke.color);
+        assert_eq!(light.header_button_inactive, visuals.code_bg_color);
+        // ...including a customised light theme (not fixed constants).
+        let mut custom = Visuals::light();
+        custom.panel_fill = Color32::from_rgb(240, 244, 250);
+        assert_eq!(
+            timeline_palette(&custom).canvas_bg,
+            Color32::from_rgb(240, 244, 250)
+        );
+        // Structure survives in light: layered surfaces stay distinct
+        // and labels keep sane contrast on their backgrounds (stock
+        // light tick label ≈ 5.7:1 on the ruler, header text
+        // ≈ 5.2:1 on the header, muted hint ≈ 4.0:1 on the canvas).
+        assert_ne!(light.tick_label, light.ruler_bg);
+        assert_ne!(light.canvas_bg, light.ruler_bg);
+        assert!(contrast_ratio(light.tick_label, light.ruler_bg) >= 4.5);
+        assert!(contrast_ratio(light.header_text, light.header_bg) >= 4.5);
+        assert!(contrast_ratio(light.hint_text, light.canvas_bg) >= 3.5);
+        assert!(contrast_ratio(light.minor_tick, light.ruler_bg) > 1.0);
+        assert!(contrast_ratio(light.major_tick, light.ruler_bg) > 1.0);
     }
 }

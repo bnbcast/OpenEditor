@@ -201,17 +201,26 @@
 //!   settings persistence are app follow-ups (see
 //!   [`NativeMcpState::confirmation_policy`]).
 //! - Body cap mirrors Electron/desktop-tauri: 4 MiB.
-//! - Path-guard policy is partial (MIGRATION 3.13.1): [`McpPathGuard`]
-//!   plus [`resolve_guarded_path`] are a pure lexical policy layer, and
-//!   [`NativeMcpState::guard_path`] is the entry point future
-//!   path-taking tools must call before any filesystem access. No
-//!   current tool takes a filesystem-path argument (`seek` takes a
-//!   numeric `time_sec`, `select_clip` a `label`, and the clip tools
-//!   an `index` plus numeric times), so nothing in `call_tool` is guarded yet — the guard is
-//!   API + tests only at this stage. The default guard is deny-all
-//!   (empty `allowed_roots` fails closed); callers opt in by assigning
-//!   [`NativeMcpState::path_guard`] directly (e.g. under the app lock)
-//!   or, before wrapping the state in `Arc<Mutex<_>>`, via the
+//! - Path-guard policy (MIGRATION 3.13.1, enforced T2239):
+//!   [`McpPathGuard`] plus [`resolve_guarded_path`] are a pure
+//!   lexical policy layer, and `call_tool` runs a pre-dispatch path
+//!   guard before every branch: any supplied path-shaped argument
+//!   (see [`PATH_ARGUMENT_KEYS`]) must pass
+//!   [`NativeMcpState::guard_path`] or the call is a
+//!   `PATH_NOT_ALLOWED` tool error and nothing is queued/executed.
+//!   No current tool consumes a filesystem-path argument (`seek`
+//!   takes a numeric `time_sec`, `select_clip` a `label`, the clip
+//!   tools an `index` plus numeric times, the read-only reporters
+//!   no arguments), so path-less calls are unaffected; a future
+//!   path-taking tool must ALSO use only the normalized path
+//!   `guard_path` returns before any filesystem access. The
+//!   default guard is deny-all (empty `allowed_roots` fails
+//!   closed — the settings default, copied into the live state by
+//!   the app at MCP start and on every settings save via
+//!   [`NativeMcpState::set_allowed_roots`]); callers opt in by
+//!   assigning [`NativeMcpState::path_guard`] directly (e.g. under
+//!   the app lock) or, before wrapping the state in
+//!   `Arc<Mutex<_>>`, via the
 //!   [`NativeMcpState::with_allowed_roots`] builder. The check is
 //!   lexical only (P0): `.`/`..` are normalized without touching the
 //!   filesystem and containment is a component-prefix match, so a
@@ -806,6 +815,34 @@ pub fn mcp_tool_requires_confirmation(policy: McpConfirmationPolicy, tool_name: 
     }
 }
 
+/// Argument keys whose string values are treated as filesystem
+/// paths by the pre-dispatch path guard in `call_tool` (T2239):
+/// any supplied value under one of these keys must pass
+/// [`NativeMcpState::guard_path`] or the call is denied before any
+/// branch runs. No current default tool consumes any of these keys
+/// (audited: `seek` takes numeric `time_sec`, `select_clip` a
+/// `label`, the clip tools an `index` plus numeric times, and the
+/// read-only reporters take no path argument), so path-less calls
+/// are unaffected; the guard is fail-closed defence-in-depth for
+/// path arguments smuggled onto existing tools
+/// (`additionalProperties` is permissive) and for future
+/// path-taking tools, which must additionally use only the
+/// normalized path `guard_path` returns.
+pub const PATH_ARGUMENT_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filepath",
+    "filePath",
+    "input_path",
+    "inputPath",
+    "output_path",
+    "outputPath",
+    "source_path",
+    "sourcePath",
+    "target_path",
+    "targetPath",
+];
+
 /// One clip in the [`NativeMcpState::clips`] mirror served by
 /// `list_clips` / `get_clip`: the clip's label and its timeline
 /// position/duration in seconds, addressed by zero-based `index`
@@ -824,15 +861,17 @@ pub struct McpClipInfo {
     pub track_index: Option<usize>,
 }
 
-/// Path-guard policy for future path-taking MCP tools (MIGRATION
-/// 3.13.1, partial): the set of filesystem roots a tool-supplied path
-/// may live under. The policy layer is pure and lexical — see
-/// [`resolve_guarded_path`] — and no current tool consumes it yet (no
-/// tool takes a filesystem-path argument; see the module docs), so this
-/// is API + tests only until a path-taking tool arrives, at which point
-/// it MUST route its path argument through
-/// [`NativeMcpState::guard_path`] (or [`Self::resolve`]) before any
-/// filesystem access.
+/// Path-guard policy for path-taking MCP tools (MIGRATION
+/// 3.13.1, enforced T2239): the set of filesystem roots a
+/// tool-supplied path may live under. The policy layer is pure
+/// and lexical — see [`resolve_guarded_path`] — and `call_tool`
+/// enforces it pre-dispatch on any supplied path-shaped argument
+/// (see [`PATH_ARGUMENT_KEYS`]). No current tool consumes a
+/// filesystem-path argument (see the module docs), so path-less
+/// calls are unaffected; a future path-taking tool must
+/// additionally route its path argument through
+/// [`NativeMcpState::guard_path`] (or [`Self::resolve`]) and use
+/// only the returned normalized path before any filesystem access.
 ///
 /// Fail-closed default: `allowed_roots` empty (the `Default`) denies
 /// every path. Roots are compared after lexical normalization of both
@@ -1017,12 +1056,12 @@ pub struct NativeMcpState {
     /// Registry served by `tools/list` (`name` + `description` +
     /// `annotations` per tool).
     pub tools: Vec<NativeToolInfo>,
-    /// Path-guard policy for future path-taking tools (see
+    /// Path-guard policy for path-taking tools (see
     /// [`McpPathGuard`]); deny-all (empty roots) by default in both
-    /// [`Self::new`] and `Default`. No current tool takes a filesystem
-    /// path, so nothing consumes it yet — it is wired here, plus
-    /// [`Self::guard_path`] / [`Self::with_allowed_roots`], for the
-    /// first path-taking tool to enforce.
+    /// [`Self::new`] and `Default`. `call_tool` enforces it
+    /// pre-dispatch on any supplied path-shaped argument (see
+    /// [`PATH_ARGUMENT_KEYS`]); the app keeps it synced from
+    /// `settings.mcp_allowed_roots` via [`Self::set_allowed_roots`].
     pub path_guard: McpPathGuard,
     /// Confirmation policy for mutating MCP tools (see
     /// [`McpConfirmationPolicy`]); [`McpConfirmationPolicy::AllowAll`]
@@ -1128,6 +1167,19 @@ impl NativeMcpState {
         self
     }
 
+    /// Plain setter: replace the path guard's allowed roots with
+    /// `allowed_roots` in place (the post-construction counterpart
+    /// to [`Self::with_allowed_roots`], for use on the live state
+    /// under the `Mutex` lock — the app copies
+    /// `settings.mcp_allowed_roots` in here at MCP start and on
+    /// every settings save, so root edits take effect without a
+    /// server restart). Replaces rather than appends; an empty
+    /// iterator restores the deny-all default. Roots are stored as
+    /// given (normalized per-resolve, like the builder).
+    pub fn set_allowed_roots(&mut self, allowed_roots: impl IntoIterator<Item = PathBuf>) {
+        self.path_guard = McpPathGuard::new(allowed_roots.into_iter().collect());
+    }
+
     /// Builder: set [`Self::confirmation_policy`] to `policy` and
     /// return the state, for chaining at construction time, e.g.
     /// `NativeMcpState::default().with_confirmation_policy(
@@ -1156,11 +1208,11 @@ impl NativeMcpState {
     }
 
     /// Resolve `path` through this state's [`Self::path_guard`] (see
-    /// [`resolve_guarded_path`] for the policy). This is the entry
-    /// point future path-taking tools must call — and use only the
-    /// returned normalized path — before any filesystem access. No
-    /// current tool takes a filesystem-path argument, so `call_tool`
-    /// does not call this yet (guard API only at this stage).
+    /// [`resolve_guarded_path`] for the policy). `call_tool` calls
+    /// this pre-dispatch on any supplied path-shaped argument (see
+    /// [`PATH_ARGUMENT_KEYS`]); a branch that actually consumes a
+    /// path must additionally use only the returned normalized
+    /// path before any filesystem access.
     pub fn guard_path(&self, path: &Path) -> Result<PathBuf, String> {
         resolve_guarded_path(&self.path_guard, path)
     }
@@ -2803,6 +2855,32 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
     })
 }
 
+/// Pre-dispatch path guard (T2239): if `arguments` carries a
+/// string value under any [`PATH_ARGUMENT_KEYS`] key, resolve it
+/// through `state`'s [`NativeMcpState::guard_path`]; on denial
+/// return the `PATH_NOT_ALLOWED` tool error `call_tool` must
+/// return before any branch enqueues or executes anything. `None`
+/// (no path-shaped argument, or every supplied one allowed) lets
+/// dispatch proceed. Non-string values under those keys are left
+/// to branch validation — no current branch reads them, and a
+/// future path-taking branch must validate its argument's type
+/// and use the normalized guarded path, not the raw string.
+fn path_argument_denial(state: &NativeMcpState, arguments: &Value) -> Option<Value> {
+    for key in PATH_ARGUMENT_KEYS {
+        let Some(raw) = arguments.get(*key).and_then(Value::as_str) else {
+            continue;
+        };
+        if let Err(error) = state.guard_path(Path::new(raw)) {
+            return Some(make_tool_error(
+                "PATH_NOT_ALLOWED",
+                &format!("path argument `{key}` denied by the MCP path guard: {error}"),
+                "Pass a path inside one of the configured MCP allowed roots (settings `mcp_allowed_roots`); with no roots configured every path is denied. Path-less tool calls are unaffected.",
+            ));
+        }
+    }
+    None
+}
+
 /// In-process `tools/call` dispatch over the state snapshot. The read
 /// tools (`get_app_state`, `get_timeline_state`, `get_timeline_summary`,
 /// `get_selected_clip`, `get_project_info`, `get_playback_state`,
@@ -2831,13 +2909,18 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 /// index failures never reach
 /// this function over RPC (the `tools/call` arm in
 /// [`handle_rpc_message`] answers them `-32602` invalid params first);
-/// the arm's tool-error fallback below covers direct dispatch. No tool
-/// here takes a filesystem-path argument (checked: `seek` numeric
-/// `time_sec`, `select_clip` `label`, the clip tools `index` plus
-/// numeric times), so the
-/// [`McpPathGuard`] is not applied in dispatch yet; a future
-/// path-taking tool must route its path argument through
-/// [`NativeMcpState::guard_path`] before touching the filesystem.
+/// the arm's tool-error fallback below covers direct dispatch.
+/// After the confirmation gate, the path guard runs pre-dispatch:
+/// any supplied path-shaped argument (see
+/// [`PATH_ARGUMENT_KEYS`]) must pass
+/// [`NativeMcpState::guard_path`] or the call returns a
+/// `PATH_NOT_ALLOWED` tool error and queues nothing. No current
+/// tool consumes a filesystem-path argument (checked: `seek`
+/// numeric `time_sec`, `select_clip` `label`, the clip tools
+/// `index` plus numeric times, the read-only reporters no
+/// arguments), so path-less calls are unaffected; a future
+/// path-taking tool must additionally use only the normalized
+/// path `guard_path` returns before touching the filesystem.
 /// Other
 /// registered names are `UNSUPPORTED`, unregistered names `NOT_FOUND`
 /// — both as MCP tool results (`isError`), never JSON-RPC protocol
@@ -2867,6 +2950,17 @@ fn call_tool(
             ),
             "Mutating MCP tools are blocked until confirmation is supplied out-of-band by flipping the confirmation policy to AllowAll (app/settings follow-up); read-only tools are unaffected.",
         );
+    }
+    // Path guard (T2239, before every dispatch branch): a supplied
+    // path-shaped argument (see `PATH_ARGUMENT_KEYS`) outside the
+    // state's allowed roots — or any path at all under the
+    // deny-all default — is a `PATH_NOT_ALLOWED` tool error and
+    // nothing is queued below, on either the sink path or
+    // snapshot-only dispatch. No current branch consumes a path
+    // argument, so path-less calls (every current tool used as
+    // documented) are unaffected.
+    if let Some(error) = path_argument_denial(state, arguments) {
+        return error;
     }
     match name {
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
@@ -5407,6 +5501,125 @@ mod tests {
         state.path_guard.allowed_roots = vec![PathBuf::from("/tmp/baz")];
         assert!(state.guard_path(Path::new("/tmp/baz/clip.mp4")).is_ok());
         assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_err());
+    }
+
+    #[test]
+    fn set_allowed_roots_replaces_live_and_empty_denies_all() {
+        // Live setter (T2239): the app copies settings roots into
+        // the running state under the lock; replacing works in
+        // place and an empty replacement restores deny-all.
+        let mut state = sample_state();
+        assert!(state.guard_path(Path::new("/tmp/foo/clip.mp4")).is_err());
+
+        state.set_allowed_roots([PathBuf::from("/tmp/foo")]);
+        assert!(state.guard_path(Path::new("/tmp/foo/clip.mp4")).is_ok());
+        assert!(state.guard_path(Path::new("/tmp/secret/clip.mp4")).is_err());
+
+        state.set_allowed_roots(vec![PathBuf::from("/tmp/bar")]);
+        assert!(state.guard_path(Path::new("/tmp/foo/clip.mp4")).is_err());
+        assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_ok());
+
+        state.set_allowed_roots(Vec::<PathBuf>::new());
+        assert_eq!(state.path_guard, McpPathGuard::default());
+        assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_err());
+    }
+
+    #[test]
+    fn call_tool_path_argument_denied_blocks_and_queues_nothing_allowed_passes() {
+        // T2239 enforcement: a supplied path-shaped argument is
+        // guarded pre-dispatch in `call_tool`. No current tool
+        // consumes a path, so the guard is exercised on `seek`
+        // (path smuggled alongside its numeric argument): denied
+        // roots -> PATH_NOT_ALLOWED tool error, nothing enqueued
+        // on the sink; an allowed root passes and queues as usual.
+        let guarded = NativeMcpState {
+            path_guard: McpPathGuard::new(vec![PathBuf::from("/tmp/foo")]),
+            ..sample_state()
+        };
+        let live = Mutex::new(guarded.clone());
+
+        let denied = call_tool(
+            &guarded,
+            "seek",
+            &json!({"time_sec": 1.0, "path": "/tmp/secret/clip.mp4"}),
+            Some(&live),
+        );
+        assert_eq!(denied["isError"], json!(true));
+        assert_eq!(
+            denied["structuredContent"]["error"]["code"],
+            json!("PATH_NOT_ALLOWED")
+        );
+        let message = denied["structuredContent"]["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("outside all allowed roots"), "{message}");
+        assert!(lock(&live).pending.is_empty(), "denied path must not enqueue");
+
+        // A `..` escape out of an allowed root is denied the same way.
+        let escape = call_tool(
+            &guarded,
+            "seek",
+            &json!({"time_sec": 1.0, "output_path": "/tmp/foo/../secret/clip.mp4"}),
+            Some(&live),
+        );
+        assert_eq!(
+            escape["structuredContent"]["error"]["code"],
+            json!("PATH_NOT_ALLOWED")
+        );
+        assert!(lock(&live).pending.is_empty());
+
+        let allowed = call_tool(
+            &guarded,
+            "seek",
+            &json!({"time_sec": 2.0, "path": "/tmp/foo/clip.mp4"}),
+            Some(&live),
+        );
+        assert_eq!(allowed["isError"], json!(false));
+        assert_eq!(allowed["structuredContent"]["queued"], json!(true));
+        assert_eq!(
+            lock(&live).pending[0],
+            PendingAction::Seek { position_sec: 2.0 }
+        );
+    }
+
+    #[test]
+    fn call_tool_empty_roots_denies_any_path_argument_but_path_less_calls_pass() {
+        // Empty-roots semantics are deny-all (the settings default
+        // `mcp_allowed_roots: []` copied into a default guard): any
+        // supplied path argument is blocked, while path-less calls
+        // — every current tool as documented, including read-only
+        // `get_timeline_summary` and mutating `delete_clip` — are
+        // unaffected by the path guard.
+        let state = sample_state();
+        assert!(state.path_guard.allowed_roots.is_empty());
+        let live = Mutex::new(state.clone());
+
+        let denied = call_tool(
+            &state,
+            "delete_clip",
+            &json!({"index": 0, "path": "/tmp/foo/clip.mp4"}),
+            Some(&live),
+        );
+        assert_eq!(
+            denied["structuredContent"]["error"]["code"],
+            json!("PATH_NOT_ALLOWED")
+        );
+        let message = denied["structuredContent"]["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("no allowed roots"), "{message}");
+        assert!(lock(&live).pending.is_empty(), "denied path must not enqueue");
+
+        let summary = call_tool(&state, "get_timeline_summary", &json!({}), None);
+        assert_eq!(summary["isError"], json!(false));
+
+        let deleted = call_tool(&state, "delete_clip", &json!({"index": 0}), Some(&live));
+        assert_eq!(deleted["isError"], json!(false));
+        assert_eq!(deleted["structuredContent"]["queued"], json!(true));
+        assert_eq!(
+            lock(&live).pending[0],
+            PendingAction::DeleteClip { index: 0 }
+        );
     }
 
     /// State for stdio tests: the sample snapshot (playhead 12.5 of

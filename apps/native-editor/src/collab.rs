@@ -64,8 +64,9 @@
 //! WebSocket wire protocol (T922 Phase P0, pure logic, no sockets):
 //! [`hello_frame`] / [`presence_frame`] / [`ping_frame`] build the exact
 //! web JSON frames (`packages/collab/src/protocol.ts`),
-//! [`parse_wire_message`] parses inbound `welcome`/`peers`/`error`/
-//! `pong` into [`CollabWireEvent`] (never panicking; malformed or
+//! [`parse_wire_message`] parses inbound `welcome` (incl. its
+//! `snapshot`/`ops` payloads, slice 1)/`op`/`peers`/`error`/`pong`
+//! into [`CollabWireEvent`] (never panicking; malformed or
 //! unknown frames become [`CollabWireEvent::Unknown`] carrying the raw
 //! frame truncated to [`MAX_UNKNOWN_WIRE_CHARS`] chars), [`diff_peers`]
 //! synthesises T718 [`CollabEvent`]s by `clientId` (rename/recolour =
@@ -117,6 +118,8 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::collab_ops::{SequencedOp, WireSnapshot};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -729,6 +732,31 @@ pub enum CollabEvent {
     PresenceUpdated(PresenceUpdate),
     /// A transport-level problem worth surfacing to the user.
     Error(String),
+    /// One sequenced room op (`op` frame), forwarded for the app
+    /// to apply at the model level via `crate::collab_ops`
+    /// (slice 1, inbound only). [`CollabSession::apply_event`]
+    /// leaves presence state untouched; the app intercept in
+    /// `poll_collab` owns sequencing/application.
+    RemoteOp(SequencedOp),
+    /// The `welcome` payload that matters for doc-sync (slice 1):
+    /// the snapshot to replace state with (when the server sent
+    /// one), the ops tail after it, our room `role`, and whether
+    /// the room still `needs_init`. Emitted only when the welcome
+    /// carried a snapshot, a non-empty ops tail, or `needs_init`
+    /// — a presence-only welcome produces no such event.
+    RemoteWelcome {
+        /// Room head sequence from the welcome frame.
+        seq: u64,
+        /// Snapshot `{seq, project}` when sent (project is the
+        /// untruncated wire value).
+        snapshot: Option<WireSnapshot>,
+        /// Ops after the snapshot (or after our `lastSeq`).
+        ops: Vec<SequencedOp>,
+        /// Our room role (`"editor"`/`"viewer"`; `""` when absent).
+        role: String,
+        /// The room has no project yet: wait, never send `init`.
+        needs_init: bool,
+    },
 }
 
 /// The collaboration transport seam: connect/disconnect, poll for
@@ -1904,6 +1932,21 @@ fn ws_wait_reconnect_backoff(
     }
 }
 
+/// Advance the worker's applied-sequence hint by one forwarded
+/// seq (slice 1): only the exact next sequence counts — a
+/// duplicate holds, a gap holds (the missing predecessor decides),
+/// and with no snapshot base yet nothing is claimed. The hint is
+/// what reconnect `hello.lastSeq` carries (see [`ws_worker`]); the
+/// app's own confirmed seq (in `CollabSession`) is the authority
+/// for applying ops, this is the transport-level resume point.
+fn note_seq_hint(hint: &mut Option<u64>, seq: u64) {
+    if let Some(confirmed) = *hint {
+        if seq == confirmed.saturating_add(1) {
+            *hint = Some(seq);
+        }
+    }
+}
+
 /// One established [`WebSocketTransport`] session: the poll loop
 /// (command drain -> presence flush -> ping check ->
 /// silence-watchdog check -> socket read with a short read
@@ -1927,6 +1970,7 @@ fn ws_poll_loop(
     latest_presence: &mut Option<PresenceUpdate>,
     prev_peers: &mut Vec<WirePeer>,
     reconnects_used: &mut u32,
+    applied_seq: &mut Option<u64>,
 ) -> Option<(String, bool)> {
     // Per-connection state: `joined`, the presence dedupe and the
     // watchdog clock all reset for every (re)connect, so a
@@ -2056,14 +2100,23 @@ fn ws_poll_loop(
 
         match parse_wire_message(&text) {
             CollabWireEvent::Welcome {
-                client_id, peers, ..
+                client_id,
+                role,
+                seq,
+                snapshot,
+                ops,
+                peers,
+                needs_init,
             } => {
                 joined = true;
                 // Reset the reconnect budget only on `welcome`
                 // (design §7 deviation from web's reset-on-open).
-                // The welcome `seq` is deliberately discarded
-                // here and never sent back as `hello.lastSeq`
-                // (see the hello site in `ws_worker`; T1086).
+                // Slice 1 (spec §3.2): the welcome `seq` itself is
+                // still never claimed as `hello.lastSeq` — only
+                // sequences actually forwarded to the app from a
+                // snapshot base count (see `note_seq_hint`); a
+                // snapshot re-bases the hint, then contiguous
+                // tail ops advance it.
                 *reconnects_used = 0;
                 last_ping = Instant::now();
                 // Watchdog starts at join (§2.6 sequencing): the
@@ -2076,7 +2129,40 @@ fn ws_poll_loop(
                     live.store(false, Ordering::SeqCst);
                     return None;
                 }
+                if let Some(snap) = &snapshot {
+                    *applied_seq = Some(snap.seq);
+                }
+                for op in &ops {
+                    note_seq_hint(applied_seq, op.seq);
+                }
+                // Forward the doc-sync payload only when there is
+                // something for the app to apply/wait on; a
+                // presence-only welcome stays silent (its `seq`
+                // is not a resume point).
+                if snapshot.is_some() || !ops.is_empty() || needs_init {
+                    let event = CollabEvent::RemoteWelcome {
+                        seq,
+                        snapshot,
+                        ops,
+                        role,
+                        needs_init,
+                    };
+                    if event_tx.send(event).is_err() {
+                        live.store(false, Ordering::SeqCst);
+                        return None;
+                    }
+                }
                 live.store(true, Ordering::SeqCst);
+            }
+            CollabWireEvent::Op { op } => {
+                // Forward every well-formed op (the app owns the
+                // contiguity decision/drop); the hint only moves
+                // on the exact next sequence.
+                note_seq_hint(applied_seq, op.seq);
+                if event_tx.send(CollabEvent::RemoteOp(op)).is_err() {
+                    live.store(false, Ordering::SeqCst);
+                    return None;
+                }
             }
             CollabWireEvent::Peers { peers } => {
                 if !ws_emit_peers_diff(&peers, prev_peers, &own_ids, event_tx) {
@@ -2095,9 +2181,11 @@ fn ws_poll_loop(
             }
             // Pong/unknown frames need no handling here: a pong's
             // Text read already refreshed `last_rx` (the §2.6(iii)
-            // watchdog above), and unknown/phase-2 frames are
-            // dropped here (the pure parser preserves them as
-            // Unknown for other callers).
+            // watchdog above), and unknown frames (`reject`,
+            // `locks`, malformed `op`, ...) are dropped here in
+            // slice 1 (the pure parser preserves them as Unknown
+            // for other callers; there is no pending-op queue for
+            // a reject to splice).
             CollabWireEvent::Pong | CollabWireEvent::Unknown(_) => {}
         }
     }
@@ -2111,13 +2199,18 @@ fn ws_poll_loop(
 ///
 /// Each attempt re-dials the same URL with the same identity via
 /// `ws_bounded_connect` (T1622 bounded dial/handshake) and
-/// re-sends `hello` first. `hello.lastSeq` MUST stay `null` on
-/// every attempt (T1086 warning): this presence-only parser
-/// discards the `welcome` snapshot/`ops` payloads, so claiming
-/// the welcome `seq` as a resume point would ask the server for
-/// a replay tail the client cannot use and would silently lose
-/// the snapshot -- subsequent `welcome` seqs are likewise
-/// discarded in `ws_poll_loop`.
+/// re-sends `hello` first. `hello.lastSeq` is `null` until a
+/// welcome snapshot has been forwarded to the app (slice 1,
+/// spec §3.2 step 5 — this replaces the T1086 keep-null rule,
+/// whose premise, discarding snapshot/ops, no longer holds):
+/// from then on the worker tracks the highest contiguously
+/// forwarded sequence (`applied_seq`, snapshot seq + contiguous
+/// ops only — never a bare welcome head seq) and reconnect
+/// hellos carry it, so the server replays only the tail after
+/// it. Known slice-1 limitation: the hint advances on
+/// *forwarding*, so if the app refuses a snapshot (spec D2
+/// dirty guard) the hint overclaims until the next snapshot
+/// re-bases it.
 ///
 /// Failure handling: a failed session emits `ParticipantLeft`
 /// for peers known on the dead socket (peers-diff state resets
@@ -2145,6 +2238,11 @@ fn ws_worker(
     // re-join; reconnects scheduled since the last `welcome`.
     let mut latest_presence: Option<PresenceUpdate> = None;
     let mut reconnects_used: u32 = 0;
+    // Highest contiguously forwarded room seq (slice 1): survives
+    // across attempts like `latest_presence`; `None` until a
+    // welcome snapshot lands, so fresh joins still send
+    // `lastSeq: null`.
+    let mut applied_seq: Option<u64> = None;
 
     loop {
         // Per-attempt peers-diff state: reset every (re)connect
@@ -2164,9 +2262,13 @@ fn ws_worker(
                 // write timeout armed pre-handshake stays armed.
                 let _ = socket.get_mut().set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
                 // Hello is always the first frame (server
-                // rejects anything else); `lastSeq` stays `null`
-                // even on reconnects (see the fn docs; T1086).
-                match ws_send_text(&mut socket, hello_frame_with_last_seq(&identity, None)) {
+                // rejects anything else); `lastSeq` is the
+                // tracked applied seq (`null` on fresh join —
+                // see the fn docs).
+                match ws_send_text(
+                    &mut socket,
+                    hello_frame_with_last_seq(&identity, applied_seq),
+                ) {
                     Err(error) => Some((
                         format!("collaboration connection failed: {error}"),
                         false,
@@ -2180,6 +2282,7 @@ fn ws_worker(
                         &mut latest_presence,
                         &mut prev_peers,
                         &mut reconnects_used,
+                        &mut applied_seq,
                     ),
                 }
             }
@@ -2500,6 +2603,15 @@ pub struct CollabSession {
     local_playhead_sec: f64,
     peer_playheads: BTreeMap<String, f64>,
     smoothed: SmoothedPlayheads,
+    /// Highest room sequence the app has confirmed (applied)
+    /// through the slice-1 doc-sync intercept (`None` until a
+    /// welcome snapshot lands). Owned here so the app needs no
+    /// new field for it; the app reads/writes it via
+    /// [`Self::remote_confirmed_seq`] /
+    /// [`Self::set_remote_confirmed_seq`] while driving
+    /// `crate::collab_ops`. Reset on [`Self::disconnect`]: a new
+    /// room/connection must re-base from its welcome snapshot.
+    remote_confirmed_seq: Option<u64>,
 }
 
 impl CollabSession {
@@ -2512,6 +2624,7 @@ impl CollabSession {
             local_playhead_sec: 0.0,
             peer_playheads: BTreeMap::new(),
             smoothed: SmoothedPlayheads::new(),
+            remote_confirmed_seq: None,
         }
     }
 
@@ -2659,6 +2772,21 @@ impl CollabSession {
         self.state.participants.retain(|participant| participant.is_self);
         self.peer_playheads.clear();
         self.smoothed.clear();
+        self.remote_confirmed_seq = None;
+    }
+
+    /// Highest room sequence confirmed (applied) by the app's
+    /// slice-1 doc-sync intercept, if any snapshot/op has landed
+    /// on this connection (see the field docs).
+    pub fn remote_confirmed_seq(&self) -> Option<u64> {
+        self.remote_confirmed_seq
+    }
+
+    /// Record the contiguous room sequence the app has confirmed
+    /// after applying a snapshot/op (the app drives this from
+    /// `crate::collab_ops` outcomes; `None` re-bases to no-base).
+    pub fn set_remote_confirmed_seq(&mut self, seq: Option<u64>) {
+        self.remote_confirmed_seq = seq;
     }
 
     /// The local playhead pushed by [`Self::sync_from_state`]
@@ -2852,6 +2980,12 @@ impl CollabSession {
                     self.state.error = Some(message);
                 }
             }
+            // Doc-sync events (slice 1) carry no presence state:
+            // `pump` returns them to the app, whose `poll_collab`
+            // intercept applies them to the project model and
+            // records the advancing sequence via
+            // `set_remote_confirmed_seq`.
+            CollabEvent::RemoteOp(_) | CollabEvent::RemoteWelcome { .. } => {}
         }
     }
 
@@ -2992,6 +3126,7 @@ impl fmt::Debug for CollabSession {
             .field("local_playhead_sec", &self.local_playhead_sec)
             .field("peer_playheads", &self.peer_playheads)
             .field("smoothed", &self.smoothed)
+            .field("remote_confirmed_seq", &self.remote_confirmed_seq)
             .finish()
     }
 }
@@ -3011,8 +3146,9 @@ impl fmt::Debug for CollabSession {
 // `hello {type, clientId, name, color, key, lastSeq}`, `presence
 // {type, presence:{playhead, selection, sequenceId}}`, `ping {type}`.
 // Inbound mirrors `ServerMessage` (`protocol.ts:88-111`, design §4.2):
-// `welcome`, `peers`, `error`, `pong` are handled; every other type
-// (including phase-2 `op`/`reject`/`locks`/...) is preserved as
+// `welcome` (incl. snapshot/ops, slice 1), `op`, `peers`, `error`,
+// `pong` are handled; every other type (including `reject`/
+// `locks`/`snapshot-request` in slice 1) is preserved as
 // [`CollabWireEvent::Unknown`] instead of being dropped silently.
 //
 // Naming note: this layer uses the snake_case conversions of the wire
@@ -3231,8 +3367,9 @@ pub fn hello_frame_with_last_seq(identity: &CollabIdentity, last_seq: Option<u64
 /// The web `hello` frame for `identity`: exactly
 /// `{"type":"hello","clientId":…,"name":…,"color":…,"key":…,"lastSeq":null}`
 /// (keys per `protocol.ts:80` / design §4.1; `lastSeq` is `null`
-/// on first connect -- and on every `WebSocketTransport`
-/// reconnect too, see its docs for why `None` is kept there).
+/// on first connect — `WebSocketTransport` reconnects pass their
+/// tracked applied seq through [`hello_frame_with_last_seq`]
+/// instead, see `ws_worker`).
 /// Must be the first frame on every (re)connect.
 pub fn hello_frame(identity: &CollabIdentity) -> String {
     hello_frame_with_last_seq(identity, None)
@@ -3393,22 +3530,34 @@ impl Default for WirePeer {
 /// (forward compatibility).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CollabWireEvent {
-    /// `welcome`: we joined. `seq` is the room head sequence
-    /// (bookkeeping for the next `hello`'s `lastSeq`); the
-    /// `snapshot` (project payload), `ops` actions and `locks`
-    /// lists the web frame also carries are discarded in phase 1
-    /// (design §2/§5.4); `needs_init` means the room is empty --
-    /// presence-only clients wait and never send `init`. `peers`
-    /// is the full peer list as sent (including ourselves if the
-    /// server lists us; filtering self is the diff caller's job,
-    /// see [`diff_peers`]).
+    /// `welcome`: we joined. `seq` is the room head sequence.
+    /// Slice 1 additionally carries the doc-sync payload the web
+    /// frame sends: `snapshot` (the `{seq, project}` state to
+    /// replace ours with, project kept as an untruncated `Value`
+    /// — the [`MAX_UNKNOWN_WIRE_CHARS`] cap never applies to
+    /// handled frames) and the `ops` tail after it (well-formed
+    /// [`SequencedOp`]s only; malformed entries are skipped).
+    /// `locks` is still discarded (no lock UI in slice 1).
+    /// `needs_init` means the room is empty -- presence-only
+    /// clients wait and never send `init`. `peers` is the full
+    /// peer list as sent (including ourselves if the server
+    /// lists us; filtering self is the diff caller's job, see
+    /// [`diff_peers`]).
     Welcome {
         client_id: String,
         role: String,
         seq: u64,
+        snapshot: Option<WireSnapshot>,
+        ops: Vec<SequencedOp>,
         peers: Vec<WirePeer>,
         needs_init: bool,
     },
+    /// `op`: one sequenced room op, decoded strictly (a frame
+    /// whose `op` does not parse as a complete [`SequencedOp`]
+    /// folds to [`CollabWireEvent::Unknown`] instead). The
+    /// transport forwards it as [`CollabEvent::RemoteOp`]; the
+    /// app applies it (or drops it on a sequence gap).
+    Op { op: SequencedOp },
     /// `peers`: the full peer list, broadcast on every
     /// hello/presence/leave (as sent, order preserved).
     Peers { peers: Vec<WirePeer> },
@@ -3421,10 +3570,12 @@ pub enum CollabWireEvent {
     /// (it only refreshes liveness, design §6).
     Pong,
     /// Anything else: malformed JSON, non-object JSON, a
-    /// missing/non-string `type`, or an unhandled `type` (phase-2
-    /// frames such as `op`/`locks` land here). The payload is the
-    /// raw frame text, truncated to [`MAX_UNKNOWN_WIRE_CHARS`]
-    /// chars. Parsing never panics and never fails.
+    /// missing/non-string `type`, an `op` frame whose payload is
+    /// not a complete [`SequencedOp`], or an unhandled `type`
+    /// (frames such as `reject`/`locks`/`snapshot-request` land
+    /// here in slice 1). The payload is the raw frame text,
+    /// truncated to [`MAX_UNKNOWN_WIRE_CHARS`] chars. Parsing
+    /// never panics and never fails.
     Unknown(String),
 }
 
@@ -3548,19 +3699,54 @@ fn parse_wire_peers(value: Option<&Value>) -> Vec<WirePeer> {
         .unwrap_or_default()
 }
 
+/// Parse one [`SequencedOp`] value strictly: every required wire
+/// field (`opId`, `baseSeq`, `actions`, `touches`, `locks`, `seq`,
+/// `clientId`, `userId`, `at`) must be present and well-typed.
+/// `None` lets callers skip the entry (welcome ops tail) or fold
+/// the frame to [`CollabWireEvent::Unknown`] (`op` frames).
+fn parse_sequenced_op_value(value: &Value) -> Option<SequencedOp> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// Parse a wire `ops` array (order preserved); a missing or
+/// non-array value yields an empty list. Malformed entries are
+/// skipped (see [`parse_sequenced_op_value`]) so one bad tail
+/// entry never loses the whole welcome.
+fn parse_wire_ops(value: Option<&Value>) -> Vec<SequencedOp> {
+    value
+        .and_then(Value::as_array)
+        .map(|ops| ops.iter().filter_map(parse_sequenced_op_value).collect())
+        .unwrap_or_default()
+}
+
+/// Parse a `welcome.snapshot` value (`{seq, project}`). The
+/// project is cloned verbatim as a `Value` — never truncated
+/// (the [`MAX_UNKNOWN_WIRE_CHARS`] cap is only for
+/// [`CollabWireEvent::Unknown`] raw frames). `None` when the
+/// snapshot is not an object carrying a `project` field.
+fn parse_wire_snapshot(value: Option<&Value>) -> Option<WireSnapshot> {
+    let obj = value?.as_object()?;
+    let project = obj.get("project")?.clone();
+    Some(WireSnapshot {
+        seq: wire_seq(obj, &["seq"]),
+        project,
+    })
+}
+
 /// Parse one inbound text frame into a [`CollabWireEvent`].
 ///
-/// The `"type"` discriminator drives the match (`welcome`,
-/// `peers`, `error`, `pong` per design §4.2; `clientId`/
-/// `needsInit` snake_case aliases are also accepted). Missing
-/// optional fields default (`seq` -> `0`, `peers` -> `[]`,
-/// `needs_init` -> `false`, `role` -> `""`, error `code`/
-/// `message` -> `""`) and unknown fields are ignored everywhere,
-/// including the discarded `welcome.snapshot`/`ops`/`locks`
-/// payloads. Malformed JSON, non-object JSON, a missing/non-string
-/// `type`, and unknown `type`s all yield
-/// [`CollabWireEvent::Unknown`] with [`truncate_unknown_wire`] on
-/// the raw text. This function never panics.
+/// The `"type"` discriminator drives the match (`welcome`
+/// (incl. `snapshot`/`ops`), `op`, `peers`, `error`, `pong` per
+/// design §4.2; `clientId`/`needsInit` snake_case aliases are
+/// also accepted). Missing optional fields default (`seq` -> `0`,
+/// `peers` -> `[]`, `needs_init` -> `false`, `role` -> `""`,
+/// error `code`/`message` -> `""`, snapshot -> `None`, ops ->
+/// `[]` with malformed entries skipped) and unknown fields are
+/// ignored everywhere. A malformed `op` payload, malformed JSON,
+/// non-object JSON, a missing/non-string `type`, and unknown
+/// `type`s all yield [`CollabWireEvent::Unknown`] with
+/// [`truncate_unknown_wire`] on the raw text. This function
+/// never panics.
 pub fn parse_wire_message(text: &str) -> CollabWireEvent {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return CollabWireEvent::Unknown(truncate_unknown_wire(text));
@@ -3581,8 +3767,14 @@ pub fn parse_wire_message(text: &str) -> CollabWireEvent {
                 MAX_PRESENCE_NAME_CHARS,
             ),
             seq: wire_seq(obj, &["seq"]),
+            snapshot: parse_wire_snapshot(obj.get("snapshot")),
+            ops: parse_wire_ops(obj.get("ops")),
             peers: parse_wire_peers(obj.get("peers")),
             needs_init: wire_bool(obj, &["needsInit", "needs_init"]),
+        },
+        "op" => match obj.get("op").and_then(parse_sequenced_op_value) {
+            Some(op) => CollabWireEvent::Op { op },
+            None => CollabWireEvent::Unknown(truncate_unknown_wire(text)),
         },
         "peers" => CollabWireEvent::Peers {
             peers: parse_wire_peers(obj.get("peers")),
@@ -5522,8 +5714,9 @@ mod tests {
         );
 
         // The server saw one hello per connection, same identity,
-        // `lastSeq` null on BOTH -- even though the first welcome
-        // carried seq 42 (discarded; T1086).
+        // `lastSeq` null on BOTH -- the first welcome carried
+        // seq 42 but no snapshot, so no sequence is ever claimed
+        // (slice-1 hint rule: bare welcome heads don't count).
         for _ in 0..2 {
             let hello = hello_rx
                 .recv_timeout(Duration::from_secs(5))
@@ -7031,15 +7224,18 @@ mod tests {
 
     #[test]
     fn parse_wire_message_welcome_peers_error_and_pong() {
-        // welcome: snapshot/ops/locks payloads are discarded, the
-        // nested PeerInfo flattens, a null playhead maps to 0.0,
-        // and fields are sanitized.
+        // welcome: the snapshot payload is carried verbatim
+        // (slice 1), the incomplete ops tail entry is skipped,
+        // locks are discarded, the nested PeerInfo flattens, a
+        // null playhead maps to 0.0, and fields are sanitized.
         let welcome = r##"{"type":"welcome","clientId":"c-me","role":"editor","seq":123,"snapshot":{"seq":0,"project":{"title":"discarded"}},"ops":[{"seq":123,"actions":[{"type":"x"}]}],"peers":[{"clientId":"c-me","user":{"id":"u-me","name":"Me Myself","color":"#12a594"},"role":"editor","presence":{"playhead":1.5,"selection":[],"sequenceId":null}},{"clientId":"c-ada","user":{"id":"u-ada","name":"  Ada Lovelace  ","color":"#E5484D"},"role":"viewer","presence":{"playhead":12.5,"selection":["clip-1"],"sequenceId":"seq-9"}},{"clientId":"c-grace","user":{"id":"u-grace","name":"Grace Hopper","color":"junk"},"role":"editor","presence":{"playhead":null,"selection":[],"sequenceId":null}}],"locks":[{"resource":"clip:1"}],"needsInit":false,"futureField":{"ignored":true}}"##;
         match parse_wire_message(welcome) {
             CollabWireEvent::Welcome {
                 client_id,
                 role,
                 seq,
+                snapshot,
+                ops,
                 peers,
                 needs_init,
             } => {
@@ -7047,6 +7243,10 @@ mod tests {
                 assert_eq!(role, "editor");
                 assert_eq!(seq, 123);
                 assert!(!needs_init);
+                let snap = snapshot.expect("snapshot carried");
+                assert_eq!(snap.seq, 0);
+                assert_eq!(snap.project["title"], serde_json::json!("discarded"));
+                assert!(ops.is_empty(), "incomplete tail op skipped: {ops:?}");
                 assert_eq!(
                     peers,
                     vec![
@@ -7078,12 +7278,16 @@ mod tests {
                 client_id,
                 role,
                 seq,
+                snapshot,
+                ops,
                 peers,
                 needs_init,
             } => {
                 assert_eq!(client_id, "c-me");
                 assert_eq!(role, "");
                 assert_eq!(seq, 7);
+                assert_eq!(snapshot, None);
+                assert!(ops.is_empty());
                 assert!(peers.is_empty());
                 assert!(!needs_init);
             }
@@ -7168,6 +7372,99 @@ mod tests {
             }
             other => panic!("expected Unknown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_wire_message_op_and_welcome_snapshot_ops() {
+        // A complete sequenced op decodes typed (slice 1) instead
+        // of folding to Unknown.
+        let op_frame = r#"{"type":"op","op":{"opId":"c-web:4:zz","baseSeq":3,"actions":[{"type":"clip/add","id":"act-1","timestamp":1700000000000,"params":{"trackId":"track-1","mediaId":"media-1","startTime":2.0,"clipId":"clip-new"}}],"touches":["clip:clip-new","track:track-1"],"locks":[],"seq":4,"clientId":"c-web","userId":"u-web","at":1700000000001}}"#;
+        match parse_wire_message(op_frame) {
+            CollabWireEvent::Op { op } => {
+                assert_eq!(op.seq, 4);
+                assert_eq!(op.client_id, "c-web");
+                assert_eq!(op.user_id, "u-web");
+                assert_eq!(op.op.op_id, "c-web:4:zz");
+                assert_eq!(op.op.base_seq, 3);
+                assert_eq!(op.op.actions.len(), 1);
+                let action = &op.op.actions[0];
+                assert_eq!(action.action_type, "clip/add");
+                assert_eq!(action.id, "act-1");
+                assert_eq!(action.timestamp, 1_700_000_000_000);
+                assert_eq!(action.params["clipId"], serde_json::json!("clip-new"));
+                assert_eq!(action.params["startTime"], serde_json::json!(2.0));
+            }
+            other => panic!("expected Op, got {other:?}"),
+        }
+
+        // Handled frames are never truncated: a >1024-char params
+        // payload survives whole (the cap is Unknown-only).
+        let long_id = "clip-".to_string() + &"x".repeat(1500);
+        let long_frame = format!(
+            r#"{{"type":"op","op":{{"opId":"o","baseSeq":0,"actions":[{{"type":"clip/remove","id":"a1","timestamp":1,"params":{{"clipId":"{long_id}"}}}}],"touches":[],"locks":[],"seq":1,"clientId":"c","userId":"u","at":2}}}})"#
+        );
+        match parse_wire_message(&long_frame) {
+            CollabWireEvent::Op { op } => {
+                let clip_id = op.op.actions[0].params["clipId"].as_str().expect("clipId");
+                assert_eq!(clip_id.len(), long_id.len());
+            }
+            other => panic!("expected long Op, got {other:?}"),
+        }
+
+        // welcome: snapshot + a well-formed ops tail both decode;
+        // the project value is carried untruncated.
+        let welcome = r#"{"type":"welcome","clientId":"c-me","role":"editor","seq":11,"snapshot":{"seq":10,"project":{"id":"p1","name":"Room"}},"ops":[{"opId":"c-web:1:q","baseSeq":10,"actions":[],"touches":[],"locks":[],"seq":11,"clientId":"c-web","userId":"u-web","at":7}],"peers":[],"needsInit":false}"#;
+        match parse_wire_message(welcome) {
+            CollabWireEvent::Welcome {
+                seq,
+                snapshot,
+                ops,
+                needs_init,
+                ..
+            } => {
+                assert_eq!(seq, 11);
+                assert!(!needs_init);
+                let snap = snapshot.expect("snapshot");
+                assert_eq!(snap.seq, 10);
+                assert_eq!(snap.project["name"], serde_json::json!("Room"));
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].seq, 11);
+                assert_eq!(ops[0].op.base_seq, 10);
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        // A snapshot without a project field is no snapshot; an
+        // `op` frame missing its payload folds to Unknown.
+        match parse_wire_message(
+            r#"{"type":"welcome","clientId":"c-me","seq":1,"snapshot":{"seq":1}}"#,
+        ) {
+            CollabWireEvent::Welcome { snapshot, .. } => {
+                assert_eq!(snapshot, None);
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+        let bare = r#"{"type":"op"}"#;
+        assert_eq!(
+            parse_wire_message(bare),
+            CollabWireEvent::Unknown(bare.to_string())
+        );
+    }
+
+    #[test]
+    fn note_seq_hint_only_advances_contiguously() {
+        let mut hint = None;
+        note_seq_hint(&mut hint, 5);
+        assert_eq!(hint, None, "no base: nothing claimed");
+        hint = Some(10); // snapshot seq lands (worker re-base)
+        note_seq_hint(&mut hint, 10);
+        assert_eq!(hint, Some(10), "duplicate holds");
+        note_seq_hint(&mut hint, 12);
+        assert_eq!(hint, Some(10), "gap holds");
+        note_seq_hint(&mut hint, 11);
+        assert_eq!(hint, Some(11));
+        note_seq_hint(&mut hint, 12);
+        assert_eq!(hint, Some(12));
     }
 
     #[test]

@@ -2452,11 +2452,46 @@ impl NativeEditorApp {
     }
 
     fn start_mcp(&mut self) {
-        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        // T2239: seed the path guard from Settings before the
+        // server starts (empty settings roots = the deny-all
+        // default guard, unchanged); live edits are copied in by
+        // `apply_mcp_allowed_roots` on every settings save.
+        let mut initial = mcp_server::NativeMcpState::default();
+        initial.set_allowed_roots(
+            self.settings
+                .mcp_allowed_roots
+                .iter()
+                .map(|root| PathBuf::from(root.as_str())),
+        );
+        let state = Arc::new(Mutex::new(initial));
         // Loopback bind + endpoint file; failure logs inside and returns
         // None — the editor must run without MCP either way.
         let _ = mcp_server::start_native_mcp(state.clone());
         self.mcp_state = Some(state);
+    }
+
+    /// T2239 settings twin-sync (Settings -> live MCP state):
+    /// copy `settings.mcp_allowed_roots` into the running MCP
+    /// server's path guard, so root edits in the settings window
+    /// take effect without restarting the MCP server (mirrors
+    /// the `apply_render_cache_settings` sync in the same
+    /// `settings_window` changed branch). No-op before
+    /// `start_mcp` (`mcp_state: None` under `blank`/tests that
+    /// never started MCP; `start_mcp` seeds the guard itself).
+    fn apply_mcp_allowed_roots(&mut self) {
+        let Some(state) = self.mcp_state.clone() else {
+            return;
+        };
+        let roots: Vec<PathBuf> = self
+            .settings
+            .mcp_allowed_roots
+            .iter()
+            .map(|root| PathBuf::from(root.as_str()))
+            .collect();
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_allowed_roots(roots);
     }
 
     fn update_mcp(&mut self) {
@@ -3307,6 +3342,11 @@ impl NativeEditorApp {
             // saved Settings (the settings window may have edited
             // `render_cache_dir` / `_max_bytes` / `_enabled`).
             self.apply_render_cache_settings();
+            // T2239: same live twin-sync for the MCP path guard
+            // (the settings window may have edited
+            // `mcp_allowed_roots`); takes effect in the running
+            // server without a restart.
+            self.apply_mcp_allowed_roots();
         }
     }
 
@@ -3658,7 +3698,10 @@ impl NativeEditorApp {
     /// through as `Ok`; otherwise stop, repair the state machine
     /// invisibly (Reset → Record → BeginSaving → Saved all happen
     /// between renders), import the take to the media pool during
-    /// Saving, and let the backend's duration/device win.
+    /// Saving, let the backend's duration/device win, and place the
+    /// take on the timeline (`place_voiceover_take`, MIGRATION
+    /// 3.9.1) so a recorded take lands at punch-In / the take-start
+    /// playhead instead of only existing in the pool.
     fn voiceover_stop_flow(&mut self) {
         let stream_err = self
             .voiceover_backend
@@ -3697,10 +3740,17 @@ impl NativeEditorApp {
                 if let Some(last) = self.voiceover.takes.last_mut() {
                     last.device = take.device.clone();
                 }
-                self.status_line = format!(
-                    "Voiceover take recorded: {} ({:.1}s)",
-                    take.path, take.duration_sec
-                );
+                let placed = self.place_voiceover_take(id, take.duration_sec);
+                self.status_line = match placed {
+                    Some(placement) => format!(
+                        "Voiceover take recorded: {} ({:.1}s), placed on timeline at {:.2}s",
+                        take.path, take.duration_sec, placement.start_sec
+                    ),
+                    None => format!(
+                        "Voiceover take recorded: {} ({:.1}s) (not placed on timeline)",
+                        take.path, take.duration_sec
+                    ),
+                };
             }
             Err(msg) => {
                 // Backend already tore the stream down; WAV-writer /
@@ -3709,6 +3759,248 @@ impl NativeEditorApp {
                 self.voiceover.fail(msg);
             }
         }
+    }
+
+    /// Place a finished voiceover take on the timeline (MIGRATION
+    /// 3.9.1 app wiring for the lib helper in
+    /// `voiceover::placement_for_take_with_settings`): geometry from
+    /// the placement helper (punch-In when the panel punch gate is
+    /// enabled, else the take-start playhead snapshot
+    /// `voiceover_take_start_sec` recorded at Recording entry) and
+    /// track choice from `voiceover::choose_take_track` with
+    /// locked/occupied/non-audio tracks folded out of the usable
+    /// mask, mirroring web `saveTake`/`chooseTakeTrack`
+    /// (`voiceover-recorder.ts`): the `prefs.target_track` (else the
+    /// selected clip's track), then an existing "Voice Over" track,
+    /// then the last usable audio track; `None` creates a new audio
+    /// track named "Voice Over"/"Voice Over 2"/... so a re-take
+    /// stacks instead of overwriting. Writes the typed model clip +
+    /// media item and the mirror clip (the `add_pool_item` ordering:
+    /// model immediately, then mirror + `ClipMediaRef`, grow the
+    /// transport, select, sync undo, `mark_dirty`). Returns the
+    /// placement, or `None` (nothing created, project not dirtied)
+    /// when the pool item is gone or the placement helper rejects
+    /// the take (empty/invalid duration, malformed punch, or a
+    /// start at/after a bounded timeline end).
+    fn place_voiceover_take(
+        &mut self,
+        id: media_pool::MediaId,
+        take_duration_sec: f64,
+    ) -> Option<crate::voiceover::TakePlacement> {
+        let mut item = self.media_pool.get(id).cloned()?;
+        // A recorded take is audio by definition, whatever the pool
+        // guessed from the backend's file extension.
+        item.kind = media_pool::MediaKind::Audio;
+        item.duration_sec = Some(take_duration_sec);
+        let content_end = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.end_sec() as f64)
+            .fold(0.0, f64::max);
+        let timeline_len = self.transport.duration_sec.max(content_end);
+        let placement = crate::voiceover::placement_for_take_with_settings(
+            take_duration_sec,
+            &self.voiceover.punch,
+            self.voiceover_take_start_sec,
+            timeline_len,
+        )?;
+        let start_sec = placement.start_sec;
+        let end_sec = start_sec + placement.duration_sec;
+
+        let track_count = match &self.project_file {
+            Some(f) => f.project.timeline.tracks.len(),
+            None => self
+                .timeline_clips
+                .iter()
+                .map(|c| c.track + 1)
+                .max()
+                .unwrap_or(0),
+        };
+        let preferred = self.voiceover.prefs.target_track.or_else(|| {
+            self.selected_clip
+                .and_then(|idx| self.timeline_clips.get(idx))
+                .map(|c| c.track)
+        });
+        let existing_voiceover_track = self.project_file.as_ref().and_then(|f| {
+            f.project
+                .timeline
+                .tracks
+                .iter()
+                .position(|t| t.name == crate::voiceover::VOICE_OVER_TRACK_NAME)
+        });
+        let track_is_audio: Vec<bool> = (0..track_count)
+            .map(|i| {
+                let model_track = self
+                    .project_file
+                    .as_ref()
+                    .and_then(|f| f.project.timeline.tracks.get(i));
+                let is_audio = match model_track {
+                    Some(t) => t.track_type == model::TrackType::Audio,
+                    None => self.timeline_clips.iter().enumerate().any(|(clip_idx, c)| {
+                        c.track == i
+                            && self
+                                .clip_media
+                                .get(clip_idx)
+                                .is_some_and(|m| m.kind == inspector::ClipKind::Audio)
+                    }),
+                };
+                if !is_audio {
+                    return false;
+                }
+                if model_track.is_some_and(|t| t.locked) {
+                    return false;
+                }
+                // Occupied means a positive-length overlap of the
+                // take range (touching edges stack fine); check
+                // both the typed clips and the mirror (drag edits
+                // may not be synced into the model yet).
+                let model_occupied = model_track.is_some_and(|t| {
+                    t.clips.iter().any(|c| {
+                        start_sec < c.start_time + c.duration && c.start_time < end_sec
+                    })
+                });
+                !model_occupied
+                    && !self.timeline_clips.iter().any(|c| {
+                        c.track == i
+                            && start_sec < f64::from(c.end_sec())
+                            && f64::from(c.start_sec) < end_sec
+                    })
+            })
+            .collect();
+        let chosen = crate::voiceover::choose_take_track(
+            &track_is_audio,
+            preferred,
+            existing_voiceover_track,
+        );
+        let (track_idx, track_id) = match chosen {
+            Some(idx) => {
+                let track_id = self
+                    .project_file
+                    .as_ref()
+                    .and_then(|f| f.project.timeline.tracks.get(idx))
+                    .map(|t| t.id.clone())
+                    .unwrap_or_else(|| format!("track-{}", idx + 1));
+                (idx, track_id)
+            }
+            None => match &mut self.project_file {
+                Some(f) => {
+                    let idx = f.project.timeline.tracks.len();
+                    // First free "Voice Over" name (web
+                    // `nextVoiceTrackName`).
+                    let mut name = crate::voiceover::VOICE_OVER_TRACK_NAME.to_string();
+                    if f.project
+                        .timeline
+                        .tracks
+                        .iter()
+                        .any(|t| t.name == name)
+                    {
+                        for n in 2.. {
+                            let candidate =
+                                format!("{} {}", crate::voiceover::VOICE_OVER_TRACK_NAME, n);
+                            if !f.project.timeline.tracks.iter().any(|t| t.name == candidate) {
+                                name = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    let mut suffix = idx + 1;
+                    let mut track_id = format!("track-{suffix}");
+                    while f.project.timeline.tracks.iter().any(|t| t.id == track_id) {
+                        suffix += 1;
+                        track_id = format!("track-{suffix}");
+                    }
+                    f.project.timeline.tracks.push(empty_track(
+                        track_id.clone(),
+                        model::TrackType::Audio,
+                        name,
+                    ));
+                    (idx, track_id)
+                }
+                None => (track_count, format!("track-{}", track_count + 1)),
+            },
+        };
+
+        let model_media_id = format!("{id}");
+        let mut clip_counter = self.timeline_clips.len() + 1;
+        let model_clip_id = loop {
+            let candidate = format!("clip-{model_media_id}-{clip_counter}");
+            let taken = self.project_file.as_ref().is_some_and(|f| {
+                f.project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .any(|c| c.id == candidate)
+            });
+            if !taken {
+                break candidate;
+            }
+            clip_counter += 1;
+        };
+
+        if let Some(f) = &mut self.project_file {
+            if !f.project
+                .media_library
+                .items
+                .iter()
+                .any(|m| m.id == model_media_id)
+            {
+                let dims = (
+                    f.project.settings.width.max(0) as u32,
+                    f.project.settings.height.max(0) as u32,
+                );
+                let dims = if dims.0 > 0 && dims.1 > 0 {
+                    dims
+                } else {
+                    (1920, 1080)
+                };
+                f.project
+                    .media_library
+                    .items
+                    .push(model_media_item(&item, model_media_id.clone(), dims));
+            }
+            if track_idx < f.project.timeline.tracks.len() {
+                // `placement.source_in_sec` is always 0.0 today
+                // (placement truncates the take's tail, never its
+                // head), matching `model_clip_for_pool`'s in-point.
+                f.project.timeline.tracks[track_idx].clips.push(model_clip_for_pool(
+                    model_clip_id.clone(),
+                    model_media_id.clone(),
+                    track_id.clone(),
+                    item.name.clone(),
+                    placement.start_sec,
+                    placement.duration_sec,
+                ));
+            }
+        }
+
+        let idx = self.timeline_clips.len();
+        self.timeline_clips.push(timeline::TimelineClip::new(
+            track_idx,
+            placement.start_sec as f32,
+            placement.duration_sec as f32,
+            item.name.clone(),
+            color_for_kind(inspector::ClipKind::Audio),
+        ));
+        self.clip_media.push(ClipMediaRef {
+            model_clip_id: Some(model_clip_id),
+            model_media_id: Some(model_media_id),
+            path: Some(item.path.clone()),
+            kind: inspector::ClipKind::Audio,
+            text_id: None,
+        });
+
+        let end = placement.start_sec + placement.duration_sec;
+        if end > self.transport.duration_sec {
+            self.transport.set_duration(end);
+        }
+        self.selected_clip = Some(idx);
+        self.inspector_synced_to = None;
+        self.reconcile_inspector();
+        self.load_preview_for_selection(idx);
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        Some(placement)
     }
 
     // -- panels (T757, following the voiceover window) -------------------
@@ -4198,7 +4490,7 @@ impl NativeEditorApp {
             .cues
             .iter()
             .enumerate()
-            .filter(|(index, cue)| before.get(*index) != Some(cue))
+            .filter(|&(index, cue)| before.get(index) != Some(cue))
             .map(|(index, _cue)| index)
             .collect();
         if changed.is_empty() {
@@ -4895,7 +5187,7 @@ impl NativeEditorApp {
     fn poll_collab(&mut self, ctx: &egui::Context) {
         let had_error = self.collab_session.state.error.is_some();
         let was_connected = self.collab_session.state.connected;
-        let _events = self.collab_session.pump();
+        let events = self.collab_session.pump();
 
         // Sticky-error integrator duty (§A9.6): a later success
         // (welcome arrived) clears the recorded error once.
@@ -4913,6 +5205,11 @@ impl NativeEditorApp {
                 self.status_line = format!("Collaboration: {error}");
             }
         }
+        // Slice-1 inbound doc-sync intercept (spec §3.2): apply
+        // welcome snapshots / sequenced ops to the typed model
+        // (after the presence/error bookkeeping above, so its
+        // status lines win this frame), then one mirror rebuild.
+        self.apply_collab_remote_events(&events);
         // Terminal failure: worker exited (handshake refused, 4403/4409,
         // socket loss — P1 is single-attempt, no auto-reconnect).
         if self.collab_active
@@ -4928,6 +5225,220 @@ impl NativeEditorApp {
             // (paused playhead, closed panel) so welcome/errors land.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    /// Slice-1 inbound doc-sync intercept (spec §3.2, split from
+    /// `poll_collab` so blank-harness tests can drive it without
+    /// an `egui::Context`): apply this frame's `RemoteWelcome` /
+    /// `RemoteOp` events to the typed project via
+    /// [`crate::collab_ops`], then — once, if anything changed —
+    /// rebuild the mirrors and mark dirty (spec order:
+    /// apply-to-model → rebuild mirrors → `mark_dirty()`;
+    /// `sync_typed_from_mirror` is deliberately NOT called first,
+    /// it would overwrite remote values with stale mirror ones).
+    ///
+    /// Snapshot policy is spec D2's recommendation for slice 1:
+    /// refuse-if-dirty. A snapshot arriving over unsaved local
+    /// edits is ignored with a status line + toast (presence
+    /// continues; its welcome ops are skipped — they are based
+    /// on the refused snapshot — and the confirmed seq does not
+    /// advance). `needsInit` welcomes wait presence-only (never
+    /// send `init`, web parity). Sequence gaps drop the op with
+    /// an honest status line; reconnect hellos carry the
+    /// transport's tracked seq for resync (no app-level hello
+    /// resend exists in slice 1 — the transport trait is
+    /// unchanged, spec §4).
+    fn apply_collab_remote_events(&mut self, events: &[crate::collab::CollabEvent]) {
+        let mut model_changed = false;
+        for event in events {
+            match event {
+                crate::collab::CollabEvent::RemoteWelcome {
+                    snapshot,
+                    ops,
+                    needs_init,
+                    ..
+                } => {
+                    if *needs_init && snapshot.is_none() {
+                        self.status_line =
+                            "Collaboration: room is empty — waiting for its creator (presence-only)"
+                                .to_string();
+                        continue;
+                    }
+                    let mut snapshot_seq: Option<u64> = None;
+                    if let Some(snap) = snapshot {
+                        if self.dirty {
+                            self.status_line =
+                                "Collaboration snapshot ignored: unsaved changes in the open project (slice 1 never replaces a dirty project)"
+                                    .to_string();
+                            self.push_toast(
+                                crate::crash::ToastSeverity::Warning,
+                                "Collaboration snapshot ignored — unsaved changes (slice 1 refuses to replace a dirty project)",
+                                8,
+                            );
+                            continue;
+                        }
+                        match crate::collab_ops::project_from_snapshot_value(&snap.project) {
+                            Some(project) => {
+                                // Pathless on purpose: the room
+                                // project did not come from this
+                                // file, so autosave must never
+                                // write it over the local path
+                                // (Save-As is the user's call).
+                                let file = model::ProjectFile {
+                                    version: model::SCHEMA_VERSION.to_string(),
+                                    minimum_reader_version: None,
+                                    capabilities: None,
+                                    project,
+                                    extra: BTreeMap::new(),
+                                };
+                                let value =
+                                    serde_json::to_value(&file).unwrap_or(Value::Null);
+                                self.project_file = Some(file);
+                                self.project = Some(project_io::ProjectModel::from_value(
+                                    PathBuf::new(),
+                                    value,
+                                ));
+                                self.collab_session
+                                    .set_remote_confirmed_seq(Some(snap.seq));
+                                let _ = self.screen.enter_editor();
+                                model_changed = true;
+                                snapshot_seq = Some(snap.seq);
+                                self.status_line = format!(
+                                    "Collaboration snapshot applied (seq {})",
+                                    snap.seq
+                                );
+                            }
+                            None => {
+                                self.status_line =
+                                    "Collaboration snapshot ignored: unparsable project payload"
+                                        .to_string();
+                                continue;
+                            }
+                        }
+                    }
+                    if !ops.is_empty() {
+                        let outcome = self.apply_collab_ops_slice(ops, "welcome ops");
+                        if outcome.applied_actions > 0 {
+                            model_changed = true;
+                        }
+                        if snapshot_seq.is_some()
+                            && outcome.stopped.is_none()
+                            && outcome.applied_ops > 0
+                        {
+                            self.status_line = format!(
+                                "Collaboration snapshot applied (seq {}), {} welcome op(s) applied",
+                                snapshot_seq.unwrap_or_default(),
+                                outcome.applied_ops
+                            );
+                        }
+                    }
+                }
+                crate::collab::CollabEvent::RemoteOp(op) => {
+                    let outcome =
+                        self.apply_collab_ops_slice(std::slice::from_ref(op), "remote op");
+                    if outcome.applied_actions > 0 {
+                        model_changed = true;
+                        if outcome.stopped.is_none() {
+                            self.status_line = format!(
+                                "Collaboration: remote op applied (seq {})",
+                                op.seq
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if model_changed {
+            self.rebuild_after_remote_apply();
+        }
+    }
+
+    /// Apply one slice of sequenced ops (a welcome tail or a
+    /// single live op) to `project_file.project` under the
+    /// confirmed seq held in the collab session, recording the
+    /// advancing seq back onto the session. Gap/no-base outcomes
+    /// surface honest status lines; clean applies leave any
+    /// status the caller set. Returns the ops outcome (`stopped`
+    /// is `None` for an empty slice or a missing project).
+    fn apply_collab_ops_slice(
+        &mut self,
+        ops: &[crate::collab_ops::SequencedOp],
+        context: &str,
+    ) -> crate::collab_ops::WelcomeOpsOutcome {
+        let confirmed = self.collab_session.remote_confirmed_seq();
+        let empty = crate::collab_ops::WelcomeOpsOutcome {
+            confirmed_seq: confirmed,
+            applied_ops: 0,
+            applied_actions: 0,
+            stopped: None,
+        };
+        if ops.is_empty() {
+            return empty;
+        }
+        let Some(file) = self.project_file.as_mut() else {
+            self.status_line =
+                "Collaboration: remote op ignored — no project loaded".to_string();
+            return empty;
+        };
+        let outcome =
+            crate::collab_ops::apply_ops_in_order(&mut file.project, ops, confirmed);
+        self.collab_session
+            .set_remote_confirmed_seq(outcome.confirmed_seq);
+        match outcome.stopped {
+            Some(crate::collab_ops::SeqDecision::Gap) => {
+                self.status_line = format!(
+                    "Collaboration: sequence gap — {context} dropped until resync (confirmed seq {:?})",
+                    outcome.confirmed_seq
+                );
+            }
+            Some(crate::collab_ops::SeqDecision::NoBase) => {
+                self.status_line =
+                    "Collaboration: remote op ignored — no snapshot applied yet on this connection"
+                        .to_string();
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    /// Mirror resync after a remote apply: the existing
+    /// [`Self::rebuild_from_project`] funnel (the same rebuild
+    /// project-open/template paths use — there is no clips-only
+    /// rebuild in slice 1; spec §3.2/D6 extraction is follow-up
+    /// work outside this intercept's confinement), wrapped in
+    /// the spec §3.2 snapshot/restore option: `rebuild_from_project`
+    /// clears the undo stack, resets `dirty`, resets panels/
+    /// playhead, and disconnects collab — so the undo stack, the
+    /// live transport, the presence state, the confirmed seq and
+    /// the active flags are swapped out and restored around it,
+    /// then `mark_dirty()` runs (spec order). Accepted slice-1
+    /// costs, documented honestly: peer playhead/smoothing maps
+    /// are cleared by the rebuild's disconnect (repopulated by
+    /// the next peers broadcast), restored undo commands are
+    /// index-based and may target shifted clips after a remote
+    /// structural edit (the pre-existing `undo.rs` caveat class),
+    /// and a full rebuild per applied frame is heavier than a
+    /// clips-only resync.
+    fn rebuild_after_remote_apply(&mut self) {
+        let saved_undo =
+            std::mem::replace(&mut self.undo_stack, undo::CommandStack::new());
+        let saved_transport = std::mem::replace(
+            &mut self.collab_session.transport,
+            Box::new(crate::collab::WebSocketStub::new()),
+        );
+        let saved_state = self.collab_session.state.clone();
+        let saved_seq = self.collab_session.remote_confirmed_seq();
+        let saved_active = self.collab_active;
+        let saved_presence_at = self.collab_last_presence_at;
+        self.rebuild_from_project();
+        self.undo_stack = saved_undo;
+        self.collab_session.transport = saved_transport;
+        self.collab_session.state = saved_state;
+        self.collab_session.set_remote_confirmed_seq(saved_seq);
+        self.collab_active = saved_active && self.collab_session.is_connected();
+        self.collab_last_presence_at = saved_presence_at;
+        self.mark_dirty();
     }
 
     /// Presence push at the canonical playhead (T1263 §A7): 100 ms
@@ -6206,12 +6717,37 @@ impl NativeEditorApp {
         }
     }
 
+    /// Effect states for a native export runner (T2238): every
+    /// typed clip's stored effects, converted through
+    /// `effects::effect_state_for_clip` (the same seed conversion
+    /// the preview panel uses) in track-then-clip order. Clips
+    /// with no known-kind effects contribute nothing, so an
+    /// effects-free project yields an empty vec and the runner
+    /// argv is unchanged. `ExportRunner::with_effects` carries one
+    /// whole-export filter chain (the states join via
+    /// `effects::ffmpeg_filter_chain` at encode time), so there is
+    /// no per-segment application here.
+    fn native_export_effects(&self) -> Vec<crate::effects::EffectState> {
+        let Some(file) = self.project_file.as_ref() else {
+            return Vec::new();
+        };
+        file.project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .filter_map(|clip| crate::effects::effect_state_for_clip(file, &clip.id))
+            .collect()
+    }
+
     /// Native-direct start for an eligible typed project (T1561,
     /// EXPORT-RUNNER-INTEGRATION-SPEC §12 Phase 2 + §9; queue runner
     /// T1535 §12 Phase 1): `NativeExportPlan::from(tuple)` from the
     /// extractor, build the runner with the resolved ffmpeg program
-    /// ([`crate::export::ffmpeg_program`]) and the dialog loudnorm
-    /// toggle (`with_loudnorm(self.export_dialog.loudnorm)`),
+    /// ([`crate::export::ffmpeg_program`]), the dialog loudnorm
+    /// toggle (`with_loudnorm(self.export_dialog.loudnorm)`) and
+    /// the typed clips' effects
+    /// (`with_effects(self.native_export_effects())`, T2238),
     /// enqueue ONE job, then claim it via
     /// [`crate::export_queue::run_next_in_background_native`]. The
     /// job id is known directly from the enqueue (no legacy
@@ -6289,7 +6825,8 @@ impl NativeEditorApp {
                 duration_sec: plan.duration_sec,
                 total_frames: 0,
             })
-            .with_loudnorm(self.export_dialog.loudnorm),
+            .with_loudnorm(self.export_dialog.loudnorm)
+            .with_effects(self.native_export_effects()),
         );
         match crate::export_queue::run_next_in_background_native(
             Arc::clone(&self.export_queue),
@@ -6613,7 +7150,8 @@ impl NativeEditorApp {
     /// with the queued job's own settings -- plain (unranged)
     /// extraction, since `ExportSettings` has no range field; the
     /// loudnorm toggle is the dialog's current one (threaded as in
-    /// `start_native_export`) and no caption burn-in is applied (the
+    /// `start_native_export`, as are the current typed clips'
+    /// effects, T2238) and no caption burn-in is applied (the
     /// native path rejects burn-in at start and queued settings
     /// carry none). The dialog adopts the claimed job's settings so
     /// its progress/result mirror the job now running.
@@ -6732,7 +7270,8 @@ impl NativeEditorApp {
                 duration_sec: plan.duration_sec,
                 total_frames: 0,
             })
-            .with_loudnorm(self.export_dialog.loudnorm),
+            .with_loudnorm(self.export_dialog.loudnorm)
+            .with_effects(self.native_export_effects()),
         );
         match crate::export_queue::run_next_in_background_native(
             Arc::clone(&self.export_queue),
@@ -12090,6 +12629,69 @@ mod tests {
     }
 
     #[test]
+    fn mcp_allowed_roots_copy_into_live_state_and_live_update() {
+        // T2239: `apply_mcp_allowed_roots` (the settings-save copy
+        // `start_mcp` also seeds from) pushes
+        // `settings.mcp_allowed_roots` into the live MCP state's
+        // path guard under its lock. Settings default is empty =
+        // deny-all (pinned first); a later settings edit re-copied
+        // replaces the roots in the running server, no restart.
+        let mut settings = settings::Settings::default();
+        assert!(
+            settings.mcp_allowed_roots.is_empty(),
+            "settings default: no MCP roots (deny-all)"
+        );
+        settings.set_mcp_allowed_roots(vec!["/tmp/foo".to_string()]);
+        let mut app = NativeEditorApp::blank(settings);
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        app.mcp_state = Some(state.clone());
+
+        app.apply_mcp_allowed_roots();
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert_eq!(
+                guard.path_guard.allowed_roots,
+                vec![PathBuf::from("/tmp/foo")]
+            );
+            assert!(guard
+                .guard_path(std::path::Path::new("/tmp/foo/clip.mp4"))
+                .is_ok());
+            assert!(guard
+                .guard_path(std::path::Path::new("/tmp/secret/clip.mp4"))
+                .is_err());
+        }
+
+        // Live update: edit settings roots, re-copy (the
+        // `settings_window` changed-branch call site), and the
+        // running state follows immediately.
+        app.settings
+            .set_mcp_allowed_roots(vec!["/tmp/bar".to_string()]);
+        app.apply_mcp_allowed_roots();
+        {
+            let guard = state.lock().expect("mcp state lock");
+            assert_eq!(
+                guard.path_guard.allowed_roots,
+                vec![PathBuf::from("/tmp/bar")]
+            );
+            assert!(guard
+                .guard_path(std::path::Path::new("/tmp/bar/clip.mp4"))
+                .is_ok());
+            assert!(guard
+                .guard_path(std::path::Path::new("/tmp/foo/clip.mp4"))
+                .is_err());
+        }
+
+        // Clearing the roots restores deny-all in the live state.
+        app.settings.set_mcp_allowed_roots(vec![]);
+        app.apply_mcp_allowed_roots();
+        let guard = state.lock().expect("mcp state lock");
+        assert!(guard.path_guard.allowed_roots.is_empty());
+        assert!(guard
+            .guard_path(std::path::Path::new("/tmp/bar/clip.mp4"))
+            .is_err());
+    }
+
+    #[test]
     fn mcp_select_clip_hit_selects_and_mirrors_same_frame() {
         // T1116 §8 case 1: `clip_media` stays empty, so
         // `load_preview_for_selection` early-returns before any spawn.
@@ -13214,6 +13816,270 @@ mod tests {
     }
 
     #[test]
+    fn poll_transcribe_retranscribe_replaces_transcript_and_model_not_appends() {
+        // T2228 (T2207 audit #2): a re-transcription REPLACES the
+        // transcript cues with the new generation (mirroring the
+        // captions REPLACE), and the generated cues reach the typed
+        // model immediately in the poll arm — while the latched
+        // `changed` + retained measured words still feed the
+        // captions-window write-back exactly once. An empty result
+        // afterwards preserves the panels and the retention.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        // Stale seed in all three places (both panels + model).
+        app.transcript_panel = crate::transcript::TranscriptPanelState::new(vec![
+            crate::transcript::TranscriptCueView::new(
+                "old-1",
+                9.0,
+                10.0,
+                "stale one",
+                None,
+                vec![],
+            ),
+            crate::transcript::TranscriptCueView::new(
+                "old-2",
+                10.0,
+                11.0,
+                "stale two",
+                None,
+                vec![],
+            ),
+        ]);
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "stale one",
+            None,
+        )];
+        let mut old = crate::captions::CaptionCueView::new(9.0, 10.0, "old model", None)
+            .to_model();
+        old.id = "old-1".to_string();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(old);
+
+        fn send_poll(
+            app: &mut NativeEditorApp,
+            payload: Vec<crate::whisper_sidecar::SegmentWithWords>,
+        ) {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<
+                Vec<crate::whisper_sidecar::SegmentWithWords>,
+                crate::transcript::TranscribeError,
+            >>();
+            tx.send(Ok(payload)).expect("send result");
+            app.transcribe_rx = Some(rx);
+            app.transcript_panel.transcribe_pending = true;
+            app.poll_transcribe(&egui::Context::default());
+        }
+        let entry = |start: f64, end: f64, text: &str| {
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(start, end, text, None)
+                    .expect("valid segment"),
+                vec![(text.to_string(), start, end)],
+            )
+        };
+
+        // First generation replaces the stale seed everywhere.
+        send_poll(&mut app, vec![entry(1.0, 2.0, "fresh")]);
+        assert_eq!(app.transcript_panel.cues.len(), 1);
+        assert_eq!(app.transcript_panel.cues[0].text, "fresh");
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "fresh");
+        assert!(app.captions_panel.changed, "captions signal latched");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.subtitles.len(), 1);
+        assert_eq!(file.project.timeline.subtitles[0].text, "fresh");
+        assert_eq!(
+            app.pending_word_segments.as_ref().map(|p| p.len()),
+            Some(1),
+            "measured words retained for the captions write-back"
+        );
+
+        // Second generation replaces again — never appends.
+        send_poll(&mut app, vec![entry(3.0, 4.0, "second gen")]);
+        assert_eq!(app.transcript_panel.cues.len(), 1);
+        assert_eq!(app.transcript_panel.cues[0].text, "second gen");
+        assert_eq!(app.transcript_panel.cues[0].start_sec, 3.0);
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "second gen");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.timeline.subtitles.len(), 1);
+        assert_eq!(file.project.timeline.subtitles[0].text, "second gen");
+
+        // Empty result: panels, model, and retention preserved.
+        send_poll(&mut app, vec![]);
+        assert_eq!(app.transcript_panel.cues.len(), 1);
+        assert_eq!(app.transcript_panel.cues[0].text, "second gen");
+        assert_eq!(app.captions_panel.cues[0].text, "second gen");
+        assert!(app.pending_word_segments.is_some());
+    }
+
+    #[test]
+    fn transcript_word_edit_writeback_persists_to_captions_and_model() {
+        // T2228 (T2207 audit #1): a word edit in the transcript panel
+        // (headless state mutation through the same `edit_word_text`
+        // op the render wires) writes back — cue text refreshed from
+        // the words, mirrored into the captions panel with `changed`
+        // latched, and words+text persisted to the model (per-word
+        // `extra` preserved at equal word count) before dirtying. A
+        // second call with no diff is a no-op.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let mut subtitle = crate::captions::CaptionCueView::new(
+            1.0,
+            2.0,
+            "hello world",
+            Some("Ada".to_string()),
+        )
+        .to_model();
+        subtitle.id = "s1".to_string();
+        subtitle.words = Some(vec![
+            model::SubtitleWord {
+                text: "hello".to_string(),
+                start_time: 1.0,
+                end_time: 1.5,
+                extra: std::collections::BTreeMap::from([(
+                    "k".to_string(),
+                    serde_json::Value::String("v".to_string()),
+                )]),
+            },
+            model::SubtitleWord {
+                text: "world".to_string(),
+                start_time: 1.5,
+                end_time: 2.0,
+                extra: Default::default(),
+            },
+        ]);
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .push(subtitle);
+        let subtitles = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .subtitles
+            .clone();
+        app.captions_panel = crate::captions::CaptionsPanelState::from_model(&subtitles);
+        app.transcript_panel =
+            crate::transcript::TranscriptPanelState::from_model(&subtitles);
+
+        let before = app.transcript_panel.cues.clone();
+        assert!(crate::transcript::edit_word_text(
+            &mut app.transcript_panel.cues[0].words,
+            0,
+            "hola"
+        ));
+        assert!(app.write_back_transcript_edits_if_changed(&before));
+        assert_eq!(app.transcript_panel.cues[0].text, "hola world");
+        assert_eq!(app.captions_panel.cues[0].text, "hola world");
+        assert!(app.captions_panel.changed, "captions signal latched");
+        assert!(app.dirty, "model write-back must dirty");
+        let file = app.project_file.as_ref().expect("typed project");
+        let model_sub = &file.project.timeline.subtitles[0];
+        assert_eq!(model_sub.text, "hola world");
+        let words = model_sub.words.as_ref().expect("model words persisted");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "hola");
+        assert_eq!(words[0].start_time, 1.0);
+        assert_eq!(
+            words[0].extra.get("k"),
+            Some(&serde_json::Value::String("v".to_string())),
+            "per-word extra preserved at equal word count"
+        );
+        assert_eq!(words[1].text, "world");
+
+        // No diff: no mirror, no signal, no dirty signal re-latch.
+        app.captions_panel.take_changed();
+        let before2 = app.transcript_panel.cues.clone();
+        assert!(!app.write_back_transcript_edits_if_changed(&before2));
+        assert!(!app.captions_panel.changed);
+    }
+
+    #[test]
+    fn transcript_edit_before_captions_apply_patches_pending_words() {
+        // T2228 (T2207 audit #1 pending-words case): a transcript edit
+        // landing after `poll_transcribe` retained the measured words
+        // but before the first captions write-back patches the
+        // retained entry by index (never taken here), so the
+        // index-paired attach in `captions_window` carries the edit
+        // instead of overwriting the model words with pre-edit ones.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<
+            Vec<crate::whisper_sidecar::SegmentWithWords>,
+            crate::transcript::TranscribeError,
+        >>();
+        tx.send(Ok(vec![crate::whisper_sidecar::SegmentWithWords::new(
+            crate::transcript::TranscriptSegment::new(1.0, 2.0, "hello world", None)
+                .expect("valid segment"),
+            vec![
+                ("hello".to_string(), 1.0, 1.5),
+                ("world".to_string(), 1.5, 2.0),
+            ],
+        )]))
+        .expect("send result");
+        app.transcribe_rx = Some(rx);
+        app.transcript_panel.transcribe_pending = true;
+        app.poll_transcribe(&egui::Context::default());
+        assert!(app.pending_word_segments.is_some());
+
+        let before = app.transcript_panel.cues.clone();
+        assert!(crate::transcript::edit_word_text(
+            &mut app.transcript_panel.cues[0].words,
+            1,
+            "mars"
+        ));
+        assert!(app.write_back_transcript_edits_if_changed(&before));
+        assert_eq!(app.captions_panel.cues[0].text, "hello mars");
+        let pending = app
+            .pending_word_segments
+            .as_ref()
+            .expect("retention kept (patched, not taken)");
+        assert_eq!(pending[0].segment.text, "hello mars");
+        assert_eq!(
+            pending[0].words,
+            vec![("hello".to_string(), 1.0, 1.5), ("mars".to_string(), 1.5, 2.0)]
+        );
+
+        // Captions write-back: patched words attach (not the measured
+        // pre-edit "world"), retention consumed exactly once.
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.pending_word_segments.is_none());
+        let file = app.project_file.as_ref().expect("typed project");
+        let sub = &file.project.timeline.subtitles[0];
+        assert_eq!(sub.text, "hello mars");
+        let words = sub.words.as_ref().expect("words attached");
+        assert_eq!(words[1].text, "mars");
+    }
+
+    #[test]
     fn poll_font_pending_none_disconnected_and_empty_bytes_clear_rx_and_record_failure() {
         // T1651 (MIGRATION 3.17.5): drive `poll_font` with a fake
         // channel (same-module tests may assign `font_rx` directly).
@@ -14169,6 +15035,106 @@ mod tests {
         }
     }
 
+    /// T2238 scaffold: blank app with an eligible one-clip typed
+    /// project (bogus source and the dialog loudnorm toggle on, as
+    /// in `start_export_eligible_typed_project_starts_native_worker`),
+    /// carrying `clip_effects` on the clip. Returns the app and
+    /// its temp queue dir.
+    fn native_start_effects_app(
+        tag: &str,
+        clip_effects: Vec<crate::model::Effect>,
+    ) -> (NativeEditorApp, PathBuf) {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let pool_item =
+            media_pool::MediaItem::new("openreel-t2238-no-such-source.mp4");
+        let mut media_item =
+            model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
+        media_item.metadata.has_audio = Some(false);
+        file.project.media_library.items.push(media_item);
+        let mut clip = model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        );
+        clip.effects = clip_effects;
+        file.project.timeline.tracks[0].clips.push(clip);
+        app.project_file = Some(file);
+        app.export_dialog.loudnorm = true;
+        let queue_dir = std::env::temp_dir().join(format!(
+            "openreel-t2238-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&queue_dir).expect("temp queue dir");
+        app.queue_path = queue_dir.join("export-queue.json");
+        (app, queue_dir)
+    }
+
+    #[test]
+    fn start_native_export_threads_project_clip_effects_into_runner() {
+        // T2238 (MIGRATION 3.6.1 silent export-drop): the native
+        // start threads the typed clips' stored effects into the
+        // runner (`with_effects`), beside the loudnorm toggle, so
+        // they reach the exported video instead of only preview.
+        let expected = crate::effects::EffectState {
+            brightness: 20.0,
+            contrast: -15.0,
+            saturation: 25.0,
+            blur_px: 2.5,
+            enabled: true,
+        };
+        let clip_effects =
+            crate::effects::model_effects_from_state(std::slice::from_ref(&expected));
+        let (mut app, queue_dir) = native_start_effects_app("fx", clip_effects);
+        app.start_export();
+        let job_id = app.export_job_id.expect("native job claimed");
+        assert!(
+            app.export_runner
+                .as_ref()
+                .is_some_and(|runner| runner.loudnorm()),
+            "loudnorm chaining preserved beside effects"
+        );
+        assert!(
+            app.export_runner.as_ref().is_some_and(|runner| {
+                runner.effects().len() == 1 && runner.effects()[0] == expected
+            }),
+            "clip effects threaded into the native runner: {:?}",
+            app.export_runner
+                .as_ref()
+                .map(|runner| runner.effects().to_vec())
+        );
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
+    #[test]
+    fn start_native_export_without_clip_effects_leaves_runner_effects_empty() {
+        // T2238 no-effects project: nothing to convert, so the
+        // runner carries no effects and the argv is unchanged.
+        let (mut app, queue_dir) = native_start_effects_app("plain", Vec::new());
+        app.start_export();
+        let job_id = app.export_job_id.expect("native job claimed");
+        assert!(
+            app.export_runner
+                .as_ref()
+                .is_some_and(|runner| runner.effects().is_empty()),
+            "no clip effects -> empty runner effects"
+        );
+        let handle = app.export_handle.take().expect("native worker handle");
+        assert_eq!(handle.join().expect("native worker joins"), job_id);
+        let _ = std::fs::remove_dir_all(&queue_dir);
+    }
+
     #[test]
     fn start_export_with_dialog_range_uses_ranged_extractor() {
         // T1765 range threading (T1723): with either dialog bound set,
@@ -14311,14 +15277,28 @@ mod tests {
             model_media_item(&pool_item, "media-1".to_string(), (1280, 720));
         media_item.metadata.has_audio = Some(false);
         file.project.media_library.items.push(media_item);
-        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+        let mut clip = model_clip_for_pool(
             "clip-1".to_string(),
             "media-1".to_string(),
             "track-1".to_string(),
             "clip one".to_string(),
             0.0,
             4.0,
-        ));
+        );
+        // T2238: stored clip effects must reach the DRAINED job's
+        // runner too (same `with_effects` threading as the dialog
+        // start), not just preview.
+        let expected_effects = crate::effects::EffectState {
+            brightness: 20.0,
+            contrast: -15.0,
+            saturation: 25.0,
+            blur_px: 2.5,
+            enabled: true,
+        };
+        clip.effects = crate::effects::model_effects_from_state(
+            std::slice::from_ref(&expected_effects),
+        );
+        file.project.timeline.tracks[0].clips.push(clip);
         app.project_file = Some(file);
         let queue_dir = std::env::temp_dir().join(format!(
             "openreel-t2069-drain-{}-{}",
@@ -14362,6 +15342,12 @@ mod tests {
             app.status_line
         );
         assert!(app.export_runner.is_some(), "drained job has a runner");
+        assert!(
+            app.export_runner.as_ref().is_some_and(|runner| {
+                runner.effects().len() == 1 && runner.effects()[0] == expected_effects
+            }),
+            "drained runner carries the clip effects (T2238)"
+        );
         assert!(app.export_handle.is_some(), "drained job has a worker handle");
         assert!(
             app.status_line.contains("Exporting second.mp4")
@@ -15830,6 +16816,210 @@ mod tests {
         app.collab_presence_tick();
         assert_eq!(app.collab_session.local_playhead_sec(), 42.0);
         app.collab_disconnect(false);
+    }
+
+    // -- slice-1 inbound doc-sync intercept (T2234) -------------------
+
+    fn remote_snapshot_project_json() -> Value {
+        serde_json::json!({
+            "id": "p-remote",
+            "name": "Remote Room",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {
+                "width": 1920, "height": 1080, "frameRate": 30.0,
+                "sampleRate": 48000, "channels": 2,
+            },
+            "mediaLibrary": {"items": [
+                {"id": "media-r", "name": "r.mp4", "type": "video", "isPlaceholder": true},
+            ]},
+            "timeline": {"tracks": [
+                {"id": "track-r", "type": "video", "name": "RV", "clips": [
+                    {
+                        "id": "clip-r", "mediaId": "media-r", "trackId": "track-r",
+                        "startTime": 9.0, "duration": 2.0, "inPoint": 0.0, "outPoint": 2.0,
+                        "transform": {
+                            "position": {"x": 0.0, "y": 0.0},
+                            "scale": {"x": 1.0, "y": 1.0},
+                            "rotation": 0.0,
+                            "anchor": {"x": 0.5, "y": 0.5},
+                            "opacity": 1.0,
+                            "fitMode": "contain",
+                        },
+                    },
+                ]},
+            ]},
+        })
+    }
+
+    fn remote_sequenced_op(seq: u64, action: Value) -> crate::collab_ops::SequencedOp {
+        serde_json::from_value(serde_json::json!({
+            "opId": format!("c-web:{seq}:t"),
+            "baseSeq": seq.saturating_sub(1),
+            "actions": [action],
+            "touches": ["track-r"],
+            "locks": [],
+            "seq": seq,
+            "clientId": "c-web",
+            "userId": "u-web",
+            "at": 1_700_000_000_000_i64,
+        }))
+        .expect("test op parses")
+    }
+
+    fn remote_wire_action(action_type: &str, id: &str, params: Value) -> Value {
+        serde_json::json!({
+            "type": action_type,
+            "id": id,
+            "timestamp": 1_700_000_000_000_i64,
+            "params": params,
+        })
+    }
+
+    #[test]
+    fn collab_remote_snapshot_and_ops_apply_to_model_and_mirrors() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2234-remote-apply");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_active = true;
+
+        let welcome_op = remote_sequenced_op(
+            11,
+            remote_wire_action(
+                "clip/move",
+                "act-rm",
+                serde_json::json!({"clipId": "clip-r", "startTime": 1.0}),
+            ),
+        );
+        let welcome = crate::collab::CollabEvent::RemoteWelcome {
+            seq: 11,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: vec![welcome_op],
+            role: "editor".to_string(),
+            needs_init: false,
+        };
+        let live_op = crate::collab::CollabEvent::RemoteOp(remote_sequenced_op(
+            12,
+            remote_wire_action(
+                "clip/add",
+                "act-ra",
+                serde_json::json!({
+                    "trackId": "track-r", "mediaId": "media-r",
+                    "startTime": 5.0, "clipId": "clip-r2",
+                }),
+            ),
+        ));
+        app.apply_collab_remote_events(&[welcome, live_op]);
+
+        let file = app.project_file.as_ref().expect("snapshot project");
+        assert_eq!(file.project.name, "Remote Room");
+        let clips = &file.project.timeline.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let moved = clips.iter().find(|c| c.id == "clip-r").expect("moved clip");
+        assert_eq!(moved.start_time, 1.0, "welcome tail move applied");
+        let added = clips.iter().find(|c| c.id == "clip-r2").expect("added clip");
+        assert_eq!(added.start_time, 5.0, "live clip/add applied");
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(12));
+        assert!(app.dirty, "remote apply marks dirty (spec order)");
+        assert!(app.screen.is_editor());
+        assert_eq!(app.timeline_clips.len(), 2, "mirrors rebuilt from model");
+        // The rebuild inside the intercept must not kill the
+        // session it just applied events from.
+        assert!(app.collab_session.is_connected());
+        assert!(app.collab_active);
+    }
+
+    #[test]
+    fn collab_remote_snapshot_refused_when_dirty() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2234-remote-dirty");
+        app.collab_active = true;
+        app.project_file = Some(model::ProjectFile {
+            version: model::SCHEMA_VERSION.to_string(),
+            minimum_reader_version: None,
+            capabilities: None,
+            project: serde_json::from_value(remote_snapshot_project_json())
+                .expect("local project parses"),
+            extra: BTreeMap::new(),
+        });
+        app.dirty = true;
+
+        let mut other = remote_snapshot_project_json();
+        other["name"] = serde_json::json!("Other Room");
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: other,
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+
+        let file = app.project_file.as_ref().expect("local project kept");
+        assert_eq!(file.project.name, "Remote Room", "dirty snapshot refused (D2)");
+        assert_eq!(app.collab_session.remote_confirmed_seq(), None);
+        assert!(
+            app.status_line.contains("ignored"),
+            "honest status: {}",
+            app.status_line
+        );
+        assert!(app.timeline_clips.is_empty(), "no rebuild on refusal");
+    }
+
+    #[test]
+    fn collab_remote_op_gap_and_duplicate_are_dropped() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2234-remote-gap");
+        app.collab_active = true;
+        app.apply_collab_remote_events(&[crate::collab::CollabEvent::RemoteWelcome {
+            seq: 10,
+            snapshot: Some(crate::collab_ops::WireSnapshot {
+                seq: 10,
+                project: remote_snapshot_project_json(),
+            }),
+            ops: Vec::new(),
+            role: "editor".to_string(),
+            needs_init: false,
+        }]);
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(10));
+        // Clean again for the live-op phase (snapshot mark_dirty
+        // is not what gates ops; ops have no dirty guard).
+        app.dirty = false;
+
+        let remove = |seq: u64| {
+            crate::collab::CollabEvent::RemoteOp(remote_sequenced_op(
+                seq,
+                remote_wire_action(
+                    "clip/remove",
+                    &format!("act-rm{seq}"),
+                    serde_json::json!({"clipId": "clip-r"}),
+                ),
+            ))
+        };
+        // Gap: seq 13 while confirmed 10 (11/12 missing).
+        app.apply_collab_remote_events(&[remove(13)]);
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(10));
+        assert!(app.status_line.contains("gap"), "{}", app.status_line);
+        let file = app.project_file.as_ref().expect("project");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 1, "gap op dropped");
+
+        // Duplicate of the snapshot seq: skipped silently.
+        let status_before = app.status_line.clone();
+        app.apply_collab_remote_events(&[remove(10)]);
+        assert_eq!(app.collab_session.remote_confirmed_seq(), Some(10));
+        assert_eq!(app.status_line, status_before);
+        let file = app.project_file.as_ref().expect("project");
+        assert_eq!(file.project.timeline.tracks[0].clips.len(), 1);
     }
 
     #[test]
