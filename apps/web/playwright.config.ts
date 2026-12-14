@@ -104,6 +104,17 @@ export default defineConfig({
     port: PORT,
     reuseExistingServer: false,
     timeout: 120_000,
-    env: { VITE_OPENREEL_E2E: "1" },
+    // The cloud-template e2e mocks `**/templates/scriptable` by route intercept, but
+    // TemplateCloudService returns [] without fetching when no cloud URL is configured
+    // (CLOUD_URL_CONFIGURED; services/template-cloud-service.ts) — so the mocked
+    // cloud-e2e-1 template never reached the gallery. 8787 is config/api-endpoints.ts's
+    // unconfigured fallback origin, so setting it only flips that guard (the product
+    // guard itself stays). This env reaches the dev server only; for the
+    // OPENREEL_E2E_DIST preview bundle VITE_* values are inlined at build time, so the
+    // same var is set on the `vite build` step in ci.yml's e2e job.
+    env: {
+      VITE_OPENREEL_E2E: "1",
+      VITE_OPENREEL_CLOUD_URL: process.env.VITE_OPENREEL_CLOUD_URL || "http://localhost:8787",
+    },
   },
 });

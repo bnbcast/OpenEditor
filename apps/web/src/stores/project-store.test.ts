@@ -2287,7 +2287,7 @@ describe("ProjectStore - generated shader registry lifecycle", () => {
     id: "ai-project-b-shader",
     name: "Project B Shader",
     category: "effect",
-    glsl: "#version 300 es\nin vec2 vUv;\nout vec4 fragColor;\nvoid main(){ fragColor=vec4(1.0); }",
+    glsl: "#version 300 es\nin vec2 vUv;\nuniform sampler2D u_input;\nout vec4 fragColor;\nvoid main(){ fragColor=texture(u_input, vUv); }",
     params: [],
     origin: "generated",
   };

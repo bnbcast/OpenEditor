@@ -179,6 +179,16 @@ jobs:
         working-directory: apps/web
         env:
           VITE_OPENREEL_E2E: '1'
+          # Build-time inlined: a `vite preview` of this bundle cannot pick up a
+          # runtime env later. Without a configured cloud URL,
+          # TemplateCloudService.listScriptableTemplates() returns [] without
+          # fetching, so the route-mocked `**/templates/scriptable` response
+          # (cloud-e2e-1 in overlays-templates-lib.ts) is never requested and the
+          # gallery times out waiting for it. 8787 is api-endpoints.ts's
+          # unconfigured fallback origin, so this only flips
+          # CLOUD_URL_CONFIGURED for the e2e bundle (unmocked calls fail fast to
+          # []). The dev-server path sets the same var in playwright.config.ts.
+          VITE_OPENREEL_CLOUD_URL: 'http://localhost:8787'
         run: pnpm exec vite build --outDir "$RUNNER_TEMP/openreel-e2e"
 
       # GitHub runners have no GPU: the "gpu" project runs on the SwiftShader

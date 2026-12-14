@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { BUILTIN_TEMPLATES } from "@openreel/core";
 import { TemplateThumb, bundledTemplateThumbnailUrl } from "./TemplateThumb";
@@ -17,34 +17,49 @@ describe("bundledTemplateThumbnailUrl", () => {
 });
 
 describe("TemplateThumb", () => {
-  it("shows a per-template gradient + initials for a built-in without its own thumbnail, not the generic city render", () => {
+  it("shows the built-in render as a full-bleed image, never an icon on a gradient", () => {
     const { container } = render(
       <div className="aspect-video w-40">
         <TemplateThumb template={{ id: "builtin-quote-card", name: "Quote Card", thumbnailUrl: null }} alt="Quote Card" eager />
       </div>,
     );
-    expect(screen.queryByAltText("Quote Card")).toBeNull();
-    const fallback = container.querySelector("[data-template-thumb-fallback]");
-    expect(fallback).toBeTruthy();
-    expect(fallback?.textContent).toBe("QC");
-    expect((fallback as HTMLElement).style.background).toContain("linear-gradient");
+    const image = screen.getByAltText("Quote Card");
+    expect(image.getAttribute("src")).toContain("template-thumbs/builtin-quote-card.webp");
+    expect(image.className).toContain("object-cover");
+    expect(container.querySelector("[data-template-thumb='builtin-quote-card']")).toBeTruthy();
+    expect(container.querySelector("svg")).toBeNull();
+    expect(container.querySelector("[data-template-thumb-fallback]")).toBeNull();
   });
 
   it("gives different built-ins different fallback thumbs, and the same built-in the same thumb every time", () => {
     const first = render(
       <>
-        <TemplateThumb template={{ id: "builtin-quote-card", name: "Quote Card", thumbnailUrl: null }} />
-        <TemplateThumb template={{ id: "builtin-youtube-intro", name: "YouTube Intro", thumbnailUrl: null }} />
+        <TemplateThumb template={{ id: "builtin-quote-card", name: "Quote Card", thumbnailUrl: null }} alt="Quote Card" />
+        <TemplateThumb template={{ id: "builtin-youtube-intro", name: "YouTube Intro", thumbnailUrl: null }} alt="YouTube Intro" />
       </>,
     );
+    // Break both bundled renders: only then does the gradient + initials fallback take over.
+    for (const image of first.container.querySelectorAll("img")) fireEvent.error(image);
     const fallbacks = [...first.container.querySelectorAll<HTMLElement>("[data-template-thumb-fallback]")];
     expect(fallbacks).toHaveLength(2);
+    expect(fallbacks[0].textContent).toBe("QC");
+    expect((fallbacks[0] as HTMLElement).style.background).toContain("linear-gradient");
     expect(fallbacks[0].textContent).not.toBe(fallbacks[1].textContent);
     expect(fallbacks[0].style.background).not.toBe(fallbacks[1].style.background);
     const expected = fallbacks[0].style.background;
     first.unmount();
-    const second = render(<TemplateThumb template={{ id: "builtin-quote-card", name: "Quote Card", thumbnailUrl: null }} />);
+    const second = render(<TemplateThumb template={{ id: "builtin-quote-card", name: "Quote Card", thumbnailUrl: null }} alt="Quote Card" />);
+    fireEvent.error(screen.getByAltText("Quote Card"));
     expect(second.container.querySelector<HTMLElement>("[data-template-thumb-fallback]")?.style.background).toBe(expected);
+  });
+
+  it("renders the data-template-thumb host immediately for a template without its own thumbnail, before the lazy render lands", () => {
+    const { container } = render(
+      <TemplateThumb template={{ id: "cloud-e2e-1", name: "Cloud E2E", thumbnailUrl: null }} alt="Cloud E2E" />,
+    );
+    expect(container.querySelector('[data-template-thumb="cloud-e2e-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-template-thumb-fallback="cloud-e2e-1"]')).toBeTruthy();
+    expect(screen.queryByAltText("Cloud E2E")).toBeNull();
   });
 
   it("prefers a template's own thumbnail", () => {

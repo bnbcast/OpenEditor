@@ -25,6 +25,19 @@ import { templateCloudService } from "../../services/template-cloud-service";
 import { templateEditorOwner } from "../../services/project-templates";
 import { trackEditorDraftWrite } from "../../services/editor-field-drafts";
 
+// 65f6e9f: cloud is the default only when a cloud URL is configured
+// (VITE_OPENREEL_CLOUD_URL); otherwise the dialog defaults to Local.
+const cloudConfigured = vi.hoisted(() => ({ value: false }));
+vi.mock("../../config/api-endpoints", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../config/api-endpoints")>();
+  return {
+    ...actual,
+    get CLOUD_URL_CONFIGURED() {
+      return cloudConfigured.value;
+    },
+  };
+});
 vi.mock("../../services/template-cloud-service", () => ({
   templateCloudService: {
     uploadTemplate: vi.fn(async () => ({ success: true })),
@@ -47,6 +60,7 @@ let save: MockInstance<
 >;
 beforeEach(() => {
   vi.clearAllMocks();
+  cloudConfigured.value = false;
   useEngineStore.setState({
     titleEngine: new TitleEngine(),
     graphicsEngine: new GraphicsEngine(),
@@ -120,6 +134,7 @@ describe("full shadcn template form and owned saves", () => {
   });
 
   it("retains limits, all categories and mutually exclusive destination controls", async () => {
+    cloudConfigured.value = true;
     render(<SaveTemplateDialog isOpen onClose={() => {}} />);
     fireEvent.change(screen.getByLabelText("Template Name"), {
       target: { value: "x".repeat(70) },
@@ -144,6 +159,13 @@ describe("full shadcn template form and owned saves", () => {
     expect(
       screen.getByRole("combobox", { name: "Category" }),
     ).toHaveTextContent("Motion");
+  });
+
+  it("defaults to Local when no cloud URL is configured", () => {
+    cloudConfigured.value = false;
+    render(<SaveTemplateDialog isOpen onClose={() => {}} />);
+    expect(screen.getByRole("radio", { name: "Local" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Cloud" })).not.toBeChecked();
   });
 
   it("waits for registered property writes before creating the template", async () => {

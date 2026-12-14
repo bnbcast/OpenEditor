@@ -77,12 +77,14 @@ const fallbackBackgroundFor = (template: TemplateThumbSource): string => {
 };
 
 /**
- * One template thumbnail for every surface (one instance per template: callers key it by id).
- * A template's own thumbnail always wins; other templates get a lazy runtime render once the
- * card is near the viewport. Built-ins ship with `thumbnailUrl: null` and their committed
- * renders all draw over the same sample-scene backdrop, so they (and any template still
- * waiting on its runtime render) show a deterministic per-template gradient + initials
- * instead of the identical generic illustration. Fills its (16:9) parent.
+ * One template thumbnail for every surface (one instance per template: callers key it by id):
+ * a template's own thumbnail always wins, then the committed build-time render for built-ins
+ * (`bundledTemplateThumbnailUrl`), otherwise a frame the lazy renderer draws once the card is
+ * near the viewport. While that render is pending — or when no image is available at all, e.g.
+ * a cloud/saved template still waiting on its runtime render or a bundled render that failed
+ * to load — the box shows a deterministic per-template gradient + initials instead of a blank
+ * skeleton. The host element (`data-template-thumb="<id>"`) is always rendered immediately.
+ * Fills its (16:9) parent.
  */
 export const TemplateThumb: React.FC<{
   template: TemplateThumbSource;
@@ -93,8 +95,8 @@ export const TemplateThumb: React.FC<{
   const [broken, setBroken] = useState(false);
   const [drawn, setDrawn] = useState<string | null>(null);
   const host = useRef<HTMLDivElement>(null);
-  const isBuiltin = template.id.startsWith("builtin-");
-  const src = drawn ?? (broken ? null : template.thumbnailUrl);
+  const src =
+    drawn ?? (broken ? null : (template.thumbnailUrl ?? bundledTemplateThumbnailUrl(template.id)));
   const fallbackBackground = useMemo(
     () => fallbackBackgroundFor(template),
     [template],
@@ -111,9 +113,11 @@ export const TemplateThumb: React.FC<{
   }, [template.id]);
 
   useEffect(() => {
-    // Built-ins without a thumbnail of their own keep the gradient fallback: the runtime
-    // render would only redraw the same generic sample scene over their layers.
-    if (src || isBuiltin) return undefined;
+    // Only templates with no image at all reach the lazy runtime render: no own thumbnail,
+    // no bundled render (built-ins normally stop there), and no drawn frame yet. A built-in
+    // whose bundled render failed to load (`broken`) also lands here, with the gradient
+    // fallback on screen until — and unless — the runtime render produces a frame.
+    if (src) return undefined;
     let cancelled = false;
     let stop: (() => void) | undefined;
     void import("./template-thumbnail").then((m) => {
@@ -123,7 +127,7 @@ export const TemplateThumb: React.FC<{
       cancelled = true;
       stop?.();
     };
-  }, [src, template, isBuiltin]);
+  }, [src, template]);
 
   return (
     <div ref={host} data-template-thumb={template.id} className={`relative h-full w-full overflow-hidden bg-bg-3 ${className}`}>
