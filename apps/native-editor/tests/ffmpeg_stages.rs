@@ -313,6 +313,8 @@ fn run_two_clip_concat(ffmpeg: &Path, out: &Path) {
             width: 320,
             height: 180,
             stabilization: None,
+            speed: 1.0,
+            fps: 30.0,
         },
         ExportClipSpec {
             source: fixture2(ffmpeg).to_path_buf(),
@@ -322,6 +324,8 @@ fn run_two_clip_concat(ffmpeg: &Path, out: &Path) {
             width: 320,
             height: 180,
             stabilization: None,
+            speed: 1.0,
+            fps: 30.0,
         },
     ];
     run_concat_stage(ffmpeg, &clips, out).expect("run_concat_stage");
