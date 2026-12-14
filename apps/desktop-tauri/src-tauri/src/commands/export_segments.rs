@@ -1894,7 +1894,9 @@ fn output_is_inside_dir(output: &Path, dir: &Path) -> bool {
 
 /// Port of `exactFrameRate` (smart-export.ts): NTSC rates are recognised
 /// exactly (`n*1000/1001`), integers stay integers, anything else is
-/// thousandths.
+/// thousandths. Retained for the `video_track_timescale` test below;
+/// production uses `editor_core::join_args::video_track_timescale` (T1425).
+#[allow(dead_code)]
 fn exact_frame_rate(fps: f64) -> (u64, u64) {
     const NTSC: [(u64, u64); 5] = [
         (24000, 1001),
@@ -1919,7 +1921,10 @@ fn exact_frame_rate(fps: f64) -> (u64, u64) {
 /// timescale in which every frame duration is a whole number of ticks
 /// (30 fps -> 30000, 30000/1001 -> 30000, 23.976 -> 24000). Falls back to
 /// 30000 for a non-positive/non-finite rate (sessions always derive a
-/// positive rate, so this only guards hand-built snapshots).
+/// positive rate, so this only guards hand-built snapshots). Retained
+/// for the test below; production uses the identical
+/// `editor_core::join_args::video_track_timescale` (T1425).
+#[allow(dead_code)]
 fn video_track_timescale(fps: f64) -> u64 {
     if !fps.is_finite() || fps <= 0.0 {
         return 30_000;
@@ -1936,6 +1941,10 @@ fn video_track_timescale(fps: f64) -> u64 {
 /// `codec === "hevc"`): the start/settings codec spells it `hevc`/`h265`,
 /// or the resolved encoder name is an x265/HEVC encoder (explicit
 /// `start.encoder`, e.g. hardware names, wins in `derive_encoder`).
+/// Retained for the test below; production uses the identical
+/// `editor_core::join_args::join_is_hevc` (T1425; its codec match is
+/// case-sensitive, as here, because the shell lowercases the codec).
+#[allow(dead_code)]
 fn join_is_hevc(codec: Option<&str>, encoder: &str) -> bool {
     if matches!(codec, Some("hevc" | "h265")) {
         return true;
@@ -1944,17 +1953,30 @@ fn join_is_hevc(codec: Option<&str>, encoder: &str) -> bool {
     encoder.contains("hevc") || encoder.contains("265")
 }
 
-/// Join audio bitrate (Electron `buildAssembleArgs`: the resolved
-/// `audioBitrateKbps` clamped to 32..512): `start.audioBitrateKbps` first
-/// (what `nativeStartFields` forwards), then `settings.audioBitrateKbps`,
-/// then `settings.audioSettings.bitrate`. `Some` only for a positive rate.
-fn join_audio_bitrate_kbps(start: &Value, settings: &Value) -> Option<u64> {
+/// Raw resolved join audio bitrate (Electron `buildAssembleArgs`:
+/// `start.audioBitrateKbps` first (what `nativeStartFields` forwards),
+/// then `settings.audioBitrateKbps`, then
+/// `settings.audioSettings.bitrate`). `Some` only for a positive rate,
+/// with a non-positive start/settings value falling through to
+/// `audioSettings.bitrate` exactly as the old clamped helper did. No
+/// clamping here (T1425): the value is handed raw to
+/// `editor_core::join_args::build_concat_join_args`, which applies the
+/// 32..512 clamp, so the emitted `-b:a` is unchanged.
+fn join_audio_bitrate_kbps_raw(start: &Value, settings: &Value) -> Option<f64> {
     let from_settings = settings
         .get("audioSettings")
         .and_then(|audio| json_f64(audio.get("bitrate")));
     first_f64(&[start, settings], &["audioBitrateKbps"])
         .filter(|kbps| kbps.is_finite() && *kbps > 0.0)
         .or_else(|| from_settings.filter(|kbps| kbps.is_finite() && *kbps > 0.0))
+}
+
+/// Clamped form of `join_audio_bitrate_kbps_raw` (32..512), retained for
+/// the test below; production passes the raw value to the join_args
+/// builder, which clamps identically (T1425).
+#[allow(dead_code)]
+fn join_audio_bitrate_kbps(start: &Value, settings: &Value) -> Option<u64> {
+    join_audio_bitrate_kbps_raw(start, settings)
         .map(|kbps| kbps.round().clamp(32.0, 512.0) as u64)
 }
 

@@ -71,9 +71,12 @@
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
 //! standalone WAV-mixdown argv on top of the latter. [`ExportClipSpec`],
 //! [`concat_video_filter_complex`] and [`build_concat_export_args`] add
-//! the P0 cuts-only video-only concat shape on top of those. Nothing
-//! spawns them yet; a future integrator wires them into the
-//! compositing/export path (see their docs).
+//! the P0 cuts-only video-only concat shape on top of those.
+//! [`export_specs_from_project`] (Phase 0) snapshots a typed
+//! [`model::Project`] into those specs plus the audio mixdown's
+//! [`crate::audio_mixdown::MixdownClip`]s. Nothing spawns them yet; a
+//! future integrator wires them into the compositing/export path (see
+//! their docs).
 //!
 //! Scope / limitations (no full pipeline is claimed here): [`run_export`]
 //! spawns ffmpeg, closes its stdin immediately, drains stderr to the
@@ -101,6 +104,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use crate::effects::EffectState;
+use crate::model;
 
 /// Container for a serial export. MP4 is the default (mirroring the
 /// `export_args.rs` default path); MKV is selected explicitly via
@@ -1664,6 +1668,516 @@ pub fn build_concat_export_args(
     }
     push(&mut args, output.as_os_str().to_os_string());
     Ok(args)
+}
+
+/// Whether a [`model::Transform`] is the identity (no-op) transform the
+/// P0 concat builder can render faithfully. The spec left the exact
+/// identity tuple to the Phase-0 tests; both in-tree web conventions are
+/// accepted for the centre-relative fields -- `position`/`anchor` at
+/// `(0, 0)` (per-clip identity fixtures) or `(0.5, 0.5)` (the centred
+/// default transform) -- while `scale` must be `(1, 1)`, `rotation` 0 and
+/// `opacity` 1. `crop` is checked by the caller (it gets its own named
+/// error); `fit_mode` is deliberately not consulted (the concat builder
+/// always stretches to its scale target -- the documented P0 aspect
+/// behaviour -- so no `fit_mode` value is rendered more faithfully than
+/// another here). Non-finite components are non-identity.
+fn extractor_transform_is_identity(transform: &model::Transform) -> bool {
+    fn approx(value: f64, expected: f64) -> bool {
+        (value - expected).abs() <= 1e-6
+    }
+    fn centre(value: f64) -> bool {
+        approx(value, 0.0) || approx(value, 0.5)
+    }
+    centre(transform.position.x)
+        && centre(transform.position.y)
+        && centre(transform.anchor.x)
+        && centre(transform.anchor.y)
+        && approx(transform.scale.x, 1.0)
+        && approx(transform.scale.y, 1.0)
+        && approx(transform.rotation, 0.0)
+        && approx(transform.opacity, 1.0)
+        && transform
+            .rotate_3d
+            .as_ref()
+            .is_none_or(|r| approx(r.x, 0.0) && approx(r.y, 0.0) && approx(r.z, 0.0))
+        && transform.perspective.is_none_or(|p| approx(p, 0.0))
+        && transform
+            .transform_style
+            .as_ref()
+            .is_none_or(|style| style.as_str() == "flat")
+        && transform.border_radius.is_none_or(|radius| approx(radius, 0.0))
+}
+
+/// Pure snapshot of a typed project into the two P0 builder specs
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 0, §4): the cuts-only video
+/// [`ExportClipSpec`]s, the audio [`crate::audio_mixdown::MixdownClip`]s,
+/// and the timeline duration in seconds. No I/O, no spawn, no wiring --
+/// a future stage runner feeds the specs to
+/// [`build_concat_export_args`] and
+/// [`crate::audio_mixdown::build_timeline_mixdown_args`]. All validation
+/// failures are named `Err`s (`stage 'extract': ...`, §8); the function
+/// never returns a partial spec.
+///
+/// Media resolution (§4.1, adapted): `media_paths` is the resolver
+/// (the same shape the mixdown extractor takes), authoritative for
+/// every clip; the media library is consulted only to reject image
+/// media on the video track. A video clip whose media resolves to
+/// `None`/empty is a loud `Err` naming clip and media -- never a
+/// silent skip.
+///
+/// Video mapping (§4.2): P0 accepts exactly one visible visual track
+/// (visible tracks with clips whose type is not audio); a second one
+/// is `Err` ("multi-track compositing not supported yet"), hidden
+/// tracks are skipped wholesale, and empty tracks do not count. That
+/// track must be a video track (an image/text/graphics-only timeline
+/// names the unsupported kind). Its clips are sorted by `start_time`
+/// and must be contiguous from 0: the first clip starts at 0 (±1e-3)
+/// and each next clip starts within 1e-3 s of the previous clip's end
+/// -- a gap or overlap between consecutive clips is an `Err` naming
+/// both clip indices, because the concat builder butt-joins in slice
+/// order and cannot represent either. Per clip: `source` from
+/// `media_paths`, `in_sec` = `in_point`, `out_sec` =
+/// `in_point + effective_duration()`, `timeline_start` = `start_time`,
+/// and `width`/`height` = the `width`/`height` parameters for EVERY
+/// clip (dialog-authoritative output size; zero/odd is an `Err`), so
+/// the builder stretches every clip to the output dimensions (the
+/// documented P0 aspect behaviour, spec §14.1). P0 rejects, naming
+/// the clip and feature: `speed` ≠ 1 (±1e-6; `None` = 1), `reversed`,
+/// keyframes / speed keyframes / freeze frames, enabled effects,
+/// non-identity transform or a crop, non-`normal` blend mode,
+/// color grading / chroma key / stabilization / time interpolation /
+/// object removal, image media, track transitions, visible
+/// text/shape/svg/sticker clip collections, an `out_point` diverging
+/// from `in_point + duration` by > 1e-3 (when `out_point > in_point`),
+/// and non-finite/negative `start_time`/`in_point` or a
+/// non-positive/non-finite `duration`.
+///
+/// Audio mapping (§4.3, delegated): the returned mixdown clips come
+/// wholesale from [`crate::audio_mixdown::mixdown_clips_from_project`]
+/// -- the landed extractor already implements the web audibility rule
+/// (not the mixer-panel rule) and the folded clip×track×master gain,
+/// pan, fades and speed -- rather than duplicating that gain math
+/// here. Deviations that follow from the delegation: the §4.3
+/// builder-gap `Err`s that extractor documents as not-read (audio
+/// `reversed`, `pitch_correction == Some(false)`,
+/// `audio_track_index != 0`, fade origins, automation/rack effects)
+/// are not applied, and audio clips are not window-clamped to the
+/// returned duration (the reused extractor takes no window). The one
+/// §4.3 project-level reject applied here is `sample_rate != 48000`
+/// (the mixdown builder pins 48 kHz). A project with no audible
+/// audio clips yields an empty audio vec (video-only export).
+///
+/// Duration (§4.1): `max(timeline.duration, timeline.max_clip_end())`
+/// with non-finite/non-positive fields sanitized to 0; the result
+/// must be finite and > 0.
+pub fn export_specs_from_project(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+    // Contiguity tolerance (spec §4.2): first clip at 0, each next
+    // clip within this of the previous clip's end.
+    const TOL_SEC: f64 = 1e-3;
+
+    if width == 0 || width % 2 == 1 {
+        return Err(format!(
+            "stage 'extract': width must be positive and even (got {width})"
+        ));
+    }
+    if height == 0 || height % 2 == 1 {
+        return Err(format!(
+            "stage 'extract': height must be positive and even (got {height})"
+        ));
+    }
+
+    // Exactly one visible visual track (with clips); hidden tracks
+    // are skipped wholesale and audio tracks are not visual.
+    let visual_tracks: Vec<&model::Track> = project
+        .timeline
+        .tracks
+        .iter()
+        .filter(|track| {
+            !track.hidden
+                && track.track_type != model::TrackType::Audio
+                && !track.clips.is_empty()
+        })
+        .collect();
+    if visual_tracks.len() > 1 {
+        let ids: Vec<&str> = visual_tracks.iter().map(|track| track.id.as_str()).collect();
+        return Err(format!(
+            "stage 'extract': multi-track compositing not supported yet: {} visible \
+             visual tracks ({})",
+            visual_tracks.len(),
+            ids.join(", ")
+        ));
+    }
+    let Some(track) = visual_tracks.first() else {
+        return Err(
+            "stage 'extract': no eligible video clips: no visible video track with clips"
+                .to_string(),
+        );
+    };
+    let track = *track;
+    match track.track_type {
+        model::TrackType::Video => {}
+        model::TrackType::Image => {
+            return Err(format!(
+                "stage 'extract': track {}: image clips are not supported yet \
+                 (cuts-only P0 requires video)",
+                track.id
+            ));
+        }
+        model::TrackType::Text => {
+            return Err(format!(
+                "stage 'extract': track {}: text clips are not supported yet \
+                 (cuts-only P0 requires video)",
+                track.id
+            ));
+        }
+        model::TrackType::Graphics => {
+            return Err(format!(
+                "stage 'extract': track {}: graphics clips are not supported yet \
+                 (cuts-only P0 requires video)",
+                track.id
+            ));
+        }
+        model::TrackType::Audio => {
+            return Err(format!(
+                "stage 'extract': track {}: no eligible video clips",
+                track.id
+            ));
+        }
+    }
+    if !track.transitions.is_empty() {
+        return Err(format!(
+            "stage 'extract': track {}: transitions are not supported yet \
+             (cuts-only P0)",
+            track.id
+        ));
+    }
+
+    // Visible text/shape/svg/sticker side collections have no P0
+    // rendering (spec §4.2, P4b territory): name them, never drop them.
+    for (label, count) in [
+        (
+            "text clips",
+            project
+                .text_clips
+                .as_ref()
+                .map_or(0, |clips| clips.len()),
+        ),
+        (
+            "shape clips",
+            project
+                .shape_clips
+                .as_ref()
+                .map_or(0, |clips| clips.len()),
+        ),
+        (
+            "svg clips",
+            project.svg_clips.as_ref().map_or(0, |clips| clips.len()),
+        ),
+        (
+            "sticker clips",
+            project
+                .sticker_clips
+                .as_ref()
+                .map_or(0, |clips| clips.len()),
+        ),
+    ] {
+        if count > 0 {
+            return Err(format!(
+                "stage 'extract': {label} are not supported yet (cuts-only P0)"
+            ));
+        }
+    }
+
+    // Per-clip validation and mapping, in stored track order; the
+    // timeline sort and contiguity pass run afterwards.
+    let mut mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::with_capacity(track.clips.len());
+    for clip in &track.clips {
+        let clip_id = clip.id.as_str();
+        if !clip.start_time.is_finite() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: start_time must be finite (got {})",
+                clip.start_time
+            ));
+        }
+        let duration = clip.effective_duration();
+        if duration <= 0.0 {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: duration must be finite and > 0 \
+                 (got {})",
+                clip.duration
+            ));
+        }
+        if !clip.in_point.is_finite() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: in_point must be finite (got {})",
+                clip.in_point
+            ));
+        }
+        if clip.in_point < 0.0 {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: in_point must be >= 0 (got {})",
+                clip.in_point
+            ));
+        }
+        if let Some(speed) = clip.speed {
+            if !speed.is_finite() || (speed - 1.0).abs() > 1e-6 {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: speed {speed} is not supported \
+                     yet (cuts-only P0 requires speed 1)"
+                ));
+            }
+        }
+        if clip.reversed == Some(true) {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: reversed playback is not supported \
+                 yet (cuts-only P0)"
+            ));
+        }
+        if !clip.keyframes.is_empty() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: keyframes are not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if clip
+            .speed_keyframes
+            .as_ref()
+            .is_some_and(|keyframes| !keyframes.is_empty())
+        {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: speed_keyframes are not supported \
+                 yet (cuts-only P0)"
+            ));
+        }
+        if clip
+            .freeze_frames
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+        {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: freeze_frames are not supported \
+                 yet (cuts-only P0)"
+            ));
+        }
+        if let Some(effect) = clip.effects.iter().find(|effect| effect.enabled) {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: effects are not supported yet \
+                 (cuts-only P0; enabled effect {})",
+                effect.effect_type
+            ));
+        }
+        if let Some(blend_mode) = clip.blend_mode.as_deref() {
+            if blend_mode != "normal" {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: blend_mode {blend_mode} is not \
+                     supported yet (cuts-only P0 requires normal)"
+                ));
+            }
+        }
+        if clip.color_grading.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: color_grading is not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if clip.chroma_key.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: chroma_key is not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if clip.stabilization.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: stabilization is not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if clip.time_interpolation.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: time_interpolation is not supported \
+                 yet (cuts-only P0)"
+            ));
+        }
+        if clip.object_removal.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: object_removal is not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if clip.transform.crop.is_some() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: transform.crop is not supported yet \
+                 (cuts-only P0)"
+            ));
+        }
+        if !extractor_transform_is_identity(&clip.transform) {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: transform is not supported yet \
+                 (cuts-only P0 requires the identity transform)"
+            ));
+        }
+        // Image media on the video track would contribute a single
+        // frame through the builder's `[i:v]` inputs: reject by name
+        // (only when the library actually types the media; an absent
+        // item falls back to the track kind, mirroring the mixdown
+        // extractor's resolver-gatekeeper adaptation).
+        if let Some(item) = project
+            .media_library
+            .items
+            .iter()
+            .find(|item| item.id == clip.media_id)
+        {
+            if item.media_type == model::MediaType::Image {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: image media {} is not supported \
+                     yet (cuts-only P0 requires video)",
+                    clip.media_id
+                ));
+            }
+        }
+        let Some(source) = media_paths(&clip.media_id) else {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: media {} has no resolvable path",
+                clip.media_id
+            ));
+        };
+        if source.as_os_str().is_empty() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: media {} has no resolvable path",
+                clip.media_id
+            ));
+        }
+        let in_sec = clip.in_point;
+        let out_sec = in_sec + duration;
+        if !out_sec.is_finite() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: out_sec (in_point + duration) must \
+                 be finite (got {out_sec})"
+            ));
+        }
+        if clip.out_point.is_finite()
+            && clip.out_point > in_sec
+            && (clip.out_point - out_sec).abs() > TOL_SEC
+        {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: out_point {} diverges from \
+                 in_point + duration ({out_sec})",
+                clip.out_point
+            ));
+        }
+        mapped.push((
+            clip,
+            ExportClipSpec {
+                source,
+                in_sec,
+                out_sec,
+                // Negative-but-within-tolerance starts clamp to the
+                // builder's non-negative domain; contiguity below
+                // judges the raw start_time.
+                timeline_start: clip.start_time.max(0.0),
+                width,
+                height,
+            },
+        ));
+    }
+
+    // Timeline order: sort the chosen track's clips by start_time.
+    mapped.sort_by(|a, b| a.0.start_time.total_cmp(&b.0.start_time));
+
+    // Contiguity (spec §4.2): the concat builder butt-joins in slice
+    // order, so a leading gap, an interior gap, or an overlap would
+    // be silently dropped/misrendered -- reject naming both indices.
+    for (index, (clip, spec)) in mapped.iter().enumerate() {
+        if index == 0 {
+            if clip.start_time < -TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': clips[0] (clip {}): start_time {} must be 0 \
+                     (cuts-only P0)",
+                    clip.id, clip.start_time
+                ));
+            }
+            if spec.timeline_start > TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': gap before first clip clips[0] (clip {}): \
+                     start_time {} must be 0; gaps are not supported yet \
+                     (cuts-only P0)",
+                    clip.id, clip.start_time
+                ));
+            }
+            continue;
+        }
+        let (prev_clip, prev_spec) = &mapped[index - 1];
+        let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
+        let delta = spec.timeline_start - prev_end;
+        if delta > TOL_SEC {
+            return Err(format!(
+                "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
+                 leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
+                 are not supported yet (cuts-only P0)",
+                clip.id, spec.timeline_start, index - 1, prev_clip.id
+            ));
+        }
+        if delta < -TOL_SEC {
+            return Err(format!(
+                "stage 'extract': overlap at clips[{index}] (clip {}): start {} \
+                 overlaps clips[{}] (clip {}) ending at {prev_end}; overlaps are \
+                 not supported yet (cuts-only P0)",
+                clip.id, spec.timeline_start, index - 1, prev_clip.id
+            ));
+        }
+    }
+
+    let video_clips: Vec<ExportClipSpec> =
+        mapped.into_iter().map(|(_, spec)| spec).collect();
+    if video_clips.is_empty() {
+        return Err(
+            "stage 'extract': no eligible video clips: no visible video track with clips"
+                .to_string(),
+        );
+    }
+
+    // Duration (spec §4.1): the stored timeline duration and the
+    // furthest clip end, sanitized, whichever is larger.
+    let stored_duration = project.timeline.duration;
+    let stored = if stored_duration.is_finite() && stored_duration > 0.0 {
+        stored_duration
+    } else {
+        0.0
+    };
+    let clip_end = project.timeline.max_clip_end();
+    let clip_end = if clip_end.is_finite() && clip_end > 0.0 {
+        clip_end
+    } else {
+        0.0
+    };
+    let duration_sec = stored.max(clip_end);
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return Err(format!(
+            "stage 'extract': timeline duration must be finite and > 0 (got \
+             duration {stored_duration}, max clip end {clip_end})"
+        ));
+    }
+
+    // The one project-level §4.3 reject applied here: the mixdown
+    // builder pins 48 kHz, so a project at any other rate would be
+    // silently resampled by the delegated audio extraction.
+    if project.settings.sample_rate != 48_000 {
+        return Err(format!(
+            "stage 'extract': sample_rate {} must be 48000 (the mixdown builder \
+             pins 48 kHz)",
+            project.settings.sample_rate
+        ));
+    }
+
+    // Audio (spec §4.3): delegated wholesale to the landed extractor.
+    let audio_clips = crate::audio_mixdown::mixdown_clips_from_project(project, media_paths);
+
+    Ok((video_clips, audio_clips, duration_sec))
 }
 
 /// Resolve the ffmpeg program to spawn: `$OPENREEL_FFMPEG`, else the legacy
@@ -4319,5 +4833,353 @@ mod tests {
         let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
             .expect_err("zero height must fail");
         assert!(err.contains("clips[0]") && err.contains("height"), "{err}");
+    }
+
+    // --- extractor: export_specs_from_project (Phase 0, spec §4/§13) --
+    //
+    // Fixtures follow the minimal-Project serde pattern in
+    // `audio_mixdown.rs` extractor tests: a full `model::Project`
+    // parsed from JSON, then JSON fields mutated per case.
+
+    fn export_spec_fx_clip(
+        id: &str,
+        media_id: &str,
+        track_id: &str,
+        start: f64,
+        duration: f64,
+        in_point: f64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "mediaId": media_id,
+            "trackId": track_id,
+            "startTime": start,
+            "duration": duration,
+            "inPoint": in_point,
+            "outPoint": in_point + duration,
+            "effects": [],
+            "audioEffects": [],
+            "transform": {"position": {"x": 0.5, "y": 0.5},
+                          "scale": {"x": 1, "y": 1}, "rotation": 0,
+                          "anchor": {"x": 0.5, "y": 0.5}, "opacity": 1},
+            "volume": 1.0,
+            "keyframes": []
+        })
+    }
+
+    fn export_spec_fx_track(
+        id: &str,
+        track_type: &str,
+        clips: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "type": track_type,
+            "clips": clips,
+            "transitions": [],
+            "hidden": false,
+            "muted": false,
+            "solo": false
+        })
+    }
+
+    /// Base project: a video track with two contiguous cuts (stored in
+    /// REVERSE timeline order, second cut using the `(0, 0)` centre
+    /// convention) plus a separate audio track. Timeline duration is
+    /// stored as 6.0 (past the last clip end at 4.0).
+    fn export_spec_fx_base() -> serde_json::Value {
+        let mut clip_b = export_spec_fx_clip("clip-b", "m-b", "v1", 2.5, 1.5, 1.0);
+        clip_b["transform"]["position"] = serde_json::json!({"x": 0, "y": 0});
+        clip_b["transform"]["anchor"] = serde_json::json!({"x": 0, "y": 0});
+        let clip_a = export_spec_fx_clip("clip-a", "m-a", "v1", 0.0, 2.5, 0.5);
+        let video_track = export_spec_fx_track("v1", "video", vec![clip_b, clip_a]);
+
+        let mut clip_au = export_spec_fx_clip("clip-au", "m-au", "a1", 0.0, 4.0, 0.0);
+        clip_au["volume"] = serde_json::json!(0.8);
+        let mut audio_track = export_spec_fx_track("a1", "audio", vec![clip_au]);
+        audio_track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+
+        serde_json::json!({
+            "id": "p-extract",
+            "name": "Extract Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
+                         "sampleRate": 48000, "channels": 2},
+            "mediaLibrary": {"items": []},
+            "timeline": {
+                "tracks": [video_track, audio_track],
+                "duration": 6.0,
+                "masterAudioRack": {"effects": [], "volume": 0.5, "pan": 0.0}
+            }
+        })
+    }
+
+    fn export_spec_fx_parse(value: serde_json::Value) -> model::Project {
+        serde_json::from_value(value).expect("minimal project JSON must parse")
+    }
+
+    fn export_spec_fx_paths(media_id: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(format!("media/{media_id}.mp4")))
+    }
+
+    #[test]
+    fn export_specs_two_contiguous_cuts_exact_mapping_sort_and_audio() {
+        let mut clip_b = export_spec_fx_clip("clip-b", "m-b", "v1", 2.5, 1.5, 1.0);
+        clip_b["transform"]["position"] = serde_json::json!({"x": 0, "y": 0});
+        clip_b["transform"]["anchor"] = serde_json::json!({"x": 0, "y": 0});
+        let clip_a = export_spec_fx_clip("clip-a", "m-a", "v1", 0.0, 2.5, 0.5);
+        let video_track = export_spec_fx_track("v1", "video", vec![clip_b, clip_a]);
+        let mut clip_au = export_spec_fx_clip("clip-au", "m-au", "a1", 0.0, 4.0, 0.0);
+        clip_au["volume"] = serde_json::json!(0.8);
+        let mut audio_track = export_spec_fx_track("a1", "audio", vec![clip_au]);
+        audio_track["audioRack"] =
+            serde_json::json!({"effects": [], "volume": 0.5, "pan": 0.0});
+        let value = serde_json::json!({
+            "id": "p-extract",
+            "name": "Extract Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
+                         "sampleRate": 48000, "channels": 2},
+            "mediaLibrary": {"items": []},
+            "timeline": {
+                "tracks": [video_track, audio_track],
+                "duration": 6.0,
+                "masterAudioRack": {"effects": [], "volume": 0.5, "pan": 0.0}
+            }
+        });
+        let mut project = export_spec_fx_parse(value);
+
+        let (video, audio, duration) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("two contiguous cuts extract");
+        // Exact mapping in timeline (sorted) order, output dims on
+        // every clip (the builder stretches to the first clip).
+        assert_eq!(
+            video,
+            vec![
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-a.mp4"),
+                    in_sec: 0.5,
+                    out_sec: 3.0,
+                    timeline_start: 0.0,
+                    width: 1280,
+                    height: 720,
+                },
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-b.mp4"),
+                    in_sec: 1.0,
+                    out_sec: 2.5,
+                    timeline_start: 2.5,
+                    width: 1280,
+                    height: 720,
+                },
+            ]
+        );
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
+        // Duration from the stored timeline field (6.0 > last end 4.0).
+        assert_eq!(duration, 6.0);
+        // Audio via the reused mixdown extractor: gain folded
+        // clip 0.8 x track 0.5 x master 0.5 = 0.2.
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source, PathBuf::from("media/m-au.mp4"));
+        assert_eq!(audio[0].source_in_sec, 0.0);
+        assert_eq!(audio[0].source_out_sec, 4.0);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+        assert!((audio[0].gain - 0.2).abs() < 1e-6, "gain {}", audio[0].gain);
+        assert_eq!(audio[0].speed, 1.0);
+
+        // With no stored duration, the furthest clip end wins (§4.1).
+        project.timeline.duration = 0.0;
+        let (_, _, duration) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("extract with derived duration");
+        assert_eq!(duration, 4.0);
+    }
+
+    #[test]
+    fn export_specs_gap_and_leading_gap_rejected() {
+        // Interior gap: clip-b (stored first) starts at 3.0, not 2.5.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("gap between cuts must fail");
+        assert!(
+            err.contains("gap") && err.contains("clips[1]") && err.contains("not supported"),
+            "{err}"
+        );
+
+        // Leading gap: clip-a (stored second) starts at 0.5, not 0.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(0.5);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("leading gap must fail");
+        assert!(
+            err.contains("gap") && err.contains("clips[0]") && err.contains("not supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_overlap_rejected() {
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("overlap between cuts must fail");
+        assert!(
+            err.contains("overlap")
+                && err.contains("clips[1]")
+                && err.contains("clips[0]")
+                && err.contains("not supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_missing_media_path_err() {
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let err = export_specs_from_project(
+            &project,
+            &|media_id: &str| {
+                if media_id == "m-b" {
+                    None
+                } else {
+                    export_spec_fx_paths(media_id)
+                }
+            },
+            1280,
+            720,
+        )
+        .expect_err("unresolvable video media must fail");
+        assert!(
+            err.contains("clip-b") && err.contains("media m-b has no resolvable path"),
+            "{err}"
+        );
+
+        // An empty resolved path is equally unresolvable.
+        let err = export_specs_from_project(
+            &project,
+            &|media_id: &str| {
+                if media_id == "m-a" {
+                    Some(PathBuf::new())
+                } else {
+                    export_spec_fx_paths(media_id)
+                }
+            },
+            1280,
+            720,
+        )
+        .expect_err("empty video media path must fail");
+        assert!(
+            err.contains("clip-a") && err.contains("media m-a has no resolvable path"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_empty_project_err() {
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"] = serde_json::json!([]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("project with no tracks must fail");
+        assert!(err.contains("no eligible video clips"), "{err}");
+
+        // Audio-only timeline: still no eligible video clips.
+        let mut value = export_spec_fx_base();
+        let audio_only = value["timeline"]["tracks"][1].clone();
+        value["timeline"]["tracks"] = serde_json::json!([audio_only]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("audio-only project must fail");
+        assert!(err.contains("no eligible video clips"), "{err}");
+    }
+
+    #[test]
+    fn export_specs_speed_reversed_and_effect_rejected() {
+        // clip-a is stored second on the video track.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("video speed != 1 must fail");
+        assert!(err.contains("clip-a") && err.contains("speed"), "{err}");
+
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["reversed"] = serde_json::json!(true);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("reversed video must fail");
+        assert!(err.contains("clip-a") && err.contains("reversed"), "{err}");
+
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["effects"] = serde_json::json!([
+            {"id": "e1", "type": "brightness", "params": {}, "enabled": true}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("enabled video effect must fail");
+        assert!(err.contains("clip-a") && err.contains("effects"), "{err}");
+    }
+
+    #[test]
+    fn export_specs_hidden_track_exempt_and_multi_track_rejected() {
+        let mut hidden_clip = export_spec_fx_clip("clip-h", "m-h", "v2", 0.0, 2.0, 0.0);
+        hidden_clip["effects"] = serde_json::json!([
+            {"id": "e1", "type": "brightness", "params": {}, "enabled": true}
+        ]);
+        let mut hidden_track = export_spec_fx_track("v2", "video", vec![hidden_clip]);
+        hidden_track["hidden"] = serde_json::json!(true);
+
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"]
+            .as_array_mut()
+            .expect("tracks array")
+            .push(hidden_track);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("hidden track features never block");
+        assert_eq!(video.len(), 2);
+
+        // The same track visible is a second visual track: reject.
+        let mut value = export_spec_fx_base();
+        let mut visible_track = export_spec_fx_track(
+            "v2",
+            "video",
+            vec![export_spec_fx_clip("clip-h", "m-h", "v2", 0.0, 2.0, 0.0)],
+        );
+        visible_track["hidden"] = serde_json::json!(false);
+        value["timeline"]["tracks"]
+            .as_array_mut()
+            .expect("tracks array")
+            .push(visible_track);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("second visible visual track must fail");
+        assert!(err.contains("multi-track"), "{err}");
+    }
+
+    #[test]
+    fn export_specs_image_media_and_odd_dims_rejected() {
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "image"}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("image media on the video track must fail");
+        assert!(err.contains("clip-a") && err.contains("image"), "{err}");
+
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1281, 720)
+            .expect_err("odd output width must fail");
+        assert!(err.contains("width"), "{err}");
     }
 }

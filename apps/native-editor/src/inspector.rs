@@ -10,6 +10,18 @@
 //! bind the view to [`crate::model::Clip`] without replacing the standalone
 //! struct or its widgets-facing API.
 //!
+//! Stabilization persistence bridge (T1421): the opt-in free functions
+//! [`stabilization_from_model_value`] / [`stabilization_to_model_value`] /
+//! [`stabilization_state_from_model_clip`] /
+//! [`apply_stabilization_to_model_clip`] persist only the legacy
+//! `{enabled, strength}` subset of the opaque `model::Clip::stabilization`
+//! value, preserving all unknown keys (including web `warp`/`warpAnalysis`)
+//! untouched. The bridge exists but the [`ClipPropsView`] adapters remain
+//! deliberately unwired: `from_model_clip*` still starts from the neutral
+//! `StabilizationState::default` and `apply_to_model_clip` still leaves
+//! `clip.stabilization` untouched, so an integrator who wants persistence
+//! must call the bridge explicitly (see [`StabilizationState`]).
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -304,10 +316,11 @@ pub fn stabilization_stub_notice() -> &'static str {
 /// Finite input is clamped to `0..=100` before scaling; non-finite input
 /// falls back to [`DEFAULT_SMOOTHNESS`].
 ///
-/// Pure conversion only (Phase 0): this helper is not wired into
+/// Pure conversion only: this helper itself is not wired into
 /// `from_model_clip*` / `apply_to_model_clip` and reads or writes no
-/// `model::Clip::stabilization` value — that opaque `Option<Value>` is
-/// preserved untouched (see [`StabilizationState`]).
+/// `model::Clip::stabilization` value. The opt-in T1421 bridge
+/// ([`stabilization_from_model_value`]) calls it explicitly; the adapters
+/// remain unwired (see [`StabilizationState`]).
 pub fn smoothness_from_legacy_strength(strength: f64) -> f64 {
     if strength.is_finite() {
         strength.clamp(MIN_LEGACY_STRENGTH, MAX_LEGACY_STRENGTH) / 100.0
@@ -324,11 +337,11 @@ pub fn smoothness_from_legacy_strength(strength: f64) -> f64 {
 /// to `0..=1` before scaling; non-finite input falls back to
 /// [`DEFAULT_LEGACY_STRENGTH`] (`50`).
 ///
-/// Pure conversion only (Phase 0): like its counterpart, this helper is
+/// Pure conversion only: like its counterpart, this helper itself is
 /// not wired into `from_model_clip*` / `apply_to_model_clip` and reads
-/// or writes no `model::Clip::stabilization` value — persisting the
-/// legacy `{enabled, strength}` subset to the model is explicitly out
-/// of Phase 0 (see [`StabilizationState`]).
+/// or writes no `model::Clip::stabilization` value. The opt-in T1421
+/// bridge ([`stabilization_to_model_value`]) calls it explicitly; the
+/// adapters remain unwired (see [`StabilizationState`]).
 pub fn strength_from_smoothness(smoothness: f64) -> f64 {
     if smoothness.is_finite() {
         smoothness.clamp(f64::from(MIN_SMOOTHNESS), f64::from(MAX_SMOOTHNESS)) * 100.0
@@ -471,18 +484,23 @@ impl From<model::TrackType> for ClipKind {
 /// (see [`STABILIZATION_UNAVAILABLE_NOTE`] and
 /// [`stabilization_stub_notice`]), so mutating this struct runs
 /// no analysis or rendering processing. `model::Clip::stabilization` is
-/// still an untyped `Option<Value>` ("not yet ported" in `model.rs`), so
-/// this state is not read from or written to the model clip — see
-/// [`ClipPropsView::from_model_clip_with_context`] and
-/// [`ClipPropsView::apply_to_model_clip`].
+/// still an untyped `Option<Value>` ("not yet ported" in `model.rs`).
 ///
-/// Phase 0 (`STABILIZATION-AUDIT.md` §6) explicitly does *not* persist
-/// this state to the model — not even the legacy `{enabled, strength}`
-/// subset via [`smoothness_from_legacy_strength`] /
-/// [`strength_from_smoothness`]. Those helpers are pure conversions
-/// only and are not wired into the model adapters above; the model's
-/// opaque `Clip.stabilization` value (including any unknown
-/// `warp`/`warpAnalysis`/`profile` keys) is preserved untouched.
+/// Phase-0 note (updated by T1421): the [`ClipPropsView`] adapters still
+/// do not read this state from or write it to the model clip — see
+/// [`ClipPropsView::from_model_clip_with_context`] and
+/// [`ClipPropsView::apply_to_model_clip`], which remain unwired and leave
+/// the opaque value untouched. Persisting is instead available opt-in
+/// via the bridge free functions ([`stabilization_from_model_value`] /
+/// [`stabilization_to_model_value`] /
+/// [`stabilization_state_from_model_clip`] /
+/// [`apply_stabilization_to_model_clip`]), which read and write only
+/// the legacy `{enabled, strength}` subset (via
+/// [`smoothness_from_legacy_strength`] /
+/// [`strength_from_smoothness`]) while preserving every unknown key
+/// (including `warp`/`warpAnalysis`/`profile`) opaquely. Integrator
+/// note: call the bridge explicitly where persistence is wanted; nothing
+/// here auto-wires it into the adapters or the render section.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StabilizationState {
     /// Whether stabilization is enabled (preference only; no analysis runs).
@@ -515,6 +533,102 @@ impl Default for StabilizationState {
             smoothness: DEFAULT_SMOOTHNESS,
         }
     }
+}
+
+/// Read the legacy stabilization subset from a model
+/// `Clip.stabilization` value (`model::Clip::stabilization`).
+///
+/// Opt-in bridge (T1421): unlike the unwired
+/// [`ClipPropsView::from_model_clip_with_context`] adapter, callers who
+/// want persistence use this fn explicitly. Only an object value is
+/// read: `enabled` is the `enabled` bool (absent or non-bool defaults
+/// to `false`) and `smoothness` is the `strength` number mapped via
+/// [`smoothness_from_legacy_strength`] (absent or non-number defaults
+/// to [`DEFAULT_SMOOTHNESS`]). Absent (`None`) and non-object values
+/// (string, array, number, bool, `null`) yield
+/// [`StabilizationState::default`]. Unknown keys (including web
+/// `warp`/`warpAnalysis`/`profile`) are ignored here — they are only
+/// preserved on write-back by [`stabilization_to_model_value`]. The
+/// result is sanitized via [`StabilizationState::new`].
+pub fn stabilization_from_model_value(value: Option<&serde_json::Value>) -> StabilizationState {
+    let Some(object) = value.and_then(serde_json::Value::as_object) else {
+        return StabilizationState::default();
+    };
+    let enabled = object
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let smoothness = match object.get("strength").and_then(serde_json::Value::as_f64) {
+        Some(strength) => smoothness_from_legacy_strength(strength) as f32,
+        None => DEFAULT_SMOOTHNESS,
+    };
+    StabilizationState::new(enabled, smoothness)
+}
+
+/// Write the legacy stabilization subset into a model
+/// `Clip.stabilization` value, preserving unknown keys opaquely.
+///
+/// Opt-in bridge (T1421): if `existing` is an object it is cloned and
+/// *all* of its keys are preserved — including `warp`/`warpAnalysis`
+/// and any other keys this native build does not understand — with only
+/// `enabled` and `strength` overwritten. `strength` is
+/// [`strength_from_smoothness`] of `state.smoothness` (so a dirty or
+/// non-finite smoothness is clamped/falls back exactly as that helper
+/// documents). If `existing` is absent or not an object (string, array,
+/// number, bool, `null`) serialization starts from an empty object
+/// `{}` and nothing from the garbage value is preserved — such a value
+/// carries no keys to preserve and [`stabilization_from_model_value`]
+/// already reads it as the default state.
+///
+/// Disabled roundtrip: when `state.enabled` is `false` this still
+/// writes `{"enabled": false, "strength": …}` (merging over the cloned
+/// object) rather than clearing the value, so unknown keys survive a
+/// disable/enable cycle; callers who want to remove stabilization
+/// entirely must clear `clip.stabilization` themselves. Reading the
+/// result back with [`stabilization_from_model_value`] returns the
+/// (sanitized) `state` for the subset it can represent.
+pub fn stabilization_to_model_value(
+    state: &StabilizationState,
+    existing: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut object = match existing.and_then(serde_json::Value::as_object) {
+        Some(object) => object.clone(),
+        None => serde_json::Map::new(),
+    };
+    object.insert(
+        "enabled".to_string(),
+        serde_json::Value::Bool(state.enabled),
+    );
+    let strength = strength_from_smoothness(f64::from(state.smoothness));
+    object.insert("strength".to_string(), serde_json::json!(strength));
+    serde_json::Value::Object(object)
+}
+
+/// Read the legacy stabilization subset from a model clip via
+/// [`stabilization_from_model_value`] on `clip.stabilization`.
+///
+/// Opt-in bridge (T1421): the `ClipPropsView::from_model_clip*`
+/// adapters deliberately do not call this (they still start from
+/// `StabilizationState::default`); integrators call it explicitly.
+pub fn stabilization_state_from_model_clip(clip: &model::Clip) -> StabilizationState {
+    stabilization_from_model_value(clip.stabilization.as_ref())
+}
+
+/// Persist `state` into `clip.stabilization` via
+/// [`stabilization_to_model_value`], preserving unknown keys.
+///
+/// Opt-in bridge (T1421): sets
+/// `clip.stabilization = Some(stabilization_to_model_value(state, clip.stabilization.as_ref()))`
+/// even when `state.enabled` is `false` (see that fn for the
+/// disabled-roundtrip and garbage-value semantics). Integrator note:
+/// this is deliberately *not* called by
+/// [`ClipPropsView::apply_to_model_clip`]; wire it explicitly where
+/// the inspector's stabilization edits should reach the model clip.
+pub fn apply_stabilization_to_model_clip(clip: &mut model::Clip, state: &StabilizationState) {
+    clip.stabilization = Some(stabilization_to_model_value(
+        state,
+        clip.stabilization.as_ref(),
+    ));
 }
 
 /// Editable properties of the selected clip, as shown in the inspector.
@@ -949,8 +1063,10 @@ impl ClipPropsView {
     /// (center, unmuted) because `model::Clip` has no scalar pan or
     /// muted field to read (see [`pan`](Self::pan) /
     /// [`muted`](Self::muted)). `stabilization` likewise starts from its
-    /// neutral default because `model::Clip::stabilization` is not yet
-    /// ported (see [`StabilizationState`]). Bounded fields are clamped by
+    /// neutral default because this adapter does not read
+    /// `model::Clip::stabilization` (the opt-in T1421 bridge
+    /// [`stabilization_state_from_model_clip`] exists but is unwired
+    /// here; see [`StabilizationState`]). Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -1087,11 +1203,16 @@ impl ClipPropsView {
     /// [`model::Clip`] field to write to (name/kind come from the
     /// media/track context, text style lives on [`model::TextClip`] /
     /// its `TextStyle`), so they are view-only here.
-    /// `stabilization` is likewise view-only for now:
+    /// `stabilization` is likewise not written by this adapter:
     /// `model::Clip::stabilization` is an untyped `Option<Value>` that
     /// is not yet ported, so it is preserved untouched rather than
     /// guessed at (and no analysis runs — see
-    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). All other model fields
+    /// [`STABILIZATION_UNAVAILABLE_NOTE`]). Integrator note (T1421):
+    /// the opt-in bridge ([`apply_stabilization_to_model_clip`] /
+    /// [`stabilization_state_from_model_clip`]) can persist/read the
+    /// legacy `{enabled, strength}` subset opaquely, but this fn
+    /// deliberately does not call it — persistence stays unwired here
+    /// until an integrator opts in. All other model fields
     /// (identity, in/out points, effects, anchor, ...) are left
     /// untouched.
     ///
@@ -1549,9 +1670,10 @@ pub fn load_props_preset(path: impl AsRef<Path>) -> Result<ClipPropsView, String
 /// controls, the small muted [`stabilization_stub_notice`] label, and
 /// editing the controls runs no analysis or processing — there is
 /// deliberately no "Analyse" button, progress, or applied-result
-/// affordance here. Nothing here is read from or written to
-/// `model::Clip::stabilization` (Phase 0 does not persist it; see
-/// [`StabilizationState`]).
+/// affordance here. Nothing here (the render section itself) is read
+/// from or written to `model::Clip::stabilization`; the opt-in T1421
+/// bridge fns exist elsewhere but are not called by this section or
+/// by the `ClipPropsView` adapters (see [`StabilizationState`]).
 pub fn render_stabilization_section(
     ui: &mut egui::Ui,
     stabilization: &mut StabilizationState,
@@ -1650,9 +1772,10 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             // Duration edits preserve the start by
                             // construction (only the end moves), so
                             // this row needs no preserve-start toggle.
+                            let duration_changed = duration_response.changed();
                             duration_response
                                 .on_hover_text("Preserves start time — only the end moves");
-                            if duration_response.changed() {
+                            if duration_changed {
                                 clip.set_duration_sec(duration_sec);
                             }
                             ui.end_row();
@@ -2348,6 +2471,222 @@ mod tests {
             clip.stabilization,
             Some(serde_json::json!({"enabled": true, "strength": 0.7}))
         );
+    }
+
+    // --- legacy stabilization bridge (T1421, opt-in) ---
+    //
+    // The `ClipPropsView` adapters above stay unwired (pinned by
+    // `model_adapter_leaves_stabilization_unported_and_untouched`);
+    // these tests cover only the explicit bridge free functions.
+
+    #[test]
+    fn stabilization_bridge_absent_garbage_and_unknown_keys_read_as_default() {
+        // Absent model value -> neutral default state.
+        assert_eq!(
+            stabilization_from_model_value(None),
+            StabilizationState::default()
+        );
+        assert_eq!(
+            stabilization_state_from_model_clip(&sample_model_clip()),
+            StabilizationState::default()
+        );
+
+        // Non-object garbage reads as default too, as does an empty
+        // object (no enabled/strength keys to read).
+        for garbage in [
+            serde_json::json!("garbage"),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                stabilization_from_model_value(Some(&garbage)),
+                StabilizationState::default(),
+                "garbage = {garbage}"
+            );
+        }
+
+        // Unknown keys are ignored on read; wrong-typed known keys
+        // fall back per-field (enabled false, smoothness default).
+        let unknown_only = serde_json::json!({"warpAnalysis": {"sentinel": "T1421"}});
+        assert_eq!(
+            stabilization_from_model_value(Some(&unknown_only)),
+            StabilizationState::default()
+        );
+        let wrong_types = serde_json::json!({"enabled": "yes", "strength": "high"});
+        assert_eq!(
+            stabilization_from_model_value(Some(&wrong_types)),
+            StabilizationState::default()
+        );
+
+        // Per-field defaults: enabled without strength keeps the
+        // default smoothness; strength without enabled stays disabled.
+        assert_eq!(
+            stabilization_from_model_value(Some(&serde_json::json!({"enabled": true}))),
+            StabilizationState::new(true, DEFAULT_SMOOTHNESS)
+        );
+        assert_eq!(
+            stabilization_from_model_value(Some(&serde_json::json!({"strength": 25.0}))),
+            StabilizationState::new(false, 0.25)
+        );
+    }
+
+    #[test]
+    fn stabilization_bridge_strength_endpoints_use_legacy_mapping() {
+        for (strength, smoothness) in [(0.0, 0.0), (50.0, 0.5), (100.0, 1.0)] {
+            let value = serde_json::json!({"enabled": true, "strength": strength});
+            let state = stabilization_from_model_value(Some(&value));
+            assert!(state.enabled, "strength = {strength}");
+            assert_eq!(
+                f64::from(state.smoothness),
+                smoothness_from_legacy_strength(strength),
+                "strength = {strength}"
+            );
+            assert_eq!(f64::from(state.smoothness), smoothness);
+
+            let written = stabilization_to_model_value(&state, None);
+            assert_eq!(written["enabled"], serde_json::json!(true));
+            assert_eq!(
+                written["strength"].as_f64(),
+                Some(strength_from_smoothness(f64::from(state.smoothness)))
+            );
+            assert_eq!(written["strength"].as_f64(), Some(strength));
+        }
+
+        // Out-of-range legacy strength clamps via the T1387 helper.
+        let high = serde_json::json!({"enabled": true, "strength": 250.0});
+        assert_eq!(
+            stabilization_from_model_value(Some(&high)).smoothness,
+            MAX_SMOOTHNESS
+        );
+        let low = serde_json::json!({"enabled": true, "strength": -10.0});
+        assert_eq!(
+            stabilization_from_model_value(Some(&low)).smoothness,
+            MIN_SMOOTHNESS
+        );
+    }
+
+    #[test]
+    fn stabilization_bridge_roundtrip_preserves_warp_analysis_and_unknown_keys() {
+        let existing = serde_json::json!({
+            "enabled": false,
+            "strength": 10.0,
+            "warpAnalysis": {"sentinel": "T1421-warp-analysis", "trajectories": [1, 2, 3]},
+            "warp": {"smoothness": 73.0},
+            "profile": "sentinel-profile",
+            "futureKey": [true, null]
+        });
+        let existing_before = existing.clone();
+
+        let state = StabilizationState::new(true, 0.75);
+        let written = stabilization_to_model_value(&state, Some(&existing));
+
+        // Legacy subset overwritten...
+        assert_eq!(written["enabled"], serde_json::json!(true));
+        assert_eq!(written["strength"], serde_json::json!(75.0));
+        // ...every unknown key preserved opaquely, sentinel included.
+        assert_eq!(written["warpAnalysis"], existing["warpAnalysis"]);
+        assert_eq!(
+            written["warpAnalysis"]["sentinel"],
+            serde_json::json!("T1421-warp-analysis")
+        );
+        assert_eq!(written["warp"], existing["warp"]);
+        assert_eq!(written["profile"], existing["profile"]);
+        assert_eq!(written["futureKey"], existing["futureKey"]);
+        // Input untouched (both bridge fns borrow it).
+        assert_eq!(existing, existing_before);
+
+        // Read back: the subset round-trips, unknown keys ignored.
+        assert_eq!(stabilization_from_model_value(Some(&written)), state);
+    }
+
+    #[test]
+    fn stabilization_bridge_disabled_still_writes_subset_and_preserves_unknowns() {
+        let existing = serde_json::json!({
+            "enabled": true,
+            "strength": 90.0,
+            "warpAnalysis": {"sentinel": "T1421-warp-analysis"}
+        });
+        let disabled = StabilizationState::new(false, 0.25);
+        let written = stabilization_to_model_value(&disabled, Some(&existing));
+
+        // !enabled does not clear the value: {enabled:false, strength}
+        // is still written so unknowns survive a disable cycle.
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "enabled": false,
+                "strength": 25.0,
+                "warpAnalysis": {"sentinel": "T1421-warp-analysis"}
+            })
+        );
+        assert_eq!(stabilization_from_model_value(Some(&written)), disabled);
+    }
+
+    #[test]
+    fn stabilization_bridge_garbage_existing_starts_from_empty_object() {
+        // Documented scope: a non-object existing value has no keys to
+        // preserve, so serialization starts from {} and only the
+        // legacy subset is written. This mirrors the read side, which
+        // reads garbage as the default state.
+        let state = StabilizationState::new(true, 0.5);
+        for garbage in [
+            serde_json::json!("garbage"),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            assert_eq!(
+                stabilization_to_model_value(&state, Some(&garbage)),
+                serde_json::json!({"enabled": true, "strength": 50.0}),
+                "garbage = {garbage}"
+            );
+        }
+        assert_eq!(
+            stabilization_to_model_value(&state, None),
+            serde_json::json!({"enabled": true, "strength": 50.0})
+        );
+    }
+
+    #[test]
+    fn stabilization_bridge_apply_writes_some_and_preserves_unknowns() {
+        let mut clip = sample_model_clip();
+        assert!(clip.stabilization.is_none());
+
+        // Opt-in only (contrast
+        // `model_adapter_leaves_stabilization_unported_and_untouched`
+        // above, which pins that `apply_to_model_clip` still does not
+        // auto-touch the field): the bridge writes Some(...) even
+        // from an absent value.
+        apply_stabilization_to_model_clip(&mut clip, &StabilizationState::new(true, 1.0));
+        assert_eq!(
+            clip.stabilization,
+            Some(serde_json::json!({"enabled": true, "strength": 100.0}))
+        );
+        assert_eq!(
+            stabilization_state_from_model_clip(&clip),
+            StabilizationState::new(true, 1.0)
+        );
+
+        // A later apply reuses the current clip value as `existing`,
+        // so web-only keys survive (sentinel included) while the
+        // subset is overwritten — including when disabling.
+        clip.stabilization = Some(serde_json::json!({
+            "warpAnalysis": {"sentinel": "T1421-warp-analysis"}
+        }));
+        let disabled = StabilizationState::new(false, 0.0);
+        apply_stabilization_to_model_clip(&mut clip, &disabled);
+
+        let written = clip.stabilization.clone().expect("apply writes Some");
+        assert_eq!(written["enabled"], serde_json::json!(false));
+        assert_eq!(written["strength"], serde_json::json!(0.0));
+        assert_eq!(
+            written["warpAnalysis"],
+            serde_json::json!({"sentinel": "T1421-warp-analysis"})
+        );
+        assert_eq!(stabilization_state_from_model_clip(&clip), disabled);
     }
 
     #[test]

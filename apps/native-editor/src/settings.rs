@@ -31,8 +31,8 @@
 //! (`"Export"`, `"Export quality"`, `"Export format"`, ...) and the
 //! T1389 Whisper keys (`"Whisper"`, `"Whisper model"`,
 //! `"Whisper language"`; the edit hints stay raw literals, like
-//! other panels). Keys
-//! not yet in `en.json` fall back to the source string itself
+//! other panels). Keys not yet in `en.json` fall back to the source
+//! string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
 //! English labels until the integrator adds the new entries.
 //!
@@ -109,9 +109,9 @@ pub const MAX_EXPORT_QUALITY: u8 = 100;
 
 /// Default persisted export container. Validation set is
 /// [`EXPORT_FORMATS`]; anything else sanitizes to this value. (The
-/// current `export.rs` engine is MP4-only — storing `mov`/`mkv`/`webm`
-/// here records a preference ahead of engine support, it does not
-/// claim the encoder accepts them yet.)
+/// current `export.rs` engine supports MP4/MKV; a stored
+/// `mov`/`webm` preference is kept here but is not supported by
+/// the native engine yet.)
 pub const DEFAULT_EXPORT_FORMAT: &str = "mp4";
 
 /// Export container names accepted for the persisted
@@ -131,6 +131,16 @@ pub const EXPORT_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm"];
 /// not widen this list without engine support.
 pub fn export_format_options() -> [&'static str; 2] {
     ["mp4", "mkv"]
+}
+
+/// Whether a stored `export_format` value is supported by the
+/// native export engine (i.e. offered by [`export_format_options`]).
+///
+/// `mp4`/`mkv` are supported; a stored `mov`/`webm` (valid per
+/// [`EXPORT_FORMATS`] / [`normalize_export_format`]) or any other
+/// value is not — see [`export_format_options`].
+pub fn stored_format_supported(format: &str) -> bool {
+    export_format_options().contains(&format)
 }
 
 /// Maximum voiceover countdown/pre-roll, seconds. Mirrors
@@ -1003,19 +1013,32 @@ fn show_settings_window(
         // `export_format_options()`. A stored mov/webm value still
         // shows as the current selection (`selected_text` below) —
         // it just is not an offered option until the engine
-        // supports it.
+        // supports it; a small muted suffix note then flags that
+        // the stored format is unsupported (the stored value itself
+        // is left unchanged).
         let selected_format = settings.export_format.clone();
-        egui::ComboBox::from_label(translate("Export format"))
-            .selected_text(selected_format)
-            .show_ui(ui, |ui| {
-                for format in export_format_options() {
-                    ui.selectable_value(
-                        &mut settings.export_format,
-                        format.to_string(),
-                        format,
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label(translate("Export format"))
+                .selected_text(selected_format)
+                .show_ui(ui, |ui| {
+                    for format in export_format_options() {
+                        ui.selectable_value(
+                            &mut settings.export_format,
+                            format.to_string(),
+                            format,
+                        );
+                    }
+                });
+            if !stored_format_supported(&settings.export_format) {
+                ui.label(
+                    egui::RichText::new(translate(
+                        "Stored format not supported by native engine (mp4/mkv only)",
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
 
         // Display-only: `last_export_dir` is written by the export
         // dialog's Browse flow, not typed here. Seeding that picker
@@ -1753,6 +1776,23 @@ mod tests {
         }
         assert!(!export_format_options().contains(&"mov"));
         assert!(!export_format_options().contains(&"webm"));
+    }
+
+    #[test]
+    fn stored_format_supported_matches_engine_options() {
+        // T1430: `stored_format_supported` is exactly "is this
+        // stored value offered by `export_format_options()`" — the
+        // predicate behind the settings combo's unsupported-format
+        // suffix note. Engine-supported mp4/mkv are supported;
+        // stored-but-unsupported mov/webm and "" are not.
+        assert!(stored_format_supported("mp4"));
+        assert!(stored_format_supported("mkv"));
+        assert!(!stored_format_supported("mov"));
+        assert!(!stored_format_supported("webm"));
+        assert!(!stored_format_supported(""));
+        for option in export_format_options() {
+            assert!(stored_format_supported(option), "option: {option}");
+        }
     }
 
     #[test]

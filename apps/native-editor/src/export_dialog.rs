@@ -50,7 +50,7 @@ use serde_json::Value;
 
 use crate::export::{
     build_ffmpeg_args, check_output_file, ffmpeg_program, run_export_pipe_frames_with_effects,
-    ExportFormat, ExportProgress, ExportSettings, VideoInputSpec,
+    ExportFormat, ExportProgress, ExportSettings, VideoInputSpec, EXPORT_RESOLUTION_PRESETS,
 };
 use crate::export_queue::{
     load_queue_from_path, run_next_in_background_with_runner, save_queue_to_path, ExportJobId,
@@ -280,6 +280,31 @@ fn default_export_file_name_for_format(format: ExportFormat) -> String {
 /// output path.
 pub fn settings_error(settings: &ExportSettings) -> Option<String> {
     build_ffmpeg_args(settings, &VideoInputSpec::Pipe, None).err()
+}
+
+/// Apply a resolution of `width`x`height` to `settings`, setting only
+/// [`ExportSettings::width`] and [`ExportSettings::height`].
+///
+/// This is the dialog-local `(width, height)` form of the engine's
+/// `crate::export::apply_resolution_preset` (which takes a whole
+/// [`crate::export::ExportResolutionPreset`]): the dialog's preset row
+/// iterates the engine's public [`EXPORT_RESOLUTION_PRESETS`] table and
+/// hands each clicked entry's dimensions straight to this helper.
+/// `output_path`, `fps`, `video_bitrate_kbps`, `audio_bitrate_kbps` and
+/// `format` are left untouched, exactly as in the engine helper -- use
+/// `crate::export::ExportPreset::settings` instead when a preset should
+/// also select fps/bitrate.
+///
+/// Like the engine helper this does not clamp or validate: every
+/// built-in preset has positive, even dimensions inside the dialog's
+/// `MIN_DIMENSION_PX..=MAX_DIMENSION_PX` range, the width/height
+/// `DragValue`s in [`ExportDialogState::ui`] clamp free-form edits as
+/// they are made, and [`settings_error`] (via
+/// [`crate::export::build_ffmpeg_args`]) still rejects anything invalid
+/// at export time.
+pub fn apply_resolution_preset(settings: &mut ExportSettings, width: u32, height: u32) {
+    settings.width = width;
+    settings.height = height;
 }
 
 /// Clamp one dimension to the dialog's `MIN_DIMENSION_PX..=MAX_DIMENSION_PX`
@@ -1056,6 +1081,35 @@ impl ExportDialogState {
             }
         });
 
+        // Resolution presets (T1420): selectable labels from the
+        // engine's public `EXPORT_RESOLUTION_PRESETS` table (720p,
+        // 1080p, 1440p, 4K, Vertical, Square), editing a local
+        // width/height copy exactly like the format selector above --
+        // a headless/no-click render applies the unchanged dimensions
+        // and leaves the state untouched. Clicking a label applies
+        // that entry's dimensions via [`apply_resolution_preset`]
+        // (dimensions only; fps/bitrates/format are untouched). The
+        // row sits directly above the settings grid, whose first rows
+        // are the free-form Width/Height `DragValue`s: custom sizes
+        // remain possible there and simply match no preset (no label
+        // is selected).
+        {
+            let mut preset_width = self.settings.width;
+            let mut preset_height = self.settings.height;
+            ui.horizontal(|ui| {
+                ui.label("Resolution preset:");
+                for preset in EXPORT_RESOLUTION_PRESETS.iter() {
+                    let selected =
+                        preset_width == preset.width && preset_height == preset.height;
+                    if ui.selectable_label(selected, preset.name).clicked() {
+                        preset_width = preset.width;
+                        preset_height = preset.height;
+                    }
+                }
+            });
+            apply_resolution_preset(&mut self.settings, preset_width, preset_height);
+        }
+
         Grid::new("export_settings")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -1462,6 +1516,98 @@ mod tests {
         s.output_path = PathBuf::new();
         let err = settings_error(&s).expect("empty output must be reported");
         assert!(err.contains("output_path"), "{err}");
+    }
+
+    #[test]
+    fn apply_resolution_preset_sets_only_width_and_height() {
+        // The dialog renders the engine's public table verbatim, so
+        // the headline presets the fallback table in the parity task
+        // named are all present with the expected dimensions.
+        for (name, width, height) in [
+            ("720p", 1280, 720),
+            ("1080p", 1920, 1080),
+            ("4K", 3840, 2160),
+        ] {
+            assert!(
+                EXPORT_RESOLUTION_PRESETS
+                    .iter()
+                    .any(|preset| preset.name == name
+                        && preset.width == width
+                        && preset.height == height),
+                "engine preset {name} {width}x{height} must be offered by the dialog row"
+            );
+        }
+
+        // Every engine preset applies to (width, height) only: all
+        // non-dimension fields -- including non-default ones -- are
+        // untouched, and the result passes encoder validation.
+        for preset in EXPORT_RESOLUTION_PRESETS.iter() {
+            let mut settings = ExportSettings {
+                output_path: PathBuf::from("preset.mkv"),
+                fps: 24.0,
+                video_bitrate_kbps: 1234,
+                audio_bitrate_kbps: 128,
+                format: ExportFormat::Mkv,
+                ..ExportSettings::default()
+            };
+            apply_resolution_preset(&mut settings, preset.width, preset.height);
+            assert_eq!(
+                (settings.width, settings.height),
+                (preset.width, preset.height),
+                "{}",
+                preset.name
+            );
+            assert_eq!(settings.output_path, PathBuf::from("preset.mkv"));
+            assert_eq!(settings.fps, 24.0, "{}", preset.name);
+            assert_eq!(settings.video_bitrate_kbps, 1234, "{}", preset.name);
+            assert_eq!(settings.audio_bitrate_kbps, 128, "{}", preset.name);
+            assert_eq!(settings.format, ExportFormat::Mkv, "{}", preset.name);
+            assert_eq!(settings_error(&settings), None, "{}", preset.name);
+        }
+
+        // A custom (non-preset) size applies the same way: free-form
+        // dimensions are not snapped to the nearest preset.
+        let mut settings = ExportSettings::default();
+        apply_resolution_preset(&mut settings, 640, 360);
+        assert_eq!((settings.width, settings.height), (640, 360));
+        assert_eq!(settings_error(&settings), None);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_resolution_preset_leaves_state_unchanged() {
+        // A preset size selected (720p) plus both dialog-only toggles
+        // on: a no-click headless pass renders the preset row (with
+        // 720p selected) and the burn-in/loudnorm checkboxes without
+        // clicking Export or changing any state.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        apply_resolution_preset(&mut state.settings, 1280, 720);
+        state.burn_in_captions = true;
+        state.loudnorm = true;
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!((state.settings.width, state.settings.height), (1280, 720));
+
+        // A custom size (no preset selected) likewise renders
+        // unchanged: the preset row neither snaps it to a preset nor
+        // forces a preset on it.
+        apply_resolution_preset(&mut state.settings, 640, 360);
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!((state.settings.width, state.settings.height), (640, 360));
     }
 
     #[test]

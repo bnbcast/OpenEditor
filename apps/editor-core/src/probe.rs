@@ -648,6 +648,420 @@ pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
     probe
 }
 
+// --- ffprobe JSON parsing (T1414) ---------------------------------------
+// `serde_json` is already an `editor-core` dependency (Cargo.toml:
+// `serde_json = "1"`), so this stays a pure text -> `MediaProbe`
+// function with no process spawn or I/O, like `parse_ffmpeg_probe`.
+
+/// Trimmed string value, or `None` for absent / non-string / empty.
+fn json_string_trimmed(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// One `tags` entry by case-insensitive key (mirroring
+/// `capture_stream_tag`, T1080): the value must be a string, is
+/// trimmed, and empty values are ignored (a later case-variant key
+/// with a non-empty value can still win). Non-string values and a
+/// missing/non-object `tags` yield `None`.
+fn json_tag_value(tags: Option<&Value>, key: &str) -> Option<String> {
+    let obj = tags?.as_object()?;
+    for (entry_key, entry_value) in obj {
+        if entry_key.eq_ignore_ascii_case(key) {
+            if let Some(text) = entry_value.as_str() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `StreamTags` from an ffprobe stream's `tags` object (T1080
+/// mapping): `language`/`title` keys only, everything else dropped.
+fn stream_tags_from(tags: Option<&Value>) -> StreamTags {
+    StreamTags {
+        language: json_tag_value(tags, "language"),
+        title: json_tag_value(tags, "title"),
+    }
+}
+
+/// The `AudioStreamProbe::language` field from a `tags.language`
+/// value. In stderr output this field comes from the stream-header
+/// `(eng)` tag, which `parse_stream_index_and_language` accepts
+/// only when it is at least two alphabetic characters and not
+/// `und` (case-insensitive), preserving the original case. JSON
+/// has no `(xx)` header, so the equivalent value here is
+/// `tags.language`, subjected to that same header rule; the
+/// verbatim (trimmed) value still lands in `StreamTags::language`,
+/// exactly as a `language` metadata entry does in stderr.
+fn language_field_from_tag(tag: Option<&str>) -> Option<String> {
+    let tag = tag?;
+    if tag.len() >= 2 && tag.chars().all(|c| c.is_ascii_alphabetic()) && !tag.eq_ignore_ascii_case("und") {
+        Some(tag.to_string())
+    } else {
+        None
+    }
+}
+
+/// Whole-value `u64` from an ffprobe numeric field. ffprobe emits
+/// most of these as strings (`"48000"`, `"1234000"`, `"N/A"`), so
+/// strings are trimmed and parsed in full as `u64` (junk, signs,
+/// decimals and empty strings are `None`); JSON numbers are taken
+/// as `u64`/`i64` when non-negative, or as an integral `f64`.
+fn parse_json_u64(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return text.trim().parse::<u64>().ok();
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = value.as_i64() {
+        return u64::try_from(n).ok();
+    }
+    let f = value.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+/// ffprobe `bit_rate` fields (strings on the wire): whole-value
+/// `u64` parse via `parse_json_u64`, so non-numeric junk (`"N/A"`,
+/// `"12x"`) is `None` rather than a partial parse.
+fn parse_json_bit_rate(value: Option<&Value>) -> Option<u64> {
+    parse_json_u64(value)
+}
+
+/// `f64` from a JSON number or a trimmed numeric string; `None`
+/// for anything else. Callers gate finiteness/range as needed.
+fn parse_json_f64(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return text.trim().parse::<f64>().ok();
+    }
+    value.as_f64()
+}
+
+/// A duration in seconds from a stream/format `duration` field:
+/// finite and `>= 0`, else `None` (so `"N/A"` and negatives fall
+/// through to the next duration fallback below).
+fn parse_json_duration(value: Option<&Value>) -> Option<f64> {
+    parse_json_f64(value).filter(|d| d.is_finite() && *d >= 0.0)
+}
+
+/// Frame rate from an `avg_frame_rate`/`r_frame_rate` field (T1285):
+/// strings go through `parse_frame_rate` unchanged (`"30000/1001"`,
+/// `"0/0"` -> `None`); numbers are rendered and put through the
+/// same `(0, 1000]` gate.
+fn json_frame_rate(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    match value {
+        Value::String(text) => parse_frame_rate(text),
+        Value::Number(_) => parse_json_f64(Some(value)).and_then(|n| parse_frame_rate(&n.to_string())),
+        _ => None,
+    }
+}
+
+/// ffprobe boolean-ish fields (`interlaced_frame`,
+/// `disposition.attached_pic`): JSON `true`/`1`, or the strings
+/// `"1"`/`"true"` (any case); everything else is false.
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Some(Value::String(s)) => matches!(s.trim(), "1" | "true" | "True" | "TRUE"),
+        _ => false,
+    }
+}
+
+/// Attached pictures (cover art) are not video, as in
+/// `parse_ffmpeg_probe`: an ffprobe video stream whose
+/// `disposition.attached_pic` is set is skipped for every flat
+/// video field (but its duration still joins the last-resort
+/// duration bucket, like any other non-video stream).
+fn is_attached_pic(stream: &Value) -> bool {
+    stream
+        .get("disposition")
+        .and_then(|d| d.get("attached_pic"))
+        .map(|v| json_truthy(Some(v)))
+        .unwrap_or(false)
+}
+
+/// Validate a `timecode` tag value with the token rule of
+/// `parse_timecode_line`: first whitespace-separated token, at
+/// least two `:`s, starting with a digit.
+fn valid_timecode_token(value: &str) -> Option<String> {
+    let tok = value.trim().split_whitespace().next()?;
+    if tok.matches(':').count() >= 2 && tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        Some(tok.to_string())
+    } else {
+        None
+    }
+}
+
+/// Rotation (clockwise degrees, `MediaProbe::rotation`) for the
+/// flat video stream, mirroring the stderr paths in
+/// `parse_ffmpeg_probe`:
+///
+/// - `tags.rotate`: parsed strictly as `i32` (T1414 spec: junk
+///   and `"90.0"` fall back to no rotation, i.e. 0, which the
+///   caller omits) and normalised
+///   with `normalize_clockwise`. First parseable case-variant
+///   `rotate` key wins.
+/// - `side_data_list` `Display Matrix` entries: `rotation` is
+///   taken as `f64` and negated before normalising (the
+///   display-matrix sign convention of the stderr parser), and
+///   overwrites any `tags.rotate` value, again as a later
+///   `displaymatrix` line overwrites an earlier `rotate` tag.
+fn parse_json_rotation(stream: &Value) -> Option<i64> {
+    let mut rotation: Option<i64> = None;
+    if let Some(obj) = stream.get("tags").and_then(Value::as_object) {
+        for (key, value) in obj {
+            if !key.eq_ignore_ascii_case("rotate") || rotation.is_some() {
+                continue;
+            }
+            let degrees: Option<i32> = match value {
+                Value::String(text) => text.trim().parse::<i32>().ok(),
+                Value::Number(n) => n.as_i64().and_then(|i| i32::try_from(i).ok()),
+                _ => None,
+            };
+            if let Some(degrees) = degrees {
+                rotation = Some(normalize_clockwise(f64::from(degrees)));
+            }
+        }
+    }
+    if let Some(list) = stream.get("side_data_list").and_then(Value::as_array) {
+        for entry in list {
+            let is_display_matrix = entry
+                .get("side_data_type")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("Display Matrix"))
+                .unwrap_or(false);
+            if !is_display_matrix {
+                continue;
+            }
+            if let Some(degrees) = parse_json_f64(entry.get("rotation")).filter(|d| d.is_finite()) {
+                rotation = Some(normalize_clockwise(-degrees));
+            }
+        }
+    }
+    rotation
+}
+
+/// Parse `ffprobe -show_streams -show_format -of json` output into
+/// the same `MediaProbe` `parse_ffmpeg_probe` builds from
+/// `ffmpeg -i` stderr (T1414). Pure function (no process spawn).
+///
+/// Field mapping (JSON equivalents of the stderr rules):
+///
+/// - Only the first non-attached-pic video stream populates the
+///   flat video fields (`width`/`height` gated through
+///   `sanitized_dims`, `video_codec` from `codec_name`,
+///   `frame_rate` from `avg_frame_rate` falling back to
+///   `r_frame_rate` via `parse_frame_rate` (T1285), rotation,
+///   `pixel_aspect_ratio` from a non-square `sample_aspect_ratio`
+///   `n:d`, `interlaced`/`field_order` from `field_order`
+///   `tt`/`tb` -> `upper`, `bb`/`bt` -> `lower`, with
+///   `interlaced_frame` setting `interlaced` alone when
+///   `field_order` is progressive/unknown). Later video streams
+///   are refused for these fields, exactly as the stderr parser's
+///   `has_video` guard refuses them. A video stream with invalid
+///   dims still sets `has_video`, with `width`/`height` `None`.
+/// - Duration precedence: the first video (non-attached) stream
+///   with a valid `duration`, then the first audio stream with
+///   one, then the first remaining (subtitle/other/data or
+///   attached-pic) stream with one, then `format.duration` as
+///   the fallback. `format.format_name` becomes `container`
+///   (the demuxer list stderr prints after `Input #0,`).
+/// - `start_timecode`: `format.tags.timecode` first (container
+///   metadata precedes streams in stderr too), then streams in
+///   order (skipping attached pictures), each validated by the
+///   `parse_timecode_line` token rule.
+/// - Audio streams: every `codec_type == "audio"` stream pushes
+///   one `AudioStreamProbe` (`index` defaulting to 0, `codec`
+///   from `codec_name` defaulting to `"unknown"`, `sample_rate`
+///   defaulting to 0, `channels` from the explicit field when
+///   `> 0`, else `channel_layout` via `channels_for_layout`,
+///   else 1) and sets `has_audio`. `tags.language`/`tags.title`
+///   populate `StreamTags` (T1080); the separate `language`
+///   field is derived from `tags.language` under the stderr
+///   header `(xx)` rule because JSON has no such header (see
+///   `language_field_from_tag`).
+/// - `bit_rate`/`size`: `MediaProbe` and `AudioStreamProbe` have
+///   no bit-rate or size fields, so stream/format `bit_rate` and
+///   format `size` are parsed (`parse_json_bit_rate` /
+///   `parse_json_u64`, non-numeric -> `None`) and deliberately
+///   dropped; junk there never fails the parse.
+///
+/// Errors: malformed JSON is `Err` (with the `serde_json`
+/// message); a missing/non-array/empty `streams` is
+/// `Err("no streams in ffprobe output")`. A stream array with no
+/// video stream is `Ok` with the default video fields — i.e.
+/// `width`/`height` (and friends) are `None`, not 0, mirroring
+/// `parse_ffmpeg_probe` on output with no video stream.
+pub fn parse_ffprobe_json(json: &str) -> Result<MediaProbe, String> {
+    let root: Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid ffprobe JSON: {e}"))?;
+    let streams = root
+        .get("streams")
+        .and_then(Value::as_array)
+        .filter(|streams| !streams.is_empty())
+        .ok_or_else(|| "no streams in ffprobe output".to_string())?;
+
+    let mut probe = MediaProbe::default();
+    let format = root.get("format");
+    probe.container = format.and_then(|f| json_string_trimmed(f.get("format_name")));
+    // No `size`/`bit_rate` fields exist on `MediaProbe` (see the
+    // doc comment): parse-and-drop so junk values are validated
+    // as `None` without ever failing the parse.
+    let _format_bit_rate = format.and_then(|f| parse_json_bit_rate(f.get("bit_rate")));
+    let _format_size = format.and_then(|f| parse_json_u64(f.get("size")));
+    let format_duration = format.and_then(|f| parse_json_duration(f.get("duration")));
+
+    // Duration fallback buckets, in precedence order (see docs):
+    // first-with-valid-duration wins within each bucket.
+    let mut first_video_duration: Option<f64> = None;
+    let mut first_audio_duration: Option<f64> = None;
+    let mut first_other_duration: Option<f64> = None;
+
+    for stream in streams {
+        let _stream_bit_rate = parse_json_bit_rate(stream.get("bit_rate"));
+        let stream_duration = parse_json_duration(stream.get("duration"));
+        let codec_type = stream
+            .get("codec_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        if codec_type.eq_ignore_ascii_case("audio") {
+            probe.has_audio = true;
+            if first_audio_duration.is_none() {
+                first_audio_duration = stream_duration;
+            }
+            let tags = stream_tags_from(stream.get("tags"));
+            let language = language_field_from_tag(tags.language.as_deref());
+            let channels = parse_json_u64(stream.get("channels"))
+                .filter(|c| *c > 0)
+                .or_else(|| {
+                    stream.get("channel_layout").and_then(Value::as_str).map(|layout| {
+                        channels_for_layout(&layout.to_ascii_lowercase())
+                    })
+                })
+                .filter(|c| *c > 0)
+                .unwrap_or(1);
+            probe.audio_streams.push(AudioStreamProbe {
+                index: parse_json_u64(stream.get("index")).unwrap_or(0),
+                codec: json_string_trimmed(stream.get("codec_name"))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                channels,
+                sample_rate: parse_json_u64(stream.get("sample_rate")).unwrap_or(0),
+                language,
+                tags,
+            });
+        } else if codec_type.eq_ignore_ascii_case("video") {
+            // Attached pictures (cover art) are not video.
+            if is_attached_pic(stream) {
+                if first_other_duration.is_none() {
+                    first_other_duration = stream_duration;
+                }
+                continue;
+            }
+            if first_video_duration.is_none() {
+                first_video_duration = stream_duration;
+            }
+            // Only the first real video stream populates the flat
+            // fields; later ones are refused, as in stderr.
+            if probe.has_video {
+                continue;
+            }
+            probe.has_video = true;
+            probe.video_codec = json_string_trimmed(stream.get("codec_name"));
+            if let (Some(w), Some(h)) =
+                (parse_json_u64(stream.get("width")), parse_json_u64(stream.get("height")))
+            {
+                if let Some((w, h)) = sanitized_dims(w, h) {
+                    probe.width = Some(u64::from(w));
+                    probe.height = Some(u64::from(h));
+                }
+            }
+            probe.frame_rate = json_frame_rate(stream.get("avg_frame_rate"))
+                .or_else(|| json_frame_rate(stream.get("r_frame_rate")));
+            probe.rotation = parse_json_rotation(stream);
+            if let Some(sar) = stream.get("sample_aspect_ratio").and_then(Value::as_str) {
+                if let Some((num, den)) = sar.split_once(':') {
+                    if let (Some(n), Some(d)) = (parse_leading_u64(num), parse_leading_u64(den)) {
+                        if n > 0 && d > 0 && n != d {
+                            probe.pixel_aspect_ratio = Some(n as f64 / d as f64);
+                        }
+                    }
+                }
+            }
+            let field_order = stream
+                .get("field_order")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            match field_order.as_deref() {
+                Some("tt") | Some("tb") => {
+                    probe.interlaced = Some(true);
+                    probe.field_order = Some("upper".to_string());
+                }
+                Some("bb") | Some("bt") => {
+                    probe.interlaced = Some(true);
+                    probe.field_order = Some("lower".to_string());
+                }
+                _ => {
+                    if json_truthy(stream.get("interlaced_frame")) {
+                        probe.interlaced = Some(true);
+                    }
+                }
+            }
+        } else {
+            // Subtitle/other/data/unknown stream types carry no
+            // flat fields; only their duration may serve as the
+            // last-resort fallback before `format.duration`.
+            if first_other_duration.is_none() {
+                first_other_duration = stream_duration;
+            }
+        }
+    }
+
+    probe.duration =
+        first_video_duration.or(first_audio_duration).or(first_other_duration).or(format_duration);
+
+    probe.start_timecode = format
+        .and_then(|f| json_tag_value(f.get("tags"), "timecode"))
+        .and_then(|v| valid_timecode_token(&v))
+        .or_else(|| {
+            streams.iter().find_map(|stream| {
+                let is_video = stream
+                    .get("codec_type")
+                    .and_then(Value::as_str)
+                    .map(|t| t.trim().eq_ignore_ascii_case("video"))
+                    .unwrap_or(false);
+                if is_video && is_attached_pic(stream) {
+                    None
+                } else {
+                    json_tag_value(stream.get("tags"), "timecode")
+                        .and_then(|v| valid_timecode_token(&v))
+                }
+            })
+        });
+
+    if probe.rotation == Some(0) {
+        probe.rotation = None;
+    }
+    Ok(probe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1706,356 @@ mod tests {
             assert!(probe.has_video, "{rate}");
             assert_eq!(probe.frame_rate, None, "{rate}");
         }
+    }
+
+    // --- parse_ffprobe_json (T1414) ---------------------------------------
+    // Mirrors the stderr fixtures above: SAMPLE's video+audio pair,
+    // with ffprobe's JSON spellings (`30000/1001` rationals, string
+    // numerics, `format` block, `tags` objects).
+
+    #[test]
+    fn parse_ffprobe_json_reads_golden_video_and_audio_streams() {
+        let json = r#"{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_type": "video",
+      "width": 1920,
+      "height": 1080,
+      "avg_frame_rate": "30000/1001",
+      "r_frame_rate": "30000/1001",
+      "field_order": "progressive",
+      "interlaced_frame": 0,
+      "sample_aspect_ratio": "1:1",
+      "duration": "83.450000",
+      "bit_rate": "1234000",
+      "tags": {"language": "und", "rotate": "90", "timecode": "01:02:03:04", "title": "Main Feature"}
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "sample_rate": "48000",
+      "channels": 2,
+      "channel_layout": "stereo",
+      "duration": "83.450000",
+      "bit_rate": "128000",
+      "tags": {"language": "eng", "title": "English: Stereo"}
+    }
+  ],
+  "format": {
+    "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+    "duration": "83.450000",
+    "size": "1234567",
+    "bit_rate": "1234000",
+    "tags": {"timecode": "01:02:03:04"}
+  }
+}"#;
+        let probe = parse_ffprobe_json(json).expect("golden ffprobe JSON");
+        assert_eq!(probe.container.as_deref(), Some("mov,mp4,m4a,3gp,3g2,mj2"));
+        let duration = probe.duration.expect("duration");
+        assert!((duration - 83.45).abs() < 1e-9, "duration was {duration}");
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        // `avg_frame_rate` rational via parse_frame_rate (T1285).
+        let fps = probe.frame_rate.expect("frame rate");
+        assert!((fps - 30000.0 / 1001.0).abs() < 1e-9, "frame rate was {fps}");
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        // `tags.rotate` "90" -> clockwise 90 (stderr `rotate` tag path).
+        assert_eq!(probe.rotation, Some(90));
+        assert_eq!(probe.start_timecode.as_deref(), Some("01:02:03:04"));
+        // Square SAR and progressive field order stay unreported,
+        // exactly as in the stderr parser.
+        assert_eq!(probe.pixel_aspect_ratio, None);
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.audio_streams.len(), 1);
+        let audio = &probe.audio_streams[0];
+        assert_eq!(audio.index, 1);
+        assert_eq!(audio.codec, "aac");
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.language.as_deref(), Some("eng"));
+        assert_eq!(audio.tags.title.as_deref(), Some("English: Stereo"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_frame_rate_falls_back_from_avg_to_r() {
+        // `avg_frame_rate` "0/0" (unknown) falls back to `r_frame_rate`.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"avg_frame_rate":"0/0","r_frame_rate":"25/1"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("avg 0/0 JSON");
+        assert_eq!(probe.frame_rate, Some(25.0));
+
+        // Missing `avg_frame_rate` uses `r_frame_rate`, rationals included.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"r_frame_rate":"30000/1001"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("missing avg JSON");
+        let fps = probe.frame_rate.expect("frame rate");
+        assert!((fps - 30000.0 / 1001.0).abs() < 1e-9, "frame rate was {fps}");
+
+        // Both unknown: no frame rate, but the stream still counts.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"avg_frame_rate":"0/0","r_frame_rate":"0/0"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("both 0/0 JSON");
+        assert!(probe.has_video);
+        assert_eq!(probe.frame_rate, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_duration_fallbacks() {
+        // Stream duration wins over `format.duration` (format is the
+        // documented fallback); format timecode wins over the
+        // video stream's (container metadata comes first).
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"duration":"10.500000","tags":{"timecode":"01:02:03:04"}}],"format":{"format_name":"mov,mp4","duration":"99.900000","tags":{"timecode":"10:11:12:13"}}}"#;
+        let probe = parse_ffprobe_json(json).expect("stream duration JSON");
+        assert_eq!(probe.duration, Some(10.5));
+        assert_eq!(probe.container.as_deref(), Some("mov,mp4"));
+        assert_eq!(probe.start_timecode.as_deref(), Some("10:11:12:13"));
+
+        // No stream duration anywhere: `format.duration` fallback.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480}],"format":{"duration":"12.250000"}}"#;
+        let probe = parse_ffprobe_json(json).expect("format duration JSON");
+        assert_eq!(probe.duration, Some(12.25));
+
+        // Audio-only: the audio bucket beats format, and the probe
+        // is Ok with default (None, not 0) video fields.
+        let json = r#"{"streams":[{"index":0,"codec_name":"aac","codec_type":"audio","sample_rate":"48000","channels":2,"duration":"7.500000"}],"format":{"duration":"99.900000"}}"#;
+        let probe = parse_ffprobe_json(json).expect("audio duration JSON");
+        assert_eq!(probe.duration, Some(7.5));
+        assert!(!probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert_eq!(probe.video_codec, None);
+        assert_eq!(probe.frame_rate, None);
+
+        // Junk/negative durations are dropped, not fatal.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"duration":"-1.500000"}],"format":{"duration":"N/A"}}"#;
+        let probe = parse_ffprobe_json(json).expect("junk duration JSON");
+        assert_eq!(probe.duration, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_skips_attached_picture_like_stderr_parser() {
+        // Cover art only (mirrors the stderr attached-pic fixture):
+        // not video, no flat video fields.
+        let json = r#"{"streams":[{"index":0,"codec_name":"mp3","codec_type":"audio","sample_rate":"44100","channels":2,"duration":"180.000000"},{"index":1,"codec_name":"mjpeg","codec_type":"video","width":500,"height":500,"avg_frame_rate":"90000/1","duration":"180.000000","disposition":{"default":0,"attached_pic":1},"tags":{"title":"Cover (front)"}}],"format":{"format_name":"mp3","duration":"180.000000"}}"#;
+        let probe = parse_ffprobe_json(json).expect("attached pic JSON");
+        assert!(probe.has_audio);
+        assert!(!probe.has_video);
+        assert_eq!(probe.video_codec, None);
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert_eq!(probe.frame_rate, None);
+        assert_eq!(probe.duration, Some(180.0));
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].codec, "mp3");
+
+        // An attached pic before a real video stream does not block
+        // it (stderr: the pic line is skipped, `has_video` unset),
+        // and its duration stays out of the video bucket.
+        let json = r#"{"streams":[{"index":0,"codec_name":"mjpeg","codec_type":"video","width":500,"height":500,"duration":"99.000000","disposition":{"attached_pic":1}},{"index":1,"codec_name":"aac","codec_type":"audio","sample_rate":"48000","channels":2},{"index":2,"codec_name":"h264","codec_type":"video","width":640,"height":480,"avg_frame_rate":"25/1","duration":"5.000000"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("pic then real video JSON");
+        assert!(probe.has_video);
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.width, Some(640));
+        assert_eq!(probe.height, Some(480));
+        assert_eq!(probe.frame_rate, Some(25.0));
+        assert_eq!(probe.duration, Some(5.0));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_first_video_wins_and_dims_are_sanitized() {
+        // Later video streams never overwrite the flat fields.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"25/1","duration":"10.000000","field_order":"progressive","tags":{"rotate":"90"}},{"index":1,"codec_name":"hevc","codec_type":"video","width":1280,"height":720,"avg_frame_rate":"30/1","duration":"20.000000","field_order":"tt","tags":{"rotate":"180"}}]}"#;
+        let probe = parse_ffprobe_json(json).expect("two video streams JSON");
+        assert!(probe.has_video);
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        assert_eq!(probe.frame_rate, Some(25.0));
+        assert_eq!(probe.rotation, Some(90));
+        assert_eq!(probe.duration, Some(10.0));
+        assert_eq!(probe.interlaced, None);
+        assert_eq!(probe.field_order, None);
+
+        // Zero dims sanitize to None (T1013 rule), stream still video.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":0,"height":1080,"avg_frame_rate":"25/1"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("zero width JSON");
+        assert!(probe.has_video);
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert_eq!(probe.frame_rate, Some(25.0));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_rotation_from_tags_rotate_and_side_data() {
+        // Strict i32 `tags.rotate`: "-90" normalises to 270
+        // clockwise; "0", junk and "90.0" fall back to no rotation.
+        for (rotate, expected) in [
+            ("-90", Some(270)),
+            ("90", Some(90)),
+            ("0", None),
+            ("90.0", None),
+            ("abc", None),
+        ] {
+            let json = r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":480,"tags":{"rotate":"ROTATE"}}]}"#
+                .replace("ROTATE", rotate);
+            let probe = parse_ffprobe_json(&json).expect("rotate JSON");
+            assert_eq!(probe.rotation, expected, "rotate={rotate}");
+        }
+
+        // Display Matrix side data overwrites `tags.rotate` with
+        // the negated (counter-clockwise) sign, mirroring the
+        // stderr `displaymatrix` path: rotate 180 + matrix -90
+        // -> clockwise 90.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"tags":{"rotate":"180"},"side_data_list":[{"side_data_type":"Display Matrix","rotation":-90}]}]}"#;
+        let probe = parse_ffprobe_json(json).expect("side data JSON");
+        assert_eq!(probe.rotation, Some(90));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_audio_language_tags_and_channel_fallbacks() {
+        let json = r#"{"streams":[
+{"index":5,"codec_name":"aac","codec_type":"audio","sample_rate":"48000","channel_layout":"5.1(side)","tags":{"language":"und","title":"Ambient"}},
+{"index":6,"codec_type":"audio"},
+{"index":7,"codec_name":"ac3","codec_type":"audio","sample_rate":"44100","channels":0,"channel_layout":"mono","tags":{"LANGUAGE":"fra","TITLE":"French"}}
+]}"#;
+        let probe = parse_ffprobe_json(json).expect("audio conventions JSON");
+        assert!(probe.has_audio);
+        assert!(!probe.has_video);
+        assert_eq!(probe.audio_streams.len(), 3);
+
+        // `und`: dropped from the header-style `language` field
+        // (as `(und)` is in stderr) but kept verbatim in `tags`.
+        let first = &probe.audio_streams[0];
+        assert_eq!(first.index, 5);
+        assert_eq!(first.codec, "aac");
+        assert_eq!(first.sample_rate, 48000);
+        // No explicit `channels`: layout fallback counts 5.1 -> 6.
+        assert_eq!(first.channels, 6);
+        assert_eq!(first.language, None);
+        assert_eq!(first.tags.language.as_deref(), Some("und"));
+        assert_eq!(first.tags.title.as_deref(), Some("Ambient"));
+
+        // Bare audio stream: stderr defaults (`unknown`, 0, 1).
+        let second = &probe.audio_streams[1];
+        assert_eq!(second.index, 6);
+        assert_eq!(second.codec, "unknown");
+        assert_eq!(second.channels, 1);
+        assert_eq!(second.sample_rate, 0);
+        assert_eq!(second.language, None);
+        assert_eq!(second.tags, StreamTags::default());
+
+        // `channels: 0` is not `> 0`, so the layout fallback
+        // applies; tag keys match case-insensitively (T1080).
+        let third = &probe.audio_streams[2];
+        assert_eq!(third.index, 7);
+        assert_eq!(third.channels, 1);
+        assert_eq!(third.language.as_deref(), Some("fra"));
+        assert_eq!(third.tags.language.as_deref(), Some("fra"));
+        assert_eq!(third.tags.title.as_deref(), Some("French"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_bit_rate_junk_is_none_and_never_fatal() {
+        assert_eq!(
+            parse_json_bit_rate(Some(&serde_json::Value::String("1234000".to_string()))),
+            Some(1234000)
+        );
+        assert_eq!(parse_json_bit_rate(Some(&serde_json::json!(42))), Some(42));
+        for junk in ["N/A", "12x", "", "-5", "1.5", "  "] {
+            let value = serde_json::Value::String(junk.to_string());
+            assert_eq!(parse_json_bit_rate(Some(&value)), None, "{junk:?}");
+        }
+        assert_eq!(parse_json_bit_rate(None), None);
+
+        // `MediaProbe` has no bit_rate/size field: junk stream and
+        // format values parse-and-drop without failing or
+        // affecting any populated field.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"duration":"4.000000","bit_rate":"N/A"},{"index":1,"codec_name":"aac","codec_type":"audio","sample_rate":"48000","channels":2,"bit_rate":"junk!"}],"format":{"duration":"4.000000","size":"N/A","bit_rate":"12x"}}"#;
+        let probe = parse_ffprobe_json(json).expect("junk bit_rate JSON");
+        assert!(probe.has_video);
+        assert!(probe.has_audio);
+        assert_eq!(probe.video_codec.as_deref(), Some("h264"));
+        assert_eq!(probe.duration, Some(4.0));
+        assert_eq!(probe.audio_streams[0].codec, "aac");
+    }
+
+    #[test]
+    fn parse_ffprobe_json_errors_on_malformed_json_and_missing_streams() {
+        for json in ["", "{not json", "{\"streams\": ["] {
+            assert!(parse_ffprobe_json(json).is_err(), "{json:?}");
+        }
+        // Missing, non-array, or empty `streams` (incl. a root
+        // that is not an object) is exactly this error, even when
+        // a `format` block is present.
+        for json in [
+            "{}",
+            "[]",
+            "null",
+            r#"{"streams":[]}"#,
+            r#"{"streams":"nope"}"#,
+            r#"{"format":{"duration":"1.000000"}}"#,
+        ] {
+            assert_eq!(
+                parse_ffprobe_json(json).unwrap_err(),
+                "no streams in ffprobe output",
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_ffprobe_json_no_video_or_audio_streams_is_ok_default() {
+        // Mirrors `parse_ffmpeg_probe` on stream-less stderr: Ok
+        // with the default probe (Option fields None, not 0).
+        // The subtitle duration still serves as last resort.
+        let json = r#"{"streams":[{"index":0,"codec_name":"mov_text","codec_type":"subtitle","duration":"3.000000"}],"format":{"format_name":"mov,mp4","duration":"9.000000"}}"#;
+        let probe = parse_ffprobe_json(json).expect("subtitle only JSON");
+        assert!(!probe.has_video);
+        assert!(!probe.has_audio);
+        assert_eq!(probe.width, None);
+        assert_eq!(probe.height, None);
+        assert_eq!(probe.video_codec, None);
+        assert_eq!(probe.frame_rate, None);
+        assert_eq!(probe.rotation, None);
+        assert!(probe.audio_streams.is_empty());
+        assert_eq!(probe.duration, Some(3.0));
+        assert_eq!(probe.container.as_deref(), Some("mov,mp4"));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_reads_interlaced_field_order_and_sar() {
+        let json = r#"{"streams":[{"index":0,"codec_name":"mpeg2video","codec_type":"video","width":720,"height":480,"avg_frame_rate":"30000/1001","field_order":"tt","interlaced_frame":1,"sample_aspect_ratio":"8:9"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("interlaced JSON");
+        assert_eq!(probe.interlaced, Some(true));
+        assert_eq!(probe.field_order.as_deref(), Some("upper"));
+        assert_eq!(probe.pixel_aspect_ratio, Some(8.0 / 9.0));
+
+        let json = r#"{"streams":[{"index":0,"codec_name":"mpeg2video","codec_type":"video","width":720,"height":480,"field_order":"bb","sample_aspect_ratio":"1:1"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("bottom first JSON");
+        assert_eq!(probe.interlaced, Some(true));
+        assert_eq!(probe.field_order.as_deref(), Some("lower"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_accepts_string_and_number_numeric_forms() {
+        // ffprobe mixes both spellings across fields; both parse.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":"1920","height":"1080","avg_frame_rate":29.97,"duration":10.5,"bit_rate":1000},{"index":"1","codec_name":"aac","codec_type":"audio","sample_rate":48000,"channels":"2"}],"format":{"duration":10.5}}"#;
+        let probe = parse_ffprobe_json(json).expect("mixed numeric JSON");
+        assert_eq!(probe.width, Some(1920));
+        assert_eq!(probe.height, Some(1080));
+        let fps = probe.frame_rate.expect("frame rate");
+        assert!((fps - 29.97).abs() < 1e-9, "frame rate was {fps}");
+        assert_eq!(probe.duration, Some(10.5));
+        assert_eq!(probe.audio_streams.len(), 1);
+        assert_eq!(probe.audio_streams[0].index, 1);
+        assert_eq!(probe.audio_streams[0].sample_rate, 48000);
+        assert_eq!(probe.audio_streams[0].channels, 2);
     }
 }

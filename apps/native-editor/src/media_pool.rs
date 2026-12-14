@@ -3643,9 +3643,9 @@ mod tests {
             pooled_item("/media/Apple.mp4", Some(10.0)),
             pooled_item("/media/cherry.mp3", Some(20.0)),
         ];
-        let names = |items: &[MediaItem]| -> Vec<&str> {
+        fn names<'a>(items: &'a [MediaItem]) -> Vec<&'a str> {
             items.iter().map(|item| item.name.as_str()).collect()
-        };
+        }
 
         let mut ascending = fixture.clone();
         sort_media_items(&mut ascending, MediaSort::NameAsc);
@@ -3674,9 +3674,9 @@ mod tests {
             pooled_item("/media/positive-inf.mp4", Some(f64::INFINITY)),
             pooled_item("/media/negative-inf.mp4", Some(f64::NEG_INFINITY)),
         ];
-        let names = |items: &[MediaItem]| -> Vec<&str> {
+        fn names<'a>(items: &'a [MediaItem]) -> Vec<&'a str> {
             items.iter().map(|item| item.name.as_str()).collect()
-        };
+        }
 
         let mut ascending = fixture.clone();
         sort_media_items(&mut ascending, MediaSort::DurationAsc);
@@ -3771,12 +3771,12 @@ mod tests {
             tagged("/media/c/clip.mp4", "Same.mp4", "third"),
             tagged("/media/d/aaa.mp4", "aaa.mp4", "distractor"),
         ];
-        let tags = |items: &[MediaItem]| -> Vec<&str> {
+        fn tags<'a>(items: &'a [MediaItem]) -> Vec<&'a str> {
             items
                 .iter()
                 .map(|item| item.tags.first().map(|tag| tag.as_str()).unwrap_or(""))
                 .collect()
-        };
+        }
 
         // Ascending name: the equal-name group keeps insertion order.
         let mut by_name_asc = fixture.clone();
@@ -3870,8 +3870,9 @@ mod tests {
     // -- visible_items / panel list state (T1360) ----------------------
 
     fn visible_item_names<'a>(pool: &'a MediaPool) -> Vec<&'a str> {
-        pool.visible_items()
-            .iter()
+        let visible = pool.visible_items();
+        visible
+            .into_iter()
             .map(|item| item.name.as_str())
             .collect()
     }

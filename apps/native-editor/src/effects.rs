@@ -2185,8 +2185,8 @@ mod tests {
         // filter-preset boundary — so the w5 fixture's 0.1 is 0.1
         // points here, and a visible lift is written as e.g. 20.
         let fx = model_fx("brightness", vec![("value", serde_json::json!(20))], true);
-        let state = effect_state_from_model(&fx).expect("known kind");
-        assert_eq!(state, state(20.0, 0.0, 0.0, 0.0));
+        let bright_state = effect_state_from_model(&fx).expect("known kind");
+        assert_eq!(bright_state, state(20.0, 0.0, 0.0, 0.0));
         let tiny = model_fx(
             "brightness",
             vec![("value", serde_json::json!(0.1))],
@@ -2200,7 +2200,7 @@ mod tests {
 
         // Inverse + full round trip (kind/params/enabled preserved;
         // the id comes back empty — the documented sentinel).
-        let back = model_effects_from_state(&[state]);
+        let back = model_effects_from_state(&[state.clone()]);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].effect_type, "brightness");
         assert_eq!(model_param(&back[0], "value"), 20.0);
@@ -2217,8 +2217,6 @@ mod tests {
         // neutral 1 (inspector slider 0..=200 shows value * 100).
         let contrast = model_fx("contrast", vec![("value", serde_json::json!(1.25))], true);
         let cstate = effect_state_from_model(&contrast).expect("known kind");
-        assertEqContrastSaturation(&cstate);
-        fn assertEqContrastSaturation(_s: &EffectState) {}
         assert_approx(cstate.contrast, 25.0, "contrast 1.25");
         assert_eq!(cstate.brightness, 0.0);
         assert_eq!(cstate.saturation, 0.0);

@@ -918,6 +918,13 @@ impl NativeEditorApp {
             mcp_state: None,
             last_theme_applied: None,
             dirty: false,
+            autosave_worker: None,
+            autosave_snapshot: None,
+            autosave_path: None,
+            autosave_snapshot_pending: false,
+            autosave_last_snapshot: None,
+            autosave_enabled_applied: None,
+            welcome_recovery_checked_for: None,
             close_prompt_open: false,
             last_window_title: None,
             keyframes_panel: crate::keyframes::KeyframesPanelState::default(),
@@ -931,6 +938,7 @@ impl NativeEditorApp {
             transcript_open: false,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
+            markers_last_snapshot: Vec::new(),
             transitions_state: crate::transitions::TransitionsState::default(),
             transitions_open: false,
             effect_state: crate::effects::EffectState::default(),
@@ -938,10 +946,15 @@ impl NativeEditorApp {
             color_open: false,
             ai_chat_state: crate::ai_chat::ChatState::default(),
             ai_chat_open: false,
-            collab_state: crate::collab::PresenceState::default(),
+            collab_session: crate::collab::CollabSession::default(),
             collab_open: false,
+            collab_active: false,
+            collab_client_id: collab_client_id(),
+            collab_last_presence_at: None,
+            collab_last_sent_playhead: 0.0,
             share_state: crate::share::ShareState::default(),
             share_open: false,
+            share_upload_path: None,
             render_cache_state:
                 crate::render_cache_panel::RenderCachePanelState::with_default_dir(),
             render_cache_open: false,
@@ -1121,8 +1134,170 @@ impl NativeEditorApp {
     /// Mark the project as having unsaved changes (T619). Called on
     /// timeline / inspector edits only — selection changes alone do not
     /// dirty the project.
+    ///
+    /// Autosave funnel (T1250 §5): snapshot BEFORE signalling the worker
+    /// so its immediate first-save path can never fire with an empty/
+    /// stale slot. First edit always generates synchronously (worker
+    /// never-saved sentinel); later edits within 250 ms coalesce into
+    /// `autosave_snapshot_pending`, flushed from `update()`. Panel
+    /// write-backs must land in `project_file` BEFORE calling this
+    /// (T1248 §0.2) so the snapshot contains them.
     fn mark_dirty(&mut self) {
         self.dirty = true;
+        if self.autosave_worker.is_some() && self.autosave_snapshot.is_some() {
+            if self.autosave_snapshot_due() {
+                self.refresh_autosave_snapshot();
+            } else {
+                self.autosave_snapshot_pending = true;
+            }
+        }
+        if let Some(h) = &self.autosave_worker {
+            h.mark_dirty();
+        }
+    }
+
+    /// 250 ms coalesce predicate (T1250 §5): due when never snapshotted
+    /// (first-ever edit — always generate, preserving the worker's
+    /// immediate first-save sentinel) or the last snapshot is ≥250 ms old.
+    fn autosave_snapshot_due(&self) -> bool {
+        self.autosave_last_snapshot
+            .map_or(true, |t| t.elapsed() >= Duration::from_millis(250))
+    }
+
+    /// Join the autosave worker (if any) and clear its slot/path state
+    /// (T1250 §4). Idempotent and `None`-safe; the sole spawn site drops
+    /// the old worker through here first.
+    fn shutdown_autosave_worker(&mut self) {
+        if let Some(h) = self.autosave_worker.take() {
+            h.shutdown();
+        }
+        self.autosave_snapshot = None;
+        self.autosave_path = None;
+        self.autosave_snapshot_pending = false;
+        self.autosave_last_snapshot = None;
+        self.autosave_enabled_applied = None;
+    }
+
+    /// (Re)spawn the autosave worker for the current project (T1250 §4,
+    /// §6.1/§6.2 — the only `spawn_autosave_worker` site). Gates: `None`
+    /// without a typed model or with an empty project path (never spawn
+    /// CWD-relative). The worker closure captures a fresh latest-wins
+    /// `Arc<Mutex<Option<String>>>` slot + owned path; it locks only to
+    /// clone the string out, then parses + writes on its own thread.
+    /// Spawned regardless of `settings.autosave` (seeded via
+    /// `set_enabled`): the enabled flag is the write-time gate and
+    /// snapshot refresh runs while disabled (T1250 §4 rule iv).
+    fn restart_autosave_worker(&mut self) {
+        self.shutdown_autosave_worker(); // join old FIRST
+        let Some(project) = &self.project else {
+            return;
+        };
+        if project.path.as_os_str().is_empty() {
+            return; // never spawn CWD-relative
+        }
+        if self.project_file.is_none() {
+            return; // raw-value fallback is stale vs mirrors
+        }
+        let path = project.path.clone();
+        let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let worker_path = path.clone();
+        let handle = crate::autosave::spawn_autosave_worker(
+            move || {
+                let snapshot = {
+                    let guard = worker_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.clone()
+                };
+                let Some(snapshot) = snapshot else {
+                    eprintln!("autosave: no snapshot available");
+                    return Err("no autosave snapshot".to_string());
+                };
+                let value: Value = match serde_json::from_str(&snapshot) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("autosave: snapshot parse failed: {e}");
+                        return Err(e.to_string());
+                    }
+                };
+                crate::autosave::write_autosave_value(&worker_path, &value)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        eprintln!("autosave: write failed: {e}");
+                        e
+                    })
+            },
+            crate::autosave::DEFAULT_INTERVAL_SEC * 1000,
+        );
+        handle.set_enabled(self.settings.autosave);
+        self.autosave_enabled_applied = Some(self.settings.autosave);
+        self.autosave_worker = Some(handle);
+        self.autosave_snapshot = Some(slot);
+        self.autosave_path = Some(path);
+    }
+
+    /// Produce a fresh autosave snapshot string on the UI thread
+    /// (T1250 §4/§5): `sync_typed_from_mirror` FIRST (mirror edits live
+    /// outside `project_file` until then), then serialize into the
+    /// latest-wins slot. No-op without slot/typed model; on serialize
+    /// error the old slot value is kept (never panic).
+    fn refresh_autosave_snapshot(&mut self) {
+        if self.autosave_snapshot.is_none() || self.project_file.is_none() {
+            return;
+        }
+        self.sync_typed_from_mirror();
+        let snapshot = match &self.project_file {
+            Some(f) => match serde_json::to_string(f) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("autosave: snapshot serialize failed: {e}");
+                    return;
+                }
+            },
+            None => return,
+        };
+        if let Some(slot) = &self.autosave_snapshot {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(snapshot);
+        }
+        self.autosave_last_snapshot = Some(Instant::now());
+        self.autosave_snapshot_pending = false;
+    }
+
+    /// Welcome crash-recovery check (T1250 §8.1): gated on scan
+    /// settlement + selected-path identity, so per-frame calls are cheap
+    /// and a dismissed offer is not resurrected while the same row stays
+    /// selected. `check_recovery` itself is forbidden per-frame by its
+    /// docs (filesystem stats).
+    fn poll_welcome_recovery(&mut self) {
+        if !self.welcome.is_scanned() {
+            return;
+        }
+        let Some(sel) = self.welcome.selected_project() else {
+            self.welcome_recovery_checked_for = None;
+            return;
+        };
+        if self.welcome_recovery_checked_for.as_deref() == Some(sel.path.as_path()) {
+            return;
+        }
+        let path = sel.path.clone();
+        self.welcome.check_recovery(&path);
+        self.welcome_recovery_checked_for = Some(path);
+    }
+
+    /// Normalize a just-recovered project (T1250 §8.3): repoint
+    /// `project.path` at the derived original, restart the worker the
+    /// open just spawned (which pointed at the autosave file — otherwise
+    /// later autosaves would target `*.autosave.autosave.oreel`), and
+    /// delete the consumed autosave so it is not re-offered forever.
+    fn normalize_recovered_project(&mut self, autosave_path: &std::path::Path) {
+        let derived = recovered_project_path(autosave_path);
+        if let Some(p) = &mut self.project {
+            p.path = derived;
+        }
+        self.restart_autosave_worker();
+        let _ = std::fs::remove_file(autosave_path);
     }
 
     fn composition_dims(&self) -> (u32, u32) {
@@ -1144,6 +1319,8 @@ impl NativeEditorApp {
                     if ui.button(self.i18n.t("New Project", &[])).clicked() {
                         self.screen = welcome::AppScreen::Welcome;
                         self.welcome.refresh();
+                        // T1250 §8.1: returning to Welcome re-checks recovery.
+                        self.welcome_recovery_checked_for = None;
                         self.status_line =
                             "Choose a format or open a recent project.".to_string();
                     }
@@ -1176,6 +1353,11 @@ impl NativeEditorApp {
                         .clicked()
                     {
                         self.open_export_dialog();
+                    }
+                    // T1263 §B4: real cloud upload lives in the Share
+                    // window (picker there); this item only opens it.
+                    if ui.button(self.i18n.t("Share exported file…", &[])).clicked() {
+                        self.share_open = true;
                     }
                     if ui.button(self.i18n.t("Settings", &[])).clicked() {
                         self.settings_open = true;
@@ -1386,6 +1568,7 @@ impl NativeEditorApp {
         let takes_before = self.voiceover.takes.len();
         let mut open = self.voiceover_open;
         egui::Window::new(self.i18n.t("Voiceover", &[]))
+            .id(egui::Id::new("openeditor.voiceover"))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(crate::voiceover::default_device_summary());
@@ -1434,6 +1617,7 @@ impl NativeEditorApp {
         let mut open = self.keyframes_open;
         let mut seek_target: Option<f32> = None;
         egui::Window::new(self.i18n.t("Keyframes", &[]))
+            .id(egui::Id::new("openeditor.keyframes"))
             .open(&mut open)
             .show(ctx, |ui| match selected {
                 Some(idx) if idx < self.timeline_clips.len() => {
@@ -1501,32 +1685,37 @@ impl NativeEditorApp {
         let before = self.mixer_state.clone();
         let mut open = self.mixer_open;
         egui::Window::new(self.i18n.t("Mixer", &[]))
+            .id(egui::Id::new("openeditor.mixer"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::mixer::render_mixer_panel(ui, &mut self.mixer_state);
             });
         self.mixer_open = open;
         if self.mixer_state != before {
-            self.mark_dirty();
+            // T1248 §0.2 / T1250 §5: write back FIRST, `mark_dirty`
+            // SECOND — the autosave snapshot inside `mark_dirty` must
+            // already contain this edit.
             let state = self.mixer_state.clone();
             let bindings = self.mixer_bindings.clone();
-            if let Some(f) = self.project_file.as_mut() {
-                crate::mixer::apply_mixer_state_to_tracks(
-                    &state,
-                    &bindings,
-                    &mut f.project.timeline.tracks,
-                );
-                state.apply_master_to_timeline(&mut f.project.timeline);
+            {
+                if let Some(f) = self.project_file.as_mut() {
+                    crate::mixer::apply_mixer_state_to_tracks(
+                        &state,
+                        &bindings,
+                        &mut f.project.timeline.tracks,
+                    );
+                    state.apply_master_to_timeline(&mut f.project.timeline);
+                }
             }
+            self.mark_dirty();
         }
     }
 
     /// Captions panel (T757): toggled window hosting
     /// `render_captions_panel`, seeded from the project's subtitles
     /// in `rebuild_from_project`. A clicked cue seeks the transport.
-    /// Edits are in-memory panel state (not written back on save:
-    /// `CaptionCueView::to_model` drops subtitle ids/style, so
-    /// write-back needs the `apply_to_model` boundary — TODO).
+    /// Edits write back via `apply_captions_to_model` on the panel's
+    /// `take_changed` signal (T1248 §1), BEFORE `mark_dirty()` (§0.2).
     fn captions_window(&mut self, ctx: &egui::Context) {
         if !self.captions_open {
             return;
@@ -1535,6 +1724,7 @@ impl NativeEditorApp {
         let mut open = self.captions_open;
         let mut seek_target: Option<f64> = None;
         egui::Window::new(self.i18n.t("Captions", &[]))
+            .id(egui::Id::new("openeditor.captions"))
             .open(&mut open)
             .show(ctx, |ui| {
                 seek_target = crate::captions::render_captions_panel(
@@ -1546,6 +1736,26 @@ impl NativeEditorApp {
         self.captions_open = open;
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
+        }
+        // T1248 §1.3 primary: `take_changed()` (verified present).
+        // Apply BEFORE `mark_dirty()` (§0.2); with no typed project,
+        // consume the signal, say so honestly, and do not dirty (§0.4).
+        if self.captions_panel.take_changed() {
+            let cues = self.captions_panel.cues.clone();
+            let applied = {
+                if let Some(f) = self.project_file.as_mut() {
+                    crate::captions::apply_captions_to_model(&mut f.project, &cues);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                self.mark_dirty();
+            } else {
+                self.status_line =
+                    "Caption edits cannot be saved: no typed project open".to_string();
+            }
         }
     }
 
@@ -1563,6 +1773,7 @@ impl NativeEditorApp {
         let mut open = self.transcript_open;
         let mut seek_target: Option<f64> = None;
         egui::Window::new(self.i18n.t("Transcript", &[]))
+            .id(egui::Id::new("openeditor.transcript"))
             .open(&mut open)
             .show(ctx, |ui| {
                 seek_target = crate::transcript::render_transcript_panel(
@@ -1591,6 +1802,7 @@ impl NativeEditorApp {
         let mut open = self.markers_open;
         let mut seek_target: Option<f64> = None;
         egui::Window::new(self.i18n.t("Markers", &[]))
+            .id(egui::Id::new("openeditor.markers"))
             .open(&mut open)
             .show(ctx, |ui| {
                 seek_target = crate::markers::render_markers_panel(
@@ -1632,6 +1844,7 @@ impl NativeEditorApp {
             .saturating_sub(1);
         let mut open = self.transitions_open;
         egui::Window::new(self.i18n.t("Transitions", &[]))
+            .id(egui::Id::new("openeditor.transitions"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::transitions::render_transitions_panel(
@@ -1653,6 +1866,7 @@ impl NativeEditorApp {
         }
         let mut open = self.effects_open;
         egui::Window::new(self.i18n.t("Effects", &[]))
+            .id(egui::Id::new("openeditor.effects"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::effects::render_effects_panel(ui, &mut self.effect_state);
@@ -1669,6 +1883,7 @@ impl NativeEditorApp {
         }
         let mut open = self.color_open;
         egui::Window::new(self.i18n.t("Color", &[]))
+            .id(egui::Id::new("openeditor.color"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::color::render_color_panel(ui, &mut self.effect_state);
@@ -1686,6 +1901,7 @@ impl NativeEditorApp {
         }
         let mut open = self.ai_chat_open;
         egui::Window::new(self.i18n.t("AI Chat", &[]))
+            .id(egui::Id::new("openeditor.ai-chat"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::ai_chat::show_ai_chat(ui, &mut self.ai_chat_state);
@@ -1703,6 +1919,7 @@ impl NativeEditorApp {
         }
         let mut open = self.collab_open;
         egui::Window::new(self.i18n.t("Collaboration", &[]))
+            .id(egui::Id::new("openeditor.collaboration"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::collab::show_presence_panel(ui, &mut self.collab_state);
@@ -1725,6 +1942,7 @@ impl NativeEditorApp {
             .unwrap_or_default();
         let mut open = self.share_open;
         egui::Window::new(self.i18n.t("Share", &[]))
+            .id(egui::Id::new("openeditor.share"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::share::show_share_panel(ui, &mut self.share_state, &project_id);
@@ -1742,6 +1960,7 @@ impl NativeEditorApp {
         }
         let mut open = self.render_cache_open;
         egui::Window::new(self.i18n.t("Render Cache", &[]))
+            .id(egui::Id::new("openeditor.render-cache"))
             .open(&mut open)
             .show(ctx, |ui| {
                 crate::render_cache_panel::render_cache_panel(
@@ -1763,6 +1982,7 @@ impl NativeEditorApp {
         let mut open = self.templates_open;
         let mut action = crate::templates::TemplatesAction::None;
         egui::Window::new(self.i18n.t("Templates", &[]))
+            .id(egui::Id::new("openeditor.templates"))
             .open(&mut open)
             .show(ctx, |ui| {
                 action = crate::templates::show_templates_gallery(ui, &mut self.templates_state);
@@ -2148,6 +2368,7 @@ impl NativeEditorApp {
         let mut export_clicked = false;
         let mut cancel_clicked = false;
         egui::Window::new(title)
+            .id(egui::Id::new("openeditor.export"))
             .open(&mut open)
             .show(ctx, |ui| {
                 export_clicked = self.export_dialog.ui(ui, total_frames);
@@ -2264,6 +2485,7 @@ impl NativeEditorApp {
         let mut choice: Option<CloseChoice> = None;
         let mut open = true;
         egui::Window::new(self.i18n.t("Unsaved changes", &[]))
+            .id(egui::Id::new("openeditor.unsaved-changes"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

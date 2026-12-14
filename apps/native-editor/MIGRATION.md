@@ -134,8 +134,26 @@ No milestone may be claimed from UI presence alone (see §0 rule).
 > **T745 refresh (2026-12-14).** Bracketed-label recount of §4 rows
 > after the T745 edits below: DONE 1 (2.5), DONE-core 7 (2.1,
 > 3.4.4–3.4.9), PARTIAL 65, MISSING 67 — 140 labelled rows total
-> (the 22 T689 rows above are included in these totals; the only
-> unlabelled §4 rows are M1/M2-only scope: 1.1, 1.2, 1.3, 1.6, 1.11).
+> (superseded by T1278 below; the 22 T689 rows above are included in
+> these totals; the only unlabelled §4 rows are M1/M2-only scope:
+> 1.1, 1.2, 1.3, 1.6, 1.11).
+>
+> **T1278 recount (2026-12-14, HEAD `d41b7a7` + dirty; briefed at
+> `8892b22`+dirty — tree moved during audit, fn names
+> authoritative).** Bracketed-label recount: DONE 1 (2.5), DONE-core
+> 7 (2.1, 3.4.4–3.4.9), PARTIAL 70, MISSING 62 — 140 labelled rows.
+> Flips vs T745 (all MISSING→PARTIAL): 2.9 onboarding (state machine
+> + app wizard, sheets/coach marks missing), 3.3.8 scopes (lib
+> compute+paint, no app caller), 3.8.4 whisper (sidecar backend +
+> panel attempt, no WAV extraction/model mgmt), 3.10.6 loudnorm/
+> mixdown builders + dialog toggle (no app runner, no
+> stems/BWF/report), 3.11.3 keychain (keyring core + panel submit,
+> not app-hosted, single account). Evidence:
+> `ci-logs/MIGRATION-RECOUNT-T1278.md`. Borderline DONE-core calls
+> (3.8.4, 3.9.1 cpal, 3.12.1 collab protocol+transport, 3.11.3,
+> 3.3.8) kept PARTIAL — see T1278 §3. 3.9.5 flagged: `audio_out.rs`
+> deleted in `2b3728b`; parent to restore preview-audio or
+> downgrade to MISSING.
 > Per-row evidence: `ci-logs/MIGRATION-M3M8-AUDIT.md` §5 (its §6
 > summary totals differ by one row — recount above follows the §5
 > per-row verdicts). Post-T689 landings now reflected: T716 playback
