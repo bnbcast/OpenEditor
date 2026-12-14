@@ -2369,29 +2369,41 @@ pub(crate) fn lut_should_apply(
 /// (the pre-T2291 behaviour, unchanged); `Source` puts the pane in its
 /// standalone pane-owned mode (`PreviewPane::load_source` resets its
 /// playhead to the selected clip's media start, its own transport bar
-/// then drives the pane only). There is deliberately no Multicam
-/// variant: the native editor has no multicam backend (web
-/// `MulticamMonitor.tsx` / multicam groups), so painting such a tab
-/// would be a dead control.
+/// then drives the pane only). `Multicam` (T2452, seam §3.4/§3.5) is
+/// canonical-bridged like `Program`, *not* pane-owned like `Source`:
+/// the bridge writes the multicam clip under the canonical playhead's
+/// active-angle media time (`mediaTime = sharedTime - offset`, seam
+/// §3.3) into the pane each frame and reloads the pane file when the
+/// active angle changes; canonical time only ever advances via the
+/// canonical transport. The header angle row switches that playhead
+/// clip (via `switch_selected_clip_angle`). Linear (1x forward) clips
+/// only — a retimed clip under the playhead has no pane target and the
+/// tab falls back to the Program copy-in for that span (seam §3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewTab {
     #[default]
     Program,
     Source,
+    Multicam,
 }
 
 /// Resolve the preview tab after a header click (T2291): the clicked
 /// tab wins (`None` keeps `current`), except a `Source` result with
 /// `source_enabled == false` (no selected visual clip with a media
-/// path) falls back to `Program` — so a stale `Source` selection can
-/// never outlive the selection that enabled it. Pure.
+/// path) — or a `Multicam` result with `multicam_enabled == false`
+/// (T2452: no multicam clip under the playhead and no multicam
+/// sources, seam §3.4) — falls back to `Program`, so a stale tab
+/// selection can never outlive what enabled it. Pure.
 pub(crate) fn preview_tab_after(
     current: PreviewTab,
     clicked: Option<PreviewTab>,
     source_enabled: bool,
+    multicam_enabled: bool,
 ) -> PreviewTab {
     let tab = clicked.unwrap_or(current);
     if tab == PreviewTab::Source && !source_enabled {
+        PreviewTab::Program
+    } else if tab == PreviewTab::Multicam && !multicam_enabled {
         PreviewTab::Program
     } else {
         tab
@@ -2427,7 +2439,61 @@ pub(crate) fn audio_source_action(
     match (tab_before, tab_after) {
         (PreviewTab::Program, PreviewTab::Source) => AudioSourceAction::LoadSourceAtPanePlayhead,
         (PreviewTab::Source, PreviewTab::Program) => AudioSourceAction::RestoreProgramme,
+        // T2452: Multicam is canonical-bridged like Program (seam
+        // §3.5 — programme audio follows the timeline, no pane-owned
+        // slave), so Program <-> Multicam crossings owe the sink
+        // nothing; only the Source crossings behave as before.
+        (PreviewTab::Source, PreviewTab::Multicam) => AudioSourceAction::RestoreProgramme,
+        (PreviewTab::Multicam, PreviewTab::Source) => {
+            AudioSourceAction::LoadSourceAtPanePlayhead
+        }
         _ => AudioSourceAction::Keep,
+    }
+}
+
+/// Owned snapshot of one resolved multicam clip for the Multicam tab
+/// (T2452, seam §3.4/§3.5): the typed clip id + its mirror index
+/// (when the mirror carries it), the cloned source/angle rows, and
+/// the clip-span fields the media-time bridge needs. Owned/cloned so
+/// the header angle row can act on it with no borrow held across the
+/// `switch_selected_clip_angle` call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamPaneClip {
+    pub model_clip_id: String,
+    pub mirror_idx: Option<usize>,
+    pub source: crate::multicam::MulticamSource,
+    pub angle: crate::multicam::MulticamAngle,
+    pub in_point: f64,
+    pub start_time: f64,
+    pub duration_sec: f64,
+    /// Speed != 1 / reversed / speed-keyframed / freeze-framed: the
+    /// linear media-time map (seam §3.3) does not hold, so the bridge
+    /// has no target for this clip (the angle row still renders).
+    pub retimed: bool,
+}
+
+/// Multicam-tab pane target (T2452): the playhead clip snapshot, the
+/// fully-built pane source for its active angle's media (dims scaled
+/// by the header Quality exactly like `preview_source_target`), and
+/// the shared-time-mapped media time the bridge writes into the pane
+/// transport each frame.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamPaneTarget {
+    pub clip: MulticamPaneClip,
+    pub source: crate::preview::PreviewSource,
+    pub media_time_sec: f64,
+}
+
+/// Parse an angle colour (`"#rrggbb"`, web `MulticamAngle.color`) for
+/// the header angle row (T2452); anything unparseable is grey. Pure.
+pub(crate) fn multicam_angle_color(color: &str) -> egui::Color32 {
+    let hex = color.strip_prefix('#').unwrap_or(color);
+    let channel = |range: std::ops::Range<usize>| -> Option<u8> {
+        u8::from_str_radix(hex.get(range)?, 16).ok()
+    };
+    match (channel(0..2), channel(2..4), channel(4..6)) {
+        (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
+        _ => egui::Color32::from_gray(170),
     }
 }
 
@@ -3125,10 +3191,19 @@ pub struct NativeEditorApp {
     /// owned by the caller per `render_shapes_panel_with_zorder`;
     /// reset on project rebuild.
     shape_selected: Option<usize>,
-    /// T2319/T2420 wgpu-surface heal (ui-audit-window-surface): whether
-    /// the one-shot equal-size `InnerSize` nudge (see `update`) has been
-    /// sent; `false` in `blank`.
-    surface_inner_size_sent: bool,
+    /// T2443 wgpu-surface heal schedule state (ui-audit-window-surface;
+    /// replaces T2420's one-shot `surface_inner_size_sent` bool): bits
+    /// for the scheduled `InnerSize` shots already sent (see
+    /// `surface_heal_bit`); `0` in `blank`.
+    surface_heal_mask: u8,
+    /// `update()` calls seen so far (T2443): incremented once per
+    /// frame at the top of the heal block in `update`, so the first
+    /// frame is `1`. `0` in `blank`.
+    surface_frame_count: u64,
+    /// Live inner size (points) captured when the frame-30 grow shot
+    /// was sent (T2443), for the frame-31 restore; `None` in `blank`
+    /// and once the restore has gone out.
+    surface_nudge_base: Option<egui::Vec2>,
     /// Maximized state seen on the previous frame (T2319), for
     /// detecting a maximized -> restored transition; `false` in
     /// `blank`.
@@ -3395,7 +3470,9 @@ impl NativeEditorApp {
             shape_overlay_clips: Vec::new(),
             shapes_open: false,
             shape_selected: None,
-            surface_inner_size_sent: false,
+            surface_heal_mask: 0,
+            surface_frame_count: 0,
+            surface_nudge_base: None,
             surface_was_maximized: false,
         }
     }
@@ -4714,6 +4791,47 @@ impl NativeEditorApp {
         // precedent).
         if settings::take_install_font_requested(ctx) {
             self.pick_and_install_font();
+        }
+        // T2448 (gap T2316 3.11.6): the System-tab render-cache
+        // "Browse…" button latches the same way (settings window
+        // opens no dialogs); consume it here, same frame, and run
+        // the app-side folder picker, seeded from the current
+        // `render_cache_dir` override or `last_open_dir`.
+        // Android: the settings button is disabled there, so the
+        // latch is never set and this cfg-gated consumption is
+        // unreachable (mirrors the font picker's Android stub).
+        // Unlike the install-font flow (no Settings field moves,
+        // so nothing to persist), a pick mutates `render_cache_dir`
+        // *after* `render_settings_window` computed `changed`
+        // (its clone-compare predates this mutation), so the
+        // `changed` branch below would miss it: this explicit
+        // `save()` + `apply_render_cache_settings()` is the single
+        // sync point for the picked path (T2191 panel re-seed). A
+        // cancel keeps the stored directory untouched.
+        #[cfg(not(target_os = "android"))]
+        {
+            if settings::take_pick_cache_dir_requested(ctx) {
+                let initial = self
+                    .settings
+                    .render_cache_dir
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .or_else(|| {
+                        self.settings
+                            .last_open_dir
+                            .as_deref()
+                            .map(std::path::Path::new)
+                    });
+                let picked = crate::project_io::pick_folder(
+                    "Render cache directory",
+                    initial,
+                );
+                if let Some(dir) = settings::cache_dir_from_pick(picked) {
+                    self.settings.set_render_cache_dir(Some(dir));
+                    let _ = self.settings.save();
+                    self.apply_render_cache_settings();
+                }
+            }
         }
         if changed {
             let language = self.settings.language.clone();
@@ -7343,6 +7461,236 @@ impl NativeEditorApp {
         true
     }
 
+    /// Multicam angle switch for the selected clip (T2444 minimal
+    /// slice, seam `ci-logs/multicam-seam.md` §3.2.3 + §3.3/§4
+    /// risks): the pane angle-switch backend driven by the
+    /// `PreviewTab::Multicam` header tab + angle row (T2452, seam
+    /// §3.4) — see the Multicam bridge notes on [`PreviewTab`].
+    ///
+    /// Identity: the mirror [`timeline::TimelineClip`] has no
+    /// metadata/in-point/media link, so the selected clip resolves
+    /// through [`Self::selected_model_clip_id`] (T2155) to the typed
+    /// `model::Clip`; a [`crate::multicam::PlainClip`] is built from
+    /// it (track index/lock from its track) and
+    /// [`crate::multicam::switch_clip_to_angle`] (T2418) does the
+    /// span-preserving retarget against `project.multicam_sources`
+    /// (typed field, T2428). Every refusal (not a multicam clip,
+    /// locked track, missing source/angle, out-of-footage angle)
+    /// surfaces the op's web-verbatim message in `status_line` and
+    /// changes nothing; a same-angle switch is `Ok(false)` there
+    /// and is likewise a no-change `false` here.
+    ///
+    /// On a real switch the typed clip's
+    /// `media_id`/`in_point`/`out_point`/`metadata` are written back
+    /// from the switched plain clip (start/duration are
+    /// span-preserved, so mirror timing is untouched — the T2325
+    /// direct-mirror pattern reduced to `clip_media`:
+    /// `model_media_id` + `path` follow the new angle's media item,
+    /// resolved typed-library-first (`media_path`, the loader's
+    /// resolver) then by pool id string — pool-added clips stamp
+    /// `model_media_id` as the pool id; the mirror label follows
+    /// the new media name only when the clip carried no label of
+    /// its own, mirroring the loader's label choice). The mirror
+    /// undo snapshot is re-synced (T2325 pattern) before
+    /// `mark_dirty`, which runs after the model write (T1248
+    /// §0.2); `sync_typed_from_mirror` cannot revert the switch —
+    /// it writes only start/duration/keyframes back from the
+    /// mirror. Known limit: the undo snapshot holds timeline clips
+    /// only, so mirror undo cannot revert an angle switch (the
+    /// model-side change is outside it) — recorded for the UI slice.
+    ///
+    /// Pane: the new angle's file is reloaded through
+    /// `PreviewPane::load_source_preserving_playhead` (seam §3.3
+    /// reload-on-switch + seek-after-load) with
+    /// dims/duration/fps built exactly as `preview_source_target`
+    /// builds them (`composition_dims` scaled by the header
+    /// Quality, pool-by-path probed values with typed-metadata and
+    /// clip-span fallbacks), and the loaded-quality stamp follows
+    /// it like the Source-target loads. Honest limits of this
+    /// slice: the preserved pane playhead is verbatim pane seconds
+    /// in this function — the §3.3 media-time mapping into the new
+    /// angle (`mediaTime = sharedTime - offset`) is owned by the
+    /// Multicam-tab bridge (which rewrites the pane playhead from
+    /// the canonical playhead every frame, and same-frame in the
+    /// header angle row after a click); retimed
+    /// (speed/reverse/ramp) clips keep the op's linear span math
+    /// only; and waveform peaks are not respawned for the new
+    /// angle's file, so the strip briefly shows the old angle's
+    /// peaks until the next selection load refreshes them.
+    /// Returns whether a switch landed.
+    fn switch_selected_clip_angle(&mut self, target_angle_id: &str) -> bool {
+        let Some(idx) = self.selected_clip else {
+            self.status_line = "Select a clip to switch its angle.".to_string();
+            return false;
+        };
+        let Some(clip_id) = self.selected_model_clip_id() else {
+            self.status_line = "That clip is not a multicam clip.".to_string();
+            return false;
+        };
+        // Build the plain clip + source list from owned snapshots so
+        // the pure op runs with no `self` borrow held.
+        let mut plain: Option<crate::multicam::PlainClip> = None;
+        let mut sources: Vec<crate::multicam::MulticamSource> = Vec::new();
+        if let Some(file) = self.project_file.as_ref() {
+            for (track_index, track) in file.project.timeline.tracks.iter().enumerate() {
+                if let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) {
+                    plain = Some(crate::multicam::PlainClip {
+                        id: clip.id.clone(),
+                        track_id: track.id.clone(),
+                        track_index,
+                        track_locked: track.locked,
+                        media_id: clip.media_id.clone(),
+                        start_time: clip.start_time,
+                        duration: clip.duration,
+                        in_point: clip.in_point,
+                        out_point: clip.out_point,
+                        metadata: clip.metadata.clone(),
+                    });
+                    break;
+                }
+            }
+            if plain.is_some() {
+                sources = file.project.multicam_sources.clone();
+            }
+        }
+        let Some(mut plain) = plain else {
+            self.status_line = "That clip is not a multicam clip.".to_string();
+            return false;
+        };
+        match crate::multicam::switch_clip_to_angle(&mut plain, &sources, target_angle_id) {
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+            Ok(false) => return false,
+            Ok(true) => {}
+        }
+        // Resolve the target angle's media before committing: typed
+        // library first (the loader's `media_path`), then the pool
+        // by its stringified pool id (the pool-add stamp). Without a
+        // path the pane could not show the switch, so refuse here
+        // rather than retargeting the clip onto dangling media.
+        let target_media_id = plain.media_id.clone();
+        let mut target_path: Option<PathBuf> = None;
+        let mut target_media_name: Option<String> = None;
+        let mut typed_duration_sec: Option<f64> = None;
+        let mut typed_frame_rate: Option<f64> = None;
+        if let Some(file) = self.project_file.as_ref() {
+            if let Some(item) = file
+                .project
+                .media_library
+                .items
+                .iter()
+                .find(|m| m.id == target_media_id)
+            {
+                target_path = media_path(item);
+                target_media_name = Some(item.name.clone());
+                typed_duration_sec = Some(item.metadata.duration);
+                typed_frame_rate = Some(item.metadata.frame_rate);
+            }
+        }
+        if target_path.is_none() {
+            target_path = self
+                .media_pool
+                .items()
+                .iter()
+                .find(|item| format!("{}", item.id) == target_media_id)
+                .map(|item| item.path.clone());
+        }
+        let Some(target_path) = target_path else {
+            self.status_line =
+                "The target angle's media is not available in this project.".to_string();
+            return false;
+        };
+        // Pane source construction mirrors `preview_source_target`:
+        // probed pool-by-path duration/fps win, typed metadata fills
+        // the gaps the pool cannot answer for a library-only item.
+        let pooled = self
+            .media_pool
+            .items()
+            .iter()
+            .find(|item| item.path == target_path);
+        let pool_duration_sec = pooled
+            .and_then(|item| item.duration_sec)
+            .or(typed_duration_sec);
+        let pool_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .or(typed_frame_rate);
+        let clip_duration_sec = self
+            .timeline_clips
+            .get(idx)
+            .map(|clip| clip.duration_sec as f64)
+            .unwrap_or(0.0);
+        let (composition_w, composition_h) = self.composition_dims();
+        let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
+        let source = crate::preview::PreviewSource {
+            path: target_path.clone(),
+            width,
+            height,
+            duration_sec: preview_source_duration_sec(pool_duration_sec, clip_duration_sec),
+            frame_rate: pool_frame_rate
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .unwrap_or_else(|| self.transport.frame_rate()),
+        };
+        let target_angle_name = sources
+            .iter()
+            .flat_map(|s| s.angles.iter())
+            .find(|a| a.id == target_angle_id)
+            .map(|a| a.name.clone());
+        // Commit to the typed clip (media/in/out/tag only — the op
+        // already refused locked tracks and out-of-footage spans).
+        let Some(file) = self.project_file.as_mut() else {
+            self.status_line = "That clip is not a multicam clip.".to_string();
+            return false;
+        };
+        let mut written = false;
+        let mut mirror_label: Option<String> = None;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    if matches!(clip.label.as_deref(), None | Some("")) {
+                        mirror_label = target_media_name.clone();
+                    }
+                    clip.media_id = plain.media_id.clone();
+                    clip.in_point = plain.in_point;
+                    clip.out_point = plain.out_point;
+                    clip.metadata = plain.metadata.clone();
+                    written = true;
+                    break;
+                }
+            }
+            if written {
+                break;
+            }
+        }
+        if !written {
+            return false;
+        }
+        // Mirror surgery (T2325 pattern): timing is span-preserved,
+        // so only the media link (and possibly the label) follows
+        // the new angle.
+        if let Some(meta) = self.clip_media.get_mut(idx) {
+            meta.model_media_id = Some(target_media_id);
+            meta.path = Some(target_path);
+        }
+        if let Some(label) = mirror_label {
+            if let Some(mirror) = self.timeline_clips.get_mut(idx) {
+                mirror.label = label;
+            }
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.preview.load_source_preserving_playhead(source);
+        // T2302: `source` was built at the current quality
+        // (`scaled_dims` above), so the loaded-quality stamp
+        // follows it like the Source-target loads.
+        self.preview_loaded_quality = self.preview_quality;
+        if let Some(name) = target_angle_name {
+            self.status_line = format!("Switched angle to {name}");
+        }
+        true
+    }
+
     /// AI chat panel (T757 + T1209/T1300/T1490): toggled window
     /// hosting `show_ai_chat` plus the AI settings section
     /// (`show_ai_settings`, hosted below the chat per sequence
@@ -7501,9 +7849,12 @@ impl NativeEditorApp {
     }
 
     /// Hello identity from the session's self participant (T1263 §A4).
-    /// Key stays blank in P0 wiring (no invite-key source exists in the
-    /// app): a keyed room answers forbidden/4403 and the error surfaces
-    /// honestly instead of a fake join.
+    /// Invite key (T2450, D1): the panel's typed Invite key field,
+    /// else the `?key=...` recovered from a pasted room URL, else
+    /// blank -- so a keyless room joins exactly as before and a
+    /// keyed room no longer always answers forbidden/4403.
+    /// Resolution lives in
+    /// [`crate::collab::PresenceState::effective_invite_key`].
     fn collab_identity(&self) -> crate::collab::CollabIdentity {
         let me = self
             .collab_session
@@ -7513,9 +7864,10 @@ impl NativeEditorApp {
             .unwrap_or_else(|| {
                 crate::collab::Participant::with_default_color("Unknown", true)
             });
+        let invite_key = self.collab_session.state.effective_invite_key();
         crate::collab::CollabIdentity::new(
             &self.collab_client_id,
-            "",
+            &invite_key,
             &me.name,
             &me.color,
         )
@@ -7526,9 +7878,14 @@ impl NativeEditorApp {
     /// pre-connect (dropping the old boxed transport disconnects its
     /// worker). A bare origin (no path after the authority) gets an
     /// honest full-room-URL message instead of the transport's
-    /// misleading `NotConfigured` ("cloud not configured"). Never
-    /// feeds `welcome.seq` back as `lastSeq` — the transport owns seq
-    /// handling (`hello_frame` always sends `lastSeq:null`, §A9.4).
+    /// misleading `NotConfigured` ("cloud not configured"). A
+    /// `?key=...` pasted onto the room URL is split off first
+    /// (T2450, D1): the session then stores/shows only the
+    /// key-free connect URL, and the recovered key fills the
+    /// Invite key field when blank so later connects re-derive it
+    /// (a typed key wins). Never feeds `welcome.seq` back as
+    /// `lastSeq` — the transport owns seq handling (`hello_frame`
+    /// always sends `lastSeq:null`, §A9.4).
     fn collab_connect(&mut self) {
         let Some(url) = self.collab_session.state.server_url.clone() else {
             self.collab_session.state.connected = false;
@@ -7547,6 +7904,19 @@ impl NativeEditorApp {
                     .to_string(),
             );
             return;
+        }
+        // T2450 (D1): split a pasted invite URL's `?key=...` off
+        // before connecting (see the fn docs). `parse_room_url`
+        // returns `None` only for scheme-less input, which keeps
+        // the raw URL so the transport still reports it honestly.
+        let (url, url_key) = match crate::collab::parse_room_url(&url) {
+            Some((base_without_key, key)) => (base_without_key, key),
+            None => (url, String::new()),
+        };
+        if self.collab_session.state.invite_key.trim().is_empty()
+            && !url_key.trim().is_empty()
+        {
+            self.collab_session.state.invite_key = url_key;
         }
         if self.collab_session.state.self_participant().is_none() {
             self.collab_session.state.add_participant(
@@ -11436,6 +11806,199 @@ impl NativeEditorApp {
         })
     }
 
+    /// Resolve one typed clip id to its owned multicam snapshot
+    /// (T2452): tag parsed from `metadata.multicam`, source + active
+    /// angle resolved against the typed `project.multicam_sources`
+    /// (T2428), mirror index by `clip_media.model_clip_id` search.
+    /// `None` for ordinary clips, dangling tags/sources/angles, or no
+    /// typed project. Retime is reported, not hidden: the caller
+    /// decides (bridge refuses, angle row still switches).
+    fn multicam_clip_info(&self, model_clip_id: &str) -> Option<MulticamPaneClip> {
+        let file = self.project_file.as_ref()?;
+        let mut found: Option<MulticamPaneClip> = None;
+        for track in &file.project.timeline.tracks {
+            for clip in &track.clips {
+                if clip.id != model_clip_id {
+                    continue;
+                }
+                let metadata = clip.metadata.as_ref()?;
+                let tag = crate::multicam::clip_multicam_tag(metadata)?;
+                let source = crate::multicam::get_multicam_source(
+                    &file.project.multicam_sources,
+                    &tag.source_id,
+                )?;
+                let angle = source.angles.iter().find(|a| a.id == tag.angle_id)?;
+                let retimed = clip.speed.is_some_and(|s| (s - 1.0).abs() > 1e-9)
+                    || clip.reversed == Some(true)
+                    || clip
+                        .speed_keyframes
+                        .as_ref()
+                        .is_some_and(|frames| !frames.is_empty())
+                    || clip
+                        .freeze_frames
+                        .as_ref()
+                        .is_some_and(|frames| !frames.is_empty());
+                found = Some(MulticamPaneClip {
+                    model_clip_id: clip.id.clone(),
+                    mirror_idx: self.clip_media.iter().position(|meta| {
+                        meta.model_clip_id.as_deref() == Some(clip.id.as_str())
+                    }),
+                    source: source.clone(),
+                    angle: angle.clone(),
+                    in_point: clip.in_point,
+                    start_time: clip.start_time,
+                    duration_sec: clip.duration,
+                    retimed,
+                });
+                break;
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// The multicam clip under the canonical playhead (T2452, seam
+    /// §3.4/§3.5): topmost-track-wins over the typed timeline —
+    /// tracks are scanned in order and the first clip whose span
+    /// contains the playhead wins, mirroring
+    /// `multicam::multicam_clip_at_time` track ordering. Pure lookup
+    /// over owned state; selection is irrelevant here (that is the
+    /// point of the canonical bridge).
+    fn multicam_clip_under_playhead(&self) -> Option<MulticamPaneClip> {
+        let file = self.project_file.as_ref()?;
+        let time = self.transport.playhead_sec;
+        let mut winner: Option<String> = None;
+        for track in &file.project.timeline.tracks {
+            for clip in &track.clips {
+                // Only tagged clips compete (an ordinary clip on a
+                // higher track does not hide a multicam clip below
+                // it) — `multicam_clip_at_time` semantics.
+                let is_multicam = clip
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| crate::multicam::clip_multicam_tag(m).is_some());
+                if !is_multicam {
+                    continue;
+                }
+                if time >= clip.start_time && time < clip.start_time + clip.duration {
+                    winner = Some(clip.id.clone());
+                    break;
+                }
+            }
+            if winner.is_some() {
+                break;
+            }
+        }
+        winner.and_then(|id| self.multicam_clip_info(&id))
+    }
+
+    /// The selected clip's multicam snapshot (T2452), when the
+    /// selection carries a resolvable multicam tag — the angle row's
+    /// fallback when no multicam clip is under the playhead.
+    fn multicam_selected_clip(&self) -> Option<MulticamPaneClip> {
+        let clip_id = self.selected_model_clip_id()?;
+        self.multicam_clip_info(&clip_id)
+    }
+
+    /// Whether the Multicam header tab is enabled (T2452, seam
+    /// §3.4 gate, mirroring web `MonitorTabs`): a multicam clip is
+    /// under the canonical playhead, or the project carries any
+    /// multicam sources at all.
+    fn multicam_tab_enabled(&self) -> bool {
+        if self.multicam_clip_under_playhead().is_some() {
+            return true;
+        }
+        self.project_file
+            .as_ref()
+            .is_some_and(|file| !file.project.multicam_sources.is_empty())
+    }
+
+    /// Pane target for the Multicam tab (T2452, seam §3.3 steps 3-4):
+    /// the playhead clip's active angle media resolved exactly like
+    /// `switch_selected_clip_angle` resolves a switch target (typed
+    /// library `media_path` first, then the pool by stringified pool
+    /// id; pool-by-path probed duration/fps, typed metadata, then the
+    /// angle's own duration, clip-span fallback via
+    /// `preview_source_duration_sec`), dims scaled by the header
+    /// Quality (`scaled_dims`, T2302), and the media time at the
+    /// canonical playhead (`sharedTime` via
+    /// `multicam::shared_time_at_timeline`, then
+    /// `multicam::media_time_at`). `None` when no multicam clip is
+    /// under the playhead, the clip is retimed (linear map only,
+    /// seam §3.3), or the active angle's media cannot be resolved —
+    /// the bridge then falls back to the Program copy-in.
+    fn multicam_pane_target(&self) -> Option<MulticamPaneTarget> {
+        let clip = self.multicam_clip_under_playhead()?;
+        if clip.retimed {
+            return None;
+        }
+        let file = self.project_file.as_ref()?;
+        let mut target_path: Option<PathBuf> = None;
+        let mut typed_duration_sec: Option<f64> = None;
+        let mut typed_frame_rate: Option<f64> = None;
+        if let Some(item) = file
+            .project
+            .media_library
+            .items
+            .iter()
+            .find(|m| m.id == clip.angle.media_id)
+        {
+            target_path = media_path(item);
+            typed_duration_sec = Some(item.metadata.duration);
+            typed_frame_rate = Some(item.metadata.frame_rate);
+        }
+        if target_path.is_none() {
+            target_path = self
+                .media_pool
+                .items()
+                .iter()
+                .find(|item| format!("{}", item.id) == clip.angle.media_id)
+                .map(|item| item.path.clone());
+        }
+        let target_path = target_path?;
+        let pooled = self
+            .media_pool
+            .items()
+            .iter()
+            .find(|item| item.path == target_path);
+        let pool_duration_sec = pooled
+            .and_then(|item| item.duration_sec)
+            .or(typed_duration_sec)
+            .or_else(|| {
+                (clip.angle.duration.is_finite() && clip.angle.duration > 0.0)
+                    .then_some(clip.angle.duration)
+            });
+        let pool_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .or(typed_frame_rate);
+        let (composition_w, composition_h) = self.composition_dims();
+        let (width, height) = scaled_dims(composition_w, composition_h, self.preview_quality);
+        let shared_time = crate::multicam::shared_time_at_timeline(
+            clip.in_point,
+            clip.start_time,
+            self.transport.playhead_sec,
+            clip.angle.offset,
+        );
+        let media_time_sec =
+            crate::multicam::media_time_at(shared_time, clip.angle.offset).max(0.0);
+        let clip_duration_sec = clip.duration_sec;
+        Some(MulticamPaneTarget {
+            clip,
+            source: crate::preview::PreviewSource {
+                path: target_path,
+                width,
+                height,
+                duration_sec: preview_source_duration_sec(pool_duration_sec, clip_duration_sec),
+                frame_rate: pool_frame_rate
+                    .filter(|fps| fps.is_finite() && *fps > 0.0)
+                    .unwrap_or_else(|| self.transport.frame_rate()),
+            },
+            media_time_sec,
+        })
+    }
+
     /// Render-check plan extraction (PREVIEW-AUDIO-P1 D1): flush the
     /// mirror into the typed model FIRST (timeline drags live in the
     /// mirror until then — the `start_export` precedent), build an
@@ -14660,8 +15223,10 @@ impl NativeEditorApp {
     fn central_preview_ui(&mut self, ctx: &egui::Context) {
         let source_target = self.preview_source_target();
         let source_enabled = source_target.is_some();
+        let multicam_enabled = self.multicam_tab_enabled();
         let tab_before = self.preview_tab;
-        self.preview_tab = preview_tab_after(self.preview_tab, None, source_enabled);
+        self.preview_tab =
+            preview_tab_after(self.preview_tab, None, source_enabled, multicam_enabled);
         // T2397: leaving Source via the forced fallback (selection
         // lost) gates the sink off now; the next `sync_preview_audio`
         // re-slaves it to the canonical transport, where the D4
@@ -14673,6 +15238,19 @@ impl NativeEditorApp {
             self.audio_preview.pause();
         }
         let mirrored_playhead = self.transport.playhead_sec;
+        // T2452 Multicam bridge (seam §3.3/§3.5): canonical-bridged like
+        // Program, but the pane clock is the active angle's media time,
+        // not the canonical playhead — reload-on-switch plus a per-frame
+        // media-time write (the seek-after-load lands in this same
+        // pre-paint block, the T2302 quality-restore precedent). No
+        // target (no multicam clip under the playhead, retimed clip, or
+        // unresolvable angle media) falls through to the Program
+        // copy-in below.
+        let multicam_target = if self.preview_tab == PreviewTab::Multicam {
+            self.multicam_pane_target()
+        } else {
+            None
+        };
         if self.preview_tab == PreviewTab::Source {
             self.transport.pause();
             self.preview.set_external_playing(false);
@@ -14686,6 +15264,19 @@ impl NativeEditorApp {
                     self.preview_loaded_quality = self.preview_quality;
                 }
             }
+        } else if let Some(target) = multicam_target {
+            if preview_source_stale(self.preview.source(), &target.source) {
+                self.preview.load_source(target.source.clone());
+                // T2302: `target.source` was built at the current
+                // quality (`scaled_dims` in `multicam_pane_target`).
+                self.preview_loaded_quality = self.preview_quality;
+            }
+            self.preview.transport.playhead_sec = target.media_time_sec;
+            self.preview.transport.duration_sec = target.source.duration_sec;
+            self.preview.transport.frame_rate = target.source.frame_rate;
+            self.preview.transport.playing = false;
+            self.preview
+                .set_external_playing(self.pump_mirror_playing());
         } else {
             self.preview.transport.playhead_sec = self.transport.playhead_sec;
             self.preview.transport.duration_sec = self.transport.duration_sec;
@@ -14702,8 +15293,10 @@ impl NativeEditorApp {
             // before the picture allocation below so `preview_h`
             // accounts for the row. Source is enabled iff a visual
             // timeline clip with a media path is selected
-            // (`preview_source_target`); there is no Multicam tab (no
-            // native multicam backend).
+            // (`preview_source_target`); Multicam (T2452) is enabled
+            // iff a multicam clip is under the canonical playhead or
+            // the project has multicam sources (`multicam_tab_enabled`,
+            // seam §3.4), with its angle row below the header row.
             // T2302 adds the Quality dropdown after Guides: unlike
             // zoom it needs no `preview.rs` seam, because the pane's
             // grab/pump size is exactly the loaded `PreviewSource`
@@ -14733,6 +15326,18 @@ impl NativeEditorApp {
                 } else {
                     ui.add_enabled(false, egui::Button::new("Source"))
                         .on_hover_text("Select a video or image clip to view its source");
+                }
+                if multicam_enabled {
+                    if ui
+                        .selectable_label(self.preview_tab == PreviewTab::Multicam, "Multicam")
+                        .clicked()
+                    {
+                        clicked_tab = Some(PreviewTab::Multicam);
+                    }
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Multicam")).on_hover_text(
+                        "No multicam clip under the playhead and no multicam sources",
+                    );
                 }
                 ui.checkbox(&mut self.preview_guides, "Guides");
                 ui.label("Quality");
@@ -14784,7 +15389,8 @@ impl NativeEditorApp {
                     self.preview.set_zoom_percent(value);
                 }
             });
-            let new_tab = preview_tab_after(self.preview_tab, clicked_tab, source_enabled);
+            let new_tab =
+                preview_tab_after(self.preview_tab, clicked_tab, source_enabled, multicam_enabled);
             if new_tab != self.preview_tab {
                 let tab_before = self.preview_tab;
                 self.preview_tab = new_tab;
@@ -14811,6 +15417,20 @@ impl NativeEditorApp {
                         self.preview_loaded_quality = self.preview_quality;
                     }
                 }
+                // T2452: entering Multicam loads the playhead clip's
+                // active angle now (like Source above) and writes its
+                // media time, so this same frame paints the angle —
+                // not the Program copy-in the top bridge ran under the
+                // old tab. Canonical transport keeps running (no pause).
+                if new_tab == PreviewTab::Multicam {
+                    if let Some(target) = self.multicam_pane_target() {
+                        self.preview.load_source(target.source.clone());
+                        self.preview.transport.playhead_sec = target.media_time_sec;
+                        self.preview.transport.duration_sec = target.source.duration_sec;
+                        self.preview.transport.frame_rate = target.source.frame_rate;
+                        self.preview_loaded_quality = self.preview_quality;
+                    }
+                }
             }
             // T2302 quality-change reload, same frame, before the
             // pane paints below. Program goes through the loader —
@@ -14825,7 +15445,20 @@ impl NativeEditorApp {
             // No selected visual clip: nothing to reload — the next
             // loader call stamps the new quality when one loads.
             if self.preview_quality != quality_before {
-                if self.preview_tab == PreviewTab::Source {
+                if self.preview_tab == PreviewTab::Multicam {
+                    // T2452: reload the active angle at the new size —
+                    // `multicam_pane_target` reads the *current*
+                    // quality, and the media-time write keeps this
+                    // frame on the preserved frame (the next frame's
+                    // stale check then sees matching scaled dims).
+                    if let Some(target) = self.multicam_pane_target() {
+                        self.preview.load_source(target.source.clone());
+                        self.preview.transport.playhead_sec = target.media_time_sec;
+                        self.preview.transport.duration_sec = target.source.duration_sec;
+                        self.preview.transport.frame_rate = target.source.frame_rate;
+                        self.preview_loaded_quality = self.preview_quality;
+                    }
+                } else if self.preview_tab == PreviewTab::Source {
                     if let Some(want) = self.preview_source_target() {
                         self.preview.load_source(want);
                         self.preview_loaded_quality = self.preview_quality;
@@ -14839,6 +15472,58 @@ impl NativeEditorApp {
                     // grabs the timeline frame, not t=0 (the next
                     // frame's bridge copy would correct it anyway).
                     self.preview.transport.playhead_sec = mirrored_playhead;
+                }
+            }
+            // T2452 Multicam angle row (seam §3.4): second header row,
+            // Multicam tab only, one selectable per angle of the clip
+            // under the canonical playhead (falling back to the
+            // selected multicam clip when the playhead is elsewhere).
+            // A click switches that clip via
+            // `switch_selected_clip_angle` — the playhead clip is made
+            // the selection first (documented slice limit: selection
+            // follows the switch), then the pane seek is corrected to
+            // the new angle's media time in this same frame, before
+            // `preview.ui` paints (seam §4 risk 2; the preserving
+            // loader inside the switch keeps the verbatim pane
+            // playhead until this write). Number keys 1-9 are deferred.
+            if self.preview_tab == PreviewTab::Multicam {
+                let row_clip = self
+                    .multicam_clip_under_playhead()
+                    .or_else(|| self.multicam_selected_clip());
+                let mut clicked_angle: Option<String> = None;
+                ui.horizontal(|ui| match &row_clip {
+                    Some(clip) => {
+                        ui.label(format!("{}:", clip.source.name));
+                        for (index, angle) in clip.source.angles.iter().enumerate() {
+                            let text = egui::RichText::new(format!(
+                                "{} {}",
+                                index + 1,
+                                angle.name
+                            ))
+                            .color(multicam_angle_color(&angle.color));
+                            if ui
+                                .selectable_label(angle.id == clip.angle.id, text)
+                                .clicked()
+                            {
+                                clicked_angle = Some(angle.id.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        ui.label("No multicam clip under the playhead");
+                    }
+                });
+                if let Some(angle_id) = clicked_angle {
+                    if let Some(idx) = row_clip.as_ref().and_then(|clip| clip.mirror_idx) {
+                        self.selected_clip = Some(idx);
+                    }
+                    if self.switch_selected_clip_angle(&angle_id) {
+                        if let Some(target) = self.multicam_pane_target() {
+                            self.preview.transport.playhead_sec = target.media_time_sec;
+                            self.preview.transport.duration_sec = target.source.duration_sec;
+                            self.preview.transport.frame_rate = target.source.frame_rate;
+                        }
+                    }
                 }
             }
             let avail = ui.available_size();
@@ -15164,21 +15849,101 @@ impl NativeEditorApp {
     }
 }
 
-/// Whether a wgpu-surface heal size nudge is owed this frame
-/// (T2319/T2420, `ci-logs/ui-audit-window-surface.md` §4 option A):
-/// on the first frame (`first_frame_done == false`, i.e.
-/// `surface_inner_size_sent` not yet set) or on a maximized ->
-/// restored transition (`was_max && !now_max`). Entering maximized,
-/// staying maximized, and steady windowed frames owe nothing — the
-/// heal covers only the startup/restore sequences where the final
-/// size lands without a processed `Resized` (audit §2.2).
+/// Bits of `surface_heal_mask` (T2443): one per scheduled heal shot
+/// already sent. A shot's bit is set only when its `InnerSize` command
+/// actually goes out, so a deferred shot stays owed.
+const SURFACE_HEAL_BIT_EQUAL_FRAME_1: u8 = 1 << 0;
+const SURFACE_HEAL_BIT_EQUAL_FRAME_5: u8 = 1 << 1;
+const SURFACE_HEAL_BIT_GROW_FRAME_30: u8 = 1 << 2;
+const SURFACE_HEAL_BIT_RESTORE_FRAME_31: u8 = 1 << 3;
+
+/// One scheduled wgpu-surface heal shot (T2443; see `surface_heal_due`
+/// for the schedule and the equal-size vs +1 pt tradeoff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceHealShot {
+    EqualFrame1,
+    EqualFrame5,
+    GrowOnePt,
+    Restore,
+}
+
+/// The `surface_heal_mask` bit a sent [`SurfaceHealShot`] consumes
+/// (T2443). Pure; no I/O.
+fn surface_heal_bit(shot: SurfaceHealShot) -> u8 {
+    match shot {
+        SurfaceHealShot::EqualFrame1 => SURFACE_HEAL_BIT_EQUAL_FRAME_1,
+        SurfaceHealShot::EqualFrame5 => SURFACE_HEAL_BIT_EQUAL_FRAME_5,
+        SurfaceHealShot::GrowOnePt => SURFACE_HEAL_BIT_GROW_FRAME_30,
+        SurfaceHealShot::Restore => SURFACE_HEAL_BIT_RESTORE_FRAME_31,
+    }
+}
+
+/// Whether a scheduled wgpu-surface heal shot is owed this frame
+/// (T2443, `ci-logs/ui-audit-window-surface.md` §4 option A; extends
+/// T2319/T2420): equal-size `InnerSize` at frames 1 and 5, then a
+/// real +1 pt height grow at frame 30 with its restore at frame 31
+/// (`frame` is the 1-based `update()` count). A shot is owed at the
+/// first frame >= its scheduled frame whose bit is unset, so shots
+/// deferred while maximized/minimized catch up one per frame;
+/// priority is Restore > Grow > EqualFrame5 > EqualFrame1.
+///
+/// Why plus-one at frame 30 (live evidence @75e72e4e: contents present
+/// via the T2435 recreate handler, but windowed launches still show a
+/// ~200 px white strip at the bottom of a 1127 px window while
+/// maximized fills fully): the vendored heal path fired by
+/// `ViewportCommand::InnerSize` is unconditional — egui-winit 0.29.1
+/// `lib.rs:1345` -> winit 0.30.13 `request_inner_size`
+/// (`windows/window.rs:236`, `set_size` called even for an equal size)
+/// -> `SetWindowPos` (`window_state.rs:465`,
+/// `SWP_ASYNCWINDOWPOS|SWP_NOZORDER|SWP_NOREPOSITION|SWP_NOMOVE|SWP_NOACTIVATE`,
+/// no `SWP_NOSIZE`) -> Windows `WM_SIZE` -> winit `Resized` forwarded
+/// unconditionally (`event_loop.rs:1397`, no dedupe) -> eframe
+/// `on_window_resized` (`wgpu_integration.rs:769`) -> egui-wgpu
+/// `configure_surface` (`winit.rs:342`) — EXCEPT at the OS itself:
+/// Windows sends `WM_SIZE` when the size changes, and an identical
+/// rect may be coalesced into a no-op. The frame-1 equal-size shot
+/// (T2420) did not heal windowed launches, consistent with that
+/// coalescing; maximized launches fill because show-maximized
+/// generates a real size change. Timing (vendored): the surface is
+/// created at the window's creation-time `inner_size()` in `resumed`
+/// (`painter.set_window`, `wgpu_integration.rs:202`; per-frame calls
+/// are no-ops, `egui-wgpu winit.rs:215`) — on a window created hidden
+/// (`with_visible(false)`, :900) and only shown after the first paint
+/// (`post_rendering`, `epi_integration.rs:308`) — so the final OS
+/// client size can land without a painter-processed `Resized` (and
+/// egui-wgpu drops resizes for unknown surfaces, `winit.rs:410`),
+/// while the per-frame size recheck that would catch it is
+/// Linux-only (`wgpu_integration.rs:1074`). A +1 pt grow is a real
+/// change, so `WM_SIZE` is guaranteed; delaying it to frame 30 (long
+/// after the first presents that T2319's frame-1/2 back-to-back
+/// resizes poisoned on this machine's DX12/WARP) plus the T2435
+/// bounded recreate handler as backstop makes the risk bounded.
+/// Tradeoff: the window may sit 1 pt taller for one frame at frame
+/// 30 (invisible in practice); only the height axis is nudged, and
+/// the frame-31 restore never yanks a user resize (see
+/// `surface_restore_target`).
 ///
 /// Pure decision only: `update` additionally defers the actual send
-/// while maximized or when the live inner size is unknown/degenerate
-/// (neither consumes `surface_inner_size_sent`, so the nudge stays
-/// owed until it really goes out). Pure; no I/O.
-fn surface_resize_needed(first_frame_done: bool, was_max: bool, now_max: bool) -> bool {
-    !first_frame_done || (was_max && !now_max)
+/// while maximized or when the live inner size is
+/// unknown/degenerate (neither consumes a bit, so the shot stays owed
+/// and catches up per the `>=` rule above), and a maximized ->
+/// restored transition sends its own equal-size shot without
+/// consuming any scheduled bit. Pure; no I/O.
+fn surface_heal_due(frame: u64, sent_mask: u8) -> Option<SurfaceHealShot> {
+    if frame >= 31
+        && sent_mask & SURFACE_HEAL_BIT_GROW_FRAME_30 != 0
+        && sent_mask & SURFACE_HEAL_BIT_RESTORE_FRAME_31 == 0
+    {
+        Some(SurfaceHealShot::Restore)
+    } else if frame >= 30 && sent_mask & SURFACE_HEAL_BIT_GROW_FRAME_30 == 0 {
+        Some(SurfaceHealShot::GrowOnePt)
+    } else if frame >= 5 && sent_mask & SURFACE_HEAL_BIT_EQUAL_FRAME_5 == 0 {
+        Some(SurfaceHealShot::EqualFrame5)
+    } else if frame >= 1 && sent_mask & SURFACE_HEAL_BIT_EQUAL_FRAME_1 == 0 {
+        Some(SurfaceHealShot::EqualFrame1)
+    } else {
+        None
+    }
 }
 
 /// Whether the docked inspector was just (re)opened this frame
@@ -15194,8 +15959,9 @@ fn inspector_just_opened(prev_open: bool, now_open: bool) -> bool {
     !prev_open && now_open
 }
 
-/// Target size of the wgpu-surface heal nudge (points): the CURRENT
-/// inner size unchanged (T2420; replaces T2319's +1 pt grow/restore).
+/// Target size of the equal-size wgpu-surface heal shots (points):
+/// the CURRENT inner size unchanged (T2420; the frame-1/5 shots and
+/// the maximized -> restored shot of T2443).
 ///
 /// Vendored path for `ViewportCommand::InnerSize`:
 /// `egui_winit::process_viewport_commands` (`egui-winit-0.29.1
@@ -15221,9 +15987,44 @@ fn inspector_just_opened(prev_open: bool, now_open: bool) -> bool {
 /// under the default `SkipFrame` surface-error handler, which never
 /// recreates the surface. Equal-size instead degrades to the
 /// pre-T2319 baseline (white strips only) if Windows coalesces the
-/// `WM_SIZE`, rather than poisoning the swapchain. Pure; no I/O.
+/// `WM_SIZE`, rather than poisoning the swapchain. T2443 keeps these
+/// equal-size shots at frames 1/5 (cheap; they heal whenever the OS
+/// does emit `WM_SIZE` for an identical rect) but adds the delayed
+/// frame-30 +1 pt grow of [`surface_grow_target`] as the guaranteed
+/// `WM_SIZE` — delayed past T2319's frame-1/2 poison window and
+/// backstopped by the T2435 recreate handler (budget
+/// [`MAX_SURFACE_RECREATIONS`]). Pure; no I/O.
 fn surface_nudge_target(current: egui::Vec2) -> egui::Vec2 {
     current
+}
+
+/// Target size of the delayed frame-30 wgpu-surface grow shot
+/// (points, T2443): the CURRENT inner size with the height grown by
+/// 1 pt (width unchanged — the observed short axis is the bottom
+/// strip, and the resulting `Resized` carries the full size, so a
+/// short width would heal too). A real size change, so Windows
+/// generates `WM_SIZE` (see `surface_heal_due`). Pure; no I/O.
+fn surface_grow_target(current: egui::Vec2) -> egui::Vec2 {
+    egui::Vec2::new(current.x, current.y + 1.0)
+}
+
+/// Target size of the frame-31 heal restore shot (points, T2443):
+/// `base` (the live size captured at grow time) when `current` is
+/// still ≈ `base` + 1 pt of height (within 1 pt per axis — the
+/// physical/logical round-trip can wobble sub-pt, and a <=1 pt drift
+/// restore is harmless either way), else `current` unchanged. The
+/// fallback sends a harmless equal-size request instead of yanking
+/// the window back to `base` if the user resized between the grow
+/// and restore frames (or the grow never applied, in which case
+/// `current` ≈ `base` and the same size goes out either way). Pure;
+/// no I/O.
+fn surface_restore_target(base: egui::Vec2, current: egui::Vec2) -> egui::Vec2 {
+    let expected = surface_grow_target(base);
+    if (current.x - expected.x).abs() <= 1.0 && (current.y - expected.y).abs() <= 1.0 {
+        base
+    } else {
+        current
+    }
 }
 
 /// Whether a live inner size (points) can be nudged (T2319): finite
@@ -15237,23 +16038,28 @@ fn surface_size_usable(size: egui::Vec2) -> bool {
 
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // T2319/T2420: wgpu-surface heal (ui-audit-window-surface
+        // T2319/T2420/T2443: wgpu-surface heal (ui-audit-window-surface
         // §2.2/§4A): eframe 0.29 configures the swapchain at creation
         // and only reconfigures on `WindowEvent::Resized` (the
         // per-frame size recheck is Linux-only); a startup/restore
         // size that lands without a processed `Resized` (hidden
         // window + monitor clamp) leaves the surface permanently
-        // short (white strips). Force the event path via a one-shot
-        // equal-size `InnerSize` nudge (see `surface_nudge_target`):
-        // once on the first frame and once on a maximized -> restored
-        // transition. Viewport info is refreshed live from the OS
-        // window each frame (`egui_winit::update_viewport_info` reads
-        // `inner_size()` / `is_maximized()`), so `inner_rect` /
-        // `maximized` here are the window's actual current state. The
-        // send is deferred (without consuming the one-shot) while
-        // maximized — a size request must not fight the maximized
-        // state — or with no usable live size.
+        // short (white strips). Force the event path via scheduled
+        // `InnerSize` shots (`surface_heal_due`): equal-size at
+        // frames 1/5, a delayed +1 pt grow/restore at frames 30/31
+        // (a real size change, so Windows emits `WM_SIZE` even when
+        // it coalesces identical rects), plus an equal-size shot on
+        // a maximized -> restored transition. Viewport info is
+        // refreshed live from the OS window each frame
+        // (`egui_winit::update_viewport_info` reads `inner_size()` /
+        // `is_maximized()`), so `inner_rect` / `maximized` here are
+        // the window's actual current state. Sends are deferred
+        // (without consuming a shot bit) while maximized — a size
+        // request must not fight the maximized state — or with no
+        // usable live size; the transition shot likewise consumes
+        // no scheduled bit.
         {
+            self.surface_frame_count = self.surface_frame_count.saturating_add(1);
             let (now_maximized, current_size) = ctx.input(|i| {
                 let viewport = i.viewport();
                 (
@@ -15261,18 +16067,38 @@ impl eframe::App for NativeEditorApp {
                     viewport.inner_rect.map(|r| r.size()),
                 )
             });
-            if !now_maximized
-                && surface_resize_needed(
-                    self.surface_inner_size_sent,
-                    self.surface_was_maximized,
-                    now_maximized,
-                )
-            {
+            if !now_maximized {
                 if let Some(size) = current_size.filter(|s| surface_size_usable(*s)) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                        surface_nudge_target(size),
-                    ));
-                    self.surface_inner_size_sent = true;
+                    // Inside the `!now_maximized` guard,
+                    // `surface_was_maximized` is exactly the
+                    // maximized -> restored transition (T2319).
+                    if self.surface_was_maximized {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                            surface_nudge_target(size),
+                        ));
+                    } else if let Some(shot) =
+                        surface_heal_due(self.surface_frame_count, self.surface_heal_mask)
+                    {
+                        let target = match shot {
+                            SurfaceHealShot::EqualFrame1 | SurfaceHealShot::EqualFrame5 => {
+                                surface_nudge_target(size)
+                            }
+                            SurfaceHealShot::GrowOnePt => {
+                                self.surface_nudge_base = Some(size);
+                                surface_grow_target(size)
+                            }
+                            SurfaceHealShot::Restore => {
+                                let target = self
+                                    .surface_nudge_base
+                                    .map(|base| surface_restore_target(base, size))
+                                    .unwrap_or(size);
+                                self.surface_nudge_base = None;
+                                target
+                            }
+                        };
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                        self.surface_heal_mask |= surface_heal_bit(shot);
+                    }
                 }
             }
             self.surface_was_maximized = now_maximized;
@@ -22151,39 +22977,76 @@ mod tests {
         assert!(!app.preview_guides);
         // No click keeps the current tab.
         assert_eq!(
-            preview_tab_after(PreviewTab::Program, None, true),
+            preview_tab_after(PreviewTab::Program, None, true, false),
             PreviewTab::Program
         );
         assert_eq!(
-            preview_tab_after(PreviewTab::Program, None, false),
+            preview_tab_after(PreviewTab::Program, None, false, false),
             PreviewTab::Program
         );
         // Enabled Source click switches; Program click switches back.
         assert_eq!(
-            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), true),
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), true, false),
             PreviewTab::Source
         );
         assert_eq!(
-            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Program), true),
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Program), true, false),
             PreviewTab::Program
         );
         assert_eq!(
-            preview_tab_after(PreviewTab::Source, None, true),
+            preview_tab_after(PreviewTab::Source, None, true, false),
             PreviewTab::Source
         );
         // Disabled Source can never be entered or retained.
         assert_eq!(
-            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), false),
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Source), false, false),
             PreviewTab::Program
         );
         assert_eq!(
-            preview_tab_after(PreviewTab::Source, None, false),
+            preview_tab_after(PreviewTab::Source, None, false, false),
             PreviewTab::Program
         );
         assert_eq!(
-            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Source), false),
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Source), false, false),
             PreviewTab::Program
         );
+        // T2452 Multicam gate mirrors Source: enabled click/retention
+        // wins from any tab; disabled can never be entered or retained
+        // (falls back to Program, not to a stale Source).
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Multicam), false, true),
+            PreviewTab::Multicam
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Multicam), true, true),
+            PreviewTab::Multicam
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Multicam, None, false, true),
+            PreviewTab::Multicam
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Multicam, Some(PreviewTab::Program), false, true),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Program, Some(PreviewTab::Multicam), true, false),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Multicam, None, true, false),
+            PreviewTab::Program
+        );
+        assert_eq!(
+            preview_tab_after(PreviewTab::Source, Some(PreviewTab::Multicam), true, false),
+            PreviewTab::Program
+        );
+        // Angle colour parse (T2452): "#rrggbb" wins, junk is grey.
+        assert_eq!(
+            multicam_angle_color("#ef4444"),
+            egui::Color32::from_rgb(0xef, 0x44, 0x44)
+        );
+        assert_eq!(multicam_angle_color("nope"), egui::Color32::from_gray(170));
     }
 
     #[test]
@@ -22370,6 +23233,275 @@ mod tests {
             .expect("selected visual clip yields a Source target");
         assert_eq!(target.path, PathBuf::from("clip.mov"));
         assert_eq!((target.width, target.height), (480, 270));
+    }
+
+    /// T2444 multicam fixture: one typed clip (`clip-mc1`, timeline
+    /// 2..6, cam1 span in 1.5..5.5) tagged angle `a1` of a two-angle
+    /// source (`a2` offset 0.5 s), both angles' media in the typed
+    /// library. Mirror rows are hand-seeded like the T2302 loader
+    /// test (no `rebuild_from_project`, keeping waveform/probe
+    /// spawns out of the test).
+    fn app_with_multicam_clip() -> NativeEditorApp {
+        fn multicam_media_item(id: &str, name: &str, path: &str) -> model::MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "type": "video",
+                "metadata": { "duration": 20.0, "frameRate": 30.0 },
+                "nativeSource": {
+                    "path": path, "codec": "", "width": 1920, "height": 1080,
+                    "frameRate": 30.0, "rotation": null
+                }
+            }))
+            .expect("typed media item fixture")
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        file.project.media_library.items.push(multicam_media_item(
+            "media-cam1",
+            "Cam 1",
+            "cam1.mov",
+        ));
+        file.project.media_library.items.push(multicam_media_item(
+            "media-cam2",
+            "Cam 2",
+            "cam2.mov",
+        ));
+        let mut clip = model_clip_for_pool(
+            "clip-mc1".to_string(),
+            "media-cam1".to_string(),
+            track_id,
+            "Cam 1".to_string(),
+            2.0,
+            4.0,
+        );
+        clip.in_point = 1.5;
+        clip.out_point = 5.5;
+        clip.metadata = Some(serde_json::json!({
+            "multicam": { "sourceId": "mcsrc_1", "angleId": "a1" }
+        }));
+        file.project.timeline.tracks[0].clips.push(clip);
+        file.project.multicam_sources = vec![crate::multicam::MulticamSource {
+            id: "mcsrc_1".to_string(),
+            name: "Take 1".to_string(),
+            angles: vec![
+                crate::multicam::MulticamAngle {
+                    id: "a1".to_string(),
+                    name: "Cam 1".to_string(),
+                    media_id: "media-cam1".to_string(),
+                    offset: 0.0,
+                    duration: 20.0,
+                    color: "#ef4444".to_string(),
+                    extra: BTreeMap::new(),
+                },
+                crate::multicam::MulticamAngle {
+                    id: "a2".to_string(),
+                    name: "Cam 2".to_string(),
+                    media_id: "media-cam2".to_string(),
+                    offset: 0.5,
+                    duration: 20.0,
+                    color: "#f97316".to_string(),
+                    extra: BTreeMap::new(),
+                },
+            ],
+            sync_method: "audio".to_string(),
+            confidence: None,
+            audio: crate::multicam::MulticamAudioMode::Follow,
+            created_at: 1,
+            extra: BTreeMap::new(),
+        }];
+        app.project_file = Some(file);
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            2.0,
+            4.0,
+            "Cam 1",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("clip-mc1".to_string()),
+            model_media_id: Some("media-cam1".to_string()),
+            path: Some(PathBuf::from("cam1.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        app
+    }
+
+    #[test]
+    fn switch_selected_clip_angle_retargets_model_mirror_and_pane() {
+        // T2444: switching the selected multicam clip to `a2`
+        // retargets the typed clip per the op math (in 1.5 -> 1.0,
+        // span preserved), follows the new angle's media in the
+        // mirror link, and reloads the pane on the new angle's file
+        // at the preserved playhead/playing state.
+        let mut app = app_with_multicam_clip();
+        app.preview.load_source(crate::preview::PreviewSource {
+            path: PathBuf::from("cam1.mov"),
+            width: 1920,
+            height: 1080,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        app.preview.transport.seek(3.25);
+        app.preview.transport.play();
+
+        assert!(app.switch_selected_clip_angle("a2"));
+
+        let clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0];
+        assert_eq!(clip.media_id, "media-cam2");
+        // Shared 1.5 -> cam2 media time 1.5 - 0.5 = 1.0; span kept.
+        assert!((clip.in_point - 1.0).abs() < 1e-9);
+        assert!((clip.out_point - 5.0).abs() < 1e-9);
+        assert_eq!(clip.start_time, 2.0);
+        assert_eq!(clip.duration, 4.0);
+        let tag = crate::multicam::clip_multicam_tag(
+            clip.metadata.as_ref().expect("tag retained"),
+        )
+        .expect("multicam tag");
+        assert_eq!(tag.source_id, "mcsrc_1");
+        assert_eq!(tag.angle_id, "a2");
+
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam2")
+        );
+        assert_eq!(app.clip_media[0].path, Some(PathBuf::from("cam2.mov")));
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam2.mov"))
+        );
+        assert_eq!(app.preview.transport.playhead_sec, 3.25);
+        assert!(app.preview.transport.playing);
+        assert!(app.dirty, "a landed switch is an edit");
+        assert_eq!(app.status_line, "Switched angle to Cam 2");
+    }
+
+    #[test]
+    fn switch_selected_clip_angle_refusals_are_honest_and_atomic() {
+        // T2444: locked track / unknown angle / same angle refuse
+        // with the op's verbatim message (same-angle silently) and
+        // leave model, mirror link, pane and dirty untouched.
+        let mut app = app_with_multicam_clip();
+        app.preview.load_source(crate::preview::PreviewSource {
+            path: PathBuf::from("cam1.mov"),
+            width: 1920,
+            height: 1080,
+            duration_sec: 20.0,
+            frame_rate: 30.0,
+        });
+        app.preview.transport.seek(3.25);
+        app.preview.transport.play();
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = true;
+        assert!(!app.switch_selected_clip_angle("a2"));
+        assert_eq!(
+            app.status_line,
+            "Unlock the track before switching its angle."
+        );
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .locked = false;
+        assert!(!app.switch_selected_clip_angle("nope"));
+        assert_eq!(
+            app.status_line,
+            "That angle is not part of the clip's multicam source."
+        );
+
+        assert!(!app.switch_selected_clip_angle("a1"), "same-angle no-op");
+
+        let clip = &app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[0];
+        assert_eq!(clip.media_id, "media-cam1");
+        assert_eq!(clip.in_point, 1.5);
+        assert_eq!(clip.out_point, 5.5);
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam1")
+        );
+        assert_eq!(
+            app.preview.source().map(|s| s.path.clone()),
+            Some(PathBuf::from("cam1.mov"))
+        );
+        assert_eq!(app.preview.transport.playhead_sec, 3.25);
+        assert!(app.preview.transport.playing);
+        assert!(!app.dirty, "refusals never dirty");
+    }
+
+    #[test]
+    fn multicam_pane_target_follows_playhead_clip_at_media_time() {
+        // T2452 (seam §3.3/§3.5): the Multicam bridge target follows
+        // the clip under the *canonical* playhead — not the
+        // selection — at that clip's active-angle media time
+        // (`in + (t - start)`; the angle offset cancels through
+        // shared time). Outside the clip span there is no target,
+        // but the tab stays enabled while sources exist (seam §3.4).
+        let mut app = app_with_multicam_clip();
+        app.transport.playhead_sec = 3.5;
+        app.selected_clip = None;
+
+        let target = app
+            .multicam_pane_target()
+            .expect("playhead inside the multicam clip");
+        assert_eq!(target.clip.model_clip_id, "clip-mc1");
+        assert_eq!(target.clip.mirror_idx, Some(0));
+        assert_eq!(target.clip.angle.id, "a1");
+        assert_eq!(target.source.path, PathBuf::from("cam1.mov"));
+        assert!((target.media_time_sec - 3.0).abs() < 1e-9);
+        assert_eq!(target.source.duration_sec, 20.0);
+        assert!(app.multicam_tab_enabled());
+
+        // Playhead before the clip: no target, tab still enabled via
+        // the non-empty typed sources (seam §3.4 gate).
+        app.transport.playhead_sec = 0.5;
+        assert!(app.multicam_clip_under_playhead().is_none());
+        assert!(app.multicam_pane_target().is_none());
+        assert!(app.multicam_tab_enabled());
+
+        // After a real switch, the target follows the new angle:
+        // cam2 in-point moved 1.5 -> 1.0, so at canonical 3.5 the
+        // media time is 2.5 on cam2's file.
+        app.selected_clip = Some(0);
+        app.transport.playhead_sec = 3.5;
+        assert!(app.switch_selected_clip_angle("a2"));
+        let target = app
+            .multicam_pane_target()
+            .expect("playhead still inside the switched clip");
+        assert_eq!(target.clip.angle.id, "a2");
+        assert_eq!(target.source.path, PathBuf::from("cam2.mov"));
+        assert!((target.media_time_sec - 2.5).abs() < 1e-9);
+
+        // Blank app: no sources, no playhead clip, tab disabled.
+        let blank = NativeEditorApp::blank(settings::Settings::default());
+        assert!(blank.multicam_clip_under_playhead().is_none());
+        assert!(!blank.multicam_tab_enabled());
     }
 
     #[test]
@@ -23636,6 +24768,28 @@ mod tests {
         );
         assert_eq!(
             audio_source_action(PreviewTab::Source, PreviewTab::Source),
+            AudioSourceAction::Keep
+        );
+        // T2452: Multicam is canonical-bridged like Program, so its
+        // crossings keep the programme sink; only Source crossings act.
+        assert_eq!(
+            audio_source_action(PreviewTab::Program, PreviewTab::Multicam),
+            AudioSourceAction::Keep
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Multicam, PreviewTab::Program),
+            AudioSourceAction::Keep
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Source, PreviewTab::Multicam),
+            AudioSourceAction::RestoreProgramme
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Multicam, PreviewTab::Source),
+            AudioSourceAction::LoadSourceAtPanePlayhead
+        );
+        assert_eq!(
+            audio_source_action(PreviewTab::Multicam, PreviewTab::Multicam),
             AudioSourceAction::Keep
         );
         // Blank seed: no Source load is awaiting a `Loaded`.
@@ -25131,6 +26285,22 @@ mod tests {
     }
 
     #[test]
+    fn collab_identity_uses_entered_invite_key_or_blank() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Keyless by default: the previous hello behaviour.
+        assert_eq!(app.collab_identity().key, "");
+        // The panel's typed Invite key field reaches the hello identity.
+        app.collab_session.state.invite_key = "enteredkey".to_string();
+        assert_eq!(app.collab_identity().key, "enteredkey");
+        // A `?key=...` on the pasted room URL supplies it when blank.
+        app.collab_session.state.invite_key.clear();
+        app.collab_session.state.set_server_url(Some(
+            "ws://h.test/v1/collab/rooms/r/ws?key=urlkey",
+        ));
+        assert_eq!(app.collab_identity().key, "urlkey");
+    }
+
+    #[test]
     fn collab_disconnect_transition_drops_remotes_keeps_self_and_url() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         app.collab_session =
@@ -26346,33 +27516,96 @@ mod tests {
     }
 
     #[test]
-    fn surface_resize_needed_table() {
-        // (first_frame_done, was_maximized, now_maximized, expected)
+    fn surface_heal_due_table() {
+        // T2443: (frame, sent_mask, expected) — equal-size at 1/5, the
+        // delayed +1 pt grow at 30 and its restore at 31; a shot is
+        // owed at the first frame >= its schedule with its bit unset
+        // (`update` defers sends while maximized/minimized without
+        // consuming bits), priority Restore > Grow > Equal5 > Equal1.
+        use SurfaceHealShot as S;
+        let e1 = SURFACE_HEAL_BIT_EQUAL_FRAME_1;
+        let e5 = SURFACE_HEAL_BIT_EQUAL_FRAME_5;
+        let grow = SURFACE_HEAL_BIT_GROW_FRAME_30;
+        let restore = SURFACE_HEAL_BIT_RESTORE_FRAME_31;
         let cases = [
-            (false, false, false, true), // first frame, windowed
-            (false, false, true, true), // first frame, maximized: owed
-            // (`update` defers the send while maximized, without
-            // consuming the one-shot)
-            (false, true, false, true),
-            (false, true, true, true),
-            (true, false, false, false), // steady windowed frames: none
-            (true, false, true, false), // entering maximized: its own
-            // `Resized` reconfigures the surface
-            (true, true, false, true), // maximized -> restored (T2319)
-            (true, true, true, false), // staying maximized
+            (0, 0, None), // counter starts at 1 on frame one
+            (1, 0, Some(S::EqualFrame1)),
+            (1, e1, None),
+            (2, e1, None), // steady windowed frames: none owed
+            (4, 0, Some(S::EqualFrame1)), // deferred frame-1 catch-up
+            (5, e1, Some(S::EqualFrame5)),
+            (5, 0, Some(S::EqualFrame5)), // Equal5 outranks Equal1 …
+            (6, e5, Some(S::EqualFrame1)), // … Equal1 catches up next
+            (6, e1 | e5, None),
+            (29, e1 | e5, None),
+            (30, e1 | e5, Some(S::GrowOnePt)),
+            (30, 0, Some(S::GrowOnePt)), // Grow outranks pending equals
+            (31, e1 | e5, Some(S::GrowOnePt)), // grow not sent yet
+            (31, e1 | e5 | grow, Some(S::Restore)),
+            (32, e1 | e5 | grow | restore, None),
+            (1000, 0, Some(S::GrowOnePt)), // long maximize/minimize: catch-up
+            (1000, grow, Some(S::Restore)),
+            (1000, e1 | grow | restore, Some(S::EqualFrame5)),
         ];
-        for (first_frame_done, was_max, now_max, expected) in cases {
+        for (frame, mask, expected) in cases {
             assert_eq!(
-                surface_resize_needed(first_frame_done, was_max, now_max),
+                surface_heal_due(frame, mask),
                 expected,
-                "first_frame_done={first_frame_done} was_max={was_max} now_max={now_max}"
+                "frame={frame} mask={mask}"
+            );
+        }
+        // Each shot consumes its own bit.
+        assert_eq!(surface_heal_bit(S::EqualFrame1), e1);
+        assert_eq!(surface_heal_bit(S::EqualFrame5), e5);
+        assert_eq!(surface_heal_bit(S::GrowOnePt), grow);
+        assert_eq!(surface_heal_bit(S::Restore), restore);
+        assert_eq!(e1 | e5 | grow | restore, 0b1111);
+    }
+
+    #[test]
+    fn surface_grow_target_adds_one_pt_of_height() {
+        // T2443: only the height axis grows, by exactly 1 pt.
+        assert_eq!(
+            surface_grow_target(egui::vec2(1440.0, 864.0)),
+            egui::vec2(1440.0, 865.0)
+        );
+        assert_eq!(
+            surface_grow_target(egui::vec2(1152.5, 691.25)),
+            egui::vec2(1152.5, 692.25)
+        );
+    }
+
+    #[test]
+    fn surface_restore_target_table() {
+        // T2443: (base, current, expected)
+        let base = egui::vec2(1440.0, 864.0);
+        let cases = [
+            // Grow applied and untouched: restore the captured base.
+            (egui::vec2(1440.0, 865.0), base),
+            // Sub-pt physical/logical wobble: still the restore.
+            (egui::vec2(1440.0, 865.5), base),
+            (egui::vec2(1439.5, 865.0), base),
+            // Grow never applied: current == base goes out unchanged.
+            (base, base),
+            // User resized in between: never yank them back.
+            (egui::vec2(800.0, 600.0), egui::vec2(800.0, 600.0)),
+            // Width drifted beyond tolerance: leave the window alone.
+            (egui::vec2(1441.5, 865.0), egui::vec2(1441.5, 865.0)),
+        ];
+        for (current, expected) in cases {
+            assert_eq!(
+                surface_restore_target(base, current),
+                expected,
+                "current={current}"
             );
         }
     }
 
     #[test]
     fn surface_nudge_target_is_equal_size() {
-        // T2420: single-shot equal-size nudge (no +1 pt growth).
+        // T2420/T2443: equal-size shots (frames 1/5, restore transition)
+        // target the current size unchanged; the +1 pt growth is the
+        // separate frame-30 shot (`surface_grow_target`).
         assert_eq!(
             surface_nudge_target(egui::vec2(1440.0, 864.0)),
             egui::vec2(1440.0, 864.0)
@@ -26397,7 +27630,9 @@ mod tests {
     #[test]
     fn blank_surface_heal_fields_start_unset() {
         let app = NativeEditorApp::blank(settings::Settings::default());
-        assert!(!app.surface_inner_size_sent);
+        assert_eq!(app.surface_heal_mask, 0);
+        assert_eq!(app.surface_frame_count, 0);
+        assert_eq!(app.surface_nudge_base, None);
         assert!(!app.surface_was_maximized);
     }
 }
