@@ -4627,6 +4627,45 @@ mod tests {
     }
 
     #[test]
+    fn share_connect_addr_resolves_ip_literals_to_first_addr() {
+        // IP literals resolve without DNS, so these are deterministic
+        // on every platform (no unroutable-IP timeout test: the 30 s
+        // dial bound is exercised only via its const + the refused
+        // loopback path below, never by waiting out the timeout).
+        assert_eq!(
+            share_connect_addr("127.0.0.1", 8787),
+            Some("127.0.0.1:8787".parse().expect("v4 literal"))
+        );
+        assert_eq!(
+            share_connect_addr("::1", 80),
+            Some("[::1]:80".parse().expect("v6 literal"))
+        );
+        // §8 P2-1 budgets: connect 30 s, per-op read/write 30 s.
+        assert_eq!(SHARE_CONNECT_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(SHARE_IO_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn spawn_share_upload_refused_connect_maps_to_unavailable() {
+        // Port 1 on loopback refuses immediately: the bounded dial
+        // fails fast and must surface the same sanitized taxonomy
+        // message as any other transport failure (design §6), with
+        // no raw io text leaked.
+        let path = temp_upload_file("refused.mp4", b"data");
+        let (rx, handle) = spawn_share_upload(ShareUploadRequest {
+            base_url: "http://127.0.0.1:1".to_string(),
+            file_path: path.clone(),
+            expires_hours: None,
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("refused-connect error within timeout");
+        handle.join().expect("worker thread panicked");
+        assert_eq!(result, Err(SHARE_UNAVAILABLE_MESSAGE.to_string()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn store_server_link_bypasses_role_funnel() {
         let mut state = ShareState::default();
         state.set_role(ShareRole::Editor);

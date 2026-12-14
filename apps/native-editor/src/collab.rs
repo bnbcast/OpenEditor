@@ -77,8 +77,9 @@
 //! the T718 sanitisers); its `Debug` redacts the key. The P1
 //! [`WebSocketTransport`] consumes this layer unchanged: hello first,
 //! welcome/peers diffed into T718 events, presence flushed once
-//! joined, app ping every 25s; auto-reconnect, `wss://` and rename
-//! handling are P2 (design §12).
+//! joined, app ping every 25s, and a 75s post-join silence watchdog
+//! (§2.6(iii)) that ends a dead connection when no frame arrives;
+//! auto-reconnect, `wss://` and rename handling are P2 (design §12).
 //!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
@@ -113,11 +114,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::frame::CloseFrame;
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::Message;
 
 /// Error recorded when connecting with no server URL configured. The
@@ -1108,8 +1109,41 @@ pub const COLLAB_WS_PING_INTERVAL_SECS: u64 = 25;
 
 /// Worker read-poll tick: the underlying `TcpStream` read timeout
 /// bounding every worker loop iteration (command drain, presence
-/// flush, ping check, socket read).
+/// flush, ping check, silence-watchdog check, socket read).
 const WS_READ_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Bounded initial-dial budgets for the worker
+/// (`RUNNER-TIMEOUT-POLICY.md` §5/§8 P2-2, class E): the TCP dial
+/// (`connect_timeout`), the handshake read, and every write are each
+/// armed at 10 s. The 200 ms [`WS_READ_POLL_TIMEOUT`] tick is armed
+/// only *after* the handshake completes -- arming it before would
+/// spuriously fail the handshake (§2.6 sequencing).
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// See [`WS_CONNECT_TIMEOUT`]: read timeout armed before (and during)
+/// the handshake, dropped to [`WS_READ_POLL_TIMEOUT`] afterwards.
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// See [`WS_CONNECT_TIMEOUT`]: armed before the handshake and kept
+/// as the steady-state write timeout afterwards.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Post-join silence-watchdog window (`RUNNER-TIMEOUT-POLICY.md`
+/// §2.6(iii) / §8 P3, class E): after `welcome` joins the room, no
+/// successful frame (Text/Binary/Ping/Pong) for longer than this is
+/// a dead connection -- 75 s = 3 x the 25 s app-ping interval
+/// ([`COLLAB_WS_PING_INTERVAL_SECS`]). The watchdog is armed only at
+/// join (see [`silence_watchdog_expired`] and the worker): pre-join
+/// silence keeps the T1622 bounded dial/handshake budgets, never
+/// this window (§2.6 sequencing).
+pub(crate) const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// `Error` text emitted when [`WS_SILENCE_TIMEOUT`] expires. The
+/// spec (§2.6(iii)/§8 P3) prescribes only the shape -- the existing
+/// terminal `ws_fail` error event -- and §6's normative-string table
+/// has no collab entry, so this string is the documented deviation:
+/// it follows the worker's existing `collaboration connection
+/// lost: ...` terminal shape.
+pub(crate) const WS_SILENCE_ERROR_MESSAGE: &str =
+    "collaboration connection lost: no frames received";
 
 /// Command channel (UI thread -> worker thread) for
 /// [`WebSocketTransport`].
@@ -1135,8 +1169,9 @@ struct WebSocketInner {
 
 /// Real blocking [`CollabTransport`] over a websocket (T922 P1,
 /// design §9/§12): one dedicated worker thread owns the tungstenite
-/// socket exclusively (blocking `tungstenite::connect` in the
-/// worker, `hello` first, then the pure wire layer below); the
+/// socket exclusively (bounded `connect_timeout` dial +
+/// `tungstenite::client::client` handshake in the worker, `hello`
+/// first, then the pure wire layer below); the
 /// caller thread talks only through mpsc channels and an atomic
 /// live flag, so no network IO ever blocks the UI. Phase 1 is
 /// `ws://` only and single-attempt: no TLS features are enabled
@@ -1169,8 +1204,13 @@ struct WebSocketInner {
 ///   [`CollabEvent::Error`] carrying the HTTP status or IO text
 ///   (e.g. `collaboration handshake failed (HTTP 403 ...)`) and
 ///   mark the transport disconnected -- no reconnect in P1; the
-///   caller reconnects by calling `connect` again. Inbound wire
-///   `error` frames become `Error("{code}: {message}")`, and socket
+///   caller reconnects by calling `connect` again. After `welcome`
+///   joins the room, a silence watchdog (§2.6(iii)) applies: no
+///   successful frame (message, server Ping, or Pong) for over
+///   [`WS_SILENCE_TIMEOUT`] (75 s = 3 ping intervals) ends the
+///   connection the same way, with [`WS_SILENCE_ERROR_MESSAGE`].
+///   Inbound wire `error` frames become
+///   `Error("{code}: {message}")`, and socket
 ///   close frames map by code (4403 = forbidden, 4409 =
 ///   client-id-in-use/replaced) into `Error` events.
 /// * Connecting to the URL already live is an idempotent `Ok(())`;
@@ -1357,6 +1397,101 @@ fn ws_connect_error_message(error: &tungstenite::Error) -> String {
     }
 }
 
+/// `(host, port)` to dial for a canonical `ws://authority/path` URL
+/// (the output of [`normalize_ws_connect_url`], whose authority
+/// [`clean_ws_authority`] already validated and de-userinfo'd): an
+/// explicit port wins, otherwise the ws default 80. Bracketed IPv6
+/// hosts are unbracketed. `None` on any other shape -- the worker
+/// maps it to the existing connection-failed error shape, and
+/// canonical URLs from `normalize_ws_connect_url` always parse.
+fn ws_url_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("ws://")?;
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        let host = &bracketed[..close];
+        if host.is_empty() {
+            return None;
+        }
+        let after = &bracketed[close + 1..];
+        if after.is_empty() {
+            return Some((host.to_string(), 80));
+        }
+        let port_text = after.strip_prefix(':')?;
+        return Some((host.to_string(), port_text.parse::<u16>().ok()?));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port_text)) if !host.is_empty() && !host.contains(':') => {
+            Some((host.to_string(), port_text.parse::<u16>().ok()?))
+        }
+        Some(_) => None,
+        None => Some((authority.to_string(), 80)),
+    }
+}
+
+/// Dial + handshake with bounded timeouts (`RUNNER-TIMEOUT-POLICY.md`
+/// §8 P2-2): resolve the URL's host/port to its first address,
+/// `connect_timeout` the dial at [`WS_CONNECT_TIMEOUT`], arm
+/// handshake-scale read/write timeouts ([`WS_HANDSHAKE_TIMEOUT`] /
+/// [`WS_WRITE_TIMEOUT`]) *before* the handshake, then run the
+/// `tungstenite::client::client` handshake over that stream. The
+/// spec's `WebSocket::from_raw_socket` sketch is realized via
+/// `client()` instead: `from_raw_socket` performs *no* handshake, so
+/// it cannot preserve the HTTP-status error taxonomy -- `client()`
+/// does the real handshake (deviation documented in T1622's report).
+/// A handshake `Interrupted` (a would-block read/write timeout on
+/// Unix) is retried only until the handshake deadline, then mapped
+/// to the existing connection-failed shape; a `Failure` maps through
+/// [`ws_connect_error_message`] exactly as `tungstenite::connect`
+/// errors did, HTTP status included. The caller drops the read
+/// timeout to the 200 ms poll tick afterwards (sequencing, §2.6);
+/// the write timeout stays armed. Note `client()` does not follow
+/// the redirects `tungstenite::connect` did (max 3): a redirecting
+/// handshake reply now surfaces as its HTTP status, like any other
+/// non-101 reply -- the canonical room URL never redirects.
+fn ws_bounded_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, String> {
+    let (host, port) = ws_url_host_port(url).ok_or_else(|| {
+        format!("collaboration connection failed: invalid websocket url {url}")
+    })?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("collaboration connection failed: {error}"))?
+        .next()
+        .ok_or_else(|| {
+            format!("collaboration connection failed: cannot resolve host {host}")
+        })?;
+    let tcp = TcpStream::connect_timeout(&addr, WS_CONNECT_TIMEOUT)
+        .map_err(|error| format!("collaboration connection failed: {error}"))?;
+    tcp.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT))
+        .map_err(|error| format!("collaboration connection failed: {error}"))?;
+    tcp.set_write_timeout(Some(WS_WRITE_TIMEOUT))
+        .map_err(|error| format!("collaboration connection failed: {error}"))?;
+    let deadline = Instant::now() + WS_HANDSHAKE_TIMEOUT;
+    let mut handshake = tungstenite::client::client(url, tcp);
+    loop {
+        match handshake {
+            Ok((socket, _response)) => return Ok(socket),
+            Err(tungstenite::handshake::HandshakeError::Failure(error)) => {
+                return Err(ws_connect_error_message(&error));
+            }
+            Err(tungstenite::handshake::HandshakeError::Interrupted(mid)) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "collaboration connection failed: handshake timed out after {WS_HANDSHAKE_TIMEOUT:?}"
+                    ));
+                }
+                handshake = mid.handshake();
+            }
+        }
+    }
+}
+
 /// Map a peer close frame to the `Error` event text (design §5.5):
 /// 4403 is the server's bad-key `forbidden`, 4409 a clientId
 /// clash/replacement; both are terminal in P1 (no reconnect).
@@ -1418,11 +1553,13 @@ fn ws_emit_peers_diff(
 
 /// Join a worker handle, waiting at most ~2s: an established worker
 /// exits within one read-poll tick of a disconnect command, but a
-/// worker still blocked in the initial `connect` handshake must
-/// not hang the caller -- then the handle is detached (dropped)
-/// and the worker exits on its own once the socket resolves (it
-/// re-checks the queued disconnect command; a handshake timeout is
-/// P2 polish).
+/// worker still in its bounded initial dial/handshake
+/// ([`WS_CONNECT_TIMEOUT`] + [`WS_HANDSHAKE_TIMEOUT`], 10 s each)
+/// must not hang the caller that long -- then the handle is detached
+/// (dropped) and the worker exits on its own once the dial/handshake
+/// resolves or times out (it re-checks the queued disconnect
+/// command). The 2 s detach stays: it is shorter than the bounded
+/// dial budget, so disconnect must not wait the budget out.
 fn ws_join_bounded(handle: JoinHandle<()>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while !handle.is_finished() && Instant::now() < deadline {
@@ -1447,12 +1584,25 @@ fn ws_fail(event_tx: &mpsc::Sender<CollabEvent>, live: &AtomicBool, message: Str
     ws_emit_error(event_tx, message);
 }
 
+/// Pure silence-watchdog boundary check (`RUNNER-TIMEOUT-POLICY.md`
+/// §2.6(iii): "no successful frame for >75 s"): expired iff strictly
+/// more than `window` elapsed between `last_rx` and `now` -- at
+/// exactly `window` the peer has had its full window and is not yet
+/// expired. `saturating_duration_since` keeps a `now` before
+/// `last_rx` (or a zero window at the same instant) unexpired
+/// rather than panicking. The worker consults this only once
+/// joined, with `last_rx` armed at the `welcome` join moment.
+pub(crate) fn silence_watchdog_expired(last_rx: Instant, now: Instant, window: Duration) -> bool {
+    now.saturating_duration_since(last_rx) > window
+}
+
 /// The [`WebSocketTransport`] worker thread: connect, hello, then a
 /// poll loop (command drain -> presence flush -> ping check ->
-/// socket read with a short read timeout). Owns the socket
-/// exclusively; failures emit one terminal `Error` event, clear
-/// `live`, and exit the thread (NO auto-reconnect in P1 -- P2 wraps
-/// this loop in the backoff policy, reusing the tracked last seq).
+/// silence-watchdog check -> socket read with a short read timeout).
+/// Owns the socket exclusively; failures emit one terminal `Error`
+/// event, clear `live`, and exit the thread (NO auto-reconnect in
+/// P1 -- P2 wraps this loop in the backoff policy, reusing the
+/// tracked last seq).
 fn ws_worker(
     url: String,
     identity: CollabIdentity,
@@ -1460,19 +1610,19 @@ fn ws_worker(
     event_tx: mpsc::Sender<CollabEvent>,
     live: Arc<AtomicBool>,
 ) {
-    let mut socket = match tungstenite::connect(url.as_str()) {
-        Ok((socket, _response)) => socket,
-        Err(error) => {
-            ws_fail(&event_tx, &live, ws_connect_error_message(&error));
+    let mut socket = match ws_bounded_connect(&url) {
+        Ok(socket) => socket,
+        Err(message) => {
+            ws_fail(&event_tx, &live, message);
             return;
         }
     };
     // Bound every read so the loop stays responsive to commands and
-    // the ping timer. A TLS stream (P2) has no plain TcpStream to
-    // set this on here; the `ws://`-only P1 socket is always Plain.
-    if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
-        let _ = tcp.set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
-    }
+    // the ping timer. The 200 ms poll tick is armed only *now*, after
+    // the handshake: arming it on the raw stream before the handshake
+    // would spuriously fail a slow handshake (§2.6 sequencing). The
+    // 10 s write timeout armed pre-handshake stays armed.
+    let _ = socket.get_mut().set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
     // Hello is always the first frame (server rejects anything else).
     if let Err(error) = ws_send_text(&mut socket, hello_frame(&identity)) {
         ws_fail(&event_tx, &live, format!("collaboration connection failed: {error}"));
@@ -1488,6 +1638,12 @@ fn ws_worker(
     // (`hello_frame_with_last_seq`); unused while P1 is single-attempt.
     let mut _last_seq: u64 = 0;
     let mut last_ping = Instant::now();
+    // Silence-watchdog clock (§2.6(iii)): armed at the `welcome`
+    // join moment (and refreshed on every successful read below),
+    // consulted only while `joined`. `None` until then: pre-join
+    // silence is bounded by the T1622 dial/handshake timeouts, not
+    // by [`WS_SILENCE_TIMEOUT`] (§2.6 sequencing).
+    let mut last_rx: Option<Instant> = None;
 
     loop {
         // 1. Drain commands (latest presence wins; disconnect stops).
@@ -1537,17 +1693,47 @@ fn ws_worker(
             last_ping = Instant::now();
         }
 
-        // 4. One socket read (bounded by the read timeout above).
+        // 4. Silence watchdog (§2.6(iii)): joined but no successful
+        // frame for over [`WS_SILENCE_TIMEOUT`] -- the peer is gone
+        // (our 25 s pings went unanswered). Terminal, like every
+        // other worker failure: one `Error` event via `ws_fail`
+        // (which clears `live`), then exit; the caller drains the
+        // queued event and reconnects by calling `connect` again.
+        // Checked after the command drain above, so a local
+        // disconnect already queued wins over this expiry.
+        if joined
+            && last_rx.is_some_and(|last| {
+                silence_watchdog_expired(last, Instant::now(), WS_SILENCE_TIMEOUT)
+            })
+        {
+            ws_fail(&event_tx, &live, WS_SILENCE_ERROR_MESSAGE.to_string());
+            return;
+        }
+
+        // 5. One socket read (bounded by the read timeout above).
+        // Every successful read refreshes `last_rx` -- Text/Binary
+        // messages, and the remaining arms (Ping/Pong/Frame) too:
+        // server Ping frames are auto-ponged by tungstenite on
+        // read, and any received frame proves the peer is alive.
         let incoming: Option<String> = match socket.read() {
-            Ok(Message::Text(text)) => Some(text),
-            Ok(Message::Binary(bytes)) => String::from_utf8(bytes).ok(),
+            Ok(Message::Text(text)) => {
+                last_rx = Some(Instant::now());
+                Some(text)
+            }
+            Ok(Message::Binary(bytes)) => {
+                last_rx = Some(Instant::now());
+                String::from_utf8(bytes).ok()
+            }
             Ok(Message::Close(frame)) => {
                 ws_fail(&event_tx, &live, ws_close_error_message(frame));
                 return;
             }
             // Ping frames are auto-ponged by tungstenite on read;
             // pong/frame messages carry nothing for phase 1.
-            Ok(_) => None,
+            Ok(_) => {
+                last_rx = Some(Instant::now());
+                None
+            }
             Err(error) if ws_err_is_would_block(&error) => None,
             Err(error) => {
                 if matches!(error, tungstenite::Error::ConnectionClosed) {
@@ -1572,6 +1758,9 @@ fn ws_worker(
                 joined = true;
                 _last_seq = seq;
                 last_ping = Instant::now();
+                // Watchdog starts at join (§2.6 sequencing): the
+                // welcome frame itself is the first received frame.
+                last_rx = Some(Instant::now());
                 if !own_ids.contains(&client_id) {
                     own_ids.push(client_id);
                 }
@@ -1596,9 +1785,11 @@ fn ws_worker(
                 };
                 ws_emit_error(&event_tx, text);
             }
-            // Pong only refreshes liveness (no timer in P1);
-            // unknown/phase-2 frames are dropped here (the pure
-            // parser preserves them as Unknown for other callers).
+            // Pong/unknown frames need no handling here: a pong's
+            // Text read already refreshed `last_rx` (the §2.6(iii)
+            // watchdog above), and unknown/phase-2 frames are
+            // dropped here (the pure parser preserves them as
+            // Unknown for other callers).
             CollabWireEvent::Pong | CollabWireEvent::Unknown(_) => {}
         }
         // Read here so the P2 seq bookkeeping above is not dead
@@ -4161,6 +4352,88 @@ mod tests {
         assert!(!transport.is_connected());
         transport.disconnect();
         assert_eq!(transport.poll_events(), vec![]);
+    }
+
+    #[test]
+    fn ws_url_host_port_parses_canonical_authorities() {
+        // The bounded dial derives its target from the canonical URL
+        // `normalize_ws_connect_url` produced: explicit ports win,
+        // the ws default 80 otherwise, IPv6 brackets stripped.
+        assert_eq!(
+            ws_url_host_port("ws://127.0.0.1:8787/v1/collab/rooms/r_x/ws"),
+            Some(("127.0.0.1".to_string(), 8787))
+        );
+        assert_eq!(
+            ws_url_host_port("ws://localhost/v1/collab/rooms/r_x/ws"),
+            Some(("localhost".to_string(), 80))
+        );
+        assert_eq!(
+            ws_url_host_port("ws://[::1]:9000/v1/collab/rooms/r_x/ws"),
+            Some(("::1".to_string(), 9000))
+        );
+        assert_eq!(
+            ws_url_host_port("ws://[::1]/v1/collab/rooms/r_x/ws"),
+            Some(("::1".to_string(), 80))
+        );
+        assert_eq!(ws_url_host_port("ws://host:99999/x"), None);
+        assert_eq!(ws_url_host_port("ws:///x"), None);
+        assert_eq!(ws_url_host_port("http://127.0.0.1:80/x"), None);
+        // §8 P2-2 budgets: connect/handshake/write 10 s each. No
+        // live timeout test waits these out (the refused-connect
+        // test above and the loopback hello/welcome tests cover the
+        // bounded path's failure and success shapes).
+        assert_eq!(WS_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(WS_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(WS_WRITE_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn silence_watchdog_expired_boundaries_and_spec_window() {
+        // §2.6(iii)/§8 P3: 75 s = 3 ping intervals past the last
+        // successful frame, and far beyond every 5 s loopback-ws
+        // test deadline above -- the existing loopback tests can
+        // never trip the watchdog (they assert it stays connected /
+        // disconnects cleanly long before 75 s of silence).
+        assert_eq!(WS_SILENCE_TIMEOUT, Duration::from_secs(75));
+        assert_eq!(
+            WS_SILENCE_TIMEOUT,
+            Duration::from_secs(3 * COLLAB_WS_PING_INTERVAL_SECS)
+        );
+        assert!(
+            WS_SILENCE_TIMEOUT > Duration::from_secs(5),
+            "watchdog window >> 5s loopback test deadlines"
+        );
+        assert_eq!(
+            WS_SILENCE_ERROR_MESSAGE,
+            "collaboration connection lost: no frames received"
+        );
+
+        let window = WS_SILENCE_TIMEOUT;
+        let last_rx = Instant::now();
+        // Before the window, and at exactly the window: not expired
+        // (the spec fires only for silence *over* 75 s).
+        assert!(!silence_watchdog_expired(last_rx, last_rx, window));
+        assert!(!silence_watchdog_expired(
+            last_rx,
+            last_rx + window - Duration::from_millis(1),
+            window
+        ));
+        assert!(!silence_watchdog_expired(last_rx, last_rx + window, window));
+        // Past the window: expired.
+        assert!(silence_watchdog_expired(
+            last_rx,
+            last_rx + window + Duration::from_millis(1),
+            window
+        ));
+        assert!(silence_watchdog_expired(last_rx, last_rx + window * 2, window));
+        // Degenerate windows never panic and follow the same
+        // strictly-greater rule.
+        assert!(!silence_watchdog_expired(last_rx, last_rx, Duration::ZERO));
+        assert!(silence_watchdog_expired(
+            last_rx,
+            last_rx + Duration::from_millis(1),
+            Duration::ZERO
+        ));
     }
 
     #[test]

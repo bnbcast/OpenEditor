@@ -2755,12 +2755,14 @@ mod tests {
     fn editor_core_probe_maps_duration_onto_media_item() {
         // Synthetic editor-core return value: MediaProbe is Default +
         // pub fields, so no filesystem/probe thread is involved.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(12.5);
-        probe.width = Some(1920);
-        probe.height = Some(1080);
-        probe.has_video = true;
-        probe.has_audio = true;
+        let probe = MediaProbe {
+            duration: Some(12.5),
+            width: Some(1920),
+            height: Some(1080),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
         assert_eq!(duration_from_probe(&probe), Some(12.5));
 
         let mut item = MediaItem::new("/media/clip.mp4");
@@ -2783,13 +2785,14 @@ mod tests {
     fn apply_media_probe_sanitizes_zero_and_overflow_dimensions() {
         // Zero dimensions sanitize to None, clearing any earlier value;
         // stream flags are set from the probe (audio-only here).
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(7.25);
-        probe.width = Some(0);
-        probe.height = Some(0);
-        probe.has_video = false;
-        probe.has_audio = true;
-
+        let probe = MediaProbe {
+            duration: Some(7.25),
+            width: Some(0),
+            height: Some(0),
+            has_video: false,
+            has_audio: true,
+            ..Default::default()
+        };
         let mut item = MediaItem::new("/media/song.mp3");
         item.width = Some(1920);
         item.height = Some(1080);
@@ -2807,11 +2810,13 @@ mod tests {
         assert_eq!(item.clone(), item);
 
         // Dimensions too large for u32 also sanitize to None.
-        let mut probe = MediaProbe::default();
-        probe.width = Some(u64::from(u32::MAX) + 1);
-        probe.height = Some(1080);
-        probe.has_video = true;
-        probe.has_audio = false;
+        let probe = MediaProbe {
+            width: Some(u64::from(u32::MAX) + 1),
+            height: Some(1080),
+            has_video: true,
+            has_audio: false,
+            ..Default::default()
+        };
         let mut item = MediaItem::new("/media/clip.mp4");
         apply_media_probe(&mut item, &probe);
         assert_eq!(item.width, None);
@@ -2879,8 +2884,10 @@ mod tests {
     #[test]
     fn editor_core_probe_without_usable_duration_leaves_duration_unchanged() {
         for duration in [None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
-            let mut probe = MediaProbe::default();
-            probe.duration = duration;
+            let probe = MediaProbe {
+                duration: duration,
+                ..Default::default()
+            };
             assert_eq!(duration_from_probe(&probe), None);
             let mut item = MediaItem::new("/media/clip.mp4");
             apply_media_probe(&mut item, &probe);
@@ -3111,12 +3118,14 @@ mod tests {
         // the pre-generation results did.
         let generation = pool.generation_token();
         // The channel now carries the whole probe, not just a duration.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(12.5);
-        probe.width = Some(1920);
-        probe.height = Some(1080);
-        probe.has_video = true;
-        probe.has_audio = true;
+        let probe = MediaProbe {
+            duration: Some(12.5),
+            width: Some(1920),
+            height: Some(1080),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
         tx.send(ProbeEnvelope {
             generation,
             result: ProbeResult {
@@ -3141,8 +3150,10 @@ mod tests {
         assert_eq!(pool.poll_probe_results(), 0);
         // A result for an unknown id (e.g. a removed item) is consumed
         // but changes nothing.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(1.0);
+        let probe = MediaProbe {
+            duration: Some(1.0),
+            ..Default::default()
+        };
         tx.send(ProbeEnvelope {
             generation,
             result: ProbeResult {
@@ -3175,10 +3186,12 @@ mod tests {
         assert_eq!(item.has_audio, Some(true));
         assert_eq!(item.probe_error.as_deref(), Some("no probe data from ffmpeg"));
         // A subsequent successful probe clears the recorded error.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(12.5);
-        probe.has_video = true;
-        probe.has_audio = true;
+        let probe = MediaProbe {
+            duration: Some(12.5),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
         tx.send(ProbeEnvelope {
             generation,
             result: ProbeResult {
@@ -3294,12 +3307,14 @@ mod tests {
         // wholesale -- no probed field lands, no error is recorded,
         // and the id is NOT marked done, so the item stays
         // re-probeable at the new generation.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(99.0);
-        probe.width = Some(640);
-        probe.height = Some(360);
-        probe.has_video = true;
-        probe.has_audio = true;
+        let probe = MediaProbe {
+            duration: Some(99.0),
+            width: Some(640),
+            height: Some(360),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
         tx.send(ProbeEnvelope {
             generation: stale,
             result: ProbeResult {
@@ -3342,11 +3357,13 @@ mod tests {
         assert!(!pool.probe_done.contains(&id));
 
         // A result at the current generation applies as before.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(12.5);
-        probe.width = Some(1920);
-        probe.height = Some(1080);
-        probe.has_video = true;
+        let probe = MediaProbe {
+            duration: Some(12.5),
+            width: Some(1920),
+            height: Some(1080),
+            has_video: true,
+            ..Default::default()
+        };
         tx.send(ProbeEnvelope {
             generation: fresh,
             result: ProbeResult {
@@ -3456,12 +3473,14 @@ mod tests {
     /// Synthetic usable probe for the `probe_one_with` seam tests:
     /// no filesystem, no host ffprobe (MEDIAPOOL-FFPROBE-SPEC §8).
     fn synthetic_usable_probe(duration: f64) -> MediaProbe {
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(duration);
-        probe.width = Some(1920);
-        probe.height = Some(1080);
-        probe.has_video = true;
-        probe.has_audio = true;
+        let probe = MediaProbe {
+            duration: Some(duration),
+            width: Some(1920),
+            height: Some(1080),
+            has_video: true,
+            has_audio: true,
+            ..Default::default()
+        };
         probe
     }
 
@@ -3806,8 +3825,10 @@ mod tests {
         // Shared usable gate (spec §2.4): the default probe fails it
         // on both legs; a duration-only probe passes it on both legs.
         assert!(!probe_is_usable(&MediaProbe::default()));
-        let mut duration_only = MediaProbe::default();
-        duration_only.duration = Some(4.5);
+        let duration_only = MediaProbe {
+            duration: Some(4.5),
+            ..Default::default()
+        };
         assert!(probe_is_usable(&duration_only));
 
         // JSON Ok-but-unusable must fall through, not short-circuit.
@@ -4110,9 +4131,11 @@ mod tests {
         assert_ne!(format!("{:?}", other), format!("{:?}", item));
 
         // Applying a successful probe clears the recorded error.
-        let mut probe = MediaProbe::default();
-        probe.duration = Some(1.0);
-        probe.has_video = true;
+        let probe = MediaProbe {
+            duration: Some(1.0),
+            has_video: true,
+            ..Default::default()
+        };
         apply_media_probe(&mut item, &probe);
         assert_eq!(item.probe_error, None);
         assert_eq!(item.duration_sec, Some(1.0));

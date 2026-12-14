@@ -993,6 +993,112 @@ fn model_clip_for_pool(
 }
 
 // ---------------------------------------------------------------------------
+// Programme preview audio (PREVIEW-AUDIO-P1-SPEC D3/D4/D5/D9/D10/D12)
+// ---------------------------------------------------------------------------
+
+/// Maximum programme duration (seconds) rendered for preview (D10):
+/// 48 kHz stereo s16 is ~192,000 B/s, so 1 h is ~691 MB of temp disk
+/// (at most two such temps transiently, D5). Beyond this the preview
+/// falls back to the P0 single-source path with the cap named.
+pub(crate) const PROGRAMME_PREVIEW_MAX_DURATION_SEC: f64 = 3600.0;
+
+/// Maximum clip count in one programme preview render (D10): each clip
+/// is one ffmpeg `-i` plus one filter segment, so argv/handle/graph
+/// limits bite well before this bound.
+pub(crate) const PROGRAMME_PREVIEW_MAX_CLIPS: usize = 512;
+
+/// Whether a programme plan exceeds the preview caps (D10): the plan
+/// duration (max `timeline_end_sec` over the plan) or the clip count
+/// passes its bound. A non-finite duration exceeds (the builder would
+/// reject it; latching it here names the cap instead). Pure.
+pub(crate) fn programme_caps_exceeded(duration_sec: f64, clip_count: usize) -> bool {
+    clip_count > PROGRAMME_PREVIEW_MAX_CLIPS
+        || !duration_sec.is_finite()
+        || duration_sec > PROGRAMME_PREVIEW_MAX_DURATION_SEC
+}
+
+/// Plan duration for the caps check (D10): the furthest
+/// `timeline_end_sec` over `clips` (`0.0` for an empty plan). Pure.
+pub(crate) fn programme_plan_duration_sec(clips: &[crate::audio_mixdown::MixdownClip]) -> f64 {
+    clips
+        .iter()
+        .map(|clip| clip.timeline_end_sec())
+        .fold(0.0, f64::max)
+}
+
+/// Render-check outcome for one play edge (D9 fallback ladder, factored
+/// pure for the §6.3 decision table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgrammeDecision {
+    /// A render is already in flight: neither branch plays (D4).
+    WaitPending,
+    /// No audible/capable clips: the P0 single-source branch runs.
+    EmptyPlan,
+    /// Duration/clip-count caps exceeded: failed-latch + P0 fallback.
+    CapsExceeded,
+    /// This plan hash already failed: failed-latch + P0 fallback.
+    FailedHash,
+    /// The loaded programme WAV already matches this plan hash: reuse.
+    ReuseLoaded,
+    /// Spawn a render worker for this plan.
+    Render,
+}
+
+/// Pure render-check decision (D9, in ladder order): pending waits;
+/// an empty plan falls back; caps fall back; a latched failed hash
+/// falls back; a loaded matching hash is reused; anything else
+/// renders. `pending` is the single-render guard (D12).
+pub(crate) fn programme_render_decision(
+    plan_len: usize,
+    duration_sec: f64,
+    hash: u64,
+    loaded_hash: Option<u64>,
+    failed_hash: Option<u64>,
+    pending: bool,
+) -> ProgrammeDecision {
+    if pending {
+        return ProgrammeDecision::WaitPending;
+    }
+    if plan_len == 0 {
+        return ProgrammeDecision::EmptyPlan;
+    }
+    if programme_caps_exceeded(duration_sec, plan_len) {
+        return ProgrammeDecision::CapsExceeded;
+    }
+    if failed_hash == Some(hash) {
+        return ProgrammeDecision::FailedHash;
+    }
+    if loaded_hash == Some(hash) {
+        return ProgrammeDecision::ReuseLoaded;
+    }
+    ProgrammeDecision::Render
+}
+
+/// One programme-render worker result (D12): the generation + plan
+/// hash it was spawned for, the worker elapsed time (D11 measurement
+/// payload, read at poll time), and the validated source or the
+/// render error string. On `Ok` the worker has transferred temp
+/// ownership only once this payload is successfully sent (D5).
+struct ProgrammeRenderResult {
+    generation: u64,
+    hash: u64,
+    elapsed: Duration,
+    result: Result<crate::audio_preview::PreviewAudioSource, String>,
+}
+
+/// In-flight programme render (D12): the plan hash + generation the
+/// worker was spawned for (kept so an engine error while awaiting the
+/// load can latch the failed hash, §4), its result channel, and
+/// whether an edit landed while it ran (so a successful load does not
+/// clear the stale flag an edit during the render re-armed).
+struct ProgrammeRenderPending {
+    hash: u64,
+    generation: u64,
+    rx: std::sync::mpsc::Receiver<ProgrammeRenderResult>,
+    edited_since_spawn: bool,
+}
+
+// ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
 
@@ -1109,6 +1215,38 @@ pub struct NativeEditorApp {
     /// Last master-gain value pushed to the sink (bits), so the
     /// volume push is change-only.
     audio_volume_bits: Option<u32>,
+    /// Plan hash of the programme mixdown last handed to the sink via
+    /// `AudioPreviewHandle::load` (PREVIEW-AUDIO-P1-SPEC §5/D5: the
+    /// in-memory single-entry cache key). Set only when `load()` is
+    /// issued; cleared on fallback, rebuild, or an engine error while
+    /// awaiting that load.
+    audio_programme_loaded_hash: Option<u64>,
+    /// Plan hash whose programme render failed (or exceeded caps):
+    /// latched so repeated plays fall back to P0 without re-rendering
+    /// or re-reporting per play (status set once per hash, D9).
+    /// Cleared by a hash change at render-check time being impossible
+    /// here — i.e. only overwritten by a later failure or cleared on
+    /// rebuild; a different plan hash simply misses the latch.
+    audio_programme_failed_hash: Option<u64>,
+    /// The typed audio plan may have changed since the loaded
+    /// programme render (set by `mark_dirty`, cleared on reuse at a
+    /// render check or a successful load with no intervening edit).
+    /// Edits while playing only set this flag: the old mix keeps
+    /// playing until the next play transition (D4).
+    audio_programme_stale: bool,
+    /// Bumped on every `rebuild_from_project` so a late worker result
+    /// for a superseded project/render is discarded (temp deleted)
+    /// instead of being loaded into the new project (§4/D12).
+    audio_programme_generation: u64,
+    /// In-flight programme render, if any (single-pending guard, D4):
+    /// its plan hash/generation ride with the receiver so the brief's
+    /// separate pending-hash/rx fields are packed into this one
+    /// pending slot (§5 touchpoint 1).
+    audio_programme_pending: Option<ProgrammeRenderPending>,
+    /// True between issuing `load()` for a programme source and the
+    /// engine's `Loaded` event draining in `sync_preview_audio`
+    /// (distinguishes programme `Loaded` late-starts from P0 ones).
+    audio_programme_awaiting_load: bool,
     mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
     last_theme_applied: Option<bool>,
     /// Unsaved-changes flag (T619): set by timeline / inspector edits,
@@ -1307,6 +1445,12 @@ impl NativeEditorApp {
             audio_snapshot: None,
             audio_source_key: None,
             audio_volume_bits: None,
+            audio_programme_loaded_hash: None,
+            audio_programme_failed_hash: None,
+            audio_programme_stale: false,
+            audio_programme_generation: 0,
+            audio_programme_pending: None,
+            audio_programme_awaiting_load: false,
             mcp_state: None,
             last_theme_applied: None,
             dirty: false,
@@ -1587,6 +1731,15 @@ impl NativeEditorApp {
     /// (T1248 §0.2) so the snapshot contains them.
     fn mark_dirty(&mut self) {
         self.dirty = true;
+        // PREVIEW-AUDIO-P1 D4: the sole edit-tracking hook for the
+        // programme preview — mark the loaded mix stale (it keeps
+        // playing until the next play transition) and remember an
+        // edit that landed while a render is in flight so its
+        // success does not clear this flag (poll_programme_render).
+        self.audio_programme_stale = true;
+        if let Some(pending) = &mut self.audio_programme_pending {
+            pending.edited_since_spawn = true;
+        }
         if self.autosave_worker.is_some() && self.autosave_snapshot.is_some() {
             if self.autosave_snapshot_due() {
                 self.refresh_autosave_snapshot();
@@ -4550,6 +4703,19 @@ impl NativeEditorApp {
         self.audio_snapshot = None;
         self.audio_source_key = None;
         self.audio_volume_bits = None;
+        // PREVIEW-AUDIO-P1 §4/D4: project switch resets the programme
+        // state machine — bump the generation (late results for the
+        // old project are discarded + their temp deleted), drop the
+        // pending receiver (the worker then deletes its own temp on
+        // send failure, D5), and mark stale so the first play after
+        // the switch always runs the render check. Never render here.
+        self.audio_programme_generation =
+            self.audio_programme_generation.wrapping_add(1);
+        self.audio_programme_loaded_hash = None;
+        self.audio_programme_failed_hash = None;
+        self.audio_programme_pending = None;
+        self.audio_programme_awaiting_load = false;
+        self.audio_programme_stale = true;
         // T757: project-tied panel mirrors reset here; the seeded
         // ones are rebuilt from the typed project below.
         self.captions_panel = crate::captions::CaptionsPanelState::default();
@@ -5035,6 +5201,253 @@ impl NativeEditorApp {
         self.preview.set_source(path, w, h);
     }
 
+    /// Render-check plan extraction (PREVIEW-AUDIO-P1 D1): flush the
+    /// mirror into the typed model FIRST (timeline drags live in the
+    /// mirror until then — the `start_export` precedent), build an
+    /// owned media-id -> path snapshot via the existing [`media_path`]
+    /// resolver (a `HashMap`, so extraction stays cheap even though
+    /// it runs only at play edges), extract with the master gain
+    /// overridden to unity (`Some(1.0)`, D2 — the live master fader
+    /// is applied by the sink callback and must not be baked twice),
+    /// and fingerprint the plan (D3). Returns
+    /// `(clips, skipped, hash)`; `None` without a typed project.
+    /// Runs only at the play-edge render check (D4), never per frame.
+    fn programme_plan_and_hash(
+        &mut self,
+    ) -> Option<(Vec<crate::audio_mixdown::MixdownClip>, usize, u64)> {
+        if self.project_file.is_none() {
+            return None;
+        }
+        self.sync_typed_from_mirror();
+        let media_map: std::collections::HashMap<String, PathBuf> = match &self.project_file {
+            Some(f) => f
+                .project
+                .media_library
+                .items
+                .iter()
+                .filter_map(|item| media_path(item).map(|path| (item.id.clone(), path)))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        };
+        let project = &self.project_file.as_ref()?.project;
+        let (clips, skipped) =
+            crate::audio_mixdown::mixdown_clips_from_project_with_master_override(
+                project,
+                &|id: &str| media_map.get(id).cloned(),
+                Some(1.0),
+            );
+        let hash = crate::audio_mixdown::mixdown_plan_hash(&clips);
+        Some((clips, skipped, hash))
+    }
+
+    /// Spawn the programme mixdown render worker (D12): a named
+    /// `"openreel-preview-mixdown"` thread (never bare `spawn`) with
+    /// `catch_unwind` around the whole body, capturing only owned
+    /// values (resolved ffmpeg path, the extracted `clips` plan —
+    /// already resolved to concrete source paths, so no resolver
+    /// closure needs to be `Send` — the unique temp path, generation
+    /// and plan hash). The worker renders to
+    /// `audio_preview::preview_temp_wav_path()` (D5 option 2:
+    /// unique-per-render temp, engine-owned once loaded; the
+    /// hash-named `programme_cache_path` cache of D5 option 3 is
+    /// deliberately NOT used), validates 48 kHz/stereo, and sends a
+    /// [`ProgrammeRenderResult`]. It owns the temp until a
+    /// successful send: render/validation error, panic, or send
+    /// failure (receiver dropped on project switch) deletes it.
+    /// Returns whether the worker spawned; a spawn failure latches
+    /// the failed hash + status (D9) instead of panicking.
+    /// `ffmpeg` is a parameter so tests can inject a bogus path
+    /// whose exists-check fails deterministically (§6.4).
+    fn spawn_programme_render(
+        &mut self,
+        ffmpeg: PathBuf,
+        clips: Vec<crate::audio_mixdown::MixdownClip>,
+        hash: u64,
+    ) -> bool {
+        if self.audio_programme_pending.is_some() {
+            return false; // single-pending guard (D4/D12)
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<ProgrammeRenderResult>();
+        let generation = self.audio_programme_generation;
+        let temp = crate::audio_preview::preview_temp_wav_path();
+        let worker = move || {
+            let started = Instant::now();
+            if let Some(parent) = temp.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let render_result: Result<crate::audio_preview::PreviewAudioSource, String> =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::audio_mixdown::run_mixdown_stage(&ffmpeg, &clips, &temp).and_then(
+                        |()| {
+                            let source =
+                                crate::audio_preview::PreviewAudioSource::from_wav(&temp)?;
+                            if source.sample_rate != 48_000 || source.channels != 2 {
+                                Err(format!(
+                                    "programme mixdown WAV has unexpected format {} Hz / {} channels (expected 48000 Hz / 2 channels): {}",
+                                    source.sample_rate,
+                                    source.channels,
+                                    temp.display()
+                                ))
+                            } else {
+                                Ok(source)
+                            }
+                        },
+                    )
+                })) {
+                    Ok(result) => result,
+                    Err(_) => Err("programme mixdown worker panicked".to_string()),
+                };
+            let elapsed = started.elapsed();
+            let payload_result = match &render_result {
+                Ok(source) => Ok(source.clone()),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temp);
+                    Err(error.clone())
+                }
+            };
+            let payload = ProgrammeRenderResult {
+                generation,
+                hash,
+                elapsed,
+                result: payload_result,
+            };
+            if tx.send(payload).is_err() {
+                // Receiver dropped (project switch/rebuild): the
+                // worker still owns the temp (D5) — delete it.
+                if let Ok(source) = &render_result {
+                    let _ = std::fs::remove_file(&source.wav_path);
+                }
+            }
+        };
+        match std::thread::Builder::new()
+            .name("openreel-preview-mixdown".to_string())
+            .spawn(worker)
+        {
+            Ok(_handle) => {
+                // Detached by dropping the handle (transcribe-worker
+                // pattern): the result channel + generation guard
+                // are the rendezvous, never a join on the UI thread.
+                self.audio_programme_pending = Some(ProgrammeRenderPending {
+                    hash,
+                    generation,
+                    rx,
+                    edited_since_spawn: false,
+                });
+                true
+            }
+            Err(error) => {
+                self.audio_programme_failed_hash = Some(hash);
+                self.audio_programme_loaded_hash = None;
+                self.status_line = format!(
+                    "Audio unavailable: programme mixdown failed: failed to spawn programme mixdown worker: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Poll the in-flight programme render, if any (D12, the
+    /// `poll_waveform` precedent): `Ok` + current generation loads
+    /// the validated source (engine-owned temp, D5) and arms the
+    /// `Loaded` late-start; `Ok` + stale generation discards +
+    /// deletes the temp (the only app-side deletion, D5); `Err`
+    /// latches the failed hash, reports once, and resets the P0
+    /// dedupe keys so the fallback branch runs this same frame (D9).
+    fn poll_programme_render(&mut self) {
+        // Borrow the pending slot only to snapshot its meta + try the
+        // recv; all mutation happens after that borrow ends.
+        let polled: Option<
+            Result<(u64, u64, bool, ProgrammeRenderResult), (u64, u64)>,
+        > = {
+            let Some(pending) = self.audio_programme_pending.as_ref() else {
+                return;
+            };
+            let meta = (pending.hash, pending.generation, pending.edited_since_spawn);
+            match pending.rx.try_recv() {
+                Ok(result) => Some(Ok((meta.0, meta.1, meta.2, result))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err((meta.0, meta.1)))
+                }
+            }
+        };
+        let (pending_hash, pending_generation, edited_since_spawn, result) = match polled {
+            None => return,
+            Some(Err((hash, _generation))) => {
+                // Worker died without sending (outside its
+                // catch_unwind): latch like a render error (D9).
+                self.audio_programme_pending = None;
+                self.audio_programme_failed_hash = Some(hash);
+                self.audio_programme_loaded_hash = None;
+                self.audio_source_key = None;
+                self.audio_snapshot = None;
+                self.status_line =
+                    "Audio unavailable: programme mixdown failed: programme mixdown worker exited without a result".to_string();
+                return;
+            }
+            Some(Ok((hash, generation, edited, result))) => (hash, generation, edited, result),
+        };
+        // This render is settled: clear its pending slot (only ours —
+        // the single-pending guard makes any other slot impossible,
+        // but match on generation+hash defensively).
+        if self
+            .audio_programme_pending
+            .as_ref()
+            .is_some_and(|p| p.generation == result.generation && p.hash == result.hash)
+        {
+            self.audio_programme_pending = None;
+        }
+        let _ = result.elapsed; // D11 payload (read; not persisted in P1)
+        if result.generation != self.audio_programme_generation
+            || result.generation != pending_generation
+            || result.hash != pending_hash
+        {
+            // Superseded project/render: discard + delete (D5).
+            if let Ok(source) = &result.result {
+                let _ = std::fs::remove_file(&source.wav_path);
+            }
+            return;
+        }
+        match result.result {
+            Ok(source) => {
+                if source.sample_rate != 48_000 || source.channels != 2 {
+                    let path = source.wav_path.clone();
+                    let _ = std::fs::remove_file(&path);
+                    self.audio_programme_failed_hash = Some(result.hash);
+                    self.audio_programme_loaded_hash = None;
+                    self.audio_source_key = None;
+                    self.audio_snapshot = None;
+                    self.status_line = format!(
+                        "Audio unavailable: programme mixdown failed: programme mixdown WAV has unexpected format {} Hz / {} channels (expected 48000 Hz / 2 channels): {}",
+                        source.sample_rate,
+                        source.channels,
+                        path.display()
+                    );
+                    return;
+                }
+                self.audio_programme_loaded_hash = Some(result.hash);
+                self.audio_programme_awaiting_load = true;
+                // The programme source replaces any P0 source: drop
+                // the P0 dedupe key so the transport diff is gated
+                // on programme_active (not a stale P0 path) while
+                // the engine loads, and a later P0 fallback reloads.
+                self.audio_source_key = None;
+                if !edited_since_spawn {
+                    self.audio_programme_stale = false;
+                }
+                self.audio_preview.load(source);
+            }
+            Err(error) => {
+                self.audio_programme_failed_hash = Some(result.hash);
+                self.audio_programme_loaded_hash = None;
+                self.audio_source_key = None;
+                self.audio_snapshot = None;
+                self.status_line =
+                    format!("Audio unavailable: programme mixdown failed: {error}");
+            }
+        }
+    }
+
     /// Slave the preview-audio sink to the canonical transport
     /// (T1435 P0, design §4.3/§6.3): called once per editor frame
     /// right after `transport.tick`. Diffs the transport snapshot
@@ -5055,7 +5468,27 @@ impl NativeEditorApp {
     /// audio diffs `transport.playing` directly per design, and the
     /// sink itself handles rate ≠1 (pitch follows shuttle) and
     /// reverse (silent + labelled).
-    fn sync_preview_audio(&mut self) {
+    ///
+    /// Programme branch (PREVIEW-AUDIO-P1, §5 touchpoint 6, in order):
+    /// (a) master volume push unchanged (live atomic, D2 — the bake
+    /// excludes master via the `Some(1.0)` override); (b) poll the
+    /// render worker; (c) play-edge detection from the snapshot
+    /// diff; (d) at a play edge when stale / nothing loaded, run the
+    /// render check (flush + extract + hash, D1) and reuse / spawn /
+    /// fall back (D9) — spawning suppresses audio this frame, records
+    /// the snapshot so the edge cannot re-fire, and returns (the
+    /// completion late-starts from the `Loaded` drain at the CURRENT
+    /// playhead, D4); (e) the P0 single-source block below, exactly
+    /// as before, guarded off while a programme render is pending /
+    /// awaiting its load / loaded for this project (it runs as the
+    /// labelled fallback on empty/failed/caps); (f) the transport
+    /// diff, now also enabled by an active programme source (whose
+    /// WAV origin is timeline 0, so playhead mapping is direct, D6);
+    /// (g) record the snapshot; (h) drain events, with the programme
+    /// `Loaded` late-start and engine-error failed-latch arms.
+    /// Takes `&egui::Context` (sole caller `editor_ui`) to request
+    /// repaints while a render/load is pending (D12).
+    fn sync_preview_audio(&mut self, ctx: &egui::Context) {
         use crate::audio_preview::{AudioCommand, PreviewAudioEvent, TransportSnapshot};
 
         // Master gain push (change-only): `master_linear_gain` is
@@ -5066,61 +5499,215 @@ impl NativeEditorApp {
             self.audio_preview.set_volume(volume);
         }
 
-        // Wanted source (P0): the selected clip's media file (the
-        // `load_preview_for_selection` world), else the preview
-        // pane's source (the preview-spike path).
-        let wanted = self
-            .selected_clip
-            .and_then(|idx| self.clip_media.get(idx))
-            .filter(|meta| meta.kind.has_audio())
-            .and_then(|meta| meta.path.clone())
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| {
-                self.preview
-                    .source()
-                    .map(|s| s.path.clone())
-                    .filter(|p| !p.as_os_str().is_empty())
-            });
-        if wanted != self.audio_source_key {
-            self.audio_source_key = wanted.clone();
-            // Fresh diff baseline for the new source: if the
-            // transport is playing, the diff below yields `PlayAt`.
-            self.audio_snapshot = None;
-            match &wanted {
-                Some(path) if path.is_file() => {
-                    let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
-                    if ffmpeg.is_file() {
-                        // Resolved ffmpeg program: decode on the
-                        // sink's worker (load_source handles the
-                        // starts-check/decode internally).
-                        self.audio_preview.load_source(&ffmpeg, path);
-                    } else if path
-                        .extension()
-                        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
-                        .unwrap_or(false)
-                    {
-                        // No real ffmpeg path but the source is
-                        // already WAV: stream it directly.
-                        self.audio_preview.load_wav(path);
-                    } else {
-                        // Bare program name only: the decode runner
-                        // fails its exists-check and reports an
-                        // honest EngineError via drain_events below.
-                        self.audio_preview.load_source(&ffmpeg, path);
-                    }
-                }
-                // Missing/non-file source or none selected: unload
-                // once (deduped by `audio_source_key` above).
-                _ => self.audio_preview.unload(),
-            }
+        // (b) Poll the programme render worker (D12): a settled Ok
+        // loads its source now (awaiting the engine `Loaded` event
+        // for the late-start seek/play); a settled Err latches the
+        // failed hash + resets the P0 keys so the fallback below
+        // runs this same frame.
+        self.poll_programme_render();
+        if self.audio_programme_pending.is_some() || self.audio_programme_awaiting_load {
+            // Completion / Loaded lands on a worker/engine thread;
+            // keep frames coming so poll + drain can observe it
+            // even while the user is paused (D12).
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
+        // (c) Current snapshot + play-edge detection: the mirror of
+        // `snapshot_is_audibly_playing` (playing with a positive
+        // sanitized rate, via the pub `clamp_rate_preview`) on
+        // prev/cur. The diff in (f) still owns PlayAt/Seek/Pause —
+        // this only decides whether the render check runs (D4).
         let cur = TransportSnapshot {
             playing: self.transport.playing,
             rate: self.transport.rate,
             playhead_sec: self.transport.playhead_sec,
             loop_enabled: self.transport.loop_enabled,
         };
+        let cur_audibly_playing =
+            cur.playing && crate::audio_preview::clamp_rate_preview(cur.rate) > 0.0;
+        let prev_audibly_playing = self.audio_snapshot.map_or(false, |prev| {
+            prev.playing && crate::audio_preview::clamp_rate_preview(prev.rate) > 0.0
+        });
+        let play_edge = cur_audibly_playing && !prev_audibly_playing;
+
+        // (d) Render check at the play edge ONLY (D4): flush +
+        // extract + hash, then reuse / spawn / fallback. A spawn
+        // suppresses this frame's audio entirely (video plays
+        // silent behind the Preparing status) and returns after
+        // recording the snapshot; empty/failed/caps clear the
+        // loaded programme + P0 dedupe keys and fall through to the
+        // P0 block in (e) as the labelled fallback (D9).
+        let mut programme_fallback = false;
+        if play_edge
+            && self.project_file.is_some()
+            && self.audio_programme_pending.is_none()
+            && (self.audio_programme_stale || self.audio_programme_loaded_hash.is_none())
+        {
+            if let Some((clips, skipped, hash)) = self.programme_plan_and_hash() {
+                let duration_sec = programme_plan_duration_sec(&clips);
+                let decision = programme_render_decision(
+                    clips.len(),
+                    duration_sec,
+                    hash,
+                    self.audio_programme_loaded_hash,
+                    self.audio_programme_failed_hash,
+                    false,
+                );
+                match decision {
+                    ProgrammeDecision::WaitPending => {
+                        // Unreachable (guarded !pending above); keep
+                        // the diff suppressed via the pending guard.
+                    }
+                    ProgrammeDecision::EmptyPlan => {
+                        self.audio_programme_loaded_hash = None;
+                        self.audio_source_key = None;
+                        self.audio_snapshot = None;
+                        programme_fallback = true;
+                        if skipped > 0 && self.audio_programme_failed_hash != Some(hash) {
+                            // Once per (empty-plan) hash: reuse the
+                            // failed latch as the status-once byte —
+                            // an empty plan never reaches the failed
+                            // arm below (EmptyPlan precedes it), and
+                            // any later non-empty hash differs.
+                            self.audio_programme_failed_hash = Some(hash);
+                            self.status_line = format!(
+                                "Audio unavailable: no audible programme clips ({skipped} clip(s) skipped (missing media))"
+                            );
+                        }
+                    }
+                    ProgrammeDecision::CapsExceeded => {
+                        let first_failure = self.audio_programme_failed_hash != Some(hash);
+                        self.audio_programme_failed_hash = Some(hash);
+                        self.audio_programme_loaded_hash = None;
+                        self.audio_source_key = None;
+                        self.audio_snapshot = None;
+                        programme_fallback = true;
+                        if first_failure {
+                            self.status_line = if programme_caps_exceeded(
+                                duration_sec,
+                                0,
+                            ) {
+                                format!(
+                                    "Audio unavailable: programme mixdown failed: programme exceeds preview caps (duration {duration_sec:.1}s > {PROGRAMME_PREVIEW_MAX_DURATION_SEC:.0}s)"
+                                )
+                            } else {
+                                format!(
+                                    "Audio unavailable: programme mixdown failed: programme exceeds preview caps ({} clips > {PROGRAMME_PREVIEW_MAX_CLIPS})",
+                                    clips.len()
+                                )
+                            };
+                        }
+                    }
+                    ProgrammeDecision::FailedHash => {
+                        self.audio_programme_loaded_hash = None;
+                        self.audio_source_key = None;
+                        self.audio_snapshot = None;
+                        programme_fallback = true;
+                        // Status was set once when the hash latched
+                        // (poll/spawn/caps); do not repeat it (D9).
+                    }
+                    ProgrammeDecision::ReuseLoaded => {
+                        self.audio_programme_stale = false;
+                    }
+                    ProgrammeDecision::Render => {
+                        let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                        if self.spawn_programme_render(ffmpeg, clips, hash) {
+                            self.status_line = if skipped > 0 {
+                                format!(
+                                    "Preparing programme preview audio… ({skipped} clip(s) skipped)"
+                                )
+                            } else {
+                                "Preparing programme preview audio…".to_string()
+                            };
+                            // Record the snapshot so this play edge
+                            // cannot re-fire while rendering; the
+                            // completion late-starts from the drain
+                            // (h) at the then-current playhead (D4).
+                            self.audio_snapshot = Some(cur);
+                            ctx.request_repaint_after(Duration::from_millis(50));
+                            return;
+                        }
+                        // Thread-spawn failure: spawn_programme_render
+                        // already latched the failed hash + status.
+                        self.audio_programme_loaded_hash = None;
+                        self.audio_source_key = None;
+                        self.audio_snapshot = None;
+                        programme_fallback = true;
+                    }
+                }
+            }
+        }
+
+        // Programme-active gate for (e)/(f): a programme source owns
+        // the sink while a render is pending, while its load awaits
+        // the engine `Loaded`, or while a programme WAV is loaded —
+        // unless this frame's check just fell back (which cleared
+        // the loaded hash). Mid-playback edits do NOT clear the
+        // loaded hash (stale only, D4), so the old mix keeps playing
+        // and P0 stays suppressed until the next play edge.
+        let programme_active = self.project_file.is_some()
+            && self.audio_programme_pending.is_none()
+            && !self.audio_programme_awaiting_load
+            && self.audio_programme_loaded_hash.is_some()
+            && self.audio_preview.is_loaded();
+        let suppress_p0 = !programme_fallback
+            && self.project_file.is_some()
+            && (self.audio_programme_pending.is_some()
+                || self.audio_programme_awaiting_load
+                || self.audio_programme_loaded_hash.is_some());
+
+        // Wanted source (P0): the selected clip's media file (the
+        // `load_preview_for_selection` world), else the preview
+        // pane's source (the preview-spike path). Guarded off while
+        // a programme source owns the sink (e above); on fallback it
+        // runs exactly as before.
+        if !suppress_p0 {
+            let wanted = self
+                .selected_clip
+                .and_then(|idx| self.clip_media.get(idx))
+                .filter(|meta| meta.kind.has_audio())
+                .and_then(|meta| meta.path.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| {
+                    self.preview
+                        .source()
+                        .map(|s| s.path.clone())
+                        .filter(|p| !p.as_os_str().is_empty())
+                });
+            if wanted != self.audio_source_key {
+                self.audio_source_key = wanted.clone();
+                // Fresh diff baseline for the new source: if the
+                // transport is playing, the diff below yields `PlayAt`.
+                self.audio_snapshot = None;
+                match &wanted {
+                    Some(path) if path.is_file() => {
+                        let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                        if ffmpeg.is_file() {
+                            // Resolved ffmpeg program: decode on the
+                            // sink's worker (load_source handles the
+                            // starts-check/decode internally).
+                            self.audio_preview.load_source(&ffmpeg, path);
+                        } else if path
+                            .extension()
+                            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
+                            .unwrap_or(false)
+                        {
+                            // No real ffmpeg path but the source is
+                            // already WAV: stream it directly.
+                            self.audio_preview.load_wav(path);
+                        } else {
+                            // Bare program name only: the decode runner
+                            // fails its exists-check and reports an
+                            // honest EngineError via drain_events below.
+                            self.audio_preview.load_source(&ffmpeg, path);
+                        }
+                    }
+                    // Missing/non-file source or none selected: unload
+                    // once (deduped by `audio_source_key` above).
+                    _ => self.audio_preview.unload(),
+                }
+            }
+        }
         // Rate push on change: latches reverse-shuttle silence in
         // the sink even when the diff command is just `Pause`.
         if let Some(prev) = &self.audio_snapshot {
@@ -5134,7 +5721,7 @@ impl NativeEditorApp {
             playhead_sec: cur.playhead_sec,
             loop_enabled: cur.loop_enabled,
         });
-        if self.audio_source_key.is_some() {
+        if self.audio_source_key.is_some() || programme_active {
             match crate::audio_preview::transport_command_for(
                 &prev,
                 &cur,
@@ -5154,15 +5741,43 @@ impl NativeEditorApp {
         }
         self.audio_snapshot = Some(cur);
 
-        // Surface sink failures honestly; `Loaded`/`Finished` stay
-        // silent (status_line carries transient action messages).
+        // Surface sink failures honestly. `Finished` stays silent
+        // (status_line carries transient action messages); a
+        // programme `Loaded` late-starts at the CURRENT playhead
+        // (D4 — never the stale play-press position, and only once
+        // the engine has set loaded=true before emitting Loaded,
+        // so seek/play_at delegate correctly); an engine error
+        // while awaiting a programme load latches that hash failed
+        // (the hash is kept in loaded_hash until this drain, §4)
+        // so the next play falls back to P0 without re-rendering.
         for event in self.audio_preview.drain_events() {
             match event {
                 PreviewAudioEvent::EngineError(message)
                 | PreviewAudioEvent::StreamError(message) => {
                     self.status_line = format!("Audio unavailable: {message}");
+                    if self.audio_programme_awaiting_load {
+                        self.audio_programme_awaiting_load = false;
+                        if let Some(hash) = self.audio_programme_loaded_hash.take() {
+                            self.audio_programme_failed_hash = Some(hash);
+                        }
+                    }
                 }
-                PreviewAudioEvent::Loaded { .. } | PreviewAudioEvent::Finished => {}
+                PreviewAudioEvent::Loaded { .. } => {
+                    if self.audio_programme_awaiting_load {
+                        self.audio_programme_awaiting_load = false;
+                        self.audio_preview.set_rate(self.transport.rate);
+                        if self.transport.playing {
+                            if let Err(error) =
+                                self.audio_preview.play_at(self.transport.playhead_sec)
+                            {
+                                self.status_line = format!("Audio unavailable: {error}");
+                            }
+                        } else {
+                            self.audio_preview.seek(self.transport.playhead_sec);
+                        }
+                    }
+                }
+                PreviewAudioEvent::Finished => {}
             }
         }
     }
@@ -5722,9 +6337,11 @@ impl NativeEditorApp {
         // preview pane's own tick is disabled by the bridge below).
         let dt = ctx.input(|i| i.predicted_dt) as f64;
         self.transport.tick(dt);
-        // T1435 P0: slave preview audio to the post-tick transport
-        // (editor screen only, never inside `central_preview_ui`).
-        self.sync_preview_audio();
+        // T1435 P0 + PREVIEW-AUDIO-P1: slave preview audio to the
+        // post-tick transport (editor screen only, never inside
+        // `central_preview_ui`); ctx drives repaint polling while a
+        // programme render/load is pending (D12).
+        self.sync_preview_audio(ctx);
 
         self.reconcile_inspector();
 
@@ -7134,8 +7751,10 @@ mod tests {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
         let mut file = minimal_project_file(&state);
-        let mut overlay = crate::shapes::ShapeOverlayClip::default();
-        overlay.id = "shape-1".to_string();
+        let overlay = crate::shapes::ShapeOverlayClip {
+            id: "shape-1".to_string(),
+            ..Default::default()
+        };
         let mut shape = crate::shapes::overlay_clip_to_model(&overlay, "track-1");
         // Legacy panel defaults: unit scale centred on the frame.
         shape.transform.position = model::Point { x: 0.5, y: 0.5 };
@@ -7436,6 +8055,14 @@ mod tests {
         );
         assert!(!app.audio_preview.is_loaded());
         assert_eq!(app.audio_source_key, None);
+        // PREVIEW-AUDIO-P1 §5: the six programme fields start idle
+        // in `blank` (a rebuild/load arms stale + first-play check).
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert_eq!(app.audio_programme_failed_hash, None);
+        assert!(!app.audio_programme_stale);
+        assert_eq!(app.audio_programme_generation, 0);
+        assert!(app.audio_programme_pending.is_none());
+        assert!(!app.audio_programme_awaiting_load);
     }
 
     #[test]
@@ -7474,9 +8101,11 @@ mod tests {
     fn open_export_dialog_seeds_format_and_dir_from_settings() {
         // §S3: supported stored format seeds the dialog; the output
         // directory seeds a parent-less dialog path.
-        let mut settings = settings::Settings::default();
-        settings.export_format = "mkv".to_string();
-        settings.last_export_dir = Some("/tmp/exports".to_string());
+        let settings = settings::Settings {
+            export_format: "mkv".to_string(),
+            last_export_dir: Some("/tmp/exports".to_string()),
+            ..Default::default()
+        };
         let mut app = NativeEditorApp::blank(settings);
         app.open_export_dialog();
         assert_eq!(
@@ -7490,8 +8119,10 @@ mod tests {
 
         // §S3.1 trap: stored mov/webm must not be silently coerced —
         // dialog format unchanged, status names the stored value.
-        let mut settings = settings::Settings::default();
-        settings.export_format = "webm".to_string();
+        let settings = settings::Settings {
+            export_format: "webm".to_string(),
+            ..Default::default()
+        };
         let mut app = NativeEditorApp::blank(settings);
         app.export_dialog.settings.format = crate::export::ExportFormat::Mkv;
         app.open_export_dialog();
@@ -7682,16 +8313,316 @@ mod tests {
     fn sync_preview_audio_idle_without_source_is_noop() {
         // T1435: with nothing selected/loaded the sync must not
         // spawn, load, or panic — and it records the diff baseline.
+        // PREVIEW-AUDIO-P1: with no typed project the programme
+        // branch is invisible here (byte-identical idle behaviour).
         let mut app = NativeEditorApp::blank(settings::Settings::default());
-        app.sync_preview_audio();
+        app.sync_preview_audio(&egui::Context::default());
         assert!(!app.audio_preview.is_loaded());
         assert_eq!(app.audio_source_key, None);
         assert!(app.audio_snapshot.is_some());
+        assert!(app.audio_programme_pending.is_none());
         // Playing with no source: still no load/play attempt.
         app.transport.play();
-        app.sync_preview_audio();
+        app.sync_preview_audio(&egui::Context::default());
         assert!(!app.audio_preview.is_loaded());
         assert!(!app.audio_preview.is_playing());
+        assert!(app.audio_programme_pending.is_none());
+        assert_eq!(app.audio_programme_loaded_hash, None);
+    }
+
+    #[test]
+    fn programme_caps_exceeded_table() {
+        // D10 boundary table: caps are strict-greater (at-cap passes).
+        let cases: [(f64, usize, bool); 8] = [
+            (0.0, 0, false),
+            (10.0, 1, false),
+            (PROGRAMME_PREVIEW_MAX_DURATION_SEC, 1, false),
+            (PROGRAMME_PREVIEW_MAX_DURATION_SEC, PROGRAMME_PREVIEW_MAX_CLIPS, false),
+            (PROGRAMME_PREVIEW_MAX_DURATION_SEC + 0.1, 1, true),
+            (10.0, PROGRAMME_PREVIEW_MAX_CLIPS + 1, true),
+            (f64::INFINITY, 1, true),
+            (f64::NAN, 1, true),
+        ];
+        for (duration_sec, clip_count, expected) in cases {
+            assert_eq!(
+                programme_caps_exceeded(duration_sec, clip_count),
+                expected,
+                "duration={duration_sec} clips={clip_count}"
+            );
+        }
+        // Plan duration folds the furthest timeline end (D10).
+        let clips = vec![
+            crate::audio_mixdown::MixdownClip::new(
+                PathBuf::from("a.wav"),
+                0.0,
+                4.0,
+                10.0,
+            ),
+            crate::audio_mixdown::MixdownClip::new(
+                PathBuf::from("b.wav"),
+                0.0,
+                2.0,
+                100.0,
+            ),
+        ];
+        assert_eq!(programme_plan_duration_sec(&clips), 102.0);
+        assert_eq!(programme_plan_duration_sec(&[]), 0.0);
+    }
+
+    #[test]
+    fn programme_render_decision_table() {
+        // §6.3 ladder: pending waits; empty plan (incl. the
+        // hash-of-empty-plan case) falls back; caps fall back;
+        // failed hash falls back; loaded hash reuses; else render.
+        use ProgrammeDecision as D;
+        let empty_hash = crate::audio_mixdown::mixdown_plan_hash(&[]);
+        assert_eq!(
+            programme_render_decision(0, 0.0, empty_hash, None, None, false),
+            D::EmptyPlan
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, Some(7), None, true),
+            D::WaitPending,
+            "pending wins over every other arm"
+        );
+        assert_eq!(
+            programme_render_decision(0, 0.0, empty_hash, None, None, true),
+            D::WaitPending
+        );
+        assert_eq!(
+            programme_render_decision(
+                1,
+                PROGRAMME_PREVIEW_MAX_DURATION_SEC + 1.0,
+                7,
+                None,
+                None,
+                false
+            ),
+            D::CapsExceeded
+        );
+        assert_eq!(
+            programme_render_decision(
+                PROGRAMME_PREVIEW_MAX_CLIPS + 1,
+                10.0,
+                7,
+                None,
+                None,
+                false
+            ),
+            D::CapsExceeded
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, None, Some(7), false),
+            D::FailedHash
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, Some(7), Some(7), false),
+            D::FailedHash,
+            "failed latch precedes reuse for the same hash"
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, Some(7), Some(9), false),
+            D::ReuseLoaded
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, Some(9), Some(9), false),
+            D::Render,
+            "a plan change misses both latches and renders again"
+        );
+        assert_eq!(
+            programme_render_decision(1, 10.0, 7, None, None, false),
+            D::Render
+        );
+    }
+
+    #[test]
+    fn programme_plan_and_hash_empty_for_clip_free_project() {
+        // Blank harness: a typed clip-free project yields the empty
+        // plan + its defined hash, so no programme branch fires and
+        // the P0/idle path stays in charge (D9 step 2).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        let (clips, skipped, hash) = app
+            .programme_plan_and_hash()
+            .expect("typed project yields a plan tuple");
+        assert!(clips.is_empty());
+        assert_eq!(skipped, 0);
+        assert_eq!(hash, crate::audio_mixdown::mixdown_plan_hash(&[]));
+        // No typed project at all: no plan (P0 only).
+        let mut bare = NativeEditorApp::blank(settings::Settings::default());
+        assert!(bare.programme_plan_and_hash().is_none());
+    }
+
+    #[test]
+    fn programme_poll_error_latches_failed_hash_and_resets_p0_keys() {
+        // Failed-hash latch pure state transition (D9 step 4): an
+        // injected Err result latches failed_hash, clears the loaded
+        // hash, resets the P0 dedupe keys, and reports once.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let hash = 0x1625_0001_u64;
+        let (tx, rx) = std::sync::mpsc::channel::<ProgrammeRenderResult>();
+        tx.send(ProgrammeRenderResult {
+            generation: app.audio_programme_generation,
+            hash,
+            elapsed: Duration::from_millis(1),
+            result: Err("ffmpeg not found: bogus".to_string()),
+        })
+        .expect("send result");
+        app.audio_programme_pending = Some(ProgrammeRenderPending {
+            hash,
+            generation: app.audio_programme_generation,
+            rx,
+            edited_since_spawn: false,
+        });
+        app.audio_programme_loaded_hash = Some(999);
+        app.audio_source_key = Some(PathBuf::from("stale-p0.wav"));
+        app.audio_snapshot = Some(crate::audio_preview::TransportSnapshot::default());
+        app.poll_programme_render();
+        assert!(app.audio_programme_pending.is_none());
+        assert_eq!(app.audio_programme_failed_hash, Some(hash));
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert_eq!(app.audio_source_key, None);
+        assert!(app.audio_snapshot.is_none());
+        assert!(
+            app.status_line.contains("programme mixdown failed"),
+            "{}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn programme_spawn_bogus_ffmpeg_fails_and_latches() {
+        // §6.4 shape via the injectable ffmpeg seam: a bogus program
+        // path fails the worker exists-check deterministically (no
+        // real ffmpeg needed), and polling latches the failed hash.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let clip = crate::audio_mixdown::MixdownClip::new(
+            PathBuf::from("openreel-t1625-no-such-source.wav"),
+            0.0,
+            4.0,
+            0.0,
+        );
+        let hash = 0x1625_0001_u64;
+        assert!(app.spawn_programme_render(
+            PathBuf::from("openreel-t1625-no-such-ffmpeg"),
+            vec![clip],
+            hash,
+        ));
+        assert_eq!(
+            app.audio_programme_pending.as_ref().map(|p| p.hash),
+            Some(hash)
+        );
+        for _ in 0..200 {
+            app.poll_programme_render();
+            if app.audio_programme_failed_hash == Some(hash) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.audio_programme_failed_hash, Some(hash));
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert!(app.audio_programme_pending.is_none());
+        assert!(
+            app.status_line.contains("programme mixdown failed")
+                && app.status_line.contains("ffmpeg not found"),
+            "{}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn programme_play_edge_spawns_render_for_typed_project() {
+        // §6.4.1 (deterministic head): a typed project with one
+        // audio-capable clip, transport play() -> first sync spawns
+        // the pending render + Preparing status, no load issued yet.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let pool_item =
+            media_pool::MediaItem::new("openreel-t1625-no-such-source.wav");
+        let mut media_item =
+            model_media_item(&pool_item, "media-1".to_string(), (640, 360));
+        media_item.metadata.has_audio = Some(true);
+        file.project.media_library.items.push(media_item);
+        file.project.timeline.tracks[1].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-2".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        let (clips, skipped, expected_hash) = app
+            .programme_plan_and_hash()
+            .expect("typed project yields a plan");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            expected_hash,
+            crate::audio_mixdown::mixdown_plan_hash(&clips)
+        );
+
+        app.transport.play();
+        app.sync_preview_audio(&egui::Context::default());
+        assert_eq!(
+            app.audio_programme_pending.as_ref().map(|p| p.hash),
+            Some(expected_hash),
+            "play edge spawned the programme render"
+        );
+        assert!(
+            app.status_line.contains("Preparing programme preview audio"),
+            "{}",
+            app.status_line
+        );
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert!(!app.audio_programme_awaiting_load);
+        assert!(app.audio_snapshot.is_some());
+    }
+
+    #[test]
+    fn programme_mark_dirty_and_rebuild_reset_state() {
+        // D4 stale hook + §4 rebuild reset: mark_dirty arms stale
+        // (and flags an in-flight render as edited); rebuild bumps
+        // the generation and clears every programme slot.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.audio_programme_stale);
+        app.mark_dirty();
+        assert!(app.audio_programme_stale);
+
+        let generation = app.audio_programme_generation;
+        app.audio_programme_loaded_hash = Some(1);
+        app.audio_programme_failed_hash = Some(2);
+        app.audio_programme_awaiting_load = true;
+        let (tx, rx) = std::sync::mpsc::channel::<ProgrammeRenderResult>();
+        drop(tx);
+        app.audio_programme_pending = Some(ProgrammeRenderPending {
+            hash: 3,
+            generation,
+            rx,
+            edited_since_spawn: false,
+        });
+        app.mark_dirty();
+        assert!(
+            app.audio_programme_pending
+                .as_ref()
+                .is_some_and(|p| p.edited_since_spawn),
+            "edit during render is remembered by the pending slot"
+        );
+        app.rebuild_from_project();
+        assert_eq!(
+            app.audio_programme_generation,
+            generation.wrapping_add(1)
+        );
+        assert_eq!(app.audio_programme_loaded_hash, None);
+        assert_eq!(app.audio_programme_failed_hash, None);
+        assert!(app.audio_programme_pending.is_none());
+        assert!(!app.audio_programme_awaiting_load);
+        assert!(app.audio_programme_stale);
+        assert!(!app.audio_preview.is_loaded());
     }
 
     #[test]
@@ -8287,8 +9218,10 @@ mod tests {
     fn autosave_restart_gates_and_mark_dirty_coalesces() {
         // Disabled seed: the spawned worker must never write a real
         // autosave file during this gate/coalesce test.
-        let mut test_settings = settings::Settings::default();
-        test_settings.autosave = false;
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
         let mut app = NativeEditorApp::blank(test_settings);
         app.mark_dirty();
         assert!(app.dirty);

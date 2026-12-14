@@ -35,13 +35,26 @@
 //! them: it runs `ffmpeg -hide_banner -filters` and feeds stdout to
 //! [`parse_filter_names`].
 //!
-//! Pure text/env-getter logic here, plus that single `-filters`
-//! runner: no I/O beyond the caller's injected env getter
-//! ([`find_program_from_env`] wraps `std::env::var`) and the runner's
-//! one subprocess.
+//! [`run_command_timed`] / [`probe_filter_names_with_timeout`] (T1621,
+//! `RUNNER-TIMEOUT-POLICY` T1612 §4/§8) are the shared timed-spawn
+//! helper and the class-A timed variant of the `-filters` runner,
+//! plus the pure §4.3 budget helpers ([`scaled_timeout`],
+//! [`runner_timeout_override_with`], [`effective_timeout`]).
+//!
+//! Pure text/env-getter logic here, plus the `-filters` runners and
+//! the timed spawn helper: no I/O beyond the caller's injected env
+//! getter ([`find_program_from_env`] wraps `std::env::var`), the
+//! runners' subprocesses and the helper's optional temp files.
 
-use std::path::Path;
-use std::process::Command;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 /// Which ffmpeg-family program to resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -525,6 +538,9 @@ pub fn missing_filters(names: &[String], wanted: &[&str]) -> Vec<String> {
 /// [`stderr_tail`] (empty stderr keeps the exit status in the
 /// message). On success stdout is lossy-decoded and parsed with
 /// [`parse_filter_names`]. No path through this function panics.
+/// Unbounded; prefer the timed variant
+/// [`probe_filter_names_with_timeout`] (RUNNER-TIMEOUT-POLICY T1612
+/// §8 P1-1).
 pub fn probe_filter_names(ffmpeg: &Path) -> Result<Vec<String>, String> {
     if !ffmpeg.exists() {
         return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
@@ -551,6 +567,527 @@ pub fn probe_filter_names(ffmpeg: &Path) -> Result<Vec<String>, String> {
 /// as in [`has_filter`].
 pub fn filter_available(ffmpeg: &Path, name: &str) -> Result<bool, String> {
     Ok(has_filter(&probe_filter_names(ffmpeg)?, name))
+}
+
+// --- Shared timed-spawn helper (RUNNER-TIMEOUT-POLICY T1612 §4) ----------
+// One generic bounded one-shot spawn for the class-A (probe) and
+// class-B (decode) runners of §1 rows 1-14, generalising the shipped
+// T1514 tempfile pattern in `crate::probe`. Existing unbounded runners
+// are untouched; production call sites switch to the timed variants
+// and compute `opts.timeout` themselves (§5 budgets, §3.4 env
+// override) -- this helper never reads the environment, never probes
+// for a duration, and never applies an existence policy (§4.2.8).
+
+/// Where one stdio channel of a timed spawn goes (§4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSink {
+    /// `Stdio::null()` -- the channel is discarded.
+    Null,
+    /// Piped and drained by a reader thread for the whole run.
+    /// Stdout is retained in full; stderr retains only its trailing
+    /// 64 KiB (the `playback::STDERR_KEEP_BYTES` precedent).
+    Capture,
+    /// Redirected to a helper-owned temp file the caller reads and
+    /// deletes (see [`TimedRunOutput`]); the T1514/T1544 pattern for
+    /// unbounded channels (probe JSON, loudnorm statistics).
+    TempFile,
+}
+
+/// Structured failure of [`run_command_timed`]. Callers format their
+/// own legacy `String` from these variants -- the helper imposes no
+/// message shape, so golden-pinned runner strings are preserved
+/// verbatim (§6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimedRunError {
+    /// The child could not be spawned (carries the io error's
+    /// display).
+    SpawnFailed(String),
+    /// `try_wait` failed, or a reader/tempfile operation failed
+    /// mid-run (carries context). The child was killed and reaped
+    /// where it was still running.
+    WaitFailed(String),
+    /// The deadline expired (or the timeout was zero, before spawn).
+    /// The child was killed and reaped.
+    Timeout(Duration),
+    /// The cancel flag was set (checked before the deadline at every
+    /// poll, and before spawn). The child was killed and reaped.
+    Cancelled,
+}
+
+/// Successful result of [`run_command_timed`] (§4.1). On `Ok` the
+/// child has exited and `status` is always present.
+#[derive(Debug)]
+pub struct TimedRunOutput {
+    /// Exit status of the reaped child.
+    pub status: std::process::ExitStatus,
+    /// Full stdout -- non-empty only when `stdout == Capture`.
+    pub stdout: Vec<u8>,
+    /// Trailing at most 64 KiB of stderr -- populated only when
+    /// `stderr == Capture`.
+    pub stderr_tail: Vec<u8>,
+    /// Tempfile holding stdout when `stdout == TempFile`. Ownership
+    /// passes to the caller, who deletes it (on every path,
+    /// mirroring the T1514 checklist). `None` otherwise.
+    pub stdout_file: Option<PathBuf>,
+    /// Tempfile holding stderr when `stderr == TempFile`. Same
+    /// ownership rule as `stdout_file`.
+    pub stderr_file: Option<PathBuf>,
+}
+
+/// Options for [`run_command_timed`] (§4.1).
+pub struct TimedRunOpts<'a> {
+    /// Absolute budget for the whole spawn. `Duration::ZERO` is an
+    /// immediate `Timeout` before spawn (T1514 precedent) --
+    /// production callers never pass zero; tests use it to prove
+    /// no-spawn.
+    pub timeout: Duration,
+    /// Optional cancellation flag, polled with the deadline.
+    pub cancel: Option<&'a AtomicBool>,
+    pub stdout: CaptureSink,
+    pub stderr: CaptureSink,
+    /// `try_wait` poll cadence (house default 10 ms).
+    pub poll_interval: Duration,
+    /// Windows `CREATE_NO_WINDOW` (0x0800_0000) where the platform
+    /// supports it; ignored elsewhere.
+    pub no_window: bool,
+}
+
+impl<'a> TimedRunOpts<'a> {
+    /// Defaults: timeout as given, no cancel, both channels captured,
+    /// 10 ms poll, no window flag.
+    pub fn new(timeout: Duration) -> Self {
+        TimedRunOpts {
+            timeout,
+            cancel: None,
+            stdout: CaptureSink::Capture,
+            stderr: CaptureSink::Capture,
+            poll_interval: RUNNER_POLL_INTERVAL,
+            no_window: false,
+        }
+    }
+
+    /// Builder-style channel/cancel setters (§4.1).
+    pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Builder-style channel/cancel setters (§4.1).
+    pub fn with_sinks(mut self, stdout: CaptureSink, stderr: CaptureSink) -> Self {
+        self.stdout = stdout;
+        self.stderr = stderr;
+        self
+    }
+
+    /// Builder-style channel/cancel setters (§4.1).
+    pub fn with_no_window(mut self, yes: bool) -> Self {
+        self.no_window = yes;
+        self
+    }
+}
+
+/// The poll cadence every in-tree timed runner uses (§4.1).
+pub const RUNNER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Bytes of trailing stderr retained for a `Capture` stderr sink
+/// (§4.2.5).
+const STDERR_CAPTURE_KEEP_BYTES: usize = 64 * 1024;
+
+/// Process-wide counter for helper temp files (§4.2.6, the T1514
+/// `TEMP_COUNTER` pattern).
+static TIMED_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `temp_dir()` joined with `openreel-timed-{pid}-{counter}-{suffix}`
+/// for one `TempFile` channel (§4.2.6).
+fn timed_temp_file(suffix: &str) -> Result<(PathBuf, std::fs::File), TimedRunError> {
+    let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "openreel-timed-{}-{}-{suffix}",
+        std::process::id(),
+        counter
+    ));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            TimedRunError::WaitFailed(format!(
+                "failed to create timed temp file {}: {e}",
+                path.display()
+            ))
+        })?;
+    Ok((path, file))
+}
+
+fn remove_timed_temp(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn cleanup_timed_temps(stdout_file: &Option<PathBuf>, stderr_file: &Option<PathBuf>) {
+    if let Some(path) = stdout_file {
+        remove_timed_temp(path);
+    }
+    if let Some(path) = stderr_file {
+        remove_timed_temp(path);
+    }
+}
+
+/// Drain a captured stdout pipe to EOF in full (§4.2.4).
+fn spawn_stdout_capture<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Result<Vec<u8>, String>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        Ok(buf)
+    })
+}
+
+/// Drain a captured stderr pipe, retaining only the trailing
+/// `STDERR_CAPTURE_KEEP_BYTES` (§4.2.4/§4.2.5).
+fn spawn_stderr_tail_capture<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Result<Vec<u8>, String>> {
+    std::thread::spawn(move || {
+        let mut tail: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&chunk[..n]);
+            if tail.len() > STDERR_CAPTURE_KEEP_BYTES {
+                tail.drain(..tail.len() - STDERR_CAPTURE_KEEP_BYTES);
+            }
+        }
+        Ok(tail)
+    })
+}
+
+/// Spawn `program` with `args`, enforce `opts.timeout`/`opts.cancel`,
+/// and return the child's status plus captured channels (§4.1).
+/// Stdin is always nulled (every one-shot runner in §1 nulls it; the
+/// stdin-feeding encode runners are explicitly not clients).
+///
+/// Semantics (§4.2): pre-spawn, a set cancel flag yields
+/// [`TimedRunError::Cancelled`] and then a zero timeout yields
+/// `Timeout(Duration::ZERO)`, neither spawning; the deadline is
+/// `Instant::now().checked_add(timeout)` after spawn (overflow means
+/// no deadline rather than a panic); each poll checks cancel, then
+/// `try_wait`, then the deadline, sleeping
+/// `min(poll_interval, deadline - now)`. On timeout, cancel or
+/// `try_wait` failure the child is killed and best-effort reaped,
+/// helper tempfiles are removed, and the structured error is
+/// returned -- the child is never leaked and never bare-waited on an
+/// abnormal path. `Capture` channels are drained by reader threads
+/// started immediately after spawn and joined only on the
+/// natural-exit path; on kill paths the reader handles are dropped
+/// (detached). On every error path the helper removes its own
+/// tempfiles before returning; on success their ownership transfers
+/// via [`TimedRunOutput`]. No environment access, no logging, and
+/// no program-existence policy (§4.2.8).
+pub fn run_command_timed(
+    program: &OsStr,
+    args: &[OsString],
+    opts: &TimedRunOpts<'_>,
+) -> Result<TimedRunOutput, TimedRunError> {
+    // §4.2.1 pre-spawn order: cancel first, then zero timeout.
+    if let Some(flag) = opts.cancel {
+        if flag.load(Ordering::SeqCst) {
+            return Err(TimedRunError::Cancelled);
+        }
+    }
+    if opts.timeout.is_zero() {
+        return Err(TimedRunError::Timeout(Duration::ZERO));
+    }
+
+    // §4.2.6 tempfiles (created only after the pre-spawn checks, so a
+    // zero-timeout/cancelled call never creates one).
+    let mut stdout_temp_path: Option<PathBuf> = None;
+    let mut stdout_temp_file: Option<std::fs::File> = None;
+    if opts.stdout == CaptureSink::TempFile {
+        match timed_temp_file("stdout") {
+            Ok((path, file)) => {
+                stdout_temp_path = Some(path);
+                stdout_temp_file = Some(file);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut stderr_temp_path: Option<PathBuf> = None;
+    let mut stderr_temp_file: Option<std::fs::File> = None;
+    if opts.stderr == CaptureSink::TempFile {
+        match timed_temp_file("stderr") {
+            Ok((path, file)) => {
+                stderr_temp_path = Some(path);
+                stderr_temp_file = Some(file);
+            }
+            Err(e) => {
+                cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                return Err(e);
+            }
+        }
+    }
+
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    command.stdout(match opts.stdout {
+        CaptureSink::Null => Stdio::null(),
+        CaptureSink::Capture => Stdio::piped(),
+        CaptureSink::TempFile => match stdout_temp_file.take() {
+            Some(file) => Stdio::from(file),
+            None => Stdio::null(),
+        },
+    });
+    command.stderr(match opts.stderr {
+        CaptureSink::Null => Stdio::null(),
+        CaptureSink::Capture => Stdio::piped(),
+        CaptureSink::TempFile => match stderr_temp_file.take() {
+            Some(file) => Stdio::from(file),
+            None => Stdio::null(),
+        },
+    });
+    #[cfg(windows)]
+    if opts.no_window {
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+            return Err(TimedRunError::SpawnFailed(e.to_string()));
+        }
+    };
+
+    // §4.2.2 deadline after spawn; overflow means no deadline.
+    let deadline = Instant::now().checked_add(opts.timeout);
+
+    // §4.2.4 reader threads start immediately after spawn.
+    let mut stdout_reader: Option<std::thread::JoinHandle<Result<Vec<u8>, String>>> = None;
+    if opts.stdout == CaptureSink::Capture {
+        if let Some(pipe) = child.stdout.take() {
+            stdout_reader = Some(spawn_stdout_capture(pipe));
+        }
+    }
+    let mut stderr_reader: Option<std::thread::JoinHandle<Result<Vec<u8>, String>>> = None;
+    if opts.stderr == CaptureSink::Capture {
+        if let Some(pipe) = child.stderr.take() {
+            stderr_reader = Some(spawn_stderr_tail_capture(pipe));
+        }
+    }
+
+    loop {
+        // §7 precedence: cancel before `try_wait`, before deadline.
+        if let Some(flag) = opts.cancel {
+            if flag.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                return Err(TimedRunError::Cancelled);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Natural exit: join the reader threads (§4.2.4).
+                let stdout = match stdout_reader.take() {
+                    Some(handle) => match handle.join() {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(e)) => {
+                            cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                            return Err(TimedRunError::WaitFailed(e));
+                        }
+                        Err(_) => {
+                            cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                            return Err(TimedRunError::WaitFailed(
+                                "timed stdout reader panicked".to_string(),
+                            ));
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let stderr_tail = match stderr_reader.take() {
+                    Some(handle) => match handle.join() {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(e)) => {
+                            cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                            return Err(TimedRunError::WaitFailed(e));
+                        }
+                        Err(_) => {
+                            cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                            return Err(TimedRunError::WaitFailed(
+                                "timed stderr reader panicked".to_string(),
+                            ));
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                return Ok(TimedRunOutput {
+                    status,
+                    stdout,
+                    stderr_tail,
+                    stdout_file: stdout_temp_path,
+                    stderr_file: stderr_temp_path,
+                });
+            }
+            Ok(None) => match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                        return Err(TimedRunError::Timeout(opts.timeout));
+                    }
+                    std::thread::sleep(opts.poll_interval.min(deadline - now));
+                }
+                None => std::thread::sleep(opts.poll_interval),
+            },
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup_timed_temps(&stdout_temp_path, &stderr_temp_path);
+                return Err(TimedRunError::WaitFailed(e.to_string()));
+            }
+        }
+    }
+}
+
+// --- Policy helpers (RUNNER-TIMEOUT-POLICY T1612 §4.3) --------------------
+
+/// Env var consulted by production call sites (§3.4).
+pub const RUNNER_TIMEOUT_ENV_VAR: &str = "OPENREEL_RUNNER_TIMEOUT_SECS";
+
+/// `base + per_media_minute * media_minutes`, clamped to
+/// `[base, cap]`; `media_duration_secs == None` (or non-finite /
+/// `<= 0`) yields `cap` (§3.2). Pure and panic-free: overflow-prone
+/// inputs saturate to `cap` rather than overflowing a `Duration`,
+/// and inverted bounds (`base > cap`) yield `cap` instead of the
+/// panic a plain `clamp` would raise. The result is never zero when
+/// `base` is non-zero (the base is the floor for known durations).
+pub fn scaled_timeout(
+    base: Duration,
+    per_media_minute: Duration,
+    media_duration_secs: Option<f64>,
+    cap: Duration,
+) -> Duration {
+    let secs = match media_duration_secs {
+        Some(secs) if secs.is_finite() && secs > 0.0 => secs,
+        _ => return cap,
+    };
+    let total_secs = base.as_secs_f64() + per_media_minute.as_secs_f64() * (secs / 60.0);
+    if !total_secs.is_finite() || total_secs >= cap.as_secs_f64() {
+        return cap;
+    }
+    // `try_from_secs_f64` (never the panicking `from_secs_f64`):
+    // a total below `cap` in `f64` can still round past a huge
+    // `Duration`, in which case the cap stands.
+    let computed = Duration::try_from_secs_f64(total_secs).unwrap_or(cap);
+    computed.max(base).min(cap)
+}
+
+/// Parse the override from [`RUNNER_TIMEOUT_ENV_VAR`] via an injected
+/// getter (the [`find_program`] pattern): `Some(secs)` iff the value,
+/// trimmed, parses as an unsigned integer `> 0`; blank /
+/// unparseable / negative / `0` yield `None` (§3.4).
+pub fn runner_timeout_override_with(
+    getter: &dyn Fn(&str) -> Option<String>,
+) -> Option<Duration> {
+    let raw = getter(RUNNER_TIMEOUT_ENV_VAR)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
+        _ => None,
+    }
+}
+
+/// The [`RUNNER_TIMEOUT_ENV_VAR`] override from the process
+/// environment (`std::env::var`); see
+/// [`runner_timeout_override_with`] for the parsing. Consulted only
+/// by production call sites computing a class-A/B budget (§3.4) --
+/// [`run_command_timed`] itself never reads the environment.
+pub fn runner_timeout_override() -> Option<Duration> {
+    runner_timeout_override_with(&|key| std::env::var(key).ok())
+}
+
+/// The override, when present, replaces the computed budget
+/// outright; otherwise the computed budget stands (§3.4).
+pub fn effective_timeout(computed: Duration, override_: Option<Duration>) -> Duration {
+    override_.unwrap_or(computed)
+}
+
+/// Class-A/B house constants (§5).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Class-A/B house constants (§5).
+pub const DECODE_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Class-A/B house constants (§5).
+pub const DECODE_PER_MEDIA_MINUTE: Duration = Duration::from_secs(2);
+/// Class-A/B house constants (§5).
+pub const DECODE_TIMEOUT_CAP: Duration = Duration::from_secs(1800);
+/// Class-A/B house constants (§5).
+pub const LOUDNORM_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Class-A/B house constants (§5).
+pub const LOUDNORM_PER_MEDIA_MINUTE: Duration = Duration::from_secs(6);
+/// Class-A/B house constants (§5).
+pub const LOUDNORM_TIMEOUT_CAP: Duration = Duration::from_secs(1800);
+
+/// Timed counterpart of [`probe_filter_names`] (§8 P1-1): identical
+/// validation (the `exists()` pre-check) and nonzero-exit shapes,
+/// but the child runs on [`run_command_timed`] with both channels
+/// captured (§4.4: stdout is the filter list, stderr keeps its
+/// trailing 64 KiB for the 500-byte error tail) and is killed at
+/// `timeout`. A timeout yields
+/// `Err("ffmpeg -filters timed out after {timeout:?}")` (§6), which
+/// the burn-in gate's caller collapses exactly like any other `Err`.
+/// Production callers pass [`PROBE_TIMEOUT`], widened only by the
+/// §3.4 env override at the call site. No cancel token in v1.
+pub fn probe_filter_names_with_timeout(
+    ffmpeg: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    if !ffmpeg.exists() {
+        return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
+    }
+    let args: Vec<OsString> = vec![
+        OsString::from("-hide_banner"),
+        OsString::from("-filters"),
+    ];
+    let opts = TimedRunOpts::new(timeout)
+        .with_sinks(CaptureSink::Capture, CaptureSink::Capture);
+    let output = run_command_timed(ffmpeg.as_os_str(), &args, &opts).map_err(|e| match e {
+        TimedRunError::Timeout(d) => format!("ffmpeg -filters timed out after {d:?}"),
+        TimedRunError::SpawnFailed(msg) | TimedRunError::WaitFailed(msg) => {
+            format!("failed to run ffmpeg at {}: {msg}", ffmpeg.display())
+        }
+        // Unreachable: no cancel flag is ever passed here.
+        TimedRunError::Cancelled => "ffmpeg -filters cancelled".to_string(),
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr_tail).into_owned();
+        let tail = stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!("ffmpeg -filters failed with {}", output.status)
+        } else {
+            format!("ffmpeg -filters failed with {}: {tail}", output.status)
+        });
+    }
+    Ok(parse_filter_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Whether `name` is listed by the ffmpeg at `ffmpeg`, timed
+/// (§8 P1-1): convenience over [`probe_filter_names_with_timeout`]
+/// + [`has_filter`], with the same error mapping. The check is
+/// exact and case-sensitive, as in [`has_filter`].
+pub fn filter_available_with_timeout(
+    ffmpeg: &Path,
+    name: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
+    Ok(has_filter(&probe_filter_names_with_timeout(ffmpeg, timeout)?, name))
 }
 
 #[cfg(test)]
@@ -1187,6 +1724,670 @@ mod tests {
         let err = filter_available(not_a_binary, "scale")
             .expect_err("directory ffmpeg must fail to spawn");
         assert!(err.contains("failed to run ffmpeg"), "error was: {err}");
+    }
+
+    // --- Timed helper / policy helpers (RUNNER-TIMEOUT-POLICY T1612
+    // §4/§5/§8 P0-0/P1-1) -------------------------------------------
+    // Deterministic offline paths only, mirroring the T1514 ffprobe
+    // tests: a missing program or a directory program yields a spawn
+    // failure, so cancel/zero-timeout errors (instead of spawn
+    // failures) prove those checks fired before any spawn.
+
+    fn run_timed_with_sinks(
+        program: &std::ffi::OsStr,
+        timeout: Duration,
+        stdout_sink: CaptureSink,
+        stderr_sink: CaptureSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<TimedRunOutput, TimedRunError> {
+        let opts = TimedRunOpts::new(timeout).with_sinks(stdout_sink, stderr_sink);
+        let opts = match cancel {
+            Some(flag) => opts.with_cancel(flag),
+            None => opts,
+        };
+        run_command_timed(program, &[], &opts)
+    }
+
+    #[test]
+    fn timed_run_cancel_precedes_zero_timeout_and_spawn() {
+        let missing = std::ffi::OsStr::new("definitely-missing-program-t1621");
+        let not_a_binary = std::ffi::OsStr::new(".");
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        // §4.2.1/§7: cancel beats zero timeout and beats spawn
+        // failure, for both a missing and a directory program.
+        for program in [missing, not_a_binary] {
+            for timeout in [Duration::ZERO, Duration::from_secs(5)] {
+                let err = run_timed_with_sinks(
+                    program,
+                    timeout,
+                    CaptureSink::Capture,
+                    CaptureSink::Capture,
+                    Some(&cancelled),
+                )
+                .expect_err("set cancel must fail before spawn");
+                assert_eq!(err, TimedRunError::Cancelled, "program={program:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn timed_run_zero_timeout_precedes_spawn() {
+        let missing = std::ffi::OsStr::new("definitely-missing-program-t1621");
+        let not_a_binary = std::ffi::OsStr::new(".");
+        // Zero timeout: Timeout before spawn for every sink shape
+        // (a directory program would spawn-fail if one were tried).
+        for (program, stdout_sink, stderr_sink) in [
+            (missing, CaptureSink::Capture, CaptureSink::Capture),
+            (not_a_binary, CaptureSink::TempFile, CaptureSink::TempFile),
+            (not_a_binary, CaptureSink::Null, CaptureSink::Capture),
+        ] {
+            let err = run_timed_with_sinks(program, Duration::ZERO, stdout_sink, stderr_sink, None)
+                .expect_err("zero timeout must fail before spawn");
+            assert_eq!(
+                err,
+                TimedRunError::Timeout(Duration::ZERO),
+                "program={program:?} sinks={stdout_sink:?}/{stderr_sink:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_run_missing_and_directory_programs_spawn_fail_for_every_sink() {
+        // Capture vs TempFile vs Null are equivalent on the missing-
+        // program spawn-error path (§4.2.4/§4.2.6): no sink shape may
+        // surface as timeout/cancel or panic, and helper tempfiles
+        // are removed on the error path by construction.
+        let missing = std::ffi::OsStr::new("definitely-missing-program-t1621");
+        let not_a_binary = std::ffi::OsStr::new(".");
+        for (program, stdout_sink, stderr_sink) in [
+            (missing, CaptureSink::Null, CaptureSink::Null),
+            (missing, CaptureSink::Capture, CaptureSink::Capture),
+            (missing, CaptureSink::TempFile, CaptureSink::TempFile),
+            (missing, CaptureSink::Null, CaptureSink::Capture),
+            (missing, CaptureSink::Capture, CaptureSink::Null),
+            (missing, CaptureSink::TempFile, CaptureSink::Capture),
+            (missing, CaptureSink::Null, CaptureSink::TempFile),
+            (not_a_binary, CaptureSink::Capture, CaptureSink::Capture),
+            (not_a_binary, CaptureSink::TempFile, CaptureSink::TempFile),
+        ] {
+            let err = run_timed_with_sinks(
+                program,
+                Duration::from_secs(5),
+                stdout_sink,
+                stderr_sink,
+                None,
+            )
+            .expect_err("unspawnable program must fail");
+            match &err {
+                TimedRunError::SpawnFailed(msg) => {
+                    assert!(!msg.is_empty(), "spawn error must carry the io error");
+                }
+                other => panic!(
+                    "program={program:?} sinks={stdout_sink:?}/{stderr_sink:?}: \
+                     expected SpawnFailed, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn timed_run_huge_timeout_does_not_panic_on_spawn_failure() {
+        // §4.2.2: `checked_add` overflow means no deadline, never a
+        // panic; with an unspawnable program the spawn failure still
+        // surfaces first.
+        let missing = std::ffi::OsStr::new("definitely-missing-program-t1621");
+        for timeout in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            let err = run_timed_with_sinks(
+                missing,
+                timeout,
+                CaptureSink::Capture,
+                CaptureSink::TempFile,
+                None,
+            )
+            .expect_err("missing program must fail");
+            assert!(
+                matches!(err, TimedRunError::SpawnFailed(_)),
+                "timeout={timeout:?}: expected SpawnFailed, got {err:?}"
+            );
+        }
+    }
+
+    /// Snapshot the helper temp files currently in `temp_dir()`
+    /// (§4.2.6 naming) so error-path tests can assert the helper
+    /// removed the ones it created. Files already present (the
+    /// documented killed-process residual) are in the snapshot and
+    /// are never counted as leftovers.
+    fn timed_temp_snapshot() -> std::collections::HashSet<std::path::PathBuf> {
+        let mut files = std::collections::HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.filter_map(|entry| entry.ok()) {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("openreel-timed-")
+                {
+                    files.insert(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    /// Assert no helper temp file beyond `before` remains, polling
+    /// briefly: tests in this binary run in parallel and sibling
+    /// timed tests create their temp files only transiently
+    /// (§4.2.6 removes them on every error path), so a file merely
+    /// mid-flight in a sibling test must not flake this assertion --
+    /// but a file the helper leaked would still be there once the
+    /// grace window closes.
+    fn assert_no_new_timed_temps(before: &std::collections::HashSet<std::path::PathBuf>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let leftovers: Vec<std::path::PathBuf> =
+                timed_temp_snapshot().difference(before).cloned().collect();
+            if leftovers.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("helper temp files leaked on error path: {leftovers:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn timed_run_pre_spawn_and_spawn_errors_leave_no_tempfiles() {
+        // §4.2.1/§4.2.6: temp files are created only after the
+        // pre-spawn cancel/zero-timeout checks (so neither of those
+        // paths can create one), and are removed on the
+        // spawn-failure path. Any leaked `openreel-timed-*` file
+        // after these calls is the residue the spec forbids.
+        let before = timed_temp_snapshot();
+        let missing = std::ffi::OsStr::new("definitely-missing-program-t1621");
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        for (timeout, cancel) in [
+            (Duration::ZERO, None),
+            (Duration::from_secs(5), Some(&cancelled)),
+        ] {
+            let err = run_timed_with_sinks(
+                missing,
+                timeout,
+                CaptureSink::TempFile,
+                CaptureSink::TempFile,
+                cancel,
+            )
+            .expect_err("pre-spawn checks must fail before spawn");
+            if cancel.is_some() {
+                assert_eq!(err, TimedRunError::Cancelled, "timeout={timeout:?}");
+            } else {
+                assert_eq!(err, TimedRunError::Timeout(Duration::ZERO));
+            }
+        }
+        let err = run_timed_with_sinks(
+            missing,
+            Duration::from_secs(5),
+            CaptureSink::TempFile,
+            CaptureSink::TempFile,
+            None,
+        )
+        .expect_err("missing program must fail to spawn");
+        assert!(
+            matches!(err, TimedRunError::SpawnFailed(_)),
+            "expected SpawnFailed, got {err:?}"
+        );
+        assert_no_new_timed_temps(&before);
+    }
+
+    // --- Layer-2 real-expiry tests (spec §8 P0-0, WAVEFORM audit
+    // §11.3) ---------------------------------------------------------
+    // Unix only, per the audit: the sleeper shim's `exec` makes
+    // `kill()` hit the sleeper itself, and Windows has no portable
+    // equivalent that is safe to pin in CI (§11.3). Slack bounds
+    // only (>= ~100 ms, < 5 s for a 150 ms deadline); returning at
+    // all proves kill+reap completed, since the helper waits the
+    // child on every abnormal path.
+
+    #[cfg(unix)]
+    fn write_timed_fake_program(tag: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let counter =
+            super::TIMED_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fake-timed-{tag}-{}-{counter}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("fake-program");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(unix)]
+    fn remove_timed_fake_program(program: &std::path::Path) {
+        if let Some(dir) = program.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_run_unix_sleeper_times_out_and_removes_tempfiles() {
+        // Pure sleeper (never writes): the hang case. A real
+        // 150 ms deadline must fire, kill+reap the child (the
+        // return itself is the reap evidence), and remove both
+        // helper tempfiles on the kill path (§4.2.3/§4.2.6).
+        let before = timed_temp_snapshot();
+        let program = write_timed_fake_program("sleeper", "#!/bin/sh\nexec sleep 30\n");
+        let started = Instant::now();
+        let err = run_timed_with_sinks(
+            program.as_os_str(),
+            Duration::from_millis(150),
+            CaptureSink::TempFile,
+            CaptureSink::TempFile,
+            None,
+        )
+        .expect_err("sleeping program must time out");
+        let elapsed = started.elapsed();
+        remove_timed_fake_program(&program);
+        assert_eq!(err, TimedRunError::Timeout(Duration::from_millis(150)));
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned after {elapsed:?}, before the 150 ms deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "took {elapsed:?} to time out a 150 ms deadline"
+        );
+        assert_no_new_timed_temps(&before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_run_unix_partial_output_then_hang_times_out() {
+        // Partial-output sleeper (§11.3): bytes already drained by
+        // the reader threads are discarded with the error -- the
+        // structured `Timeout` carries no output, so no partial
+        // result can be trusted downstream (§3.5.3).
+        let program = write_timed_fake_program(
+            "partial-sleeper",
+            "#!/bin/sh\nprintf 'partial-out'\nprintf 'partial-err' >&2\nexec sleep 30\n",
+        );
+        let started = Instant::now();
+        let err = run_timed_with_sinks(
+            program.as_os_str(),
+            Duration::from_millis(150),
+            CaptureSink::Capture,
+            CaptureSink::Capture,
+            None,
+        )
+        .expect_err("partial-output sleeper must time out");
+        let elapsed = started.elapsed();
+        remove_timed_fake_program(&program);
+        assert_eq!(err, TimedRunError::Timeout(Duration::from_millis(150)));
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned after {elapsed:?}, before the 150 ms deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "took {elapsed:?} to time out a 150 ms deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_run_unix_cancel_mid_run_kills_and_removes_tempfiles() {
+        // §7 systematic case: cancel pressed long before the
+        // deadline surfaces as `Cancelled`, never `Timeout`; the
+        // child is killed+reaped and both tempfiles are removed
+        // on the cancel path (§4.2.3/§4.2.6).
+        let before = timed_temp_snapshot();
+        let program =
+            write_timed_fake_program("cancellable-sleeper", "#!/bin/sh\nexec sleep 30\n");
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let started = Instant::now();
+        let err = std::thread::scope(|scope| {
+            let flag = &cancelled;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            run_timed_with_sinks(
+                program.as_os_str(),
+                Duration::from_secs(30),
+                CaptureSink::TempFile,
+                CaptureSink::TempFile,
+                Some(&cancelled),
+            )
+        })
+        .expect_err("cancelled run must fail");
+        let elapsed = started.elapsed();
+        remove_timed_fake_program(&program);
+        assert_eq!(err, TimedRunError::Cancelled);
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "returned after {elapsed:?}, before the cancel was set"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "took {elapsed:?} to cancel a sleeping program"
+        );
+        assert_no_new_timed_temps(&before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_run_unix_fast_emitter_capture_and_tempfile_sinks() {
+        // Success paths (§4.2.4/§4.2.6): Capture drains both pipes
+        // via reader threads (stdout in full, stderr bytes for the
+        // caller's tail) and TempFile hands the caller-owned files
+        // back. A nonzero exit is still `Ok` -- status
+        // interpretation stays with the caller.
+        let program = write_timed_fake_program(
+            "fast-emitter",
+            "#!/bin/sh\nprintf 'hello-out'\nprintf 'hello-err' >&2\nexit 7\n",
+        );
+        let captured = run_timed_with_sinks(
+            program.as_os_str(),
+            Duration::from_secs(5),
+            CaptureSink::Capture,
+            CaptureSink::Capture,
+            None,
+        )
+        .expect("fast emitter must succeed");
+        let tempfiled = run_timed_with_sinks(
+            program.as_os_str(),
+            Duration::from_secs(5),
+            CaptureSink::TempFile,
+            CaptureSink::TempFile,
+            None,
+        )
+        .expect("fast emitter must succeed");
+        // Read and delete the caller-owned tempfiles before
+        // asserting, so a failed assertion cannot leak them.
+        let stdout_path = tempfiled
+            .stdout_file
+            .clone()
+            .expect("stdout tempfile handed to caller");
+        let stderr_path = tempfiled
+            .stderr_file
+            .clone()
+            .expect("stderr tempfile handed to caller");
+        let stdout_contents = std::fs::read(&stdout_path).unwrap();
+        let stderr_contents = std::fs::read(&stderr_path).unwrap();
+        let _ = std::fs::remove_file(&stdout_path);
+        let _ = std::fs::remove_file(&stderr_path);
+        remove_timed_fake_program(&program);
+
+        assert_eq!(captured.status.code(), Some(7));
+        assert_eq!(captured.stdout, b"hello-out".to_vec());
+        assert_eq!(captured.stderr_tail, b"hello-err".to_vec());
+        assert!(captured.stdout_file.is_none());
+        assert!(captured.stderr_file.is_none());
+
+        assert_eq!(tempfiled.status.code(), Some(7));
+        assert!(tempfiled.stdout.is_empty());
+        assert!(tempfiled.stderr_tail.is_empty());
+        assert_eq!(stdout_contents, b"hello-out".to_vec());
+        assert_eq!(stderr_contents, b"hello-err".to_vec());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_run_unix_capture_stderr_keeps_trailing_64kib() {
+        // §4.2.5: a Capture stderr larger than the retention
+        // budget keeps exactly its trailing 64 KiB (here 80,000
+        // emitted bytes of a 4-byte repeat, so the tail is aligned
+        // to whole repeats).
+        let program = write_timed_fake_program(
+            "stderr-tail",
+            "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 20000 ]; do printf 'abcd' >&2; i=$((i+1)); done\n",
+        );
+        let output = run_timed_with_sinks(
+            program.as_os_str(),
+            Duration::from_secs(30),
+            CaptureSink::Null,
+            CaptureSink::Capture,
+            None,
+        )
+        .expect("fast emitter must succeed");
+        remove_timed_fake_program(&program);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stderr_tail.len(), 64 * 1024);
+        assert_eq!(output.stderr_tail, b"abcd".repeat(16 * 1024));
+    }
+
+    #[test]
+    fn timed_run_opts_defaults_and_builders() {
+        let opts = TimedRunOpts::new(Duration::from_secs(30));
+        assert_eq!(opts.timeout, Duration::from_secs(30));
+        assert!(opts.cancel.is_none());
+        assert_eq!(opts.stdout, CaptureSink::Capture);
+        assert_eq!(opts.stderr, CaptureSink::Capture);
+        assert_eq!(opts.poll_interval, RUNNER_POLL_INTERVAL);
+        assert_eq!(RUNNER_POLL_INTERVAL, Duration::from_millis(10));
+        assert!(!opts.no_window);
+
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let opts = TimedRunOpts::new(Duration::from_secs(5))
+            .with_sinks(CaptureSink::Null, CaptureSink::TempFile)
+            .with_no_window(true)
+            .with_cancel(&flag);
+        assert_eq!(opts.stdout, CaptureSink::Null);
+        assert_eq!(opts.stderr, CaptureSink::TempFile);
+        assert!(opts.no_window);
+        let cancel = opts.cancel.expect("cancel flag attached");
+        assert!(std::ptr::eq(cancel, &flag));
+    }
+
+    #[test]
+    fn scaled_timeout_spec_matrix() {
+        // §5 worked examples -- loudnorm: 10 min -> 30 + 60 = 90 s;
+        // 2 h timeline -> 30 + 720 = 750 s. Decode: 3 h podcast ->
+        // 30 + 360 = 390 s; 1 h -> 30 + 120 = 150 s.
+        assert_eq!(
+            scaled_timeout(
+                LOUDNORM_BASE_TIMEOUT,
+                LOUDNORM_PER_MEDIA_MINUTE,
+                Some(600.0),
+                LOUDNORM_TIMEOUT_CAP
+            ),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            scaled_timeout(
+                LOUDNORM_BASE_TIMEOUT,
+                LOUDNORM_PER_MEDIA_MINUTE,
+                Some(7200.0),
+                LOUDNORM_TIMEOUT_CAP
+            ),
+            Duration::from_secs(750)
+        );
+        assert_eq!(
+            scaled_timeout(
+                DECODE_BASE_TIMEOUT,
+                DECODE_PER_MEDIA_MINUTE,
+                Some(10800.0),
+                DECODE_TIMEOUT_CAP
+            ),
+            Duration::from_secs(390)
+        );
+        assert_eq!(
+            scaled_timeout(
+                DECODE_BASE_TIMEOUT,
+                DECODE_PER_MEDIA_MINUTE,
+                Some(3600.0),
+                DECODE_TIMEOUT_CAP
+            ),
+            Duration::from_secs(150)
+        );
+        // Known-short media: the formula value (base is the floor):
+        // 1 min of loudnorm media -> 30 + 6 = 36 s; a 6 s clip with
+        // the decode rate -> 30.2 s.
+        assert_eq!(
+            scaled_timeout(
+                LOUDNORM_BASE_TIMEOUT,
+                LOUDNORM_PER_MEDIA_MINUTE,
+                Some(60.0),
+                LOUDNORM_TIMEOUT_CAP
+            ),
+            Duration::from_secs(36)
+        );
+        assert_eq!(
+            scaled_timeout(
+                DECODE_BASE_TIMEOUT,
+                DECODE_PER_MEDIA_MINUTE,
+                Some(6.0),
+                DECODE_TIMEOUT_CAP
+            ),
+            Duration::from_secs(30) + Duration::from_millis(200)
+        );
+        // Known-long media saturates at the cap instead of
+        // overflowing: 10 h of loudnorm media -> 30 + 3600 s > cap.
+        assert_eq!(
+            scaled_timeout(
+                LOUDNORM_BASE_TIMEOUT,
+                LOUDNORM_PER_MEDIA_MINUTE,
+                Some(36000.0),
+                LOUDNORM_TIMEOUT_CAP
+            ),
+            LOUDNORM_TIMEOUT_CAP
+        );
+        // §5 whisper-transcribe rates through the generic helper
+        // (the consts themselves live in `whisper_sidecar.rs`):
+        // 1 h -> 60 + 7200 s, capped at 7200 s -- the cap, not the
+        // formula, is the operative bound (§2.5/§5).
+        assert_eq!(
+            scaled_timeout(
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Some(3600.0),
+                Duration::from_secs(7200)
+            ),
+            Duration::from_secs(7200)
+        );
+        // Unknown / non-finite / non-positive durations yield the
+        // cap (§3.2), never zero; huge finite durations saturate.
+        for unknown in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(1.0e18),
+        ] {
+            assert_eq!(
+                scaled_timeout(
+                    LOUDNORM_BASE_TIMEOUT,
+                    LOUDNORM_PER_MEDIA_MINUTE,
+                    unknown,
+                    LOUDNORM_TIMEOUT_CAP
+                ),
+                LOUDNORM_TIMEOUT_CAP,
+                "loudnorm media={unknown:?}"
+            );
+            assert_eq!(
+                scaled_timeout(
+                    DECODE_BASE_TIMEOUT,
+                    DECODE_PER_MEDIA_MINUTE,
+                    unknown,
+                    DECODE_TIMEOUT_CAP
+                ),
+                DECODE_TIMEOUT_CAP,
+                "decode media={unknown:?}"
+            );
+        }
+        // Inverted bounds never panic (a plain clamp would): the
+        // cap stands.
+        assert_eq!(
+            scaled_timeout(
+                Duration::from_secs(1800),
+                Duration::from_secs(6),
+                Some(600.0),
+                Duration::from_secs(30)
+            ),
+            Duration::from_secs(30)
+        );
+        // §4.3 house consts.
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(DECODE_BASE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(DECODE_PER_MEDIA_MINUTE, Duration::from_secs(2));
+        assert_eq!(DECODE_TIMEOUT_CAP, Duration::from_secs(1800));
+        assert_eq!(LOUDNORM_BASE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(LOUDNORM_PER_MEDIA_MINUTE, Duration::from_secs(6));
+        assert_eq!(LOUDNORM_TIMEOUT_CAP, Duration::from_secs(1800));
+        assert_eq!(RUNNER_TIMEOUT_ENV_VAR, "OPENREEL_RUNNER_TIMEOUT_SECS");
+    }
+
+    #[test]
+    fn runner_timeout_override_with_parsing_matrix() {
+        // The injected getter keys on the exact var name, so a wrong
+        // variable queried by the parser would read as unset here.
+        let with = |value: &str| {
+            runner_timeout_override_with(&getter(&[(RUNNER_TIMEOUT_ENV_VAR, value)]))
+        };
+        assert_eq!(with("3600"), Some(Duration::from_secs(3600)));
+        assert_eq!(with("42"), Some(Duration::from_secs(42)));
+        // Surrounding whitespace is trimmed before parsing.
+        assert_eq!(with("  42  "), Some(Duration::from_secs(42)));
+        // §3.4: 0, blank, negative and unparseable are all ignored.
+        for ignored in ["0", "", "   ", "-5", "abc", "12.5", "99999999999999999999999"] {
+            assert_eq!(with(ignored), None, "value={ignored:?}");
+        }
+        // Unset variable: None.
+        assert_eq!(runner_timeout_override_with(&getter(&[])), None);
+    }
+
+    #[test]
+    fn effective_timeout_override_replaces_computed() {
+        assert_eq!(
+            effective_timeout(Duration::from_secs(90), Some(Duration::from_secs(3600))),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(effective_timeout(Duration::from_secs(90), None), Duration::from_secs(90));
+        assert_eq!(
+            effective_timeout(Duration::ZERO, Some(Duration::from_secs(1))),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn probe_filter_names_timed_missing_zero_and_spawn_errors() {
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1621");
+        let expected_not_found = format!("ffmpeg not found: {}", missing.display());
+        // Exists-check precedence: missing binary reports not-found
+        // at any timeout, zero included.
+        for timeout in [PROBE_TIMEOUT, Duration::ZERO] {
+            assert_eq!(
+                probe_filter_names_with_timeout(missing, timeout),
+                Err(expected_not_found.clone())
+            );
+            assert_eq!(
+                filter_available_with_timeout(missing, "scale", timeout),
+                Err(expected_not_found.clone())
+            );
+        }
+        // "." exists, so it passes the pre-check: a zero timeout
+        // proves the helper's before-spawn timeout (§6 string), a
+        // real timeout reaches spawn and fails like the untimed
+        // runner.
+        let not_a_binary = std::path::Path::new(".");
+        let expected_timeout =
+            format!("ffmpeg -filters timed out after {:?}", Duration::ZERO);
+        assert_eq!(
+            probe_filter_names_with_timeout(not_a_binary, Duration::ZERO),
+            Err(expected_timeout.clone())
+        );
+        assert_eq!(
+            filter_available_with_timeout(not_a_binary, "scale", Duration::ZERO),
+            Err(expected_timeout)
+        );
+        let err = probe_filter_names_with_timeout(not_a_binary, Duration::from_secs(5))
+            .expect_err("directory ffmpeg must fail to spawn");
+        assert!(err.contains("failed to run ffmpeg"), "error was: {err}");
+        assert!(!err.contains("timed out"), "error was: {err}");
     }
 
     /// Locate an actual ffmpeg file for the bounded host-dependent

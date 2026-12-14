@@ -3043,9 +3043,11 @@ mod tests {
             ),
             baseline
         );
-        let mut disabled = crate::effects::EffectState::default();
-        disabled.brightness = 50.0;
-        disabled.enabled = false;
+        let disabled = crate::effects::EffectState {
+            brightness: 50.0,
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(
             build_frame_args_with_effects_os(
                 Path::new("in.mov"),
@@ -3265,8 +3267,10 @@ mod tests {
     #[test]
     fn pane_tick_advances_only_while_playing_and_stops_at_end() {
         let ctx = Context::default();
-        let mut pane = PreviewPane::default();
-        pane.transport = TransportState::new(1.0);
+        let mut pane = PreviewPane {
+            transport: TransportState::new(1.0),
+            ..Default::default()
+        };
         pane.tick(0.5, &ctx);
         assert_eq!(pane.transport.playhead_sec, 0.0, "paused tick is a no-op");
         pane.transport.play();
@@ -3287,9 +3291,11 @@ mod tests {
     #[test]
     fn request_frame_now_clears_frame_tracker_so_retry_can_refire() {
         let ctx = Context::default();
-        let mut pane = PreviewPane::default();
-        pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0));
+        let mut pane = PreviewPane {
+            last_grabbed_frame: Some(7),
+            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0)),
+            ..Default::default()
+        };
         pane.request_frame_now(&ctx);
         assert_eq!(pane.last_grabbed_frame(), None);
         assert!(pane.last_attempted_key.is_none());
@@ -3305,9 +3311,11 @@ mod tests {
             effects_fingerprint_local(&[crate::effects::EffectState::default()]),
             0
         );
-        let mut disabled = crate::effects::EffectState::default();
-        disabled.brightness = 50.0;
-        disabled.enabled = false;
+        let disabled = crate::effects::EffectState {
+            brightness: 50.0,
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(
             effects_fingerprint_local(&[disabled]),
             0,
@@ -4049,8 +4057,13 @@ mod tests {
                     expected,
                     "pure helper: transport={transport_playing} external={external_playing}"
                 );
-                let mut pane = PreviewPane::default();
-                pane.transport.playing = transport_playing;
+                let mut pane = PreviewPane {
+                    transport: TransportState {
+                        playing: transport_playing,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
                 pane.set_external_playing(external_playing);
                 assert_eq!(
                     pane.effective_playing(),
@@ -4227,9 +4240,11 @@ mod tests {
 
         // No-chain slices (neutral default, disabled-but-visible
         // params) also take the exact plain path.
-        let mut disabled = crate::effects::EffectState::default();
-        disabled.brightness = 50.0;
-        disabled.enabled = false;
+        let disabled = crate::effects::EffectState {
+            brightness: 50.0,
+            enabled: false,
+            ..Default::default()
+        };
         let neutral = [crate::effects::EffectState::default()];
         let disabled_slice = [disabled];
         for effects in [&neutral[..], &disabled_slice[..]] {

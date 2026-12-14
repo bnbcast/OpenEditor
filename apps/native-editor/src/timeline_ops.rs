@@ -1886,10 +1886,8 @@ mod tests {
             clip_on(1, 10.0, 2.0),
             clip_on(0, 14.0, 1.0),
         ];
-        let mut state = TimelineState {
-            selected: Some(1),
-            ..Default::default()
-        };
+        let mut state = TimelineState::default();
+        state.selected = Some(1);
         assert!(ripple_delete_selected_ops(&mut state, &mut clips));
         assert_eq!(clips.len(), 4);
         approx(clips[0].start_sec, 0.0);

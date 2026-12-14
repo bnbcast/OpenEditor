@@ -25,12 +25,6 @@ name = "openeditor-native"
 path = "src/main.rs"
 
 [dependencies]
-# rfd 0.15 line (resolves to 0.15.4, the final patch of the line):
-# contemporaneous with this crate's egui generation; the blocking
-# FileDialog API used in project_io.rs (pick_file/save_file ->
-# Option<PathBuf>) is stable across the line; newer lines deliberately
-# avoided (0.18.x declares rust_version = "1.92").
-rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # OS preferred-language list for first-run language detection (safe API
@@ -74,6 +68,19 @@ wgpu = { version = "22.1.0", default-features = false, features = ["dx12"] }
 # features in P1, so ws:// only; wss:// via rustls is P2 (design §12).
 tungstenite = "0.21"
 editor-core = { path = "../editor-core" }
+
+# rfd 0.15 line (resolves to 0.15.4, the final patch of the line):
+# contemporaneous with this crate's egui generation; the blocking
+# FileDialog API used in project_io.rs (pick_file/save_file ->
+# Option<PathBuf>) is stable across the line; newer lines deliberately
+# avoided (0.18.x declares rust_version = "1.92").
+# Gated to non-Android targets: rfd 0.15.4 has no Android backend and
+# fails to compile there internally (E0277, no backend impls), so it
+# must stay out of the Android dependency graph. The rfd call sites
+# are already cfg-gated/stubbed on Android (PR-A), so no Android code
+# names this crate.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.15"
 
 # android_main typing only (design A1, §2.2): eframe 0.29.1 does not
 # re-export the winit crate, so the AndroidApp/EventLoopBuilderExtAndroid

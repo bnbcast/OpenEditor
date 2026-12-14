@@ -6217,8 +6217,10 @@ mod tests {
     #[test]
     fn delete_selected_removes_clip_and_clears_selection() {
         let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 2.0), clip(1, 9.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         assert!(delete_selected(&mut state, &mut clips));
         assert_eq!(clips.len(), 2);
         approx(clips[0].start_sec, 0.0);
@@ -6241,17 +6243,19 @@ mod tests {
     #[test]
     fn delete_selected_shifts_an_active_drag_to_the_same_clip() {
         let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 4.0, 2.0), clip(0, 9.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
-        state.drag = Some(ClipDrag {
-            clip_index: 2,
-            grab_pointer_sec: 10.0,
-            original_start_sec: 9.0,
-            original_duration_sec: 2.0,
-            preview_start_sec: 9.0,
-            preview_duration_sec: 2.0,
-            mode: DragMode::Move,
-        });
+        let mut state = TimelineState {
+            selected: Some(0),
+            drag: Some(ClipDrag {
+                clip_index: 2,
+                grab_pointer_sec: 10.0,
+                original_start_sec: 9.0,
+                original_duration_sec: 2.0,
+                preview_start_sec: 9.0,
+                preview_duration_sec: 2.0,
+                mode: DragMode::Move,
+            }),
+            ..Default::default()
+        };
         assert!(delete_selected(&mut state, &mut clips));
         assert_eq!(state.dragging_clip(), Some(1));
     }
@@ -6297,8 +6301,10 @@ mod tests {
             clip(0, 10.0, 2.0).with_peaks(following_peaks.clone()),
             clip(1, 10.0, 2.0),
         ];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         assert!(ripple_delete_selected(&mut state, &mut clips));
         assert_eq!(clips.len(), 3);
         approx(clips[0].start_sec, 0.0);
@@ -6315,8 +6321,10 @@ mod tests {
     #[test]
     fn ripple_delete_last_clip_leaves_earlier_clips_unchanged() {
         let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 2.0, 2.0), clip(0, 4.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(2);
+        let mut state = TimelineState {
+            selected: Some(2),
+            ..Default::default()
+        };
         assert!(ripple_delete_selected(&mut state, &mut clips));
         assert_eq!(clips.len(), 2);
         approx(clips[0].start_sec, 0.0);
@@ -6362,17 +6370,19 @@ mod tests {
     #[test]
     fn ripple_delete_selected_shifts_an_active_drag_with_its_clip() {
         let mut clips = vec![clip(0, 0.0, 2.0), clip(0, 2.0, 2.0), clip(0, 4.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
-        state.drag = Some(ClipDrag {
-            clip_index: 2,
-            grab_pointer_sec: 5.0,
-            original_start_sec: 4.0,
-            original_duration_sec: 2.0,
-            preview_start_sec: 4.0,
-            preview_duration_sec: 2.0,
-            mode: DragMode::Move,
-        });
+        let mut state = TimelineState {
+            selected: Some(1),
+            drag: Some(ClipDrag {
+                clip_index: 2,
+                grab_pointer_sec: 5.0,
+                original_start_sec: 4.0,
+                original_duration_sec: 2.0,
+                preview_start_sec: 4.0,
+                preview_duration_sec: 2.0,
+                mode: DragMode::Move,
+            }),
+            ..Default::default()
+        };
         assert!(ripple_delete_selected(&mut state, &mut clips));
         approx(clips[1].start_sec, 2.0);
         assert_eq!(state.dragging_clip(), Some(1));
@@ -6390,8 +6400,10 @@ mod tests {
             TimelineClip::new(1, 2.0, 3.0, "Intro", color),
             clip(0, 0.0, 10.0),
         ];
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
         assert_eq!(clips.len(), 3);
         // Original unchanged; copy starts where it ends, same track.
@@ -6430,8 +6442,10 @@ mod tests {
         let mut clips = vec![
             TimelineClip::new(1, 2.0, 3.0, "Intro", color).with_keyframes(keyframes.clone()),
         ];
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
         assert_eq!(clips.len(), 2);
         assert_eq!(clips[0].keyframe_secs, keyframes);
@@ -6441,8 +6455,10 @@ mod tests {
     #[test]
     fn duplicate_selected_without_keyframes_leaves_copy_empty() {
         let mut clips = vec![clip(0, 0.0, 3.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         assert_eq!(duplicate_selected(&mut state, &mut clips), Some(1));
         assert!(clips[0].keyframe_secs.is_empty());
         assert!(clips[1].keyframe_secs.is_empty());
@@ -7072,8 +7088,10 @@ mod tests {
         assert_eq!(clips[0].peaks, Some(peaks.clone()));
         assert_eq!(clips[1].peaks, Some(peaks.clone()));
 
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         let copy_index = duplicate_selected(&mut state, &mut clips).expect("duplicate");
         assert_eq!(clips[copy_index].peaks, Some(peaks));
 
@@ -7241,8 +7259,10 @@ mod tests {
         assert_eq!(clips[1].thumb, Some(thumb));
 
         // Duplicate: the copy keeps the id.
-        let mut state = TimelineState::default();
-        state.selected = Some(0);
+        let mut state = TimelineState {
+            selected: Some(0),
+            ..Default::default()
+        };
         let copy_index = duplicate_selected(&mut state, &mut clips).expect("duplicate");
         assert_eq!(clips[copy_index].thumb, Some(thumb));
 
@@ -7876,9 +7896,10 @@ mod tests {
             clip(0, 4.0, 2.0),
             clip(1, 4.0, 2.0),
         ];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
-
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         let mut outcome = TimelineOutcome::default();
         apply_timeline_editing_key_presses(
             true,
@@ -8027,10 +8048,11 @@ mod tests {
     #[test]
     fn nudge_selected_by_keyboard_delegates_to_timeline_ops() {
         let mut clips = vec![clip(0, 1.0, 2.0), clip(0, 3.0, 2.0), clip(1, 3.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
-
         // Moves only the selected clip.
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         assert!(nudge_selected_by_keyboard(&mut state, &mut clips, 0.5));
         approx(clips[0].start_sec, 1.0);
         approx(clips[1].start_sec, 3.5);
@@ -8060,11 +8082,12 @@ mod tests {
     #[test]
     fn keyboard_nudge_emission_sets_preview_and_moved_together() {
         let clips = vec![clip(0, 1.0, 2.0), clip(0, 3.0, 2.0), clip(1, 3.0, 2.0)];
-        let mut state = TimelineState::default();
-        state.selected = Some(1);
-
         // Delta via the pure dispatch (plain Right at 30 fps), applied
         // to the immutable slice exactly as the widget key section does.
+        let mut state = TimelineState {
+            selected: Some(1),
+            ..Default::default()
+        };
         let delta = keyboard_nudge_delta_sec(false, true, false, false, false, 30.0).unwrap();
         let mut outcome = TimelineOutcome::default();
         let mv = apply_keyboard_nudge_to_outcome(state.selected, &clips, delta, &mut outcome)

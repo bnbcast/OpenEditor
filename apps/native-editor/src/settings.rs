@@ -1736,10 +1736,12 @@ mod tests {
 
     #[test]
     fn language_name_resolves_autonym() {
-        let mut settings = Settings::default();
         // Explicit `"en"` (not the host-detected default) so the
         // expected autonym is host-independent.
-        settings.language = "en".to_string();
+        let mut settings = Settings {
+            language: "en".to_string(),
+            ..Default::default()
+        };
         assert_eq!(settings.language_name(), "English");
         settings.language = "vi".to_string();
         assert_eq!(settings.language_name(), "Tiếng Việt");
@@ -2443,17 +2445,19 @@ mod tests {
         // Belt-and-braces path (T1226): direct assignment bypasses
         // serde's `deserialize_with`, so `sanitize_all` itself must
         // clean the same dirty shape (and be idempotent).
-        let mut settings = Settings::default();
-        settings.onboarding_state = OnboardingState {
-            current: OnboardingStep::Templates,
-            completed: vec![
-                OnboardingStep::Shortcuts,
-                OnboardingStep::Done,
-                OnboardingStep::Welcome,
-                OnboardingStep::Shortcuts,
-            ],
-            skip_on_startup: true,
-            skipped: false,
+        let mut settings = Settings {
+            onboarding_state: OnboardingState {
+                current: OnboardingStep::Templates,
+                completed: vec![
+                    OnboardingStep::Shortcuts,
+                    OnboardingStep::Done,
+                    OnboardingStep::Welcome,
+                    OnboardingStep::Shortcuts,
+                ],
+                skip_on_startup: true,
+                skipped: false,
+            },
+            ..Default::default()
         };
         settings.sanitize_all();
         assert_eq!(

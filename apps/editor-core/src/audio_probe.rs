@@ -21,10 +21,9 @@
 //! the named parsers directly; all helper bodies are identical.
 
 use std::ffi::OsString;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 fn read_word(bytes: &[u8], mut i: usize) -> (String, usize) {
@@ -910,60 +909,52 @@ pub fn apply_loudnorm_to_wav(
 // precedent in `crate::probe::run_ffprobe_json_with_timeout`): same argv
 // builders, validation order, spawn/nonzero/output-check error shapes.
 // Validation order before any spawn is exists-check, then UTF-8 checks
-// (input, then output), then -- inside `run_timed_stderr_temp` -- a set
-// cancel flag, then a zero timeout; neither cancel nor zero spawns.
-// The child is spawned with stdin/stdout nulled and stderr redirected
-// to a temporary file (for `measure_loudnorm_with_timeout_and_cancel`
-// stderr is the JSON data channel, whose volume is
-// duration-proportional, so a piped-but-undrained stderr could block
-// the child on a full pipe buffer while the parent polls `try_wait`);
-// the temp file is removed on every path after its creation. The
-// deadline is `Instant::now().checked_add(timeout)` via
-// [`timed_deadline`], so an overflowing timeout never expires instead
-// of panicking. On timeout or cancel the child is killed and reaped
+// (input, then output), then -- inside `crate::ffmpeg::run_command_timed`
+// -- a set cancel flag, then a zero timeout; neither cancel nor zero
+// spawns. Sinks follow §4.4: `measure` nulls stdout and redirects
+// stderr to a helper temp file (stderr is the JSON data channel,
+// whose volume is duration-proportional, so a piped-but-undrained
+// stderr could block the child on a full pipe buffer while the
+// parent polls `try_wait`; the wrapper reads and deletes the file
+// on the success path, and the helper removes it on every error
+// path), while the two `apply` passes null stdout and capture only
+// the trailing stderr tail that feeds their 500-byte error string.
+// The deadline inside the helper is `Instant::now().checked_add(
+// timeout)`, so an overflowing timeout never expires instead of
+// panicking. On timeout or cancel the child is killed and reaped
 // and the call returns before any parse / output-file check, so a
 // killed pass can never pass downstream validation (§3.5.3). Callers
-// own the budget: §5's loudnorm formula is [`loudnorm_timeout`], and
-// stage callers wrap these strings unchanged.
+// own the budget: §5's loudnorm formula is `loudnorm_timeout`
+// (over `crate::ffmpeg::scaled_timeout`), production call sites may
+// widen it with `crate::ffmpeg::effective_timeout` /
+// `crate::ffmpeg::runner_timeout_override` (§3.4), and stage callers
+// wrap these strings unchanged.
 
 /// Loudnorm budget base (§5): `30 s + 6 s per media-minute`, capped.
-pub const LOUDNORM_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Canonical value: `crate::ffmpeg::LOUDNORM_BASE_TIMEOUT` (§4.3).
+pub const LOUDNORM_BASE_TIMEOUT: Duration = crate::ffmpeg::LOUDNORM_BASE_TIMEOUT;
 
 /// Loudnorm budget rate (§5): 6 s per media-minute
 /// (≈10× realtime floor; see [`loudnorm_timeout`]).
-pub const LOUDNORM_PER_MEDIA_MINUTE: Duration = Duration::from_secs(6);
+pub const LOUDNORM_PER_MEDIA_MINUTE: Duration = crate::ffmpeg::LOUDNORM_PER_MEDIA_MINUTE;
 
 /// Loudnorm budget cap (§5): unknown duration or very long media.
-pub const LOUDNORM_TIMEOUT_CAP: Duration = Duration::from_secs(1800);
+pub const LOUDNORM_TIMEOUT_CAP: Duration = crate::ffmpeg::LOUDNORM_TIMEOUT_CAP;
 
 /// The §3.2 scaled formula `clamp(base + per_media_minute *
 /// media_minutes, base, cap)`, with `None` (or non-finite / `<= 0`)
 /// media duration yielding `cap`. Pure and panic-free: overflow-prone
 /// inputs saturate to `cap` rather than overflowing a `Duration`, and
-/// the result is never zero when `base` is non-zero.
-pub(crate) fn scaled_timeout(
+/// the result is never zero when `base` is non-zero. Canonical home:
+/// `crate::ffmpeg::scaled_timeout` (§4.3); this wrapper keeps the
+/// T1620 `audio_probe` spelling working for existing callers.
+pub fn scaled_timeout(
     base: Duration,
     per_media_minute: Duration,
     media_duration_secs: Option<f64>,
     cap: Duration,
 ) -> Duration {
-    if base > cap {
-        return cap;
-    }
-    let secs = match media_duration_secs {
-        Some(secs) => secs,
-        None => return cap,
-    };
-    if !secs.is_finite() || secs <= 0.0 {
-        return cap;
-    }
-    let total_secs = base.as_secs_f64() + per_media_minute.as_secs_f64() * (secs / 60.0);
-    if !total_secs.is_finite() {
-        return cap;
-    }
-    // `clamp` keeps the finite total inside `[base, cap]`, the only
-    // range `Duration::from_secs_f64` accepts without panicking.
-    Duration::from_secs_f64(total_secs.clamp(base.as_secs_f64(), cap.as_secs_f64()))
+    crate::ffmpeg::scaled_timeout(base, per_media_minute, media_duration_secs, cap)
 }
 
 /// §5 loudnorm budget for a known media duration: `30 s + 6 s/min`
@@ -981,185 +972,84 @@ pub fn loudnorm_timeout(media_duration_secs: Option<f64>) -> Duration {
 
 /// `Instant::now().checked_add(timeout)`: `None` when the addition
 /// overflows (huge timeouts then simply never expire, as in
-/// `run_ffprobe_json_with_timeout`), never a panic.
+/// `run_ffprobe_json_with_timeout`), never a panic. Retained from
+/// the T1620 local poll loop (the shared helper now encapsulates
+/// the same `checked_add`); kept pinned by the tests below.
+#[allow(dead_code)]
 pub(crate) fn timed_deadline(timeout: Duration) -> Option<Instant> {
     Instant::now().checked_add(timeout)
 }
 
-enum TimedPoll {
-    Exited(ExitStatus),
-    Timeout,
-    Cancelled,
-    WaitFailed(io::Error),
-}
-
-/// Poll `child` to exit, expiry, cancel or `try_wait` failure. Cancel
-/// is checked before `try_wait` and before the deadline at every
-/// iteration (§7 precedence); on timeout/cancel/wait-failure the child
-/// is killed and best-effort reaped before returning, so it is never
-/// leaked and never bare-waited on an abnormal path.
-fn wait_for_timed_child(
-    child: &mut Child,
+/// `TimedRunOpts` for one loudnorm timed pass (§4.4 sinks):
+/// stdout nulled (the media / null-mux output is an argv file or the
+/// null muxer), stderr per `stderr_sink`, the caller's cancel flag
+/// attached when present.
+fn loudnorm_timed_opts<'a>(
     timeout: Duration,
-    cancel: Option<&AtomicBool>,
-) -> TimedPoll {
-    let deadline = timed_deadline(timeout);
-    loop {
-        if let Some(flag) = cancel {
-            if flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return TimedPoll::Cancelled;
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return TimedPoll::Exited(status),
-            Ok(None) => match deadline {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return TimedPoll::Timeout;
-                    }
-                    std::thread::sleep(Duration::from_millis(10).min(deadline - now));
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
-            },
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return TimedPoll::WaitFailed(e);
-            }
-        }
+    cancel: Option<&'a AtomicBool>,
+    stderr_sink: crate::ffmpeg::CaptureSink,
+) -> crate::ffmpeg::TimedRunOpts<'a> {
+    let opts = crate::ffmpeg::TimedRunOpts::new(timeout)
+        .with_sinks(crate::ffmpeg::CaptureSink::Null, stderr_sink);
+    match cancel {
+        Some(flag) => opts.with_cancel(flag),
+        None => opts,
     }
 }
 
-enum TimedStderrFailure {
-    Spawn(io::Error),
-    Wait(io::Error),
-    Timeout,
-    Cancelled,
-    CreateTemp(PathBuf, io::Error),
-    ReadTemp(PathBuf, io::Error),
-}
-
-struct TimedStderrOutput {
-    status: ExitStatus,
-    stderr: String,
-}
-
-/// Spawn `ffmpeg` with `os_args`, stdin/stdout nulled and stderr
-/// redirected to a helper temp file, enforcing `timeout`/`cancel`
-/// via [`wait_for_timed_child`]. Pre-spawn order: set cancel ->
-/// `Cancelled`, then zero timeout -> `Timeout` (callers have already
-/// done their exists / UTF-8 checks, mirroring
-/// `run_ffprobe_json_with_timeout`). On an exited child the temp
-/// stderr file is read lossily and removed before returning; on every
-/// error path after its creation it is removed too.
-fn run_timed_stderr_temp(
-    ffmpeg: &Path,
-    os_args: &[OsString],
-    timeout: Duration,
-    cancel: Option<&AtomicBool>,
-) -> Result<TimedStderrOutput, TimedStderrFailure> {
-    if let Some(flag) = cancel {
-        if flag.load(Ordering::Relaxed) {
-            return Err(TimedStderrFailure::Cancelled);
-        }
-    }
-    if timeout.is_zero() {
-        return Err(TimedStderrFailure::Timeout);
-    }
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let temp_path = std::env::temp_dir().join(format!(
-        "loudnorm-stderr-t1620-{}-{}.log",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let stderr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp_path)
-        .map_err(|e| TimedStderrFailure::CreateTemp(temp_path.clone(), e))?;
-    let mut child = match Command::new(ffmpeg)
-        .args(os_args.iter().map(|a| a.as_os_str()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-    {
-        Ok(child) => child,
+/// Read a `TempFile` stderr result lossily and remove the file
+/// (success-path ownership duty, §4.2.6): a configured-but-missing
+/// file (the helper returns `TempFile` paths only for temp sinks,
+/// so `None` here is defensive) reads as empty stderr. A read
+/// failure keeps the T1620 shape.
+fn read_loudnorm_timed_stderr(file: Option<PathBuf>) -> Result<String, String> {
+    let Some(path) = file else {
+        return Ok(String::new());
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(e) => {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(TimedStderrFailure::Spawn(e));
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "failed to read temporary ffmpeg stderr file {}: {e}",
+                path.display()
+            ));
         }
     };
-    match wait_for_timed_child(&mut child, timeout, cancel) {
-        TimedPoll::Exited(status) => {
-            let bytes = match std::fs::read(&temp_path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(TimedStderrFailure::ReadTemp(temp_path, e));
-                }
-            };
-            let _ = std::fs::remove_file(&temp_path);
-            Ok(TimedStderrOutput {
-                status,
-                stderr: String::from_utf8_lossy(&bytes).into_owned(),
-            })
-        }
-        TimedPoll::Timeout => {
-            let _ = std::fs::remove_file(&temp_path);
-            Err(TimedStderrFailure::Timeout)
-        }
-        TimedPoll::Cancelled => {
-            let _ = std::fs::remove_file(&temp_path);
-            Err(TimedStderrFailure::Cancelled)
-        }
-        TimedPoll::WaitFailed(e) => {
-            let _ = std::fs::remove_file(&temp_path);
-            Err(TimedStderrFailure::Wait(e))
-        }
-    }
+    let _ = std::fs::remove_file(&path);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Format a [`TimedStderrFailure`] into one runner's existing string
-/// shapes (§6): spawn -> `failed to run ffmpeg at ...`; wait ->
-/// `failed to run ...` when `wait_as_run_failure` (the `.output()`-
-/// shaped runners, whose spawn+wait errors share that one string) or
-/// `failed to wait for ffmpeg at ...` otherwise (the
-/// `wait_with_output` runners); timeout -> the caller's normative
-/// §6 message; cancel -> the bare `export cancelled` (§6).
+/// Format a [`crate::ffmpeg::TimedRunError`] into one loudnorm
+/// runner's existing string shapes (§6): spawn -> `failed to run
+/// ffmpeg at ...`; wait -> `failed to run ...` when
+/// `wait_as_run_failure` (the `.output()`-shaped measure runner,
+/// whose spawn+wait errors share that one string) or `failed to
+/// wait for ffmpeg at ...` otherwise (the `wait_with_output` apply
+/// runners); timeout -> the caller's normative §6 message; cancel
+/// -> the bare `export cancelled` (§6/§7). A helper temp-file
+/// creation failure arrives as `WaitFailed` carrying its context
+/// and maps through the same wait arm.
 fn loudnorm_timed_failure_string(
-    failure: TimedStderrFailure,
+    failure: crate::ffmpeg::TimedRunError,
     ffmpeg: &Path,
     timeout_message: String,
     wait_as_run_failure: bool,
 ) -> String {
+    use crate::ffmpeg::TimedRunError;
     match failure {
-        TimedStderrFailure::Spawn(e) => {
-            format!("failed to run ffmpeg at {}: {e}", ffmpeg.display())
+        TimedRunError::SpawnFailed(msg) => {
+            format!("failed to run ffmpeg at {}: {msg}", ffmpeg.display())
         }
-        TimedStderrFailure::Wait(e) => {
+        TimedRunError::WaitFailed(msg) => {
             if wait_as_run_failure {
-                format!("failed to run ffmpeg at {}: {e}", ffmpeg.display())
+                format!("failed to run ffmpeg at {}: {msg}", ffmpeg.display())
             } else {
-                format!("failed to wait for ffmpeg at {}: {e}", ffmpeg.display())
+                format!("failed to wait for ffmpeg at {}: {msg}", ffmpeg.display())
             }
         }
-        TimedStderrFailure::Timeout => timeout_message,
-        TimedStderrFailure::Cancelled => "export cancelled".to_string(),
-        TimedStderrFailure::CreateTemp(path, e) => format!(
-            "failed to create temporary ffmpeg stderr file {}: {e}",
-            path.display()
-        ),
-        TimedStderrFailure::ReadTemp(path, e) => format!(
-            "failed to read temporary ffmpeg stderr file {}: {e}",
-            path.display()
-        ),
+        TimedRunError::Timeout(_) => timeout_message,
+        TimedRunError::Cancelled => "export cancelled".to_string(),
     }
 }
 
@@ -1185,19 +1075,26 @@ pub fn measure_loudnorm_with_timeout_and_cancel(
         .ok_or_else(|| format!("input path is not valid UTF-8: {}", input.display()))?;
     let args = build_loudnorm_measure_args(input_str);
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let waited = run_timed_stderr_temp(ffmpeg, &os_args, timeout, cancel).map_err(|failure| {
-        loudnorm_timed_failure_string(
-            failure,
-            ffmpeg,
-            format!(
-                "ffmpeg loudnorm measure timed out after {timeout:?}: {}",
-                input.display()
-            ),
-            true,
-        )
-    })?;
+    let opts = loudnorm_timed_opts(timeout, cancel, crate::ffmpeg::CaptureSink::TempFile);
+    let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
+        |failure| {
+            loudnorm_timed_failure_string(
+                failure,
+                ffmpeg,
+                format!(
+                    "ffmpeg loudnorm measure timed out after {timeout:?}: {}",
+                    input.display()
+                ),
+                true,
+            )
+        },
+    )?;
+    // Success path only: ownership of the stderr temp file is ours
+    // (§4.2.6) -- read it whole (it is the JSON data channel) and
+    // delete it before any status/parse handling.
+    let stderr = read_loudnorm_timed_stderr(waited.stderr_file)?;
     if !waited.status.success() {
-        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
         return Err(if tail.is_empty() {
             format!("ffmpeg loudnorm measure failed with {}", waited.status)
         } else {
@@ -1207,8 +1104,8 @@ pub fn measure_loudnorm_with_timeout_and_cancel(
             )
         });
     }
-    parse_loudnorm_json(&waited.stderr).ok_or_else(|| {
-        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+    parse_loudnorm_json(&stderr).ok_or_else(|| {
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
         if tail.is_empty() {
             "ffmpeg loudnorm measure succeeded but produced no loudnorm JSON summary".to_string()
         } else {
@@ -1241,8 +1138,9 @@ pub fn measure_loudnorm_timed(
 /// Timed, cancellable counterpart of [`apply_loudnorm`] (§8 P0-1):
 /// identical validation order (exists, then UTF-8 input/output) and,
 /// after the child exits, identical nonzero-exit error shapes and
-/// non-empty-output requirement, but stderr goes to a temp file (its
-/// tail feeds the 500-byte error string) and the child is killed at
+/// non-empty-output requirement, but stderr is captured to its
+/// trailing 64 KiB tail (which feeds the 500-byte error string) and
+/// the child is killed at
 /// `timeout` before any output check. A timeout yields
 /// `Err("ffmpeg loudnorm apply timed out after {timeout:?}: {input}")`
 /// (§6); a set `cancel` yields `Err("export cancelled")` (§6/§7).
@@ -1265,19 +1163,23 @@ pub fn apply_loudnorm_with_timeout_and_cancel(
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
     let args = build_loudnorm_apply_args(input_str, output_str, measured);
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let waited = run_timed_stderr_temp(ffmpeg, &os_args, timeout, cancel).map_err(|failure| {
-        loudnorm_timed_failure_string(
-            failure,
-            ffmpeg,
-            format!(
-                "ffmpeg loudnorm apply timed out after {timeout:?}: {}",
-                input.display()
-            ),
-            false,
-        )
-    })?;
+    let opts = loudnorm_timed_opts(timeout, cancel, crate::ffmpeg::CaptureSink::Capture);
+    let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
+        |failure| {
+            loudnorm_timed_failure_string(
+                failure,
+                ffmpeg,
+                format!(
+                    "ffmpeg loudnorm apply timed out after {timeout:?}: {}",
+                    input.display()
+                ),
+                false,
+            )
+        },
+    )?;
+    let stderr = String::from_utf8_lossy(&waited.stderr_tail).into_owned();
     if !waited.status.success() {
-        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
         return Err(if tail.is_empty() {
             format!("ffmpeg loudnorm apply failed with {}", waited.status)
         } else {
@@ -1351,19 +1253,23 @@ pub fn apply_loudnorm_to_wav_with_timeout_and_cancel(
         .ok_or_else(|| format!("output path is not valid UTF-8: {}", output.display()))?;
     let args = build_loudnorm_apply_wav_args(input_str, output_str, measured);
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let waited = run_timed_stderr_temp(ffmpeg, &os_args, timeout, cancel).map_err(|failure| {
-        loudnorm_timed_failure_string(
-            failure,
-            ffmpeg,
-            format!(
-                "ffmpeg loudnorm apply to WAV timed out after {timeout:?}: {}",
-                input.display()
-            ),
-            false,
-        )
-    })?;
+    let opts = loudnorm_timed_opts(timeout, cancel, crate::ffmpeg::CaptureSink::Capture);
+    let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
+        |failure| {
+            loudnorm_timed_failure_string(
+                failure,
+                ffmpeg,
+                format!(
+                    "ffmpeg loudnorm apply to WAV timed out after {timeout:?}: {}",
+                    input.display()
+                ),
+                false,
+            )
+        },
+    )?;
+    let stderr = String::from_utf8_lossy(&waited.stderr_tail).into_owned();
     if !waited.status.success() {
-        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
         return Err(if tail.is_empty() {
             format!("ffmpeg loudnorm apply to WAV failed with {}", waited.status)
         } else {
@@ -2350,10 +2256,11 @@ trailing progress line without braces\n";
         // §5 worked examples: 10 min -> 30 + 60 = 90 s; 2 h -> 750 s.
         assert_eq!(loudnorm_timeout(Some(600.0)), Duration::from_secs(90));
         assert_eq!(loudnorm_timeout(Some(7200.0)), Duration::from_secs(750));
-        // Known-short media floors at the base (6 s clip -> 30.6 s).
+        // Known-short media floors at the base (7.5 s clip ->
+        // 30 s + 0.75 s; binary-exact fractions keep this exact).
         assert_eq!(
-            loudnorm_timeout(Some(6.0)),
-            Duration::from_secs(30) + Duration::from_millis(600)
+            loudnorm_timeout(Some(7.5)),
+            Duration::from_secs(30) + Duration::from_millis(750)
         );
         // Unknown / non-finite / non-positive durations yield the cap
         // (§3.2), never zero; huge finite durations saturate to the

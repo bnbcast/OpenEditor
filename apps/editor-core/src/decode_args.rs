@@ -38,11 +38,9 @@
 //! tail that writes exactly one raw frame to stdout.
 
 use std::ffi::OsString;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 /// Parameters of [`build_decode_args`], grouped so the adjacent `u64`s
 /// (`width`/`height`) and scalar tail cannot be swapped positionally.
@@ -424,33 +422,39 @@ fn run_decode_whisper_wav(ffmpeg: &Path, output: &Path, args: Vec<String>) -> Re
 // with a zero timeout, and a zero timeout reports the §6 timeout
 // string even when the program (a directory in tests) could not be
 // spawned. The WAV is written to the argv output file, so stdout is
-// nulled; stderr goes to a helper temp file (removed on every path
-// after its creation) so a polling parent can never deadlock on an
-// undrained pipe. The deadline is the shared `checked_add` helper
-// (`crate::audio_probe::timed_deadline`). On timeout the child is
+// nulled; stderr is captured to its trailing 64 KiB tail (§4.4) and
+// drained by the shared helper, so a polling parent can never
+// deadlock on an undrained pipe. The deadline, kill+reap and
+// before-spawn zero check all live in
+// `crate::ffmpeg::run_command_timed`. On timeout the child is
 // killed and reaped and the call returns before the output-file
 // check, so a killed decode's partial WAV never passes (§3.5.3).
 // These runners are tokenless in v1 (§7): no cancel variant.
+// Production callers compute the budget with
+// [`whisper_decode_timeout`], widened only by
+// `crate::ffmpeg::effective_timeout` /
+// `crate::ffmpeg::runner_timeout_override` (§3.4).
 
 /// Whisper-decode budget base (§5): `30 s + 2 s per media-minute`.
-pub const DECODE_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Canonical value: `crate::ffmpeg::DECODE_BASE_TIMEOUT` (§4.3).
+pub const DECODE_BASE_TIMEOUT: Duration = crate::ffmpeg::DECODE_BASE_TIMEOUT;
 
 /// Whisper-decode budget rate (§5): 2 s per media-minute
 /// (30× realtime floor; see [`whisper_decode_timeout`]).
-pub const DECODE_PER_MEDIA_MINUTE: Duration = Duration::from_secs(2);
+pub const DECODE_PER_MEDIA_MINUTE: Duration = crate::ffmpeg::DECODE_PER_MEDIA_MINUTE;
 
 /// Whisper-decode budget cap (§5): unknown duration or very long media.
-pub const DECODE_TIMEOUT_CAP: Duration = Duration::from_secs(1800);
+pub const DECODE_TIMEOUT_CAP: Duration = crate::ffmpeg::DECODE_TIMEOUT_CAP;
 
 /// §5 whisper-decode budget for a known media duration: `30 s +
 /// 2 s/min` clamped to `[30 s, 1800 s]` via the §3.2 scaled formula
-/// (`crate::audio_probe::scaled_timeout`); `None` / non-finite /
+/// (`crate::ffmpeg::scaled_timeout`); `None` / non-finite /
 /// `<= 0` yields the 1800 s cap. Worked example (§5): a 3 h podcast
 /// budgets 390 s. For the range runner the caller passes its
 /// `duration_sec` when `> 0` (exact, intrinsic) and `None` when it is
 /// `0` ("to end of input", §3.3).
 pub fn whisper_decode_timeout(media_duration_secs: Option<f64>) -> Duration {
-    crate::audio_probe::scaled_timeout(
+    crate::ffmpeg::scaled_timeout(
         DECODE_BASE_TIMEOUT,
         DECODE_PER_MEDIA_MINUTE,
         media_duration_secs,
@@ -458,144 +462,24 @@ pub fn whisper_decode_timeout(media_duration_secs: Option<f64>) -> Duration {
     )
 }
 
-enum TimedDecodePoll {
-    Exited(ExitStatus),
-    Timeout,
-    WaitFailed(io::Error),
-}
-
-/// Poll `child` to exit, expiry, or `try_wait` failure (the
-/// `run_ffprobe_json_with_timeout` loop): on expiry or wait failure
-/// the child is killed and best-effort reaped before returning.
-fn wait_for_timed_decode_child(child: &mut Child, timeout: Duration) -> TimedDecodePoll {
-    let deadline = crate::audio_probe::timed_deadline(timeout);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return TimedDecodePoll::Exited(status),
-            Ok(None) => match deadline {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return TimedDecodePoll::Timeout;
-                    }
-                    std::thread::sleep(Duration::from_millis(10).min(deadline - now));
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
-            },
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return TimedDecodePoll::WaitFailed(e);
-            }
-        }
-    }
-}
-
-enum TimedDecodeFailure {
-    Spawn(io::Error),
-    Wait(io::Error),
-    Timeout,
-    CreateTemp(PathBuf, io::Error),
-    ReadTemp(PathBuf, io::Error),
-}
-
-struct TimedDecodeOutput {
-    status: ExitStatus,
-    stderr: String,
-}
-
-/// Spawn `ffmpeg` with `os_args`, stdin/stdout nulled and stderr
-/// redirected to a helper temp file, enforcing `timeout` via
-/// [`wait_for_timed_decode_child`]. A zero timeout is an immediate
-/// `Timeout` before the temp file is created or anything spawns
-/// (callers have already done their exists / UTF-8 / builder checks).
-/// On an exited child the temp stderr file is read lossily and
-/// removed before returning; on every error path after its creation
-/// it is removed too.
-fn run_timed_decode_stderr_temp(
-    ffmpeg: &Path,
-    os_args: &[OsString],
-    timeout: Duration,
-) -> Result<TimedDecodeOutput, TimedDecodeFailure> {
-    if timeout.is_zero() {
-        return Err(TimedDecodeFailure::Timeout);
-    }
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let temp_path = std::env::temp_dir().join(format!(
-        "whisper-decode-stderr-t1620-{}-{}.log",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let stderr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp_path)
-        .map_err(|e| TimedDecodeFailure::CreateTemp(temp_path.clone(), e))?;
-    let mut child = match Command::new(ffmpeg)
-        .args(os_args.iter().map(|a| a.as_os_str()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(TimedDecodeFailure::Spawn(e));
-        }
-    };
-    match wait_for_timed_decode_child(&mut child, timeout) {
-        TimedDecodePoll::Exited(status) => {
-            let bytes = match std::fs::read(&temp_path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(TimedDecodeFailure::ReadTemp(temp_path, e));
-                }
-            };
-            let _ = std::fs::remove_file(&temp_path);
-            Ok(TimedDecodeOutput {
-                status,
-                stderr: String::from_utf8_lossy(&bytes).into_owned(),
-            })
-        }
-        TimedDecodePoll::Timeout => {
-            let _ = std::fs::remove_file(&temp_path);
-            Err(TimedDecodeFailure::Timeout)
-        }
-        TimedDecodePoll::WaitFailed(e) => {
-            let _ = std::fs::remove_file(&temp_path);
-            Err(TimedDecodeFailure::Wait(e))
-        }
-    }
-}
-
-/// Format a [`TimedDecodeFailure`] into this runner's existing string
-/// shapes (§6): spawn and wait both map to
+/// Format a [`crate::ffmpeg::TimedRunError`] into this runner's
+/// existing string shapes (§6): spawn and wait both map to
 /// `failed to run ffmpeg at ...` (the untimed runner's single
 /// `.output()` error string), timeout to the caller's normative §6
-/// message.
+/// message. Cancel is unreachable (these runners take no token in
+/// v1, §7) and maps to a plain cancelled string defensively.
 fn decode_timed_failure_string(
-    failure: TimedDecodeFailure,
+    failure: crate::ffmpeg::TimedRunError,
     ffmpeg: &Path,
     timeout_message: String,
 ) -> String {
+    use crate::ffmpeg::TimedRunError;
     match failure {
-        TimedDecodeFailure::Spawn(e) | TimedDecodeFailure::Wait(e) => {
-            format!("failed to run ffmpeg at {}: {e}", ffmpeg.display())
+        TimedRunError::SpawnFailed(msg) | TimedRunError::WaitFailed(msg) => {
+            format!("failed to run ffmpeg at {}: {msg}", ffmpeg.display())
         }
-        TimedDecodeFailure::Timeout => timeout_message,
-        TimedDecodeFailure::CreateTemp(path, e) => format!(
-            "failed to create temporary ffmpeg stderr file {}: {e}",
-            path.display()
-        ),
-        TimedDecodeFailure::ReadTemp(path, e) => format!(
-            "failed to read temporary ffmpeg stderr file {}: {e}",
-            path.display()
-        ),
+        TimedRunError::Timeout(_) => timeout_message,
+        TimedRunError::Cancelled => "ffmpeg whisper wav decode cancelled".to_string(),
     }
 }
 
@@ -692,7 +576,8 @@ pub fn decode_whisper_wav_range_timed(
 /// Shared timed spawn/output-check core of
 /// [`decode_whisper_wav_with_timeout`] and
 /// [`decode_whisper_wav_range_with_timeout`], given the builder argv:
-/// exists-check, zero-timeout check, temp-stderr spawn with deadline,
+/// exists-check, then the helper's zero-timeout check and captured
+/// spawn with deadline (§4.4: stdout null, stderr capture tail),
 /// then the untimed runner's nonzero-exit and non-empty-output
 /// handling. `input` is named only in the §6 timeout string.
 fn run_decode_whisper_wav_with_timeout(
@@ -705,25 +590,26 @@ fn run_decode_whisper_wav_with_timeout(
     if !ffmpeg.exists() {
         return Err(format!("ffmpeg not found: {}", ffmpeg.display()));
     }
-    if timeout.is_zero() {
-        return Err(format!(
-            "ffmpeg whisper wav decode timed out after {timeout:?}: {}",
-            input.display()
-        ));
-    }
     let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let waited = run_timed_decode_stderr_temp(ffmpeg, &os_args, timeout).map_err(|failure| {
-        decode_timed_failure_string(
-            failure,
-            ffmpeg,
-            format!(
-                "ffmpeg whisper wav decode timed out after {timeout:?}: {}",
-                input.display()
-            ),
-        )
-    })?;
+    let opts = crate::ffmpeg::TimedRunOpts::new(timeout).with_sinks(
+        crate::ffmpeg::CaptureSink::Null,
+        crate::ffmpeg::CaptureSink::Capture,
+    );
+    let waited = crate::ffmpeg::run_command_timed(ffmpeg.as_os_str(), &os_args, &opts).map_err(
+        |failure| {
+            decode_timed_failure_string(
+                failure,
+                ffmpeg,
+                format!(
+                    "ffmpeg whisper wav decode timed out after {timeout:?}: {}",
+                    input.display()
+                ),
+            )
+        },
+    )?;
+    let stderr = String::from_utf8_lossy(&waited.stderr_tail).into_owned();
     if !waited.status.success() {
-        let tail = crate::ffmpeg::stderr_tail(&waited.stderr, 500);
+        let tail = crate::ffmpeg::stderr_tail(&stderr, 500);
         return Err(if tail.is_empty() {
             format!("ffmpeg whisper wav decode failed with {}", waited.status)
         } else {
@@ -1168,12 +1054,13 @@ mod tests {
     #[test]
     fn whisper_decode_timeout_scaled_formula_matrix() {
         // §5 worked example: 3 h podcast -> 30 + 360 = 390 s;
-        // 1 h -> 30 + 120 = 150 s; 6 s clip floors at the base.
+        // 1 h -> 30 + 120 = 150 s; 7.5 s clip -> 30.25 s (binary-exact
+        // fractions keep the short-clip assertion exact).
         assert_eq!(whisper_decode_timeout(Some(10800.0)), Duration::from_secs(390));
         assert_eq!(whisper_decode_timeout(Some(3600.0)), Duration::from_secs(150));
         assert_eq!(
-            whisper_decode_timeout(Some(6.0)),
-            Duration::from_secs(30) + Duration::from_millis(200)
+            whisper_decode_timeout(Some(7.5)),
+            Duration::from_secs(30) + Duration::from_millis(250)
         );
         // Unknown / non-finite / non-positive durations yield the cap
         // (§3.2) -- including the range runner's duration_sec == 0

@@ -1787,6 +1787,26 @@ impl Drop for LoudnormTempWav {
     }
 }
 
+/// Loudnorm pre-pass budget (T1632, RUNNER-TIMEOUT-POLICY §5): both
+/// passes are class B at `30 s + 6 s per media-minute`, capped at
+/// `1800 s`; the duration is [`ExportRunnerConfig::duration_sec`]
+/// when `> 0`, otherwise unknown -> cap (§3.2). A present
+/// `override_` (production: `OPENREEL_RUNNER_TIMEOUT_SECS` via
+/// `editor_core::ffmpeg::runner_timeout_override`, §3.4) replaces
+/// the computed budget outright.
+fn loudnorm_prepass_timeout(duration_sec: f64, override_: Option<Duration>) -> Duration {
+    let duration_opt = (duration_sec > 0.0).then_some(duration_sec);
+    editor_core::ffmpeg::effective_timeout(
+        editor_core::ffmpeg::scaled_timeout(
+            editor_core::ffmpeg::LOUDNORM_BASE_TIMEOUT,
+            editor_core::ffmpeg::LOUDNORM_PER_MEDIA_MINUTE,
+            duration_opt,
+            editor_core::ffmpeg::LOUDNORM_TIMEOUT_CAP,
+        ),
+        override_,
+    )
+}
+
 /// Configuration for one [`ExportRunner`] execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportRunnerConfig {
@@ -2543,17 +2563,31 @@ impl ExportRunner {
                 }
             }
             LoudnormPlan::TwoPass { source_wav } => {
-                // Between-pass cancel checks (spec §6.4): the blocking
-                // measure/apply runners poll no flag, so poll here --
-                // before measure, before apply, and (the existing
-                // post-argv check below) before the encode spawn. A
-                // cancel landing mid-pass takes effect when that
-                // audio-only pass returns; the guard still cleans up.
+                // Between-pass cancel checks (spec §6.4): the timed
+                // measure/apply runners poll no cancel flag, so poll
+                // here -- before measure, before apply, and (the
+                // existing post-argv check below) before the encode
+                // spawn. A cancel landing mid-pass takes effect when
+                // that audio-only pass returns; the guard still cleans
+                // up. Since T1632 each pass is also bounded by
+                // `loudnorm_prepass_timeout` (§5 budget above): a
+                // timeout comes back as a plain `Err` and takes the
+                // same single-pass fallback below (§6 taxonomy for
+                // `measure_loudnorm` / `apply_loudnorm_to_wav`), never
+                // a hard fail.
                 if self.is_cancelled() {
                     return Err(EXPORT_CANCELLED_ERROR.to_string());
                 }
+                let loudnorm_timeout = loudnorm_prepass_timeout(
+                    self.config.duration_sec,
+                    editor_core::ffmpeg::runner_timeout_override(),
+                );
                 loudnorm_temp = Some(LoudnormTempWav::new(loudnorm_temp_wav_path()));
-                match editor_core::audio_probe::measure_loudnorm(&ffmpeg_path, &source_wav) {
+                match editor_core::audio_probe::measure_loudnorm_timed(
+                    &ffmpeg_path,
+                    &source_wav,
+                    loudnorm_timeout,
+                ) {
                     Err(error) => {
                         ctx_loudnorm = true;
                         self.set_runner_warning(Some(loudnorm_fallback_warning(&error)));
@@ -2567,11 +2601,12 @@ impl ExportRunner {
                             .expect("temp guard created above")
                             .path()
                             .to_path_buf();
-                        match editor_core::audio_probe::apply_loudnorm_to_wav(
+                        match editor_core::audio_probe::apply_loudnorm_to_wav_timed(
                             &ffmpeg_path,
                             &source_wav,
                             &temp_path,
                             &measured,
+                            loudnorm_timeout,
                         ) {
                             Err(error) => {
                                 ctx_loudnorm = true;
@@ -5516,6 +5551,83 @@ mod tests {
             LoudnormPlan::TwoPass {
                 source_wav: wav.to_path_buf()
             }
+        );
+    }
+
+    #[test]
+    fn loudnorm_prepass_timeout_scales_with_duration_unknown_caps_and_override_replaces() {
+        // T1632 (RUNNER-TIMEOUT-POLICY §5/§3.2/§3.4): both loudnorm
+        // passes budget `30 s + 6 s per media-minute`, cap 1800 s.
+        // The runner's duration source is `ExportRunnerConfig::
+        // duration_sec` when `> 0`; `0` / negative / NaN is unknown
+        // -> cap. The override is injected (`None` here) so the
+        // budget never depends on the test process environment.
+        assert_eq!(
+            loudnorm_prepass_timeout(600.0, None),
+            Duration::from_secs(90),
+            "10 min -> 30 + 6*10 (§5 worked example)"
+        );
+        assert_eq!(
+            loudnorm_prepass_timeout(7_200.0, None),
+            Duration::from_secs(750),
+            "2 h -> 30 + 6*120 (§5 worked example)"
+        );
+        assert_eq!(loudnorm_prepass_timeout(60.0, None), Duration::from_secs(36));
+        for unknown in [0.0, -1.0, f64::NAN] {
+            assert_eq!(
+                loudnorm_prepass_timeout(unknown, None),
+                Duration::from_secs(1800),
+                "unknown duration {unknown} -> cap"
+            );
+        }
+        // §3.4: a present override replaces the computed budget
+        // outright, known or unknown duration alike.
+        assert_eq!(
+            loudnorm_prepass_timeout(600.0, Some(Duration::from_secs(3600))),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            loudnorm_prepass_timeout(0.0, Some(Duration::from_secs(45))),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn loudnorm_timed_missing_ffmpeg_fails_fast_with_not_found_not_timeout() {
+        // T1632 timeout classification, deterministic leg: with a
+        // missing ffmpeg program the timed runners' `exists()` check
+        // fires before any spawn or deadline, so both passes return
+        // the existing `ffmpeg not found: {path}` string -- never a
+        // `timed out after ...` string. (A real expiry needs a
+        // sleeping fake binary, so no such harness is faked here;
+        // the fallback classification of a genuine timeout `Err` is
+        // the unchanged execute arms asserted by the T1470 tests.)
+        let missing = Path::new("openreel-t1632-no-such-ffmpeg");
+        let wav = Path::new("mixdown.wav");
+        let budget = loudnorm_prepass_timeout(600.0, None);
+        let expected = format!("ffmpeg not found: {}", missing.display());
+        assert_eq!(
+            editor_core::audio_probe::measure_loudnorm_timed(missing, wav, budget)
+                .expect_err("missing ffmpeg must fail the measure pass"),
+            expected
+        );
+        let measured = editor_core::audio_probe::LoudnormStats {
+            input_i: -16.0,
+            input_tp: -1.0,
+            input_lra: 11.0,
+            input_thresh: -26.0,
+            target_offset: 0.0,
+        };
+        assert_eq!(
+            editor_core::audio_probe::apply_loudnorm_to_wav_timed(
+                missing,
+                wav,
+                Path::new("loudnorm.wav"),
+                &measured,
+                budget,
+            )
+            .expect_err("missing ffmpeg must fail the apply pass"),
+            expected
         );
     }
 
