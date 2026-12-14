@@ -4,25 +4,12 @@
 //! `sidecar/encoder-probe.ts`), `ipc/fetch-url.ts`, and
 //! `decode/native-decode.ts` (+ `sidecar/probe-source.ts` for colour tags)).
 //! These are the methods the Tauri bridge (`apps/web/src/desktop/tauri-bridge.ts`,
-//! `media:` section) routes through `invokeOrUnavailable`, i.e. they had no Rust
-//! backend until this module.
-//!
-//! ## lib.rs / mod.rs integration (for the integrator)
-//!
-//! ```ignore
-//! // commands/mod.rs:
-//! pub mod media_ops;
-//!
-//! // lib.rs generate_handler![...]:
-//! commands::media_ops::media_generate_proxy,
-//! commands::media_ops::media_transcode,
-//! commands::media_ops::media_extract_audio_wav,
-//! commands::media_ops::media_fetch_url,
-//! commands::media_ops::media_develop_raw_still,
-//! commands::media_ops::media_native_probe,
-//! commands::media_ops::media_native_frame,
-//! commands::media_ops::media_native_stats,
-//! ```
+//! `media:` section) routes through plain `inv`: `pub mod media_ops;` is
+//! declared in `commands/mod.rs` and all eight commands are registered in
+//! `lib.rs`'s `generate_handler!` (`media_generate_proxy`,
+//! `media_transcode`, `media_extract_audio_wav`, `media_fetch_url`,
+//! `media_develop_raw_still`, `media_native_probe`, `media_native_frame`,
+//! `media_native_stats`).
 //!
 //! No `.manage()` state: the encoder pick and the native-frame cache/stats are
 //! process-global statics (like `ingest.rs`). `probeAudioStreams` is NOT here —
@@ -51,13 +38,13 @@
 //! invoke<OpenReelNativeDecodeStats>("media_native_stats")
 //! ```
 //!
-//! Bridge conversion needed (integrator, in `tauri-bridge.ts` `media:`):
+//! Bridge conversion (landed in `tauri-bridge.ts` `media:`):
 //! `media_fetch_url` returns `body: Vec<u8>` and `media_native_frame` returns
 //! `rgba: Vec<u8>`, both of which Tauri IPC delivers as JSON number arrays.
 //! The preload contract is `ArrayBuffer`/`Uint8Array` (`global.d.ts`), so the
-//! shim must convert them exactly like it already converts `cloud_fetch`'s
-//! body (`Uint8Array.from(result.body)`). Until that conversion lands these two
-//! methods return number arrays at the JS side.
+//! shim converts them -- `fetchUrl` via `Uint8Array.from(body)` to an
+//! `ArrayBuffer` (exactly like `cloud_fetch`'s body) and `nativeFrame`'s
+//! `rgba` via `toBytes(...)` to a `Uint8Array` -- before returning.
 //!
 //! ## Behaviour / divergences vs Electron
 //!

@@ -200,20 +200,11 @@ impl Default for WindowBounds {
 /// Persisted main-window state: normal bounds + whether the window was
 /// maximized when last saved. `maximized` defaults to `false` when absent
 /// so state files written without it still load.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WindowState {
     pub bounds: WindowBounds,
     #[serde(default)]
     pub maximized: bool,
-}
-
-impl Default for WindowState {
-    fn default() -> Self {
-        Self {
-            bounds: WindowBounds::default(),
-            maximized: false,
-        }
-    }
 }
 
 /// Set by the window-event listener on every resize/move; consumed by the

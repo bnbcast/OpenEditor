@@ -813,7 +813,7 @@ fn write_rewritten_project(
     );
 
     let mut sorted = replacements;
-    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     let mut rewritten = text;
     for (old_path, new_path) in &sorted {
         for (old_form, new_form) in [
@@ -1369,6 +1369,7 @@ fn parse_progress_seconds_from_line(line: &str) -> Option<f64> {
 ///   [`CANCELLED_MESSAGE`] once the child has exited;
 /// - calls `on_progress` with the within-file fraction (0..1, from
 ///   `out_time_*` / `duration_hint`) whenever it advances.
+///
 /// The caller owns the output `.part` file (removal on error/cancel).
 fn run_ffmpeg_cancellable<F: Fn(f64)>(
     ffmpeg: &Path,
@@ -2144,13 +2145,13 @@ mod tests {
     fn dest_extension_override_and_collision() {
         let dir = Path::new("Media");
         let mut taken = HashSet::new();
-        let first = unique_media_dest_with_ext(&dir, "C:\\x\\a.mov", &mut taken, Some("mp4"));
+        let first = unique_media_dest_with_ext(dir, "C:\\x\\a.mov", &mut taken, Some("mp4"));
         assert_eq!(first.unwrap(), Path::new("Media/a.mp4"));
-        let second = unique_media_dest_with_ext(&dir, "D:\\y\\a.mov", &mut taken, Some("mp4"));
+        let second = unique_media_dest_with_ext(dir, "D:\\y\\a.mov", &mut taken, Some("mp4"));
         assert_eq!(second.unwrap(), Path::new("Media/a_2.mp4"));
         // Copy mode (no override) is unchanged.
         let mut taken2 = HashSet::new();
-        let copied = unique_media_dest(&dir, "C:\\x\\a.mov", &mut taken2);
+        let copied = unique_media_dest(dir, "C:\\x\\a.mov", &mut taken2);
         assert_eq!(copied.unwrap(), Path::new("Media/a.mov"));
     }
 

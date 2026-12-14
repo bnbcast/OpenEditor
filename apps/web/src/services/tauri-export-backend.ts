@@ -42,8 +42,11 @@
  * RGBA8 only), `addAudioBuffer`, `closeAudio` (mixdown WAV written directly
  * via the bridge's `fs.openWrite`/`fs.writeChunk`/`fs.closeWrite` to the
  * temp path from `fs.tempFilePath` -- JS-only, no Rust export-audio command;
- * deferred spawn like Electron: ffmpeg starts once the WAV is closed or on
- * the first frame), `getBytesWritten`,
+ * deferred spawn like Electron: ffmpeg starts once the WAV is closed -- a
+ * first frame arriving earlier waits on that close when a WAV path exists,
+ * because Rust stages the WAV at `<path>.part` until `closeWrite` renames
+ * it; with no WAV path (video-only) the first frame spawns immediately),
+ * `getBytesWritten`,
  * `finalize`, `abort`, plus `onProgress` reporting parsed from stderr.
  * Not implemented (documented gaps, integrator's call): smart render
  * (no `smartRender` muxer, so the planner declines), parallel segments,
@@ -90,9 +93,11 @@ export interface TauriFfmpegArgsContext {
   totalFrames: number;
   /**
    * Path of the finished mixdown WAV (audio is written before spawn, like
-   * Electron), when the bridge handed out a temp path. Undefined when it
-   * could not; a builder that wants an audio input should expect it only
-   * when `closeAudio` ran with a temp path available.
+   * Electron), when the bridge handed out a temp path. Undefined only on
+   * the video-only path (no WAV allocated, e.g. a `segmentWindow` video
+   * role); a rejecting `fs.tempFilePath` throws at `start` instead (see
+   * there). A builder that wants an audio input should expect the path
+   * only when `closeAudio` ran with a temp path available.
    */
   audioWavPath?: string;
   /**
@@ -339,6 +344,21 @@ export class TauriFFmpegBackend implements EncoderBackend {
    * padding, final header + close) so positioned writes never interleave. */
   private audioChain: Promise<void> = Promise.resolve();
   private audioClosed = false;
+  /** False for a video-only segment (`segmentWindow.role === "video"`): the
+   * engine then renders no audio and never calls `closeAudio`, so no WAV is
+   * allocated and the first frame spawns immediately. True otherwise. */
+  private audioExpected = false;
+  /** Close-completed gate for the deferred spawn. Created in `start` when
+   * a WAV path was allocated (before the engine's concurrent audio task
+   * can finish), resolved by `closeAudio` only after `fs.closeWrite` has
+   * renamed the staged `.part` WAV onto `audioWavPath`, and rejected if
+   * that close fails or the export is aborted -- so a first frame that
+   * beats `closeAudio` waits here instead of spawning ffmpeg against a
+   * WAV that does not exist yet, and never hangs when the close cannot
+   * happen. Null on the video-only path (no WAV, spawn immediately). */
+  private audioClosePromise: Promise<void> | null = null;
+  private resolveAudioClose: (() => void) | null = null;
+  private rejectAudioClose: ((error: Error) => void) | null = null;
 
   private spawnPromise: Promise<void> | null = null;
   private frameChain: Promise<void> = Promise.resolve();
@@ -415,6 +435,11 @@ export class TauriFFmpegBackend implements EncoderBackend {
     this.audioWriteHandle = null;
     this.audioChain = Promise.resolve();
     this.audioClosed = false;
+    this.audioWavPath = undefined;
+    this.audioExpected = settings.segmentWindow?.role !== "video";
+    this.audioClosePromise = null;
+    this.resolveAudioClose = null;
+    this.rejectAudioClose = null;
     this.spawnPromise = null;
     this.frameChain = Promise.resolve();
     this.bytesSent = 0;
@@ -457,12 +482,39 @@ export class TauriFFmpegBackend implements EncoderBackend {
     ];
 
     // The mixdown WAV lives at a Rust-owned temp path (Electron creates it
-    // main-side too); absence only matters if audio is actually written.
-    try {
-      this.audioWavPath =
-        (await window.openreel?.fs.tempFilePath("wav")) ?? undefined;
-    } catch {
-      this.audioWavPath = undefined;
+    // main-side too). A video-only segment allocates none (its engine run
+    // never closes audio). Do NOT swallow an allocation failure: with no
+    // WAV path a silent timeline would spawn video-only and report
+    // success, dropping the silent audio track Electron pads -- fail at
+    // `start` instead, whether the bridge rejects or hands back no path.
+    if (this.audioExpected) {
+      try {
+        this.audioWavPath =
+          (await window.openreel?.fs.tempFilePath("wav")) ?? undefined;
+      } catch (error) {
+        this.cleanupListeners();
+        throw new Error(
+          `TauriFFmpegBackend failed to allocate the mixdown WAV temp path (fs.tempFilePath): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (!this.audioWavPath) {
+        this.cleanupListeners();
+        throw new Error(
+          "TauriFFmpegBackend failed to allocate the mixdown WAV temp path (fs.tempFilePath): " +
+            "the fs bridge is unavailable or returned no temp path, so a silent timeline would export video-only",
+        );
+      }
+      // Deferred-spawn gate (see the field): the engine starts its audio
+      // task concurrently with the video loop, so create it now, before
+      // any frame can arrive; `closeAudio` settles it once the WAV file
+      // actually exists under `audioWavPath`.
+      this.audioClosePromise = new Promise<void>((resolve, reject) => {
+        this.resolveAudioClose = resolve;
+        this.rejectAudioClose = reject;
+      });
+      // The rejection also surfaces at the awaiting frame/`closeAudio`;
+      // keep a frame-less export from reporting it as unhandled.
+      this.audioClosePromise.catch(() => undefined);
     }
   }
 
@@ -565,9 +617,11 @@ export class TauriFFmpegBackend implements EncoderBackend {
 
   /**
    * Spawn ffmpeg exactly once, on first need (closeAudio, or the first
-   * frame for a silent/no-audio export). Mirrors Electron, where closing
+   * frame for a silent/video-only export). Mirrors Electron, where closing
    * the audio WAV -- not `start` -- launches the job, so the argv builder
-   * already sees the finished WAV path.
+   * already sees the finished WAV path. When a WAV path exists the first
+   * frame waits for that close first (`sendVideoFrame`); only the
+   * no-WAV path reaches here straight from a frame.
    */
   private ensureSpawned(
     settings: VideoExportSettings,
@@ -635,6 +689,18 @@ export class TauriFFmpegBackend implements EncoderBackend {
       if (!settings || !project) {
         throw new Error("TauriFFmpegBackend not started");
       }
+      if (this.audioWavPath && !this.audioClosed && this.audioClosePromise) {
+        // ffmpeg opens the WAV on spawn, but Rust stages its writes at
+        // `<path>.part` and renames onto `audioWavPath` only on close --
+        // and the engine runs the audio task concurrently, so this first
+        // frame can easily beat `closeAudio`. Spawning now exits 1 on the
+        // missing file (long timelines, where audio outlasts the first
+        // frames). Await the close-completed gate instead; frames stay
+        // serialized on `frameChain`, so this is the same one-in-flight
+        // backpressure as the write ack for later frames. No WAV path
+        // (video-only) skips the gate and spawns immediately, as before.
+        await this.audioClosePromise;
+      }
       await this.ensureSpawned(settings, project);
       if (this.aborted) throw new Error("Tauri export cancelled");
       if (this.failed) throw this.failureError ?? new Error("Tauri export failed");
@@ -681,7 +747,10 @@ export class TauriFFmpegBackend implements EncoderBackend {
   }
 
   async closeAudio(): Promise<void> {
-    if (this.aborted) throw new Error("Tauri export cancelled");
+    if (this.aborted) {
+      this.rejectAudioCloseGate(new Error("Tauri export cancelled"));
+      throw new Error("Tauri export cancelled");
+    }
     if (!this.jobId || !this.startSettings || !this.startProject) {
       throw new Error("TauriFFmpegBackend not started");
     }
@@ -691,11 +760,41 @@ export class TauriFFmpegBackend implements EncoderBackend {
       // spawning: the argv builder must see the finished file, as Electron.
       const run = this.audioChain.then(() => this.closeAudioWav());
       this.audioChain = run.catch(() => undefined);
-      await run;
+      try {
+        await run;
+      } catch (error) {
+        // Wake a waiting first frame with the audio failure instead of
+        // leaving `frameChain` hung on a close that will never complete.
+        this.rejectAudioCloseGate(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+        throw error;
+      }
+      // The WAV now exists under `audioWavPath`: release any first frame
+      // gated on it (it dedupes onto the same spawn below).
+      this.resolveAudioCloseGate();
+    } else if (this.audioClosed) {
+      this.resolveAudioCloseGate();
     }
     // Electron launches ffmpeg here (audio-close -> startNativeExportJob);
     // with no WAV path (video-only builder) this is still the spawn point.
     await this.ensureSpawned(this.startSettings, this.startProject);
+  }
+
+  /** Settle the WAV-close gate resolved (idempotent; no-op when no gate). */
+  private resolveAudioCloseGate(): void {
+    const resolve = this.resolveAudioClose;
+    this.resolveAudioClose = null;
+    this.rejectAudioClose = null;
+    resolve?.();
+  }
+
+  /** Settle the WAV-close gate rejected (idempotent; no-op when settled). */
+  private rejectAudioCloseGate(error: Error): void {
+    const reject = this.rejectAudioClose;
+    this.resolveAudioClose = null;
+    this.rejectAudioClose = null;
+    reject?.(error);
   }
 
   /** Terminal audio task (on `audioChain`): silent pad, final header, close. */
@@ -750,6 +849,9 @@ export class TauriFFmpegBackend implements EncoderBackend {
 
   async abort(): Promise<void> {
     this.aborted = true;
+    // Unblock a first frame waiting on the WAV-close gate: after an abort
+    // `closeAudio` may never run, and the frame chain must not hang.
+    this.rejectAudioCloseGate(new Error("Tauri export cancelled"));
     const jobId = this.jobId;
     try {
       // Only a spawned (or spawning) job has a Rust child to kill; an

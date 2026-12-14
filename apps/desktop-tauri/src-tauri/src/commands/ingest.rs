@@ -3511,7 +3511,7 @@ mod tests {
         make("c/Clip1_proxy.mp4");
         make("c/Clip1_half_proxy.preview.mp4");
 
-        fn names_of<'a>(state: &'a ScanState) -> Vec<&'a str> {
+        fn names_of(state: &ScanState) -> Vec<&str> {
             let mut names: Vec<&str> = state.found.iter().map(|(_, name, _)| name.as_str()).collect();
             names.sort_unstable();
             names

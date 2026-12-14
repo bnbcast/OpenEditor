@@ -468,3 +468,46 @@ pub fn export_cancel_pipe(
         }
     }
 }
+
+/// Kill every pipe job whose id starts with `prefix`, returning how many
+/// children were sent kill signals (T448). Segment workers name their pipe
+/// job `tauri-segment-<sessionId>-<index>`
+/// (`apps/web/src/services/tauri-segment-backend.ts`), so
+/// `export_segments` teardown passes that prefix to stop still-feeding
+/// segment encoders when the session is cancelled/failed from the editor:
+/// destroying the worker windows alone leaves these Rust-held children
+/// blocked on stdin forever. Same kill-before-stdin ordering as
+/// `export_cancel_pipe` (a blocked `write_all` holds the stdin lock).
+pub(crate) fn cancel_pipe_jobs_with_prefix(jobs: &ExportPipeJobs, prefix: &str) -> usize {
+    let removed: Vec<PipeJob> = {
+        let mut guard = match jobs.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let ids: Vec<String> = guard
+            .keys()
+            .filter(|job_id| job_id.starts_with(prefix))
+            .cloned()
+            .collect();
+        ids.iter().filter_map(|job_id| guard.remove(job_id)).collect()
+    };
+    let mut killed = 0usize;
+    for job in &removed {
+        let kill_ok = match job.child.lock() {
+            Ok(mut guard) => guard.kill().is_ok(),
+            Err(poisoned) => poisoned.into_inner().kill().is_ok(),
+        };
+        if kill_ok {
+            killed += 1;
+        }
+        match job.stdin.lock() {
+            Ok(mut guard) => {
+                let _ = guard.take();
+            }
+            Err(poisoned) => {
+                let _ = poisoned.into_inner().take();
+            }
+        }
+    }
+    killed
+}

@@ -1146,7 +1146,7 @@ mod frame_store_tests {
     #[test]
     fn put_get_list_delete_roundtrip_with_electron_file_names() {
         let root = frame_test_root("roundtrip");
-        put_frame_inner(&root, "pAbc", "f12", &vec![7u8; 10]).expect("put frame");
+        put_frame_inner(&root, "pAbc", "f12", &[7u8; 10]).expect("put frame");
         put_frame_inner(&root, "pAbc", "__index__", b"{}").expect("put index");
 
         assert_eq!(
@@ -1236,12 +1236,12 @@ mod frame_store_tests {
         // Sequential writes: pA oldest, then pB, then pC (names also sort the same
         // way, so mtime ties break deterministically).
         for project in ["pA", "pB", "pC"] {
-            put_frame_inner(&root, project, "f1", &vec![1u8; 100]).expect("seed project");
+            put_frame_inner(&root, project, "f1", &[1u8; 100]).expect("seed project");
         }
         assert_eq!(trim_cache_inner(&root, 250, None, false), vec!["pA".to_string()]);
 
         // The kept (open) project is exempt even when it is over the cap share.
-        put_frame_inner(&root, "pA", "f1", &vec![1u8; 100]).expect("re-seed kept project");
+        put_frame_inner(&root, "pA", "f1", &[1u8; 100]).expect("re-seed kept project");
         assert_eq!(
             trim_cache_inner(&root, 150, Some("pA"), false),
             vec!["pB".to_string(), "pC".to_string()]
@@ -1257,9 +1257,9 @@ mod frame_store_tests {
     #[test]
     fn trim_file_fallback_deletes_oldest_frames_but_keeps_index() {
         let root = frame_test_root("trim-files");
-        put_frame_inner(&root, "pKeep", "__index__", &vec![0u8; 10]).expect("put index");
+        put_frame_inner(&root, "pKeep", "__index__", &[0u8; 10]).expect("put index");
         for key in ["f1", "f2", "f3"] {
-            put_frame_inner(&root, "pKeep", key, &vec![1u8; 10]).expect("put frame");
+            put_frame_inner(&root, "pKeep", key, &[1u8; 10]).expect("put frame");
         }
         // 40 bytes total, cap 25: project-level trim cannot drop the only
         // (kept) project, so the oldest frame files go until it fits (20 bytes).

@@ -260,6 +260,7 @@ pub fn cloud_get_status() -> CloudStatus {
 /// (`{ method?, headers?, body?, baseUrl? }`).
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct CloudFetchOptions {
     pub method: Option<String>,
     pub headers: Option<std::collections::HashMap<String, String>>,

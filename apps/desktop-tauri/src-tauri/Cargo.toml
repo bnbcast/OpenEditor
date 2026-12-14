@@ -37,6 +37,6 @@ brotli = "8"
 # OS credential store for the keychain commands (`commands/services.rs`):
 # `windows-native` = Windows Credential Manager (DPAPI), the analogue of
 # Electron `safeStorage`. Other platforms need their own feature
-# (`apple-native` / `sync-secret-service`) or services.rs falls back to the
-# legacy plaintext file.
+# (`apple-native` / `sync-secret-service`); without a working keyring,
+# `keychain_set` fails closed and writes no plaintext (T453).
 keyring = { version = "3", features = ["windows-native"] }

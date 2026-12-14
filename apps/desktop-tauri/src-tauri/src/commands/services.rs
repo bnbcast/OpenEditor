@@ -27,8 +27,9 @@
 //!
 //! Shared on-disk state lives in Tauri's `app_data_dir()` (the Electron
 //! `userData` equivalent): the OS keyring (keychain values), plus
-//! `keychain-index.json` (key ids only, no values), the legacy/fallback
-//! `openreel-keys.json`, `language.json`, `samples/`, `fonts/`.
+//! `keychain-index.json` (key ids only, no values), the legacy
+//! read/migration-only `openreel-keys.json`, `language.json`, `samples/`,
+//! `fonts/`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
@@ -88,7 +89,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> Resu
 }
 
 // ---------------------------------------------------------------------------
-// Keychain — OS keyring (primary) + id index + legacy plaintext fallback
+// Keychain — OS keyring (primary) + id index + legacy plaintext (read-only)
 // ---------------------------------------------------------------------------
 //
 // SECURITY (T98 upgrade of the T12 plaintext port; the Electron original
@@ -107,14 +108,18 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> Resu
 //   re-saving a key recreates its entry). It holds no secrets to leak, but
 //   does reveal which providers/ids the user remembered keys for.
 // - Legacy file `openreel-keys.json` (T12 shape: id -> plaintext, mode
-//   0o600 on Unix) is now only (a) the migration source and (b) a fallback
-//   written/read when the OS keyring errors, so a keyring outage (locked or
+//   0o600 on Unix) is read/migration-only: `set` NEVER writes it (T453
+//   fail-closed). A pre-existing legacy entry (written by an older build)
+//   is migrated into the keyring on read and removed on success; if that
+//   migration fails, the pre-existing plaintext is left in place and the
+//   read still returns it — pre-existing data being READ, not new storage,
+//   retried on the next read. When `set`'s keyring write fails (locked or
 //   unsupported store — e.g. a non-Windows build with only the
-//   `windows-native` feature — or a platform length/account-name limit)
-//   never loses a user's key. The fallback is a SILENT downgrade: it is
-//   logged to stderr (id + error only, never the value) and the `set`
-//   command still succeeds, so the frontend cannot tell a plaintext fallback
-//   from a keyring store (unlike Electron, which threw). Known T98 risk.
+//   `windows-native` feature — or a platform length/account-name limit),
+//   the index insert is rolled back, the failure is logged to stderr (id +
+//   error only, never the value) and `set` returns `Err` — matching
+//   Electron `safeStorage`, which refused to store anything when OS
+//   encryption was unavailable (T98's silent plaintext fallback removed).
 // - Migration: on first `get`/`get_all` of an id present only in the legacy
 //   file, its plaintext value is moved into the keyring (set + index add)
 //   and then removed from the legacy file. This covers only Tauri's own T12
@@ -136,7 +141,7 @@ static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
 const KEYRING_SERVICE: &str = "OpenEditor";
 
 fn keychain_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    // Legacy/fallback plaintext file (T12 `openreel-keys.json`).
+    // Legacy plaintext file (T12 `openreel-keys.json`); read/migration only.
     Ok(app_data_dir(app)?.join("openreel-keys.json"))
 }
 
@@ -184,12 +189,6 @@ fn keyring_delete(id: &str) {
     if let Ok(entry) = keyring_entry(id) {
         let _ = entry.delete_credential();
     }
-}
-
-fn legacy_insert(path: &Path, id: &str, value: String) -> Result<(), String> {
-    let mut map = read_keychain(path);
-    map.insert(id.to_string(), value);
-    write_json_atomic(path, &map, true)
 }
 
 fn legacy_remove_id(path: &Path, id: &str) -> Result<(), String> {
@@ -293,37 +292,57 @@ pub fn keychain_get(app: tauri::AppHandle, id: String) -> Result<Option<String>,
     Ok(resolve_keychain_entry_locked(&legacy_path, &index_path, &id))
 }
 
-/// Store `value` under `id`. Mirrors preload `keychain.set(id, value): Promise<void>`.
-/// Primary path is the OS keyring; on keyring error the value falls back to
-/// the legacy plaintext file (logged, un-indexed so the plaintext copy is
-/// authoritative) so the key is never lost — see SECURITY above.
-#[tauri::command]
-pub fn keychain_set(app: tauri::AppHandle, id: String, value: String) -> Result<(), String> {
-    let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let legacy_path = keychain_path(&app)?;
-    let index_path = keychain_index_path(&app)?;
+/// Fail-closed `set` core (caller holds `KEYCHAIN_LOCK`); `keyring_set_fn`
+/// is injected so the failure path is unit-testable without a real OS
+/// keyring. On keyring error the index insert is rolled back and `Err` is
+/// returned WITHOUT writing the value to the legacy plaintext file — no
+/// new plaintext is ever written by `set` (T453, Electron `safeStorage`
+/// parity). Success path: index insert, keyring write, then best-effort
+/// removal of any stale plaintext shadow.
+fn keychain_set_locked<F>(
+    legacy_path: &Path,
+    index_path: &Path,
+    id: &str,
+    value: &str,
+    keyring_set_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&str, &str) -> Result<(), String>,
+{
     // Index first: a crash before the keyring write leaves the previous
     // keyring+legacy pair consistent (previous value wins); a crash after
     // the keyring write still resolves to the new keyring value on `get`.
-    index_insert(&index_path, &id)?;
-    match keyring_set(&id, &value) {
+    index_insert(index_path, id)?;
+    match keyring_set_fn(id, value) {
         Ok(()) => {
             // Any plaintext shadow is now stale; cleanup failure is retried
             // on the next indexed `get`, so do not fail the (stored) set.
-            if let Err(e) = legacy_remove_id(&legacy_path, &id) {
+            if let Err(e) = legacy_remove_id(legacy_path, id) {
                 eprintln!("[keychain] stored {id} in keyring but legacy cleanup failed: {e}");
             }
             Ok(())
         }
         Err(e) => {
-            eprintln!("[keychain] set failed for {id}: {e}; falling back to plaintext legacy file");
-            // Make the plaintext copy authoritative: un-index so `get` does
-            // not return a stale keyring value, then store plaintext (this
-            // write failing is the only `set` error that loses the value).
-            let _ = index_remove_id(&index_path, &id);
-            legacy_insert(&legacy_path, &id, value)
+            eprintln!("[keychain] set failed for {id}: {e}; refusing plaintext fallback");
+            // Roll back the index insert and fail closed: never write the
+            // value to the legacy plaintext file, so the UI cannot claim
+            // "stored securely" for a plaintext copy (see SECURITY above).
+            let _ = index_remove_id(index_path, id);
+            Err(format!("cannot store key for {id} in system keychain: {e}"))
         }
     }
+}
+
+/// Store `value` under `id`. Mirrors preload `keychain.set(id, value): Promise<void>`.
+/// Fail-closed (T453): the OS keyring is the only store `set` writes; on
+/// keyring error the index insert is rolled back and `Err` returned without
+/// any plaintext write — see SECURITY above.
+#[tauri::command]
+pub fn keychain_set(app: tauri::AppHandle, id: String, value: String) -> Result<(), String> {
+    let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let legacy_path = keychain_path(&app)?;
+    let index_path = keychain_index_path(&app)?;
+    keychain_set_locked(&legacy_path, &index_path, &id, &value, keyring_set)
 }
 
 /// Remove one entry; a no-op when absent. Mirrors preload `keychain.delete(id)`.
@@ -941,4 +960,91 @@ pub fn microphone_open_settings() -> Result<(), String> {
             .spawn();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_keychain_paths(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-keychain-set-{}-{tag}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp keychain dir");
+        (
+            dir.join("openreel-keys.json"),
+            dir.join("keychain-index.json"),
+            dir,
+        )
+    }
+
+    #[test]
+    fn set_fails_closed_on_keyring_error_without_writing_plaintext() {
+        let (legacy_path, index_path, dir) = temp_keychain_paths("fail-closed");
+        // A pre-existing unrelated legacy entry must be preserved untouched.
+        let mut seed = BTreeMap::new();
+        seed.insert("other".to_string(), "other-old-value".to_string());
+        write_json_atomic(&legacy_path, &seed, true).expect("seed legacy file");
+
+        let result =
+            keychain_set_locked(&legacy_path, &index_path, "openai", "sk-supersecret", |_, _| {
+                Err("keyring unavailable: simulated outage".to_string())
+            });
+
+        let err = result.expect_err("keyring failure must fail closed, not fall back to plaintext");
+        assert!(err.contains("openai"), "error should name the id: {err}");
+        assert!(err.contains("system keychain"), "error should be user-facing: {err}");
+        // Index insert rolled back.
+        assert!(!read_keychain_index(&index_path).contains("openai"));
+        // No new plaintext: the secret is nowhere in the legacy file, the
+        // failed id was not added, and the pre-existing entry is intact.
+        let raw = std::fs::read_to_string(&legacy_path).unwrap_or_default();
+        assert!(
+            !raw.contains("sk-supersecret"),
+            "legacy file must not contain the failed secret: {raw}"
+        );
+        let legacy = read_keychain(&legacy_path);
+        assert!(!legacy.contains_key("openai"));
+        assert_eq!(legacy.get("other").map(String::as_str), Some("other-old-value"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_success_indexes_and_removes_stale_plaintext_shadow() {
+        let (legacy_path, index_path, dir) = temp_keychain_paths("success");
+        let mut seed = BTreeMap::new();
+        seed.insert("openai".to_string(), "stale-plaintext-shadow".to_string());
+        write_json_atomic(&legacy_path, &seed, true).expect("seed legacy shadow");
+
+        let result = keychain_set_locked(
+            &legacy_path,
+            &index_path,
+            "openai",
+            "sk-new-secret",
+            |id, value| {
+                assert_eq!(id, "openai");
+                assert_eq!(value, "sk-new-secret");
+                Ok(())
+            },
+        );
+
+        result.expect("injected keyring success must store");
+        assert!(read_keychain_index(&index_path).contains("openai"));
+        assert!(!read_keychain(&legacy_path).contains_key("openai"));
+        let raw = std::fs::read_to_string(&legacy_path).unwrap_or_default();
+        assert!(!raw.contains("stale-plaintext-shadow"));
+        assert!(!raw.contains("sk-new-secret"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

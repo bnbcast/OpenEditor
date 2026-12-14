@@ -6,12 +6,12 @@
 //! `apps/desktop/src/main/ipc/segment-export.ts` (hidden 1280x720, hash
 //! `#/export-segment-worker/<sessionId>/<role>`).
 //!
-//! Commands (add all to the single `generate_handler!` in `src/lib.rs` and
-//! declare `pub mod windows_aux;` in `commands/mod.rs`):
+//! Commands (all five are registered in the single `generate_handler!` in
+//! `src/lib.rs`; `pub mod windows_aux;` is declared in `commands/mod.rs`):
 //! - `linkedcomp_open`     `{ compId, title? }`      -> label; emits `linkedcomp://opened` `{ compId }`
 //! - `linkedcomp_close`    `{ compId }`              -> bool (was open); emits `linkedcomp://closed` `{ compId }`
 //! - `linked_comp_post`    `{ targetLabel, message }` -> `()`; targeted hub relay
-//!   (see `linked_comp_post` below; register it in `lib.rs`'s
+//!   (see `linked_comp_post` below; registered in `lib.rs`'s
 //!   `generate_handler!` alongside the other `windows_aux` commands)
 //! - `segment_worker_open` `{ sessionId, role?, workerIndex? }` -> label; `role` is `"video"` (default) or `"audio"`; `workerIndex` (video only, default 0) selects the per-worker label
 //! - `aux_destroy_all`     `{}`                      -> count destroyed (quit teardown)
@@ -387,10 +387,11 @@ pub async fn aux_destroy_all(app: AppHandle) -> Result<u32, String> {
 // `linkedcomp-<comp_id>`, and that composition's own window posts to
 // `main`; every other sender/target/type combination is rejected.
 //
-// Registration: add `commands::windows_aux::linked_comp_post` to the
-// single `generate_handler!` in `src/lib.rs` (not done here). Until then
-// the frontend bridge's fire-and-forget invoke is swallowed and the
-// BroadcastChannel transport (T30, primary) is unaffected.
+// Registration: `commands::windows_aux::linked_comp_post` is registered
+// in the single `generate_handler!` in `src/lib.rs` alongside the other
+// `windows_aux` commands. The frontend bridge's fire-and-forget invoke
+// therefore reaches this relay (rejections still swallowed there), and
+// the BroadcastChannel transport (T30, primary) is unaffected.
 
 /// Message types only the host (`main`) may send to a composition window.
 fn is_host_message(msg_type: &str) -> bool {

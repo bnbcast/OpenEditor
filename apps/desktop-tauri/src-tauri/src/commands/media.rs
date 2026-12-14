@@ -617,6 +617,7 @@ fn join_rel(base: &Path, rel: &str) -> PathBuf {
 
 /// App-less resolver (env override, exe dir, dev tree, PATH). Prefer
 /// [`resolve_ffmpeg`] from commands so the packaged resource dir is also probed.
+#[allow(dead_code)]
 pub fn resolve_ffmpeg_path() -> PathBuf {
     resolve_ffmpeg_inner(None)
 }

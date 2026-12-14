@@ -579,7 +579,7 @@ fn validate_manifest(raw: &Value) -> Result<ManifestInfo, Vec<String>> {
     }
 
     let name = obj.get("name").and_then(Value::as_str);
-    if name.map_or(true, |n| n.trim().is_empty() || n.chars().count() > 64) {
+    if name.is_none_or(|n| n.trim().is_empty() || n.chars().count() > 64) {
         errors.push("name must be a non-empty string of at most 64 characters".to_string());
     }
 

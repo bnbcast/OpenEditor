@@ -745,10 +745,15 @@ export function installTauriBridge(): boolean {
     },
 
     ingest: {
-      // No Rust counterparts: commands/media.rs ports only media_places /
-      // media_list / probe_media / media_thumbnail / ingest_stat /
-      // ingest_read_bytes / watch_* -- the proxy + copy job queues, folder
-      // resolution/picking and folder scanning are not ported yet.
+      // Rust (commands/ingest.rs): all eleven ingest_* commands below are
+      // registered in lib.rs (ingest_resolve_folders, the ingest_proxy_*
+      // queue commands, ingest_copy_to_project / ingest_copy_enqueue,
+      // ingest_pick_folder, ingest_scan_folder) and the shim methods ride
+      // invokeOrUnavailable, transparent on success. stat/readProxy below
+      // still ride media.rs's ingest_stat/ingest_read_bytes. Deliberate
+      // divergences (ingest.rs header): no ffmpeg priority lowering, and
+      // stale-.part sweeping uses the 10-minute mtime rule only (no
+      // pid-liveness fast path).
       resolveFolders: (args: any) => invokeOrUnavailable("ingest_resolve_folders", args),
       enqueueProxies: (args: any) => invokeOrUnavailable("ingest_proxy_enqueue", args),
       listProxyJobs: (projectId: string) => invokeOrUnavailable("ingest_proxy_list", { projectId }),
@@ -1113,9 +1118,8 @@ export function installTauriBridge(): boolean {
       // Rust (commands/media_ops.rs, T273): all eight commands below now
       // exist there with the preload arg shapes (Tauri maps the Rust
       // snake_case params to these camelCase keys), so they ride plain
-      // inv. (Declaring `pub mod media_ops;` in commands/mod.rs and
-      // listing them in lib.rs's generate_handler! is the separate
-      // integrator step spelled out in that file's header.)
+      // inv. (`pub mod media_ops;` is declared in commands/mod.rs and all
+      // eight are registered in lib.rs's generate_handler!.)
       // probeAudioStreams is unchanged: probe_media's audioStreams items
       // already match the renderer contract field-for-field.
       generateProxy: (args: any) => inv("media_generate_proxy", args),
@@ -1187,9 +1191,12 @@ export function installTauriBridge(): boolean {
       // Rust plughost_scan takes no arguments (no force-rescan knob --
       // every scan re-walks the VST3 roots).
       scan: (_force?: boolean) => inv("plughost_scan"),
-      // No Rust counterparts: plughost.rs has scan/describe/render/ui_* only
-      // (render is a synchronous one-shot there, so there is no cancel, and
-      // the blocked-plugin list is Electron main-side state).
+      // Rust counterparts exist and are registered in lib.rs
+      // (commands/plughost.rs `plughost_unblock` / `plughost_cancel`):
+      // unblock removes the plugin from the persisted blocklist and
+      // rescans, and cancel flags an active render for cancellation
+      // between blocks. Both still route through invokeOrUnavailable
+      // below, which is transparent on success.
       unblock: (id: string) => invokeOrUnavailable("plughost_unblock", { id }),
       render: (args: any) => inv("plughost_render", args),
       cancel: (jobId: string) => invokeOrUnavailable("plughost_cancel", { jobId }),
@@ -1287,15 +1294,16 @@ export function installTauriBridge(): boolean {
           pluginIdPath: (id: string) => plughostPathById.get(id),
         });
       },
-      // Rust (commands/plughost_live.rs `plughost_live_set`; lib.rs
-      // registration pending the integrator): merges params into the
+      // Rust (commands/plughost_live.rs `plughost_live_set`, registered in
+      // lib.rs's generate_handler!): merges params into the
       // session's stored values, which subsequent block frames carry instead
       // of {} -- values reach the plugin with the next block, as Electron's
       // LiveChain.setValues applies them. Single-plugin Rust sessions have
       // no stage to select, so effectId is unused, and automation lanes are
       // not evaluated on this path yet (the same known gap as live open).
       // Electron answers false for an unknown session and never throws here,
-      // so a missing command/session resolves false (as liveClose below).
+      // so an unknown session (or a failed invoke) resolves false (as
+      // liveClose below).
       liveSet: async (sessionId: string, _effectId: string, values?: any, _automation?: any) => {
         try {
           return await inv("plughost_live_set", { sessionId, params: values ?? {} });
@@ -1746,8 +1754,9 @@ export function installTauriBridge(): boolean {
       // that window only. linked-comp-bridge.ts keeps BroadcastChannel
       // primary and only reaches this post when it is unavailable/throws;
       // the invoke keeps its fire-and-forget shape and is swallowed below.
-      // (Registration in lib.rs's generate_handler! is still pending, so
-      // until then this invoke rejects unavailable and is swallowed.)
+      // Registered in lib.rs's generate_handler! (all `windows_aux`
+      // commands incl. `linked_comp_post`); invokeOrUnavailable is
+      // transparent on success, and only a rejection is swallowed below.
       open: (compositionId: string) => inv("linkedcomp_open", { compId: compositionId }),
       post: (message: any) => {
         const compositionId = typeof message?.compositionId === "string" ? message.compositionId : "";

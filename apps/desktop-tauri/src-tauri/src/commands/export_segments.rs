@@ -160,14 +160,22 @@
 //!   `start.outputPath`, requires every planned segment file
 //!   (`Session::segment_path`, sorted by index; a dir scan of
 //!   `segment-*.ts|.mov` is the fallback for a plan-less session) and
-//!   rejects an output inside the session dir, closes/finalizes the WAV
-//!   if the audio worker left it open, then spawns std ffmpeg:
+//!   rejects an output inside the session dir, refuses an
+//!   expected-but-unfinished WAV instead of force-finalizing it
+//!   (T447 #3; audio never written still finalizes header-only for
+//!   the video-only fallback), then spawns std ffmpeg:
 //!   `-y -f concat -safe 0 -i <dir>/concat.txt -i <dir>/audio.wav
-//!   -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -movflags +faststart
-//!   -progress pipe:2 <output>` (the concat list holds the segment files
-//!   sorted, single quotes escaped Electron-style; the audio input/map
-//!   is included only when `audio.wav` exists with data — a video-only
-//!   fallback for draft callers that never ran an audio worker). The
+//!   [-f ffmetadata -i <dir>/chapters.ffmeta] -map 0:v:0 -map 1:a:0
+//!   -c:v copy [-tag:v hvc1] -c:a aac [-b:a Nk] [-map_chapters I]
+//!   -video_track_timescale N -movflags +faststart -progress pipe:2 <output>`
+//!   (T448 Electron `buildAssembleArgs` parity: the WAV is re-encoded —
+//!   AAC clamped 32..512k, `pcm_s24le` for ProRes — never stream-copied;
+//!   HEVC video gets the `hvc1` tag; the track timescale is pinned to the
+//!   frame grid; validated `start.chaptersMetadata` is muxed as chapters.
+//!   The concat list holds the segment files sorted, single quotes escaped
+//!   Electron-style; the audio input/map is included only when `audio.wav`
+//!   exists with data — a video-only fallback for draft callers that never
+//!   ran an audio worker; the chapters input takes the next index). The
 //!   child is polled (`try_wait`, 50 ms) and killed when the session
 //!   disappears (cancel/fail teardown). On success it emits
 //!   `{ sessionId, type: "done", encoder, workers, outputPath }`
@@ -219,22 +227,23 @@
 //!   the Tauri segment backend verifies the count locally before
 //!   reporting) and has no per-frame `reportProgress` command, so
 //!   progress does not move during a segment the way Electron's
-//!   throttled per-frame updates do. It also carries none of Electron `buildAssembleArgs`'s extras
-//!   (chapters, `hvc1` tag, `-video_track_timescale`, clamped audio
-//!   bitrate, smart-audio copy) and stream-copies audio (`-c:a copy`)
-//!   instead of Electron's AAC/`pcm_s24le` encode — PCM WAV copied into
-//!   an MP4 may be rejected by ffmpeg's muxer (MOV accepts PCM), so an
-//!   integrator wanting Electron parity should switch `-c:a copy` to
-//!   the codec/bitrate from `start` here.
-//! - `fail`/`cancel` cannot kill in-flight segment ffmpeg children:
-//!   Electron cancels its registered segment jobs; here the segment
-//!   children are owned by T15 `segments::SegmentState`, which this
-//!   module does not hold (the join child below IS killed: the join
-//!   polls `session_is_live` and kills itself when teardown removed the
-//!   session). The integrator should also invoke
-//!   `segment_cancel(sessionId)` (T15) from the same teardown path.
-//!   Scratch-dir removal is best-effort and may lag a still-running
-//!   encoder on Windows.
+//!   throttled per-frame updates do. T448 adds Electron
+//!   `buildAssembleArgs`'s join extras that apply here (chapters, `hvc1`
+//!   tag, `-video_track_timescale`, clamped AAC bitrate, AAC/`pcm_s24le`
+//!   audio encode instead of the former `-c:a copy` of the PCM WAV) but
+//!   NOT its other assemble inputs (Dolby/smart-audio copy, caption
+//!   inputs, start timecode — all blocked for parallel segments upstream),
+//!   and non-ProRes segments still go through the concat demuxer instead
+//!   of Electron's byte-append of the timestamp-pinned `.ts` files
+//!   (`segment-session.ts assemble`; unverified whether the demuxer
+//!   re-basing shows up as boundary drift — see the T448 report).
+//! - `fail`/`cancel` kill in-flight segment ffmpeg children (T448):
+//!   teardown now also cancels the session in `segments::SegmentState`
+//!   (`segment_cancel`'s body) and kills the `TauriSegmentBackend` pipe
+//!   jobs `tauri-segment-<sessionId>-<index>` in `export_pipe`, like
+//!   Electron's `cancelSegmentJobs`; the join child is killed by its
+//!   `session_is_live` poll. Scratch-dir removal remains best-effort and
+//!   may lag a just-killed encoder releasing its segment file on Windows.
 //! - Binary chunks must reach Rust as a Uint8Array / number array
 //!   (`Vec<u8>`, the `fs_write_chunk` / `export_write_frame` convention).
 //!   The shim passes the worker's `ArrayBuffer` through as-is, which a
@@ -599,6 +608,31 @@ fn incomplete_segments_error(
         let done = completed.intersection(&planned).count();
         let total = planned.len();
         Some(format!("not all segments complete: {done}/{total}"))
+    }
+}
+
+/// Join gate (T447 #3): `Some(error)` when a session WAV was expected
+/// but `export_segments_audio_finish` never finalized it. The caller
+/// derives `audio_expected` from session state (an audio chunk opened
+/// `audio_writer` / advanced `audio_len`); `audio_wav_path` alone does
+/// not count — `start` mints it for every session. When `Some`, the
+/// join must refuse instead of force-finalizing in
+/// `run_export_segments_join`: an unfinished header-only WAV would
+/// otherwise read as a video-only success and the audio would be lost,
+/// and partial PCM would be muxed truncated. No audio expected (never
+/// a chunk) keeps the draft video-only fallback; finished audio (the
+/// runner's phase-gated path, incl. padded silence) passes.
+fn unfinished_audio_error(
+    session_id: &str,
+    audio_expected: bool,
+    audio_finished: bool,
+) -> Option<String> {
+    if audio_expected && !audio_finished {
+        Some(format!(
+            "export_segments_join: audio not finished for session {session_id}"
+        ))
+    } else {
+        None
     }
 }
 
@@ -1160,6 +1194,27 @@ fn finish_session(
             None => return false,
         }
     };
+    if cancelled {
+        // T448: kill the in-flight segment encoders before removing the
+        // scratch dir, like Electron's `cancelSegmentJobs` (per-segment
+        // `cancelExport`). Destroying the worker windows alone does not
+        // stop them: the segment ffmpeg children are held by Rust — the
+        // `TauriSegmentBackend` pipe jobs (`tauri-segment-<sessionId>-<i>`,
+        // `commands/export_pipe.rs`) and any `segment_spawn` children
+        // (`commands/segments.rs`) — and their JS `abort()` never runs once
+        // the window is gone. The join child needs no registry entry:
+        // `run_export_segments_join` polls `session_is_live` and kills
+        // itself now that this removal has happened.
+        if let Some(segment_state) = app.try_state::<super::segments::SegmentState>() {
+            let _ = super::segments::cancel_session_children(&segment_state, session_id);
+        }
+        if let Some(pipe_jobs) = app.try_state::<super::export_pipe::ExportPipeJobs>() {
+            let _ = super::export_pipe::cancel_pipe_jobs_with_prefix(
+                &pipe_jobs,
+                &format!("tauri-segment-{session_id}-"),
+            );
+        }
+    }
     destroy_worker_windows(app, session_id);
     let _ = std::fs::remove_dir_all(&segment_dir);
     true
@@ -1831,6 +1886,98 @@ fn output_is_inside_dir(output: &Path, dir: &Path) -> bool {
     normalize_absolute_path(output).starts_with(normalize_absolute_path(dir))
 }
 
+// ---------------------------------------------------------------------------
+// Join extras (T448): Electron `buildAssembleArgs` parity for the final
+// pass — audio re-encode, `hvc1` tag, video track timescale, chapters.
+// ---------------------------------------------------------------------------
+
+/// Port of `exactFrameRate` (smart-export.ts): NTSC rates are recognised
+/// exactly (`n*1000/1001`), integers stay integers, anything else is
+/// thousandths.
+fn exact_frame_rate(fps: f64) -> (u64, u64) {
+    const NTSC: [(u64, u64); 5] = [
+        (24000, 1001),
+        (30000, 1001),
+        (60000, 1001),
+        (120000, 1001),
+        (48000, 1001),
+    ];
+    for &(num, den) in &NTSC {
+        if (fps - num as f64 / den as f64).abs() < 0.005 {
+            return (num, den);
+        }
+    }
+    if fps.fract() == 0.0 && fps > 0.0 {
+        (fps as u64, 1)
+    } else {
+        ((fps * 1000.0).round() as u64, 1000)
+    }
+}
+
+/// Port of `videoTrackTimescale` (smart-export.ts): an MP4/MOV track
+/// timescale in which every frame duration is a whole number of ticks
+/// (30 fps -> 30000, 30000/1001 -> 30000, 23.976 -> 24000). Falls back to
+/// 30000 for a non-positive/non-finite rate (sessions always derive a
+/// positive rate, so this only guards hand-built snapshots).
+fn video_track_timescale(fps: f64) -> u64 {
+    if !fps.is_finite() || fps <= 0.0 {
+        return 30_000;
+    }
+    let (num, den) = exact_frame_rate(fps);
+    if den == 1 {
+        num.saturating_mul(1000)
+    } else {
+        num
+    }
+}
+
+/// Whether the join must write `-tag:v hvc1` (Electron `buildAssembleArgs`:
+/// `codec === "hevc"`): the start/settings codec spells it `hevc`/`h265`,
+/// or the resolved encoder name is an x265/HEVC encoder (explicit
+/// `start.encoder`, e.g. hardware names, wins in `derive_encoder`).
+fn join_is_hevc(codec: Option<&str>, encoder: &str) -> bool {
+    if matches!(codec, Some("hevc" | "h265")) {
+        return true;
+    }
+    let encoder = encoder.to_ascii_lowercase();
+    encoder.contains("hevc") || encoder.contains("265")
+}
+
+/// Join audio bitrate (Electron `buildAssembleArgs`: the resolved
+/// `audioBitrateKbps` clamped to 32..512): `start.audioBitrateKbps` first
+/// (what `nativeStartFields` forwards), then `settings.audioBitrateKbps`,
+/// then `settings.audioSettings.bitrate`. `Some` only for a positive rate.
+fn join_audio_bitrate_kbps(start: &Value, settings: &Value) -> Option<u64> {
+    let from_settings = settings
+        .get("audioSettings")
+        .and_then(|audio| json_f64(audio.get("bitrate")));
+    first_f64(&[start, settings], &["audioBitrateKbps"])
+        .filter(|kbps| kbps.is_finite() && *kbps > 0.0)
+        .or_else(|| from_settings.filter(|kbps| kbps.is_finite() && *kbps > 0.0))
+        .map(|kbps| kbps.round().clamp(32.0, 512.0) as u64)
+}
+
+/// Chapters text to mux at the join, if any (Electron: `startSegmentExport`
+/// accepts `chaptersMetadata` only when it is ffmetadata text and the
+/// container can hold chapters, then muxes it once at the assemble pass).
+/// `format` is the resolved container (`mp4`/`mov`); `None` (unknown)
+/// still muxes — the join output extension is the caller's container either
+/// way. Invalid/absent text yields `None` (chapters dropped, join proceeds)
+/// instead of failing an otherwise-good join.
+fn join_chapters_metadata(start: &Value, format: Option<&str>) -> Option<String> {
+    if let Some(format) = format {
+        if format != "mp4" && format != "mov" {
+            return None;
+        }
+    }
+    let text = json_string(start, "chaptersMetadata")?;
+    // Electron `isChaptersMetadata`: <= 256 KiB, starts with ";FFMETADATA1\n".
+    if text.len() > 262_144 || !text.starts_with(";FFMETADATA1\n") {
+        return None;
+    }
+    Some(text)
+}
+
 struct JoinSnapshot {
     job_id: Option<String>,
     encoder: String,
@@ -1845,6 +1992,15 @@ struct JoinSnapshot {
     audio_was_finished: bool,
     prores: bool,
     segments: Vec<ExportSegment>,
+    /// Session frame rate, for `-video_track_timescale` (T448).
+    frame_rate: f64,
+    /// Whether the video codec is HEVC (`-tag:v hvc1`, T448).
+    hevc: bool,
+    /// Clamped AAC bitrate for the join audio encode, when set (T448).
+    audio_bitrate_kbps: Option<u64>,
+    /// Validated ffmetadata chapters to mux at the join, when supplied
+    /// via `start.chaptersMetadata` (T448).
+    chapters_metadata: Option<String>,
     output: PathBuf,
     output_string: String,
 }
@@ -1906,9 +2062,12 @@ async fn run_export_segments_join(
         ));
     }
 
-    // Close/finalize the WAV if the audio worker left it open (the
-    // snapshot already dropped the writer and tentatively set the flag,
-    // mirroring `export_segments_audio_finish`).
+    // Finalize the WAV only on the path the join snapshot let through
+    // unfinished: no audio chunk was ever written (video-only/draft
+    // sessions, T447 #3 — expected-but-unfinished audio is refused at
+    // the snapshot and never reaches here). The snapshot already
+    // dropped the writer and tentatively set the flag, mirroring
+    // `export_segments_audio_finish`.
     if !snapshot.audio_was_finished {
         if let Err(error) = finalize_wav_at_path(
             &snapshot.audio_wav_path,
@@ -1961,24 +2120,66 @@ async fn run_export_segments_join(
         args.extend([
             "-i".to_string(),
             snapshot.audio_wav_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    // T448: chapters are muxed once, at this final join (Electron
+    // `buildAssembleArgs` + `chapterMuxArgs`); the segment files carry
+    // none. Input 0 is the concat list, 1 the WAV when present, so the
+    // ffmetadata input is 2 with audio and 1 without.
+    let mut chapters_input_index: Option<usize> = None;
+    if let Some(chapters) = &snapshot.chapters_metadata {
+        let chapters_path = snapshot.segment_dir.join("chapters.ffmeta");
+        std::fs::write(&chapters_path, chapters).map_err(|e| {
+            format!(
+                "export_segments_join: failed to write chapters file {}: {e}",
+                chapters_path.display()
+            )
+        })?;
+        chapters_input_index = Some(if has_audio { 2 } else { 1 });
+        args.extend([
+            "-f".to_string(),
+            "ffmetadata".to_string(),
+            "-i".to_string(),
+            chapters_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    // Maps come after every `-i` (ffmpeg treats options after an input as
+    // that input's; Electron's `buildAssembleArgs` orders them likewise).
+    if has_audio {
+        args.extend([
             "-map".to_string(),
             "0:v:0".to_string(),
             "-map".to_string(),
             "1:a:0".to_string(),
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-c:a".to_string(),
-            "copy".to_string(),
         ]);
     } else {
-        args.extend([
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-c:v".to_string(),
-            "copy".to_string(),
-        ]);
+        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+    }
+    args.extend(["-c:v".to_string(), "copy".to_string()]);
+    if snapshot.hevc {
+        // Apple players require the hvc1 tag for HEVC in MP4/MOV.
+        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+    }
+    if has_audio {
+        if snapshot.prores {
+            // Electron: ProRes outputs carry `pcm_s24le` audio.
+            args.extend(["-c:a".to_string(), "pcm_s24le".to_string()]);
+        } else {
+            // Electron encodes the session WAV to AAC for mp4/mov; copying
+            // `pcm_s16le` into an MP4 leaves an `ipcm` stream many players
+            // reject (T448 — the muxer accepts it, players do not).
+            args.extend(["-c:a".to_string(), "aac".to_string()]);
+            if let Some(kbps) = snapshot.audio_bitrate_kbps {
+                args.extend(["-b:a".to_string(), format!("{kbps}k")]);
+            }
+        }
+    }
+    if let Some(index) = chapters_input_index {
+        args.extend(["-map_chapters".to_string(), index.to_string()]);
     }
     args.extend([
+        "-video_track_timescale".to_string(),
+        video_track_timescale(snapshot.frame_rate).to_string(),
         "-movflags".to_string(),
         "+faststart".to_string(),
         "-progress".to_string(),
@@ -2124,6 +2325,16 @@ pub async fn export_segments_join(
         if let Some(error) = incomplete_segments_error(&session.completed, &session.segments) {
             return Err(error);
         }
+        // T447 #3: never force-finalize an expected-but-unfinished WAV
+        // (see `unfinished_audio_error`). Like the segment gate above,
+        // checked before `joining` is set / the writer is dropped, so
+        // the audio worker can still finish and the caller can retry.
+        let audio_expected = session.audio_writer.is_some() || session.audio_len > 0;
+        if let Some(error) =
+            unfinished_audio_error(&session_id, audio_expected, session.audio_finished)
+        {
+            return Err(error);
+        }
         let resolved_output = output_path
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_string())
@@ -2143,6 +2354,24 @@ pub async fn export_segments_join(
             drop(session.audio_writer.take());
             session.audio_finished = true;
         }
+        // T448 join extras, derived from the stored start/settings.
+        let join_codec = json_string(&session.start_args, "codec")
+            .or_else(|| json_string(&session.settings, "codec"))
+            .map(|codec| codec.to_ascii_lowercase());
+        let join_format = json_string(&session.start_args, "format")
+            .or_else(|| json_string(&session.settings, "format"))
+            .map(|format| format.to_ascii_lowercase())
+            .or_else(|| {
+                Path::new(&resolved_output)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.to_ascii_lowercase())
+            });
+        let join_hevc = join_is_hevc(join_codec.as_deref(), &session.encoder);
+        let join_audio_bitrate_kbps =
+            join_audio_bitrate_kbps(&session.start_args, &session.settings);
+        let join_chapters =
+            join_chapters_metadata(&session.start_args, join_format.as_deref());
         JoinSnapshot {
             job_id: session.job_id.clone(),
             encoder: session.encoder.clone(),
@@ -2154,6 +2383,10 @@ pub async fn export_segments_join(
             audio_was_finished,
             prores: session.prores,
             segments: session.segments.clone(),
+            frame_rate: session.frame_rate,
+            hevc: join_hevc,
+            audio_bitrate_kbps: join_audio_bitrate_kbps,
+            chapters_metadata: join_chapters,
             output: PathBuf::from(&resolved_output),
             output_string: resolved_output,
         }
@@ -2440,6 +2673,21 @@ mod tests {
         assert_eq!(incomplete_segments_error(&none, &[]), None);
     }
 
+    #[test]
+    fn unfinished_audio_gate_refuses_expected_audio_only() {
+        // T447 #3: expected (a chunk opened the writer / advanced
+        // audio_len) but never finished -> refuse, no force-finalize.
+        assert_eq!(
+            unfinished_audio_error("s1", true, false).as_deref(),
+            Some("export_segments_join: audio not finished for session s1")
+        );
+        // Runner-gated normal path: finished (incl. padded silence).
+        assert_eq!(unfinished_audio_error("s1", true, true), None);
+        // Genuinely video-only/draft: no audio chunk ever recorded.
+        assert_eq!(unfinished_audio_error("s1", false, false), None);
+        assert_eq!(unfinished_audio_error("s1", false, true), None);
+    }
+
     fn segment(index: u64, start_frame: u64, end_frame: u64) -> ExportSegment {
         ExportSegment {
             index,
@@ -2475,6 +2723,78 @@ mod tests {
         assert_eq!(progress_phase(false, true), "Rendering segments");
         assert_eq!(progress_phase(true, false), "Rendering audio");
         assert_eq!(progress_phase(true, true), "Joining segments");
+    }
+
+    #[test]
+    fn join_timescale_matches_video_track_timescale() {
+        // T448: Electron `videoTrackTimescale(frameRate)`.
+        assert_eq!(video_track_timescale(30.0), 30_000);
+        assert_eq!(video_track_timescale(25.0), 25_000);
+        assert_eq!(video_track_timescale(30000.0 / 1001.0), 30_000);
+        assert_eq!(video_track_timescale(29.97), 30_000);
+        assert_eq!(video_track_timescale(24000.0 / 1001.0), 24_000);
+        assert_eq!(video_track_timescale(23.976), 24_000);
+        assert_eq!(video_track_timescale(60000.0 / 1001.0), 60_000);
+        // Non-positive / non-finite guard.
+        assert_eq!(video_track_timescale(0.0), 30_000);
+        assert_eq!(video_track_timescale(f64::NAN), 30_000);
+    }
+
+    #[test]
+    fn join_hevc_detection_covers_codec_and_encoder_names() {
+        // T448: `-tag:v hvc1` for HEVC, by codec spelling or encoder name.
+        assert!(join_is_hevc(Some("hevc"), "libx264"));
+        assert!(join_is_hevc(Some("h265"), "libx264"));
+        assert!(join_is_hevc(Some("h264"), "libx265"));
+        assert!(join_is_hevc(None, "hevc_nvenc"));
+        assert!(!join_is_hevc(Some("h264"), "libx264"));
+        assert!(!join_is_hevc(Some("prores"), "prores_ks"));
+        assert!(!join_is_hevc(None, ""));
+    }
+
+    #[test]
+    fn join_audio_bitrate_clamps_like_electron() {
+        // T448: start field first (nativeStartFields), then settings.
+        let start = serde_json::json!({ "audioBitrateKbps": 192 });
+        let settings = serde_json::json!({ "audioSettings": { "bitrate": 128 } });
+        assert_eq!(join_audio_bitrate_kbps(&start, &settings), Some(192));
+        let empty = serde_json::json!({});
+        assert_eq!(join_audio_bitrate_kbps(&empty, &settings), Some(128));
+        let loud = serde_json::json!({ "audioBitrateKbps": 1000 });
+        assert_eq!(join_audio_bitrate_kbps(&loud, &empty), Some(512));
+        let quiet = serde_json::json!({ "audioBitrateKbps": 10 });
+        assert_eq!(join_audio_bitrate_kbps(&quiet, &empty), Some(32));
+        let zero = serde_json::json!({ "audioBitrateKbps": 0 });
+        assert_eq!(join_audio_bitrate_kbps(&zero, &empty), None);
+        assert_eq!(join_audio_bitrate_kbps(&empty, &empty), None);
+    }
+
+    #[test]
+    fn join_chapters_metadata_validates_like_electron() {
+        // T448: ffmetadata text only, mp4/mov only (unknown format muxes).
+        let good = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Intro\n";
+        let start = serde_json::json!({ "chaptersMetadata": good });
+        assert_eq!(
+            join_chapters_metadata(&start, Some("mp4")).as_deref(),
+            Some(good)
+        );
+        assert_eq!(
+            join_chapters_metadata(&start, Some("mov")).as_deref(),
+            Some(good)
+        );
+        assert_eq!(join_chapters_metadata(&start, Some("webm")), None);
+        assert_eq!(
+            join_chapters_metadata(&start, None).as_deref(),
+            Some(good)
+        );
+        let bad = serde_json::json!({ "chaptersMetadata": "not ffmetadata" });
+        assert_eq!(join_chapters_metadata(&bad, Some("mp4")), None);
+        let header_only = serde_json::json!({ "chaptersMetadata": ";FFMETADATA1" });
+        assert_eq!(join_chapters_metadata(&header_only, Some("mp4")), None);
+        assert_eq!(
+            join_chapters_metadata(&serde_json::json!({}), Some("mp4")),
+            None
+        );
     }
 
     #[test]

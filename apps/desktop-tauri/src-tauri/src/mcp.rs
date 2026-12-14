@@ -455,7 +455,7 @@ pub fn mcp_rotate_token() -> Value {
 /// Idempotent and sticky (see `READY`): `tools/call` polls it for up to
 /// `READY_WAIT` before emitting, then proceeds regardless.
 #[tauri::command]
-pub fn mcp_ready() -> () {
+pub fn mcp_ready() {
     READY.store(true, Ordering::SeqCst);
 }
 

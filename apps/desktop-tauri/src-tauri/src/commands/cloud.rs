@@ -50,13 +50,16 @@
 //! exactly: an Ok result of
 //! `{ status: 401, statusText: "No API key stored for <service>", headers: {},
 //! body: [] }`, no request sent. Compatible services may be keyless.
-//! SECURITY CAVEATS: (a) the plaintext fallback inherits `services.rs`'
-//! caveat (values at rest unencrypted when the keyring is unavailable;
-//! Electron's `safeStorage` ciphertext is NOT decoded here — re-save keys
-//! through the Tauri app). (b) Rust cannot verify the frontend's
-//! `keyFor` binding of `ai-connection-key` to a provider+baseUrl (that
-//! metadata lives in webview localStorage), so the alias fallback trusts
-//! the single-slot remembered key for any LLM service; a key remembered
+//! SECURITY CAVEATS: (a) pre-existing legacy plaintext values (written by
+//! older builds; `services::keychain_set` no longer writes new plaintext
+//! and fails closed on keyring error) are still read here as a fallback
+//! until migrated by `services::keychain_get`, so such a value remains at
+//! rest unencrypted; Electron's `safeStorage` ciphertext is NOT decoded
+//! here — re-save keys through the Tauri app. (b) Rust cannot verify the
+//! frontend's `keyFor` binding of `ai-connection-key` to a
+//! provider+baseUrl (that metadata lives in webview localStorage), so the
+//! alias fallback trusts the single-slot remembered key for any LLM
+//! service; a key remembered
 //! for one LLM endpoint would be offered to another LLM endpoint the
 //! renderer asks for (and rejected there if it does not belong).
 //!
@@ -470,7 +473,7 @@ fn normalize_compatible_base_url(input: Option<&str>) -> Result<String, String> 
             break;
         }
     }
-    let _ = url.set_path(&pathname);
+    url.set_path(&pathname);
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
 

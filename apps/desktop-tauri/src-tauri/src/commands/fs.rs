@@ -240,7 +240,7 @@ fn apply_dialog_options<R: tauri::Runtime>(
         let p = Path::new(default_path);
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
-                builder = builder.set_directory(parent.to_path_buf());
+                builder = builder.set_directory(parent);
             }
         }
         if let Some(name) = p.file_name() {
@@ -991,12 +991,12 @@ fn write_at(file: &File, bytes: &[u8], position: u64) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        return file.seek_write(bytes, position).map(|_| ());
+        file.seek_write(bytes, position).map(|_| ())
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        return file.write_at(bytes, position).map(|_| ());
+        file.write_at(bytes, position).map(|_| ())
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1056,11 +1056,10 @@ pub async fn fs_close_write(handle_id: String) -> FsResult<()> {
         let Some(entry) = entry else {
             return Ok(());
         };
-        let result = entry.file.sync_all().io().and_then(|()| {
+        entry.file.sync_all().io().and_then(|()| {
             drop(entry.file);
             fs::rename(part_path(&entry.dest), &entry.dest).io()
-        });
-        result
+        })
     })
     .await
 }

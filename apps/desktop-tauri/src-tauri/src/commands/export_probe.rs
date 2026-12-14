@@ -257,7 +257,6 @@ fn resolve_ffmpeg_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 struct RunOutcome {
     code: Option<i32>,
-    timed_out: bool,
 }
 
 fn spawn_chunk_reader<R: Read + Send + 'static>(
@@ -316,7 +315,7 @@ where
                     // Exited but pipes still draining: keep receiving.
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        if deadline.map_or(false, |d| Instant::now() >= d) {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
                             timed_out = true;
                             let _ = child.kill();
                             break;
@@ -345,7 +344,7 @@ where
             Err(_) => break None,
         }
     };
-    Ok(RunOutcome { code, timed_out })
+    Ok(RunOutcome { code })
 }
 
 /// Append `chunk` to `buf`, keeping only the last `keep` bytes (Electron's
@@ -633,6 +632,7 @@ fn parse_gop_line(line: &str) -> Option<(f64, char)> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_gop_types(stderr: &str) -> Option<GopTypesProbe> {
     let mut types = String::new();
     let mut first_time: Option<f64> = None;

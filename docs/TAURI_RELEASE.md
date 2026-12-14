@@ -23,18 +23,24 @@ and released, how it differs from the Electron build, and how to roll it back.
 > reached via sibling shims — see Parity status). Shape presence is not a
 > working backend.
 >
-> CI and memory: the first `tauri-check` run (run 1) **failed at the
-> renderer `tsc --noEmit` step** (`pnpm --filter @openreel/web build`)
-> before reaching Cargo; those renderer TypeScript errors were fixed by
-> **T231, T232, T233, and T234**, and a **redispatch is pending** — so the
-> first Cargo compile/test is still unproven until that rerun. The Tauri
-> exe has **not yet been built or memory-measured**; the Electron baseline
-> for comparison is **385 MiB private** (T84, 60-second idle,
+> CI and memory: `tauri-check` is now proven green on the committed tree —
+> run 8 (`6fa67f0`) **SUCCESS, all steps**, and run 9 (`6c1558c`)
+> **SUCCESS** (T443) — so renderer `tsc`, Cargo compile, and `cargo test`
+> (184 tests + doctests) have all passed in CI, and the `Cargo.lock` from
+> run 8 is committed (`6c1558c`; see the Ready-for-CI checklist below). A
+> `tauri-desktop` build run (`49192091818`) was dispatched and **in
+> progress at the time of writing**, so the Tauri exe has **not yet been
+> built green or memory-measured**; the Electron baseline for comparison
+> is **385 MiB private** (T84, 60-second idle,
 > `ci-logs/memory-electron-baseline.json`), and the
 > [measurement protocol](#memory-rationale-and-measurement-protocol) below
-> must be run before quoting any saving. Until CI is green (and the
-> install / launch / export smoke passes), every “Implemented” entry below
-> means file/registration presence only — **not runtime-verified**.
+> must be run before quoting any saving. Fixes landed after `6c1558c`
+> (T448 segment join, T447/T455 audio guards, T453 keychain fail-closed,
+> T456 trivial warnings) are **in the working tree, pending commit**, and
+> are not yet CI-verified (run 10 pending). Until the `tauri-desktop`
+> build is green and the install / launch / export smoke passes, every
+> “Implemented” entry below means file/registration presence only —
+> **not runtime-verified**.
 
 Related docs:
 
@@ -336,15 +342,15 @@ above; neither implies runtime verification.
 | `plugins` (§1.11, 4) | Done | **Implemented** | `commands/plugins.rs` (7 registered: `plugins_list`/`put`/`remove`/`reveal_folder` + `list_info`/`set_enabled`/`open_folder` extras). |
 | `plughost` (§1.12, 14+1) | Done | **Stub/degraded** | `commands/plughost.rs` (9 defined, 7 registered incl. `plughost_probe`: helper-path/scan/describe/render/ui-spawn/ui-kill) + `plughost_live.rs` (5 defined, 4 registered). `plughost_unblock`/`plughost_cancel`/`plughost_live_set` are now defined in Rust but **not yet registered** in `lib.rs` (cancel is a between-blocks flag, live-set merges direct params only — no lane automation, no in-flight interruption). Remaining gaps in headers: no scan-probing/blocklist parity, no render progress, UI stdout events not forwarded, Windows helper UI is a stub (inert); live path is one-plugin-per-session. Missing helper ⇒ structured bypass (by design), but that is not parity. |
 | `aurora` (§1.13, 7) | Done | **Stub/degraded** | `commands/aurora.rs` (6 registered) is a parity stub by its own header: `aurora_probe` → `{available:false}`, all render/session commands reject `AuroraUnavailable`, no session event streams, no native renderer bundled (`resources: []`). Safe only because callers fall back to the JS renderer. |
-| `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys are read from the plaintext JSON store (see `keychain`). |
+| `cloud` (§1.14, 1) | Done | **Implemented** | `commands/cloud.rs::cloud_fetch` (1, registered; functional BYOK proxy replacing the dead `system.rs` stub). Caveat inherited from `services.rs`: keys resolve OS-keyring-first (`keyring` 3.6.3, Windows Credential Manager/DPAPI, gated by `keychain-index.json`); pre-existing legacy plaintext in `openreel-keys.json` is a read-only fallback/migration source only — `set` fails closed on keyring error, so no new plaintext is written (see `keychain`). |
 | `crash` (§1.15, 1) | Done | **Implemented** | `commands/system.rs::crash_report` registered (local-only log; `install_crash_hook` called in `lib.rs` setup). Matches the fork’s local-only Electron behaviour; no network collector. |
 | `updater` (§1.16, 3) | Done (disabled) | **Stub/degraded** | `commands/system.rs` (3 registered) is hard-disabled by design: status always `disabled`, download/install always error, `onStatus` is a frontend no-op — mirrors Electron `updatesEnabled=false`; there is no Tauri updater feed. |
 | `lifecycle` (§1.17, 2) | Done | **Implemented** | `commands/window.rs::lifecycle_reply`/`lifecycle_flush_reply` registered; builder-wide close guard + quit routing wired in `lib.rs` (`on_window_event`, `ExitRequested`). |
-| `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (9 registered session-store cmds incl. `export_segments_join` (T76) and caller-reported `export_segments_complete_segment` (T251)) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in header: `start` now opens worker windows best-effort (T102); no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); join gates on completion for planned sessions but verifies no per-segment frame counts, lacks Electron assemble extras (chapters/`hvc1`/timescale/clamped audio, stream-copies PCM audio); the separate `segments::segment_join` remains concat-demuxer video-only (no audio mux/chapters/MXF OP-Atom). |
+| `exportSegments` (§1.18, 8) | Done | **Stub/degraded** | `commands/export_segments.rs` (9 registered session-store cmds incl. `export_segments_join` (T76) and caller-reported `export_segments_complete_segment` (T251)) + `segments.rs` (4 spawn/join/cancel/plan-check) + `windows_aux.rs::segment_worker_open`. Gaps in header: `start` now opens worker windows best-effort (T102); no encoder probing/`resolveExportArgs`; simplified tiling (no clip/history cuts); join gates on completion for planned sessions but verifies no per-segment frame counts. T448 (in working tree, pending commit) adds the Electron `buildAssembleArgs` join extras that apply here — validated `start.chaptersMetadata` muxed as chapters, `-tag:v hvc1` for HEVC, `-video_track_timescale` pinned to the frame grid, and the session WAV re-encoded (AAC clamped 32..512k, `pcm_s24le` for ProRes) instead of stream-copied PCM (plus the T447 refusal of an expected-but-unfinished WAV) — but not Dolby/smart-audio copy, caption inputs, or start timecode, and non-ProRes segments still go through the concat demuxer rather than Electron's byte-append (boundary drift unverified); the separate `segments::segment_join` remains concat-demuxer video-only (no audio/chapters/tag/timescale args; MXF OP-Atom unsupported). |
 | `linkedComp` (§1.19, 3) | Done | **Stub/degraded** | `commands/windows_aux.rs`: `linkedcomp_open`/`linkedcomp_close` registered; `linked_comp_post` is now defined there (hub relay + envelope validation) but **not yet registered** in `lib.rs` (bridge fire-and-forget via `invokeOrUnavailable`, caught). |
 | `renderCache` (§1.20, 13) | Done | **Implemented** | `commands/render_cache.rs` (12 registered: consolidated `rendercache_get_settings`/`set_settings`/`dir`/`stats`/`clear` plus `render_cache_open`/`put`/`get`/`delete`/`list`/`stat`/`pick_scratch`, covering all 13 preload methods at snapshot). |
 | `rigging` (§1.21, 2) | Done | **Implemented** (degraded in part) | `commands/rigging.rs` (4 registered incl. aliases `rigging_probe`/`rigging_rig`): probe + headless Blender rig, structured failures. Gaps: https model URLs fail (std-only HTTP, no TLS); bundled Blender is gitignored/not bundled by `tauri.conf.json` (integrator must bundle it). |
-| `keychain` (§1.22, 3) | Done | **Stub/degraded** | `commands/services.rs` (14 cmds registered; `keychain_get`/`set`/`delete` + extras) — but the store is plaintext `openreel-keys.json`, **not** the OS keychain/`safeStorage` (header TODO: move to `keyring`); Electron-stored keys do not carry over. |
+| `keychain` (§1.22, 3) | Done | **Implemented** (degraded in part) | `commands/services.rs` (14 cmds registered; `keychain_get`/`set`/`delete` + extras) — OS keyring primary via `keyring` 3.6.3 (Windows Credential Manager/DPAPI via the `windows-native` feature, service `OpenEditor`), gated by `keychain-index.json` (ids only); legacy `openreel-keys.json` is read/migration-only and `set` fails closed on keyring error (index insert rolled back, no plaintext write, error returned), matching Electron `safeStorage` refusal. Electron-stored keys do not carry over. |
 | `fonts` (§1.23, 1) | Done | **Implemented** | `commands/fonts.rs::fonts_brotli_decompress` (T68; 1, registered; 64 MiB caps mirrored). Note `services.rs::fonts_list` is a Tauri-only extra listing, not the Electron `brotliDecompress`. |
 | `samples` (§1.24, 2) | Done | **Implemented** | `commands/services.rs::samples_list`/`samples_get` registered. |
 | `language` (§1.25, 1) | Done | **Stub/degraded** | `commands/services.rs::language_set` (+`language_get`) registered and persists `language.json`, but the Electron side effects — dictionary load and native-menu rebuild — are not ported (`menu.rs` header: localisation TODO). |
@@ -366,23 +372,24 @@ preload counterpart (not rows above): `assets.rs` (`asset_allow_*`,
 2), `paths.rs` (2), `ping` (1), and the extra commands inside `fs.rs`/
 `services.rs`/`plugins.rs` noted per row.
 
-### Ready-for-CI checklist (T100, 2026-12-14; updated T380)
+### Ready-for-CI checklist (T100, 2026-12-14; updated T380, T464)
 
-CI state (T380): `.github/workflows/tauri-check.yml` run 1 (`65f6e9f`)
-failed at the renderer `tsc --noEmit` step with **25 TS errors**;
-run 2 (`bdc31c4`) failed the same step with the **remaining 8 TS
-errors, all in `tauri-segment-backend.test.ts`** (Mock typing +
-`getSegmentOutputPath`) — fixes via **T321/T351/T234**; run 3
-(`126c15e`) failed the same step with **2 TS errors** (`shareHint`
-unused in the committed snapshot of `export-delivery.ts`, and stems
-**TS2559** in `stems-job-runner.ts`). Both run-3 errors are fixed in
-the follow-up commit **`7fe5e19`** (`shareHint` is now used/passed at
-`apps/web/src/native/export-delivery.ts:238`; the stems call now casts
-`fs as unknown as DesktopFsRename` at
-`apps/web/src/services/export-queue/stems-job-runner.ts:121`).
-**Run 4 (`7fe5e19`) was in progress at the time of writing** — it is
-the first run that could reach Cargo, so **Cargo compile/test is
-still unproven** until its result is known.
+CI state (T464): `.github/workflows/tauri-check.yml` runs 1–3 failed at
+the renderer `tsc --noEmit` step (25 → 8 → 2 TS errors; fixes via
+**T321/T351/T234** and **`7fe5e19`**), and later runs triaged the
+first Cargo compile/test failures. **Run 8 (`6fa67f0`) was SUCCESS on
+all steps, and run 9 (`6c1558c`) was SUCCESS (T443)** — Cargo compile
+and `cargo test` (184 tests + doctests) are proven on the committed
+tree, and the generated `Cargo.lock` was committed in `6c1558c` (see
+the checked bullet below). **`tauri-desktop` run `49192091818` was
+dispatched and in progress at the time of writing** — the exe /
+NSIS + MSI bundle build is not yet proven green. Fixes landed after
+`6c1558c` (T448 segment join, T447/T455 audio guards, T453 keychain
+fail-closed, T456 trivial warnings) are **in the working tree, pending
+commit**, and have not yet run in CI; committing them and a green
+run 10 are pending (see below). (Separate workflow: the Android tag
+`android-v2.0.2` was pushed, its build failed on a transient Maven 429,
+and a rerun is pending (T457).)
 
 Checked against current code:
 
@@ -411,41 +418,41 @@ Checked against current code:
   every one is defined (T90 wiring, T125 invoke-name audit; 0
   registered-but-undefined at the T100 recount). Re-run the grep before
   tagging in case a later wave drifts the count.
-- [x] **Renderer `tsc` errors, runs 1–3 — FIXES COMMITTED, run 4
-  pending.** Run 1's 25 errors and run 2's remaining 8 (segment test,
+- [x] **Renderer `tsc` errors, runs 1–3 — FIXED, verified green in
+  runs 8–9.** Run 1's 25 errors and run 2's remaining 8 (segment test,
   T321/T351/T234) led to run 3; run 3's 2 errors are fixed in
   `7fe5e19` (`shareHint` used at `export-delivery.ts:238`, stems cast
-  at `stems-job-runner.ts:121`). Committed ≠ verified: run 4
-  (`7fe5e19`), in progress at writing, is the first run that can prove
-  the renderer step green — and the first that can reach Cargo.
+  at `stems-job-runner.ts:121`). Runs 8 (`6fa67f0`) and 9 (`6c1558c`)
+  passed all steps, including the renderer `tsc --noEmit` step.
+- [x] **Cargo compile + `cargo test` — PROVEN (runs 8–9).** Run 8
+  (`6fa67f0`) SUCCESS on all steps; run 9 (`6c1558c`) SUCCESS (T443).
+  `cargo test` green: 184 tests + doctests. The first-compile/test
+  error tail from the intervening runs was triaged in those runs'
+  fix commits. (Post-`6c1558c` working-tree fixes below are not
+  covered by runs 8–9.)
+- [x] **Cargo.lock committed (`6c1558c`).**
+  `apps/desktop-tauri/src-tauri/Cargo.lock` — 481 packages, `tauri`
+  2.13.1, SHA-256
+  `68F2CD07AEE71A90F45143BACE0037692BB4E09B87EFC56231CB08890E81862A`,
+  committed from green run 8.
 
-Pending, in order — run 4 → Cargo errors triage → Cargo.lock commit →
-`tauri-desktop` dispatch → smoke + RAM:
+Pending, in order — commit post-`6c1558c` fixes → run 10
+`tauri-check` green → `tauri-desktop` build green → smoke + RAM:
 
-- [ ] **Run 4 (`7fe5e19`) — IN PROGRESS at the time of writing.** This
-  is the redispatch carrying the segment-test fixes (runs 1–2) and the
-  two run-3 fixes (`shareHint` used at `export-delivery.ts:238`; stems
-  cast at `stems-job-runner.ts:121`). Wait for its result: if the
-  renderer `tsc` step fails again, triage the new errors and redispatch
-  as run 5; only a `tsc`-green run reaches Cargo.
-- [ ] **Cargo errors triage — UNKNOWN/unproven until run 4 reaches
-  Cargo.** Runs 1–3 all failed at renderer `tsc` before Cargo (25 →
-  8 → 2 TS errors), so the first Cargo compile/test has never run.
-  All registered commands sit in code that has never been compiled
-  locally (Cargo absent by design); expect a first-run error tail
-  (imports, Tauri 2 API signatures, `menu.rs`/`mcp.rs` wiring) and
-  budget iterations against the `tauri-cargo-logs` artifact until
-  `cargo test`/`tauri-check` is green.
-- [ ] **Cargo.lock commit.** No committed `Cargo.lock` under
-  `src-tauri/` and no staged ffmpeg sidecar locally (`binaries/` holds
-  only `.gitkeep`; `icons/icon.ico` is now present). CI mitigates both
-  (sidecar staging step; generated lockfile uploaded as artifact) —
-  commit the generated lock after the first green (run 4+) run before
-  switching to `--locked`.
-- [ ] **`tauri-desktop` dispatch.** After `tauri-check` (run 4+) is
-  green and the lockfile is committed, dispatch
-  `.github/workflows/tauri-desktop.yml` to build the exe / NSIS + MSI
-  bundles.
+- [ ] **Commit post-`6c1558c` fixes + run 10 green.** T448 (segment
+  join: AAC re-encode / chapters / `hvc1` / timescale), T447/T455
+  (audio guards), T453 (keychain fail-closed), and T456 (trivial
+  warnings) are **in the working tree, pending commit** at the time of
+  writing and have not run in CI. Commit them, then redispatch
+  `tauri-check` as run 10 and require it green before treating them
+  as verified.
+- [ ] **`tauri-desktop` build green — run `49192091818` IN PROGRESS
+  at the time of writing.** Dispatched from the committed tree to
+  build the exe / NSIS + MSI bundles via
+  `.github/workflows/tauri-desktop.yml`; only a green result proves
+  the bundle build. (That run predates the pending commit above, so
+  the post-`6c1558c` fixes still need their own `tauri-desktop` run
+  after run 10.)
 - [ ] **Exe smoke + RAM measure vs Electron baseline.** Smoke-launch
   the built exe (window opens, editor loads, an export exercises the
   ffmpeg sidecar), then run the
@@ -453,7 +460,8 @@ Pending, in order — run 4 → Cargo errors triage → Cargo.lock commit →
   below and record the result against the Electron baseline of
   **385 MiB private** (T84, 60-second idle,
   `ci-logs/memory-electron-baseline.json`). The Tauri exe has not yet
-  been built or memory-measured.
+  been built green (run `49192091818` in progress at writing) or
+  memory-measured.
 - [ ] **Registration drift guard:** re-run the T100 grep before tagging —
   counts moved repeatedly during 2026-12-14 (160 → 180 → 195 registered)
   as modules were wired; a half-landed wave can reintroduce

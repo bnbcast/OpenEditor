@@ -394,7 +394,7 @@ pub async fn handle_close_requested(window: WebviewWindow) {
     let dirty_reply = request_from_renderer(
         &window,
         EVENT_QUERY_UNSAVED,
-        &*UNSAVED_PENDING,
+        &UNSAVED_PENDING,
         UNSAVED_QUERY_TIMEOUT_MS,
     )
     .await;
@@ -415,7 +415,7 @@ pub async fn handle_close_requested(window: WebviewWindow) {
             let flush_reply = request_from_renderer(
                 &window,
                 EVENT_FLUSH_BEFORE_CLOSE,
-                &*FLUSH_PENDING,
+                &FLUSH_PENDING,
                 FLUSH_TIMEOUT_MS,
             )
             .await;
@@ -530,7 +530,7 @@ pub fn lifecycle_reply(
     dirty: bool,
 ) -> bool {
     let label = authoritative_label(&window, window_label.as_deref());
-    resolve_pending(&*UNSAVED_PENDING, &label, dirty)
+    resolve_pending(&UNSAVED_PENDING, &label, dirty)
 }
 
 /// Answer the `openreel:flush-before-close` question: `ok = true` only if
@@ -544,7 +544,7 @@ pub fn lifecycle_flush_reply(
     ok: bool,
 ) -> bool {
     let label = authoritative_label(&window, window_label.as_deref());
-    resolve_pending(&*FLUSH_PENDING, &label, ok)
+    resolve_pending(&FLUSH_PENDING, &label, ok)
 }
 
 /// The calling window's own label, with the JS-supplied label as a

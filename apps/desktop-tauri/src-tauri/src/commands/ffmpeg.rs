@@ -303,7 +303,7 @@ async fn collect_sidecar(
     for arg in args {
         cmd = cmd.arg(arg.as_str());
     }
-    let (mut rx, mut child) = cmd.spawn().map_err(|e| CollectFail::Spawn(e.to_string()))?;
+    let (mut rx, child) = cmd.spawn().map_err(|e| CollectFail::Spawn(e.to_string()))?;
 
     let deadline = Instant::now() + timeout;
     let mut stdout: Vec<u8> = Vec::new();

@@ -133,6 +133,7 @@ impl Default for SegmentState {
 }
 
 impl SegmentState {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -687,9 +688,20 @@ pub fn segment_cancel(
     if session_id.trim().is_empty() {
         return Err("segment_cancel: session_id is empty".to_string());
     }
+    let killed = cancel_session_children(&state, &session_id);
+    Ok(SegmentCancelResult { session_id, killed })
+}
+
+/// Mark `session_id` cancelled and kill every tracked child of it (segment
+/// encodes and a running `segment_join`), returning how many were sent kill
+/// signals. The `segment_cancel` command body, extracted so
+/// `export_segments` teardown (its `fail`/`cancel`, which Electron runs via
+/// `cancelSegmentJobs`) can reach the same children without holding this
+/// module's `State` (T448). Idempotent: unknown/finished sessions kill 0.
+pub(crate) fn cancel_session_children(state: &SegmentState, session_id: &str) -> usize {
     {
         let mut cancelled = lock(&state.inner.cancelled);
-        cancelled.insert(session_id.clone());
+        cancelled.insert(session_id.to_string());
     }
     // Clone the handles first so the map lock is not held while taking the
     // per-child locks (the waiter takes them in the opposite order).
@@ -713,7 +725,7 @@ pub fn segment_cancel(
             }
         }
     }
-    Ok(SegmentCancelResult { session_id, killed })
+    killed
 }
 
 // ---------------------------------------------------------------------------

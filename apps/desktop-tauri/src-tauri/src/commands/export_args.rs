@@ -663,7 +663,7 @@ mod tests {
         })
     }
 
-    fn pair<'a>(args: &'a [String], flag: &str, value: &str) -> bool {
+    fn pair(args: &[String], flag: &str, value: &str) -> bool {
         args.windows(2).any(|w| w[0] == flag && w[1] == value)
     }
 
