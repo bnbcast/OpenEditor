@@ -40,3 +40,9 @@ brotli = "8"
 # (`apple-native` / `sync-secret-service`); without a working keyring,
 # `keychain_set` fails closed and writes no plaintext (T453).
 keyring = { version = "3", features = ["windows-native"] }
+# Windows microphone-consent query for `microphone_permission_status`
+# (WinRT `DeviceAccessInformation` — the same API Electron's
+# `systemPreferences.getMediaAccessStatus("microphone")` uses on win32).
+# 0.62.2 is already in Cargo.lock as a transitive dependency.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Devices_Enumeration"] }

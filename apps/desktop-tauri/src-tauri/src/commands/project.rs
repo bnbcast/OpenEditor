@@ -68,11 +68,13 @@
 //!   events mirror the Electron phases (`scanning`/`running`/`finalizing`/
 //!   `done`/`error`/`cancelled`). Finally writes the rewritten project as
 //!   `<name>.oreel` in `targetDir` (via `.oreel.part` + rename): path
-//!   rewriting is a *string replace over the JSON text* (old path -> new
-//!   path, both the raw form and the JSON-escaped form, longest first) —
-//!   deliberately simple; see the deferred list for what Electron's
-//!   `applyPlan` does instead. Missing sources are skipped and left
-//!   unchanged in the rewritten JSON (Electron marks them `offline`).
+//!   rewriting replaces only whole JSON string tokens exactly equal to a
+//!   produced file's old path (its quoted, JSON-escaped form; T471 — the
+//!   former raw substring replace also rewrote that path inside longer
+//!   sibling paths and free-text values). Deliberately simple; see the
+//!   deferred list for what Electron's `applyPlan` does instead. Missing
+//!   sources are skipped and left unchanged in the rewritten JSON
+//!   (Electron marks them `offline`).
 //! - Start, transcode / proxy / trim modes (T96): per media-library item
 //!   (`nativeSource.path || sourceFile.path`, mirroring Electron's
 //!   `pathOfItem`; kind from the item `type`, else extension) spawn the
@@ -135,9 +137,11 @@
 //!   Electron deletes the unique folder it created; this skeleton never
 //!   deletes a caller-provided directory.
 //! - Rewrite fidelity: textual replacement only — no new project id/name,
-//!   no dropped media, no metadata refresh (Electron `applyPlan`). A source
-//!   path that is a substring of another value in the JSON would also be
-//!   rewritten; lengths are replaced longest-first to limit that.
+//!   no dropped media, no metadata refresh (Electron `applyPlan`). The
+//!   replacement is exact-token (a whole quoted JSON string equal to the
+//!   old path, in canonical serde escaping), so a path occurring as a
+//!   substring of a longer path/value is left alone; a path string stored
+//!   with non-canonical escapes (e.g. `\/` or `\uXXXX`) would be missed.
 //! - Segment rendering (Phase C): no session state is stored, no segments
 //!   are validated/handed out, no extra video workers or the audio window
 //!   are spawned, there are no worker init/next/audio-chunk/finish/fail
@@ -773,11 +777,11 @@ fn run_project_copy(
 
 /// Shared tail of every `project_start` mode: cancel check, `finalizing`
 /// progress, rewrite each produced file's source path in the JSON *text*
-/// (deliberately simple vs Electron's structured `applyPlan`): replace
-/// longest first so a shorter path cannot partially rewrite a longer one.
-/// Both the raw path and its JSON-escaped form (e.g. `C:\\media\\a.mp4` as
-/// written by JSON.stringify/serde) are replaced, since the saved JSON
-/// text escapes backslashes. Writes `<name>.oreel` via `.oreel.part` +
+/// (deliberately simple vs Electron's structured `applyPlan`) via
+/// [`rewrite_project_paths`]: only a whole quoted JSON string token equal
+/// to the old path is replaced, so the path inside a longer sibling path
+/// (`…\a.mp4.bak`), a derived path (`…\a.mp4.proxy.mp4`), or a free-text
+/// value is left untouched. Writes `<name>.oreel` via `.oreel.part` +
 /// rename. (`notes` is empty for copy mode — copy needs no fallbacks.)
 #[allow(clippy::too_many_arguments)]
 fn write_rewritten_project(
@@ -812,19 +816,7 @@ fn write_rewritten_project(
         None,
     );
 
-    let mut sorted = replacements;
-    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    let mut rewritten = text;
-    for (old_path, new_path) in &sorted {
-        for (old_form, new_form) in [
-            (json_escaped_inner(old_path), json_escaped_inner(new_path)),
-            (old_path.clone(), new_path.clone()),
-        ] {
-            if !old_form.is_empty() {
-                rewritten = rewritten.replace(&old_form, &new_form);
-            }
-        }
-    }
+    let rewritten = rewrite_project_paths(&text, &replacements);
 
     let stem = sanitize_file_stem(project_root(value).get("name").and_then(Value::as_str));
     let project_out = target.join(format!("{stem}.oreel"));
@@ -909,6 +901,70 @@ fn unique_media_dest_with_ext(
         }
         n += 1;
     }
+}
+
+/// Rewrites produced files' source paths in the project JSON *text* by
+/// exact-token replacement (T471): a replacement fires only where a whole
+/// quoted JSON string (`"<json-escaped old path>"`, e.g.
+/// `"C:\\media\\a.mp4"` as written by JSON.stringify/serde) appears. The
+/// former raw `str::replace` of the bare path also fired inside longer
+/// values that merely contained the path as a substring — a sibling file
+/// `C:\media\a.mp4.bak`, a derived proxy/preview path
+/// `C:\media\a.mp4.proxy.mp4` (not itself produced here), or free text
+/// mentioning the path — silently repointing/corrupting those values, and
+/// a short relative path (`a.mp4`) rewrote every mention of the filename.
+///
+/// Single left-to-right pass over the *original* text: inserted text is
+/// never rescanned, so a destination that coincides with another entry's
+/// source cannot cascade. Tokens are tried longest-first (quoted tokens
+/// cannot partially overlap, so this only pins down priority). Everything
+/// outside a matched token — formatting, key order, numbers, and paths
+/// stored with non-canonical escapes — is preserved byte-for-byte.
+fn rewrite_project_paths(text: &str, replacements: &[(String, String)]) -> String {
+    let mut tokens: Vec<(String, String)> = Vec::with_capacity(replacements.len());
+    for (old_path, new_path) in replacements {
+        if old_path.is_empty() {
+            continue;
+        }
+        tokens.push((
+            format!("\"{}\"", json_escaped_inner(old_path)),
+            format!("\"{}\"", json_escaped_inner(new_path)),
+        ));
+    }
+    if tokens.is_empty() {
+        return text.to_string();
+    }
+    tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(stripped) = rest.strip_prefix('"') {
+            let matched = tokens
+                .iter()
+                .find(|(old_token, _)| rest.starts_with(old_token.as_str()))
+                .map(|(old_token, new_token)| (old_token.len(), new_token.clone()));
+            match matched {
+                Some((len, new_token)) => {
+                    out.push_str(&new_token);
+                    rest = &rest[len..];
+                }
+                // Not a path token: copy the quote (a 1-byte boundary)
+                // and rescan from the next character.
+                None => {
+                    out.push('"');
+                    rest = stripped;
+                }
+            }
+            continue;
+        }
+        // Copy verbatim up to the next candidate token start. `"` is
+        // ASCII, so its byte index is always a char boundary.
+        let upto = rest.find('"').unwrap_or(rest.len());
+        out.push_str(&rest[..upto]);
+        rest = &rest[upto..];
+    }
+    out
 }
 
 /// The inside of a JSON string literal for `path` (quotes stripped), e.g.
@@ -2153,6 +2209,52 @@ mod tests {
         let mut taken2 = HashSet::new();
         let copied = unique_media_dest(dir, "C:\\x\\a.mov", &mut taken2);
         assert_eq!(copied.unwrap(), Path::new("Media/a.mov"));
+    }
+
+    #[test]
+    fn rewrite_paths_is_exact_token_not_substring() {
+        // T471: the old raw substring replace rewrote C:\media\a.mp4 inside
+        // every longer value containing it. Only the whole-string token
+        // (the `sourceFile.path` value) may change.
+        let text = r#"{"sourceFile":{"path":"C:\\media\\a.mp4"},"sibling":"C:\\media\\a.mp4.bak","derived":"C:\\media\\a.mp4.proxy.mp4","mention":"copied C:\\media\\a.mp4 yesterday","quoted":"see \"C:\\media\\a.mp4\" end","bareName":"a.mp4"}"#;
+        let replacements =
+            vec![(r"C:\media\a.mp4".to_string(), r"D:\out\Media\a.mp4".to_string())];
+        let rewritten = rewrite_project_paths(text, &replacements);
+        let value: Value = serde_json::from_str(&rewritten).expect("rewritten JSON parses");
+        assert_eq!(value["sourceFile"]["path"], r"D:\out\Media\a.mp4");
+        // Substring collisions stay byte-identical.
+        assert_eq!(value["sibling"], r"C:\media\a.mp4.bak");
+        assert_eq!(value["derived"], r"C:\media\a.mp4.proxy.mp4");
+        assert_eq!(value["mention"], r"copied C:\media\a.mp4 yesterday");
+        assert_eq!(value["quoted"], r#"see "C:\media\a.mp4" end"#);
+        assert_eq!(value["bareName"], "a.mp4");
+    }
+
+    #[test]
+    fn rewrite_paths_sibling_owns_its_dest_and_no_cascade() {
+        // A longer sibling that is itself produced maps to its own dest
+        // (not a partially rewritten prefix), and a dest introduced by one
+        // replacement is not rescanned into another entry's dest.
+        let text = r#"{"a":"/media/clip.mp4","b":"/media/clip.mp4.bak","c":"/dest/clip.mp4"}"#;
+        let replacements = vec![
+            ("/media/clip.mp4".to_string(), "/dest/clip.mp4".to_string()),
+            (
+                "/media/clip.mp4.bak".to_string(),
+                "/dest/clip_2.mp4".to_string(),
+            ),
+            ("/dest/clip.mp4".to_string(), "/other/clip.mp4".to_string()),
+        ];
+        let rewritten = rewrite_project_paths(text, &replacements);
+        let value: Value = serde_json::from_str(&rewritten).expect("rewritten JSON parses");
+        assert_eq!(value["a"], "/dest/clip.mp4");
+        assert_eq!(value["b"], "/dest/clip_2.mp4");
+        assert_eq!(value["c"], "/other/clip.mp4");
+        // No replacements (and an empty old path) are the identity.
+        assert_eq!(rewrite_project_paths(text, &[]), text);
+        assert_eq!(
+            rewrite_project_paths(text, &[(String::new(), "x".to_string())]),
+            text
+        );
     }
 
     fn ffmpeg_reachable() -> Option<PathBuf> {

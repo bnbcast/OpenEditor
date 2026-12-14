@@ -124,11 +124,6 @@ export const VoiceOverPanel: React.FC = () => {
   const plan = resolveRecordPlan({ playhead, preRoll: prefs.preRoll, punch: prefs.punch, markIn, markOut });
   const targetName = audioTracks.find((track) => track.id === prefs.targetTrackId)?.name ?? "a new Voice Over track";
   const savedDeviceMissing = Boolean(prefs.deviceId) && devices.length > 0 && !devices.some((device) => device.deviceId === prefs.deviceId);
-  // Tauri shim has no Rust `microphone_open_settings`, so the settings CTA would
-  // be a silent no-op there (openAppSettings swallows the unavailable error).
-  const isTauriShell =
-    typeof window !== "undefined" && (window.openreel as { __tauri?: unknown } | undefined)?.__tauri === true;
-
   useEffect(() => {
     const media = navigator.mediaDevices;
     void useVoiceOverStore.getState().refreshDevices();
@@ -240,7 +235,7 @@ export const VoiceOverPanel: React.FC = () => {
           <AlertCircle size={14} className="mt-0.5 shrink-0 text-red-400" aria-hidden />
           <div className="min-w-0 space-y-1">
             <span className="block font-normal text-[10px] text-red-400">{error}</span>
-            {(errorKind === "blocked" || errorKind === "denied") && typeof window !== "undefined" && (isNativeMobile() || (window.openreel?.microphone && !isTauriShell)) && (
+            {(errorKind === "blocked" || errorKind === "denied") && typeof window !== "undefined" && (isNativeMobile() || window.openreel?.microphone) && (
               <button
                 type="button"
                 data-testid="voiceover-open-settings"

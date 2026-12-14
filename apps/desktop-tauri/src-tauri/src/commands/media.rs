@@ -114,7 +114,7 @@
 //! `{ version: 1, enabled: bool, folders: [{ id, path, kind, enabled, paused,
 //!    bin, presetId, outputDir, createProxies, includeProjects,
 //!    processExisting, preset?, output? }],
-//!    ledger: { <folderId>: { <path>: { name, size, mtimeMs, at, outcome } } } }`
+//!    ledger: { <folderId>: { <path>: { name, size, mtimeMs, at, outcome, fingerprint? } } } }`
 //! (`paused` in the file is the derived serialised alias `!enabled`; `enabled`
 //! is canonical on load. Pre-T166 files without the new keys load via serde
 //! defaults, and the legacy T86 `watch-folders-ext.json` sidecar is merged on
@@ -139,9 +139,15 @@
 //!   `"failed"`), and `watch://changed` fires with that outcome. Project files,
 //!   progress reporting and the `wav` audio preset remain unported (Electron
 //!   `editor-handlers.ts`); ingest stays parked as above.
-//! - The ledger is keyed by path + (size, mtimeMs), NOT Electron's content fingerprint
-//!   (size + SHA1 of first/last 256 KiB): duplicate-by-content under a new name or with a
-//!   touched mtime will re-emit here. Deleted files are pruned from the ledger.
+//! - The ledger is keyed by path. The handled-version check is a fast
+//!   (size, mtimeMs) match plus, once a file settles, a content fingerprint
+//!   (size + FNV-1a of the first/last 256 KiB — Electron's sample shape with a
+//!   std-only hash instead of SHA-1; T436). An mtime-only touch (same size and
+//!   content, new mtime) is absorbed silently: the ledger mtime is refreshed
+//!   without re-emitting/re-rendering, while a same-size content edit still
+//!   re-emits as `"changed"`. Legacy entries without a fingerprint fall back
+//!   to path+size. Duplicate content under a NEW name still re-emits here
+//!   (Electron fingerprints across names). Deleted files are pruned.
 //! - Paths only come from the caller validated as an existing absolute non-root directory
 //!   (Electron only ever took the path from a native dialog — the Tauri frontend should
 //!   preserve that by feeding `watch_add` exclusively from its folder picker).
@@ -392,7 +398,7 @@ pub struct WatchChangedFile {
     #[serde(rename = "modifiedMs")]
     pub modified_ms: u64,
     pub extension: Option<String>,
-    /// `"new"` (not in ledger) or `"changed"` (size/mtime differ from the ledger entry).
+    /// `"new"` (not in ledger) or `"changed"` (size/content differ from the ledger entry).
     pub change: String,
     /// Export/render outcome after the poller rendered the file:
     /// `"done"` | `"failed"`. Absent for ingest (parked) batches.
@@ -1377,6 +1383,81 @@ struct LedgerEntry {
     /// `"baseline"` | `"seen"` (ingest parked / retry reset) | terminal
     /// `"done"` | `"failed"` (export/render lane; see `watch_outcome_is_terminal`).
     outcome: String,
+    /// T436 stable content identity (see `watch_file_fingerprint`): survives
+    /// an mtime-only touch, unlike `mtime_ms`. Empty on legacy entries
+    /// written before this field (load via serde default) and when the file
+    /// could not be read at settle time; such entries dedupe on path+size.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    fingerprint: String,
+}
+
+/// Sample size for the head/tail content fingerprint (Electron `ledger.ts`).
+const WATCH_FINGERPRINT_SAMPLE_BYTES: u64 = 256 * 1024;
+
+/// Electron `ledger.ts` `fingerprintFile` shape (size + hash of the first and
+/// last 256 KiB) with this module's std-only FNV-1a instead of SHA-1: a touch
+/// (mtime-only change) keeps the same fingerprint, a content edit does not.
+/// Returns `""` on any I/O error so callers fall back to the pre-T436
+/// size/mtime handling instead of failing the poll.
+fn watch_file_fingerprint(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let size = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return String::new(),
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut hash, size.to_string().as_bytes());
+    let head_len = WATCH_FINGERPRINT_SAMPLE_BYTES.min(size) as usize;
+    if head_len > 0 {
+        let mut head = vec![0u8; head_len];
+        if file.read_exact(&mut head).is_err() {
+            return String::new();
+        }
+        mix(&mut hash, &head);
+    }
+    if size > WATCH_FINGERPRINT_SAMPLE_BYTES {
+        let tail_len =
+            WATCH_FINGERPRINT_SAMPLE_BYTES.min(size - WATCH_FINGERPRINT_SAMPLE_BYTES) as usize;
+        if tail_len > 0 {
+            if file.seek(SeekFrom::Start(size - tail_len as u64)).is_err() {
+                return String::new();
+            }
+            let mut tail = vec![0u8; tail_len];
+            if file.read_exact(&mut tail).is_err() {
+                return String::new();
+            }
+            mix(&mut hash, &tail);
+        }
+    }
+    format!("{size}-{hash:016x}")
+}
+
+/// T436 handled-version check at settle time, deliberately mtime-free: the
+/// same path+size whose content fingerprint is unchanged is the same file
+/// version even when its mtime moved (touch), so it must not re-emit or
+/// re-render. Legacy entries (`fingerprint` empty, written before T436) have
+/// no stored content hash to compare, so same path+size is the best stable
+/// identity available for them; entries with a fingerprint require an exact
+/// match (an unreadable file, fingerprint `""`, falls through to emit as
+/// before T436).
+fn ledger_content_matches(entry: &LedgerEntry, size: u64, fingerprint: &str) -> bool {
+    if entry.size != size {
+        return false;
+    }
+    if entry.fingerprint.is_empty() {
+        return true;
+    }
+    !fingerprint.is_empty() && entry.fingerprint == fingerprint
 }
 
 fn default_true() -> bool {
@@ -2054,6 +2135,7 @@ pub fn watch_add(
                     mtime_ms: f.modified_ms,
                     at,
                     outcome: "baseline".to_string(),
+                    fingerprint: watch_file_fingerprint(Path::new(&f.path)),
                 },
             );
         }
@@ -2172,9 +2254,12 @@ fn poll_watch_once(
 
     let mut present: HashSet<(String, String)> = HashSet::new();
     let mut batches: Vec<WatchChangedEvent> = Vec::new();
-    let mut ready_updates: Vec<(String, ScanFile)> = Vec::new();
+    let mut ready_updates: Vec<(String, ScanFile, String)> = Vec::new();
+    // T436: settled files whose content is unchanged since the ledger entry
+    // (mtime-only touch) — ledger mtime refresh only, no emit/render.
+    let mut touch_refreshes: Vec<(String, ScanFile, String)> = Vec::new();
     // Settled export/render files awaiting their (synchronous) render below.
-    let mut export_ready: Vec<(WatchFolder, ScanFile)> = Vec::new();
+    let mut export_ready: Vec<(WatchFolder, ScanFile, String)> = Vec::new();
 
     for folder in &active_folders {
         let files = scan_folder(Path::new(&folder.path), &folder.kind);
@@ -2194,7 +2279,8 @@ fn poll_watch_once(
                     // never re-rendered. The one exception is an export file
                     // reset to `seen` by `watch_folders_retry`: re-render it.
                     if folder.kind != "ingest" && e.outcome == "seen" {
-                        export_ready.push((folder.clone(), f));
+                        let fingerprint = watch_file_fingerprint(Path::new(&f.path));
+                        export_ready.push((folder.clone(), f, fingerprint));
                     }
                     continue;
                 }
@@ -2207,7 +2293,21 @@ fn poll_watch_once(
                     // Unchanged since an earlier poll: the copy has settled. Emit once
                     // and record in the ledger so later polls stay silent.
                     if poll_index > first_poll {
-                        if folder.kind == "ingest" {
+                        // T436: fingerprint the settled file before deciding.
+                        // Same size+content as the ledger entry but a new mtime
+                        // is a touch of an already-handled file, not a change:
+                        // refresh the ledger mtime silently instead of emitting
+                        // a duplicate import/render. Export `seen` (a retry
+                        // reset awaiting its render) is exempt so a touch
+                        // cannot cancel an explicit retry.
+                        let fingerprint = watch_file_fingerprint(Path::new(&f.path));
+                        let already_handled = ledger_entry.map_or(false, |e| {
+                            !(folder.kind != "ingest" && e.outcome == "seen")
+                                && ledger_content_matches(e, f.size, &fingerprint)
+                        });
+                        if already_handled {
+                            touch_refreshes.push((folder.id.clone(), f, fingerprint));
+                        } else if folder.kind == "ingest" {
                             // Parked: emit "waiting" for the renderer to import.
                             changed_files.push(WatchChangedFile {
                                 path: f.path.clone(),
@@ -2228,11 +2328,11 @@ fn poll_watch_once(
                                 output_path: None,
                                 error: None,
                             });
-                            ready_updates.push((folder.id.clone(), f));
+                            ready_updates.push((folder.id.clone(), f, fingerprint));
                         } else {
                             // Export/render: rendered synchronously below; the
                             // emitted batch carries the done/failed outcome.
-                            export_ready.push((folder.clone(), f));
+                            export_ready.push((folder.clone(), f, fingerprint));
                         }
                         pending.remove(&key);
                     }
@@ -2262,10 +2362,10 @@ fn poll_watch_once(
     // terminal ledger outcomes. Runs outside the store lock; ffmpeg is the
     // module resolver (`resolve_ffmpeg`). `load_watch_store` has already
     // merged any legacy ext-sidecar preset/output into the folder fields.
-    let mut export_updates: Vec<(String, ScanFile, String)> = Vec::new();
+    let mut export_updates: Vec<(String, ScanFile, String, String)> = Vec::new();
     if !export_ready.is_empty() {
         let ffmpeg = resolve_ffmpeg(app);
-        for (folder, f) in &export_ready {
+        for (folder, f, fingerprint) in &export_ready {
             if let Some(e) = snapshot
                 .ledger
                 .get(&folder.id)
@@ -2311,7 +2411,7 @@ fn poll_watch_once(
                     error,
                 }],
             });
-            export_updates.push((folder.id.clone(), f.clone(), outcome));
+            export_updates.push((folder.id.clone(), f.clone(), outcome, fingerprint.clone()));
         }
     }
 
@@ -2326,11 +2426,32 @@ fn poll_watch_once(
                     && !watch_outcome_is_terminal(&e.outcome)
             })
     });
-    if !ready_updates.is_empty() || !export_updates.is_empty() || prune_needed {
+    if !ready_updates.is_empty()
+        || !export_updates.is_empty()
+        || !touch_refreshes.is_empty()
+        || prune_needed
+    {
         let _guard = lock_watch_store();
         let mut store = load_watch_store(&path);
         let at = now_ms();
-        for (folder_id, f) in &ready_updates {
+        // T436 touch refresh: absorb the new mtime into the existing entry
+        // (outcome preserved) so later polls take the exact-match fast path.
+        // Only updates an entry that still exists in the reloaded store.
+        for (folder_id, f, fingerprint) in &touch_refreshes {
+            if let Some(entry) = store
+                .ledger
+                .get_mut(folder_id)
+                .and_then(|m| m.get_mut(&f.path))
+            {
+                entry.size = f.size;
+                entry.mtime_ms = f.modified_ms;
+                entry.at = at;
+                if !fingerprint.is_empty() {
+                    entry.fingerprint = fingerprint.clone();
+                }
+            }
+        }
+        for (folder_id, f, fingerprint) in &ready_updates {
             store
                 .ledger
                 .entry(folder_id.clone())
@@ -2343,10 +2464,11 @@ fn poll_watch_once(
                         mtime_ms: f.modified_ms,
                         at,
                         outcome: "seen".to_string(),
+                        fingerprint: fingerprint.clone(),
                     },
                 );
         }
-        for (folder_id, f, outcome) in &export_updates {
+        for (folder_id, f, outcome, fingerprint) in &export_updates {
             store
                 .ledger
                 .entry(folder_id.clone())
@@ -2359,6 +2481,7 @@ fn poll_watch_once(
                         mtime_ms: f.modified_ms,
                         at,
                         outcome: outcome.clone(),
+                        fingerprint: fingerprint.clone(),
                     },
                 );
         }
@@ -2672,7 +2795,7 @@ pub struct PreviewResult {
 /// `plughost_live.rs`). Used for filmstrip JPEG data URLs.
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
@@ -2879,7 +3002,7 @@ fn filmstrip_targets(total: f64, segment_durations: &[f64], count: usize) -> Vec
 
 fn tile_grid(count: usize) -> (usize, usize) {
     let cols = ((count as f64).sqrt().ceil() as usize).max(1);
-    let rows = ((count + cols - 1) / cols).max(1);
+    let rows = count.div_ceil(cols).max(1);
     (cols, rows)
 }
 
@@ -3715,40 +3838,24 @@ fn next_tag(s: &str, from: usize) -> Option<XmlTag> {
         }
         let rest = s.get(i..)?;
         if let Some(after) = rest.strip_prefix("<!--") {
-            match after.find("-->") {
-                Some(e) => {
-                    i += 4 + e + 3;
-                    continue;
-                }
-                None => return None,
-            }
+            let e = after.find("-->")?;
+            i += 4 + e + 3;
+            continue;
         }
         if let Some(after) = rest.strip_prefix("<![CDATA[") {
-            match after.find("]]>") {
-                Some(e) => {
-                    i += 9 + e + 3;
-                    continue;
-                }
-                None => return None,
-            }
+            let e = after.find("]]>")?;
+            i += 9 + e + 3;
+            continue;
         }
-        if rest.starts_with("<?") {
-            match rest[2..].find("?>") {
-                Some(e) => {
-                    i += 2 + e + 2;
-                    continue;
-                }
-                None => return None,
-            }
+        if let Some(after) = rest.strip_prefix("<?") {
+            let e = after.find("?>")?;
+            i += 2 + e + 2;
+            continue;
         }
         if rest.starts_with("<!") {
-            match rest.find('>') {
-                Some(e) => {
-                    i += e + 1;
-                    continue;
-                }
-                None => return None,
-            }
+            let e = rest.find('>')?;
+            i += e + 1;
+            continue;
         }
         // Opening/closing tag: find '>' outside quotes.
         let mut j = i + 1;
@@ -4141,9 +4248,9 @@ fn scan_for_xmp_packet(bytes: &[u8]) -> Option<String> {
     }
     let (start, marker): (usize, &[u8]) = match find_bytes(bytes, b"<?xpacket begin") {
         Some(s) => (s, b"<?xpacket end"),
-        None => match find_bytes(bytes, b"<x:xmpmeta") {
-            Some(s) => (s, b"</x:xmpmeta>"),
-            None => return None,
+        None => {
+            let s = find_bytes(bytes, b"<x:xmpmeta")?;
+            (s, b"</x:xmpmeta>")
         },
     };
     let rel_end = find_bytes(&bytes[start..], marker)?;
@@ -5376,6 +5483,16 @@ fn watch_folders_retry_inner(
                 entries.remove(&old_path);
             }
             let name = watch_file_name(&live_path);
+            // T436: carry the stable content identity into the reset entry
+            // (fresh fingerprint, else the failed entry's when size matches).
+            let fingerprint = {
+                let fresh = watch_file_fingerprint(Path::new(&live_path));
+                if fresh.is_empty() && size == entry.size {
+                    entry.fingerprint.clone()
+                } else {
+                    fresh
+                }
+            };
             store
                 .ledger
                 .entry(folder_id.clone())
@@ -5388,6 +5505,7 @@ fn watch_folders_retry_inner(
                         mtime_ms: mtime,
                         at,
                         outcome: "seen".to_string(),
+                        fingerprint,
                     },
                 );
             let ext = extension_of_path(Path::new(&live_path));
@@ -5525,6 +5643,7 @@ mod watch_remaining_tests {
             mtime_ms: 2,
             at: 3,
             outcome: outcome.to_string(),
+            fingerprint: String::new(),
         }
     }
 
@@ -5811,6 +5930,61 @@ mod watch_remaining_tests {
             watch_export_output_dir(&folder, None),
             Path::new(&folder.path).join("rel-out")
         );
+    }
+
+    #[test]
+    fn ledger_content_matches_ignores_mtime_touch_but_not_edits() {
+        // T436: a settled file whose mtime moved (touch) but whose size and
+        // content are unchanged must match the ledger entry, so the poller
+        // refreshes the ledger instead of re-emitting/re-rendering. The
+        // helper takes no mtime at all, so a touch cannot change the verdict.
+        let mut entry = test_entry("seen");
+        entry.size = 10;
+        entry.fingerprint = "10-0123456789abcdef".to_string();
+        assert!(ledger_content_matches(&entry, 10, "10-0123456789abcdef"));
+        // Same-size content edit: fingerprint differs -> treated as changed.
+        assert!(!ledger_content_matches(&entry, 10, "10-fedcba9876543210"));
+        // Size change: not handled even if a fingerprint string matched.
+        assert!(!ledger_content_matches(&entry, 11, "10-0123456789abcdef"));
+        // Stored fingerprint but unreadable now (empty): fall through to emit.
+        assert!(!ledger_content_matches(&entry, 10, ""));
+        // Legacy entry without a fingerprint (pre-T436 store): same size is
+        // the stable identity available; a size change still differs.
+        let legacy = test_entry("baseline");
+        assert!(ledger_content_matches(&legacy, legacy.size, ""));
+        assert!(!ledger_content_matches(&legacy, legacy.size + 1, ""));
+    }
+
+    #[test]
+    fn watch_file_fingerprint_stable_for_same_content_changes_for_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t436-watch-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("clip.mp4");
+        fs::write(&file, b"hello watch folder").expect("write");
+        let first = watch_file_fingerprint(&file);
+        assert!(!first.is_empty());
+        // Touch simulation: rewrite identical bytes (fresh mtime) -> same fingerprint.
+        fs::write(&file, b"hello watch folder").expect("rewrite same bytes");
+        assert_eq!(watch_file_fingerprint(&file), first);
+        // Same-length edit -> different fingerprint.
+        fs::write(&file, b"hello watch foldeR").expect("rewrite edited bytes");
+        assert_ne!(watch_file_fingerprint(&file), first);
+        // Tail sample (>256 KiB): an edit in the last bytes is still caught.
+        let big = dir.join("big.mp4");
+        let mut bytes = vec![7u8; 300_000];
+        fs::write(&big, &bytes).expect("write big");
+        let big_first = watch_file_fingerprint(&big);
+        assert!(!big_first.is_empty());
+        bytes[299_999] = 9;
+        fs::write(&big, &bytes).expect("rewrite big tail");
+        assert_ne!(watch_file_fingerprint(&big), big_first);
+        // Missing file -> empty (callers fall back instead of failing the poll).
+        assert_eq!(watch_file_fingerprint(&dir.join("missing.mp4")), "");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

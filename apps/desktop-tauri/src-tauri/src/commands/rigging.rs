@@ -105,6 +105,9 @@
 //! client (redirects + chunked decoding, no TLS in this crate set), so
 //! `https://` model URLs return `MODEL_DOWNLOAD_FAILED` instead of being
 //! fetched. Pass a local path or `file://` URL for https-hosted models.
+//! The https check runs before the Blender probe so a stock install (no
+//! Blender) surfaces this permanent limitation instead of masking it
+//! behind `BACKEND_UNAVAILABLE` until Blender is installed.
 
 use std::env;
 use std::fs;
@@ -597,9 +600,10 @@ fn probe_impl(app: &tauri::AppHandle) -> RiggingProbe {
 
     unavailable_probe(
         format!(
-            "Blender not found. Checked {} candidate(s). Set OPENREEL_BLENDER_PATH or \
+            "Blender not found. Checked {} candidate(s): {}. Set OPENREEL_BLENDER_PATH or \
              bundle Blender under resources/rigging/blender/<platform>-<arch>.",
-            attempted.len()
+            attempted.len(),
+            attempted.join(", ")
         ),
         None,
         None,
@@ -743,9 +747,35 @@ struct ParsedUrl {
     path: String,
 }
 
+/// Case-insensitive `http://` / `https://` prefix test. URL schemes are
+/// case-insensitive (Electron's `fetch` and its `/^https?:\/\//i` test accept
+/// `HTTPS://...`), and `resolve_model_input` already routes any-case
+/// schemes here, so the download path must match them too instead of
+/// failing `HTTPS://` later with a cryptic "not an http URL".
+fn has_scheme_ci(url: &str, scheme: &str) -> bool {
+    url.get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+}
+
+/// Strip a case-insensitive scheme prefix (`http://`); `None` if absent.
+/// The matched prefix is ASCII, so byte-indexing at `scheme.len()` is on a
+/// char boundary.
+fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    if has_scheme_ci(url, scheme) {
+        Some(&url[scheme.len()..])
+    } else {
+        None
+    }
+}
+
+fn https_download_unsupported() -> String {
+    "Could not download model (https URLs are not supported by the Tauri \
+     rigging backend yet; download the model or pass a file path)"
+        .to_string()
+}
+
 fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
-    let rest = url
-        .strip_prefix("http://")
+    let rest = strip_scheme_ci(url, "http://")
         .ok_or_else(|| "not an http URL".to_string())?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -823,10 +853,10 @@ fn dechunk(body: &[u8]) -> Vec<u8> {
 
 fn resolve_redirect(base: &str, location: &str) -> String {
     let location = location.trim();
-    if location.starts_with("http://") || location.starts_with("https://") {
+    if has_scheme_ci(location, "http://") || has_scheme_ci(location, "https://") {
         return location.to_string();
     }
-    let scheme = if base.starts_with("https://") {
+    let scheme = if has_scheme_ci(base, "https://") {
         "https"
     } else {
         "http"
@@ -912,12 +942,8 @@ fn http_get_once(url: &str) -> Result<(u16, String, Vec<(String, String)>, Vec<u
 fn download_model(url: &str) -> Result<Vec<u8>, String> {
     let mut current = url.to_string();
     for _ in 0..=5 {
-        if current.starts_with("https://") {
-            return Err(
-                "Could not download model (https URLs are not supported by the Tauri \
-                 rigging backend yet; download the model or pass a file path)"
-                    .to_string(),
-            );
+        if has_scheme_ci(&current, "https://") {
+            return Err(https_download_unsupported());
         }
         let (code, reason, headers, body) = http_get_once(&current)?;
         if [301, 302, 303, 307, 308].contains(&code) {
@@ -1302,6 +1328,23 @@ fn result_from_report(report: &Value, args: &RigArgs, output_path: &str) -> RigH
 // ---------------------------------------------------------------------------
 
 fn rig_job_blocking(app: tauri::AppHandle, args: RigArgs) -> RigHumanoidModelResult {
+    // Pre-flight: an https model can never succeed in this build (std-only
+    // HTTP client, no TLS), whatever Blender is installed. Fail with that
+    // permanent limitation first instead of letting a stock install's
+    // BACKEND_UNAVAILABLE mask it until after Blender is installed and
+    // the job retried (Electron probes first, but its fetch makes https
+    // work whenever Blender exists, so the order is unobservable there).
+    // http(s) URLs that redirect to https still fail at download time.
+    if has_scheme_ci(&args.model_url, "https://") {
+        return rig_failure(
+            &args.model_url,
+            None,
+            None,
+            "MODEL_DOWNLOAD_FAILED",
+            https_download_unsupported(),
+        );
+    }
+
     // 1. Backend probe; unavailable is a structured return, never an Err.
     let backend = probe_impl(&app);
     let blender_path = match (&backend.available, &backend.path) {

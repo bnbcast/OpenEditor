@@ -223,6 +223,47 @@ describe("tool registry", () => {
     });
   });
 
+  it("reports a failed rig job as a tool failure, not a successful call", async () => {
+    const tool = getTool("rig_humanoid_model");
+    expect(tool).toBeTruthy();
+
+    // Stock Tauri install: no Blender anywhere. The host returns a
+    // structured ok:false (BACKEND_UNAVAILABLE); the tool result must stay
+    // an explicit failure so agent/MCP layers mark it isError.
+    const result = await tool!.handler(
+      { modelUrl: "https://example.com/models/astronaut.glb" },
+      {
+        rigHumanoidModel: async (request: HumanoidRigRequest) => ({
+          ok: false,
+          provider: "blender",
+          inputUrl: request.modelUrl,
+          createdArmature: false,
+          preservedExistingArmature: false,
+          skinnedMeshCount: 0,
+          meshCount: 0,
+          boneCount: 0,
+          warnings: [
+            {
+              code: "BACKEND_UNAVAILABLE",
+              severity: "error",
+              message: "Blender not found. Set OPENREEL_BLENDER_PATH.",
+            },
+          ],
+          error: "Blender not found. Set OPENREEL_BLENDER_PATH.",
+        }),
+      } as unknown as EditingHost,
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.summary).toContain("Humanoid rigging failed");
+    expect(result.summary).toContain("Blender not found");
+    expect(result.error?.code).toBe("BACKEND_UNAVAILABLE");
+    expect(result.data).toMatchObject({
+      ok: false,
+      suggestedNextTools: ["probe_rigging_backend", "inspect_3d_model"],
+    });
+  });
+
   it("creates product cinematic scenes through the motion composition action path", async () => {
     const tool = getTool("create_product_cinematic_scene");
     expect(tool).toBeTruthy();

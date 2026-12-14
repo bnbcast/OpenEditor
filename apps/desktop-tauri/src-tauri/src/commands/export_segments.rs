@@ -572,12 +572,10 @@ fn resolve_session_id(
     session_id: Option<String>,
     job_id: Option<String>,
 ) -> Result<String, String> {
-    for candidate in [session_id, job_id] {
-        if let Some(id) = candidate {
-            let trimmed = id.trim().to_string();
-            if !trimmed.is_empty() {
-                return Ok(trimmed);
-            }
+    for id in [session_id, job_id].into_iter().flatten() {
+        let trimmed = id.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
         }
     }
     Err(format!("{command}: sessionId is required"))
@@ -1281,7 +1279,7 @@ pub async fn export_segments_start(
         .or_else(|| json_string(&settings_value, "outputPath"));
     let prores = json_string(&start_value, "codec")
         .or_else(|| json_string(&settings_value, "codec"))
-        .map(|codec| codec.to_ascii_lowercase() == "prores")
+        .map(|codec| codec.eq_ignore_ascii_case("prores"))
         .unwrap_or(false);
 
     let session_id = uuid::Uuid::new_v4().to_string();

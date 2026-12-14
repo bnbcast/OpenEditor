@@ -70,14 +70,20 @@
 //!   catches resolver errors and falls back to Three.js
 //!   (`packages/core/src/motion/motion-renderer.ts:1252`), exactly the
 //!   null-bitmap fallback (`native-aurora-bridge.ts:68`) one level down.
-//! - Sequence export has no such catch around `startSequenceSession`
-//!   (`apps/web/src/motion/export-motion-frame.ts:571`): the integrator /
-//!   bridge should consult `aurora_probe` BEFORE exposing
-//!   `window.openreel.aurora` or selecting the native-Aurora export
-//!   candidate (`getDesktopAuroraSequenceBridge`), so an unavailable
-//!   renderer never enters that path and the generic in-process export
-//!   engine is used instead. The probe command exists for that gate; no
-//!   current bridge caller invokes it yet (`tauri-bridge.ts:361`).
+//! - Sequence export consults `aurora_probe` BEFORE selecting the
+//!   native-Aurora export candidate (`isNativeAuroraAvailable` in
+//!   `apps/web/src/motion/export-motion-frame.ts`, gating
+//!   `resolveNativeAuroraExportCandidate`), so an unavailable renderer
+//!   never enters that path and the generic in-process export engine is
+//!   used instead. The `startSequenceSession` call itself sits inside
+//!   that function's try/catch (backend abort + rethrow on failure), and
+//!   the Tauri bridge (`tauri-bridge.ts`) normalizes this command's
+//!   structured rejection to an `Error` carrying `message`/`code`/
+//!   `reason`, matching Electron's `Error(string)` shape so queue
+//!   callers surface the unavailable reason instead of a generic
+//!   failure. It is deliberately not a resolve-decline: the caller
+//!   requires `{ sessionId }` and would hang awaiting sequence events
+//!   from a session that never started.
 //!
 //! # Error shape vs Electron `client.ts`
 //!

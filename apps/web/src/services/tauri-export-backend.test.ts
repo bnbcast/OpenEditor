@@ -6,6 +6,8 @@ import {
   type TauriFfmpegArgsContext,
 } from "./tauri-export-backend";
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
 // Minimal bridge mock, following the sibling backend tests
 // (`native-smart-render.test.ts`): `window.openreel.fs` for the mixdown WAV
 // staging writes, `window.openreel.export` pipe methods for the ffmpeg
@@ -65,7 +67,15 @@ function installBridge(
     core: { invoke: vi.fn(async () => undefined) },
     event: { listen: vi.fn(async () => () => undefined) },
   };
-  return { order, contexts, buildArgs, tempFilePath, closeWrite, startPipe, writeFrame };
+  return {
+    order,
+    contexts,
+    buildArgs,
+    tempFilePath: tempFilePath as any,
+    closeWrite: closeWrite as any,
+    startPipe: startPipe as any,
+    writeFrame: writeFrame as any,
+  };
 }
 
 const settings = (
@@ -151,7 +161,7 @@ describe("TauriFFmpegBackend deferred spawn", () => {
     const bridge = installBridge({
       tempFilePath: vi.fn(async () => {
         throw new Error("disk full");
-      }),
+      }) as any,
     });
     const backend = new TauriFFmpegBackend(() => "/tmp/out.mp4", bridge.buildArgs);
 
@@ -164,7 +174,7 @@ describe("TauriFFmpegBackend deferred spawn", () => {
 
   it("throws at start when fs.tempFilePath returns no WAV path", async () => {
     const bridge = installBridge({
-      tempFilePath: vi.fn(async () => undefined),
+      tempFilePath: vi.fn(async () => undefined) as any,
     });
     const backend = new TauriFFmpegBackend(() => "/tmp/out.mp4", bridge.buildArgs);
 

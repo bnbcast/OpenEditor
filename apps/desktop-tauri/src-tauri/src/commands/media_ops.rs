@@ -952,7 +952,7 @@ fn download_ext(url: &reqwest::Url, content_type: &str) -> String {
         if let Some((_, ext)) = segment.rsplit_once('.') {
             let ext = sanitise_ext(ext);
             let raw_len = ext.len();
-            if raw_len >= 1 && raw_len <= 5 && ext != "bin" {
+            if (1..=5).contains(&raw_len) && ext != "bin" {
                 return ext;
             }
         }

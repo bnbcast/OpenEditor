@@ -21,8 +21,8 @@
 //! - `ollama_probe`            -> `{ reachable, available, models: [{ name, sizeBytes? }], error? }`
 //!   (preload `ollama.probe()`; `reachable` is the Electron field name,
 //!   `available` is emitted as an alias with the same value)
-//! - `microphone_permission_status`  -> `String`              (preload `microphone.status()`)
-//! - `microphone_permission_request` -> `String`              (preload `microphone.request()`; stub, see fn docs)
+//! - `microphone_permission_status`  -> `String`              (preload `microphone.status()`; real WinRT query on Windows, stub elsewhere)
+//! - `microphone_permission_request` -> `String`              (preload `microphone.request()`; Windows re-queries like Electron, macOS stub dialog)
 //! - `microphone_open_settings`      -> `()`                  (preload `microphone.openSettings()`)
 //!
 //! Shared on-disk state lives in Tauri's `app_data_dir()` (the Electron
@@ -728,10 +728,7 @@ impl OllamaProbeResult {
 fn dechunk(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let mut rest = body;
-    loop {
-        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") {
         let size_str = String::from_utf8_lossy(&rest[..nl]);
         let size_hex = size_str.split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(size_hex, 16) else {
@@ -851,32 +848,62 @@ pub async fn ollama_probe() -> OllamaProbeResult {
 }
 
 // ---------------------------------------------------------------------------
-// Microphone permission — STUB on Windows (no std API)
+// Microphone permission — real WinRT query on Windows; stub elsewhere
 // ---------------------------------------------------------------------------
 //
 // Electron used `systemPreferences.getMediaAccessStatus("microphone")` /
 // `askForMediaAccess`, mapping the OS "unknown" state to "not-determined"
-// (preload type: `"not-determined" | "granted" | "denied" | "restricted"` —
-// note `"unknown"` is NOT in that union; the frontend shim may want to map it).
-// Rust std has no equivalent query or prompt for Windows/macOS privacy
-// consent, so:
-// - status: Windows => "unknown" (honest: not queryable from std); macOS =>
-//   "not-determined"; other platforms => "granted" (mirrors Electron's
-//   non-darwin/non-win32 behaviour). TODO: query the real state via a platform
-//   crate (e.g. WinRT `DeviceAccessInformation`, or the
-//   `CapabilityAccessManager\ConsentStore\microphone` registry value on Windows).
-// - request: shows an informational dialog (via `tauri-plugin-dialog`, already
-//   registered in `lib.rs`) explaining where to grant access, then re-reports
-//   the status above. The dialog grants nothing by itself. TODO: trigger the
-//   real OS prompt. `microphone.openSettings` is ported below as
-//   `microphone_open_settings`.
+// (preload type: `"not-determined" | "granted" | "denied" | "restricted"`).
+// On Windows, Electron's getMediaAccessStatus is implemented with WinRT
+// `DeviceAccessInformation.CreateFromDeviceClass(AudioCapture).CurrentStatus`
+// (the global microphone-privacy consent for win32 apps), so Tauri queries
+// the same API via the `windows` crate (see Cargo.toml). Windows therefore
+// returns the real consent state; Rust std alone never could. macOS still
+// returns the stub "not-determined" (no AVFoundation binding here); other
+// platforms => "granted" (mirrors Electron's non-darwin/non-win32 behaviour).
+// - status: Windows => live WinRT mapping below; macOS => "not-determined";
+//   other platforms => "granted".
+// - request: Windows => re-query and return (Electron's win32 path triggers
+//   no OS prompt either — `askForMediaAccess` is macOS-only). macOS/Linux =>
+//   informational dialog (via `tauri-plugin-dialog`, already registered in
+//   `lib.rs`) explaining where to grant access, then re-report the status
+//   above; the dialog grants nothing by itself.
+//   `microphone.openSettings` is ported below as `microphone_open_settings`.
+
+/// Windows microphone consent via WinRT `DeviceAccessInformation`, mirroring
+/// Electron's `GetMediaAccessStatus("microphone")` mapping
+/// (`DeviceAccessStatus` -> preload contract). Like Electron, a failed WinRT
+/// activation/query falls back to "granted" so recording is never blocked on
+/// a bridge hiccup — `getUserMedia` remains the authority. The `windows`
+/// crate's factory cache auto-initializes an MTA when COM is uninitialized,
+/// so no apartment setup is needed on the command thread.
+#[cfg(windows)]
+fn windows_microphone_status_value() -> &'static str {
+    use windows::Devices::Enumeration::{DeviceAccessInformation, DeviceAccessStatus, DeviceClass};
+    let status = DeviceAccessInformation::CreateFromDeviceClass(DeviceClass::AudioCapture)
+        .and_then(|info| info.CurrentStatus());
+    match status {
+        Ok(status) if status == DeviceAccessStatus::Allowed => "granted",
+        Ok(status) if status == DeviceAccessStatus::DeniedByUser => "denied",
+        Ok(status) if status == DeviceAccessStatus::DeniedBySystem => "restricted",
+        // Unspecified (and any future value) is not in the preload union's
+        // "determined" states; Electron main maps it to "not-determined".
+        Ok(_) => "not-determined",
+        Err(_) => "granted",
+    }
+}
 
 fn microphone_status_value() -> &'static str {
-    if cfg!(windows) {
-        "unknown"
-    } else if cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    {
+        windows_microphone_status_value()
+    }
+    #[cfg(all(not(windows), target_os = "macos"))]
+    {
         "not-determined"
-    } else {
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
         "granted"
     }
 }
@@ -887,11 +914,17 @@ pub fn microphone_permission_status() -> &'static str {
     microphone_status_value()
 }
 
-/// Request microphone access. STUB: no OS prompt is triggered (std has no API);
-/// an informational dialog points at the system privacy settings, and the
-/// current status is returned. Mirrors preload `microphone.request()`.
+/// Request microphone access. Windows: no OS prompt exists to trigger
+/// (Electron's `askForMediaAccess` is macOS-only too), so this simply
+/// re-queries the WinRT consent status. Other platforms: STUB — no OS prompt
+/// (std has no API); an informational dialog points at the system privacy
+/// settings, and the current status is returned. Mirrors preload
+/// `microphone.request()`.
 #[tauri::command]
 pub async fn microphone_permission_request(app: tauri::AppHandle) -> &'static str {
+    if cfg!(windows) {
+        return microphone_status_value();
+    }
     let message = if cfg!(windows) {
         "OpenEditor needs microphone access for voice-over recording. \
          Please allow it in Windows Settings > Privacy & security > Microphone, \

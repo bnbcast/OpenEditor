@@ -11374,26 +11374,34 @@ const HEAD_TOOLS: RegisteredTool[] = [
       const resolved = resolveModelInspectionSource(args, host);
       if (typeof resolved === "string") return fail(resolved, "INVALID_PARAMS");
       if (typeof host.rigHumanoidModel !== "function") {
-        return ok("Humanoid rigging unavailable in this host", {
+        return {
           ok: false,
-          provider: "blender",
-          inputUrl: resolved.modelUrl,
-          createdArmature: false,
-          preservedExistingArmature: false,
-          skinnedMeshCount: 0,
-          meshCount: 0,
-          boneCount: 0,
-          warnings: [
-            {
-              code: "HOST_UNAVAILABLE",
-              severity: "error",
-              message:
-                "Humanoid rigging requires the desktop host with the Blender backend.",
-            },
-          ],
-          suggestedNextTools: ["probe_rigging_backend"],
-          ...resolved,
-        });
+          summary: "Humanoid rigging unavailable in this host",
+          data: {
+            ok: false,
+            provider: "blender",
+            inputUrl: resolved.modelUrl,
+            createdArmature: false,
+            preservedExistingArmature: false,
+            skinnedMeshCount: 0,
+            meshCount: 0,
+            boneCount: 0,
+            warnings: [
+              {
+                code: "HOST_UNAVAILABLE",
+                severity: "error",
+                message:
+                  "Humanoid rigging requires the desktop host with the Blender backend.",
+              },
+            ],
+            suggestedNextTools: ["probe_rigging_backend"],
+            ...resolved,
+          },
+          error: {
+            code: "HOST_UNAVAILABLE",
+            message: "Humanoid rigging requires the desktop host with the Blender backend.",
+          },
+        };
       }
       const result = await host.rigHumanoidModel({
         modelUrl: resolved.modelUrl,
@@ -11403,17 +11411,34 @@ const HEAD_TOOLS: RegisteredTool[] = [
         overwriteExisting:
           typeof args.overwriteExisting === "boolean" ? args.overwriteExisting : undefined,
       });
+      const data = {
+        ...resolved,
+        ...result,
+        suggestedNextTools: result.ok
+          ? ["inspect_3d_model", "set_model_animation", "retarget_animation_clip", "export_rigged_model"]
+          : ["probe_rigging_backend", "inspect_3d_model"],
+      };
+      if (!result.ok) {
+        // Explicit failure, not ok(): hosts report backend-missing (stock
+        // install, no bundled Blender), https-download, and job problems as
+        // structured ok:false results instead of throwing. Wrapping those in
+        // ok() marks the tool call successful (isError:false downstream)
+        // and hides e.g. BACKEND_UNAVAILABLE / MODEL_DOWNLOAD_FAILED.
+        const failure =
+          result.warnings.find((warning) => warning.severity === "error") ??
+          result.warnings[0];
+        const message =
+          result.error ?? failure?.message ?? "Humanoid rigging failed";
+        return {
+          ok: false,
+          summary: `Humanoid rigging failed: ${message}`,
+          data,
+          error: { code: failure?.code ?? "RIG_FAILED", message },
+        };
+      }
       return ok(
-        result.ok
-          ? `Rigged humanoid model: ${result.boneCount} bone(s), ${result.skinnedMeshCount} skinned mesh(es)`
-          : `Humanoid rigging failed${result.error ? `: ${result.error}` : ""}`,
-        {
-          ...resolved,
-          ...result,
-          suggestedNextTools: result.ok
-            ? ["inspect_3d_model", "set_model_animation", "retarget_animation_clip", "export_rigged_model"]
-            : ["probe_rigging_backend", "inspect_3d_model"],
-        },
+        `Rigged humanoid model: ${result.boneCount} bone(s), ${result.skinnedMeshCount} skinned mesh(es)`,
+        data,
       );
     },
   },

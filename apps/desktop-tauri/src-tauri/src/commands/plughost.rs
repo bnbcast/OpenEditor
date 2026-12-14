@@ -57,12 +57,17 @@
 //! `unblock: (id) => invokeOrUnavailable("plughost_unblock", { id })` and
 //! `cancel: (jobId) => invokeOrUnavailable("plughost_cancel", { jobId })`,
 //! matching Electron preload (`{ id }` / `{ jobId }`). Flipping them to
-//! plain `inv(...)` is therefore optional cleanup, not a rename. One
-//! pre-existing mismatch the integrator still owns: the bridge's
-//! `render: (args) => inv("plughost_render", args)` forwards Electron's
-//! flat `{ jobId, pluginId, ... }` whereas Rust expects the nested
-//! `{ request: { ..., jobId? }, jobId? }` — nest `args` under `request`
-//! (keeping `jobId` reachable via either slot) when wiring cancel.
+//! plain `inv(...)` is therefore optional cleanup, not a rename. The
+//! render mismatch is fixed in the bridge (T472): `plughost.render` now
+//! nests Electron's flat `{ jobId, pluginId, ... }` under `request`
+//! (keeping `jobId` reachable via either slot), converts Float32Array
+//! channels to `number[][]` for `Vec<Vec<f32>>`, and maps this file's
+//! `{ available, ok, kind?, channels, ... }` onto Electron's
+//! `RenderOutcome` — `available && ok` becomes
+//! `{ ok: true, result: { channels, latencySamples } }`, anything else
+//! becomes `{ ok: false, kind, message }` with NO result, so the dry
+//! channels echoed on failure below can never be mistaken for a
+//! successful render by `native-plugin-backend.ts`.
 //!
 //! # Wire protocol (correction to the task's "NDJSON" shorthand)
 //!
@@ -81,9 +86,13 @@
 //! * Crash isolation: every request has a timeout; on timeout/error the
 //!   helper child is killed and reaped. Nothing here loads plugin code in
 //!   the host process, and no code path panics on a missing/broken helper.
-//! * Missing helper binary => structured bypass, never a Tauri `Err`:
-//!   `{ available: false, error: "unavailable", ... }` (render also echoes
-//!   the input channels dry, mirroring the rack's bypass behaviour).
+//! * Missing helper binary => structured bypass, never a Tauri `Err` and
+//!   never a success: `{ available: false, ok: false, kind: "unavailable",
+//!   error: "unavailable", message, ... }`. Render echoes the input
+//!   channels dry ONLY inside that failure shape (direct invoke
+//!   consumers must check `available`/`ok`/`kind` first); the sole
+//!   `ok: true` dry echo is zero-frame input, after the helper /
+//!   sample-rate / channel-count / plugin-id validations above it.
 //! * Plugin/helper failures surface as `error: "crash" | "timeout" |
 //!   "protocol" | "spawn" | "closed" | "plugin"` with a human `message`
 //!   (Electron's `HelperFailureKind`); only `"unavailable"` means "bypass".
@@ -1347,7 +1356,7 @@ fn run_block_loop(
             ));
         }
         let mut samples: Vec<f32> = Vec::with_capacity(channel_count * count);
-        for chunk in reply_binary.chunks_exact(4) {
+        for chunk in reply_binary.as_chunks::<4>().0 {
             let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if !sample.is_finite() {
                 return Err(HelperFailure::new(
@@ -1375,14 +1384,12 @@ fn run_block_loop(
         .iter()
         .map(|channel| channel.iter().skip(latency).take(input_frames).copied().collect())
         .collect();
-    if mono_to_stereo {
-        if aligned.len() == 2 {
-            let right = aligned.remove(1);
-            if let Some(left) = aligned.first_mut() {
-                for (i, value) in left.iter_mut().enumerate() {
-                    if let Some(other) = right.get(i) {
-                        *value = (*value + other) * 0.5;
-                    }
+    if mono_to_stereo && aligned.len() == 2 {
+        let right = aligned.remove(1);
+        if let Some(left) = aligned.first_mut() {
+            for (i, value) in left.iter_mut().enumerate() {
+                if let Some(other) = right.get(i) {
+                    *value = (*value + other) * 0.5;
                 }
             }
         }
@@ -1478,19 +1485,6 @@ fn render_impl(
     if request.sample_rate == 0 {
         return render_failure("failed", "sampleRate must be greater than 0".to_string(), dry_channels);
     }
-    let input_frames = dry_channels.first().map(Vec::len).unwrap_or(0);
-    if dry_channels.is_empty() || input_frames == 0 {
-        // Electron returns the (empty) input unchanged without opening a plugin.
-        return PlughostRenderResult {
-            available: true,
-            ok: true,
-            kind: None,
-            error: None,
-            message: None,
-            channels: dry_channels,
-            latency_samples: 0,
-        };
-    }
     if dry_channels.len() > 16 {
         return render_failure(
             "failed",
@@ -1509,6 +1503,28 @@ fn render_impl(
     } else {
         return render_failure("plugin", "render needs a pluginId or a pluginPath".to_string(), dry_channels);
     };
+
+    // Empty input is the ONLY success that echoes the input unprocessed,
+    // and it sits after every validation Electron's host-service makes
+    // before `renderThroughHelper`'s identical empty shortcut (known
+    // plugin, helper spawn available, IPC channel-count/rate checks) --
+    // so a missing helper, bad sample rate, >16 channels or a missing
+    // plugin id/path can never settle as success-with-dry audio. There
+    // are no frames to process here; this is not a dry-run mode (no such
+    // flag exists on this command or its bridge callers).
+    let input_frames = dry_channels.first().map(Vec::len).unwrap_or(0);
+    if dry_channels.is_empty() || input_frames == 0 {
+        // Electron returns the (empty) input unchanged without opening a plugin.
+        return PlughostRenderResult {
+            available: true,
+            ok: true,
+            kind: None,
+            error: None,
+            message: None,
+            channels: dry_channels,
+            latency_samples: 0,
+        };
+    }
 
     // Cap concurrent helper renders at MAX_CONCURRENT_RENDERS (Electron
     // host-service `slot()`): wait for a permit before spawning the helper,
@@ -2327,5 +2343,45 @@ mod tests {
         found.store(true, Ordering::SeqCst);
         assert!(flag.load(Ordering::SeqCst));
         drop(active);
+    }
+
+    #[test]
+    fn unavailable_and_other_failures_are_never_success_with_dry_channels() {
+        // T472/T436: a missing helper (or any other failure) echoes the dry
+        // input ONLY inside a structured failure -- `available`/`ok` are
+        // false and `kind`/`error` name the outcome, so no consumer that
+        // checks the flags can mistake the echo for a processed render.
+        // (The Tauri bridge additionally strips the echo entirely.)
+        let dry = vec![vec![0.25, -0.5]];
+
+        let unavailable = render_failure(
+            "unavailable",
+            "no plugin helper is available in this build".to_string(),
+            dry.clone(),
+        );
+        assert!(!unavailable.available);
+        assert!(!unavailable.ok);
+        assert_eq!(unavailable.kind.as_deref(), Some("unavailable"));
+        assert_eq!(unavailable.error.as_deref(), Some("unavailable"));
+        assert_eq!(
+            unavailable.message.as_deref(),
+            Some("no plugin helper is available in this build")
+        );
+        assert_eq!(unavailable.channels, dry);
+        assert_eq!(unavailable.latency_samples, 0);
+
+        // Helper/plugin failures keep their precise `error` kind and map
+        // to Electron's loud "failed" outcome kind.
+        let crashed = render_failure("crash", "the plugin helper exited".to_string(), dry.clone());
+        assert!(!crashed.available);
+        assert!(!crashed.ok);
+        assert_eq!(crashed.kind.as_deref(), Some("failed"));
+        assert_eq!(crashed.error.as_deref(), Some("crash"));
+        assert_eq!(crashed.channels, dry);
+
+        assert_eq!(render_outcome_kind("unavailable"), "unavailable");
+        assert_eq!(render_outcome_kind("cancelled"), "cancelled");
+        assert_eq!(render_outcome_kind("failed"), "failed");
+        assert_eq!(render_outcome_kind("timeout"), "failed");
     }
 }

@@ -201,11 +201,13 @@ function startMeter(stream: MediaStream): void {
 async function ensureDesktopMicrophone(): Promise<void> {
   const microphone = typeof window !== "undefined" ? window.openreel?.microphone : undefined;
   if (!microphone) return;
-  // Tauri shim (`__tauri`): Rust `microphone_permission_request` is a stub dialog
-  // that grants nothing and returns the same status, so asking on every attempt
-  // just loops the dialog (Windows/macOS status is always "not-determined").
-  // Skip it and let getUserMedia below be the authority; a real denied/restricted
-  // status, if Rust ever reports one, is still honored.
+  // Tauri shim (`__tauri`): Rust `microphone_permission_request` triggers no
+  // OS prompt (on Windows it just re-queries the WinRT consent status; the
+  // Electron prompt is macOS-only), so asking on every attempt grants nothing.
+  // Skip it and let getUserMedia below be the authority; a real
+  // denied/restricted status from Rust status() (live WinRT query on Windows)
+  // is still honored below — only the macOS stub still always reports
+  // "not-determined".
   const isTauri = (window.openreel as { __tauri?: unknown } | undefined)?.__tauri === true;
   try {
     let status = await microphone.status();

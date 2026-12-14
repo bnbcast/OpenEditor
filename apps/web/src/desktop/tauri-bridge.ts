@@ -593,12 +593,14 @@ export function installTauriBridge(): boolean {
       probe: () => inv("ollama_probe"),
     },
     microphone: {
-      // Rust `microphone_permission_status` reports "unknown" on Windows
-      // (no std privacy API; see desktop-tauri commands/services.rs). The
-      // renderer contract (global.d.ts) is "not-determined" | "granted" |
-      // "denied" | "restricted" — "unknown" is not in it — so map it here,
-      // mirroring Electron main's readMicrophoneAccess(). The Rust request
-      // command returns the same status value, so it gets the same mapping.
+      // Rust `microphone_permission_status` queries the real Windows
+      // microphone consent via WinRT `DeviceAccessInformation` (the same API
+      // Electron's getMediaAccessStatus uses on win32; see desktop-tauri
+      // commands/services.rs) and already returns contract values. The
+      // "unknown" -> "not-determined" mapping below is kept defensively for
+      // any Rust build that still reports Electron's unknown state, mirroring
+      // Electron main's readMicrophoneAccess(). The Rust request command
+      // returns the same status value, so it gets the same mapping.
       status: async () => {
         const status = await inv("microphone_permission_status");
         return status === "unknown" ? "not-determined" : status;
@@ -1053,7 +1055,44 @@ export function installTauriBridge(): boolean {
       startPreviewSession: (args: any) => inv("aurora_start_preview_session", args),
       cancelPreviewSession: (sessionId: string) => inv("aurora_cancel_preview_session", { sessionId }),
       onPreviewEvent: (cb: any) => sub("openreel:aurora:previewEvent", cb),
-      startSequenceSession: (args: any) => inv("aurora_start_sequence_session", args),
+      // Rust aurora_start_sequence_session always Errs the structured
+      // AuroraUnavailable object ({ available: false, code:
+      // "aurora_unavailable", reason, message }) -- invoke rejects with that
+      // plain object, not an Error. Electron's client rejects
+      // Error(message) for the same failure (see commands/aurora.rs), and
+      // the sequence export callers assume that shape
+      // (export-motion-frame.ts rethrows into render-queue-runner.ts, which
+      // reads `error instanceof Error ? error.message : "Render job
+      // failed."`). Normalize here, invokeOrUnavailable-style, so the
+      // unavailable reason stays user-visible instead of collapsing to the
+      // generic failure. NOT a resolve-decline like probe/prepareAudioCopy:
+      // this caller requires `{ sessionId }` and would hang awaiting
+      // sequence events from a session that never started. Other errors
+      // propagate unchanged.
+      startSequenceSession: async (args: any) => {
+        try {
+          return await inv("aurora_start_sequence_session", args);
+        } catch (error) {
+          const raw: any = error as any;
+          if (
+            raw !== null &&
+            typeof raw === "object" &&
+            raw.code === "aurora_unavailable" &&
+            typeof raw.message === "string"
+          ) {
+            const unavailable = new Error(raw.message) as Error & {
+              code?: string;
+              reason?: string;
+              available?: boolean;
+            };
+            unavailable.code = raw.code;
+            if (typeof raw.reason === "string") unavailable.reason = raw.reason;
+            unavailable.available = false;
+            throw unavailable;
+          }
+          throw error;
+        }
+      },
       cancelSequenceSession: (sessionId: string) => inv("aurora_cancel_sequence_session", { sessionId }),
       onSequenceEvent: (cb: any) => sub("openreel:aurora:sequenceEvent", cb),
     },
@@ -1198,7 +1237,56 @@ export function installTauriBridge(): boolean {
       // between blocks. Both still route through invokeOrUnavailable
       // below, which is transparent on success.
       unblock: (id: string) => invokeOrUnavailable("plughost_unblock", { id }),
-      render: (args: any) => inv("plughost_render", args),
+      // Rust plughost_render { request: { pluginId, pluginPath?, state?,
+      // values, automation, channels: number[][], sampleRate, jobId? },
+      // jobId? } -> { available, ok, kind?, error?, message?, channels,
+      // latencySamples }. The renderer contract (global.d.ts; Electron
+      // RenderOutcome) is { ok: true, result: { channels, latencySamples } }
+      // | { ok: false, kind: "unavailable" | "failed" | "cancelled",
+      // message } with NO result on failure. Nest + convert channels here
+      // (Float32Array does not survive Tauri's JSON invoke as Vec<f32>),
+      // and map the Rust shape like describe/openUi below: a failure --
+      // including "unavailable" (no helper binary in this build) -- must
+      // never surface as a success result carrying the dry input Rust
+      // echoes in `channels`. Stripping that echo here means
+      // native-plugin-backend.ts throws NativePluginUnavailableError /
+      // NativePluginRenderError / NativePluginCancelledError (Electron
+      // bypass-and-report resp. fail-loudly semantics) instead of ever
+      // returning unprocessed audio as a render. An invoke rejection
+      // (command missing, bad args) propagates raw -- a loud failure,
+      // never a quiet dry bypass.
+      render: async (args: any) => {
+        const res: any = await inv("plughost_render", {
+          request: {
+            pluginId: args?.pluginId ?? "",
+            ...(typeof args?.pluginPath === "string" && args.pluginPath ? { pluginPath: args.pluginPath } : {}),
+            ...(args?.state ? { state: args.state } : {}),
+            values: args?.values ?? {},
+            automation: args?.automation ?? {},
+            channels: (Array.isArray(args?.channels) ? args.channels : []).map((channel: any) =>
+              Array.from(channel ?? []),
+            ),
+            sampleRate: args?.sampleRate ?? 0,
+            ...(args?.jobId ? { jobId: args.jobId } : {}),
+          },
+          jobId: args?.jobId,
+        });
+        if (res && typeof res === "object" && "available" in res) {
+          if (res.available && res.ok && Array.isArray(res.channels)) {
+            return {
+              ok: true,
+              result: {
+                channels: res.channels.map((channel: any) => Float32Array.from(channel ?? [])),
+                latencySamples: res.latencySamples ?? 0,
+              },
+            };
+          }
+          const kind =
+            res.kind === "unavailable" || res.kind === "cancelled" || res.kind === "failed" ? res.kind : "failed";
+          return { ok: false, kind, message: res.message ?? res.error ?? "the plugin failed" };
+        }
+        return res;
+      },
       cancel: (jobId: string) => invokeOrUnavailable("plughost_cancel", { jobId }),
       // Rust plughost_describe { pluginPath, pluginId?, pluginState? } ->
       // { available, message?, latencySamples, tailSeconds, parameters,
@@ -1752,17 +1840,25 @@ export function installTauriBridge(): boolean {
       // messages (hello/edit/closed) target "main", and Rust validates the
       // envelope, direction, and injected sender label before emitting to
       // that window only. linked-comp-bridge.ts keeps BroadcastChannel
-      // primary and only reaches this post when it is unavailable/throws;
-      // the invoke keeps its fire-and-forget shape and is swallowed below.
+      // primary and only reaches this post when it is unavailable/throws.
       // Registered in lib.rs's generate_handler! (all `windows_aux`
       // commands incl. `linked_comp_post`); invokeOrUnavailable is
-      // transparent on success, and only a rejection is swallowed below.
+      // transparent on success.
       open: (compositionId: string) => inv("linkedcomp_open", { compId: compositionId }),
       post: (message: any) => {
         const compositionId = typeof message?.compositionId === "string" ? message.compositionId : "";
         const targetLabel =
           message?.type === "state" || message?.type === "gone" ? `linkedcomp-${compositionId}` : "main";
-        void invokeOrUnavailable("linked_comp_post", { targetLabel, message }).catch(() => undefined);
+        // Fire-and-forget by contract (post(): void), so never throw; but
+        // warn rather than swallow silently — on this fallback path a
+        // rejection (validation/routing/window-not-open) loses the message.
+        // Log type/target only, never the body (state/edit carry templates).
+        void invokeOrUnavailable("linked_comp_post", { targetLabel, message }).catch((error) => {
+          console.warn(
+            `[linkedComp] linked_comp_post (${String(message?.type ?? "unknown")} -> ${targetLabel}) failed`,
+            error,
+          );
+        });
       },
       // Rust emits the bare Electron-named alias to the target window (plus
       // the canonical linkedcomp://message { message, from } event), so

@@ -139,7 +139,7 @@ fn lock_queue() -> std::sync::MutexGuard<'static, Vec<String>> {
 /// or the only dot leads the basename (`/x/.srt`). Both `/` and `\` are
 /// treated as separators on every platform.
 fn extension_of(path: &str) -> String {
-    let base = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    let base = path.rsplit(['/', '\\']).next().unwrap_or("");
     match base.rfind('.') {
         Some(dot) if dot > 0 => base[dot..].to_ascii_lowercase(),
         _ => String::new(),

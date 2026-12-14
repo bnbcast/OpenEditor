@@ -1291,8 +1291,8 @@ fn scan_installed(root: &Path) -> Vec<InstalledPlugin> {
 /// platforms), returned only as a plain name — callers skip entries whose
 /// basename differs from the given name or starts with `.`.
 fn base_name(name: &str) -> &str {
-    let trimmed = name.trim_end_matches(|c| c == '/' || c == '\\');
-    match trimmed.rfind(|c| c == '/' || c == '\\') {
+    let trimmed = name.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
         Some(idx) => &trimmed[idx + 1..],
         None => trimmed,
     }

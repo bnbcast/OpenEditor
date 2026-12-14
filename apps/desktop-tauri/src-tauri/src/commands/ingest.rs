@@ -529,7 +529,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 // Pop the last normal component; never pop root/prefix.
-                let last_is_normal = matches!(out.components().last(), Some(Component::Normal(_)));
+                let last_is_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
                 if last_is_normal {
                     out.pop();
                 } else if !out.has_root() {
@@ -705,7 +706,7 @@ fn proxy_dimensions(src_width: u64, src_height: u64, profile: &ProxyProfile) -> 
 }
 
 fn base_name(name: &str) -> &str {
-    match name.rfind(|c| c == '/' || c == '\\') {
+    match name.rfind(['/', '\\']) {
         Some(i) => &name[i + 1..],
         None => name,
     }

@@ -98,6 +98,151 @@ describe("installTauriBridge", () => {
     });
   });
 
+  describe("aurora.startSequenceSession", () => {
+    it("resolves with the aurora_start_sequence_session invoke result", async () => {
+      const startResult = { sessionId: "aurora-export-test" };
+      const invoke = vi.fn().mockResolvedValue(startResult);
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      const args = { sessionId: "aurora-export-test", frameRate: 30, durationSeconds: 2 };
+      await expect(win.openreel.aurora.startSequenceSession(args)).resolves.toBe(startResult);
+      expect(invoke).toHaveBeenCalledWith("aurora_start_sequence_session", args);
+    });
+
+    it("normalizes the structured AuroraUnavailable rejection to an Error carrying message/code/reason", async () => {
+      const message =
+        "Aurora native renderer unavailable (unsupported-platform): the Tauri bundle does not ship it; use the JavaScript fallback renderer";
+      const invoke = vi.fn().mockRejectedValue({
+        available: false,
+        code: "aurora_unavailable",
+        reason: "unsupported-platform",
+        message,
+      });
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      const error = await win.openreel.aurora.startSequenceSession({ sessionId: "s1" }).catch((e: unknown) => e);
+
+      // Electron parity: callers (render-queue-runner) read
+      // `error instanceof Error ? error.message : "Render job failed."`, so
+      // the plain-object rejection must surface as an Error with the real
+      // message instead of collapsing to the generic failure.
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(message);
+      expect(error).toMatchObject({
+        code: "aurora_unavailable",
+        reason: "unsupported-platform",
+        available: false,
+      });
+    });
+
+    it("propagates non-aurora_unavailable errors unchanged", async () => {
+      const failure = new Error("disk exploded");
+      const invoke = vi.fn().mockRejectedValue(failure);
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      await expect(win.openreel.aurora.startSequenceSession({ sessionId: "s1" })).rejects.toBe(failure);
+    });
+  });
+
+  describe("plughost.render (T472 silent-dry guard)", () => {
+    const renderArgs = {
+      jobId: "job-1",
+      pluginId: "vst3:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      values: { "0": 1 },
+      automation: { "0": [[0, 1]] },
+      channels: [Float32Array.from([0.25, -0.5])],
+      sampleRate: 48000,
+    };
+
+    it("nests the flat Electron args under `request` and sends channels as number[] for Vec<Vec<f32>>", async () => {
+      const invoke = vi.fn().mockResolvedValue({
+        available: true,
+        ok: true,
+        channels: [[0.5, -0.25]],
+        latencySamples: 3,
+      });
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      const outcome = await win.openreel.plughost.render(renderArgs);
+
+      expect(invoke).toHaveBeenCalledWith("plughost_render", {
+        request: {
+          pluginId: renderArgs.pluginId,
+          values: renderArgs.values,
+          automation: renderArgs.automation,
+          channels: [[0.25, -0.5]],
+          sampleRate: 48000,
+          jobId: "job-1",
+        },
+        jobId: "job-1",
+      });
+      // Rust success maps onto the Electron outcome the web backend reads:
+      // ok + result{channels: Float32Array[], latencySamples}.
+      expect(outcome.ok).toBe(true);
+      expect(outcome.result.latencySamples).toBe(3);
+      expect(outcome.result.channels).toHaveLength(1);
+      expect(outcome.result.channels[0]).toBeInstanceOf(Float32Array);
+      expect(Array.from(outcome.result.channels[0])).toEqual([0.5, -0.25]);
+    });
+
+    it("maps a missing helper to ok:false kind:unavailable with NO result (dry echo stripped, never success-with-dry)", async () => {
+      const invoke = vi.fn().mockResolvedValue({
+        available: false,
+        ok: false,
+        kind: "unavailable",
+        error: "unavailable",
+        message: "no plugin helper is available in this build",
+        channels: [[0.25, -0.5]], // Rust's dry echo on failure
+        latencySamples: 0,
+      });
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      const outcome: any = await win.openreel.plughost.render(renderArgs);
+
+      expect(outcome).toEqual({
+        ok: false,
+        kind: "unavailable",
+        message: "no plugin helper is available in this build",
+      });
+      expect(outcome).not.toHaveProperty("result");
+      expect(outcome).not.toHaveProperty("channels");
+    });
+
+    it("maps helper failures to ok:false kind:failed with NO result, and propagates invoke rejections raw", async () => {
+      const invoke = vi.fn().mockResolvedValue({
+        available: false,
+        ok: false,
+        kind: "failed",
+        error: "crash",
+        message: "the plugin helper exited while answering \"block\"",
+        channels: [[0.25, -0.5]],
+        latencySamples: 0,
+      });
+      const { installTauriBridge } = await loadBridgeWithInvoke(invoke);
+      expect(installTauriBridge()).toBe(true);
+
+      const outcome: any = await win.openreel.plughost.render(renderArgs);
+      expect(outcome).toEqual({
+        ok: false,
+        kind: "failed",
+        message: "the plugin helper exited while answering \"block\"",
+      });
+      expect(outcome).not.toHaveProperty("result");
+
+      // A broken invoke (command missing / bad args) must stay a loud
+      // rejection for the cache's failure path, not soften into a
+      // bypass outcome carrying dry audio.
+      const failure = new Error("missing required key request");
+      invoke.mockRejectedValueOnce(failure);
+      await expect(win.openreel.plughost.render(renderArgs)).rejects.toBe(failure);
+    });
+  });
+
   describe("invokeOrUnavailable ingest proxy methods", () => {
     it("throws a structured unavailable error when the command is not found", async () => {
       const invoke = vi.fn().mockRejectedValue("Command 'ingest_proxy_enqueue' not found");
