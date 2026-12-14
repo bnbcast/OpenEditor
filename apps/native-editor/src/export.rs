@@ -97,8 +97,24 @@
 //! [`TempExportDir`] (mixdown, optional loudness, video, mux, finish).
 //! [`run_native_export`] is the top-level entry point over it: it
 //! extracts the specs from a [`model::Project`], owns the temp dir,
-//! and delegates to [`run_native_export_stages`]. The additive
+//! and delegates to [`run_native_export_stages`].
+//! [`build_concat_export_args_with_burnin`] is the caption-burn-in
+//! variant of the concat builder (CAPTION-BURNIN-DESIGN native path,
+//! EXPORT-RUNNER-INTEGRATION-SPEC §10): because the concat stage
+//! encodes (it does not stream-copy), burn-in belongs in its
+//! `-filter_complex` chain as a post-concat `subtitles` segment --
+//! `<base>;[v]subtitles='<esc>'[vout]` with `-map [vout]`, subtitles
+//! LAST after the concat node (or after the single clip's scale
+//! chain) -- while `None` delegates byte-identically. Its runners
+//! [`run_concat_stage_with_burnin`] /
+//! [`run_concat_stage_observed_with_burnin`] and the
+//! [`NativeExportStages::burn_in_ass`] toggle thread a sidecar path
+//! into stage `'video'`; [`run_native_export_with_options`] is the
+//! one-call wrapper that probe-gates burn-in (`ffmpeg -filters` via
+//! editor-core) before delegating, while [`run_native_export`]
+//! delegates with `None` (no probe spawn). The additive
 //! `*_observed` stage variants ([`run_concat_stage_observed`],
+//! [`run_concat_stage_observed_with_burnin`],
 //! [`run_final_mux_stage_observed`],
 //! [`run_loudnorm_two_pass_stage_observed`], and
 //! `crate::audio_mixdown::run_mixdown_stage_observed`) add per-stage
@@ -1769,6 +1785,81 @@ pub fn build_concat_export_args(
     Ok(args)
 }
 
+/// Build the ffmpeg argv for a P0 cuts-only concat export, with
+/// optional caption burn-in appended after the concat (the
+/// caption-burn-in variant of [`build_concat_export_args`],
+/// CAPTION-BURNIN-DESIGN native section; EXPORT-RUNNER-INTEGRATION-
+/// SPEC §10's post-concat segment prescription).
+///
+/// When `burn_in_ass` is `None`, this delegates to
+/// [`build_concat_export_args`] and its argv is byte-identical.
+/// When it is `Some`, the path is escaped first by
+/// [`escape_subtitles_filter_path`] (its named `Err` -- empty,
+/// non-UTF-8, `'`, control character, or `://` -- propagates
+/// verbatim, before any argv is built) and a single
+/// `;[v]subtitles=<escaped>[vout]` segment is appended LAST to the
+/// one `-filter_complex` element, with the output map switched
+/// from `[v]` to `[vout]`, e.g. for two clips:
+///
+/// ```text
+/// ...;[v0][v1]concat=n=2:v=1:a=0[v];[v]subtitles='/tmp/captions.ass'[vout]
+/// -map [vout]
+/// ```
+///
+/// The concat stage encodes the picture (`-c:v libx264`, never a
+/// stream copy), so this is where burn-in belongs; the downstream
+/// stage `'mux'` then stream-copies the already-captioned video.
+/// The intermediate label is `[v]` (the concat node's output,
+/// per-input labels `[v0]...[v{n-1}]` are already taken) feeding
+/// `[vout]`, so no label collides. A single clip has no concat
+/// node -- its scale chain labels `[v]` directly -- and gains the
+/// same trailing segment (`...scale=...[v];[v]subtitles=...[vout]`,
+/// `-map [vout]`); the `-map` switch is the only other change.
+/// No `-i` input is added for the sidecar (the filter opens the
+/// file itself), so the `-protocol_whitelist file` per-input
+/// invariant is untouched. Clip/output validation errors are
+/// exactly [`build_concat_export_args`]'s.
+///
+/// Pure: this builder assumes the caller has already decided
+/// burn-in is available (see [`run_native_export_with_options`]'s
+/// probe gate and the dialog gate); spawning this argv against an
+/// ffmpeg without the `subtitles` filter fails at filtergraph
+/// initialisation, surfaced by the runners' stage-`'video'` spawn
+/// errors.
+pub fn build_concat_export_args_with_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_concat_export_args(clips, output);
+    };
+    // Escape before building any argv: an unrepresentable path is a
+    // named Err here, never a corrupt filtergraph at spawn time.
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let mut args = build_concat_export_args(clips, output)?;
+    let Some(graph_index) = args.iter().position(|arg| arg.to_str() == Some("-filter_complex"))
+    else {
+        return Err(
+            "internal error: ffmpeg args are missing the -filter_complex graph".to_string(),
+        );
+    };
+    let graph_value_index = graph_index + 1;
+    if graph_value_index >= args.len() {
+        return Err("internal error: ffmpeg -filter_complex value is missing".to_string());
+    }
+    let existing = args[graph_value_index].to_string_lossy().into_owned();
+    args[graph_value_index] = OsString::from(format!("{existing};[v]subtitles={escaped}[vout]"));
+    let Some(map_index) = args.iter().position(|arg| arg.to_str() == Some("-map")) else {
+        return Err("internal error: ffmpeg args are missing the -map output".to_string());
+    };
+    if map_index + 1 >= args.len() {
+        return Err("internal error: ffmpeg -map value is missing".to_string());
+    }
+    args[map_index + 1] = OsString::from("[vout]");
+    Ok(args)
+}
+
 /// Run stage `'video'` of the native export pipeline
 /// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3/§8): spawn `ffmpeg`
 /// with the exact [`build_concat_export_args`] argv for `clips` into
@@ -1817,6 +1908,65 @@ pub fn run_concat_stage(
     }
     let args =
         build_concat_export_args(clips, output).map_err(|e| format!("stage 'video': {e}"))?;
+    let spawned = assembled_command(ffmpeg.as_os_str(), &args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "stage 'video': failed to spawn ffmpeg program '{}': {e}",
+                ffmpeg.display()
+            )
+        })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'video': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'video': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(output).map_err(|e| format!("stage 'video': {e}"))
+}
+
+/// Caption-burn-in variant of [`run_concat_stage`] (stage `'video'`):
+/// identical exists-check-first order and `stage 'video': `-prefixed
+/// errors, but the argv is built by
+/// [`build_concat_export_args_with_burnin`] with `burn_in_ass`
+/// threaded through, so `Some` draws the sidecar's cues into the
+/// encoded picture (post-concat `subtitles` segment) while `None`
+/// spawns exactly the plain runner's argv. `ffmpeg` is still
+/// checked with `ffmpeg.exists()` before the builder runs, so a
+/// missing binary wins over both clip and escape-path errors.
+///
+/// This runner deliberately does **not** probe for the `subtitles`
+/// filter: probing is the one-call wrapper's job
+/// ([`run_native_export_with_options`], plus the dialog gate), and
+/// a caller that bypasses it against a libass-less ffmpeg gets the
+/// usual spawn/filtergraph failure under the `stage 'video': `
+/// prefix. The plain [`run_concat_stage`] is unchanged (its error
+/// strings are golden-pinned), so this duplicates its spawn logic
+/// rather than delegating through a `None` burn-in.
+pub fn run_concat_stage_with_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_burnin(clips, output, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
     let spawned = assembled_command(ffmpeg.as_os_str(), &args)
         .stdin(Stdio::null())
         .output()
@@ -2477,6 +2627,38 @@ pub fn run_concat_stage_observed(
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
+/// Caption-burn-in variant of [`run_concat_stage_observed`]
+/// (stage `'video'`): same cancellation-first, exists-check-next
+/// order and stage-named errors as the observed plain runner, but
+/// the argv is built by [`build_concat_export_args_with_burnin`]
+/// with `burn_in_ass` threaded through (`None` spawns exactly the
+/// observed plain runner's argv). A pre-set cancel flag yields the
+/// bare [`STAGE_CANCELLED_ERROR`] before any spawn, exactly as in
+/// [`run_concat_stage_observed`]; like its plain sibling
+/// [`run_concat_stage_with_burnin`] it does not probe for the
+/// `subtitles` filter (the wrapper/dialog gates own that).
+pub fn run_concat_stage_observed_with_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_burnin(clips, output, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
 /// Observed variant of [`run_final_mux_stage`] (stage `'mux'`,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
 /// and stage-named errors as the plain runner, but spawned through
@@ -2772,7 +2954,7 @@ impl Drop for TempExportDir {
 /// `'video'`/`'mux'`/`'finish'` core. The specs name no such struct
 /// (LOUDNORM-RUNNER-SPEC §5's `loudnorm: bool` lives on the
 /// dialog/runner, not here); this is the orchestrator-level spelling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeExportStages {
     /// Run stage `'loudness'` (measured two-pass loudnorm via
     /// [`run_loudnorm_two_pass_stage`]) between `'mixdown'` and
@@ -2782,6 +2964,20 @@ pub struct NativeExportStages {
     /// skipped whenever `mixdown` produced no WAV (video-only export)
     /// -- there is nothing to measure.
     pub loudness_two_pass: bool,
+    /// Caption sidecar (ASS) to burn into the picture during stage
+    /// `'video'`, threaded to [`run_concat_stage_with_burnin`] as
+    /// its `burn_in_ass`. `None` (the [`Default`]) spawns the plain
+    /// concat argv byte-identically. The path is caller-owned: it
+    /// must outlive the orchestration call (this struct borrows no
+    /// lifetime and deletes nothing) and must be representable in a
+    /// `subtitles` filter argument (see
+    /// [`escape_subtitles_filter_path`]; an unrepresentable path
+    /// surfaces as a `stage 'video': ` builder error). Because the
+    /// field is an owned `PathBuf`, this struct is `Clone` but no
+    /// longer `Copy`. Probing for the `subtitles` filter does not
+    /// happen here: [`run_native_export_with_options`] gates it, and
+    /// the dialog gate remains the app-level double-gate.
+    pub burn_in_ass: Option<PathBuf>,
 }
 
 /// Run the native export pipeline end to end into a caller-owned
@@ -2796,8 +2992,9 @@ pub struct NativeExportStages {
 /// stage 'loudness'  (only when `stages.loudness_two_pass` and a WAV
 ///                   was produced)
 ///                   run_loudnorm_two_pass_stage(wav, loudnorm_wav_path)
-/// stage 'video'     run_concat_stage(specs,
-///                     temp.video_path_for_format(settings.format))
+/// stage 'video'     run_concat_stage_with_burnin(specs,
+///                     temp.video_path_for_format(settings.format),
+///                     stages.burn_in_ass)
 /// stage 'mux'       run_final_mux_stage(video, wav_opt, partial)
 ///                   wav_opt = loudnorm WAV if the loudness stage ran,
 ///                   else the mixdown WAV if produced, else None
@@ -2893,7 +3090,12 @@ pub fn run_native_export_stages(
     // Stage 'video' -- format-aware intermediate (spec §5:
     // `video.mp4|mkv`, extension from `settings.format`).
     let video_path = temp.video_path_for_format(settings.format);
-    run_concat_stage(ffmpeg, specs, &video_path)?;
+    run_concat_stage_with_burnin(
+        ffmpeg,
+        specs,
+        &video_path,
+        stages.burn_in_ass.as_deref(),
+    )?;
 
     // Stage 'mux' -- loudnorm WAV if the two-pass ran, else the raw
     // mixdown WAV if produced, else video-only.
@@ -2920,7 +3122,9 @@ pub fn run_native_export_stages(
 /// creates the job temp dir (`TempExportDir::create("native-export")`,
 /// spec §5), delegates the stage pipeline to
 /// [`run_native_export_stages`] with `loudness_two_pass` threaded into
-/// [`NativeExportStages`], and returns. `settings` itself is passed
+/// [`NativeExportStages`] (via [`run_native_export_with_options`]
+/// with `burn_in_ass: None` -- no probe spawn, no burn-in), and
+/// returns. `settings` itself is passed
 /// through for its `format` (video intermediate extension) and mux
 /// audio bitrate; `output` is the authoritative finish destination
 /// (callers pass `settings.output_path`, as documented on
@@ -2955,12 +3159,74 @@ pub fn run_native_export(
     output: &Path,
     loudness_two_pass: bool,
 ) -> Result<(), String> {
+    run_native_export_with_options(
+        ffmpeg,
+        project,
+        media_paths,
+        settings,
+        output,
+        None,
+        loudness_two_pass,
+    )
+}
+
+/// [`run_native_export`] with an optional caption sidecar to burn
+/// into the picture: the superset one-call entry point, identical
+/// to [`run_native_export`] plus `burn_in_ass` threaded into
+/// [`NativeExportStages::burn_in_ass`] (stage `'video'`'s concat
+/// builder, see [`build_concat_export_args_with_burnin`]) strictly
+/// before the loudness flag.
+///
+/// When `burn_in_ass` is `Some`, burn-in is probe-gated here --
+/// after the pure extraction step (§8 validation-before-spawn: an
+/// ineligible project still fails at `'extract'` first) and before
+/// the temp dir is created or any stage spawns: the resolved
+/// `ffmpeg` program is run as `<ffmpeg> -hide_banner -filters`
+/// via `editor_core::ffmpeg::probe_filter_names` (which
+/// exists-checks the program itself) and burn-in proceeds only
+/// when the parsed filter names contain `subtitles`
+/// (`editor_core::ffmpeg::has_filter`). A probe `Err` (missing,
+/// unspawnable -- e.g. a directory passed as the program -- or
+/// nonzero `-filters` exit) and an `Ok` without the filter both
+/// fail with exactly
+/// `stage 'extract': caption burn-in unavailable (ffmpeg has no
+/// 'subtitles' filter)` (EXPORT-RUNNER-INTEGRATION-SPEC §10.4,
+/// stage-named per its §8): a burn-in request is never silently
+/// dropped or substituted. When `burn_in_ass` is `None` no probe
+/// spawns at all, so [`run_native_export`] keeps its exact prior
+/// behaviour. This gate double-gates the app/dialog probe (T1509,
+/// which keeps its own surface string): direct callers of this
+/// wrapper get the same protection without a dialog. A passing
+/// probe does not validate the sidecar path itself -- an
+/// unrepresentable `burn_in_ass` still surfaces
+/// later as a `stage 'video': ` escape error from the concat
+/// builder. The sidecar file is caller-owned and must outlive
+/// this call.
+pub fn run_native_export_with_options(
+    ffmpeg: &Path,
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    settings: &ExportSettings,
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+    loudness_two_pass: bool,
+) -> Result<(), String> {
     let (specs, mixdown, _duration_sec) = export_specs_from_project(
         project,
         media_paths,
         settings.width,
         settings.height,
     )?;
+    if burn_in_ass.is_some() {
+        let subtitles_available = editor_core::ffmpeg::probe_filter_names(ffmpeg)
+            .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
+        if !subtitles_available {
+            return Err(
+                "stage 'extract': caption burn-in unavailable (ffmpeg has no 'subtitles' filter)"
+                    .to_string(),
+            );
+        }
+    }
     let temp = TempExportDir::create("native-export")?;
     run_native_export_stages(
         ffmpeg,
@@ -2969,7 +3235,10 @@ pub fn run_native_export(
         settings,
         output,
         &temp,
-        &NativeExportStages { loudness_two_pass },
+        &NativeExportStages {
+            loudness_two_pass,
+            burn_in_ass: burn_in_ass.map(Path::to_path_buf),
+        },
     )?;
     Ok(())
 }
@@ -6359,6 +6628,142 @@ mod tests {
         assert!(err.contains("clips[0]") && err.contains("height"), "{err}");
     }
 
+    // --- concat caption burn-in: build_concat_export_args_with_burnin --
+    // (CAPTION-BURNIN-DESIGN native section; EXPORT-RUNNER-INTEGRATION-
+    // SPEC §10 post-concat segment, §8 stage naming) --------------------
+
+    #[test]
+    fn build_concat_export_args_with_burnin_none_is_byte_identical() {
+        // Baseline invariant: `None` delegates, so single- and
+        // multi-clip argv are byte-identical to the plain builder.
+        for clips in [
+            vec![concat_clip("only.mp4", 0.0, 1.0, 0.0, 640, 360)],
+            vec![
+                concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+                concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+            ],
+        ] {
+            assert_eq!(
+                build_concat_export_args_with_burnin(&clips, Path::new("joined.mp4"), None)
+                    .expect("None burn-in builds"),
+                build_concat_export_args(&clips, Path::new("joined.mp4"))
+                    .expect("plain concat builds")
+            );
+        }
+    }
+
+    #[test]
+    fn build_concat_export_args_with_burnin_exact_golden_two_clips() {
+        // Golden argv: the plain two-clip graph plus the §10
+        // post-concat segment `;[v]subtitles='<esc>'[vout]` LAST in
+        // the single `-filter_complex` element, and `-map [vout]`
+        // in place of `[v]`. The Windows sidecar path pins the
+        // §5.2 escaping inside the concat graph.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let args = build_concat_export_args_with_burnin(
+            &clips,
+            Path::new("joined.mp4"),
+            Some(Path::new(r"C:\Users\A B\cap,test\captions.ass")),
+        )
+        .expect("two clips with burn-in build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "b.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v];[v]subtitles='C\\:/Users/A B/cap,test/captions.ass'[vout]",
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        // No extra input for the sidecar: still one whitelist pair
+        // and one `-i` per clip.
+        assert_eq!(a.iter().filter(|arg| arg.as_str() == "-i").count(), 2);
+    }
+
+    #[test]
+    fn build_concat_export_args_with_burnin_single_clip_golden() {
+        // Single clip: no concat node; the scale chain labels [v]
+        // and the same trailing segment appends after it.
+        let clips = [concat_clip("in one.mp4", 0.5, 1.5, 0.0, 640, 360)];
+        let args = build_concat_export_args_with_burnin(
+            &clips,
+            Path::new("single.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("one clip with burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0.5:end=1.5,setpts=PTS-STARTPTS,scale=640:360:flags=lanczos[v];[v]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(!a.iter().any(|x| x.contains("concat=")), "{}", a.join(" "));
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[v]"), "{}", a.join(" "));
+        assert_eq!(a.last().map(String::as_str), Some("single.mp4"));
+    }
+
+    #[test]
+    fn build_concat_export_args_with_burnin_escape_rejects_propagate() {
+        // Unrepresentable sidecar paths: the escaper's named Err
+        // propagates verbatim (no stage prefix, no wrapping).
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        for path in [
+            r"C:\Users\O'Brien\captions.ass",
+            "/tmp/cap\ntest/captions.ass",
+            "https://example.com/captions.ass",
+            "",
+        ] {
+            let err = build_concat_export_args_with_burnin(
+                &clips,
+                Path::new("joined.mp4"),
+                Some(Path::new(path)),
+            )
+            .expect_err("unrepresentable burn-in path must be rejected");
+            assert_eq!(
+                err,
+                escape_subtitles_filter_path(Path::new(path))
+                    .expect_err("the escaper itself must reject this path"),
+                "path={path:?}"
+            );
+        }
+        // Clip validation still applies with a representable path.
+        let err = build_concat_export_args_with_burnin(
+            &[],
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect_err("empty clips must fail");
+        assert!(err.contains("clips must not be empty"), "{err}");
+    }
+
     // --- stage runner: run_concat_stage (Phase 1, stage 'video') -------
     //
     // No real ffmpeg is spawned in these tests: the missing-binary
@@ -6426,6 +6831,93 @@ mod tests {
         assert!(err.contains("clips must not be empty"), "{err}");
         assert!(!err.contains("ffmpeg not found"), "{err}");
         assert!(!err.contains("failed to spawn"), "{err}");
+    }
+
+    #[test]
+    fn run_concat_stage_with_burnin_missing_ffmpeg_is_stage_named_not_found() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_with_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Exists-first: even an unrepresentable burn-in path (which
+        // the builder would reject) still reports the missing binary.
+        let err = run_concat_stage_with_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some(Path::new(r"C:\Users\O'Brien\captions.ass")),
+        )
+        .expect_err("missing ffmpeg must be rejected before the builder runs");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+    }
+
+    #[test]
+    fn run_concat_stage_with_burnin_escape_err_before_spawn() {
+        // "." exists (passes the exists-check) but would fail to
+        // spawn if reached, so the escaper's wrapped named error
+        // proves the builder ran before any spawn.
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_with_burnin(
+            Path::new("."),
+            &clips,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/cap'test/captions.ass")),
+        )
+        .expect_err("apostrophe burn-in path must be rejected by the builder");
+        assert!(err.starts_with("stage 'video': caption burn-in path"), "{err}");
+        assert!(err.contains("single quote"), "{err}");
+        assert_eq!(err.matches("stage 'video':").count(), 1, "{err}");
+        assert!(!err.contains("failed to spawn"), "{err}");
+    }
+
+    #[test]
+    fn run_concat_stage_observed_with_burnin_missing_ffmpeg_and_cancel_first() {
+        let ffmpeg = concat_stage_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let err = run_concat_stage_observed_with_burnin(
+            &ffmpeg,
+            &clips,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+            &StageObserver::noop(),
+            2.0,
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Cancellation still wins over everything (bare, no prefix).
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1603-cancelled-concat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let err = run_concat_stage_observed_with_burnin(
+            Path::new("."),
+            &clips,
+            &output,
+            Some(Path::new("/tmp/captions.ass")),
+            &cancelled_stage_observer(),
+            2.0,
+        )
+        .expect_err("pre-set cancellation must be rejected before spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!output.exists(), "cancelled stage must not create output");
     }
 
     // --- final mux: build_final_mux_args / run_final_mux_stage -------
@@ -7548,6 +8040,7 @@ mod tests {
             "no video intermediate may be produced"
         );
         assert!(!NativeExportStages::default().loudness_two_pass);
+        assert!(NativeExportStages::default().burn_in_ass.is_none());
     }
 
     #[test]
@@ -7611,6 +8104,7 @@ mod tests {
             &temp,
             &NativeExportStages {
                 loudness_two_pass: true,
+                ..NativeExportStages::default()
             },
         )
         .expect_err("missing ffmpeg must be rejected at the video stage");
@@ -7703,6 +8197,61 @@ mod tests {
         assert!(err.starts_with("stage 'mixdown':"), "{err}");
         assert!(err.contains("pan must be within -1.0..=1.0"), "{err}");
         assert_eq!(err.matches("stage 'mixdown':").count(), 1, "{err}");
+    }
+
+    #[test]
+    fn run_native_export_stages_burn_in_threads_to_video_stage() {
+        // `stages.burn_in_ass` reaches the concat builder: with an
+        // existing-but-unspawnable ffmpeg (".") and an apostrophe
+        // sidecar path, the escaper's Err surfaces under the single
+        // stage 'video' prefix before any spawn -- proving the
+        // threading without a real ffmpeg. (This stages-level fn
+        // does not probe; the wrapper gate below owns that.) The
+        // mixdown is empty, so stage 'video' is the first to run.
+        let temp = TempExportDir::create("native-stages-burnin").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        let stages = NativeExportStages {
+            burn_in_ass: Some(PathBuf::from("/tmp/cap'test/captions.ass")),
+            ..NativeExportStages::default()
+        };
+        let err = run_native_export_stages(
+            Path::new("."),
+            &specs,
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &stages,
+        )
+        .expect_err("apostrophe burn-in path must be rejected at the video stage");
+        assert!(err.starts_with("stage 'video': caption burn-in path"), "{err}");
+        assert!(err.contains("single quote"), "{err}");
+        assert_eq!(err.matches("stage 'video':").count(), 1, "{err}");
+        assert!(!err.contains("failed to spawn"), "{err}");
+        assert!(
+            !temp.video_path_for_format(ExportFormat::Mp4).exists(),
+            "no video intermediate may be produced"
+        );
+
+        // With a missing binary the concat runner's exists-check
+        // still wins (stage 'video' not-found), exactly as without
+        // burn-in.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &stages,
+        )
+        .expect_err("missing ffmpeg must be rejected at the video stage");
+        assert_eq!(
+            err,
+            format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+        );
     }
 
     // --- native export entry point: run_native_export ------------------
@@ -7805,5 +8354,129 @@ mod tests {
         .expect_err("empty output must be rejected before any stage runs");
         assert_eq!(err, "stage 'finish': output path must not be empty");
         assert_eq!(err.matches("stage 'finish':").count(), 1, "{err}");
+    }
+
+    #[test]
+    fn run_native_export_with_options_burnin_probe_failure_is_extract_unavailable() {
+        // Probe-gate (EXPORT-RUNNER-INTEGRATION-SPEC §10.4 + §8):
+        // burn-in requested but the `-filters` probe cannot succeed
+        // -- "." exists so the probe's exists-check passes, then
+        // spawning it fails -- so the wrapper rejects with the
+        // spec's exact stage-'extract' wording before the concat
+        // stage (or any stage) spawns, and no output is created.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let mut settings = settings();
+        settings.width = 1280;
+        settings.height = 720;
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1603-out-{}-probe.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+
+        let err = run_native_export_with_options(
+            Path::new("."),
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            Some(Path::new("/tmp/captions.ass")),
+            false,
+        )
+        .expect_err("a failed burn-in probe must reject the export");
+        assert_eq!(
+            err,
+            "stage 'extract': caption burn-in unavailable (ffmpeg has no 'subtitles' filter)"
+        );
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+        assert!(!output.exists(), "a probe-gated export must not create output");
+
+        // A missing binary fails the probe the same way (the probe
+        // error is deliberately not surfaced -- the spec wording is
+        // exact): same unavailable Err, not 'ffmpeg not found'.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_native_export_with_options(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            Some(Path::new("/tmp/captions.ass")),
+            false,
+        )
+        .expect_err("a missing ffmpeg must fail the burn-in probe");
+        assert_eq!(
+            err,
+            "stage 'extract': caption burn-in unavailable (ffmpeg has no 'subtitles' filter)"
+        );
+        assert!(!output.exists(), "a probe-gated export must not create output");
+
+        // Extraction still runs before the probe spawn (§8 pure-
+        // validation-first): an ineligible project reports its
+        // extractor error, not the burn-in gate.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"] = serde_json::json!([]);
+        let empty_project = export_spec_fx_parse(value);
+        let err = run_native_export_with_options(
+            Path::new("."),
+            &empty_project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            Some(Path::new("/tmp/captions.ass")),
+            false,
+        )
+        .expect_err("an ineligible project must fail at extraction");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(err.contains("no eligible video clips"), "{err}");
+        assert!(!err.contains("unavailable"), "{err}");
+    }
+
+    #[test]
+    fn run_native_export_with_options_no_burnin_never_probes() {
+        // `None` -- including via the delegating `run_native_export`
+        // -- spawns no probe: a missing ffmpeg surfaces at the
+        // first stage needing it ('mixdown' for this fixture),
+        // identically through both entry points, never as the
+        // burn-in-unavailable gate.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let mut settings = settings();
+        settings.width = 1280;
+        settings.height = 720;
+        let output = std::env::temp_dir().join(format!(
+            "openreel-t1603-out-{}-noprobe.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+
+        let via_options = run_native_export_with_options(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            None,
+            false,
+        )
+        .expect_err("missing ffmpeg must be rejected at the mixdown stage");
+        assert_eq!(
+            via_options,
+            format!("stage 'mixdown': ffmpeg not found: {}", ffmpeg.display())
+        );
+        let via_plain = run_native_export(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            false,
+        )
+        .expect_err("missing ffmpeg must be rejected at the mixdown stage");
+        assert_eq!(via_options, via_plain);
+        assert!(!via_options.contains("unavailable"), "{via_options}");
+        assert!(!output.exists(), "a failed export must not create output");
     }
 }

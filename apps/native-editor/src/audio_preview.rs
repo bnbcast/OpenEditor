@@ -1335,35 +1335,29 @@ fn run_reader_thread(
         let ready = {
             let mut guard = lock_mutex(&ring.inner);
             let mut ready = false;
-            loop {
-                if guard.generation() != generation {
-                    break;
-                }
+            if guard.generation() == generation {
                 let space = guard
                     .capacity_frames()
                     .saturating_sub(guard.available_frames());
                 if space >= READER_BLOCK_FRAMES {
                     ready = true;
-                    break;
+                } else {
+                    guard = match ring
+                        .space_available
+                        .wait_timeout(guard, Duration::from_millis(20))
+                    {
+                        Ok((guard, _)) => guard,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    if guard.generation() == generation {
+                        let space = guard
+                            .capacity_frames()
+                            .saturating_sub(guard.available_frames());
+                        if space >= READER_BLOCK_FRAMES {
+                            ready = true;
+                        }
+                    }
                 }
-                let waited = match ring
-                    .space_available
-                    .wait_timeout(guard, Duration::from_millis(20))
-                {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
-                guard = waited;
-                if guard.generation() != generation {
-                    break;
-                }
-                let space = guard
-                    .capacity_frames()
-                    .saturating_sub(guard.available_frames());
-                if space >= READER_BLOCK_FRAMES {
-                    ready = true;
-                }
-                break;
             }
             ready
         };

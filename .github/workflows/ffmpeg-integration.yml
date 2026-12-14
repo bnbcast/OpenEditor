@@ -99,7 +99,7 @@ jobs:
           # Tripwire re-hash of the staged copy (fetcher already verified;
           # expected value mirrors SLOTS["win32-x64"] + MANIFEST.json).
           expected="04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"
-          actual="$(sha256sum "$RUNNER_TEMP/ffmpeg-stage/ffmpeg.exe" | cut -d' ' -f1)"
+          actual="$(sha256sum "$(cygpath -u "$RUNNER_TEMP/ffmpeg-stage/ffmpeg.exe")" | cut -d' ' -f1 | tr -d '\\')"
           if [ "$actual" != "$expected" ]; then
             echo "::error::staged ffmpeg sha256 mismatch: expected $expected got $actual"
             exit 1
