@@ -110,7 +110,8 @@
 //! driving the state without rendering.
 
 use std::fmt;
-use std::io::{Cursor, File, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use egui::{Button, Checkbox, Color32, ProgressBar, Slider, TextEdit, Ui};

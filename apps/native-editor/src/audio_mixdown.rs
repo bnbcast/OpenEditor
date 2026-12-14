@@ -256,6 +256,56 @@ pub fn mixdown_total_source_duration_sec(clips: &[MixdownClip]) -> f64 {
     total
 }
 
+/// Index (into `clips`) of the first clip whose sanitized timeline
+/// span contains `time_sec`, in slice order, or `None` when no clip
+/// does. Containment is half-open `[start, end)`: a clip contains
+/// its start second but not its end second, so adjacent clips
+/// sharing a boundary second never both claim it. Each clip's span
+/// is the sanitized, speed-adjusted one from
+/// `mixdown_clip_sanitized_span` (the same span
+/// [`mixdown_clips_duration_sec`] and [`mixdown_clips_span`] use):
+/// clips failing that sanitization are skipped rather than matched.
+/// A non-finite `time_sec` (`NaN` or either infinity) yields `None`.
+/// Pure: reads the clips, touches no I/O.
+pub fn mixdown_clip_at_time(clips: &[MixdownClip], time_sec: f64) -> Option<usize> {
+    if !time_sec.is_finite() {
+        return None;
+    }
+    clips.iter().position(|clip| {
+        mixdown_clip_sanitized_span(clip)
+            .is_some_and(|(start, end)| start <= time_sec && time_sec < end)
+    })
+}
+
+/// Indices (into `clips`) of all clips whose sanitized timeline
+/// spans contain `time_sec`, in slice order, or an empty vector when
+/// no clip does -- the overlapping generalisation of
+/// [`mixdown_clip_at_time`], whose result is this function's first
+/// element when non-empty. Containment is half-open `[start, end)`
+/// over the sanitized, speed-adjusted span from
+/// `mixdown_clip_sanitized_span`, with clips failing that
+/// sanitization skipped (see [`mixdown_clip_at_time`] for the rules).
+/// A non-finite `time_sec` (`NaN` or either infinity) yields an
+/// empty vector. Pure: reads the clips, touches no I/O.
+pub fn mixdown_clips_at_time(clips: &[MixdownClip], time_sec: f64) -> Vec<usize> {
+    if !time_sec.is_finite() {
+        return Vec::new();
+    }
+    clips
+        .iter()
+        .enumerate()
+        .filter_map(|(index, clip)| {
+            mixdown_clip_sanitized_span(clip).and_then(|(start, end)| {
+                if start <= time_sec && time_sec < end {
+                    Some(index)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect()
+}
+
 /// Decompose an overall playback `speed` into an ffmpeg `atempo` filter
 /// chain: a comma-joined list of `atempo=<factor>` stages, each factor
 /// within ffmpeg's per-instance `0.5..=2.0` range.
@@ -2265,6 +2315,67 @@ mod tests {
         let mut mixed = vec![base_clip()];
         mixed.extend(invalid);
         assert_eq!(mixdown_total_source_duration_sec(&mixed), 4.0);
+    }
+
+    #[test]
+    fn mixdown_clip_at_time_first_and_all_overlapping_clips() {
+        // base_clip occupies timeline 0..4.
+        let mut fast_overlap = base_clip();
+        fast_overlap.source_in_sec = 1.0;
+        fast_overlap.source_out_sec = 5.0;
+        fast_overlap.timeline_start_sec = 2.0;
+        fast_overlap.speed = 2.0; // occupies timeline 2..4
+        let mut late = base_clip();
+        late.timeline_start_sec = 3.0; // occupies timeline 3..7
+        let mut far = base_clip();
+        far.timeline_start_sec = 10.0; // occupies timeline 10..14
+        let clips = [base_clip(), fast_overlap, late, far];
+        assert_eq!(mixdown_clip_at_time(&clips, 0.0), Some(0));
+        assert_eq!(mixdown_clips_at_time(&clips, 0.0), vec![0]);
+        // Start is inclusive: at 2s the fast clip joins the first.
+        assert_eq!(mixdown_clip_at_time(&clips, 2.0), Some(0));
+        assert_eq!(mixdown_clips_at_time(&clips, 2.0), vec![0, 1]);
+        // In the three-way overlap the first hit is slice-first.
+        assert_eq!(mixdown_clip_at_time(&clips, 3.5), Some(0));
+        assert_eq!(mixdown_clips_at_time(&clips, 3.5), vec![0, 1, 2]);
+        // End is exclusive: at 4s both 0..4 clips have ended.
+        assert_eq!(mixdown_clip_at_time(&clips, 4.0), Some(2));
+        assert_eq!(mixdown_clips_at_time(&clips, 4.0), vec![2]);
+        assert_eq!(mixdown_clip_at_time(&clips, 7.0), None);
+        assert_eq!(mixdown_clips_at_time(&clips, 7.0), Vec::<usize>::new());
+        assert_eq!(mixdown_clip_at_time(&clips, 10.0), Some(3));
+        assert_eq!(mixdown_clips_at_time(&clips, 10.0), vec![3]);
+        // Slice order, not timeline order: the later-starting clip
+        // placed first wins (and is listed first).
+        let reordered = [clips[2].clone(), clips[0].clone()];
+        assert_eq!(mixdown_clip_at_time(&reordered, 3.5), Some(0));
+        assert_eq!(mixdown_clips_at_time(&reordered, 3.5), vec![0, 1]);
+    }
+
+    #[test]
+    fn mixdown_at_time_non_finite_empty_and_invalid_clips() {
+        let clips = [base_clip()];
+        assert_eq!(mixdown_clip_at_time(&clips, -1.0), None);
+        assert_eq!(mixdown_clips_at_time(&clips, -1.0), Vec::<usize>::new());
+        for time_sec in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(mixdown_clip_at_time(&clips, time_sec), None, "time {time_sec}");
+            assert_eq!(
+                mixdown_clips_at_time(&clips, time_sec),
+                Vec::<usize>::new(),
+                "time {time_sec}"
+            );
+        }
+        assert_eq!(mixdown_clip_at_time(&[], 0.0), None);
+        assert_eq!(mixdown_clips_at_time(&[], 0.0), Vec::<usize>::new());
+        // Clips failing the shared sanitization are skipped even
+        // when their nominal span would contain the time.
+        let mut bad_speed = base_clip();
+        bad_speed.speed = 0.0;
+        let mut bad_start = base_clip();
+        bad_start.timeline_start_sec = f64::NAN;
+        let mixed = [bad_speed, bad_start, base_clip()];
+        assert_eq!(mixdown_clip_at_time(&mixed, 1.0), Some(2));
+        assert_eq!(mixdown_clips_at_time(&mixed, 1.0), vec![2]);
     }
 
     #[test]

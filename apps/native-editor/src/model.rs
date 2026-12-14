@@ -41,14 +41,20 @@
 //!   `skip_serializing_if = "Option::is_none"`, so an explicit JSON `null`
 //!   re-serialises as an absent key (the TS readers treat the two alike).
 //! - Legacy load-time normalisation in
-//!   `storage/project-serializer.ts` (default text styles, sequence
-//!   ensuring, keyframe/easing rewrites) is NOT ported yet; this model
-//!   targets the current `1.2.0` shape the fixtures use. Key order and
-//!   whitespace are not preserved (struct field order + sorted `extra`).
+//!   `storage/project-serializer.ts` (sequence ensuring,
+//!   keyframe/easing rewrites) is NOT ported yet; this model targets
+//!   the current `1.2.0` shape the fixtures use. The evidenced text
+//!   repairs ARE ported at serde level: a missing `TextClip.style`/
+//!   `transform` and missing `TextStyle` fields (incl. `fontWeight`)
+//!   default to `DEFAULT_TEXT_STYLE`/`DEFAULT_TEXT_TRANSFORM`
+//!   (`text/types.ts:279-299`), and malformed `bins`/`smartBins`
+//!   entries are dropped per-entry instead of failing the load.
+//!   Key order and whitespace are not preserved (struct field order +
+//!   sorted `extra`).
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// On-disk schema version written by
@@ -70,6 +76,86 @@ fn default_one() -> f64 {
 
 fn default_true() -> bool {
     true
+}
+
+// `TextStyle`/text defaults below mirror `DEFAULT_TEXT_STYLE`
+// (`packages/core/src/text/types.ts:279-291`) exactly; they fill
+// missing fields on legacy/partial styles at load (the TS repair is
+// `normalizeProjectTextStyles`, `project-serializer.ts:282-298`).
+fn default_text_font_family() -> String {
+    "Inter".to_string()
+}
+
+fn default_text_font_size() -> f64 {
+    48.0
+}
+
+/// `DEFAULT_TEXT_STYLE.fontWeight` (`text/types.ts:282`): `"bold"` is a
+/// legal `FontWeight` (`text/types.ts:169-180`), unlike the `null`
+/// `Value` a bare `#[serde(default)]` would produce for a missing key.
+fn default_text_font_weight() -> Value {
+    Value::String("bold".to_string())
+}
+
+fn default_text_font_style() -> String {
+    "normal".to_string()
+}
+
+fn default_text_color() -> String {
+    "#ffffff".to_string()
+}
+
+fn default_text_align() -> String {
+    "center".to_string()
+}
+
+fn default_vertical_align() -> String {
+    "middle".to_string()
+}
+
+fn default_text_line_height() -> f64 {
+    1.2
+}
+
+fn default_text_letter_spacing() -> f64 {
+    0.0
+}
+
+/// Lenient `Project.bins` deserializer (audit R2): parse entries as
+/// opaque `Value`s and drop any that fail `MediaBin` validation,
+/// mirroring the per-entry drop in `media/bins.ts:170-184`
+/// (`normalizeBins`) instead of failing the whole project load.
+fn deserialize_lenient_media_bins<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<MediaBin>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?;
+    Ok(values.map(|values| {
+        values
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<MediaBin>(value).ok())
+            .collect()
+    }))
+}
+
+/// Lenient `Project.smart_bins` deserializer (audit R2): same
+/// per-entry drop as [`deserialize_lenient_media_bins`], mirroring
+/// `media/smart-bins.ts:49-67` (`normalizeSmartBins`).
+fn deserialize_lenient_smart_bins<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<SmartBin>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?;
+    Ok(values.map(|values| {
+        values
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<SmartBin>(value).ok())
+            .collect()
+    }))
 }
 
 /// The `.oreel` file envelope: `{version, project, ...}`.
@@ -302,9 +388,17 @@ pub struct Project {
     pub generated_shaders: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic_instances: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_media_bins",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub bins: Option<Vec<MediaBin>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_smart_bins",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub smart_bins: Option<Vec<SmartBin>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
@@ -1065,6 +1159,28 @@ pub struct Transform {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl Default for Transform {
+    /// Mirrors `DEFAULT_TEXT_TRANSFORM` (`text/types.ts:293-299`):
+    /// centred, unscaled, unrotated, fully opaque. Used when a
+    /// `TextClip.transform` key is absent entirely (legacy clips).
+    fn default() -> Self {
+        Self {
+            position: Point { x: 0.5, y: 0.5 },
+            scale: Point { x: 1.0, y: 1.0 },
+            rotation: 0.0,
+            anchor: Point { x: 0.5, y: 0.5 },
+            opacity: 1.0,
+            border_radius: None,
+            fit_mode: None,
+            rotate_3d: None,
+            perspective: None,
+            transform_style: None,
+            crop: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
 /// `{x, y}` point from `Transform` / keyframe handles.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1649,7 +1765,13 @@ pub struct TextClip {
     pub start_time: f64,
     pub duration: f64,
     pub text: String,
+    /// Absent on legacy clips: defaults to `DEFAULT_TEXT_STYLE`
+    /// via `TextStyle`'s `Default` (audit R1).
+    #[serde(default)]
     pub style: TextStyle,
+    /// Absent on legacy clips: defaults to `DEFAULT_TEXT_TRANSFORM`
+    /// via `Transform`'s `Default` (audit R1).
+    #[serde(default)]
     pub transform: Transform,
     /// `TextAnimation`; not yet ported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1688,13 +1810,18 @@ pub struct TextClip {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextStyle {
+    #[serde(default = "default_text_font_family")]
     pub font_family: String,
+    #[serde(default = "default_text_font_size")]
     pub font_size: f64,
     /// `FontWeight`: `100..=900 | "normal" | "bold"` — number or string.
-    #[serde(default)]
+    /// Absent defaults to `"bold"` (legal), never `null` (audit R7).
+    #[serde(default = "default_text_font_weight")]
     pub font_weight: Value,
     /// `"normal" | "italic"`.
+    #[serde(default = "default_text_font_style")]
     pub font_style: String,
+    #[serde(default = "default_text_color")]
     pub color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
@@ -1711,10 +1838,14 @@ pub struct TextStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_offset_y: Option<f64>,
     /// `TextAlign`: `"left" | "center" | "right" | "justify"`.
+    #[serde(default = "default_text_align")]
     pub text_align: String,
     /// `VerticalAlign`: `"top" | "middle" | "bottom"`.
+    #[serde(default = "default_vertical_align")]
     pub vertical_align: String,
+    #[serde(default = "default_text_line_height")]
     pub line_height: f64,
+    #[serde(default = "default_text_letter_spacing")]
     pub letter_spacing: f64,
     /// `TextDecoration`: `"none" | "underline" | "line-through" | "overline"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1733,6 +1864,39 @@ pub struct TextStyle {
     pub shader: Option<Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for TextStyle {
+    /// Mirrors `DEFAULT_TEXT_STYLE` (`text/types.ts:279-291`) exactly,
+    /// including its `strokeColor`/`strokeWidth`. Used when a
+    /// `TextClip.style` key is absent entirely (legacy clips); the
+    /// per-field serde defaults above fill partial styles field-by-field.
+    fn default() -> Self {
+        Self {
+            font_family: default_text_font_family(),
+            font_size: default_text_font_size(),
+            font_weight: default_text_font_weight(),
+            font_style: default_text_font_style(),
+            color: default_text_color(),
+            background_color: None,
+            stroke_color: Some("#111827".to_string()),
+            stroke_width: Some(2.0),
+            shadow_color: None,
+            shadow_blur: None,
+            shadow_offset_x: None,
+            shadow_offset_y: None,
+            text_align: default_text_align(),
+            vertical_align: default_vertical_align(),
+            line_height: default_text_line_height(),
+            letter_spacing: default_text_letter_spacing(),
+            text_decoration: None,
+            fill: None,
+            strokes: None,
+            background_box: None,
+            shader: None,
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 /// `ShapeClip` from `graphics/types.ts` (`GraphicClip` base fields are
@@ -2668,5 +2832,119 @@ mod tests {
         let before = project.clone();
         sanitize_project(&mut project);
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn text_clip_without_style_or_transform_gets_ts_defaults() {
+        // Legacy/agent-built clip with neither `style` nor `transform`
+        // (audit R1; TS repairs this in `normalizeProjectTextStyles`):
+        // both default wholesale from `DEFAULT_TEXT_STYLE` /
+        // `DEFAULT_TEXT_TRANSFORM` (`text/types.ts:279-299`).
+        let clip: TextClip = serde_json::from_str(
+            r#"{"id":"text-legacy","trackId":"trk-1","startTime":0,"duration":2,"text":"Hello"}"#,
+        )
+        .expect("text clip without style/transform must parse");
+        assert_eq!(clip.style.font_family, "Inter");
+        assert_eq!(clip.style.font_size, 48.0);
+        assert_eq!(clip.style.font_weight, Value::String("bold".to_string()));
+        assert_eq!(clip.style.font_style, "normal");
+        assert_eq!(clip.style.color, "#ffffff");
+        assert_eq!(clip.style.stroke_color.as_deref(), Some("#111827"));
+        assert_eq!(clip.style.stroke_width, Some(2.0));
+        assert_eq!(clip.style.text_align, "center");
+        assert_eq!(clip.style.vertical_align, "middle");
+        assert_eq!(clip.style.line_height, 1.2);
+        assert_eq!(clip.style.letter_spacing, 0.0);
+        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5 });
+        assert_eq!(clip.transform.scale, Point { x: 1.0, y: 1.0 });
+        assert_eq!(clip.transform.rotation, 0.0);
+        assert_eq!(clip.transform.anchor, Point { x: 0.5, y: 0.5 });
+        assert_eq!(clip.transform.opacity, 1.0);
+    }
+
+    #[test]
+    fn partial_text_style_fills_missing_fields_from_ts_defaults() {
+        // Partial style (audit R1): present fields win, each missing
+        // required field takes its `DEFAULT_TEXT_STYLE` value.
+        let clip: TextClip = serde_json::from_str(
+            r#"{"id":"text-partial","trackId":"trk-1","startTime":0,"duration":2,"text":"Hello","style":{"fontFamily":"Roboto","fontSize":20}}"#,
+        )
+        .expect("text clip with partial style must parse");
+        assert_eq!(clip.style.font_family, "Roboto");
+        assert_eq!(clip.style.font_size, 20.0);
+        assert_eq!(clip.style.font_weight, Value::String("bold".to_string()));
+        assert_eq!(clip.style.font_style, "normal");
+        assert_eq!(clip.style.color, "#ffffff");
+        assert_eq!(clip.style.text_align, "center");
+        assert_eq!(clip.style.vertical_align, "middle");
+        assert_eq!(clip.style.line_height, 1.2);
+        assert_eq!(clip.style.letter_spacing, 0.0);
+        // Absent transform still defaults as a whole.
+        assert_eq!(clip.transform.opacity, 1.0);
+        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5 });
+    }
+
+    #[test]
+    fn text_style_without_font_weight_defaults_to_bold() {
+        // Audit R7: absent `fontWeight` must become the legal
+        // `FontWeight` `"bold"` (`text/types.ts:282`), never `null`.
+        let style: TextStyle = serde_json::from_str(
+            r#"{"fontFamily":"Inter","fontSize":48,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"#,
+        )
+        .expect("text style without fontWeight must parse");
+        assert_eq!(style.font_weight, Value::String("bold".to_string()));
+
+        // A present numeric weight is preserved verbatim.
+        let weighted: TextStyle = serde_json::from_str(
+            r#"{"fontFamily":"Inter","fontSize":48,"fontWeight":700,"fontStyle":"normal","color":"#ffffff","textAlign":"center","verticalAlign":"middle","lineHeight":1.2,"letterSpacing":0}"#,
+        )
+        .expect("text style with numeric fontWeight must parse");
+        assert_eq!(weighted.font_weight, serde_json::json!(700));
+    }
+
+    #[test]
+    fn project_bins_drop_malformed_entries() {
+        // Audit R2: one malformed entry must not fail the whole load;
+        // TS `normalizeBins`/`normalizeSmartBins` drop bad entries
+        // per-entry (`media/bins.ts:170-184`, `media/smart-bins.ts:49-67`).
+        let project: Project = serde_json::from_str(
+            r##"{
+              "id": "p-legacy", "name": "Legacy bins",
+              "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                           "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": []},
+              "timeline": {},
+              "bins": [
+                {"id": "bin-1", "name": "Keep"},
+                {"id": "bin-bad"},
+                42,
+                {"id": "bin-2", "name": "Also keep", "parentId": "bin-1"}
+              ],
+              "smartBins": [
+                {"id": "smart-1", "name": "Keep", "query": "cat", "column": "all"},
+                {"id": "smart-bad", "name": "Bad"},
+                "junk"
+              ]
+            }"##,
+        )
+        .expect("project with malformed bin entries must parse");
+
+        let bins = project.bins.as_ref().expect("bins present");
+        assert_eq!(bins.len(), 2);
+        assert_eq!(bins[0].id, "bin-1");
+        assert_eq!(bins[1].id, "bin-2");
+        assert_eq!(bins[1].parent_id.as_deref(), Some("bin-1"));
+
+        let smart_bins = project.smart_bins.as_ref().expect("smartBins present");
+        assert_eq!(smart_bins.len(), 1);
+        assert_eq!(smart_bins[0].id, "smart-1");
+        assert_eq!(smart_bins[0].column, "all");
+
+        // Dropped entries stay dropped on re-serialize/re-parse.
+        let json = serde_json::to_string(&project).expect("serialize project");
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
     }
 }

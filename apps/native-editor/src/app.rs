@@ -1912,8 +1912,35 @@ impl NativeEditorApp {
                 index,
                 start_sec: clip.start_sec as f64,
                 duration_sec: clip.duration_sec as f64,
+                track_index: Some(clip.track),
             })
             .collect();
+        // T1877 follow-up: timeline track count, following the
+        // `project_name` precedence below — the typed `project_file`
+        // project first (`project.timeline.tracks`), else the raw
+        // `ProjectModel` JSON (`timeline.tracks`, mirroring
+        // `project_io::project_root`'s envelope unwrap). `None` when
+        // neither is known; never invented.
+        let timeline_track_count = self
+            .project_file
+            .as_ref()
+            .map(|f| f.project.timeline.tracks.len())
+            .or_else(|| {
+                self.project.as_ref().and_then(|p| {
+                    let root = if p.value.get("mediaLibrary").is_none() {
+                        match p.value.get("project") {
+                            Some(project) if project.is_object() => project,
+                            _ => &p.value,
+                        }
+                    } else {
+                        &p.value
+                    };
+                    root.get("timeline")
+                        .and_then(|timeline| timeline.get("tracks"))
+                        .and_then(Value::as_array)
+                        .map(|tracks| tracks.len())
+                })
+            });
         // Drain queued MCP actions before mirroring state (T731), then
         // mirror route / project / duration / selection / playhead / clips.
         let actions = {
@@ -1935,6 +1962,7 @@ impl NativeEditorApp {
                         .and_then(|p| p.name.clone())
                 });
             guard.duration_sec = duration_sec;
+            guard.timeline_track_count = timeline_track_count;
             guard.selected_clip_label = selected_clip_label;
             guard.playhead_sec = self.transport.playhead_sec;
             guard.clips = mcp_clips;
@@ -4982,6 +5010,27 @@ impl NativeEditorApp {
         }
     }
 
+    /// Push a transient toast onto [`Self::toasts`], stamped with
+    /// the current Unix time ([`now_unix_secs`]) — the clock source
+    /// [`crate::crash::ToastQueue::push`] / `render_toasts` expect
+    /// their caller to supply (AUDIT-LAYOUT-3x, T1870).
+    ///
+    /// Dual surfacing: callers keep their `status_line` assignment —
+    /// the status line remains the persistent text channel, the
+    /// toast is the transient overlay rendered per frame in
+    /// `editor_ui`. `ttl_secs <= 0` means sticky (never expires on
+    /// its own); blank/whitespace-only messages are dropped by the
+    /// queue.
+    pub(crate) fn push_toast(
+        &mut self,
+        severity: crate::crash::ToastSeverity,
+        message: &str,
+        ttl_secs: i64,
+    ) {
+        let now = now_unix_secs();
+        self.toasts.push(severity, message.to_owned(), now, ttl_secs);
+    }
+
     /// Per-frame export polling (T709): mirror the in-flight job into
     /// the dialog ([`crate::export_dialog::ExportDialogState::sync_from_queue`]),
     /// keep `status_line` on the progress percentage, and on a
@@ -5029,12 +5078,31 @@ impl NativeEditorApp {
                 // (`Done` / `Failed` / `Cancelled`); the guard keeps
                 // this arm honest if a state is ever added.
                 if state.is_terminal() {
-                    let message = match &self.export_dialog.result {
-                        Some(Ok(path)) => format!("Exported {path}"),
-                        Some(Err(error)) => format!("Export failed: {error}"),
-                        None => "Export finished".to_string(),
+                    // Dual surfacing (AUDIT-LAYOUT-3x, T1870): the
+                    // `status_line` assignment below stays the
+                    // persistent record; the matching toast is pushed
+                    // once, at the join gate further down.
+                    // `sync_from_queue` records `Done` as `Ok`,
+                    // `Failed` and `Cancelled` as `Err(..)` (the
+                    // cancelled message included), so Ok→Success /
+                    // Err→Error mirrors the message exactly; the
+                    // defensive `None` (terminal state observed
+                    // before a result synced) toasts as Info.
+                    let (message, severity) = match &self.export_dialog.result {
+                        Some(Ok(path)) => (
+                            format!("Exported {path}"),
+                            crate::crash::ToastSeverity::Success,
+                        ),
+                        Some(Err(error)) => (
+                            format!("Export failed: {error}"),
+                            crate::crash::ToastSeverity::Error,
+                        ),
+                        None => (
+                            "Export finished".to_string(),
+                            crate::crash::ToastSeverity::Info,
+                        ),
                     };
-                    self.status_line = message;
+                    self.status_line = message.clone();
                     let finished = self
                         .export_handle
                         .as_ref()
@@ -5051,6 +5119,14 @@ impl NativeEditorApp {
                         // it here, once per finished job, rather than
                         // on every poll that merely observes it.
                         self.persist_export_queue();
+                        // AUDIT-LAYOUT-3x (T1870): toast at the same
+                        // join gate as the persist above. Gating on
+                        // `finished` (which also clears `export_job_id`)
+                        // makes the toast exactly-once per job, so a
+                        // terminal state observed while the worker is
+                        // still unwinding cannot stack duplicates on
+                        // repeated polls.
+                        self.push_toast(severity, &message, EXPORT_TOAST_TTL_SECS);
                     }
                 }
             }
@@ -7394,13 +7470,22 @@ impl NativeEditorApp {
             })
         });
         if pressed {
-            self.shortcuts_open = true;
+            self.shortcuts_help_state.open = true;
         }
     }
 
     // -- editor layout ---------------------------------------------------
 
     fn editor_ui(&mut self, ctx: &egui::Context) {
+        // Toasts (AUDIT-LAYOUT-3x, T1870): rendered once per frame
+        // at the top level here — `update()` already rendered the
+        // `TopBottomPanel` menu bar (its `status_line` label is the
+        // persistent channel; toasts are the transient overlay it
+        // now complements). A toast pushed later in the frame (e.g.
+        // by `poll_export_job` via `export_window`) shows on the
+        // next frame. No-op while the queue is empty.
+        crate::crash::render_toasts(ctx, &mut self.toasts, now_unix_secs());
+
         // Zoom: `timeline_view` is authoritative; the timeline widget
         // sanitizes `px_per_sec` each frame, so copy back afterwards.
         self.timeline.px_per_sec = self.timeline_view.px_per_sec;
@@ -8920,6 +9005,100 @@ mod tests {
     }
 
     #[test]
+    fn blank_shortcuts_help_state_and_toasts_start_idle() {
+        // AUDIT-COLLAB-312 + AUDIT-LAYOUT-3x (T1870): `blank()` (the
+        // sole app constructor; `new`/`with_preview_source` delegate
+        // to it) seeds the persistent help state at
+        // `ShortcutsHelpState::default()` — closed, blank query,
+        // idle tour; the type itself has no `blank()` constructor —
+        // and an empty toast queue.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.shortcuts_help_state.open);
+        assert_eq!(app.shortcuts_help_state.query, "");
+        assert_eq!(
+            app.shortcuts_help_state.tour,
+            shortcuts_help::HelpTourState::default()
+        );
+        assert_eq!(app.shortcuts_help_state.tour.current, None);
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.toasts.len(), 0);
+    }
+
+    #[test]
+    fn shortcuts_help_state_open_and_query_survive_a_frame() {
+        // AUDIT-COLLAB-312 (T1870): the app-owned state (not the old
+        // `&mut bool` shim, which recreated the tour per frame)
+        // keeps `open` + the typed query across a rendered frame.
+        // Headless pattern mirrors the `color_window` test above /
+        // `render_stateful_window_keeps_open_and_query` in
+        // `shortcuts_help`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.shortcuts_help_state.open = true;
+        app.shortcuts_help_state.query = "redo".to_owned();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.help_windows(ctx),
+        );
+        assert!(
+            app.shortcuts_help_state.open,
+            "rendering without a close click keeps the window open"
+        );
+        assert_eq!(
+            app.shortcuts_help_state.query, "redo",
+            "rendering must not clear the typed query"
+        );
+    }
+
+    #[test]
+    fn push_toast_queues_active_toast_drops_blank_and_renders() {
+        // AUDIT-LAYOUT-3x (T1870): `push_toast` stamps with the real
+        // clock, so "active" is queried at/after that stamp via the
+        // public `ToastQueue::active(now)` (fake-`now` expiry is a
+        // pure query: created <= now, so now + ttl + 1 is expired).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.push_toast(
+            crate::crash::ToastSeverity::Success,
+            "Exported out.mp4",
+            60,
+        );
+        assert_eq!(app.toasts.len(), 1);
+        let now = now_unix_secs();
+        let active = app.toasts.active(now);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].severity, crate::crash::ToastSeverity::Success);
+        assert_eq!(active[0].message, "Exported out.mp4");
+        assert!(
+            app.toasts.active(now + 61).is_empty(),
+            "toast must be expired once now passes created + ttl"
+        );
+        // Blank/whitespace messages are dropped by the queue.
+        app.push_toast(crate::crash::ToastSeverity::Error, "  ", 60);
+        assert_eq!(app.toasts.len(), 1, "blank toast must not be stored");
+        // Render smoke (mirrors the `crash.rs` render test): one
+        // headless frame at creation time neither panics nor prunes
+        // the live toast.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| crate::crash::render_toasts(ctx, &mut app.toasts, now),
+        );
+        assert_eq!(app.toasts.len(), 1, "live toast must survive its render frame");
+    }
+
+    #[test]
     fn mcp_select_clip_hit_selects_and_mirrors_same_frame() {
         // T1116 §8 case 1: `clip_media` stays empty, so
         // `load_preview_for_selection` early-returns before any spawn.
@@ -9944,12 +10123,19 @@ mod tests {
     #[test]
     fn update_mcp_mirrors_timeline_clips_before_lock() {
         // T1348: `update_mcp` projects mirror clips into the shared
-        // snapshot (index/label/start/duration).
+        // snapshot (index/label/start/duration). T1877 follow-up:
+        // each mirrored clip also carries `track_index: Some(track)`
+        // (distinct from its mirror `index` here), and the state
+        // carries the typed project's timeline track count.
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
         app.mcp_state = Some(Arc::clone(&state));
+        // Minimal typed project: video + audio tracks (2 tracks).
+        let project_state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&project_state));
         app.timeline_clips.push(timeline::TimelineClip::new(
-            0,
+            1,
             1.5,
             2.25,
             "first",
@@ -9969,8 +10155,15 @@ mod tests {
         assert_eq!(guard.clips[0].label, "first");
         assert!((guard.clips[0].start_sec - 1.5).abs() < 1e-6);
         assert!((guard.clips[0].duration_sec - 2.25).abs() < 1e-6);
+        assert_eq!(guard.clips[0].track_index, Some(1));
         assert_eq!(guard.clips[1].index, 1);
         assert_eq!(guard.clips[1].label, "second");
+        assert_eq!(guard.clips[1].track_index, Some(0));
+        assert_eq!(
+            guard.timeline_track_count,
+            Some(2),
+            "matches the typed project file's track count (video + audio)"
+        );
     }
 
     #[test]

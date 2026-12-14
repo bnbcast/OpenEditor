@@ -1222,6 +1222,41 @@ pub fn ffmpeg_version(program: &Path) -> Result<String, String> {
     })
 }
 
+/// Whether `program` names an existing ffmpeg file (T1957): the
+/// shared spelling of the existence pre-check the runners in this
+/// module ([`ffmpeg_version`], [`probe_filter_names`], ...) do
+/// inline, for callers that probe before spawning. Exactly
+/// `program.is_file()` -- stricter than the runners' inline
+/// `exists()` checks, so an existing directory (which those checks
+/// pass through to a spawn failure) yields `false` here, as does a
+/// missing path.
+///
+/// No `PATH` search is performed, so a bare `"ffmpeg"` resolved
+/// only via `PATH` returns `false` (mirroring the T1695
+/// `resolve_ffmpeg_program` docs in `audio_probe.rs`): callers
+/// resolve the program via
+/// `crate::audio_probe::resolve_ffmpeg_program` first and pass its
+/// `PathBuf` here.
+pub fn ffmpeg_program_exists(program: &Path) -> bool {
+    program.is_file()
+}
+
+/// Require `program` to name an existing ffmpeg file (T1957):
+/// `Ok(())` iff [`ffmpeg_program_exists`] holds, else
+/// `Err("ffmpeg not found: {path}")` -- verbatim the runners'
+/// exists-check message (e.g. [`ffmpeg_version`]'s, T1715), reused
+/// so pre-spawn guards report the same deterministic string. A
+/// bare `"ffmpeg"` therefore errs the same way; resolve via
+/// `crate::audio_probe::resolve_ffmpeg_program` first (see
+/// [`ffmpeg_program_exists`]).
+pub fn require_ffmpeg_program(program: &Path) -> Result<(), String> {
+    if ffmpeg_program_exists(program) {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg not found: {}", program.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2744,6 +2779,65 @@ mod tests {
                 e.contains("failed") || e.contains("timed out") || e.contains("could not parse"),
                 "error was: {e}"
             ),
+        }
+    }
+
+    #[test]
+    fn ffmpeg_program_exists_missing_temp_file_and_directory() {
+        // Missing path: false.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1957");
+        assert!(!ffmpeg_program_exists(missing));
+
+        // Existing regular file: true.
+        let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!(
+            "openreel-ffmpeg-program-exists-t1957-{}-{counter}",
+            std::process::id()
+        ));
+        std::fs::write(&file, b"fake ffmpeg").unwrap();
+        let exists = ffmpeg_program_exists(&file);
+        let _ = std::fs::remove_file(&file);
+        assert!(exists, "temp file must exist: {}", file.display());
+
+        // Existing directories are not files.
+        assert!(!ffmpeg_program_exists(&std::env::temp_dir()));
+        assert!(!ffmpeg_program_exists(std::path::Path::new(".")));
+    }
+
+    #[test]
+    fn require_ffmpeg_program_missing_temp_file_and_directory() {
+        // Missing path: Err naming the path, verbatim the runner
+        // exists-check string.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1957");
+        let err =
+            require_ffmpeg_program(missing).expect_err("missing ffmpeg must be rejected");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "error was: {err}"
+        );
+        assert_eq!(err, format!("ffmpeg not found: {}", missing.display()));
+
+        // Existing regular file: Ok.
+        let counter = TIMED_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!(
+            "openreel-require-ffmpeg-t1957-{}-{counter}",
+            std::process::id()
+        ));
+        std::fs::write(&file, b"fake ffmpeg").unwrap();
+        let result = require_ffmpeg_program(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(result, Ok(()));
+
+        // Existing directories are rejected like missing paths.
+        for dir in [std::env::temp_dir(), std::path::PathBuf::from(".")] {
+            assert!(!ffmpeg_program_exists(&dir));
+            let err =
+                require_ffmpeg_program(&dir).expect_err("directory ffmpeg must be rejected");
+            assert!(
+                err.contains(&dir.display().to_string()),
+                "error was: {err}"
+            );
+            assert_eq!(err, format!("ffmpeg not found: {}", dir.display()));
         }
     }
 

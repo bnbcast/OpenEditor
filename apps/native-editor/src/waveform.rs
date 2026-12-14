@@ -1828,6 +1828,43 @@ pub fn peaks_range(peaks: &[f32]) -> f32 {
     max - min
 }
 
+/// Duration in seconds spanned by `peak_count` peaks at
+/// `peaks_per_second` peaks per second:
+/// `peak_count / peaks_per_second`.
+///
+/// `peaks_per_second` is sanitized defensively: a non-finite
+/// (`NaN`, `±inf`) or non-positive (`<= 0.0`) rate yields `0.0`
+/// rather than a non-finite or negative duration. A `peak_count`
+/// of `0` with a valid rate also yields `0.0`. The inverse
+/// conversion is [`peaks_per_second_for_duration`].
+pub fn peaks_duration_sec(peak_count: usize, peaks_per_second: f64) -> f64 {
+    if !peaks_per_second.is_finite() || peaks_per_second <= 0.0 {
+        return 0.0;
+    }
+    peak_count as f64 / peaks_per_second
+}
+
+/// Peaks per second needed for `peak_count` peaks to span
+/// `duration_sec` seconds: `peak_count / duration_sec`. This is
+/// the inverse of [`peaks_duration_sec`]: for a non-zero
+/// `peak_count` and valid inputs, each function undoes the other.
+///
+/// `duration_sec` is sanitized defensively, mirroring
+/// [`peaks_duration_sec`]'s handling of its rate: an invalid
+/// duration — non-finite (`NaN`, `±inf`) or non-positive
+/// (`<= 0.0`) — yields `0.0` (the documented sentinel for "no
+/// usable duration"), rather than a non-finite or negative rate.
+/// A `peak_count` of `0` with a valid duration likewise yields
+/// `0.0`, so the round trip degenerates at zero peaks:
+/// `peaks_duration_sec(0, peaks_per_second_for_duration(0, d))`
+/// is `0.0`, not `d`.
+pub fn peaks_per_second_for_duration(peak_count: usize, duration_sec: f64) -> f64 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return 0.0;
+    }
+    peak_count as f64 / duration_sec
+}
+
 /// Peak magnitude at or above which a peak counts as clipped
 /// (see [`peaks_are_clipped`] / [`clipped_peak_count`]): just below
 /// full scale, so a peak at exactly `1.0` (or above) is clipped while
@@ -4845,6 +4882,83 @@ mod tests {
         let peaks = [-0.75, 0.125, 0.5];
         let (min, max) = peaks_min_max(&peaks);
         assert_eq!(peaks_range(&peaks), max - min);
+    }
+
+    #[test]
+    fn peaks_duration_sec_is_count_over_peaks_per_second() {
+        const EPS: f64 = 1e-12;
+        // Exact fractions (exactly representable in binary).
+        assert_eq!(peaks_duration_sec(0, 50.0), 0.0);
+        assert_eq!(peaks_duration_sec(100, 50.0), 2.0);
+        assert_eq!(peaks_duration_sec(3, 2.0), 1.5);
+        assert_eq!(peaks_duration_sec(7, 2.0), 3.5);
+        assert_eq!(peaks_duration_sec(1, 8.0), 0.125);
+        // Non-terminating fractions agree within EPS.
+        assert!((peaks_duration_sec(1, 3.0) - 1.0 / 3.0).abs() <= EPS);
+        assert!((peaks_duration_sec(2, 3.0) - 2.0 / 3.0).abs() <= EPS);
+        // Sanitized rate: non-positive or non-finite yields 0.0,
+        // for any peak count.
+        for pps in [0.0, -0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(peaks_duration_sec(100, pps), 0.0, "pps={pps}");
+            assert_eq!(peaks_duration_sec(0, pps), 0.0, "pps={pps}");
+        }
+    }
+
+    #[test]
+    fn peaks_per_second_for_duration_is_count_over_duration() {
+        const EPS: f64 = 1e-12;
+        // Exact fractions (exactly representable in binary).
+        assert_eq!(peaks_per_second_for_duration(0, 2.0), 0.0);
+        assert_eq!(peaks_per_second_for_duration(100, 2.0), 50.0);
+        assert_eq!(peaks_per_second_for_duration(3, 1.5), 2.0);
+        assert_eq!(peaks_per_second_for_duration(7, 3.5), 2.0);
+        assert_eq!(peaks_per_second_for_duration(1, 0.125), 8.0);
+        // Non-terminating fractions agree within EPS.
+        assert!((peaks_per_second_for_duration(1, 3.0) - 1.0 / 3.0).abs() <= EPS);
+        assert!((peaks_per_second_for_duration(2, 3.0) - 2.0 / 3.0).abs() <= EPS);
+        // Invalid duration (non-positive or non-finite) yields the
+        // documented 0.0 sentinel, for any peak count.
+        for duration in [0.0, -0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                peaks_per_second_for_duration(100, duration),
+                0.0,
+                "duration={duration}"
+            );
+            assert_eq!(
+                peaks_per_second_for_duration(0, duration),
+                0.0,
+                "duration={duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn peaks_duration_and_peaks_per_second_are_inverses() {
+        const EPS: f64 = 1e-12;
+        // Rate -> duration -> rate round-trips (non-zero counts).
+        for (count, pps) in [(100, 50.0), (3, 2.0), (7, 13.5), (1, 3.0)] {
+            let recovered =
+                peaks_per_second_for_duration(count, peaks_duration_sec(count, pps));
+            assert!((recovered - pps).abs() <= EPS, "count={count} pps={pps}");
+        }
+        // Duration -> rate -> duration round-trips (non-zero counts).
+        for (count, duration) in [(100, 2.0), (3, 1.5), (10, 0.3), (1, 3.0)] {
+            let recovered =
+                peaks_duration_sec(count, peaks_per_second_for_duration(count, duration));
+            assert!(
+                (recovered - duration).abs() <= EPS,
+                "count={count} duration={duration}"
+            );
+        }
+        // Exact round trips where every step is binary-exact.
+        assert_eq!(
+            peaks_per_second_for_duration(100, peaks_duration_sec(100, 50.0)),
+            50.0
+        );
+        assert_eq!(
+            peaks_duration_sec(100, peaks_per_second_for_duration(100, 2.0)),
+            2.0
+        );
     }
 
     #[test]

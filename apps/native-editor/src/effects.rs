@@ -1635,6 +1635,34 @@ pub fn remove_user_preset(presets: &mut Vec<UserEffectPreset>, name: &str) -> bo
     }
 }
 
+/// Remove every user preset from `presets`, returning how many
+/// were removed (T1959).
+///
+/// Equivalent to recording `presets.len()`, calling
+/// `presets.clear()`, and returning that count: a second call on
+/// the now-empty Vec returns `0`. Only the owned user-preset Vec
+/// is touched — the built-in [`EFFECT_PRESETS`] static table is
+/// untouched (built-ins are a separate collection; they are never
+/// merged into, shadowed by, or cleared alongside user presets).
+/// Pure Vec operation; the caller owns saving with
+/// [`save_user_presets`] afterwards if it wants the cleared state
+/// persisted.
+pub fn clear_user_presets(presets: &mut Vec<UserEffectPreset>) -> usize {
+    let n = presets.len();
+    presets.clear();
+    n
+}
+
+/// Number of user presets in `presets` (T1959): exactly
+/// `presets.len()`.
+///
+/// This counts only the owned user-preset slice, not the built-in
+/// [`EFFECT_PRESETS`] table (see [`preset_names`] for the built-in
+/// count). Pure: the slice is never mutated.
+pub fn user_preset_count(presets: &[UserEffectPreset]) -> usize {
+    presets.len()
+}
+
 /// Trimmed, de-duplicated names of `presets`, sorted for display
 /// (T1896).
 ///
@@ -3444,6 +3472,30 @@ mod tests {
         assert!(remove_user_preset(&mut presets, "gamma"));
         assert!(presets.is_empty());
         assert!(!remove_user_preset(&mut presets, "Alpha"));
+    }
+
+    #[test]
+    fn clear_user_presets_returns_count_and_leaves_builtins_untouched() {
+        let builtin_before = preset_names();
+        let mut presets = vec![
+            user_preset("Alpha", state(10.0, 0.0, 0.0, 0.0)),
+            user_preset("Beta", state(0.0, 20.0, 0.0, 0.0)),
+            user_preset("Gamma", state(0.0, 0.0, 0.0, 2.0)),
+        ];
+        assert_eq!(user_preset_count(&presets), 3);
+
+        // Clearing reports how many were removed and empties the Vec.
+        assert_eq!(clear_user_presets(&mut presets), 3);
+        assert!(presets.is_empty());
+        assert_eq!(user_preset_count(&presets), 0);
+
+        // A second clear on the empty Vec removes nothing.
+        assert_eq!(clear_user_presets(&mut presets), 0);
+        assert!(presets.is_empty());
+
+        // The built-in EFFECT_PRESETS table is untouched.
+        assert_eq!(preset_names(), builtin_before);
+        assert_eq!(preset_names().len(), EFFECT_PRESETS.len());
     }
 
     #[test]

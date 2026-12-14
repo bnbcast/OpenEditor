@@ -5754,4 +5754,178 @@ mod tests {
             "no-click render of a stored cut must not mutate state"
         );
     }
+
+    #[test]
+    fn cut_transition_progress_at_table() {
+        // (cut_time_sec, duration_sec, time_sec, expected). All
+        // offsets are binary-exact fractions, so equality is exact.
+        // Centred window for cut 5.0 / duration 2.0 is [4.0, 6.0];
+        // endpoints are inclusive (0.0 / 1.0) here — contrast the
+        // strict activeness test in `transitions_at_time`.
+        let cases: [(f64, f64, f64, Option<f64>); 23] = [
+            (5.0, 2.0, 4.0, Some(0.0)),
+            (5.0, 2.0, 4.5, Some(0.25)),
+            (5.0, 2.0, 5.0, Some(0.5)),
+            (5.0, 2.0, 5.5, Some(0.75)),
+            (5.0, 2.0, 6.0, Some(1.0)),
+            (5.0, 2.0, 3.5, None),
+            (5.0, 2.0, 6.5, None),
+            // Centred window for cut 10.0 / duration 1.0 is [9.5, 10.5].
+            (10.0, 1.0, 9.5, Some(0.0)),
+            (10.0, 1.0, 9.75, Some(0.25)),
+            (10.0, 1.0, 10.0, Some(0.5)),
+            (10.0, 1.0, 10.25, Some(0.75)),
+            (10.0, 1.0, 10.5, Some(1.0)),
+            (10.0, 1.0, 11.0, None),
+            // Degenerate or non-finite input: no well-defined window.
+            (5.0, 0.0, 5.0, None),
+            (5.0, -1.0, 5.0, None),
+            (5.0, f64::NAN, 5.0, None),
+            (5.0, f64::INFINITY, 5.0, None),
+            (f64::NAN, 2.0, 5.0, None),
+            (f64::INFINITY, 2.0, 5.0, None),
+            (f64::NEG_INFINITY, 2.0, 5.0, None),
+            (5.0, 2.0, f64::NAN, None),
+            (5.0, 2.0, f64::INFINITY, None),
+            (5.0, 2.0, f64::NEG_INFINITY, None),
+        ];
+        for (cut_time_sec, duration_sec, time_sec, expected) in cases {
+            assert_eq!(
+                cut_transition_progress_at(cut_time_sec, duration_sec, time_sec),
+                expected,
+                "cut={cut_time_sec} duration={duration_sec} time={time_sec}"
+            );
+        }
+    }
+
+    #[test]
+    fn transitions_at_time_table() {
+        // Stored durations (via `set_cut`, so panel-sanitised):
+        // cut 0 -> 2.0s (half 1.0), cut 1 -> 1.0s (half 0.5),
+        // cut 2 -> 0.5s (half 0.25). All sampled times/offsets are
+        // binary-exact. Endpoints at exactly half a duration are
+        // NOT active (strict `< duration / 2`).
+        let mut state = TransitionsState::new();
+        state.set_cut(0, CutTransition::new(TransitionKind::Crossfade, 2.0));
+        state.set_cut(1, CutTransition::new(TransitionKind::Wipe, 1.0));
+        state.set_cut(2, CutTransition::new(TransitionKind::Flash, 0.5));
+        let cut_times = [5.0, 10.0, 20.0];
+        let cases: [(f64, Vec<usize>); 15] = [
+            (5.0, vec![0]),
+            (4.5, vec![0]),
+            (5.5, vec![0]),
+            (4.0, vec![]),
+            (6.0, vec![]),
+            (10.0, vec![1]),
+            (9.75, vec![1]),
+            (10.5, vec![]),
+            (20.125, vec![2]),
+            (19.75, vec![]),
+            (7.5, vec![]),
+            (f64::NAN, vec![]),
+            (f64::INFINITY, vec![]),
+            (f64::NEG_INFINITY, vec![]),
+            (2.5, vec![]),
+        ];
+        for (time_sec, expected) in cases {
+            assert_eq!(
+                transitions_at_time(&state, &cut_times, time_sec),
+                expected,
+                "time={time_sec}"
+            );
+        }
+
+        // Overlapping centred windows can both be active, in
+        // ascending index order; at 4.5 cut 1 is exactly half its
+        // duration away (strict exclusion).
+        let mut overlap = TransitionsState::new();
+        overlap.set_cut(0, CutTransition::new(TransitionKind::Crossfade, 2.0));
+        overlap.set_cut(1, CutTransition::new(TransitionKind::Crossfade, 2.0));
+        assert_eq!(
+            transitions_at_time(&overlap, &[5.0, 5.5], 5.25),
+            vec![0, 1]
+        );
+        assert_eq!(transitions_at_time(&overlap, &[5.0, 5.5], 4.5), vec![0]);
+
+        // Sparse map + length mismatch (intersection / min): only
+        // cut 1 is stored within the slice; unstored cut 0 is NOT
+        // defaulted via `selected()`, and stored cut 5 lies past
+        // `cut_times.len()` so it is ignored.
+        let mut sparse = TransitionsState::new();
+        sparse.set_cut(1, CutTransition::new(TransitionKind::Wipe, 1.0));
+        sparse.set_cut(5, CutTransition::new(TransitionKind::Crossfade, 2.0));
+        assert_eq!(
+            transitions_at_time(&sparse, &[5.0, 10.0, 20.0], 5.0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            transitions_at_time(&sparse, &[5.0, 10.0, 20.0], 10.0),
+            vec![1]
+        );
+        assert_eq!(
+            transitions_at_time(&sparse, &[5.0], 5.0),
+            Vec::<usize>::new()
+        );
+
+        // Empty state / empty slice.
+        assert_eq!(
+            transitions_at_time(&TransitionsState::new(), &[5.0], 5.0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(transitions_at_time(&state, &[], 5.0), Vec::<usize>::new());
+
+        // A non-finite cut time skips only that cut.
+        assert_eq!(
+            transitions_at_time(&state, &[f64::NAN, 10.0, 20.0], 10.0),
+            vec![1]
+        );
+        assert_eq!(
+            transitions_at_time(&state, &[f64::NAN, 10.0, 20.0], 5.0),
+            Vec::<usize>::new()
+        );
+
+        // Hand-built invalid durations (inserted directly into the
+        // pub map, bypassing `set_cut` sanitising) are never
+        // active; the one valid cut still is.
+        let mut hand = TransitionsState::new();
+        hand.cuts.insert(
+            0,
+            CutTransition {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 0.0,
+            },
+        );
+        hand.cuts.insert(
+            1,
+            CutTransition {
+                kind: TransitionKind::Crossfade,
+                duration_sec: f64::NAN,
+            },
+        );
+        hand.cuts.insert(
+            2,
+            CutTransition {
+                kind: TransitionKind::Crossfade,
+                duration_sec: -1.0,
+            },
+        );
+        hand.cuts.insert(
+            3,
+            CutTransition::new(TransitionKind::Wipe, 1.0),
+        );
+        let hand_times = [5.0, 10.0, 15.0, 20.0];
+        assert_eq!(
+            transitions_at_time(&hand, &hand_times, 5.0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            transitions_at_time(&hand, &hand_times, 10.0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            transitions_at_time(&hand, &hand_times, 15.0),
+            Vec::<usize>::new()
+        );
+        assert_eq!(transitions_at_time(&hand, &hand_times, 20.0), vec![3]);
+    }
 }

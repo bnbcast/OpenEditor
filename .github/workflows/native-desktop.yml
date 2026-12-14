@@ -451,6 +451,123 @@ jobs:
             @("## Whisper sidecar (bundled, phase 1)", "", "- Whisper: FAILED - shipping without bundled whisper-cli/model (phase 1 non-gating; see staging step log above)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
 
+      # FFmpeg sidecar staging (mirrors the whisper phase-1 pattern
+      # above): pinned eugeneware/ffmpeg-static b6.1.1 win32-x64
+      # (ffmpeg 6.1.1). URL+SHA256 pin sources, read-only:
+      # apps/desktop-tauri/scripts/fetch-ffmpeg.mjs (FS_BASE + SLOTS
+      # ["win32-x64"]: binSha256) and
+      # apps/desktop-tauri/src-tauri/binaries/MANIFEST.json
+      # (win32-x64.sha256) - the same pin ffmpeg-integration.yml
+      # fetches via the tauri fetcher and re-verifies. The asset is
+      # the bare executable (no archive to expand), so staging is
+      # download -> SHA256-verify-or-throw -> copy flat beside the
+      # exe in native-artifacts/ (same staging dir + flat layout as
+      # whisper above; the Stage step's *.exe sums glob picks
+      # ffmpeg.exe up automatically, and the upload step lists it
+      # explicitly). Hash equality with the pinned GPL build makes
+      # the fetcher's separate --enable-nonfree scan unnecessary
+      # here. No pinned byte size exists in-tree for this asset, so
+      # only the measured size is logged (never invented).
+      # ffprobe is deliberately NOT staged: no ffprobe URL+digest
+      # is pinned anywhere in-tree (ffmpeg-integration.yml D1: the
+      # b6.1.1 ffprobe asset must never be invented); the native
+      # probe path falls back to ffmpeg -i parsing until a pinned
+      # sibling ffprobe exists. Do not invent that pin here.
+      # Non-gating like whisper phase 1: continue-on-error + inner
+      # catch (a hash mismatch throws, partials are removed,
+      # ::warning:: is logged, and the bare exe ships exactly as
+      # before); marker + tripwire below mirror whisper/Mesa.
+      # Placement: after whisper staging/tripwire, before smoke,
+      # and before the Stage/packaging steps that follow smoke.
+      - name: Stage pinned ffmpeg sidecar beside exe (phase 1, non-gating)
+        if: ${{ runner.os == 'Windows' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegBuild = 'b6.1.1'
+          $ffmpegVersion = '6.1.1'
+          $ffmpegUrl = "https://github.com/eugeneware/ffmpeg-static/releases/download/$ffmpegBuild/ffmpeg-win32-x64"
+          $ffmpegSha256 = '04E1307997530F9CF2FE35CBA2CA7E8875CA91DA02F89D6C7243DF819C94AD00'
+          $stageDir = 'native-artifacts'
+          $downloadPath = Join-Path $env:RUNNER_TEMP 'ffmpeg-win32-x64.exe'
+          $stagedFfmpeg = Join-Path $stageDir 'ffmpeg.exe'
+          $markerPath = Join-Path $env:RUNNER_TEMP ".ffmpeg-staged-$($ffmpegSha256.Substring(0,8).ToLowerInvariant())"
+          function Invoke-DownloadWithRetry {
+            param(
+              [Parameter(Mandatory = $true)][string]$Url,
+              [Parameter(Mandatory = $true)][string]$OutFile,
+              [Parameter(Mandatory = $true)][string]$Label
+            )
+            $attempt = 1
+            while ($true) {
+              try {
+                Invoke-WebRequest -Uri $Url -OutFile $OutFile
+                Write-Host "${Label} downloaded on attempt ${attempt}: ${OutFile} ($((Get-Item $OutFile).Length) bytes)"
+                break
+              } catch {
+                if ($attempt -ge 3) { throw "${Label} download failed after ${attempt} attempts (${Url}): $($_.Exception.Message)" }
+                $delaySeconds = 5 * $attempt
+                Write-Host "::warning::${Label} download attempt ${attempt}/3 failed ($($_.Exception.Message)); retrying in ${delaySeconds}s"
+                Start-Sleep -Seconds $delaySeconds
+                $attempt++
+              }
+            }
+          }
+          try {
+            # Fresh marker per run: a stale marker must never make the
+            # tripwire pass for a staging attempt that failed this run.
+            Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.ffmpeg-staged-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            Invoke-DownloadWithRetry -Url $ffmpegUrl -OutFile $downloadPath -Label 'ffmpeg-win32-x64'
+            $actualSha256 = (Get-FileHash -Path $downloadPath -Algorithm SHA256).Hash
+            if ($actualSha256 -ne $ffmpegSha256) { throw "ffmpeg-win32-x64 sha256 mismatch: expected ${ffmpegSha256}, got ${actualSha256} (${ffmpegUrl})" }
+            Write-Host "ffmpeg-win32-x64 sha256 verified (${actualSha256}, $((Get-Item $downloadPath).Length) bytes)"
+            Copy-Item -Path $downloadPath -Destination $stagedFfmpeg -Force
+            Write-Host "Staged ffmpeg.exe -> ${stagedFfmpeg} ($((Get-Item $stagedFfmpeg).Length) bytes)"
+            # Internal tripwire asserts (pwsh test -s equivalents) - the
+            # marker below is written only after every check passes.
+            if (-not (Test-Path $stagedFfmpeg)) { throw "staged ffmpeg.exe missing: ${stagedFfmpeg}" }
+            if ((Get-Item $stagedFfmpeg).Length -le 0) { throw "staged ffmpeg.exe is empty: ${stagedFfmpeg}" }
+            $markerLines = @(
+              "ffmpeg_url=${ffmpegUrl}",
+              "ffmpeg_sha256=${ffmpegSha256}",
+              "ffmpeg_build=${ffmpegBuild}",
+              "ffmpeg_version=${ffmpegVersion}",
+              "staged_ffmpeg=${stagedFfmpeg}",
+              "staged_ffmpeg_size_bytes=$((Get-Item $stagedFfmpeg).Length)"
+            )
+            $markerLines | Out-File -FilePath $markerPath -Encoding utf8 -Force
+            Write-Host "FFMPEG_STATUS=ok"
+            Write-Host "Staged ffmpeg.exe beside exe in ${stageDir} (flat layout, sha256 verified); marker ${markerPath}"
+          } catch {
+            Write-Host "::warning::FFmpeg staging failed (phase 1 non-gating; shipping without bundled ffmpeg - honest degraded): $($_.Exception.Message)"
+            if (Test-Path $stagedFfmpeg) { Remove-Item -Path $stagedFfmpeg -Force -ErrorAction SilentlyContinue }
+            Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.ffmpeg-staged-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Write-Host "FFMPEG_STATUS=failed (tripwire step below will also warn; packaging ships the bare exe)"
+          }
+
+      # FFmpeg tripwire (non-gating, mirrors whisper/Mesa above): the
+      # staging step is continue-on-error + inner catch, so key off
+      # the marker plus a test -s style check on the staged file
+      # instead of the step outcome. Missing/invalid staged file =>
+      # ::warning:: plus a step-summary section; never fail here.
+      - name: Warn if FFmpeg staging failed (phase 1, ships without bundled FFmpeg)
+        if: always()
+        shell: pwsh
+        run: |
+          $stageDir = 'native-artifacts'
+          $ffmpegPath = Join-Path $stageDir 'ffmpeg.exe'
+          $marker = Get-ChildItem -Path $env:RUNNER_TEMP -Filter '.ffmpeg-staged-*' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          $ffmpegOk = (Test-Path $ffmpegPath) -and ((Get-Item $ffmpegPath -ErrorAction SilentlyContinue).Length -gt 0)
+          if ($marker -and $ffmpegOk) {
+            Write-Host "FFMPEG_STATUS=ok (marker $($marker.Name); ffmpeg.exe $((Get-Item $ffmpegPath).Length) bytes)"
+            @("## FFmpeg sidecar (bundled, phase 1)", "", "- FFmpeg: ok (ffmpeg.exe staged beside exe in native-artifacts/, sha256 verified at staging; no pinned ffprobe exists in-tree, see staging step)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } else {
+            Write-Host "::warning::FFmpeg staging failed or did not run - shipping without bundled ffmpeg (phase 1 non-gating; see staging step log)"
+            @("## FFmpeg sidecar (bundled, phase 1)", "", "- FFmpeg: FAILED - shipping without bundled ffmpeg (phase 1 non-gating; see staging step log above)") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+
       # Smoke launch of the raw built exe. windows-latest only — process/
       # window-title polling is the gate; a best-effort screenshot captured
       # while the process is still running (after the title is confirmed,
@@ -800,6 +917,8 @@ jobs:
       # step above succeeded (it stages directly into native-artifacts/,
       # beside the exe the Stage step copies in); when staging failed
       # they match nothing and the always-present exe+sums still match.
+      # The ffmpeg.exe path behaves the same way (flat beside the exe
+      # when its phase-1 staging step above succeeded).
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -809,6 +928,7 @@ jobs:
           path: |
             native-artifacts/openeditor-native.exe
             native-artifacts/SHA256SUMS.txt
+            native-artifacts/ffmpeg.exe
             native-artifacts/whisper-cli.exe
             native-artifacts/models/ggml-tiny.bin
             native-artifacts/whisper-cli-LICENSE.txt

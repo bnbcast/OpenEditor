@@ -73,8 +73,9 @@
 //! are handled sequentially, as in
 //! desktop-tauri. `tools/call` is served in-process from the
 //! [`NativeMcpState`] snapshot: `get_app_state`, `get_timeline_state`,
-//! `get_selected_clip`, `get_project_info`, `get_playback_state`,
-//! `list_pending_actions`, `list_clips` and `get_clip` are read-only
+//! `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
+//! `get_playback_state`, `list_pending_actions`, `list_clips` and
+//! `get_clip` are read-only
 //! reports (`list_pending_actions` peeks at the snapshot's queued
 //! actions without draining them; draining remains the app-side
 //! [`NativeMcpState::take_pending_actions`] consumption point;
@@ -137,7 +138,8 @@
 //!   [`NativeMcpState::tools`] (default: `get_app_state`,
 //!   `get_timeline_state`, `get_selected_clip`, `seek`,
 //!   `get_project_info`, `get_playback_state`, `list_pending_actions`,
-//!   `select_clip`, `list_clips`, `get_clip`), each with its own
+//!   `select_clip`, `list_clips`, `get_clip`, `get_timeline_summary`),
+//!   each with its own
 //!   `inputSchema` ([`NativeToolInfo::input_schema`]): `seek` requires
 //!   numeric `time_sec`, `select_clip` requires string `label` and
 //!   `get_clip` requires integer `index`; the remaining tools keep the
@@ -496,20 +498,28 @@ pub fn default_tools() -> Vec<NativeToolInfo> {
         NativeToolInfo::new_with_annotations(
             "list_clips",
             "List the clips mirrored in the native editor snapshot \
-             (count and clips: index, label, startSec and durationSec \
-             per clip). Read-only; the list is empty until the app \
-             mirrors its timeline clips into the snapshot.",
+             (count and clips: index, label, startSec, durationSec and \
+             trackIndex per clip). Read-only; the list is empty until \
+             the app mirrors its timeline clips into the snapshot.",
             NativeToolAnnotations::READ_ONLY,
         ),
         NativeToolInfo::new_with_annotations(
             "get_clip",
             "Report one mirrored clip by its zero-based index (see \
-             list_clips): index, label, startSec and durationSec. \
-             Read-only; a missing or unknown index is an invalid-params \
-             error.",
+             list_clips): index, label, startSec, durationSec and \
+             trackIndex. Read-only; a missing or unknown index is an \
+             invalid-params error.",
             NativeToolAnnotations::READ_ONLY,
         )
         .with_input_schema(get_clip_input_schema()),
+        NativeToolInfo::new_with_annotations(
+            "get_timeline_summary",
+            "Report a compact timeline summary from the native editor \
+             snapshot: track_count (null when no track count has been \
+             reported), clip_count (number of mirrored clips) and \
+             duration_sec (0 when no duration is known). Read-only.",
+            NativeToolAnnotations::READ_ONLY,
+        ),
     ]
 }
 
@@ -535,14 +545,18 @@ pub const MAX_PENDING_ACTIONS: usize = 64;
 /// `list_clips` / `get_clip`: the clip's label and its timeline
 /// position/duration in seconds, addressed by zero-based `index`
 /// (the clip's position in the mirrored list). Deliberately a small
-/// projection of the app's timeline clips — no track/media identity —
-/// for a first index-addressed cut.
+/// projection of the app's timeline clips — no media identity — for
+/// a first index-addressed cut. `track_index` is the clip's
+/// zero-based timeline track row when the app knows it (`Some`);
+/// `None` means unknown and is never invented as `0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpClipInfo {
     pub label: String,
     pub index: usize,
     pub start_sec: f64,
     pub duration_sec: f64,
+    /// Zero-based timeline track row (`None` = unknown/not reported).
+    pub track_index: Option<usize>,
 }
 
 /// Path-guard policy for future path-taking MCP tools (MIGRATION
@@ -716,6 +730,10 @@ pub struct NativeMcpState {
     /// Timeline duration in seconds (`0.0` = unknown/not reported);
     /// `get_timeline_state` reports it and `seek` clamps against it.
     pub duration_sec: f64,
+    /// Mirrored timeline track count (`None` = unknown/not reported);
+    /// `get_timeline_summary` reports it as `track_count` (`null`
+    /// when `None`). Never invented when no project is known.
+    pub timeline_track_count: Option<usize>,
     /// Label of the currently selected clip (`None` = nothing selected);
     /// `get_selected_clip` reports it.
     pub selected_clip_label: Option<String>,
@@ -786,6 +804,7 @@ impl PartialEq for NativeMcpState {
             && self.project_name == other.project_name
             && self.playhead_sec == other.playhead_sec
             && self.duration_sec == other.duration_sec
+            && self.timeline_track_count == other.timeline_track_count
             && self.selected_clip_label == other.selected_clip_label
             && self.clips == other.clips
             && self.pending == other.pending
@@ -802,6 +821,7 @@ impl NativeMcpState {
             project_name: None,
             playhead_sec: 0.0,
             duration_sec: 0.0,
+            timeline_track_count: None,
             selected_clip_label: None,
             clips: Vec::new(),
             pending: VecDeque::new(),
@@ -847,7 +867,8 @@ impl NativeMcpState {
     /// default tools (`get_app_state`, `get_timeline_state`,
     /// `get_selected_clip`, `seek`, `get_project_info`,
     /// `get_playback_state`, `list_pending_actions`, `select_clip`,
-    /// `list_clips`, `get_clip`) have handlers in this minimal host.
+    /// `list_clips`, `get_clip`, `get_timeline_summary`) have handlers
+    /// in this minimal host.
     /// Re-registering an existing name updates only its description (its
     /// annotations and input schema are kept); a newly registered tool
     /// gets the conservative [`NativeToolAnnotations::UNKNOWN`]
@@ -930,6 +951,7 @@ impl Default for NativeMcpState {
             project_name: None,
             playhead_sec: 0.0,
             duration_sec: 0.0,
+            timeline_track_count: None,
             selected_clip_label: None,
             clips: Vec::new(),
             pending: VecDeque::new(),
@@ -1802,7 +1824,8 @@ fn handle_rpc_message(
                     draining is app-side), seek (queues the clamped target for \
                     the editor to apply; applied:false, queued:true), select_clip \
                     (queues a clip selection by label; applied:false, queued:true), \
-                    and list_clips / get_clip (read the mirrored clip list by index). \
+                    list_clips / get_clip (read the mirrored clip list by index), \
+                    and get_timeline_summary (track/clip counts and duration). \
                     The full tool registry arrives in later waves.",
             }),
         )),
@@ -2084,6 +2107,20 @@ pub fn timeline_state_snapshot(state: &NativeMcpState) -> Value {
     })
 }
 
+/// `get_timeline_summary` snapshot object: the mirrored track count
+/// (`track_count` is `null` when [`NativeMcpState::timeline_track_count`]
+/// is `None`, i.e. unknown — never invented), the mirrored clip count,
+/// and the timeline duration. `duration_sec` is returned as-is:
+/// `0.0` means unknown/not reported (see
+/// [`NativeMcpState::duration_sec`]).
+pub fn timeline_summary_snapshot(state: &NativeMcpState) -> Value {
+    json!({
+        "track_count": state.timeline_track_count,
+        "clip_count": state.clips.len(),
+        "duration_sec": state.duration_sec,
+    })
+}
+
 /// `get_selected_clip` snapshot object: whether anything is selected and,
 /// when it is, its label (`selectedClipLabel` is `null` otherwise).
 pub fn selected_clip_snapshot(state: &NativeMcpState) -> Value {
@@ -2094,13 +2131,15 @@ pub fn selected_clip_snapshot(state: &NativeMcpState) -> Value {
 }
 
 /// One mirrored clip as a JSON object (`index` / `label` / `startSec` /
-/// `durationSec`), shared by `list_clips` and `get_clip`.
+/// `durationSec` / `trackIndex`), shared by `list_clips` and `get_clip`.
+/// `trackIndex` is `null` when the clip's track row is unknown.
 pub fn clip_value(clip: &McpClipInfo) -> Value {
     json!({
         "index": clip.index,
         "label": clip.label,
         "startSec": clip.start_sec,
         "durationSec": clip.duration_sec,
+        "trackIndex": clip.track_index,
     })
 }
 
@@ -2284,9 +2323,10 @@ fn make_tool_error(code: &str, message: &str, hint: &str) -> Value {
 }
 
 /// In-process `tools/call` dispatch over the state snapshot. The read
-/// tools (`get_app_state`, `get_timeline_state`, `get_selected_clip`,
-/// `get_project_info`, `get_playback_state`, `list_pending_actions`,
-/// `list_clips`, `get_clip`) report snapshot fields only;
+/// tools (`get_app_state`, `get_timeline_state`, `get_timeline_summary`,
+/// `get_selected_clip`, `get_project_info`, `get_playback_state`,
+/// `list_pending_actions`, `list_clips`, `get_clip`) report snapshot
+/// fields only;
 /// `list_pending_actions` peeks at the snapshot's pending copy and
 /// never drains it (draining remains the app-side consumption point).
 /// `seek` validates and clamps its `time_sec` argument (`positionSec`
@@ -2318,6 +2358,7 @@ fn call_tool(
     match name {
         "get_app_state" => make_tool_ok(app_state_snapshot(state)),
         "get_timeline_state" => make_tool_ok(timeline_state_snapshot(state)),
+        "get_timeline_summary" => make_tool_ok(timeline_summary_snapshot(state)),
         "get_selected_clip" => make_tool_ok(selected_clip_snapshot(state)),
         "get_project_info" => make_tool_ok(project_info_snapshot(state)),
         "get_playback_state" => make_tool_ok(playback_state_snapshot(state)),
@@ -2427,7 +2468,7 @@ fn call_tool(
         _ if state.tools.iter().any(|tool| tool.name == name) => make_tool_error(
             "UNSUPPORTED",
             &format!("Tool `{name}` is registered but not implemented in the minimal native host yet"),
-            "This minimal native MCP host implements get_app_state, get_timeline_state, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips and get_clip only; the full tool registry arrives in later waves.",
+            "This minimal native MCP host implements get_app_state, get_timeline_state, get_timeline_summary, get_selected_clip, seek, get_project_info, get_playback_state, list_pending_actions, select_clip, list_clips and get_clip only; the full tool registry arrives in later waves.",
         ),
         _ => make_tool_error(
             "NOT_FOUND",
@@ -2448,6 +2489,7 @@ mod tests {
             project_name: Some("Demo".to_string()),
             playhead_sec: 12.5,
             duration_sec: 30.0,
+            timeline_track_count: None,
             selected_clip_label: Some("Intro clip".to_string()),
             clips: vec![
                 McpClipInfo {
@@ -2455,12 +2497,14 @@ mod tests {
                     index: 0,
                     start_sec: 0.0,
                     duration_sec: 5.0,
+                    track_index: None,
                 },
                 McpClipInfo {
                     label: "Outro clip".to_string(),
                     index: 1,
                     start_sec: 5.0,
                     duration_sec: 25.0,
+                    track_index: None,
                 },
             ],
             pending: VecDeque::new(),
@@ -2845,7 +2889,7 @@ mod tests {
         // Field spellings mirror `packages/agent/src/mcp-tools.ts`
         // (`McpToolAnnotations`); desktop-tauri `mcp.rs` has none to mirror.
         let tools = default_tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
 
         // Struct level, looping over `default_tools()`: every read-only
         // tool has `readOnlyHint` true; `seek`/`select_clip` do not.
@@ -2876,7 +2920,7 @@ mod tests {
         // with name/inputSchema unchanged (tool count unaffected).
         let listed = tools_list_value(&tools);
         let array = listed.as_array().expect("tools/list result is an array");
-        assert_eq!(array.len(), 10);
+        assert_eq!(array.len(), 11);
         let read_only = json!({
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -2934,13 +2978,15 @@ mod tests {
                 "list_pending_actions",
                 "select_clip",
                 "list_clips",
-                "get_clip"
+                "get_clip",
+                "get_timeline_summary"
             ]
         );
         assert_eq!(state.route, "welcome");
         assert_eq!(state.project_name, None);
         assert_eq!(state.playhead_sec, 0.0);
         assert_eq!(state.duration_sec, 0.0);
+        assert_eq!(state.timeline_track_count, None);
         assert_eq!(state.selected_clip_label, None);
         assert!(state.clips.is_empty());
         assert!(state.pending.is_empty());
@@ -2951,11 +2997,11 @@ mod tests {
     fn register_tool_upserts_by_name() {
         let mut state = NativeMcpState::default();
         state.register_tool("get_app_state", "updated");
-        assert_eq!(state.tools.len(), 10);
+        assert_eq!(state.tools.len(), 11);
         assert_eq!(state.tools[0].description, "updated");
         state.register_tool("other_tool", "other");
-        assert_eq!(state.tools.len(), 11);
-        assert_eq!(state.tools[10].name, "other_tool");
+        assert_eq!(state.tools.len(), 12);
+        assert_eq!(state.tools[11].name, "other_tool");
     }
 
     #[test]
@@ -3036,7 +3082,8 @@ mod tests {
                 "list_pending_actions",
                 "select_clip",
                 "list_clips",
-                "get_clip"
+                "get_clip",
+                "get_timeline_summary"
             ]
         );
         // Every listed tool carries a per-tool inputSchema (specific
@@ -3064,6 +3111,28 @@ mod tests {
         assert_eq!(result["structuredContent"]["durationSec"], json!(30.0));
         let text = result["content"][0]["text"].as_str().expect("text content");
         assert!(text.contains("\"durationSec\": 30.0"), "text: {text}");
+    }
+
+    #[test]
+    fn get_timeline_summary_tool_call_returns_counts_and_duration() {
+        // sample_state: timeline_track_count is None (unknown, so
+        // track_count is null — never invented), two mirrored clips,
+        // duration_sec 30.0 returned as-is.
+        let state = sample_state();
+        assert_eq!(state.timeline_track_count, None);
+        let result = call_tool(&state, "get_timeline_summary", &json!({}), None);
+        assert_eq!(result["isError"], json!(false));
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["track_count"], Value::Null);
+        assert_eq!(structured["clip_count"], json!(2));
+        assert_eq!(structured["duration_sec"], json!(30.0));
+
+        // A reported track count is passed through as a number.
+        let mut counted = sample_state();
+        counted.timeline_track_count = Some(3);
+        let result = call_tool(&counted, "get_timeline_summary", &json!({}), None);
+        assert_eq!(result["structuredContent"]["track_count"], json!(3));
+        assert_eq!(result["structuredContent"]["clip_count"], json!(2));
     }
 
     #[test]
@@ -3683,6 +3752,7 @@ mod tests {
             "get_playback_state",
             "list_pending_actions",
             "list_clips",
+            "get_timeline_summary",
         ] {
             let schema = &by_name(name)["inputSchema"];
             assert_eq!(schema["properties"], json!({}), "{name} permissive properties");
@@ -3810,8 +3880,8 @@ mod tests {
         assert_eq!(
             structured["clips"],
             json!([
-                {"index": 0, "label": "Intro clip", "startSec": 0.0, "durationSec": 5.0},
-                {"index": 1, "label": "Outro clip", "startSec": 5.0, "durationSec": 25.0},
+                {"index": 0, "label": "Intro clip", "startSec": 0.0, "durationSec": 5.0, "trackIndex": null},
+                {"index": 1, "label": "Outro clip", "startSec": 5.0, "durationSec": 25.0, "trackIndex": null},
             ])
         );
 
@@ -3991,7 +4061,8 @@ mod tests {
                 "list_pending_actions",
                 "select_clip",
                 "list_clips",
-                "get_clip"
+                "get_clip",
+                "get_timeline_summary"
             ]
         );
         for tool in tools {
@@ -4226,7 +4297,7 @@ mod tests {
         // tool and removes none).
         let mut state =
             NativeMcpState::default().with_allowed_roots([PathBuf::from("/tmp/foo")]);
-        assert_eq!(state.tools.len(), 10);
+        assert_eq!(state.tools.len(), 11);
         assert_eq!(
             state.path_guard,
             McpPathGuard::new(vec![PathBuf::from("/tmp/foo")])
@@ -4309,7 +4380,8 @@ mod tests {
                 "list_pending_actions",
                 "select_clip",
                 "list_clips",
-                "get_clip"
+                "get_clip",
+                "get_timeline_summary"
             ]
         );
         // The shared per-tool schema rides along over stdio too.
@@ -4434,7 +4506,7 @@ mod tests {
         assert_eq!(status.port, None);
         assert_eq!(status.endpoint_path, None);
         assert_eq!(status.tool_count, state.tools.len());
-        assert_eq!(status.tool_count, 10);
+        assert_eq!(status.tool_count, 11);
         assert_eq!(status.connections_served, 0);
         assert!(!state.running);
         assert!(state.token.is_empty());

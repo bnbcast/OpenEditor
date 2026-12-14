@@ -1810,7 +1810,7 @@ fn changed_fields_between_views(
 /// field — i.e. [`count_changed_fields`] is non-zero (T1923).
 ///
 /// Scope is exactly the [`changed_fields`] field list (see
-/// [`changed_fields_between_views`]): view-only edits such as a
+/// `changed_fields_between_views`): view-only edits such as a
 /// `name`-only change do not count, and both sides are sanitized
 /// and compared with exact `==`, so values that sanitize to the
 /// same thing are not a modification. Identical views are never
@@ -1821,7 +1821,7 @@ pub fn inspector_view_is_modified(current: &ClipPropsView, baseline: &ClipPropsV
 
 /// Number of model-backed fields whose sanitized value differs
 /// between `current` and `baseline` (T1923): the length of the
-/// [`changed_fields_between_views`] list shared with
+/// `changed_fields_between_views` list shared with
 /// [`inspector_view_is_modified`], covering exactly the
 /// [`changed_fields`] fields. View-only edits such as a
 /// `name`-only change contribute `0`.

@@ -758,6 +758,50 @@ pub fn visible_text_clips(clips: &[TextClip], playhead_sec: f64) -> Vec<&TextCli
     visible_clips(clips, playhead_sec)
 }
 
+/// Indices (in slice order) of the clips visible at `time_sec` (T1952):
+/// the index counterpart of [`visible_clips`] for callers that need to
+/// address the slice (selection/mutation) rather than borrow the clips.
+/// Pure.
+///
+/// A clip is included iff its sanitized span from [`text_clip_span`]
+/// contains `time_sec` half-open, `start <= time_sec < start + duration`
+/// (visible at its start instant, gone at its end instant) — mirroring
+/// [`TextClip::is_visible_at`], so a negative finite stored start clamps
+/// to `0.0` and a non-positive/non-finite stored duration sanitizes to
+/// an empty span. A non-finite stored start is likewise never visible,
+/// as in `is_visible_at` (the explicit guard covers the case
+/// `text_clip_span` alone would sanitize to `0.0`). A non-finite
+/// `time_sec` yields an empty vec.
+pub fn text_clips_visible_at(clips: &[TextClip], time_sec: f64) -> Vec<usize> {
+    if !time_sec.is_finite() {
+        return Vec::new();
+    }
+    clips
+        .iter()
+        .enumerate()
+        .filter_map(|(index, clip)| {
+            if !clip.start_time.is_finite() {
+                return None;
+            }
+            let (start, duration) = text_clip_span(clip);
+            (time_sec >= start && time_sec < start + duration).then_some(index)
+        })
+        .collect()
+}
+
+/// Index of the topmost clip visible at `time_sec` (T1952), or `None`.
+/// Pure.
+///
+/// "Topmost" follows painter order, which is slice order: clips paint
+/// sequentially in slice order, so later clips paint over earlier ones
+/// and the topmost visible clip is the last visible one — the highest
+/// index returned by [`text_clips_visible_at`], which this delegates to
+/// so the two helpers cannot disagree. A non-finite `time_sec` yields
+/// `None`.
+pub fn topmost_text_clip_at(clips: &[TextClip], time_sec: f64) -> Option<usize> {
+    text_clips_visible_at(clips, time_sec).last().copied()
+}
+
 /// Half-open interval overlap for `[a_start, a_start+a_dur)` vs
 /// `[b_start, b_start+b_dur)`: intervals that merely touch at an endpoint
 /// do not overlap. Non-finite inputs or non-positive durations never
@@ -3036,6 +3080,95 @@ mod tests {
             runs: Vec::new(),
         }];
         assert!(visible_text_clips(&raw, 0.0).is_empty());
+    }
+
+    #[test]
+    fn text_clips_visible_at_is_half_open_and_topmost_is_last_visible() {
+        // a: [2, 5), b: [0, 10), c: [3, 6) — slice order is painter order.
+        let clips = vec![
+            clip("a", 2.0, 3.0),
+            clip("b", 0.0, 10.0),
+            clip("c", 3.0, 3.0),
+        ];
+        assert_eq!(text_clips_visible_at(&clips, 1.999), [1], "just before a starts");
+        assert_eq!(text_clips_visible_at(&clips, 2.0), [0, 1], "at a's start (inclusive)");
+        assert_eq!(text_clips_visible_at(&clips, 4.999), [0, 1, 2]);
+        assert_eq!(text_clips_visible_at(&clips, 5.0), [1, 2], "a gone at its exact end");
+        assert_eq!(text_clips_visible_at(&clips, 6.0), [1], "c gone at its exact end");
+        assert_eq!(text_clips_visible_at(&clips, 9.999), [1]);
+        assert!(text_clips_visible_at(&clips, 10.0).is_empty(), "b gone at its exact end");
+
+        // Topmost = last visible in slice/painter order.
+        assert_eq!(topmost_text_clip_at(&clips, 1.999), Some(1));
+        assert_eq!(topmost_text_clip_at(&clips, 2.0), Some(1));
+        assert_eq!(topmost_text_clip_at(&clips, 4.999), Some(2));
+        assert_eq!(topmost_text_clip_at(&clips, 5.0), Some(2));
+        assert_eq!(topmost_text_clip_at(&clips, 10.0), None);
+
+        // The indices address exactly the clips `visible_clips` returns.
+        let via_refs: Vec<&str> = visible_clips(&clips, 4.999)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        let via_indices: Vec<&str> = text_clips_visible_at(&clips, 4.999)
+            .iter()
+            .map(|&i| clips[i].id.as_str())
+            .collect();
+        assert_eq!(via_indices, via_refs);
+
+        // Empty slice and non-finite times yield empty / None.
+        let empty: &[TextClip] = &[];
+        assert!(text_clips_visible_at(empty, 0.0).is_empty());
+        assert_eq!(topmost_text_clip_at(empty, 0.0), None);
+        for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(text_clips_visible_at(&clips, bad_time).is_empty(), "{bad_time}");
+            assert_eq!(topmost_text_clip_at(&clips, bad_time), None, "{bad_time}");
+        }
+    }
+
+    #[test]
+    fn text_clips_visible_at_uses_sanitized_span_for_raw_clips() {
+        // Raw literal (pub fields bypass `new`): a negative finite start
+        // clamps to 0, so the span is [0, 5), exactly as `is_visible_at`.
+        let base = TextClip {
+            id: "x".into(),
+            start_time: -2.0,
+            duration: 5.0,
+            style: TextClipStyle::default(),
+            runs: Vec::new(),
+        };
+        let raw = [base.clone()];
+        assert!(text_clips_visible_at(&raw, -0.001).is_empty());
+        assert_eq!(text_clips_visible_at(&raw, 0.0), [0]);
+        assert_eq!(text_clips_visible_at(&raw, 3.0), [0]);
+        assert_eq!(text_clips_visible_at(&raw, 4.999), [0]);
+        assert!(text_clips_visible_at(&raw, 5.0).is_empty());
+        assert_eq!(topmost_text_clip_at(&raw, 3.0), Some(0));
+
+        // Non-finite stored start/duration and a zero duration are never
+        // visible, mirroring `is_visible_at` (not merely sanitized to 0).
+        for bad in [
+            TextClip {
+                start_time: f64::NAN,
+                ..base.clone()
+            },
+            TextClip {
+                start_time: f64::INFINITY,
+                ..base.clone()
+            },
+            TextClip {
+                duration: f64::NAN,
+                ..base.clone()
+            },
+            TextClip {
+                duration: 0.0,
+                ..base.clone()
+            },
+        ] {
+            let clips = [bad];
+            assert!(text_clips_visible_at(&clips, 0.0).is_empty());
+            assert_eq!(topmost_text_clip_at(&clips, 0.0), None);
+        }
     }
 
     // -- timing span / duration label (T1887) -----------------------------------

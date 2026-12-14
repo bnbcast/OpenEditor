@@ -428,6 +428,134 @@ pub fn sanitize_error_for_log(text: &str, secrets: &[&str]) -> String {
     sanitized.chars().take(SANITIZED_ERROR_MAX_CHARS).collect()
 }
 
+/// Whether `chars[start..]` starts with the ASCII `pattern`,
+/// ASCII-case-insensitively. Out-of-range starts never match.
+fn chars_start_with_ascii_ci(chars: &[char], start: usize, pattern: &str) -> bool {
+    let pattern_len = pattern.chars().count();
+    match chars.get(start..start + pattern_len) {
+        Some(slice) => slice
+            .iter()
+            .zip(pattern.chars())
+            .all(|(c, p)| c.to_ascii_lowercase() == p.to_ascii_lowercase()),
+        None => false,
+    }
+}
+
+/// Return a copy of `text` with secret-shaped values redacted to
+/// exactly `"[redacted]"` ([`LOG_REDACTED_PLACEHOLDER`]), for
+/// logging text whose secrets are *not* known in advance.
+///
+/// This complements [`sanitize_error_for_log`], which only replaces
+/// exact occurrences of caller-supplied secrets: the two mechanisms
+/// differ, so this function does not delegate to it. Instead it
+/// makes one direct left-to-right scan (over `Vec<char>` indices,
+/// so multi-byte Unicode text cannot panic or be split) and
+/// recognises two shapes:
+///
+/// - Query-style key parameters: `key=`, `api_key=`, or
+///   `apikey=` (the name matched ASCII-case-insensitively, longest
+///   name first, immediately followed by `=`). The value — the
+///   run up to the next `&`, whitespace, or `"` (or the end of the
+///   text) — is replaced; the name's original casing and the `=`
+///   are preserved. E.g. `?a=1&KEY=abc&b=2` becomes
+///   `?a=1&KEY=[redacted]&b=2`.
+/// - Bearer tokens: `Bearer <token>`, the scheme matched
+///   ASCII-case-insensitively and followed by whitespace. The
+///   token is the first non-whitespace run after the scheme; it is
+///   replaced while the scheme's original casing and the spacing
+///   after it are preserved: `Bearer [redacted]`.
+///
+/// Boundary and edge rules (documented choices):
+///
+/// - A name/scheme only matches at a name boundary: at the start
+///   of the text, or after a character that is not an ASCII
+///   alphanumeric, `_`, or `-`. Longer identifiers that merely
+///   contain a pattern (`monkey=…`, `mykey=…`) are therefore left
+///   unchanged, as is `key` not immediately followed by `=`
+///   (`keys=…`).
+/// - Empty values carry no material to hide and stay unchanged:
+///   a trailing `key=` (followed by a delimiter or the end of
+///   the text) and a `Bearer` with no following token are copied
+///   verbatim.
+/// - Only `&`, whitespace, and `"` end a key-parameter value, so
+///   other trailing punctuation is part of the redacted run
+///   (conservative for logs). Text outside a recognised value is
+///   otherwise unchanged, and the result is not truncated.
+///
+/// The scan is strictly left-to-right and consumed text is never
+/// rescanned, so overlapping shapes redact once: `api_key=…` is
+/// not re-matched at its inner `key=`, and in `Bearer key=abc`
+/// the whole `key=abc` token is the Bearer token.
+pub fn redact_key_param_in_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let at_name_boundary = i == 0
+            || !(chars[i - 1].is_ascii_alphanumeric()
+                || chars[i - 1] == '_'
+                || chars[i - 1] == '-');
+        if at_name_boundary {
+            // Bearer scheme.
+            if chars_start_with_ascii_ci(&chars, i, "bearer") {
+                let after_scheme = i + "bearer".len();
+                if matches!(chars.get(after_scheme), Some(c) if c.is_whitespace()) {
+                    let mut token_start = after_scheme;
+                    while token_start < chars.len() && chars[token_start].is_whitespace() {
+                        token_start += 1;
+                    }
+                    if token_start < chars.len() {
+                        let mut token_end = token_start;
+                        while token_end < chars.len() && !chars[token_end].is_whitespace() {
+                            token_end += 1;
+                        }
+                        for c in &chars[i..token_start] {
+                            out.push(*c);
+                        }
+                        out.push_str(LOG_REDACTED_PLACEHOLDER);
+                        i = token_end;
+                        continue;
+                    }
+                }
+            }
+            // Query-style key parameters, longest name first.
+            let mut name_len = None;
+            for name in ["api_key", "apikey", "key"] {
+                let len = name.chars().count();
+                if chars_start_with_ascii_ci(&chars, i, name)
+                    && matches!(chars.get(i + len), Some(&'='))
+                {
+                    name_len = Some(len);
+                    break;
+                }
+            }
+            if let Some(name_len) = name_len {
+                let value_start = i + name_len + 1;
+                let mut value_end = value_start;
+                while value_end < chars.len()
+                    && chars[value_end] != '&'
+                    && chars[value_end] != '"'
+                    && !chars[value_end].is_whitespace()
+                {
+                    value_end += 1;
+                }
+                if value_end > value_start {
+                    for c in &chars[i..value_start] {
+                        out.push(*c);
+                    }
+                    out.push_str(LOG_REDACTED_PLACEHOLDER);
+                    i = value_end;
+                    continue;
+                }
+                // Empty value: fall through and copy one char.
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Pure response parsers
 // ---------------------------------------------------------------------------
@@ -1981,6 +2109,73 @@ mod tests {
         let out = sanitize_error_for_log(&text, &["SECRET"]);
         assert_eq!(out, format!("[redacted]{}", "x".repeat(490)));
         assert_eq!(out.chars().count(), 500);
+    }
+
+    #[test]
+    fn redact_key_param_in_text_url_bearer_no_secret_and_overlaps() {
+        let cases: &[(&str, &str)] = &[
+            // URL key param in the middle: value ends at '&'.
+            (
+                "https://example.test/v1?model=g&api_key=sk-123&stream=true",
+                "https://example.test/v1?model=g&api_key=[redacted]&stream=true",
+            ),
+            // URL key param at the end, and at the start of the text.
+            (
+                "https://example.test/v1?a=1&key=sk-123",
+                "https://example.test/v1?a=1&key=[redacted]",
+            ),
+            ("key=abc", "key=[redacted]"),
+            // All name spellings; name casing is preserved.
+            ("?ApiKey=ABC123&x=1", "?ApiKey=[redacted]&x=1"),
+            ("failed KEY=ABC end", "failed KEY=[redacted] end"),
+            // '"' also ends a value (e.g. a quoted URL).
+            (
+                "\"https://x.test/?key=abc\"",
+                "\"https://x.test/?key=[redacted]\"",
+            ),
+            // Bearer header text: scheme casing/spacing preserved,
+            // following words untouched.
+            (
+                "Authorization: Bearer sk-123 rest",
+                "Authorization: Bearer [redacted] rest",
+            ),
+            (
+                "authorization: bearer   tok123\nnext",
+                "authorization: bearer   [redacted]\nnext",
+            ),
+            // No secrets: unchanged.
+            (
+                "https://x.test/?page=2&other=abc plain text",
+                "https://x.test/?page=2&other=abc plain text",
+            ),
+            ("", ""),
+            // Empty values / token-less Bearer: nothing to hide.
+            ("?key=&api_key= &apikey=", "?key=&api_key= &apikey="),
+            ("Bearer", "Bearer"),
+            ("Bearer   ", "Bearer   "),
+            // Near misses inside longer identifiers: unchanged.
+            ("monkey=banana keys=abc mykey=abc", "monkey=banana keys=abc mykey=abc"),
+            // Overlaps: each match consumed once, leftmost wins.
+            (
+                "?key=one&api_key=two&apikey=three",
+                "?key=[redacted]&api_key=[redacted]&apikey=[redacted]",
+            ),
+            ("Bearer key=abc", "Bearer [redacted]"),
+            ("key=Bearer abc", "key=[redacted] abc"),
+            // Already-redacted text is stable.
+            (
+                "key=[redacted] Bearer [redacted]",
+                "key=[redacted] Bearer [redacted]",
+            ),
+            // Unicode: char-index scan, multibyte values consumed.
+            (
+                "café 🔑 key=sécret🔑 end Bearer tøken done",
+                "café 🔑 key=[redacted] end Bearer [redacted] done",
+            ),
+        ];
+        for &(text, expected) in cases {
+            assert_eq!(redact_key_param_in_text(text), expected, "text {text:?}");
+        }
     }
 
     // -- response parsers ------------------------------------------------------

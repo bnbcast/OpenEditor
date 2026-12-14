@@ -600,6 +600,33 @@ pub fn primary_audio_language(probe: &MediaProbe) -> Option<&str> {
         .or(first.language.as_deref())
 }
 
+/// Duration label for a [`MediaProbe`] (T1958): its
+/// [`MediaProbe::duration`] (`Option<f64>` seconds) rendered by
+/// [`format_duration_secs_label`]. A missing (`None`), zero,
+/// negative or non-finite duration yields exactly `"0:00.0"`.
+pub fn probe_duration_label(probe: &MediaProbe) -> String {
+    probe
+        .duration
+        .map_or_else(|| "0:00.0".to_string(), format_duration_secs_label)
+}
+
+/// Format a duration in seconds as `"{minutes}:{seconds:04.1}"`
+/// (T1958): the total is first rounded to the nearest tenth of a
+/// second, then split -- so `65.5` is `"1:05.5"` and a value that
+/// rounds up across a minute boundary (`59.97`) is `"1:00.0"`, never
+/// `"0:60.0"`. Minutes are unpadded and unbounded (there is no hours
+/// component: `3600.0` is `"60:00.0"`). Zero, negative and
+/// non-finite (`NaN`/infinite) inputs yield exactly `"0:00.0"`.
+pub fn format_duration_secs_label(sec: f64) -> String {
+    if !sec.is_finite() || sec <= 0.0 {
+        return "0:00.0".to_string();
+    }
+    let total_tenths = (sec * 10.0).round() as u64;
+    let minutes = total_tenths / 600;
+    let seconds = (total_tenths % 600) as f64 / 10.0;
+    format!("{minutes}:{seconds:04.1}")
+}
+
 /// The `fps`/`tbr` token immediately before `needle` on a video
 /// stream line (`25 fps`, `30000/1001 fps`), gated through
 /// `parse_frame_rate` (T1285) so fraction tokens are accepted and
@@ -3683,6 +3710,61 @@ mod tests {
         assert!(has_audio(&probe));
         // Only the first stream is consulted; later streams are not scanned.
         assert_eq!(primary_audio_language(&probe), None);
+    }
+
+    // --- probe_duration_label / format_duration_secs_label (T1958) ----------
+
+    #[test]
+    fn format_duration_secs_label_table() {
+        for (sec, expected) in [
+            (0.0, "0:00.0"),
+            // Rounds down to the nearest tenth.
+            (0.04, "0:00.0"),
+            (0.06, "0:00.1"),
+            (5.5, "0:05.5"),
+            (9.96, "0:10.0"),
+            (59.94, "0:59.9"),
+            // Rounding carries across the minute boundary.
+            (59.97, "1:00.0"),
+            (60.0, "1:00.0"),
+            (65.5, "1:05.5"),
+            (83.44, "1:23.4"),
+            (83.46, "1:23.5"),
+            (600.0, "10:00.0"),
+            (3599.97, "60:00.0"),
+            // Minutes are unbounded: no hours component.
+            (3600.0, "60:00.0"),
+            (3661.5, "61:01.5"),
+        ] {
+            assert_eq!(format_duration_secs_label(sec), expected, "{sec}");
+        }
+    }
+
+    #[test]
+    fn format_duration_secs_label_invalid_is_zero() {
+        for sec in [-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(format_duration_secs_label(sec), "0:00.0", "{sec}");
+        }
+    }
+
+    #[test]
+    fn probe_duration_label_uses_duration_field() {
+        let mut probe = MediaProbe::default();
+        // Missing duration.
+        assert_eq!(probe_duration_label(&probe), "0:00.0");
+        for (duration, expected) in [
+            (65.5, "1:05.5"),
+            (59.97, "1:00.0"),
+            (0.0, "0:00.0"),
+            (-2.0, "0:00.0"),
+            (f64::NAN, "0:00.0"),
+            (f64::INFINITY, "0:00.0"),
+        ] {
+            probe.duration = Some(duration);
+            assert_eq!(probe_duration_label(&probe), expected, "{duration}");
+        }
+        probe.duration = None;
+        assert_eq!(probe_duration_label(&probe), "0:00.0");
     }
 
     // --- run_ffprobe_json / sibling_ffprobe_path (T1448) --------------------

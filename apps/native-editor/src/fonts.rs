@@ -564,6 +564,19 @@ fn user_fonts_dir_with(
     }
 }
 
+/// Whether [`user_fonts_dir`] currently exists as a directory:
+/// `user_fonts_dir().is_dir()`.
+pub fn user_fonts_dir_exists() -> bool {
+    user_fonts_dir_exists_in(&user_fonts_dir())
+}
+
+/// Core of [`user_fonts_dir_exists`] over an injected directory, for
+/// tests. `is_dir` only: a regular file (or any other non-directory)
+/// at `dir`, and a missing path, both count as `false`.
+pub fn user_fonts_dir_exists_in(dir: &Path) -> bool {
+    dir.is_dir()
+}
+
 /// Whether `path`'s extension is one of
 /// [`INSTALLABLE_FONT_EXTENSIONS`], matched case-insensitively.
 /// Paths with no extension, a trailing-dot extension, or a
@@ -1846,6 +1859,43 @@ mod tests {
             assert!(!bare.as_os_str().is_empty());
             assert!(bare.ends_with("fonts"), "{bare:?}");
         }
+    }
+
+    #[test]
+    fn user_fonts_dir_exists_in_true_for_existing_tempdir() {
+        let root = temp_install_root("existsdir");
+        let dir = root.join("userfonts");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir.is_dir());
+        assert!(user_fonts_dir_exists_in(&dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_fonts_dir_exists_in_false_for_file_at_path() {
+        let root = temp_install_root("existsfile");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("userfonts");
+        std::fs::write(&file, [1, 2, 3]).unwrap();
+        assert!(file.is_file());
+        // is_dir only: a regular file at the path counts as not existing.
+        assert!(!user_fonts_dir_exists_in(&file));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_fonts_dir_exists_in_false_for_missing_dir() {
+        let root = temp_install_root("existsmissing");
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = root.join("no-such-dir");
+        assert!(!missing.exists());
+        assert!(!user_fonts_dir_exists_in(&missing));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_fonts_dir_exists_matches_user_fonts_dir_is_dir() {
+        assert_eq!(user_fonts_dir_exists(), user_fonts_dir().is_dir());
     }
 
     #[test]

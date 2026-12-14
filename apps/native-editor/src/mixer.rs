@@ -646,6 +646,42 @@ pub fn any_soloed(tracks: &[TrackMixerState]) -> bool {
     tracks.iter().any(|track| track.soloed)
 }
 
+/// Indices (positions in [`MixerState::tracks`], in increasing
+/// order) of the tracks whose `soloed` flag is set (T1949). Empty
+/// when no track is soloed. A muted-but-soloed track is included —
+/// it still counts as the solo (see [`any_soloed`]). Pure: `state`
+/// is not mutated.
+pub fn soloed_track_indices(state: &MixerState) -> Vec<usize> {
+    state
+        .tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| track.soloed.then_some(index))
+        .collect()
+}
+
+/// Indices (positions in [`MixerState::tracks`], in increasing
+/// order) of the tracks whose `muted` flag is set (T1949). Empty
+/// when no track is muted. A track that is both muted and soloed
+/// appears in both this list and [`soloed_track_indices`]. Pure:
+/// `state` is not mutated.
+pub fn muted_track_indices(state: &MixerState) -> Vec<usize> {
+    state
+        .tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| track.muted.then_some(index))
+        .collect()
+}
+
+/// Whether any track in `state` is soloed (T1949): the
+/// [`MixerState`] form of [`any_soloed`], delegating to
+/// [`MixerState::any_soloed`]. Equivalent to
+/// `!soloed_track_indices(state).is_empty()`.
+pub fn any_track_soloed(state: &MixerState) -> bool {
+    state.any_soloed()
+}
+
 /// Pure effective-gain helper: [`TrackMixerState::effective_gain_db`]
 /// as a free function, for callers that prefer it over the method.
 pub fn effective_gain_db(track: &TrackMixerState, any_solo: bool) -> f32 {
@@ -2966,6 +3002,47 @@ mod tests {
         ]));
         // A muted-but-soloed track still counts as the solo.
         assert!(any_soloed(&[track(0.0, true, true)]));
+    }
+
+    #[test]
+    fn soloed_and_muted_track_indices_scan_state() {
+        // Empty state: no indices, no solo.
+        let empty = MixerState::default();
+        assert_eq!(soloed_track_indices(&empty), Vec::<usize>::new());
+        assert_eq!(muted_track_indices(&empty), Vec::<usize>::new());
+        assert!(!any_track_soloed(&empty));
+
+        // Neither flag anywhere.
+        let plain = MixerState::new(vec![track(0.0, false, false), track(-3.0, false, false)]);
+        assert_eq!(soloed_track_indices(&plain), Vec::<usize>::new());
+        assert_eq!(muted_track_indices(&plain), Vec::<usize>::new());
+        assert!(!any_track_soloed(&plain));
+
+        // Mixed (gain, muted, soloed) per row: a track that is both
+        // muted and soloed (row 3) appears in both lists and still
+        // counts as the solo.
+        let mixed = MixerState::new(vec![
+            track(0.0, false, false),
+            track(-6.0, true, false),
+            track(3.0, false, true),
+            track(1.5, true, true),
+        ]);
+        assert_eq!(soloed_track_indices(&mixed), vec![2, 3]);
+        assert_eq!(muted_track_indices(&mixed), vec![1, 3]);
+        assert!(any_track_soloed(&mixed));
+        // Delegation: agrees with the method and slice forms.
+        assert_eq!(any_track_soloed(&mixed), mixed.any_soloed());
+        assert_eq!(any_track_soloed(&mixed), any_soloed(&mixed.tracks));
+        assert_eq!(
+            any_track_soloed(&mixed),
+            !soloed_track_indices(&mixed).is_empty()
+        );
+
+        // Muted-only state: muted indices listed, solo still absent.
+        let muted_only = MixerState::new(vec![track(0.0, true, false), track(0.0, true, false)]);
+        assert_eq!(muted_track_indices(&muted_only), vec![0, 1]);
+        assert_eq!(soloed_track_indices(&muted_only), Vec::<usize>::new());
+        assert!(!any_track_soloed(&muted_only));
     }
 
     #[test]

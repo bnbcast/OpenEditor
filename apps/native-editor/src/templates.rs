@@ -783,6 +783,21 @@ pub fn template_total_duration_label(spec: &TemplateSpec) -> String {
     format!("{trimmed}s")
 }
 
+/// Number of text/copy slots of `spec` (`spec.text_slots.len()`). This
+/// counts copy slots only, unlike `placeholder_count` (media slots plus
+/// copy slots): the slideshow, for example, has 6 placeholders but only
+/// 1 text slot (its caption).
+pub fn template_text_slot_count(spec: &TemplateSpec) -> usize {
+    spec.text_slots.len()
+}
+
+/// Whether `spec` has any text/copy slots, i.e.
+/// [`template_text_slot_count`] is non-zero. Every built-in template
+/// does; a custom spec with `text_slots: &[]` does not.
+pub fn template_has_text_slots(spec: &TemplateSpec) -> bool {
+    !spec.text_slots.is_empty()
+}
+
 /// Monogram for a template name, mirroring the web `TemplateThumb`
 /// `initialsFor`: the first letters of the first two `[A-Za-z0-9]+`
 /// words of the name, uppercased; a single word contributes one letter,
@@ -3492,6 +3507,41 @@ mod tests {
         );
         assert_eq!(template_total_duration(&custom), 6.5);
         assert_eq!(template_total_duration_label(&custom), "6.5s");
+    }
+
+    #[test]
+    fn template_text_slot_count_counts_builtin_text_slots() {
+        // The slideshow's six placeholders are five photos plus one
+        // caption text slot.
+        assert!(template_text_slot_count(spec("builtin-slideshow")) > 0);
+        assert_eq!(template_text_slot_count(spec("builtin-slideshow")), 1);
+        assert!(template_has_text_slots(spec("builtin-slideshow")));
+        assert_eq!(template_text_slot_count(spec("builtin-lower-third")), 2);
+        assert_eq!(template_text_slot_count(spec("builtin-youtube-intro")), 1);
+        assert_eq!(template_text_slot_count(spec("builtin-product-promo")), 3);
+
+        // Every built-in has at least one text slot.
+        for template in BUILTIN_TEMPLATES {
+            assert!(template_text_slot_count(template) > 0, "{}", template.id);
+            assert!(template_has_text_slots(template), "{}", template.id);
+            assert_eq!(
+                template_has_text_slots(template),
+                template_text_slot_count(template) > 0,
+                "{}",
+                template.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_text_slot_count_empty_custom_spec_is_zero() {
+        // Empty spec: no text slots (mirrors the empty-spec fixtures in
+        // the `template_total_duration` tests above).
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_text_slot_count(&empty), 0);
+        assert!(!template_has_text_slots(&empty));
     }
 
     #[test]

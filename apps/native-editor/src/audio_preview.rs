@@ -2916,6 +2916,21 @@ impl AudioPreviewHandle {
         self.shared.ended.store(false, Ordering::SeqCst);
     }
 
+    /// Whether the preview engine thread has been spawned
+    /// (`cmd_tx.is_some()`): `true` after [`Self::try_new`] eagerly
+    /// spawns it, or after a lazy first use spawns it on demand
+    /// (e.g. `load_source`/`load_wav`/`load`/`play`) -- `false` on a
+    /// fresh [`Self::new`] handle. This means only that the engine
+    /// is present; the cpal stream is still built lazily on the
+    /// engine thread at first load/play, so this is distinct from
+    /// the output device / stream being ready. See
+    /// [`Self::backend_label`] (and [`preview_backend_label_for`]),
+    /// which composes this same engine-present predicate with the
+    /// recorded device name.
+    pub fn is_ready(&self) -> bool {
+        self.cmd_tx.is_some()
+    }
+
     /// Whether a source is currently loaded (validation passed;
     /// independent of the output device).
     pub fn is_loaded(&self) -> bool {
@@ -2994,6 +3009,14 @@ impl AudioPreviewHandle {
     pub fn backend_label(&self) -> String {
         preview_backend_label_for(self.cmd_tx.is_some(), self.device_name().as_deref())
     }
+}
+
+/// Free-function form of [`AudioPreviewHandle::is_ready`]: whether
+/// the preview engine thread has been spawned for `handle`.
+/// Delegates directly; see that method for the lazy-stream /
+/// not-device-ready distinction and [`AudioPreviewHandle::backend_label`].
+pub fn preview_engine_present(handle: &AudioPreviewHandle) -> bool {
+    handle.is_ready()
 }
 
 impl Drop for AudioPreviewHandle {
@@ -3520,6 +3543,15 @@ mod tests {
         // so the composed label is the not-initialized variant.
         let handle = AudioPreviewHandle::new();
         assert_eq!(handle.backend_label(), "Audio preview: not initialized");
+    }
+
+    #[test]
+    fn is_ready_fresh_handle_false() {
+        // A fresh handle has spawned no engine thread (lazy `new()`),
+        // so neither the method nor the free-function form is ready.
+        let handle = AudioPreviewHandle::new();
+        assert!(!handle.is_ready());
+        assert!(!preview_engine_present(&handle));
     }
 
     // --- Audio output device selection (MIGRATION 3.9.5, T1711) -------------

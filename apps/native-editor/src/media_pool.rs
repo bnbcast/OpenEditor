@@ -58,9 +58,11 @@
 //! `editor_core::probe::parse_ffmpeg_probe` via
 //! [`probe_from_stderr`]). The whole `MediaProbe` is retained
 //! through the probe channel ([`ProbeResult::probe`]), then mapped
-//! onto the item by [`apply_media_probe`] (duration, dimensions, and
-//! stream flags). editor-core owns the JSON spawn runner (T1448)
-//! and both parsers; spawning the stderr-leg program stays here
+//! onto the item by [`apply_media_probe`] (duration, dimensions,
+//! stream flags, pixel/sample aspect ratio, frame rate, video codec,
+//! colour tags, and loudness when the probe carries it). editor-core
+//! owns the JSON spawn runner (T1448) and both parsers; spawning the
+//! stderr-leg program stays here
 //! ([`probe_with_program`] / [`probe_with_program_timed`]), and the
 //! pre-wiring local parser
 //! ([`parse_duration_secs`]) remains as the fallback when the
@@ -94,6 +96,7 @@
 //! captured token before using a result.
 
 use crate::timeline;
+use editor_core::audio_probe::LoudnormStats;
 use editor_core::probe::MediaProbe;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -429,6 +432,58 @@ pub struct MediaItem {
     /// Whether the probed media carries an audio stream; `None` until
     /// probing finishes (distinguishing "unknown" from probed-false).
     pub has_audio: Option<bool>,
+    /// Probed pixel aspect ratio (e.g. `1.333` for anamorphic SAR
+    /// `4:3`; `MediaProbe::pixel_aspect_ratio`, editor-core reports it
+    /// only when not square); `None` until probing finishes, for
+    /// square/absent PAR, or media without a video stream. Carried
+    /// onto the item by [`apply_media_probe`], which overwrites it
+    /// (including with `None`) on every apply -- see there.
+    pub pixel_aspect_ratio: Option<f64>,
+    /// Probed raw sample aspect ratio token (e.g. `"4:3"`, keeping an
+    /// explicit square `"1:1"`; `MediaProbe::sample_aspect_ratio`,
+    /// T1731); `None` until probing finishes or when absent/unparseable.
+    /// Unlike [`Self::pixel_aspect_ratio`] this is the verbatim token,
+    /// not a float. Overwritten (including with `None`) on every
+    /// [`apply_media_probe`].
+    pub sample_aspect_ratio: Option<String>,
+    /// Probed frame rate in frames per second
+    /// (`MediaProbe::frame_rate`, already gated upstream to finite,
+    /// `> 0` and `<= 1000`); `None` until probing finishes or for
+    /// media without a video stream. Overwritten (including with
+    /// `None`) on every [`apply_media_probe`].
+    pub frame_rate: Option<f64>,
+    /// Probed video codec name (e.g. `"h264"`; `MediaProbe::video_codec`);
+    /// `None` until probing finishes or for media without a video
+    /// stream. Overwritten (including with `None`) on every
+    /// [`apply_media_probe`].
+    pub video_codec: Option<String>,
+    /// Probed colour primaries tag (e.g. `"bt709"`, `"bt2020"`;
+    /// `MediaProbe::color_primaries`, T1731 -- `"unknown"` /
+    /// `"unspecified"` stay `None` upstream); `None` until probing
+    /// finishes or when the probe reports none. Overwritten
+    /// (including with `None`) on every [`apply_media_probe`].
+    pub color_primaries: Option<String>,
+    /// Probed colour transfer tag (e.g. `"bt709"`, `"smpte2084"`;
+    /// `MediaProbe::color_transfer`, T1731); `None` cases as
+    /// [`Self::color_primaries`]. Overwritten (including with `None`)
+    /// on every [`apply_media_probe`].
+    pub color_transfer: Option<String>,
+    /// Probed colour space (matrix) tag (e.g. `"bt709"`, `"bt2020nc"`;
+    /// `MediaProbe::color_space`, T1731); `None` cases as
+    /// [`Self::color_primaries`]. Overwritten (including with `None`)
+    /// on every [`apply_media_probe`].
+    pub color_space: Option<String>,
+    /// Measured integrated loudness (`MediaProbe::loudness`, T1695;
+    /// `LoudnormStats` is `Copy`, so the `Option` copies on apply).
+    /// `None` until a probe that actually measured loudness is
+    /// applied: the import probe legs (ffprobe-JSON and stderr
+    /// parsers) never measure it, and `probe_with_loudness` is not
+    /// called by the import spawn path, so this stays `None` at
+    /// import until the app shell measures loudness (via
+    /// `editor_core::probe::probe_with_loudness`) and re-applies that
+    /// probe. Overwritten (including with `None`) on every
+    /// [`apply_media_probe`], exactly like the other carried fields.
+    pub loudness: Option<LoudnormStats>,
     pub thumb: Option<egui::TextureHandle>,
     /// User-assigned tags (trimmed, non-empty, deduped
     /// ASCII-case-insensitively; see [`sanitize_tags`],
@@ -460,6 +515,14 @@ impl fmt::Debug for MediaItem {
             .field("height", &self.height)
             .field("has_video", &self.has_video)
             .field("has_audio", &self.has_audio)
+            .field("pixel_aspect_ratio", &self.pixel_aspect_ratio)
+            .field("sample_aspect_ratio", &self.sample_aspect_ratio)
+            .field("frame_rate", &self.frame_rate)
+            .field("video_codec", &self.video_codec)
+            .field("color_primaries", &self.color_primaries)
+            .field("color_transfer", &self.color_transfer)
+            .field("color_space", &self.color_space)
+            .field("loudness", &self.loudness)
             .field("tags", &self.tags)
             .field("peaks", &self.peaks)
             .field("thumb_present", &self.thumb.is_some())
@@ -482,6 +545,14 @@ impl PartialEq for MediaItem {
             && self.height == other.height
             && self.has_video == other.has_video
             && self.has_audio == other.has_audio
+            && self.pixel_aspect_ratio == other.pixel_aspect_ratio
+            && self.sample_aspect_ratio == other.sample_aspect_ratio
+            && self.frame_rate == other.frame_rate
+            && self.video_codec == other.video_codec
+            && self.color_primaries == other.color_primaries
+            && self.color_transfer == other.color_transfer
+            && self.color_space == other.color_space
+            && self.loudness == other.loudness
             && self.tags == other.tags
             && self.peaks == other.peaks
             && self.thumb.as_ref().map(|t| t.id()) == other.thumb.as_ref().map(|t| t.id())
@@ -502,6 +573,14 @@ impl Clone for MediaItem {
             height: self.height,
             has_video: self.has_video,
             has_audio: self.has_audio,
+            pixel_aspect_ratio: self.pixel_aspect_ratio,
+            sample_aspect_ratio: self.sample_aspect_ratio.clone(),
+            frame_rate: self.frame_rate,
+            video_codec: self.video_codec.clone(),
+            color_primaries: self.color_primaries.clone(),
+            color_transfer: self.color_transfer.clone(),
+            color_space: self.color_space.clone(),
+            loudness: self.loudness,
             thumb: self.thumb.clone(),
             tags: self.tags.clone(),
             peaks: self.peaks.clone(),
@@ -530,6 +609,14 @@ impl MediaItem {
             height: None,
             has_video: None,
             has_audio: None,
+            pixel_aspect_ratio: None,
+            sample_aspect_ratio: None,
+            frame_rate: None,
+            video_codec: None,
+            color_primaries: None,
+            color_transfer: None,
+            color_space: None,
+            loudness: None,
             thumb: None,
             tags: Vec::new(),
             peaks: None,
@@ -1139,13 +1226,27 @@ fn sanitized_dimension(dimension: Option<u64>) -> Option<u32> {
 /// earlier behavior: a usable probed duration (see
 /// [`duration_from_probe`]) replaces `item.duration_sec`; an
 /// absent/unusable one leaves it untouched (keeps its earlier value).
-/// The dimension/stream fields are set from the probe on every apply:
+/// Every other probed field is set from the probe on every apply --
+/// overwrite semantics, including overwriting with `None` when the
+/// probe lacks the value (no stale retention across re-probes):
 /// `width`/`height` take the sanitized probe dimension (missing, zero,
-/// or overflowing `u32` becomes `None`), and
+/// or overflowing `u32` becomes `None`),
 /// `has_video`/`has_audio` become
-/// `Some(probe.has_video)` / `Some(probe.has_audio)`. Applying a probe
-/// is a successful probe, so it also clears any earlier
-/// [`MediaItem::probe_error`]. Pure and never panics.
+/// `Some(probe.has_video)` / `Some(probe.has_audio)`, and the carried
+/// fields `pixel_aspect_ratio`, `sample_aspect_ratio`, `frame_rate`,
+/// `video_codec`, `color_primaries`, `color_transfer`, `color_space`,
+/// and `loudness` become the probe's values verbatim (the probe's
+/// upstream gating -- frame-rate range, PAR not square, colour
+/// `"unknown"`/`"unspecified"` dropped -- is trusted, not re-checked;
+/// `Option<String>`s are cloned, the `f64`s and the `Copy`
+/// `LoudnormStats` are copied). Non-probe fields (`path`, `name`,
+/// `kind`, `tags`, `peaks`, `thumb`, `proxy_path`) are untouched.
+/// `loudness` is carried through only: `probe_with_loudness` is not
+/// called by the import probe path, so import probes carry `None`
+/// here until the app shell measures loudness and re-applies such a
+/// probe (this fn deliberately does not change the probe spawn
+/// path). Applying a probe is a successful probe, so it also clears any
+/// earlier [`MediaItem::probe_error`]. Pure and never panics.
 pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
     item.probe_error = None;
     if let Some(duration_sec) = duration_from_probe(probe) {
@@ -1155,6 +1256,14 @@ pub fn apply_media_probe(item: &mut MediaItem, probe: &MediaProbe) {
     item.height = sanitized_dimension(probe.height);
     item.has_video = Some(probe.has_video);
     item.has_audio = Some(probe.has_audio);
+    item.pixel_aspect_ratio = probe.pixel_aspect_ratio;
+    item.sample_aspect_ratio = probe.sample_aspect_ratio.clone();
+    item.frame_rate = probe.frame_rate;
+    item.video_codec = probe.video_codec.clone();
+    item.color_primaries = probe.color_primaries.clone();
+    item.color_transfer = probe.color_transfer.clone();
+    item.color_space = probe.color_space.clone();
+    item.loudness = probe.loudness;
 }
 
 /// Parse the whole probe out of `ffprobe`/`ffmpeg -i` stderr via
@@ -4040,6 +4149,114 @@ mod tests {
     }
 
     #[test]
+    fn apply_media_probe_carries_par_fps_codec_hdr_and_loudness() {
+        // Synthetic probe mirroring `synthetic_usable_probe`, extended
+        // with every carried field (PAR/SAR, fps, codec, HDR colour
+        // tags, loudness): no filesystem, no host ffprobe.
+        let loudness = LoudnormStats {
+            input_i: -23.5,
+            input_tp: -1.2,
+            input_lra: 7.0,
+            input_thresh: -34.0,
+            target_offset: 0.4,
+        };
+        let probe = MediaProbe {
+            duration: Some(12.5),
+            width: Some(1440),
+            height: Some(1080),
+            frame_rate: Some(23.976),
+            video_codec: Some("h264".to_string()),
+            pixel_aspect_ratio: Some(4.0 / 3.0),
+            sample_aspect_ratio: Some("4:3".to_string()),
+            color_primaries: Some("bt2020".to_string()),
+            color_transfer: Some("smpte2084".to_string()),
+            color_space: Some("bt2020nc".to_string()),
+            has_video: true,
+            has_audio: true,
+            loudness: Some(loudness),
+            ..Default::default()
+        };
+        let mut item = MediaItem::new("/media/clip.mp4");
+        // Non-probe fields must survive the apply untouched.
+        item.peaks = Some(vec![0.25, 0.5]);
+        apply_media_probe(&mut item, &probe);
+        assert_eq!(item.duration_sec, Some(12.5));
+        assert_eq!(item.pixel_aspect_ratio, Some(4.0 / 3.0));
+        assert_eq!(item.sample_aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!(item.frame_rate, Some(23.976));
+        assert_eq!(item.video_codec.as_deref(), Some("h264"));
+        assert_eq!(item.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(item.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(item.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(item.loudness, Some(loudness));
+        assert_eq!(item.peaks, Some(vec![0.25, 0.5]));
+        // Clone carries every carried field and stays equal; the
+        // manual Debug names them.
+        assert_eq!(item.clone(), item);
+        let debug = format!("{item:?}");
+        for field in [
+            "pixel_aspect_ratio",
+            "sample_aspect_ratio",
+            "frame_rate",
+            "video_codec",
+            "color_primaries",
+            "color_transfer",
+            "color_space",
+            "loudness",
+        ] {
+            assert!(debug.contains(field), "Debug missing {field}: {debug}");
+        }
+        // The carried fields participate in equality.
+        let mut other = item.clone();
+        other.frame_rate = Some(25.0);
+        assert_ne!(other, item);
+        let mut other = item.clone();
+        other.loudness = Some(LoudnormStats {
+            input_i: -20.0,
+            ..loudness
+        });
+        assert_ne!(other, item);
+    }
+
+    #[test]
+    fn apply_media_probe_absent_carried_fields_overwrite_to_none() {
+        // Overwrite semantics (matching width/height): applying a
+        // probe that lacks the carried fields clears any earlier
+        // values -- no stale retention. Duration is the one
+        // exception (absent/unusable keeps the earlier value), and
+        // non-probe fields (peaks here) are untouched.
+        let mut item = MediaItem::new("/media/clip.mp4");
+        item.duration_sec = Some(3.0);
+        item.peaks = Some(vec![0.75]);
+        item.pixel_aspect_ratio = Some(4.0 / 3.0);
+        item.sample_aspect_ratio = Some("4:3".to_string());
+        item.frame_rate = Some(23.976);
+        item.video_codec = Some("h264".to_string());
+        item.color_primaries = Some("bt2020".to_string());
+        item.color_transfer = Some("smpte2084".to_string());
+        item.color_space = Some("bt2020nc".to_string());
+        item.loudness = Some(LoudnormStats {
+            input_i: -23.5,
+            input_tp: -1.2,
+            input_lra: 7.0,
+            input_thresh: -34.0,
+            target_offset: 0.4,
+        });
+        apply_media_probe(&mut item, &MediaProbe::default());
+        assert_eq!(item.pixel_aspect_ratio, None);
+        assert_eq!(item.sample_aspect_ratio, None);
+        assert_eq!(item.frame_rate, None);
+        assert_eq!(item.video_codec, None);
+        assert_eq!(item.color_primaries, None);
+        assert_eq!(item.color_transfer, None);
+        assert_eq!(item.color_space, None);
+        assert_eq!(item.loudness, None);
+        // Duration (T1916 region) and peaks are preserved.
+        assert_eq!(item.duration_sec, Some(3.0));
+        assert_eq!(item.peaks, Some(vec![0.75]));
+    }
+
+    #[test]
     fn aspect_ratio_and_is_audio_only_cases() {
         let item = MediaItem::new("/media/clip.mp4");
         // Unprobed: no ratio, never audio-only.
@@ -4230,6 +4447,14 @@ mod tests {
         assert_eq!(item.height, None);
         assert_eq!(item.has_video, None);
         assert_eq!(item.has_audio, None);
+        assert_eq!(item.pixel_aspect_ratio, None);
+        assert_eq!(item.sample_aspect_ratio, None);
+        assert_eq!(item.frame_rate, None);
+        assert_eq!(item.video_codec, None);
+        assert_eq!(item.color_primaries, None);
+        assert_eq!(item.color_transfer, None);
+        assert_eq!(item.color_space, None);
+        assert_eq!(item.loudness, None);
         assert!(item.thumb.is_none());
     }
 

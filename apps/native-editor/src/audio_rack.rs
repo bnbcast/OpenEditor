@@ -638,6 +638,29 @@ pub fn rack_view_from_model(rack: &model::AudioRack) -> AudioRackView {
     AudioRackView::from_model(rack)
 }
 
+/// Total number of effect slots in `rack` (enabled and bypassed
+/// alike). Free-function form of [`AudioRackView::len`]. Pure.
+pub fn rack_effect_count(rack: &AudioRackView) -> usize {
+    rack.effects.len()
+}
+
+/// Number of slots in `rack` currently enabled
+/// (`effects.iter().filter(|effect| effect.enabled)`); kind is
+/// irrelevant, unknown kinds count like known ones. Free-function
+/// form of [`AudioRackView::enabled_count`]. Pure.
+pub fn rack_enabled_effect_count(rack: &AudioRackView) -> usize {
+    rack.effects.iter().filter(|effect| effect.enabled).count()
+}
+
+/// Whether `rack` is bypassed as a whole: no slot is enabled
+/// (`rack_enabled_effect_count(rack) == 0`). This includes the
+/// empty rack — with no effects there is nothing contributing, so
+/// an empty rack is bypassed — as well as a rack whose every slot
+/// is disabled. Pure.
+pub fn rack_is_bypassed(rack: &AudioRackView) -> bool {
+    rack_enabled_effect_count(rack) == 0
+}
+
 // ---------------------------------------------------------------------------
 // Panel state (rack + add-effect menu)
 // ---------------------------------------------------------------------------
@@ -1596,6 +1619,37 @@ mod tests {
         assert!(!view.is_full());
         assert_eq!(view.volume, None);
         assert_eq!(view.pan, None);
+    }
+
+    #[test]
+    fn rack_count_and_bypass_helpers_match_fixture() {
+        // Empty rack: no slots, and bypassed (enabled == 0 includes empty).
+        let empty = AudioRackView::default();
+        assert_eq!(rack_effect_count(&empty), 0);
+        assert_eq!(rack_enabled_effect_count(&empty), 0);
+        assert!(rack_is_bypassed(&empty), "empty rack counts as bypassed");
+
+        // model_rack fixture: fx-eq enabled, fx-comp bypassed.
+        let view = AudioRackView::from_model(&model_rack());
+        assert_eq!(rack_effect_count(&view), 2);
+        assert_eq!(rack_effect_count(&view), view.len());
+        assert_eq!(rack_enabled_effect_count(&view), 1);
+        assert_eq!(rack_enabled_effect_count(&view), view.enabled_count());
+        assert!(!rack_is_bypassed(&view));
+
+        // Every slot disabled -> bypassed, total unchanged.
+        let mut all_bypassed = view.clone();
+        assert!(all_bypassed.set_effect_enabled(0, false));
+        assert_eq!(rack_effect_count(&all_bypassed), 2);
+        assert_eq!(rack_enabled_effect_count(&all_bypassed), 0);
+        assert!(rack_is_bypassed(&all_bypassed));
+
+        // Every slot enabled -> not bypassed.
+        let mut all_enabled = view;
+        assert!(all_enabled.set_effect_enabled(1, true));
+        assert_eq!(rack_effect_count(&all_enabled), 2);
+        assert_eq!(rack_enabled_effect_count(&all_enabled), 2);
+        assert!(!rack_is_bypassed(&all_enabled));
     }
 
     // --- panel state: add-effect menu --------------------------------------

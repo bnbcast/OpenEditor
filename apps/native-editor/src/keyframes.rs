@@ -139,8 +139,11 @@
 //! mirroring `marker_indices_in_range` in
 //! [`crate::markers`] (T1778) — and [`nearest_keyframe_index`]
 //! returns the index nearest a query time (ties go to the earlier
-//! index). Both scan the whole slice in `O(n)` with no sorted-order
-//! assumption, and neither modifies the slice.
+//! index). [`keyframe_at_time`] (T1950) returns the first keyframe
+//! whose sanitized time equals a query time within
+//! [`KEYFRAME_TIME_EPSILON_SEC`]. These helpers scan the whole slice
+//! in `O(n)` with no sorted-order assumption, and none modifies the
+//! slice.
 //!
 //! Model-keyframe time ordering (T1932):
 //! [`sort_model_keyframes_by_time`] stable-sorts a
@@ -2139,17 +2142,20 @@ pub fn paste_keyframes(
 // ---------------------------------------------------------------------------
 //
 // Index-returning companions to the bare-secs [`copy_keyframes_in_range`]
-// (which copies and rebases times) and the typed clipboard ops above.
-// These operate directly on a `&[model::Keyframe]` slice (the time
-// field is `time`) and return positions in that slice, so callers can
-// map hits back to selection/panel rows without cloning. Both helpers
-// share one validation rule, [`valid_keyframe_sec`]: a time is usable
-// only when finite and `>= 0.0` (`-0.0` normalizes to `0.0` via
+// (which copies and rebases times) and the typed clipboard ops above,
+// plus the reference-returning exact-time lookup [`keyframe_at_time`]
+// (T1950). These operate directly on a `&[model::Keyframe]` slice (the
+// time field is `time`) and return positions in that slice (or, for
+// `keyframe_at_time`, a reference into it), so callers can map hits
+// back to selection/panel rows without cloning. These helpers share
+// one validation rule, [`valid_keyframe_sec`]: a time is usable only
+// when finite and `>= 0.0` (`-0.0` normalizes to `0.0` via
 // [`sanitize_sec`]). Invalid *stored* keyframe times are skipped
 // entirely — never coerced to `0.0` — so a corrupt `NaN`/`-inf` entry
-// cannot spuriously match a range or query starting at `0.0`. Neither
-// helper assumes the slice is sorted by time: both scan every entry
-// (`O(n)`), so they are correct on any stored order.
+// cannot spuriously match a range or query starting at `0.0`. None of
+// these helpers assumes the slice is sorted by time: they scan the
+// entries (`O(n)`; `keyframe_at_time` stops at its first match), so
+// they are correct on any stored order.
 
 /// Validated keyframe time for the range-query helpers below: `Some`
 /// (normalized through [`sanitize_sec`], so `-0.0` becomes `0.0`) only
@@ -2233,6 +2239,45 @@ pub fn nearest_keyframe_index(
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// Exact-time tolerance (seconds) for [`keyframe_at_time`]: a stored
+/// (sanitized) keyframe time counts as equal to the query time when
+/// their absolute difference is **less than or equal to** this value
+/// (so a difference of exactly `1e-9` matches; anything strictly
+/// greater does not).
+pub const KEYFRAME_TIME_EPSILON_SEC: f64 = 1e-9;
+
+/// First keyframe at exactly `time_sec` (T1950), by sanitized
+/// equality: the query time and each stored time are validated and
+/// normalized through [`valid_keyframe_sec`] (`-0.0` becomes `0.0`;
+/// non-finite or negative is rejected), and a keyframe matches when
+/// `|stored_time - time_sec| <= KEYFRAME_TIME_EPSILON_SEC`.
+/// When several keyframes match — exact duplicates, or distinct
+/// times all within the epsilon of the query — the **first in slice
+/// order** wins (not the closest), mirroring the earlier-index tie
+/// rule of [`nearest_keyframe_index`].
+///
+/// Returns `None` for an empty slice, a slice with no keyframe at a
+/// valid time within the epsilon of the query, or an invalid query
+/// time (non-finite or negative per [`valid_keyframe_sec`]; `-0.0`
+/// is valid and queries `0.0`). Invalid stored times are skipped,
+/// never coerced to `0.0`. The slice is scanned in order (`O(n)` worst
+/// case, stopping at the first match) — no sorted-order assumption —
+/// and is not modified. Unlike [`nearest_keyframe_index`], a valid
+/// query with no within-epsilon keyframe yields `None`, never the
+/// closest keyframe. Pure.
+pub fn keyframe_at_time<'a>(
+    keyframes: &'a [model::Keyframe],
+    time_sec: f64,
+) -> Option<&'a model::Keyframe> {
+    let query_sec = valid_keyframe_sec(time_sec)?;
+    keyframes.iter().find(|keyframe| {
+        valid_keyframe_sec(keyframe.time)
+            .map_or(false, |keyframe_sec| {
+                (keyframe_sec - query_sec).abs() <= KEYFRAME_TIME_EPSILON_SEC
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4754,6 +4799,143 @@ mod tests {
             kf("inf", f64::INFINITY),
         ];
         assert_eq!(nearest_keyframe_index(&all_bad, 1.0), None, "no valid times");
+    }
+
+    #[test]
+    fn keyframe_at_time_exact_first_match_epsilon_boundaries_and_unsorted() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let id_at = |keyframes: &[model::Keyframe], query: f64| {
+            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.as_str())
+        };
+        assert_eq!(KEYFRAME_TIME_EPSILON_SEC, 1e-9);
+
+        // Sorted: exact hits at the first, middle, and last times.
+        let keyframes = vec![
+            kf("a", 0.0),
+            kf("b", 2.0),
+            kf("c", 5.0),
+            kf("d", 9.0),
+            kf("e", 12.0),
+        ];
+        let before = keyframes.clone();
+        assert_eq!(id_at(&keyframes, 0.0), Some("a"), "exact first");
+        assert_eq!(id_at(&keyframes, 5.0), Some("c"), "exact middle");
+        assert_eq!(id_at(&keyframes, 12.0), Some("e"), "exact last");
+        assert_eq!(id_at(&keyframes, -0.0), Some("a"), "-0.0 query normalizes to 0.0");
+        // No keyframe within the epsilon -> None, never the nearest
+        // (contrast `nearest_keyframe_index`, which would return one).
+        assert_eq!(id_at(&keyframes, 3.0), None, "between keyframes");
+        assert_eq!(id_at(&keyframes, 100.0), None, "past the end");
+        assert_eq!(keyframes, before, "input slice untouched");
+
+        // A stored -0.0 matches query 0.0 (both sanitized to 0.0).
+        let neg_zero = vec![kf("neg-zero", -0.0)];
+        assert_eq!(id_at(&neg_zero, 0.0), Some("neg-zero"));
+
+        // Duplicate exact times: first in slice order wins (by
+        // identity, not just by id).
+        let dups = vec![kf("first", 5.0), kf("second", 5.0), kf("third", 10.0)];
+        assert!(
+            std::ptr::eq(
+                keyframe_at_time(&dups, 5.0).expect("exact duplicate hit"),
+                &dups[0]
+            ),
+            "duplicate times -> first entry"
+        );
+
+        // Distinct times both within the epsilon of the query: the
+        // first in slice order wins even when a later entry matches
+        // the query exactly (first-match, not closest-match).
+        let within = vec![kf("within-first", 5.0), kf("exact-second", 5.0 + 5e-10)];
+        assert_eq!(
+            id_at(&within, 5.0 + 5e-10),
+            Some("within-first"),
+            "first within-epsilon match wins, not closest"
+        );
+
+        // Unsorted slice: every entry is scanned (no sorted-order
+        // assumption), so hits are found at any position.
+        let unsorted = vec![kf("a", 10.0), kf("b", 0.0), kf("c", 5.0)];
+        assert_eq!(id_at(&unsorted, 5.0), Some("c"));
+        assert_eq!(id_at(&unsorted, 10.0), Some("a"));
+        assert_eq!(id_at(&unsorted, 0.0), Some("b"));
+
+        // Epsilon boundaries at a nonzero time, using margins that
+        // stay clear of binary representation noise around the
+        // boundary itself.
+        let five = vec![kf("five", 5.0)];
+        assert_eq!(id_at(&five, 5.0 + 5e-10), Some("five"), "within epsilon above");
+        assert_eq!(id_at(&five, 5.0 - 5e-10), Some("five"), "within epsilon below");
+        assert_eq!(id_at(&five, 5.0 + 2e-9), None, "outside epsilon above");
+        assert_eq!(id_at(&five, 5.0 - 2e-9), None, "outside epsilon below");
+
+        // The exact boundary (diff == epsilon, inclusive) is checked
+        // at 0.0, where the difference is the epsilon literal itself
+        // -- so the comparison is exact, not representation-dependent.
+        // The stored side mirrors the query side.
+        let zero = vec![kf("zero", 0.0)];
+        assert_eq!(
+            id_at(&zero, KEYFRAME_TIME_EPSILON_SEC),
+            Some("zero"),
+            "diff == epsilon matches (inclusive)"
+        );
+        assert_eq!(id_at(&zero, 9e-10), Some("zero"), "diff < epsilon matches");
+        assert_eq!(id_at(&zero, 2e-9), None, "diff > epsilon does not match");
+        let at_eps = vec![kf("at-eps", KEYFRAME_TIME_EPSILON_SEC)];
+        assert_eq!(id_at(&at_eps, 0.0), Some("at-eps"), "stored diff == epsilon");
+        let inside_eps = vec![kf("inside-eps", 5e-10)];
+        assert_eq!(id_at(&inside_eps, 0.0), Some("inside-eps"));
+        let outside_eps = vec![kf("outside-eps", 2e-9)];
+        assert_eq!(id_at(&outside_eps, 0.0), None, "stored diff > epsilon");
+    }
+
+    #[test]
+    fn keyframe_at_time_invalid_query_empty_and_invalid_stored_times() {
+        let kf = |id: &str, time: f64| {
+            model_keyframe(id, time, "position.x", serde_json::json!(0.0), "linear")
+        };
+        let id_at = |keyframes: &[model::Keyframe], query: f64| {
+            keyframe_at_time(keyframes, query).map(|keyframe| keyframe.id.as_str())
+        };
+        let keyframes = vec![kf("a", 0.0), kf("b", 5.0)];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -1e-12] {
+            assert_eq!(keyframe_at_time(&keyframes, bad), None, "query {bad}");
+        }
+        assert_eq!(keyframe_at_time(&[], 1.0), None, "empty slice");
+        assert_eq!(keyframe_at_time(&[], 0.0), None, "empty slice at zero");
+
+        // Invalid stored times are skipped, not coerced to 0.0: a
+        // genuine later 0.0 is still found, and the entries before
+        // it are passed over without matching.
+        let dirty = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -2.0),
+            kf("inf", f64::INFINITY),
+            kf("neg-inf", f64::NEG_INFINITY),
+            kf("zero", 0.0),
+            kf("five", 5.0),
+        ];
+        assert_eq!(id_at(&dirty, 0.0), Some("zero"));
+        assert_eq!(id_at(&dirty, 5.0), Some("five"));
+
+        // With no genuine 0.0 present, invalid entries cannot
+        // spuriously match a query at 0.0.
+        let no_zero = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -1.0),
+            kf("inf", f64::INFINITY),
+            kf("five", 5.0),
+        ];
+        assert_eq!(id_at(&no_zero, 0.0), None);
+        let all_bad = vec![
+            kf("nan", f64::NAN),
+            kf("neg", -1.0),
+            kf("inf", f64::INFINITY),
+        ];
+        assert_eq!(keyframe_at_time(&all_bad, 1.0), None, "no valid times");
+        assert_eq!(keyframe_at_time(&all_bad, 0.0), None, "no valid times at zero");
     }
 
     // -- model-keyframe time ordering (T1932) -------------------------------
