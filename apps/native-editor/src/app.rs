@@ -2228,6 +2228,42 @@ pub(crate) fn scaled_dims(width: u32, height: u32, quality: PreviewQuality) -> (
     (scaled(width), scaled(height))
 }
 
+/// Header zoom dropdown entries (T2314, wiring the T2301 pane zoom
+/// seam in `preview.rs`): `(label, percent)` pairs fed to
+/// `PreviewPane::set_zoom_percent` on selection. `Fit` and `100%`
+/// intentionally carry the same value
+/// ([`crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT`]) — picking
+/// either fits; the selected-text label for 100 is always `Fit`
+/// (see [`preview_zoom_label`]). Every other value lies inside the
+/// seam's `PREVIEW_ZOOM_MIN_PERCENT..=PREVIEW_ZOOM_MAX_PERCENT`
+/// range, so selection never needs error handling. Pure.
+pub(crate) fn preview_zoom_options() -> [(&'static str, f32); 5] {
+    [
+        ("Fit", crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT),
+        ("50%", 50.0),
+        ("100%", crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT),
+        ("200%", 200.0),
+        ("300%", 300.0),
+    ]
+}
+
+/// Selected-text label for the header zoom dropdown (T2314): the
+/// percent is sanitised first (via
+/// [`crate::preview::sanitize_zoom_percent`], the same rule
+/// `PreviewPane::zoom_percent()` applies on read), so exactly the
+/// default (100, fit) reads `Fit` and anything else reads
+/// `{pct:.0}%` — `{:.0}` rounding pinned by test (33.3 -> `33%`,
+/// 33.6 -> `34%`); out-of-range clamps and non-finite falls back to
+/// fit. Pure.
+pub(crate) fn preview_zoom_label(pct: f32) -> String {
+    let pct = crate::preview::sanitize_zoom_percent(pct);
+    if pct == crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT {
+        "Fit".to_string()
+    } else {
+        format!("{pct:.0}%")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -12444,6 +12480,17 @@ impl NativeEditorApp {
                     }
                     ui.label(format!("{} clips", self.timeline_clips.len()));
                 });
+                // T2318: floor the painted row count at the typed
+                // model's track count so a just-added clip-less track
+                // paints a row + header instead of being invisible
+                // until a clip lands. No typed project (`blank()` /
+                // mirror-only) reads `0`, leaving the widget's
+                // clip-derived (mirror) row count unchanged.
+                self.timeline.min_track_rows = self
+                    .project_file
+                    .as_ref()
+                    .map(|p| p.project.timeline.tracks.len())
+                    .unwrap_or(0);
                 outcome =
                     timeline::timeline_ui(ui, &mut self.timeline, &mut self.timeline_clips);
             });
@@ -12818,8 +12865,7 @@ impl NativeEditorApp {
             // accounts for the row. Source is enabled iff a visual
             // timeline clip with a media path is selected
             // (`preview_source_target`); there is no Multicam tab (no
-            // native multicam backend) and no zoom control
-            // (`PreviewPane` has no zoom state — it always fits).
+            // native multicam backend).
             // T2302 adds the Quality dropdown after Guides: unlike
             // zoom it needs no `preview.rs` seam, because the pane's
             // grab/pump size is exactly the loaded `PreviewSource`
@@ -12827,6 +12873,9 @@ impl NativeEditorApp {
             // the loader / Source target) — a quality change is
             // applied by reloading the selected clip at the new size
             // below, in this same frame before `preview.ui`.
+            // T2314 adds the Zoom dropdown after Quality, feeding
+            // the T2301 `PreviewPane::set_zoom_percent` seam
+            // (pane-level, paint-only — see the combo below).
             let mut clicked_tab: Option<PreviewTab> = None;
             let quality_before = self.preview_quality;
             ui.horizontal(|ui| {
@@ -12863,6 +12912,37 @@ impl NativeEditorApp {
                             );
                         }
                     });
+                // T2314 Zoom dropdown (wiring the T2301 pane zoom
+                // seam): pane-level, so it applies in both the
+                // Program and Source tabs, and paint-only —
+                // selecting an entry calls `set_zoom_percent`
+                // (which sanitises to 10..=400 / 100-fit) and never
+                // reloads/regrabs the pane (unlike Quality above,
+                // which reloads at new grab dims below). The
+                // selected text reads the pane's current zoom
+                // (`Fit` at exactly 100, else `{:.0}%`).
+                let current_zoom = self.preview.zoom_percent();
+                let current_zoom_label = preview_zoom_label(current_zoom);
+                let mut zoom_choice: Option<f32> = None;
+                egui::ComboBox::from_label("Zoom")
+                    .selected_text(current_zoom_label.as_str())
+                    .show_ui(ui, |ui| {
+                        for (label, value) in preview_zoom_options() {
+                            // Highlight by label, not value, so at
+                            // 100 only `Fit` (the selected-text
+                            // label) highlights — not the duplicate
+                            // `100%` entry carrying the same value.
+                            if ui
+                                .selectable_label(label == current_zoom_label.as_str(), label)
+                                .clicked()
+                            {
+                                zoom_choice = Some(value);
+                            }
+                        }
+                    });
+                if let Some(value) = zoom_choice {
+                    self.preview.set_zoom_percent(value);
+                }
             });
             let new_tab = preview_tab_after(self.preview_tab, clicked_tab, source_enabled);
             if new_tab != self.preview_tab {
@@ -18468,6 +18548,64 @@ mod tests {
         assert_eq!(scaled_dims(3, 5, PreviewQuality::Quarter), (2, 2));
         assert_eq!(scaled_dims(4, 4, PreviewQuality::Quarter), (2, 2));
         assert_eq!(scaled_dims(1, 0, PreviewQuality::Full), (2, 2));
+    }
+
+    #[test]
+    fn preview_zoom_options_and_label_table() {
+        // T2314: the header Zoom entries feed the T2301 seam
+        // (`PreviewPane::set_zoom_percent`); `Fit` and `100%` carry
+        // the same default-fit value on purpose.
+        assert_eq!(
+            preview_zoom_options(),
+            [
+                ("Fit", crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT),
+                ("50%", 50.0),
+                ("100%", crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT),
+                ("200%", 200.0),
+                ("300%", 300.0),
+            ]
+        );
+        // Every offered value is already inside the seam range, so
+        // `sanitize_zoom_percent` is the identity on each.
+        for (_, value) in preview_zoom_options() {
+            assert!(
+                (crate::preview::PREVIEW_ZOOM_MIN_PERCENT
+                    ..=crate::preview::PREVIEW_ZOOM_MAX_PERCENT)
+                    .contains(&value),
+                "zoom option {value} outside seam range"
+            );
+            assert_eq!(crate::preview::sanitize_zoom_percent(value), value);
+        }
+
+        // Selected-label mapping: exactly 100 reads `Fit`, anything
+        // else reads `{:.0}%` (33.3 -> `33%`, 33.6 -> `34%` pin the
+        // rounding; sanitisation clamps/falls back first).
+        assert_eq!(preview_zoom_label(100.0), "Fit");
+        assert_eq!(
+            preview_zoom_label(crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT),
+            "Fit"
+        );
+        assert_eq!(preview_zoom_label(50.0), "50%");
+        assert_eq!(preview_zoom_label(200.0), "200%");
+        assert_eq!(preview_zoom_label(300.0), "300%");
+        assert_eq!(preview_zoom_label(33.3), "33%");
+        assert_eq!(preview_zoom_label(33.6), "34%");
+        assert_eq!(preview_zoom_label(0.0), "10%");
+        assert_eq!(preview_zoom_label(999.0), "400%");
+        assert_eq!(preview_zoom_label(f32::NAN), "Fit");
+        assert_eq!(preview_zoom_label(f32::INFINITY), "Fit");
+
+        // Blank-seed seam round-trip: the pane defaults to fit, and
+        // a setter write reads back through the label fn.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.preview.zoom_percent(),
+            crate::preview::PREVIEW_ZOOM_DEFAULT_PERCENT
+        );
+        assert_eq!(preview_zoom_label(app.preview.zoom_percent()), "Fit");
+        app.preview.set_zoom_percent(200.0);
+        assert_eq!(app.preview.zoom_percent(), 200.0);
+        assert_eq!(preview_zoom_label(app.preview.zoom_percent()), "200%");
     }
 
     #[test]

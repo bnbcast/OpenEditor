@@ -1375,6 +1375,16 @@ pub struct TimelineState {
     /// Custom per-track header names, keyed by track index. Missing
     /// or empty entries fall back to [`default_track_name`].
     pub track_names: BTreeMap<usize, String>,
+    /// Minimum number of track rows to paint (T2318): the widget
+    /// paints `max(track_count(clips), min_track_rows)` rows (see
+    /// [`effective_track_rows`]), so typed model tracks that have no
+    /// clips yet still get a row + header instead of being invisible
+    /// until a clip lands on them. `0` (the default) derives the row
+    /// count from the clips alone, exactly as before. The caller sets
+    /// this before each frame (e.g. `app.rs` from
+    /// `project.timeline.tracks.len()`, `0` when there is no typed
+    /// project — the clip-derived count then applies unchanged).
+    pub min_track_rows: usize,
     /// Horizontal scroll offset in px (T944): the offset the timeline
     /// widget's [`egui::ScrollArea`] ended the last frame with
     /// (`ScrollAreaOutput.state.offset.x`, positive = scrolled
@@ -1411,6 +1421,7 @@ impl Default for TimelineState {
             track_locked: BTreeMap::new(),
             track_hidden: BTreeMap::new(),
             track_names: BTreeMap::new(),
+            min_track_rows: 0,
             scroll_x_px: 0.0,
             pending_scroll_x_px: None,
             drag: None,
@@ -5715,6 +5726,17 @@ pub fn track_count(clips: &[TimelineClip]) -> usize {
     clips.iter().map(|clip| clip.track + 1).max().unwrap_or(1)
 }
 
+/// Effective painted row count (T2318): the larger of the clip-derived
+/// row count ([`track_count`]) and the caller's declared minimum
+/// ([`TimelineState::min_track_rows`]). The minimum lets typed model
+/// tracks with no clips yet paint a row + header (named from
+/// [`TimelineState::track_names`], else the `Track N` fallback in
+/// [`default_track_name`]); with a minimum of `0` this is exactly
+/// `clip_rows`, the pre-T2318 behaviour. Pure.
+pub fn effective_track_rows(clip_rows: usize, min_rows: usize) -> usize {
+    clip_rows.max(min_rows)
+}
+
 /// Hint painted in the track-row area of an empty timeline (T2222):
 /// `Some` (the exact ≤ 60-char wording painted by
 /// `timeline_ui_readonly`) only when `clip_count` is zero, else
@@ -6187,7 +6209,11 @@ pub fn timeline_ui_readonly(
         let content_duration = declared_duration.max(visible_sec).max(1.0);
         let content_width =
             (TRACK_HEADER_WIDTH + content_duration * px_per_sec).max(available_width);
-        let rows = track_count(clips);
+        // T2318: rows derive from the clips, floored at the caller's
+        // declared minimum so clip-less typed tracks still paint
+        // (row background, header, and drag-preview clamp all read
+        // this one `rows`).
+        let rows = effective_track_rows(track_count(clips), state.min_track_rows);
         let content_height = timeline_content_height(rows);
 
         ui.set_min_width(content_width);
@@ -8525,6 +8551,62 @@ mod tests {
         assert_eq!(track_count(&[]), 1);
         assert_eq!(track_count(&[clip(0, 0.0, 1.0)]), 1);
         assert_eq!(track_count(&[clip(0, 0.0, 1.0), clip(2, 0.0, 1.0)]), 3);
+    }
+
+    #[test]
+    fn effective_track_rows_floors_clip_rows_at_the_minimum() {
+        // (clip_rows, min_rows) -> painted rows. A `0` minimum is the
+        // pre-T2318 clip-only derivation, unchanged.
+        assert_eq!(effective_track_rows(1, 0), 1);
+        assert_eq!(effective_track_rows(3, 0), 3);
+        assert_eq!(effective_track_rows(0, 0), 0);
+        // The minimum wins when it exceeds the clip-derived count —
+        // the empty typed-track case (clips only on track 0, three
+        // model tracks declared).
+        assert_eq!(effective_track_rows(1, 3), 3);
+        assert_eq!(effective_track_rows(0, 5), 5);
+        // Clip-derived rows win when they exceed the minimum, and an
+        // exact match is stable.
+        assert_eq!(effective_track_rows(4, 2), 4);
+        assert_eq!(effective_track_rows(3, 3), 3);
+        // The state default keeps the old behaviour.
+        assert_eq!(TimelineState::default().min_track_rows, 0);
+    }
+
+    #[test]
+    fn timeline_widget_paints_min_track_rows_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // Clips only on track 0, but three rows declared: the two
+        // clip-less rows must still get headers (the T2318 UX bug —
+        // a just-added empty track was invisible). Observable
+        // side effect of the painted row count: `ensure_track_headers`
+        // grows the mixer vec to the effective row count.
+        let clips = vec![clip(0, 0.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.min_track_rows = 3;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert_eq!(
+            state.track_mixer.len(),
+            3,
+            "effective rows (max of clip rows and min_track_rows) size the headers"
+        );
+        // Empty rows fall back to the existing `Track N` header name.
+        assert_eq!(state.track_name(2), "Track 3");
     }
 
     #[test]
