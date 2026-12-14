@@ -24,8 +24,9 @@
 //! [`LoopbackTransport`] is a working in-process transport (a shared
 //! bus keyed by URL, also exposed as [`loopback_pair`] for tests /
 //! demos), [`WebSocketTransport`] is the real blocking-tungstenite
-//! transport for real servers (T922 P1: one worker thread owns the
-//! socket, `ws://` only, no auto-reconnect -- see its docs), and
+//! transport for real servers (T922 P1 + P2 partial reconnect: one
+//! worker thread owns the socket, `ws://` only, bounded
+//! auto-reconnect -- see its docs), and
 //! [`WebSocketStub`] remains the honest stub beside it -- its
 //! `connect` always returns [`CollabError::NotConfigured`], so the
 //! "cloud not configured" semantics above are preserved for any
@@ -77,9 +78,10 @@
 //! the T718 sanitisers); its `Debug` redacts the key. The P1
 //! [`WebSocketTransport`] consumes this layer unchanged: hello first,
 //! welcome/peers diffed into T718 events, presence flushed once
-//! joined, app ping every 25s, and a 75s post-join silence watchdog
-//! (§2.6(iii)) that ends a dead connection when no frame arrives;
-//! auto-reconnect, `wss://` and rename handling are P2 (design §12).
+//! joined, app ping every 25s, a 75s post-join silence watchdog
+//! (§2.6(iii)) that ends a dead connection when no frame arrives,
+//! and bounded auto-reconnect with exponential backoff (P2 partial,
+//! design §7); `wss://` and rename handling are still P2 (design §12).
 //!
 //! Wire-up (integrator owns a [`PresenceState`] in app state):
 //!
@@ -1221,14 +1223,16 @@ struct WebSocketInner {
 }
 
 /// Real blocking [`CollabTransport`] over a websocket (T922 P1,
-/// design §9/§12): one dedicated worker thread owns the tungstenite
-/// socket exclusively (bounded `connect_timeout` dial +
-/// `tungstenite::client::client` handshake in the worker, `hello`
-/// first, then the pure wire layer below); the
-/// caller thread talks only through mpsc channels and an atomic
-/// live flag, so no network IO ever blocks the UI. Phase 1 is
-/// `ws://` only and single-attempt: no TLS features are enabled
-/// (`wss://` is P2) and there is no auto-reconnect (P2).
+/// P2 partial reconnect, design §7/§9/§12): one dedicated worker
+/// thread owns the tungstenite socket exclusively (bounded
+/// `connect_timeout` dial + `tungstenite::client::client`
+/// handshake in the worker, `hello` first, then the pure wire
+/// layer below); the caller thread talks only through mpsc
+/// channels and an atomic live flag, so no network IO ever blocks
+/// the UI. `ws://` only: no TLS features are enabled (`wss://` is
+/// still P2), but unlike P1 the worker now auto-reconnects with
+/// bounded exponential backoff (see below). Rename-reconnect is
+/// still P2.
 ///
 /// Identity: the [`CollabTransport::connect`] trait carries only a
 /// URL, but `hello` must be the first frame, so the hello identity
@@ -1253,37 +1257,64 @@ struct WebSocketInner {
 ///   immediately; the handshake happens in the worker.
 ///   [`CollabTransport::is_connected`] is `false` until `welcome`
 ///   arrives.
-///   Handshake/network failures surface asynchronously as
-///   [`CollabEvent::Error`] carrying the HTTP status or IO text
-///   (e.g. `collaboration handshake failed (HTTP 403 ...)`) and
-///   mark the transport disconnected -- no reconnect in P1; the
-///   caller reconnects by calling `connect` again. After `welcome`
-///   joins the room, a silence watchdog (§2.6(iii)) applies: no
-///   successful frame (message, server Ping, or Pong) for over
-///   [`WS_SILENCE_TIMEOUT`] (75 s = 3 ping intervals) ends the
-///   connection the same way, with [`WS_SILENCE_ERROR_MESSAGE`].
-///   Inbound wire `error` frames become
-///   `Error("{code}: {message}")`, and socket
-///   close frames map by code (4403 = forbidden, 4409 =
-///   client-id-in-use/replaced) into `Error` events.
+///   Retryable handshake/network failures are silent while the
+///   reconnect budget remains (design §5.5: no `Error` for
+///   transient retries): the worker waits
+///   [`reconnect_backoff_delay`] (base overridable via
+///   [`Self::with_reconnect_base`]) in command-channel slices --
+///   a disconnect queued during the wait aborts promptly -- then
+///   re-dials the same URL with the same identity via
+///   `ws_bounded_connect` and re-sends `hello`. The attempt
+///   counter resets only on `welcome` (design §7), so
+///   accept-then-drop-before-`welcome` loops exhaust the budget:
+///   initial + [`WS_RECONNECT_MAX_RECONNECTS`] reconnects, then
+///   one terminal [`CollabEvent::Error`] (the last failure text,
+///   e.g. `collaboration handshake failed (HTTP 403 ...)`) via
+///   `ws_fail`, marked disconnected. Close frames 4403
+///   (forbidden) and 4409 (client-id-in-use/replaced) are
+///   terminal with no reconnect (design §5.5/§7: a single `Error`
+///   event); other close frames retry within budget. After
+///   `welcome` joins the room, a silence watchdog (§2.6(iii),
+///   T1631) applies: no successful frame (message, server Ping,
+///   or Pong) for over [`WS_SILENCE_TIMEOUT`] (75 s = 3 ping
+///   intervals) ends the connection the same retryable way, with
+///   [`WS_SILENCE_ERROR_MESSAGE`] as its failure text;
+///   `last_rx` is armed at `welcome`, so a reconnect resets the
+///   watchdog clock at its join. Inbound wire `error` frames
+///   become `Error("{code}: {message}")` without ending the
+///   connection (existing P1 behaviour).
 /// * Connecting to the URL already live is an idempotent `Ok(())`;
 ///   connecting elsewhere first disconnects the old worker (close
 ///   1000 `"left"`).
 ///
+/// `hello.lastSeq` MUST stay `null` on every attempt, initial
+/// and reconnects alike (T1086 warning): this presence-only
+/// parser deliberately discards the `welcome` snapshot/`ops`
+/// payloads, so sending the tracked `welcome.seq` back as a
+/// resume point would claim replay state the client threw away
+/// (the server might then send only the log tail, silently
+/// losing the snapshot). This deliberately deviates from design
+/// §5.4's `lastSeq` tracking until snapshot/ops handling lands;
+/// the same identity is always re-sent.
+///
 /// Presence: [`Self::send_presence`] sanitizes and posts to the
-/// worker, which keeps only the latest (coalescing bursts), holds
-/// it until `welcome`, then flushes it and dedupes identical
-/// consecutive frames. Before any `connect` it goes nowhere (stub
-/// parity). Name/colour are not in the wire presence frame (they
-/// live only in `hello`): changing them takes effect on the next
+/// worker, which keeps only the latest (coalescing bursts,
+/// including during a reconnect backoff), holds it until
+/// `welcome`, then flushes it and dedupes identical consecutive
+/// frames per connection (the dedupe resets on reconnect, and
+/// the retained latest presence is re-published after re-join).
+/// Before any `connect` it goes nowhere (stub parity).
+/// Name/colour are not in the wire presence frame (they live
+/// only in `hello`): changing them takes effect on the next
 /// connect via a new [`Self::with_identity`] -- the automatic
 /// rename-reconnect is P2.
 ///
 /// `disconnect` signals the worker (best-effort close 1000
-/// `"left"`), then joins it with a bounded wait (so dropping or
-/// disconnecting during a still-blocking handshake detaches
-/// instead of hanging the caller). Dropping a connected transport
-/// does the same.
+/// `"left"` on a live socket; during a backoff wait it aborts
+/// the wait promptly with no further attempt), then joins it
+/// with a bounded wait (so dropping or disconnecting during a
+/// still-blocking handshake detaches instead of hanging the
+/// caller). Dropping a connected transport does the same.
 ///
 /// Unlike the stub this type cannot derive `Clone`/`PartialEq`/
 /// `Eq` (it owns channels and a thread handle); `Default` is
@@ -1293,6 +1324,7 @@ pub struct WebSocketTransport {
     inner: Option<WebSocketInner>,
     identity: Option<CollabIdentity>,
     attempted_url: Option<String>,
+    reconnect_base: Duration,
 }
 
 impl WebSocketTransport {
@@ -1303,6 +1335,7 @@ impl WebSocketTransport {
             inner: None,
             identity: None,
             attempted_url: None,
+            reconnect_base: WS_RECONNECT_BASE_DELAY,
         }
     }
 
@@ -1319,6 +1352,27 @@ impl WebSocketTransport {
     /// The identity set via [`Self::with_identity`], if any.
     pub fn identity(&self) -> Option<&CollabIdentity> {
         self.identity.as_ref()
+    }
+
+    /// Builder: set the base reconnect-backoff delay (`attempt=0`
+    /// delay, doubling per attempt, capped at
+    /// [`WS_RECONNECT_MAX_DELAY`]; default
+    /// [`WS_RECONNECT_BASE_DELAY`] = 1s per design §7). Tests/app
+    /// code can shorten it so reconnect budgets exhaust fast; a
+    /// zero base retries immediately (still bounded by
+    /// [`WS_RECONNECT_MAX_RECONNECTS`]). Calling this while
+    /// connected stores the base for the *next* `connect` only;
+    /// the live worker keeps the base it was spawned with.
+    pub fn with_reconnect_base(mut self, reconnect_base: Duration) -> Self {
+        self.reconnect_base = reconnect_base;
+        self
+    }
+
+    /// The reconnect-backoff base set via
+    /// [`Self::with_reconnect_base`] (default
+    /// [`WS_RECONNECT_BASE_DELAY`]).
+    pub fn reconnect_base(&self) -> Duration {
+        self.reconnect_base
     }
 
     /// The last non-blank URL a `connect` attempt was made with
@@ -1343,6 +1397,7 @@ impl fmt::Debug for WebSocketTransport {
             .field("url", &url)
             .field("connected", &self.is_connected())
             .field("identity", &self.identity)
+            .field("reconnect_base", &self.reconnect_base)
             .finish()
     }
 }
@@ -1415,8 +1470,9 @@ fn ws_err_is_would_block(error: &tungstenite::Error) -> bool {
 }
 
 /// Send one text frame, retrying would-block flushes briefly. Any
-/// other error is returned to the caller (which maps it to a
-/// terminal `Error` event -- no reconnect in P1).
+/// other error is returned to the caller, which treats it as a
+/// connection failure (bounded reconnect, or terminal on
+/// exhaustion).
 fn ws_send_text<S: std::io::Read + std::io::Write>(
     socket: &mut tungstenite::WebSocket<S>,
     text: String,
@@ -1547,7 +1603,8 @@ fn ws_bounded_connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, St
 
 /// Map a peer close frame to the `Error` event text (design §5.5):
 /// 4403 is the server's bad-key `forbidden`, 4409 a clientId
-/// clash/replacement; both are terminal in P1 (no reconnect).
+/// clash/replacement; both are terminal (no reconnect, design
+/// §5.5/§7 -- see [`ws_close_is_terminal`]).
 fn ws_close_error_message(frame: Option<CloseFrame>) -> String {
     match frame {
         Some(frame) => {
@@ -1568,6 +1625,19 @@ fn ws_close_error_message(frame: Option<CloseFrame>) -> String {
         }
         None => "connection closed".to_string(),
     }
+}
+
+/// Whether a peer close frame is terminal with no reconnect
+/// (design §5.5/§7): 4403 `forbidden` (bad/absent key -- retrying
+/// with the same key cannot succeed) and 4409
+/// client-id-in-use/replaced (retrying with the same clientId
+/// would loop/replace). Every other close is a retryable drop
+/// within the reconnect budget.
+fn ws_close_is_terminal(frame: &Option<CloseFrame>) -> bool {
+    matches!(
+        frame.as_ref().map(|frame| u16::from(frame.code)),
+        Some(4403) | Some(4409)
+    )
 }
 
 /// `peers` with our own client ids removed (the transport-side
@@ -1630,8 +1700,9 @@ fn ws_emit_error(event_tx: &mpsc::Sender<CollabEvent>, message: String) {
 }
 
 /// Terminal worker failure: clear the live flag and emit one
-/// `Error` event (the caller then returns, ending the thread --
-/// no reconnect in P1).
+/// `Error` event (the caller then returns, ending the thread).
+/// Used directly for terminal close codes and, in the worker's
+/// outer loop, when the bounded reconnect budget is exhausted.
 fn ws_fail(event_tx: &mpsc::Sender<CollabEvent>, live: &AtomicBool, message: String) {
     live.store(false, Ordering::SeqCst);
     ws_emit_error(event_tx, message);
@@ -1649,53 +1720,80 @@ pub(crate) fn silence_watchdog_expired(last_rx: Instant, now: Instant, window: D
     now.saturating_duration_since(last_rx) > window
 }
 
-/// The [`WebSocketTransport`] worker thread: connect, hello, then a
-/// poll loop (command drain -> presence flush -> ping check ->
-/// silence-watchdog check -> socket read with a short read timeout).
-/// Owns the socket exclusively; failures emit one terminal `Error`
-/// event, clear `live`, and exit the thread (NO auto-reconnect in
-/// P1 -- P2 wraps this loop in the backoff policy, reusing the
-/// tracked last seq).
-fn ws_worker(
-    url: String,
-    identity: CollabIdentity,
-    cmd_rx: mpsc::Receiver<WsCmd>,
-    event_tx: mpsc::Sender<CollabEvent>,
-    live: Arc<AtomicBool>,
-) {
-    let mut socket = match ws_bounded_connect(&url) {
-        Ok(socket) => socket,
-        Err(message) => {
-            ws_fail(&event_tx, &live, message);
-            return;
+/// Wait out one reconnect backoff delay in `recv_timeout`
+/// slices (`WS_RECONNECT_CMD_POLL_INTERVAL`) so a `Disconnect`
+/// command queued during the wait aborts it promptly instead of
+/// after the full delay (design §7/§9). Presence commands
+/// arriving during the wait are coalesced into
+/// `latest_presence` (not lost) and the remaining delay is still
+/// honoured. Returns `true` when the delay elapsed, `false`
+/// when aborted (disconnect command, or the command channel
+/// closed because the transport is gone).
+fn ws_wait_reconnect_backoff(
+    cmd_rx: &mpsc::Receiver<WsCmd>,
+    delay: Duration,
+    latest_presence: &mut Option<PresenceUpdate>,
+) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
         }
-    };
-    // Bound every read so the loop stays responsive to commands and
-    // the ping timer. The 200 ms poll tick is armed only *now*, after
-    // the handshake: arming it on the raw stream before the handshake
-    // would spuriously fail a slow handshake (§2.6 sequencing). The
-    // 10 s write timeout armed pre-handshake stays armed.
-    let _ = socket.get_mut().set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
-    // Hello is always the first frame (server rejects anything else).
-    if let Err(error) = ws_send_text(&mut socket, hello_frame(&identity)) {
-        ws_fail(&event_tx, &live, format!("collaboration connection failed: {error}"));
-        return;
+        let slice = remaining.min(WS_RECONNECT_CMD_POLL_INTERVAL);
+        match cmd_rx.recv_timeout(slice) {
+            Ok(WsCmd::Presence(update)) => {
+                *latest_presence = Some(update.sanitized());
+            }
+            Ok(WsCmd::Disconnect) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
     }
+}
 
+/// One established [`WebSocketTransport`] session: the poll loop
+/// (command drain -> presence flush -> ping check ->
+/// silence-watchdog check -> socket read with a short read
+/// timeout). The caller (`ws_worker`) owns the socket and has
+/// already sent `hello`; the read timeout is armed there.
+///
+/// Returns `Some((message, terminal))` when the connection
+/// failed: `message` is the existing failure text (surfaced via
+/// `ws_fail` only on a terminal close or budget exhaustion) and
+/// `terminal` is true only for close codes 4403/4409 (design
+/// §5.5/§7, no reconnect). Returns `None` when the worker must
+/// stop without an `Error`: a local disconnect (close 1000
+/// already sent) or the event channel gone (transport dropped);
+/// `live` is already cleared in both cases.
+fn ws_poll_loop(
+    socket: &mut tungstenite::WebSocket<TcpStream>,
+    identity: &CollabIdentity,
+    cmd_rx: &mpsc::Receiver<WsCmd>,
+    event_tx: &mpsc::Sender<CollabEvent>,
+    live: &AtomicBool,
+    latest_presence: &mut Option<PresenceUpdate>,
+    prev_peers: &mut Vec<WirePeer>,
+    reconnects_used: &mut u32,
+) -> Option<(String, bool)> {
+    // Per-connection state: `joined`, the presence dedupe and the
+    // watchdog clock all reset for every (re)connect, so a
+    // reconnect is not connected and no presence is flushed
+    // until its own `welcome` arrives. (`prev_peers` and
+    // `latest_presence` are caller-owned: peers-diff resets per
+    // attempt in the caller, latest presence is retained across
+    // attempts for re-publish after re-join.)
     let mut joined = false;
     let mut own_ids: Vec<String> = vec![identity.client_id.clone()];
-    let mut prev_peers: Vec<WirePeer> = Vec::new();
-    let mut latest_presence: Option<PresenceUpdate> = None;
     let mut last_sent_presence: Option<String> = None;
-    // Room head from `welcome`, tracked for the P2 reconnect hello
-    // (`hello_frame_with_last_seq`); unused while P1 is single-attempt.
-    let mut _last_seq: u64 = 0;
     let mut last_ping = Instant::now();
-    // Silence-watchdog clock (§2.6(iii)): armed at the `welcome`
-    // join moment (and refreshed on every successful read below),
-    // consulted only while `joined`. `None` until then: pre-join
-    // silence is bounded by the T1622 dial/handshake timeouts, not
-    // by [`WS_SILENCE_TIMEOUT`] (§2.6 sequencing).
+    // Silence-watchdog clock (§2.6(iii), T1631): armed at the
+    // `welcome` join moment (and refreshed on every successful
+    // read below), consulted only while `joined`. `None` until
+    // then -- per attempt, so a reconnect resets `last_rx` at
+    // its join: pre-join silence is bounded by the T1622
+    // dial/handshake timeouts, not by [`WS_SILENCE_TIMEOUT`]
+    // (§2.6 sequencing).
     let mut last_rx: Option<Instant> = None;
 
     loop {
@@ -1703,7 +1801,7 @@ fn ws_worker(
         let mut stop = false;
         loop {
             match cmd_rx.try_recv() {
-                Ok(WsCmd::Presence(update)) => latest_presence = Some(update.sanitized()),
+                Ok(WsCmd::Presence(update)) => *latest_presence = Some(update.sanitized()),
                 Ok(WsCmd::Disconnect) => {
                     stop = true;
                     break;
@@ -1719,18 +1817,23 @@ fn ws_worker(
                 reason: "left".into(),
             })));
             live.store(false, Ordering::SeqCst);
-            return;
+            return None;
         }
 
         // 2. Flush the latest queued presence once joined (held
-        // from before `welcome`), skipping exact repeats.
+        // from before `welcome`), skipping exact repeats. Cloned,
+        // not taken: the latest update is retained across a
+        // reconnect so it re-publishes after re-join (its dedupe
+        // state resets per connection).
         if joined {
-            if let Some(update) = latest_presence.take() {
+            if let Some(update) = (*latest_presence).clone() {
                 let frame = presence_frame(&update, &identity.client_id);
                 if last_sent_presence.as_deref() != Some(frame.as_str()) {
-                    if let Err(error) = ws_send_text(&mut socket, frame.clone()) {
-                        ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
-                        return;
+                    if let Err(error) = ws_send_text(socket, frame.clone()) {
+                        return Some((
+                            format!("collaboration connection lost: {error}"),
+                            false,
+                        ));
                     }
                     last_sent_presence = Some(frame);
                 }
@@ -1739,28 +1842,26 @@ fn ws_worker(
 
         // 3. App-level ping every COLLAB_WS_PING_INTERVAL_SECS.
         if joined && last_ping.elapsed() >= Duration::from_secs(COLLAB_WS_PING_INTERVAL_SECS) {
-            if let Err(error) = ws_send_text(&mut socket, ping_frame()) {
-                ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
-                return;
+            if let Err(error) = ws_send_text(socket, ping_frame()) {
+                return Some((format!("collaboration connection lost: {error}"), false));
             }
             last_ping = Instant::now();
         }
 
-        // 4. Silence watchdog (§2.6(iii)): joined but no successful
-        // frame for over [`WS_SILENCE_TIMEOUT`] -- the peer is gone
-        // (our 25 s pings went unanswered). Terminal, like every
-        // other worker failure: one `Error` event via `ws_fail`
-        // (which clears `live`), then exit; the caller drains the
-        // queued event and reconnects by calling `connect` again.
-        // Checked after the command drain above, so a local
-        // disconnect already queued wins over this expiry.
+        // 4. Silence watchdog (§2.6(iii), T1631): joined but no
+        // successful frame for over [`WS_SILENCE_TIMEOUT`] -- the
+        // peer is gone (our 25 s pings went unanswered). A
+        // retryable failure like any other drop: the caller
+        // enters the reconnect budget, and this text surfaces
+        // via `ws_fail` only if the budget exhausts. Checked
+        // after the command drain above, so a local disconnect
+        // already queued wins over this expiry.
         if joined
             && last_rx.is_some_and(|last| {
                 silence_watchdog_expired(last, Instant::now(), WS_SILENCE_TIMEOUT)
             })
         {
-            ws_fail(&event_tx, &live, WS_SILENCE_ERROR_MESSAGE.to_string());
-            return;
+            return Some((WS_SILENCE_ERROR_MESSAGE.to_string(), false));
         }
 
         // 5. One socket read (bounded by the read timeout above).
@@ -1778,8 +1879,8 @@ fn ws_worker(
                 String::from_utf8(bytes).ok()
             }
             Ok(Message::Close(frame)) => {
-                ws_fail(&event_tx, &live, ws_close_error_message(frame));
-                return;
+                let terminal = ws_close_is_terminal(&frame);
+                return Some((ws_close_error_message(frame), terminal));
             }
             // Ping frames are auto-ponged by tungstenite on read;
             // pong/frame messages carry nothing for phase 1.
@@ -1789,12 +1890,12 @@ fn ws_worker(
             }
             Err(error) if ws_err_is_would_block(&error) => None,
             Err(error) => {
-                if matches!(error, tungstenite::Error::ConnectionClosed) {
-                    ws_fail(&event_tx, &live, "collaboration connection closed by server".to_string());
+                let message = if matches!(error, tungstenite::Error::ConnectionClosed) {
+                    "collaboration connection closed by server".to_string()
                 } else {
-                    ws_fail(&event_tx, &live, format!("collaboration connection lost: {error}"));
-                }
-                return;
+                    format!("collaboration connection lost: {error}")
+                };
+                return Some((message, false));
             }
         };
         let Some(text) = incoming else {
@@ -1803,13 +1904,15 @@ fn ws_worker(
 
         match parse_wire_message(&text) {
             CollabWireEvent::Welcome {
-                client_id,
-                seq,
-                peers,
-                ..
+                client_id, peers, ..
             } => {
                 joined = true;
-                _last_seq = seq;
+                // Reset the reconnect budget only on `welcome`
+                // (design §7 deviation from web's reset-on-open).
+                // The welcome `seq` is deliberately discarded
+                // here and never sent back as `hello.lastSeq`
+                // (see the hello site in `ws_worker`; T1086).
+                *reconnects_used = 0;
                 last_ping = Instant::now();
                 // Watchdog starts at join (§2.6 sequencing): the
                 // welcome frame itself is the first received frame.
@@ -1817,16 +1920,16 @@ fn ws_worker(
                 if !own_ids.contains(&client_id) {
                     own_ids.push(client_id);
                 }
-                if !ws_emit_peers_diff(&peers, &mut prev_peers, &own_ids, &event_tx) {
+                if !ws_emit_peers_diff(&peers, prev_peers, &own_ids, event_tx) {
                     live.store(false, Ordering::SeqCst);
-                    return;
+                    return None;
                 }
                 live.store(true, Ordering::SeqCst);
             }
             CollabWireEvent::Peers { peers } => {
-                if !ws_emit_peers_diff(&peers, &mut prev_peers, &own_ids, &event_tx) {
+                if !ws_emit_peers_diff(&peers, prev_peers, &own_ids, event_tx) {
                     live.store(false, Ordering::SeqCst);
-                    return;
+                    return None;
                 }
             }
             CollabWireEvent::Error { code, message } => {
@@ -1836,7 +1939,7 @@ fn ws_worker(
                     (false, true) => code,
                     (false, false) => format!("{code}: {message}"),
                 };
-                ws_emit_error(&event_tx, text);
+                ws_emit_error(event_tx, text);
             }
             // Pong/unknown frames need no handling here: a pong's
             // Text read already refreshed `last_rx` (the §2.6(iii)
@@ -1845,9 +1948,128 @@ fn ws_worker(
             // Unknown for other callers).
             CollabWireEvent::Pong | CollabWireEvent::Unknown(_) => {}
         }
-        // Read here so the P2 seq bookkeeping above is not dead
-        // state; P1 single-attempt never sends it back yet.
-        let _ = _last_seq;
+    }
+}
+
+/// The [`WebSocketTransport`] worker thread (T922 P2 partial,
+/// design §7): an outer bounded-reconnect attempt loop enveloping
+/// each per-connection session (`ws_bounded_connect` -> `hello`
+/// -> [`ws_poll_loop`]). Owns the socket exclusively; the caller
+/// thread talks only through the command/event channels.
+///
+/// Each attempt re-dials the same URL with the same identity via
+/// `ws_bounded_connect` (T1622 bounded dial/handshake) and
+/// re-sends `hello` first. `hello.lastSeq` MUST stay `null` on
+/// every attempt (T1086 warning): this presence-only parser
+/// discards the `welcome` snapshot/`ops` payloads, so claiming
+/// the welcome `seq` as a resume point would ask the server for
+/// a replay tail the client cannot use and would silently lose
+/// the snapshot -- subsequent `welcome` seqs are likewise
+/// discarded in `ws_poll_loop`.
+///
+/// Failure handling: a failed session emits `ParticipantLeft`
+/// for peers known on the dead socket (peers-diff state resets
+/// per attempt, design §5.3), clears `live`, and -- unless the
+/// close was terminal (4403/4409) -- waits
+/// `reconnect_backoff_delay_with_base` with
+/// `reconnects_used` as the attempt index, checking the command
+/// channel in slices so a disconnect aborts promptly. The
+/// counter resets only on `welcome` (in `ws_poll_loop`), giving
+/// initial + [`WS_RECONNECT_MAX_RECONNECTS`] sockets per outage;
+/// on exhaustion the last failure text surfaces as one terminal
+/// `Error` via `ws_fail`. A local disconnect or a dropped
+/// transport (event channel gone) stops the worker silently.
+fn ws_worker(
+    url: String,
+    identity: CollabIdentity,
+    reconnect_base: Duration,
+    cmd_rx: mpsc::Receiver<WsCmd>,
+    event_tx: mpsc::Sender<CollabEvent>,
+    live: Arc<AtomicBool>,
+) {
+    // Latest presence survives across attempts (coalesced,
+    // including during backoff waits) for re-publish after
+    // re-join; reconnects scheduled since the last `welcome`.
+    let mut latest_presence: Option<PresenceUpdate> = None;
+    let mut reconnects_used: u32 = 0;
+
+    loop {
+        // Per-attempt peers-diff state: reset every (re)connect
+        // so the next `welcome` diffs from empty and re-joining
+        // peers are re-announced.
+        let mut prev_peers: Vec<WirePeer> = Vec::new();
+
+        let failure = match ws_bounded_connect(&url) {
+            Err(message) => Some((message, false)),
+            Ok(mut socket) => {
+                // Bound every read so the session loop stays
+                // responsive to commands and the ping timer. The
+                // 200 ms poll tick is armed only *now*, after
+                // the handshake: arming it on the raw stream
+                // before the handshake would spuriously fail a
+                // slow handshake (§2.6 sequencing). The 10 s
+                // write timeout armed pre-handshake stays armed.
+                let _ = socket.get_mut().set_read_timeout(Some(WS_READ_POLL_TIMEOUT));
+                // Hello is always the first frame (server
+                // rejects anything else); `lastSeq` stays `null`
+                // even on reconnects (see the fn docs; T1086).
+                match ws_send_text(&mut socket, hello_frame_with_last_seq(&identity, None)) {
+                    Err(error) => Some((
+                        format!("collaboration connection failed: {error}"),
+                        false,
+                    )),
+                    Ok(()) => ws_poll_loop(
+                        &mut socket,
+                        &identity,
+                        &cmd_rx,
+                        &event_tx,
+                        &live,
+                        &mut latest_presence,
+                        &mut prev_peers,
+                        &mut reconnects_used,
+                    ),
+                }
+            }
+        };
+
+        // `None` = local disconnect or transport gone: stop
+        // silently (`live` already cleared by the poll loop).
+        let (message, terminal) = match failure {
+            Some(failure) => failure,
+            None => return,
+        };
+
+        live.store(false, Ordering::SeqCst);
+        // Peers known on the dead socket are gone from the panel
+        // (design §5.3): emit their `Left`s before any retry or
+        // the terminal `Error`. (Local disconnect above returns
+        // without this, preserving P1 behaviour.)
+        if !prev_peers.is_empty() {
+            let left_events = diff_peers(&prev_peers, &[]);
+            prev_peers.clear();
+            for event in left_events {
+                if event_tx.send(event).is_err() {
+                    return; // transport dropped; `live` already false
+                }
+            }
+        }
+
+        if terminal || reconnects_used >= WS_RECONNECT_MAX_RECONNECTS {
+            ws_fail(&event_tx, &live, message);
+            return;
+        }
+
+        let delay = reconnect_backoff_delay_with_base(reconnects_used, reconnect_base);
+        reconnects_used = reconnects_used.saturating_add(1);
+        if !ws_wait_reconnect_backoff(&cmd_rx, delay, &mut latest_presence) {
+            // Disconnect during backoff: abort promptly, no
+            // further attempt, no `Error` (a local disconnect).
+            live.store(false, Ordering::SeqCst);
+            return;
+        }
+        // Next attempt: same URL/identity, `joined` and the
+        // watchdog clock reset until its `welcome`, retained
+        // latest presence re-publishes once re-joined.
     }
 }
 
@@ -1883,8 +2105,16 @@ impl CollabTransport for WebSocketTransport {
         let live = Arc::new(AtomicBool::new(false));
         let worker_live = Arc::clone(&live);
         let worker_url = canonical.clone();
+        let reconnect_base = self.reconnect_base;
         let handle = std::thread::spawn(move || {
-            ws_worker(worker_url, identity, cmd_rx, event_tx, worker_live)
+            ws_worker(
+                worker_url,
+                identity,
+                reconnect_base,
+                cmd_rx,
+                event_tx,
+                worker_live,
+            )
         });
         self.inner = Some(WebSocketInner {
             cmd_tx,
@@ -2707,8 +2937,9 @@ pub fn hello_frame_with_last_seq(identity: &CollabIdentity, last_seq: Option<u64
 
 /// The web `hello` frame for `identity`: exactly
 /// `{"type":"hello","clientId":…,"name":…,"color":…,"key":…,"lastSeq":null}`
-/// (keys per `protocol.ts:80` / design §4.1; `lastSeq` is `null` on
-/// first connect -- use [`hello_frame_with_last_seq`] on reconnect).
+/// (keys per `protocol.ts:80` / design §4.1; `lastSeq` is `null`
+/// on first connect -- and on every `WebSocketTransport`
+/// reconnect too, see its docs for why `None` is kept there).
 /// Must be the first frame on every (re)connect.
 pub fn hello_frame(identity: &CollabIdentity) -> String {
     hello_frame_with_last_seq(identity, None)
@@ -4384,9 +4615,13 @@ mod tests {
     #[test]
     fn websocket_transport_refused_connect_emits_error_event() {
         // Port 1 on loopback refuses immediately: connect() itself
-        // spawns the worker and returns Ok; the failure lands as an
-        // Error event (no auto-reconnect in P1).
-        let mut transport = WebSocketTransport::new();
+        // spawns the worker and returns Ok. P2 semantics: the
+        // worker silently retries within its reconnect budget --
+        // shortened here via a 1 ms base so the 1+2+4+8+16+32 ms
+        // delays exhaust well inside the 5 s poll deadline --
+        // then the last failure lands as one terminal Error event.
+        let mut transport =
+            WebSocketTransport::new().with_reconnect_base(Duration::from_millis(1));
         assert_eq!(
             transport.connect("ws://127.0.0.1:1/v1/collab/rooms/r_0123/ws"),
             Ok(())
@@ -4405,6 +4640,290 @@ mod tests {
         assert!(!transport.is_connected());
         transport.disconnect();
         assert_eq!(transport.poll_events(), vec![]);
+    }
+
+    #[test]
+    fn reconnect_backoff_delay_table_and_design_budget() {
+        // Design §7: min(15_000, 1000 * 2^attempt) ms, no jitter.
+        assert_eq!(WS_RECONNECT_BASE_DELAY, Duration::from_secs(1));
+        assert_eq!(WS_RECONNECT_MAX_DELAY, Duration::from_secs(15));
+        assert_eq!(
+            WS_RECONNECT_MAX_RECONNECTS, 6,
+            "initial + 6 reconnects = 7 sockets (design §13.8)"
+        );
+        assert_eq!(reconnect_backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(reconnect_backoff_delay(4), Duration::from_secs(15), "cap");
+        assert_eq!(reconnect_backoff_delay(5), Duration::from_secs(15), "cap");
+        assert_eq!(reconnect_backoff_delay(6), Duration::from_secs(15), "cap");
+        assert_eq!(
+            reconnect_backoff_delay(u32::MAX),
+            Duration::from_secs(15),
+            "huge attempts saturate at the cap instead of overflowing"
+        );
+
+        // Custom (transport-configured) base: same doubling, same cap.
+        let base = Duration::from_millis(10);
+        assert_eq!(reconnect_backoff_delay_with_base(0, base), base);
+        assert_eq!(
+            reconnect_backoff_delay_with_base(1, base),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            reconnect_backoff_delay_with_base(2, base),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            reconnect_backoff_delay_with_base(3, base),
+            Duration::from_millis(80)
+        );
+        assert_eq!(reconnect_backoff_delay_with_base(100, base), WS_RECONNECT_MAX_DELAY);
+        assert_eq!(
+            reconnect_backoff_delay_with_base(3, Duration::ZERO),
+            Duration::ZERO
+        );
+
+        // Builder/getter: default per spec, overridable for tests/app.
+        assert_eq!(
+            WebSocketTransport::new().reconnect_base(),
+            WS_RECONNECT_BASE_DELAY
+        );
+        assert_eq!(
+            WebSocketTransport::new()
+                .with_reconnect_base(base)
+                .reconnect_base(),
+            base
+        );
+    }
+
+    #[test]
+    fn websocket_transport_reconnects_after_drop_and_resends_hello_with_null_last_seq() {
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel::<String>();
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener binds");
+        let port = listener.local_addr().expect("listener has an addr").port();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let Some(Ok(stream)) = listener.incoming().next() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Ok(mut socket) = tungstenite::accept(stream) else {
+                    return;
+                };
+                let _ = socket
+                    .get_mut()
+                    .set_read_timeout(Some(Duration::from_millis(200)));
+                let Some(hello) = ws_server_read_text(&mut socket, ws_test_deadline()) else {
+                    return;
+                };
+                if hello_tx.send(hello).is_err() {
+                    return;
+                }
+                if attempt == 0 {
+                    // Join (welcome seq 42 -- must never be sent
+                    // back), then drop the socket abruptly with
+                    // no close frame at the end of this iteration.
+                    let welcome = r#"{"type":"welcome","clientId":"c-native","role":"editor","seq":42,"peers":[]}"#;
+                    let _ = socket.send(tungstenite::Message::Text(welcome.to_string()));
+                } else {
+                    let welcome = r##"{"type":"welcome","clientId":"c-native","role":"editor","seq":99,"peers":[{"clientId":"c-web","user":{"id":"u-web","name":"Grace Hopper","color":"#30a46c"},"role":"editor","presence":{"playhead":3.5,"selection":[],"sequenceId":null}}]}"##;
+                    if socket
+                        .send(tungstenite::Message::Text(welcome.to_string()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Drain until the client disconnects (close
+                    // 1000) or the deadline passes.
+                    let deadline = ws_test_deadline();
+                    while std::time::Instant::now() < deadline {
+                        match socket.read() {
+                            Ok(tungstenite::Message::Close(_)) => break,
+                            Ok(_) => {}
+                            Err(error) => {
+                                if ws_err_is_would_block(&error) {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let identity =
+            CollabIdentity::new("c-native", "test-invite-key", "Ada Lovelace", "#e5484d");
+        let mut transport = WebSocketTransport::new()
+            .with_identity(identity.clone())
+            .with_reconnect_base(Duration::from_millis(20));
+        let url = format!(
+            "ws://127.0.0.1:{port}/v1/collab/rooms/r_0123456789abcdef0123456789abcdef/ws"
+        );
+        assert_eq!(transport.connect(&url), Ok(()));
+        let events = ws_poll_until(&mut transport, |events| {
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::PresenceUpdated(p) if p.playhead_sec == 3.5)
+            })
+        });
+        assert!(
+            transport.is_connected(),
+            "reconnected and re-joined after the drop: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, CollabEvent::ParticipantJoined(p) if p.name == "Grace Hopper")
+            }),
+            "the second welcome re-announces peers: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, CollabEvent::Error(_))),
+            "a transient drop while retrying stays silent: {events:?}"
+        );
+
+        // The server saw one hello per connection, same identity,
+        // `lastSeq` null on BOTH -- even though the first welcome
+        // carried seq 42 (discarded; T1086).
+        for _ in 0..2 {
+            let hello = hello_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("server received a hello per attempt");
+            let hello_json: serde_json::Value =
+                serde_json::from_str(&hello).expect("hello is JSON");
+            assert_eq!(hello_json["type"].as_str(), Some("hello"));
+            assert_eq!(hello_json["clientId"].as_str(), Some("c-native"));
+            assert!(
+                hello_json["lastSeq"].is_null(),
+                "lastSeq stays null on reconnect: {hello}"
+            );
+            assert_eq!(hello, hello_frame_with_last_seq(&identity, None));
+        }
+
+        transport.disconnect();
+        let _ = server.join();
+    }
+
+    #[test]
+    fn websocket_transport_disconnect_during_reconnect_backoff_aborts_without_second_hello() {
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel::<String>();
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener binds");
+        let port = listener.local_addr().expect("listener has an addr").port();
+        let server = std::thread::spawn(move || {
+            // First (only expected) connection: hello, welcome,
+            // then hold until the test releases the drop. The
+            // held presence flush proves the client joined, so
+            // the release deterministically drops it into backoff.
+            {
+                let Some(Ok(stream)) = listener.incoming().next() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Ok(mut socket) = tungstenite::accept(stream) else {
+                    return;
+                };
+                let _ = socket
+                    .get_mut()
+                    .set_read_timeout(Some(Duration::from_millis(200)));
+                let Some(hello) = ws_server_read_text(&mut socket, ws_test_deadline()) else {
+                    return;
+                };
+                if hello_tx.send(hello).is_err() {
+                    return;
+                }
+                let welcome = r#"{"type":"welcome","clientId":"c-native","role":"editor","seq":42,"peers":[]}"#;
+                let _ = socket.send(tungstenite::Message::Text(welcome.to_string()));
+                // Presence is flushed only once joined.
+                let _ = ws_server_read_text(&mut socket, ws_test_deadline());
+                let _ = drop_rx.recv_timeout(Duration::from_secs(5));
+                // Socket drops at the end of this block: abrupt,
+                // no close frame.
+            }
+            // Poll for a second connection in a bounded window;
+            // a (buggy) reconnect would deliver a second hello.
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Ok(mut socket) = tungstenite::accept(stream) else {
+                            return;
+                        };
+                        let _ = socket
+                            .get_mut()
+                            .set_read_timeout(Some(Duration::from_millis(200)));
+                        if let Some(hello) =
+                            ws_server_read_text(&mut socket, ws_test_deadline())
+                        {
+                            let _ = hello_tx.send(hello);
+                        }
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let mut transport =
+            WebSocketTransport::new().with_reconnect_base(Duration::from_secs(5));
+        let url = format!("ws://127.0.0.1:{port}/v1/collab/rooms/r_0123/ws");
+        assert_eq!(transport.connect(&url), Ok(()));
+        // Queued before welcome: flushed (proving join) once the
+        // server accepts it, which releases the drop below.
+        transport.send_presence(&presence("Ada Lovelace", "#e5484d", 1.0));
+        let hello = hello_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server received the first hello");
+        assert!(hello.contains("\"lastSeq\":null"), "first hello: {hello}");
+
+        let deadline = ws_test_deadline();
+        while !transport.is_connected() && std::time::Instant::now() < deadline {
+            let _ = transport.poll_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(transport.is_connected(), "joined before the drop");
+
+        // Release the abrupt drop: the worker flips `live` off
+        // and enters the 5 s backoff wait.
+        let _ = drop_tx.send(());
+        while transport.is_connected() && std::time::Instant::now() < deadline {
+            let _ = transport.poll_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !transport.is_connected(),
+            "drop leaves the client disconnected while backing off"
+        );
+
+        // Disconnect during the backoff wait must abort it
+        // promptly (recv_timeout slices), not after 5 s -- the
+        // bounded join would take ~2 s if it slept through.
+        let started = std::time::Instant::now();
+        transport.disconnect();
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "disconnect during backoff aborted promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(!transport.is_connected());
+        assert!(
+            matches!(
+                hello_rx.recv_timeout(Duration::from_millis(500)),
+                Err(_)
+            ),
+            "no second hello after disconnect during backoff"
+        );
+        let _ = server.join();
     }
 
     #[test]

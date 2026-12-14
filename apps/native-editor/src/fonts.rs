@@ -119,8 +119,14 @@
 //! [`egui::Context`]: a caller that wants the new font active must
 //! re-run the load path ([`try_load_fonts`] /
 //! [`load_font_bytes_from_candidates`] + [`register_font`]). There is
-//! no filesystem watcher yet (the "watch" half of 3.17.5 is future
-//! work), so a running editor does not notice installs on its own.
+//! still no filesystem watcher or thread (the "watch" half of 3.17.5
+//! remains a caller-polled follow-up), so a running editor does not
+//! notice installs on its own. Polling support: [`snapshot_user_fonts`]
+//! stamps the installed files (path/length/mtime), [`diff_snapshots`]
+//! compares two snapshots by path, and [`fonts_changed`] summarizes
+//! them — a caller polling on its own cadence can re-run the load path
+//! when the diff is non-empty. Content-only edits that keep both
+//! length and mtime are not detected.
 //!
 //! Installed files are picked up automatically by the listing/loading
 //! surface — [`candidate_font_paths`] (hence
@@ -185,7 +191,7 @@ const INSTALLABLE_FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
 
 /// Maximum size, in bytes, of a font file [`install_font_file`]
 /// will install (64 MiB). Larger sources are rejected by name in
-/// the error (see [`install_font_file_into`]).
+/// the error (see `install_font_file_into`).
 pub const MAX_INSTALLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// File name (compared case-insensitively) of the compiled-in
@@ -328,7 +334,7 @@ fn home_dir() -> Option<PathBuf> {
 /// Resolved with `std::env` only (no platform/user crates). The
 /// result is never empty: with no usable environment variables it
 /// falls back to the corresponding relative path. The directory is
-/// not created here — see [`install_font_file_into`].
+/// not created here — see `install_font_file_into`.
 pub fn user_fonts_dir() -> PathBuf {
     user_fonts_dir_with(
         env_path("LOCALAPPDATA").as_deref(),
@@ -427,7 +433,7 @@ fn user_font_paths_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Install the font file at `source` into [`user_fonts_dir`] (see
-/// [`install_font_file_into`] for the validation rules and the
+/// `install_font_file_into` for the validation rules and the
 /// collision policy) and return the installed destination path.
 pub fn install_font_file(source: &Path) -> Result<PathBuf, String> {
     install_font_file_into(source, &user_fonts_dir())
@@ -463,7 +469,8 @@ pub fn install_font_file(source: &Path) -> Result<PathBuf, String> {
 pub(crate) fn install_font_file_into(source: &Path, dir: &Path) -> Result<PathBuf, String> {
     if !has_supported_font_extension(source) {
         return Err(format!(
-            "unsupported font extension for {source}: expected one of {}",
+            "unsupported font extension for {}: expected one of {}",
+            source.display(),
             INSTALLABLE_FONT_EXTENSIONS.join(", ")
         ));
     }
@@ -534,6 +541,139 @@ fn is_installed_font_in(path: &Path, dir: &Path) -> bool {
         Some(file_name) => dir.join(file_name).is_file(),
         None => false,
     }
+}
+
+/// One font file's snapshot stamp: its path plus the size and
+/// modification time from a single `fs::metadata` stat. Produced by
+/// [`snapshot_fonts_explicit`] / [`snapshot_user_fonts`] and compared
+/// by [`diff_snapshots`]; a length or mtime mismatch at the same path
+/// counts as "changed" (content bytes are never read here, so a
+/// same-length, same-mtime rewrite is undetectable by design).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFileStamp {
+    /// Path as listed from the snapshotted directory
+    /// (`<dir>/<file name>`).
+    pub path: PathBuf,
+    /// File length in bytes (`Metadata::len`).
+    pub len_bytes: u64,
+    /// Modification time in whole seconds since the Unix epoch. `0`
+    /// when the metadata carries no readable mtime or the mtime
+    /// pre-dates the epoch.
+    pub modified_secs: u64,
+    /// Sub-second nanosecond component of the modification time
+    /// (`0..=999_999_999`); `0` when unavailable (see
+    /// [`FontFileStamp::modified_secs`]).
+    pub modified_nanos: u32,
+}
+
+/// Stamp every font file currently in `dir`: the same filtered,
+/// path-sorted listing as [`user_font_paths`] (regular files with a
+/// `.ttf`/`.otf`/`.ttc` extension, case-insensitive — reused via
+/// `user_font_paths_in`), each paired with its length and mtime.
+/// A missing or unreadable directory yields an empty list. This is
+/// a plain synchronous read (`read_dir` + one stat per file): no
+/// thread, watcher, or polling loop is started here.
+pub fn snapshot_fonts_explicit(dir: &Path) -> Vec<FontFileStamp> {
+    let mut stamps: Vec<FontFileStamp> = user_font_paths_in(dir)
+        .into_iter()
+        .filter_map(font_file_stamp)
+        .collect();
+    stamps.sort_by(|a, b| a.path.cmp(&b.path));
+    stamps
+}
+
+/// [`snapshot_fonts_explicit`] over [`user_fonts_dir`]: a stamp for
+/// every currently installed user font, sorted by path.
+pub fn snapshot_user_fonts() -> Vec<FontFileStamp> {
+    snapshot_fonts_explicit(&user_fonts_dir())
+}
+
+/// Stamp `path` from one `fs::metadata` call, or `None` when the
+/// stat fails or the path is not a regular file (files can vanish
+/// between the directory listing and the stat). An unreadable or
+/// pre-epoch mtime records as `0`/`0` rather than dropping the file.
+fn font_file_stamp(path: PathBuf) -> Option<FontFileStamp> {
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let (modified_secs, modified_nanos) = match metadata.modified() {
+        Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => (duration.as_secs(), duration.subsec_nanos()),
+            Err(_) => (0, 0),
+        },
+        Err(_) => (0, 0),
+    };
+    Some(FontFileStamp {
+        path,
+        len_bytes: metadata.len(),
+        modified_secs,
+        modified_nanos,
+    })
+}
+
+/// Path-level difference between two font snapshots, as classified
+/// by [`diff_snapshots`]. All three lists are sorted ascending by
+/// path. The default (all-empty) diff means "no change".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontSnapshotDiff {
+    /// Paths present in the new snapshot but not the old.
+    pub added: Vec<PathBuf>,
+    /// Paths present in the old snapshot but not the new.
+    pub removed: Vec<PathBuf>,
+    /// Paths present in both snapshots whose stamp differs — length
+    /// or mtime (seconds or nanoseconds) changed.
+    pub changed: Vec<PathBuf>,
+}
+
+/// Diff `old` against `new` by path: paths only in `new` are
+/// `added`, paths only in `old` are `removed`, and paths in both
+/// whose [`FontFileStamp`] length or mtime differs are `changed`.
+/// Input order does not matter and every output list is sorted
+/// ascending by path. If a path appears more than once in one
+/// snapshot the first occurrence wins (snapshots from
+/// [`snapshot_fonts_explicit`] never contain duplicates).
+pub fn diff_snapshots(old: &[FontFileStamp], new: &[FontFileStamp]) -> FontSnapshotDiff {
+    use std::collections::BTreeMap;
+
+    let mut old_by_path: BTreeMap<&Path, &FontFileStamp> = BTreeMap::new();
+    for stamp in old {
+        old_by_path.entry(stamp.path.as_path()).or_insert(stamp);
+    }
+    let mut new_by_path: BTreeMap<&Path, &FontFileStamp> = BTreeMap::new();
+    for stamp in new {
+        new_by_path.entry(stamp.path.as_path()).or_insert(stamp);
+    }
+
+    let mut diff = FontSnapshotDiff::default();
+    for (path, new_stamp) in &new_by_path {
+        match old_by_path.get(path) {
+            None => diff.added.push((*path).to_path_buf()),
+            Some(old_stamp)
+                if old_stamp.len_bytes != new_stamp.len_bytes
+                    || old_stamp.modified_secs != new_stamp.modified_secs
+                    || old_stamp.modified_nanos != new_stamp.modified_nanos =>
+            {
+                diff.changed.push((*path).to_path_buf());
+            }
+            Some(_) => {}
+        }
+    }
+    for path in old_by_path.keys() {
+        if !new_by_path.contains_key(path) {
+            diff.removed.push((*path).to_path_buf());
+        }
+    }
+    diff
+}
+
+/// Whether `new` differs from `old` at all — i.e. whether
+/// [`diff_snapshots`] reports any added, removed, or changed path.
+/// Convenience for a polling caller deciding whether to re-run the
+/// load path.
+pub fn fonts_changed(old: &[FontFileStamp], new: &[FontFileStamp]) -> bool {
+    let diff = diff_snapshots(old, new);
+    !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty()
 }
 
 /// Every [`candidate_font_paths`] entry that currently exists as a
@@ -1675,6 +1815,195 @@ mod tests {
         assert_eq!(
             candidate_font_paths_with_user(None, &[], &user),
             user
+        );
+    }
+
+    fn stamp(path: &str, len_bytes: u64, modified_secs: u64, modified_nanos: u32) -> FontFileStamp {
+        FontFileStamp {
+            path: PathBuf::from(path),
+            len_bytes,
+            modified_secs,
+            modified_nanos,
+        }
+    }
+
+    #[test]
+    fn snapshot_fonts_explicit_missing_dir_empty_and_nonfonts_ignored() {
+        let root = temp_install_root("snapshotmissing");
+        let missing = root.join("no-such-dir");
+        assert_eq!(
+            snapshot_fonts_explicit(&missing),
+            Vec::<FontFileStamp>::new()
+        );
+        assert!(!missing.exists()); // snapshotting creates nothing
+
+        let fonts_dir = root.join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        for name in ["b.OTF", "a.ttf", "c.txt", "noext"] {
+            std::fs::write(fonts_dir.join(name), [1, 2, 3]).unwrap();
+        }
+        // Directory named like a font, and a nested font: both out,
+        // exactly as in `user_font_paths_in`.
+        std::fs::create_dir_all(fonts_dir.join("d.ttf")).unwrap();
+        std::fs::create_dir_all(fonts_dir.join("sub")).unwrap();
+        std::fs::write(fonts_dir.join("sub").join("inner.ttc"), [1]).unwrap();
+
+        let snapshot = snapshot_fonts_explicit(&fonts_dir);
+        assert_eq!(
+            snapshot.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+            vec![fonts_dir.join("a.ttf"), fonts_dir.join("b.OTF")]
+        );
+        assert!(snapshot.iter().all(|s| s.len_bytes == 3));
+        assert!(snapshot.windows(2).all(|pair| pair[0].path < pair[1].path));
+
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(
+            snapshot_fonts_explicit(&empty_dir),
+            Vec::<FontFileStamp>::new()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_diff_detects_create_modify_and_delete_on_disk() {
+        let root = temp_install_root("snapshotdiff");
+        let fonts_dir = root.join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        let keep = fonts_dir.join("keep.ttf");
+        let changed_by_len = fonts_dir.join("change.ttf");
+        let dropped = fonts_dir.join("drop.otf");
+        let note = fonts_dir.join("note.txt");
+        std::fs::write(&keep, [1]).unwrap();
+        std::fs::write(&changed_by_len, [1, 2]).unwrap();
+        std::fs::write(&dropped, [3]).unwrap();
+        std::fs::write(&note, [9]).unwrap();
+
+        let old = snapshot_fonts_explicit(&fonts_dir);
+        assert_eq!(
+            old.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+            vec![changed_by_len.clone(), dropped.clone(), keep.clone()]
+        );
+        assert_eq!(diff_snapshots(&old, &old), FontSnapshotDiff::default());
+        assert!(!fonts_changed(&old, &old));
+
+        // Length change on one file; same-length mtime-only change
+        // (via `File::set_modified`) on another.
+        std::fs::write(&changed_by_len, [1, 2, 3, 4]).unwrap();
+        std::fs::write(&keep, [9]).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+        let keep_file = std::fs::OpenOptions::new().write(true).open(&keep).unwrap();
+        keep_file.set_modified(future).unwrap();
+        drop(keep_file);
+
+        // Delete one font, add another, and touch only a non-font.
+        std::fs::remove_file(&dropped).unwrap();
+        let added = fonts_dir.join("added.ttc");
+        std::fs::write(&added, [5]).unwrap();
+        std::fs::write(&note, [9, 9, 9]).unwrap();
+
+        let new = snapshot_fonts_explicit(&fonts_dir);
+        let diff = diff_snapshots(&old, &new);
+        assert_eq!(diff.added, vec![added.clone()]);
+        assert_eq!(diff.removed, vec![dropped.clone()]);
+        assert_eq!(diff.changed, vec![changed_by_len.clone(), keep.clone()]);
+        assert!(fonts_changed(&old, &new));
+
+        // The mtime-only change really kept the same length.
+        let old_keep = old.iter().find(|s| s.path == keep).unwrap();
+        let new_keep = new.iter().find(|s| s.path == keep).unwrap();
+        assert_eq!(old_keep.len_bytes, new_keep.len_bytes);
+        assert!(
+            old_keep.modified_secs != new_keep.modified_secs
+                || old_keep.modified_nanos != new_keep.modified_nanos
+        );
+
+        // Reversing the diff swaps added/removed, keeps changed.
+        assert_eq!(
+            diff_snapshots(&new, &old),
+            FontSnapshotDiff {
+                added: vec![dropped.clone()],
+                removed: vec![added.clone()],
+                changed: vec![changed_by_len.clone(), keep.clone()],
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_snapshots_tables_by_path_len_and_mtime() {
+        let old = vec![
+            stamp("/f/a.ttf", 1, 100, 0),
+            stamp("/f/b.ttf", 2, 100, 0),
+            stamp("/f/c.ttf", 3, 100, 7),
+            stamp("/f/d.ttf", 4, 100, 0),
+        ];
+        // Shuffled order: c unchanged, b mtime-secs-only, a len-only,
+        // e added, d removed.
+        let new = vec![
+            stamp("/f/c.ttf", 3, 100, 7),
+            stamp("/f/b.ttf", 2, 101, 0),
+            stamp("/f/a.ttf", 9, 100, 0),
+            stamp("/f/e.ttf", 5, 100, 0),
+        ];
+        assert_eq!(
+            diff_snapshots(&old, &new),
+            FontSnapshotDiff {
+                added: vec![PathBuf::from("/f/e.ttf")],
+                removed: vec![PathBuf::from("/f/d.ttf")],
+                changed: vec![PathBuf::from("/f/a.ttf"), PathBuf::from("/f/b.ttf")],
+            }
+        );
+        assert!(fonts_changed(&old, &new));
+
+        // Nanos-only mtime change counts as changed.
+        let mut nanos_changed = old.clone();
+        nanos_changed[2].modified_nanos = 8;
+        assert_eq!(
+            diff_snapshots(&old, &nanos_changed).changed,
+            vec![PathBuf::from("/f/c.ttf")]
+        );
+        assert!(fonts_changed(&old, &nanos_changed));
+
+        // Identical (even reordered) snapshots: no change.
+        let mut reordered = old.clone();
+        reordered.reverse();
+        assert_eq!(diff_snapshots(&old, &reordered), FontSnapshotDiff::default());
+        assert!(!fonts_changed(&old, &reordered));
+
+        // Empty tables.
+        assert_eq!(diff_snapshots(&[], &[]), FontSnapshotDiff::default());
+        assert!(!fonts_changed(&[], &[]));
+        assert_eq!(diff_snapshots(&[], &old).added.len(), old.len());
+        assert!(fonts_changed(&[], &old));
+        assert_eq!(diff_snapshots(&old, &[]).removed.len(), old.len());
+        assert!(fonts_changed(&old, &[]));
+    }
+
+    #[test]
+    fn snapshot_user_fonts_stamps_the_user_fonts_dir() {
+        let dir = user_fonts_dir();
+        let snapshot = snapshot_user_fonts();
+        assert!(snapshot.windows(2).all(|pair| pair[0].path < pair[1].path));
+        for entry in &snapshot {
+            assert_eq!(entry.path.parent(), Some(dir.as_path()));
+            assert!(has_supported_font_extension(&entry.path));
+            assert!(entry.path.is_file());
+            assert_eq!(
+                entry.len_bytes,
+                std::fs::metadata(&entry.path).unwrap().len()
+            );
+        }
+        // Delegation: same paths as the explicit snapshot of the
+        // same directory.
+        assert_eq!(
+            snapshot.iter().map(|s| &s.path).collect::<Vec<_>>(),
+            snapshot_fonts_explicit(&dir)
+                .iter()
+                .map(|s| &s.path)
+                .collect::<Vec<_>>()
         );
     }
 }

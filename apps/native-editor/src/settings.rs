@@ -25,7 +25,8 @@
 //! ```
 //!
 //! The keys used are English source strings: `"Settings"`,
-//! `"Language"`, `"Theme"`, `"Dark"` and
+//! `"Language"`, `"System"` (the T1707 follow-system language
+//! combo entry), `"Theme"`, `"Auto"` (T1707) and `"Dark"`, and
 //! `"Automatically save projects"` (in
 //! `packages/i18n/src/en.json`), plus the T1202 section keys
 //! (`"Export"`, `"Export quality"`, `"Export format"`, ...) and the
@@ -33,7 +34,10 @@
 //! `"Whisper language"`, plus the T1439 `"Whisper CLI"`; the edit
 //! hints stay raw literals, like other panels), plus the T1655
 //! render-cache keys (`"Render cache"`, `"Enable render cache"`,
-//! `"Render cache directory"`, `"Render cache max size"`). Keys not yet in
+//! `"Render cache directory"`, `"Render cache max size"`), plus the
+//! T1755 keys (`"Autosave interval (s)"`, `"Audio output device"`,
+//! `"Default audio channels"`, `"System default"`, `"Use file"`).
+//! Keys not yet in
 //! `en.json` fall back to the source string itself
 //! (`I18n::t` lookup ends at the key), so the window renders the
 //! English labels until the integrator adds the new entries.
@@ -53,7 +57,10 @@
 //! in otherwise-valid JSON take their per-field defaults, and the
 //! loaded value is run through [`Settings::sanitize_all`] (the
 //! `language` is normalized to a supported locale code — unknown codes
-//! fall back to `"en"` — and the export/voiceover/window preferences
+//! fall back to `"en"`, except the T1707 `"system"` sentinel
+//! ([`SYSTEM_LANGUAGE`]), which is preserved as-is for
+//! [`effective_language`] to resolve against a detected locale — and
+//! the export/voiceover/window preferences
 //! are trimmed, clamped, and validated; see that method).
 
 use std::path::{Path, PathBuf};
@@ -84,6 +91,16 @@ pub const APP_DIR_NAME: &str = "OpenEditor";
 /// the private `default_language()`.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
+/// Stored `language` sentinel meaning "follow the system/detected
+/// locale" (T1707, migration 3.11.2 general prefs): not a shipped
+/// locale — absent from [`LANGUAGES`] and `i18n::LOCALES`, and never
+/// handed to the `I18n` type as a locale. [`normalize_language`]
+/// preserves it (case-insensitively, canonicalized to lowercase) so
+/// [`Settings::sanitize_all`] keeps it instead of falling back to
+/// [`DEFAULT_LANGUAGE`]; [`effective_language`] resolves it (and an
+/// empty stored value) against a caller-supplied detected locale.
+pub const SYSTEM_LANGUAGE: &str = "system";
+
 /// `(locale code, autonym)` pairs offered in the language combo, in
 /// display order. Mirrors `i18n::LANGUAGE_NAMES` (T504) and
 /// `packages/i18n/src/*.json`; duplicated here for the combo list
@@ -97,6 +114,29 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("tr", "Türkçe"),
     ("vi", "Tiếng Việt"),
 ];
+
+/// Minimum persisted autosave interval, seconds (1 minute).
+/// Web evidence (AUDIT-SETTINGS-311): the web store's
+/// `autoSaveInterval` is in *minutes* — default `5`
+/// (`apps/web/src/stores/settings-store.ts:136`), clamped
+/// `Math.max(1, Math.min(30, minutes))` in its setter
+/// (`settings-store.ts:165`), offered as `1/2/5/10/15/30` minutes
+/// (`apps/web/src/components/editor/settings/GeneralPanel.tsx:89`).
+/// In seconds that is `60..=1800`; the native scheduler's own
+/// `autosave::DEFAULT_INTERVAL_SEC` (`300`) corroborates the
+/// default below.
+pub const MIN_AUTOSAVE_INTERVAL_SEC: u64 = 60;
+
+/// Default persisted autosave interval, seconds (5 minutes, the
+/// web `autoSaveInterval: 5` default in minutes — see
+/// [`MIN_AUTOSAVE_INTERVAL_SEC`]), used when the field is missing
+/// from older settings JSON.
+pub const DEFAULT_AUTOSAVE_INTERVAL_SEC: u64 = 300;
+
+/// Maximum persisted autosave interval, seconds (30 minutes; the
+/// web setter's upper minute bound — see
+/// [`MIN_AUTOSAVE_INTERVAL_SEC`]).
+pub const MAX_AUTOSAVE_INTERVAL_SEC: u64 = 1800;
 
 /// Default persisted export quality, percent (`0..=100`).
 ///
@@ -144,6 +184,25 @@ pub fn export_format_options() -> [&'static str; 2] {
 pub fn stored_format_supported(format: &str) -> bool {
     export_format_options().contains(&format)
 }
+
+/// Audio channel import presets accepted for the persisted
+/// [`Settings::default_audio_channels`] preference, in display
+/// order. Mirrors the web `ChannelPreset` / `CHANNEL_PRESETS`
+/// (`packages/core/src/audio/channel-map.ts:15,21`:
+/// `"file" | "mono" | "stereo"`, labelled `"Use file"` / `"Mono"` /
+/// `"Stereo"` at `:28`), as offered by the web General panel's
+/// "Default audio channels" select (`GeneralPanel.tsx:83`) over
+/// the store's `defaultAudioChannels: ChannelPreset`
+/// (`settings-store.ts:70`, default `"file"` at `:140`). Note
+/// there is no `"5.1"` *preset*: `5.1` is a clip channel format
+/// (`ClipChannelFormat`), not an import preset, so a stored
+/// `"5.1"` here is unknown and sanitizes to `None` (see
+/// [`normalize_default_audio_channels`]). The native stored
+/// default is `None` (presented as "System default" in the
+/// window), which is the semantic counterpart of the web
+/// `"file"` default (follow each file's own channels); an
+/// explicit `"file"` choice is still stored verbatim.
+pub const AUDIO_CHANNEL_PRESETS: &[&str] = &["file", "mono", "stereo"];
 
 /// Maximum voiceover countdown/pre-roll, seconds. Mirrors
 /// `voiceover::MAX_PRE_ROLL_SECONDS` (`5.0`); duplicated here so this
@@ -282,6 +341,10 @@ fn default_render_cache_max_bytes() -> u64 {
     DEFAULT_RENDER_CACHE_MAX_BYTES
 }
 
+fn default_autosave_interval_sec() -> u64 {
+    DEFAULT_AUTOSAVE_INTERVAL_SEC
+}
+
 /// User preferences persisted between sessions.
 ///
 /// Every field carries a serde default, so settings JSON written
@@ -290,15 +353,47 @@ fn default_render_cache_max_bytes() -> u64 {
 /// voiceover countdown is an `f32`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Active locale code, one of [`LANGUAGES`] (e.g. `"en"`, `"zh-CN"`).
+    /// Active locale code, one of [`LANGUAGES`] (e.g. `"en"`,
+    /// `"zh-CN"`), or the [`SYSTEM_LANGUAGE`] sentinel (`"system"`:
+    /// follow the detected locale — resolve via
+    /// [`effective_language`], never use as a locale directly).
+    /// Normalized by [`Settings::sanitize_all`] via
+    /// [`normalize_language`].
     #[serde(default = "default_language")]
     pub language: String,
     /// `true` = dark theme (`egui::Visuals::dark()`), `false` = light.
+    /// Ignored while [`Settings::theme_auto`] is `true` — see
+    /// [`effective_dark`].
     #[serde(default = "default_true")]
     pub theme_dark: bool,
+    /// Whether the theme follows the OS/system dark preference
+    /// (T1707, migration 3.11.2 general prefs). Default `false` =
+    /// current behavior (the manual [`Settings::theme_dark`]
+    /// applies); when `true`, the effective theme is the caller's
+    /// system value via [`effective_dark`] and the window's Dark
+    /// checkbox is disabled. Missing from older settings JSON ->
+    /// `false` (`#[serde(default)]` on `bool`).
+    #[serde(default)]
+    pub theme_auto: bool,
     /// Whether projects are saved automatically at regular intervals.
     #[serde(default = "default_true")]
     pub autosave: bool,
+    /// Autosave interval, seconds, clamped
+    /// [`MIN_AUTOSAVE_INTERVAL_SEC`]..=[`MAX_AUTOSAVE_INTERVAL_SEC`]
+    /// (missing -> [`DEFAULT_AUTOSAVE_INTERVAL_SEC`], 300 = the web
+    /// 5-minute `autoSaveInterval` default; see
+    /// [`MIN_AUTOSAVE_INTERVAL_SEC`] for the web clamp evidence in
+    /// minutes). Parsed via `f64` on load so an out-of-range JSON
+    /// number (e.g. `-5`, `1e30`) clamps instead of failing the
+    /// whole file as corrupt; see
+    /// [`Settings::set_autosave_interval_sec`]. Persisted
+    /// preference: the autosave scheduler is fed via
+    /// [`autosave_interval_duration`].
+    #[serde(
+        default = "default_autosave_interval_sec",
+        deserialize_with = "deserialize_autosave_interval_sec"
+    )]
+    pub autosave_interval_sec: u64,
     /// Last directory picked in the export dialog; `None` = none
     /// remembered yet. Trimmed by [`Settings::sanitize_all`] /
     /// [`Settings::set_last_export_dir`] (blank -> `None`).
@@ -325,6 +420,28 @@ pub struct Settings {
     /// microphone. Trimmed (blank -> `None`) like `last_export_dir`.
     #[serde(default)]
     pub voiceover_device: Option<String>,
+    /// Chosen audio output (playback) device name; `None` = system
+    /// default output device. Trimmed by
+    /// [`Settings::sanitize_all`] /
+    /// [`Settings::set_audio_output_device`] (blank -> `None`),
+    /// alongside `voiceover_device`. Persisted preference only:
+    /// the settings window displays it (with the enumerated
+    /// system-default summary) but does not edit it here — the
+    /// integrator copies it to the preview/audio device state
+    /// (see the voiceover group in the settings window).
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
+    /// Default channel preset for newly imported audio files, one
+    /// of [`AUDIO_CHANNEL_PRESETS`] (`"file"` / `"mono"` /
+    /// `"stereo"`, mirroring the web `ChannelPreset` — see
+    /// [`AUDIO_CHANNEL_PRESETS`]); `None` = system default (the
+    /// semantic counterpart of the web `"file"` default). Any
+    /// other value sanitizes to `None` (see
+    /// [`normalize_default_audio_channels`]). Trimmed /
+    /// case-insensitively validated by [`Settings::sanitize_all`]
+    /// / [`Settings::set_default_audio_channels`].
+    #[serde(default)]
+    pub default_audio_channels: Option<String>,
     /// Voiceover countdown (pre-roll) seconds, clamped `0.0..=5.0`
     /// (missing -> [`DEFAULT_VOICEOVER_COUNTDOWN_SEC`]). An explicitly
     /// non-finite value sanitizes to `0.0` — the prefs-struct
@@ -469,7 +586,8 @@ pub struct Settings {
 
 impl Default for Settings {
     /// Detected language (`default_language()` ->
-    /// `crate::i18n::default_language()`), dark theme, autosave on —
+    /// `crate::i18n::default_language()`), dark/manual theme
+    /// (`theme_auto: false`, T1707), autosave on —
     /// theme/autosave matching the web app's settings-store defaults
     /// (`autoSave: true`); the language is the detected first-run
     /// locale rather than the web store's static `"en"`.
@@ -477,11 +595,15 @@ impl Default for Settings {
         Self {
             language: default_language(),
             theme_dark: true,
+            theme_auto: false,
             autosave: true,
+            autosave_interval_sec: DEFAULT_AUTOSAVE_INTERVAL_SEC,
             last_export_dir: None,
             export_quality: DEFAULT_EXPORT_QUALITY,
             export_format: default_export_format(),
             voiceover_device: None,
+            audio_output_device: None,
+            default_audio_channels: None,
             voiceover_countdown_sec: DEFAULT_VOICEOVER_COUNTDOWN_SEC,
             voiceover_muted_while_recording: true,
             window_width: DEFAULT_WINDOW_WIDTH,
@@ -631,9 +753,13 @@ impl Settings {
         }
     }
 
-    /// Autonym for the active language (e.g. `"Français"`), or the raw
-    /// code when it is not in [`LANGUAGES`].
+    /// Autonym for the active language (e.g. `"Français"`), `"System"`
+    /// for the [`SYSTEM_LANGUAGE`] sentinel (T1707, case-insensitive),
+    /// or the raw code when it is not in [`LANGUAGES`].
     pub fn language_name(&self) -> &str {
+        if self.language.trim().eq_ignore_ascii_case(SYSTEM_LANGUAGE) {
+            return "System";
+        }
         LANGUAGES
             .iter()
             .find(|(code, _)| *code == self.language)
@@ -641,17 +767,27 @@ impl Settings {
             .unwrap_or(&self.language)
     }
 
-    /// Whether `code` exactly matches a supported locale code.
+    /// Whether `code` exactly matches a shipped locale code in
+    /// [`LANGUAGES`]. The [`SYSTEM_LANGUAGE`] sentinel is a stored
+    /// preference, not a locale, so it deliberately returns `false`
+    /// here (it is preserved by [`normalize_language`] /
+    /// [`Settings::sanitize_all`] instead).
     pub fn is_supported_language(code: &str) -> bool {
         LANGUAGES.iter().any(|(supported, _)| *supported == code)
     }
 
     /// Clean every field in place: normalize `language`, trim
-    /// `last_export_dir` / `voiceover_device` / `last_open_dir` /
+    /// `last_export_dir` / `voiceover_device` /
+    /// `audio_output_device` / `last_open_dir` /
     /// `whisper_model_path` / `whisper_language` / `whisper_cli_path` /
-    /// `render_cache_dir`
-    /// (blank -> `None`; the Whisper values are trimmed as-is, case
-    /// preserved — see the field docs), clamp
+    /// `render_cache_dir` (blank -> `None`; the Whisper values are
+    /// trimmed as-is, case preserved — see the field docs), clamp
+    /// `autosave_interval_sec` to
+    /// [`MIN_AUTOSAVE_INTERVAL_SEC`]..=[`MAX_AUTOSAVE_INTERVAL_SEC`]
+    /// ([`clamp_autosave_interval_sec`]), validate
+    /// `default_audio_channels` against [`AUDIO_CHANNEL_PRESETS`]
+    /// (unknown -> `None`; [`normalize_default_audio_channels`]),
+    /// clamp
     /// `render_cache_max_bytes` to
     /// [`MIN_RENDER_CACHE_MAX_BYTES`]..=[`MAX_RENDER_CACHE_MAX_BYTES`]
     /// (`0` clamps up to the minimum, not "unlimited" — see
@@ -667,8 +803,8 @@ impl Settings {
     /// keeping first-occurrence order, capped at
     /// [`MAX_PINNED_RECENT_PROJECTS`]; see
     /// [`sanitize_pinned_recent_projects`]).
-    /// `voiceover_muted_while_recording`, `window_maximized`, and
-    /// `render_cache_enabled` are
+    /// `theme_auto` (T1707), `voiceover_muted_while_recording`,
+    /// `window_maximized`, and `render_cache_enabled` are
     /// plain `bool`s and need no sanitizing. `onboarding_state` is
     /// re-sanitized via `OnboardingState::sanitized()` (drop `Done`,
     /// dedupe `completed` keeping first-occurrence order; no other
@@ -682,6 +818,10 @@ impl Settings {
     pub fn sanitize_all(&mut self) {
         let last_export_dir = trimmed_option(self.last_export_dir.as_deref());
         let voiceover_device = trimmed_option(self.voiceover_device.as_deref());
+        let audio_output_device = trimmed_option(self.audio_output_device.as_deref());
+        let default_audio_channels =
+            normalize_default_audio_channels(self.default_audio_channels.as_deref())
+                .map(str::to_string);
         let last_open_dir = trimmed_option(self.last_open_dir.as_deref());
         let whisper_model_path = trimmed_option(self.whisper_model_path.as_deref());
         let whisper_language = trimmed_option(self.whisper_language.as_deref());
@@ -690,10 +830,15 @@ impl Settings {
         let pinned_recent_projects =
             sanitize_pinned_recent_projects(std::mem::take(&mut self.pinned_recent_projects));
         self.language = normalize_language(&self.language).to_string();
+        self.autosave_interval_sec = clamp_autosave_interval_sec(
+            i64::try_from(self.autosave_interval_sec).unwrap_or(i64::MAX),
+        );
         self.last_export_dir = last_export_dir;
         self.export_quality = clamp_export_quality(i64::from(self.export_quality));
         self.export_format = normalize_export_format(&self.export_format).to_string();
         self.voiceover_device = voiceover_device;
+        self.audio_output_device = audio_output_device;
+        self.default_audio_channels = default_audio_channels;
         self.voiceover_countdown_sec =
             clamp_voiceover_countdown_sec(self.voiceover_countdown_sec);
         self.window_width = clamp_window_width(self.window_width);
@@ -707,6 +852,25 @@ impl Settings {
         self.render_cache_dir = render_cache_dir;
         self.render_cache_max_bytes =
             clamp_render_cache_max_bytes(self.render_cache_max_bytes);
+    }
+
+    /// Set whether the theme follows the OS/system preference
+    /// (T1707; plain `bool`, no sanitizing — see [`effective_dark`]).
+    /// The persisted manual [`Settings::theme_dark`] is left
+    /// untouched, so turning auto back off restores it.
+    pub fn set_theme_auto(&mut self, auto: bool) {
+        self.theme_auto = auto;
+    }
+
+    /// Set the autosave interval in seconds, clamped
+    /// [`MIN_AUTOSAVE_INTERVAL_SEC`]..=[`MAX_AUTOSAVE_INTERVAL_SEC`]
+    /// (60..=1800, the web 1..30-minute clamp in seconds — see
+    /// [`MIN_AUTOSAVE_INTERVAL_SEC`]). Takes `i64` (not the `u64`
+    /// field type) so out-of-range input such as `9999` or `-5`
+    /// clamps instead of overflowing (the `set_export_quality`
+    /// pattern); integers have no non-finite case.
+    pub fn set_autosave_interval_sec(&mut self, interval_sec: i64) {
+        self.autosave_interval_sec = clamp_autosave_interval_sec(interval_sec);
     }
 
     /// Set the last export directory: trimmed, blank/`None` -> `None`.
@@ -731,6 +895,24 @@ impl Settings {
     /// (system default microphone).
     pub fn set_voiceover_device(&mut self, device: Option<&str>) {
         self.voiceover_device = trimmed_option(device);
+    }
+
+    /// Set the audio output (playback) device: trimmed,
+    /// blank/`None` -> `None` (system default output device).
+    /// Takes `Option<String>` like the Whisper setters, so callers
+    /// can hand enumerated device names over verbatim.
+    pub fn set_audio_output_device(&mut self, device: Option<String>) {
+        self.audio_output_device = trimmed_option(device.as_deref());
+    }
+
+    /// Set the default audio channel preset for newly imported
+    /// files: trimmed, case-insensitive, validated against
+    /// [`AUDIO_CHANNEL_PRESETS`] (`"file"`/`"mono"`/`"stereo"`);
+    /// unknown/blank/`None` -> `None` (system default — see
+    /// [`normalize_default_audio_channels`]).
+    pub fn set_default_audio_channels(&mut self, preset: Option<&str>) {
+        self.default_audio_channels =
+            normalize_default_audio_channels(preset).map(str::to_string);
     }
 
     /// Set the voiceover countdown seconds, clamped `0.0..=5.0`;
@@ -880,6 +1062,54 @@ pub fn clamp_export_quality(quality: i64) -> u8 {
     quality.clamp(0, i64::from(MAX_EXPORT_QUALITY)) as u8
 }
 
+/// Clamp an autosave interval to
+/// [`MIN_AUTOSAVE_INTERVAL_SEC`]..=[`MAX_AUTOSAVE_INTERVAL_SEC`]
+/// seconds (60..=1800). Takes `i64` (the [`clamp_export_quality`]
+/// pattern) so out-of-range values (`0`, `-5`, `9999`) clamp
+/// instead of overflowing the persisted `u64`; integers have no
+/// non-finite case.
+pub fn clamp_autosave_interval_sec(value: i64) -> u64 {
+    value.clamp(
+        MIN_AUTOSAVE_INTERVAL_SEC as i64,
+        MAX_AUTOSAVE_INTERVAL_SEC as i64,
+    ) as u64
+}
+
+/// `f64` twin of [`clamp_autosave_interval_sec`] for
+/// deserialization (the [`clamp_window_width_f64`] pattern):
+/// clamping in the wider type first means a huge-or-negative
+/// JSON number (e.g. `1e30`, `-5`) clamps to the bounds instead
+/// of failing the whole file or overflowing a `u64` cast.
+/// Fractional JSON values truncate via the `as u64` cast.
+/// Non-finite (reachable only programmatically — strict JSON
+/// has no NaN/Infinity literals) ->
+/// [`DEFAULT_AUTOSAVE_INTERVAL_SEC`], the window-size fall-back
+/// pattern (see [`clamp_window_width`]).
+fn clamp_autosave_interval_sec_f64(value: f64) -> u64 {
+    if value.is_finite() {
+        value.clamp(
+            MIN_AUTOSAVE_INTERVAL_SEC as f64,
+            MAX_AUTOSAVE_INTERVAL_SEC as f64,
+        ) as u64
+    } else {
+        DEFAULT_AUTOSAVE_INTERVAL_SEC
+    }
+}
+
+/// The stored autosave interval as a [`std::time::Duration`] for
+/// the autosave scheduler (e.g. `autosave::AutosaveState`), the
+/// pure display-free counterpart of
+/// [`Settings::set_autosave_interval_sec`]: the stored
+/// [`Settings::autosave_interval_sec`] is re-clamped via
+/// [`clamp_autosave_interval_sec`] so a programmatically assigned
+/// out-of-range value still yields an in-range duration. The
+/// input is not mutated.
+pub fn autosave_interval_duration(settings: &Settings) -> std::time::Duration {
+    std::time::Duration::from_secs(clamp_autosave_interval_sec(
+        i64::try_from(settings.autosave_interval_sec).unwrap_or(i64::MAX),
+    ))
+}
+
 /// Normalize an export container name: trimmed, case-insensitive,
 /// one of [`EXPORT_FORMATS`]; anything else (including blank) ->
 /// [`DEFAULT_EXPORT_FORMAT`] (`"mp4"`).
@@ -891,6 +1121,28 @@ pub fn normalize_export_format(format: &str) -> &'static str {
         "mkv" => "mkv",
         "webm" => "webm",
         _ => DEFAULT_EXPORT_FORMAT,
+    }
+}
+
+/// Normalize a default-audio-channels preset: trimmed,
+/// case-insensitive, one of [`AUDIO_CHANNEL_PRESETS`]
+/// (`"file"`/`"mono"`/`"stereo"`, the web `ChannelPreset` set —
+/// see that const). Unlike [`normalize_export_format`] (unknown
+/// -> the `"mp4"` default), an unknown/blank/`None` value ->
+/// `None`, the stored system-default preference: this field is
+/// optional (`Option<String>`, default `None`), so an
+/// unrecognized value (including `"5.1"`, a clip format but not
+/// an import preset) clears to system default rather than to a
+/// preset the user did not pick. Applied by
+/// [`Settings::sanitize_all`] and
+/// [`Settings::set_default_audio_channels`].
+pub fn normalize_default_audio_channels(preset: Option<&str>) -> Option<&'static str> {
+    let normalized = preset?.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "file" => Some("file"),
+        "mono" => Some("mono"),
+        "stereo" => Some("stereo"),
+        _ => None,
     }
 }
 
@@ -1175,17 +1427,42 @@ where
     Ok(clamp_render_cache_max_bytes_f64(raw))
 }
 
+/// Serde `deserialize_with` for `autosave_interval_sec`: parse
+/// as `f64` and clamp in that wider type, so JSON `0`/`-5` ->
+/// [`MIN_AUTOSAVE_INTERVAL_SEC`] and `1e30` ->
+/// [`MAX_AUTOSAVE_INTERVAL_SEC`] instead of failing the whole
+/// file as corrupt or storing an out-of-range `u64` (the
+/// `render_cache_max_bytes` widening pattern). Missing field is
+/// handled by the `default` attribute, not here.
+fn deserialize_autosave_interval_sec<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = f64::deserialize(deserializer)?;
+    Ok(clamp_autosave_interval_sec_f64(raw))
+}
+
 /// Normalize a user/system locale string to a supported code:
 /// case-insensitive, `_` treated as `-`, a bare/prefixed `zh` maps to
 /// `"zh-CN"`, any other known base language (`fr-FR` -> `fr`) is used
 /// as-is, and unknown/empty input falls back to [`DEFAULT_LANGUAGE`].
-/// (Same rules as T504's `i18n::normalize_locale`, kept local here:
-/// this fn returns a `&'static str` code and owns the settings-side
-/// `"en"` fallback via [`DEFAULT_LANGUAGE`], unlike detection.)
+/// The T1707 exception: the [`SYSTEM_LANGUAGE`] sentinel
+/// (`"system"`, any case / surrounding whitespace) is preserved
+/// verbatim-canonical — it is a stored preference meaning "resolve
+/// against the detected locale" (see [`effective_language`]), not a
+/// locale (unlike T504's `i18n::normalize_locale`, which has no such
+/// sentinel and maps `"system"` to `"en"`). This fn returns a
+/// `&'static str` code and owns the settings-side `"en"` fallback via
+/// [`DEFAULT_LANGUAGE`], unlike detection. Callers resolving an
+/// actual locale must not feed the sentinel through as a detected
+/// value — [`effective_language`] guards that case.
 pub fn normalize_language(input: &str) -> &'static str {
     let normalized = input.trim().replace('_', "-");
     if normalized.is_empty() {
         return DEFAULT_LANGUAGE;
+    }
+    if normalized.eq_ignore_ascii_case(SYSTEM_LANGUAGE) {
+        return SYSTEM_LANGUAGE;
     }
     for (code, _) in LANGUAGES {
         if normalized.eq_ignore_ascii_case(code) {
@@ -1206,6 +1483,39 @@ pub fn normalize_language(input: &str) -> &'static str {
         }
     }
     DEFAULT_LANGUAGE
+}
+
+/// Resolve the locale to actually use (T1707, migration 3.11.2):
+/// when the stored [`Settings::language`] is the [`SYSTEM_LANGUAGE`]
+/// sentinel (`"system"`, case-insensitive, surrounding whitespace
+/// ignored) or empty/whitespace-only, `detected` is sanitized via
+/// [`normalize_language`] (trim/`_`->`-`/case-insensitive, `zh*` ->
+/// `"zh-CN"`, base-language match, unknown/empty ->
+/// [`DEFAULT_LANGUAGE`]); otherwise the stored value, normalized the
+/// same way (idempotent for a value that went through
+/// [`Settings::sanitize_all`], and an `en` fallback for a
+/// programmatically assigned unknown code). A `detected` of
+/// `"system"` itself is not a locale and falls back to
+/// [`DEFAULT_LANGUAGE`]. The input is not mutated; persisting the
+/// resolved value is the caller's choice (normally it is not
+/// persisted — only the sentinel/explicit choice is).
+///
+/// Integrator note: pass the detected locale from
+/// `crate::i18n::default_language()` (cached OS detection) — the
+/// same source as the missing-field default — so a `"system"`
+/// preference tracks the OS locale at startup.
+pub fn effective_language(settings: &Settings, detected: &str) -> String {
+    let stored = settings.language.trim();
+    if stored.is_empty() || stored.eq_ignore_ascii_case(SYSTEM_LANGUAGE) {
+        let normalized = normalize_language(detected);
+        if normalized == SYSTEM_LANGUAGE {
+            DEFAULT_LANGUAGE.to_string()
+        } else {
+            normalized.to_string()
+        }
+    } else {
+        normalize_language(stored).to_string()
+    }
 }
 
 /// Config directory: `$OPENREEL_CONFIG_DIR` verbatim when set,
@@ -1286,10 +1596,34 @@ fn resolve_config_dir(
     PathBuf::from(".config").join(APP_DIR_NAME)
 }
 
+/// Effective dark-theme flag (T1707, migration 3.11.2 general
+/// prefs): `system_dark` when [`Settings::theme_auto`] is `true`,
+/// otherwise the persisted manual [`Settings::theme_dark`]. Pure —
+/// the input is not mutated and no OS query is made here; the caller
+/// supplies the OS preference (this module has no system-theme
+/// detector, mirroring [`effective_language`]'s caller-supplied
+/// detected locale). With `theme_auto == false` (the default) this
+/// is exactly today's behavior: `theme_dark` applies and
+/// `system_dark` is ignored.
+///
+/// Integrator note: apply via
+/// `apply_theme(ctx, effective_dark(&settings, system_dark))` —
+/// e.g. in `app.rs` where `settings.theme_dark` is applied today —
+/// so an auto preference actually tracks the OS; until then
+/// `theme_auto` is a persisted preference plus the settings-window
+/// control below.
+pub fn effective_dark(settings: &Settings, system_dark: bool) -> bool {
+    if settings.theme_auto {
+        system_dark
+    } else {
+        settings.theme_dark
+    }
+}
+
 /// Apply the persisted theme to an egui context. Call once at startup
 /// (with the loaded [`Settings::theme_dark`]) and whenever the theme
 /// toggle changes; [`render_settings_window`] also applies it every
-/// frame it is shown.
+/// frame it is shown (manual theme only — see `effective_dark`).
 pub fn apply_theme(ctx: &egui::Context, theme_dark: bool) {
     ctx.set_visuals(if theme_dark {
         egui::Visuals::dark()
@@ -1341,8 +1675,15 @@ fn show_settings_window(
     translate: &dyn Fn(&str) -> String,
 ) -> bool {
     // Apply the persisted theme every frame so opening this window
-    // (and the toggle below) takes effect immediately.
-    apply_theme(ctx, settings.theme_dark);
+    // (and the toggle below) takes effect immediately. When
+    // `theme_auto` (T1707) is on the manual value must not be forced
+    // here: the integrator-applied effective visuals (via
+    // `effective_dark`, see that fn) stand — this window has no
+    // system-dark source of its own. `theme_auto == false` (the
+    // default) keeps the previous behavior exactly.
+    if !settings.theme_auto {
+        apply_theme(ctx, settings.theme_dark);
+    }
     let before = settings.clone();
 
     let mut window = egui::Window::new(translate("Settings")).id(egui::Id::new("openeditor.settings")).default_width(320.0);
@@ -1356,6 +1697,15 @@ fn show_settings_window(
         egui::ComboBox::from_label(translate("Language"))
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
+                // T1707: the follow-system sentinel first. It is not
+                // a shipped locale (`LANGUAGES`/`i18n::LOCALES` stay
+                // the six real locales); `effective_language`
+                // resolves it against the detected locale at startup.
+                ui.selectable_value(
+                    &mut settings.language,
+                    SYSTEM_LANGUAGE.to_string(),
+                    translate("System"),
+                );
                 for (code, name) in LANGUAGES {
                     ui.selectable_value(&mut settings.language, (*code).to_string(), *name);
                 }
@@ -1363,13 +1713,44 @@ fn show_settings_window(
 
         ui.separator();
         ui.label(translate("Theme"));
-        ui.checkbox(&mut settings.theme_dark, translate("Dark"));
+        // T1707: Auto next to Dark. While auto is on the manual
+        // choice is meaningless (the effective theme comes from the
+        // OS via `effective_dark`), so Dark is disabled — the
+        // `add_enabled(false, …)` pattern (`voiceover.rs` Checkbox
+        // row) driven by `!theme_auto` — but its stored value is
+        // preserved so turning auto off restores it.
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut settings.theme_auto, translate("Auto"));
+            ui.add_enabled(
+                !settings.theme_auto,
+                egui::Checkbox::new(&mut settings.theme_dark, translate("Dark")),
+            );
+        });
 
         ui.separator();
         ui.checkbox(
             &mut settings.autosave,
             translate("Automatically save projects"),
         );
+
+        // Autosave interval (T1755): seconds DragValue bound
+        // directly to the Settings field, next to the autosave
+        // checkbox above. Range note: the widget range is the
+        // setter clamp (`set_autosave_interval_sec`,
+        // 60..=1800s = the web 1..30-minute clamp), so the direct
+        // binding stays inside the clamp the way the export
+        // quality DragValue below does. Shown even while autosave
+        // is off so the stored interval is visible (and editable)
+        // for when it is re-enabled; a no-input frame leaves it
+        // untouched.
+        ui.horizontal(|ui| {
+            ui.label(translate("Autosave interval (s)"));
+            ui.add(
+                egui::DragValue::new(&mut settings.autosave_interval_sec)
+                    .range(MIN_AUTOSAVE_INTERVAL_SEC..=MAX_AUTOSAVE_INTERVAL_SEC)
+                    .suffix(" s"),
+            );
+        });
 
         // --- Export (T1202) ---
         ui.separator();
@@ -1455,6 +1836,64 @@ fn show_settings_window(
                 .as_deref()
                 .unwrap_or("System default")
         ));
+
+        // Audio output (T1755): display-only, mirroring the
+        // voiceover device label above — the playback device is
+        // chosen in the preview/audio panel, not edited here;
+        // `None` means the system default output (see the field
+        // docs). The second label is the read-only enumerated
+        // summary (`audio_preview::output_device_summary` over
+        // `enumerate_output_devices`): enumeration runs per frame
+        // while this window is open — a settings-window-only cost
+        // (it never panics; no host/devices yields
+        // "No output devices") — and mutates nothing.
+        ui.label(format!(
+            "{}: {}",
+            translate("Audio output device"),
+            settings
+                .audio_output_device
+                .as_deref()
+                .unwrap_or("System default")
+        ));
+        ui.label(crate::audio_preview::output_device_summary(
+            &crate::audio_preview::enumerate_output_devices(),
+        ));
+
+        // Default audio channels (T1755): combo over
+        // AUDIO_CHANNEL_PRESETS plus the `None` system-default
+        // entry (the web "Default audio channels" select offers
+        // the same presets — see that const). A stored unknown
+        // value (programmatic assignment bypassing sanitize)
+        // still shows as the current selection, like the export
+        // format combo above; sanitize/setter clear it to `None`.
+        let selected_channels = match settings.default_audio_channels.as_deref() {
+            None => translate("System default"),
+            Some("file") => translate("Use file"),
+            Some("mono") => translate("Mono"),
+            Some("stereo") => translate("Stereo"),
+            Some(other) => other.to_string(),
+        };
+        egui::ComboBox::from_label(translate("Default audio channels"))
+            .selected_text(selected_channels)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut settings.default_audio_channels,
+                    None,
+                    translate("System default"),
+                );
+                for preset in AUDIO_CHANNEL_PRESETS {
+                    let label = match *preset {
+                        "file" => translate("Use file"),
+                        "mono" => translate("Mono"),
+                        _ => translate("Stereo"),
+                    };
+                    ui.selectable_value(
+                        &mut settings.default_audio_channels,
+                        Some((*preset).to_string()),
+                        label,
+                    );
+                }
+            });
 
         // Countdown DragValue bound directly to the Settings field.
         // Range note: the T1202 task text said 0..=10, but the
@@ -1646,7 +2085,11 @@ fn show_settings_window(
     });
 
     let changed = *settings != before;
-    if settings.theme_dark != before.theme_dark {
+    // Manual-theme application only (see the `theme_auto` guard at
+    // the top): with auto on, neither toggling the (disabled) Dark
+    // checkbox nor flipping Auto itself can apply a manual value
+    // here — the integrator re-applies `effective_dark` instead.
+    if !settings.theme_auto && settings.theme_dark != before.theme_dark {
         apply_theme(ctx, settings.theme_dark);
     }
     changed
@@ -1681,7 +2124,15 @@ mod tests {
         );
         assert_eq!(settings.language, crate::i18n::default_language());
         assert!(settings.theme_dark);
+        // T1707: manual theme by default (current behavior).
+        assert!(!settings.theme_auto);
         assert!(settings.autosave);
+        // T1755 defaults: web 5-minute autosave interval (300s),
+        // system-default output device, system-default channels.
+        assert_eq!(settings.autosave_interval_sec, DEFAULT_AUTOSAVE_INTERVAL_SEC);
+        assert_eq!(settings.autosave_interval_sec, 300);
+        assert_eq!(settings.audio_output_device, None);
+        assert_eq!(settings.default_audio_channels, None);
         // Export/voiceover defaults (new fields).
         assert_eq!(settings.last_export_dir, None);
         assert_eq!(settings.export_quality, DEFAULT_EXPORT_QUALITY);
@@ -1725,11 +2176,15 @@ mod tests {
         let expected = Settings {
             language: "fr".to_string(),
             theme_dark: false,
+            theme_auto: true,
             autosave: false,
+            autosave_interval_sec: 600,
             last_export_dir: Some("/tmp/exports".to_string()),
             export_quality: 95,
             export_format: "mkv".to_string(),
             voiceover_device: Some("USB Mic".to_string()),
+            audio_output_device: Some("USB Headphones".to_string()),
+            default_audio_channels: Some("mono".to_string()),
             voiceover_countdown_sec: 1.5,
             voiceover_muted_while_recording: false,
             window_width: 1600.5,
@@ -1755,11 +2210,21 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("settings file written");
         assert!(text.contains("\"language\": \"fr\""), "json: {text}");
         assert!(text.contains("\"theme_dark\": false"), "json: {text}");
+        assert!(text.contains("\"theme_auto\": true"), "json: {text}");
         assert!(text.contains("\"autosave\": false"), "json: {text}");
+        assert!(text.contains("\"autosave_interval_sec\": 600"), "json: {text}");
         assert!(text.contains("\"last_export_dir\": \"/tmp/exports\""), "json: {text}");
         assert!(text.contains("\"export_quality\": 95"), "json: {text}");
         assert!(text.contains("\"export_format\": \"mkv\""), "json: {text}");
         assert!(text.contains("\"voiceover_device\": \"USB Mic\""), "json: {text}");
+        assert!(
+            text.contains("\"audio_output_device\": \"USB Headphones\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"default_audio_channels\": \"mono\""),
+            "json: {text}"
+        );
         assert!(text.contains("\"voiceover_countdown_sec\": 1.5"), "json: {text}");
         assert!(
             text.contains("\"voiceover_muted_while_recording\": false"),
@@ -2107,6 +2572,15 @@ mod tests {
         assert!(!Settings::is_supported_language("de"));
         assert_eq!(normalize_language(""), "en");
         assert_eq!(normalize_language("zh"), "zh-CN");
+        // T1707: `"system"` is a stored sentinel, not a shipped
+        // locale: `normalize_language` preserves it (the sanitize
+        // allowed-set), but `is_supported_language`/`LANGUAGES`
+        // deliberately exclude it.
+        assert_eq!(SYSTEM_LANGUAGE, "system");
+        assert_eq!(normalize_language("system"), "system");
+        assert_eq!(normalize_language(" SYSTEM "), "system");
+        assert!(!LANGUAGES.iter().any(|(code, _)| *code == "system"));
+        assert!(!Settings::is_supported_language("system"));
     }
 
     #[test]
@@ -2122,6 +2596,12 @@ mod tests {
         assert_eq!(settings.language_name(), "Tiếng Việt");
         settings.language = "xx".to_string();
         assert_eq!(settings.language_name(), "xx");
+        // T1707: the follow-system sentinel displays as "System"
+        // (case-insensitive), not the raw stored code.
+        settings.language = "system".to_string();
+        assert_eq!(settings.language_name(), "System");
+        settings.language = "SYSTEM".to_string();
+        assert_eq!(settings.language_name(), "System");
     }
 
     #[test]
@@ -2132,6 +2612,9 @@ mod tests {
         assert!(text.contains("\"export_format\": \"mp4\""), "json: {text}");
         assert!(text.contains("\"last_export_dir\": null"), "json: {text}");
         assert!(text.contains("\"voiceover_device\": null"), "json: {text}");
+        assert!(text.contains("\"autosave_interval_sec\": 300"), "json: {text}");
+        assert!(text.contains("\"audio_output_device\": null"), "json: {text}");
+        assert!(text.contains("\"default_audio_channels\": null"), "json: {text}");
         assert!(
             text.contains("\"voiceover_countdown_sec\": 3.0"),
             "json: {text}"
@@ -2156,6 +2639,7 @@ mod tests {
             "json: {text}"
         );
         assert!(text.contains("\"render_cache_enabled\": true"), "json: {text}");
+        assert!(text.contains("\"theme_auto\": false"), "json: {text}");
         let parsed: Settings =
             serde_json::from_str(&text).expect("default JSON parses back");
         assert_eq!(parsed, Settings::default());
@@ -2176,7 +2660,13 @@ mod tests {
         let loaded = Settings::load_from_path(&path);
         assert_eq!(loaded.language, "fr");
         assert!(!loaded.theme_dark);
+        // T1707: pre-theme_auto shape -> manual theme (false).
+        assert!(!loaded.theme_auto);
         assert!(!loaded.autosave);
+        // T1755: pre-interval/audio shape -> 300s / None / None.
+        assert_eq!(loaded.autosave_interval_sec, DEFAULT_AUTOSAVE_INTERVAL_SEC);
+        assert_eq!(loaded.audio_output_device, None);
+        assert_eq!(loaded.default_audio_channels, None);
         assert_eq!(loaded.last_export_dir, None);
         assert_eq!(loaded.export_quality, DEFAULT_EXPORT_QUALITY);
         assert_eq!(loaded.export_format, DEFAULT_EXPORT_FORMAT);
@@ -3002,9 +3492,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut settings = Settings {
             export_format: "mov".to_string(),
+            autosave_interval_sec: 600,
             last_export_dir: Some("/tmp/exports".to_string()),
             last_open_dir: Some("/tmp/projects".to_string()),
             voiceover_device: Some("USB Mic".to_string()),
+            audio_output_device: Some("USB Headphones".to_string()),
+            default_audio_channels: Some("mono".to_string()),
             whisper_model_path: Some("/tmp/ggml-tiny.bin".to_string()),
             whisper_language: Some("de".to_string()),
             whisper_cli_path: Some("/opt/whisper-cli".to_string()),
@@ -3025,6 +3518,15 @@ mod tests {
         assert!(!changed, "no input events must not change settings");
         assert_eq!(settings, before);
         assert_eq!(settings.export_format, "mov");
+        // T1755 rows render without input: the interval DragValue,
+        // the output-device labels (incl. the enumerated summary)
+        // and the channels combo leave their fields untouched.
+        assert_eq!(settings.autosave_interval_sec, 600);
+        assert_eq!(
+            settings.audio_output_device.as_deref(),
+            Some("USB Headphones")
+        );
+        assert_eq!(settings.default_audio_channels.as_deref(), Some("mono"));
         assert_eq!(
             settings.whisper_model_path.as_deref(),
             Some("/tmp/ggml-tiny.bin")
@@ -3319,6 +3821,492 @@ mod tests {
         // Empty object is the extreme legacy case: all defaults.
         std::fs::write(&path, "{}").expect("write empty file");
         assert_eq!(Settings::load_from_path(&path), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_dark_table_and_theme_auto_setter() {
+        // T1707 (migration 3.11.2): auto off -> the manual
+        // `theme_dark` wins over any system value (today's
+        // behavior); auto on -> `system_dark` wins over either
+        // manual value.
+        for (theme_auto, theme_dark, system_dark, expected) in [
+            (false, true, true, true),
+            (false, true, false, true),
+            (false, false, true, false),
+            (false, false, false, false),
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, true),
+            (true, false, false, false),
+        ] {
+            let settings = Settings {
+                theme_auto,
+                theme_dark,
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_dark(&settings, system_dark),
+                expected,
+                "theme_auto={theme_auto} theme_dark={theme_dark} system_dark={system_dark}"
+            );
+            // Pure: the input is not mutated.
+            assert_eq!(settings.theme_auto, theme_auto);
+            assert_eq!(settings.theme_dark, theme_dark);
+        }
+
+        // Setter: flips only the auto flag; the persisted manual
+        // choice survives so turning auto off restores it.
+        let mut settings = Settings::default();
+        assert!(!settings.theme_auto);
+        settings.set_theme_auto(true);
+        assert!(settings.theme_auto);
+        assert!(settings.theme_dark);
+        settings.set_theme_auto(false);
+        assert!(!settings.theme_auto);
+        assert!(settings.theme_dark);
+    }
+
+    #[test]
+    fn theme_auto_serde_legacy_absent_is_false_and_explicit_roundtrips() {
+        // T1707: `#[serde(default)]` on a `bool` means JSON written
+        // before `theme_auto` existed loads as manual theme — by raw
+        // parse and by the sanitizing file-load path alike.
+        for json in ["{}", r#"{"theme_dark": false}"#, r#"{"theme_dark": true}"#] {
+            let parsed: Settings =
+                serde_json::from_str(json).expect("legacy theme-auto-less JSON parses");
+            assert!(!parsed.theme_auto, "json: {json}");
+        }
+        let explicit: Settings =
+            serde_json::from_str(r#"{"theme_auto": true}"#).expect("explicit theme_auto parses");
+        assert!(explicit.theme_auto);
+
+        let dir = temp_dir("theme-auto");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+
+        std::fs::write(&path, r#"{"language": "fr", "theme_dark": false}"#)
+            .expect("write legacy theme-auto-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(!loaded.theme_auto);
+        assert!(!loaded.theme_dark);
+
+        std::fs::write(&path, r#"{"theme_auto": true, "theme_dark": false}"#)
+            .expect("write theme-auto file");
+        let loaded = Settings::load_from_path(&path);
+        assert!(loaded.theme_auto);
+        assert!(!loaded.theme_dark);
+        // Auto wins over the stored manual value at resolution time.
+        assert!(effective_dark(&loaded, true));
+        assert!(!effective_dark(&loaded, false));
+
+        // Serde roundtrip: the field is persisted when set.
+        let mut expected = Settings::default();
+        expected.set_theme_auto(true);
+        let text =
+            serde_json::to_string_pretty(&expected).expect("theme-auto settings serialize");
+        assert!(text.contains("\"theme_auto\": true"), "json: {text}");
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("theme-auto settings JSON parses back");
+        assert_eq!(parsed, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_language_system_stored_empty_and_invalid_detected() {
+        // T1707: `"system"`/empty stored -> detected, sanitized via
+        // `normalize_language`; a stored locale wins over detected.
+        let stored = |language: &str| Settings {
+            language: language.to_string(),
+            ..Default::default()
+        };
+
+        // System sentinel (any case / padded) -> detected sanitized.
+        assert_eq!(effective_language(&stored("system"), "fr-FR"), "fr");
+        assert_eq!(effective_language(&stored("SYSTEM"), "zh_TW"), "zh-CN");
+        assert_eq!(effective_language(&stored(" System "), "vi"), "vi");
+        assert_eq!(effective_language(&stored("system"), "cs"), "cs");
+
+        // Empty / whitespace-only stored -> detected sanitized.
+        assert_eq!(effective_language(&stored(""), "cs"), "cs");
+        assert_eq!(effective_language(&stored("  "), "tr-TR"), "tr");
+
+        // Stored locale wins; detected is ignored. The stored value
+        // is normalized too (idempotent after sanitize_all).
+        assert_eq!(effective_language(&stored("vi"), "fr"), "vi");
+        assert_eq!(effective_language(&stored("FR"), "en"), "fr");
+        assert_eq!(effective_language(&stored("zh_cn"), "en"), "zh-CN");
+
+        // Invalid/empty detected falls back to `"en"` on the
+        // system/empty paths — including a detected value that is
+        // itself the sentinel (not a locale).
+        assert_eq!(effective_language(&stored("system"), "xx-YY"), "en");
+        assert_eq!(effective_language(&stored("system"), ""), "en");
+        assert_eq!(effective_language(&stored("system"), "  "), "en");
+        assert_eq!(effective_language(&stored("system"), "system"), "en");
+        assert_eq!(effective_language(&stored(""), "xx"), "en");
+
+        // Unknown stored code assigned programmatically (bypassing
+        // sanitize) resolves through the same normalize fallback.
+        assert_eq!(effective_language(&stored("xx"), "fr"), "en");
+
+        // Pure: resolving does not rewrite the stored sentinel.
+        let settings = stored("system");
+        assert_eq!(effective_language(&settings, "fr"), "fr");
+        assert_eq!(settings.language, "system");
+    }
+
+    #[test]
+    fn system_language_is_preserved_by_sanitize_and_loaded_json() {
+        // T1707 allowed-set: before this, `"system"` normalized to
+        // `"en"` like any unknown code; now the sanitize path keeps
+        // the canonical sentinel.
+        let mut settings = Settings::default();
+        for raw in ["system", "SYSTEM", " System ", "  system  "] {
+            settings.language = raw.to_string();
+            settings.sanitize_all();
+            assert_eq!(settings.language, "system", "raw: {raw:?}");
+            // Idempotent.
+            settings.sanitize_all();
+            assert_eq!(settings.language, "system", "raw: {raw:?}");
+        }
+        // Unknown codes still fall back on the same path.
+        settings.language = "xx-YY".to_string();
+        settings.sanitize_all();
+        assert_eq!(settings.language, "en");
+
+        let dir = temp_dir("system-language");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        for (json, expected) in [
+            (r#"{"language": "system"}"#, "system"),
+            (r#"{"language": "System"}"#, "system"),
+            (r#"{"language": "  system  "}"#, "system"),
+            (r#"{"language": "xx-YY"}"#, "en"),
+            (r#"{"language": "fr-FR"}"#, "fr"),
+        ] {
+            std::fs::write(&path, json).expect("write language file");
+            assert_eq!(
+                Settings::load_from_path(&path).language,
+                expected,
+                "json: {json}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_window_smoke_theme_auto_and_system_language_without_input() {
+        // T1707 logical smoke (same headless pattern as
+        // `settings_window_smoke_renders_new_groups_without_input`):
+        // one frame with no input must render the Auto checkbox
+        // (Dark disabled while auto is on), the System combo entry
+        // and the rest of the window, and leave settings untouched
+        // — in particular the disabled Dark checkbox must not
+        // rewrite the preserved manual `theme_dark`, and selecting
+        // nothing must not rewrite the `"system"` sentinel.
+        for settings in [
+            Settings {
+                language: "system".to_string(),
+                theme_dark: false,
+                theme_auto: true,
+                ..Default::default()
+            },
+            Settings {
+                language: "fr".to_string(),
+                theme_dark: true,
+                theme_auto: false,
+                ..Default::default()
+            },
+        ] {
+            let ctx = egui::Context::default();
+            let mut settings = settings;
+            let before = settings.clone();
+            let mut open = true;
+            let mut changed = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                changed =
+                    render_settings_window(ctx, &mut settings, &mut open, |key: &str| {
+                        key.to_owned()
+                    });
+            });
+            assert!(open, "rendering without a close click keeps window open");
+            assert!(!changed, "no input events must not change settings");
+            assert_eq!(settings, before);
+            assert_eq!(settings.theme_auto, before.theme_auto);
+            assert_eq!(settings.theme_dark, before.theme_dark);
+            assert_eq!(settings.language, before.language);
+        }
+    }
+
+    #[test]
+    fn autosave_interval_sec_clamps_in_setter_clamp_duration_sanitize_and_loaded_json() {
+        // T1755 (AUDIT-SETTINGS-311): bounds are the web minute
+        // clamp (1..30) in seconds — see MIN_AUTOSAVE_INTERVAL_SEC.
+        assert_eq!(MIN_AUTOSAVE_INTERVAL_SEC, 60);
+        assert_eq!(DEFAULT_AUTOSAVE_INTERVAL_SEC, 300);
+        assert_eq!(MAX_AUTOSAVE_INTERVAL_SEC, 1800);
+        for (raw, expected) in [
+            (i64::MIN, 60u64),
+            (-5, 60),
+            (0, 60),
+            (59, 60),
+            (60, 60),
+            (300, 300),
+            (1800, 1800),
+            (1801, 1800),
+            (999_999, 1800),
+            (i64::MAX, 1800),
+        ] {
+            assert_eq!(clamp_autosave_interval_sec(raw), expected, "raw: {raw}");
+        }
+
+        let mut settings = Settings::default();
+        settings.set_autosave_interval_sec(0);
+        assert_eq!(settings.autosave_interval_sec, 60);
+        settings.set_autosave_interval_sec(-5);
+        assert_eq!(settings.autosave_interval_sec, 60);
+        settings.set_autosave_interval_sec(999_999);
+        assert_eq!(settings.autosave_interval_sec, 1800);
+        settings.set_autosave_interval_sec(600);
+        assert_eq!(settings.autosave_interval_sec, 600);
+
+        // Duration helper: sanitized values pass through; an
+        // out-of-range programmatically assigned value re-clamps
+        // for the duration without mutating the stored field.
+        assert_eq!(
+            autosave_interval_duration(&Settings::default()),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            autosave_interval_duration(&settings),
+            std::time::Duration::from_secs(600)
+        );
+        settings.autosave_interval_sec = 999_999;
+        assert_eq!(
+            autosave_interval_duration(&settings),
+            std::time::Duration::from_secs(1800)
+        );
+        assert_eq!(settings.autosave_interval_sec, 999_999);
+        settings.autosave_interval_sec = 0;
+        assert_eq!(
+            autosave_interval_duration(&settings),
+            std::time::Duration::from_secs(60)
+        );
+
+        // Direct assignment bypasses the setter; sanitize_all fixes it.
+        settings.autosave_interval_sec = 0;
+        settings.sanitize_all();
+        assert_eq!(settings.autosave_interval_sec, 60);
+        settings.autosave_interval_sec = u64::MAX;
+        settings.sanitize_all();
+        assert_eq!(settings.autosave_interval_sec, 1800);
+
+        let dir = temp_dir("autosave-interval");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        // Out-of-range JSON must clamp on load, not fail the whole
+        // file as corrupt (deserialize_with parses f64 first).
+        // Fractional values truncate via the f64 -> u64 cast.
+        for (json, expected) in [
+            ("0", 60u64),
+            ("-5", 60),
+            ("59", 60),
+            ("60", 60),
+            ("300", 300),
+            ("600.9", 600),
+            ("1800", 1800),
+            ("9999", 1800),
+            ("1e30", 1800),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"autosave_interval_sec": {json}}}"#),
+            )
+            .expect("write interval file");
+            assert_eq!(
+                Settings::load_from_path(&path).autosave_interval_sec,
+                expected,
+                "json value: {json}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_output_device_setter_trims_blank_to_none_and_sanitizes() {
+        // T1755: Option<String> setter, voiceover_device trim rule.
+        let mut settings = Settings::default();
+        settings.set_audio_output_device(Some("  USB Headphones  ".to_string()));
+        assert_eq!(
+            settings.audio_output_device.as_deref(),
+            Some("USB Headphones")
+        );
+        settings.set_audio_output_device(Some("   ".to_string()));
+        assert_eq!(settings.audio_output_device, None);
+        settings.set_audio_output_device(Some("".to_string()));
+        assert_eq!(settings.audio_output_device, None);
+        settings.set_audio_output_device(None);
+        assert_eq!(settings.audio_output_device, None);
+
+        // Direct assignment + sanitize_all, then the loaded path.
+        settings.audio_output_device = Some("  Speakers ".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.audio_output_device.as_deref(), Some("Speakers"));
+        settings.audio_output_device = Some("  ".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.audio_output_device, None);
+
+        let dir = temp_dir("audio-output-device");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"{"audio_output_device": "  USB Headphones  "}"#,
+        )
+        .expect("write padded file");
+        assert_eq!(
+            Settings::load_from_path(&path)
+                .audio_output_device
+                .as_deref(),
+            Some("USB Headphones")
+        );
+        std::fs::write(&path, r#"{"audio_output_device": "   "}"#).expect("write blank file");
+        assert_eq!(Settings::load_from_path(&path).audio_output_device, None);
+        std::fs::write(&path, r#"{"audio_output_device": null}"#).expect("write null file");
+        assert_eq!(Settings::load_from_path(&path).audio_output_device, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_audio_channels_validates_against_web_presets() {
+        // T1755: web ChannelPreset set (file/mono/stereo — no 5.1
+        // preset; see AUDIO_CHANNEL_PRESETS). Unknown -> None.
+        assert_eq!(AUDIO_CHANNEL_PRESETS, &["file", "mono", "stereo"]);
+        for (raw, expected) in [
+            (Some("file"), Some("file")),
+            (Some(" MONO "), Some("mono")),
+            (Some("Stereo"), Some("stereo")),
+            (Some("5.1"), None),
+            (Some("surround"), None),
+            (Some(""), None),
+            (Some("  "), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                normalize_default_audio_channels(raw),
+                expected,
+                "raw: {raw:?}"
+            );
+        }
+
+        let mut settings = Settings::default();
+        settings.set_default_audio_channels(Some(" Stereo "));
+        assert_eq!(settings.default_audio_channels.as_deref(), Some("stereo"));
+        settings.set_default_audio_channels(Some("file"));
+        assert_eq!(settings.default_audio_channels.as_deref(), Some("file"));
+        settings.set_default_audio_channels(Some("5.1"));
+        assert_eq!(settings.default_audio_channels, None);
+        settings.set_default_audio_channels(Some(""));
+        assert_eq!(settings.default_audio_channels, None);
+        settings.set_default_audio_channels(None);
+        assert_eq!(settings.default_audio_channels, None);
+
+        // Direct assignment + sanitize_all, then the loaded path.
+        settings.default_audio_channels = Some(" MONO ".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.default_audio_channels.as_deref(), Some("mono"));
+        settings.default_audio_channels = Some("5.1".to_string());
+        settings.sanitize_all();
+        assert_eq!(settings.default_audio_channels, None);
+
+        let dir = temp_dir("default-audio-channels");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        for (json, expected) in [
+            (r#"{"default_audio_channels": "mono"}"#, Some("mono")),
+            (r#"{"default_audio_channels": " Stereo "}"#, Some("stereo")),
+            (r#"{"default_audio_channels": "5.1"}"#, None),
+            (r#"{"default_audio_channels": "surround"}"#, None),
+            (r#"{"default_audio_channels": null}"#, None),
+        ] {
+            std::fs::write(&path, json).expect("write channels file");
+            assert_eq!(
+                Settings::load_from_path(&path)
+                    .default_audio_channels
+                    .as_deref(),
+                expected,
+                "json: {json}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_settings_311_fields_roundtrip_legacy_and_explicit_nulls() {
+        // Serde roundtrip with all three fields set via the setters
+        // (already sanitized for the equality check).
+        let mut expected = Settings::default();
+        expected.set_autosave_interval_sec(600);
+        expected.set_audio_output_device(Some("  USB Headphones ".to_string()));
+        expected.set_default_audio_channels(Some("stereo"));
+        let text =
+            serde_json::to_string_pretty(&expected).expect("311 settings serialize");
+        assert!(text.contains("\"autosave_interval_sec\": 600"), "json: {text}");
+        assert!(
+            text.contains("\"audio_output_device\": \"USB Headphones\""),
+            "json: {text}"
+        );
+        assert!(
+            text.contains("\"default_audio_channels\": \"stereo\""),
+            "json: {text}"
+        );
+        let parsed: Settings =
+            serde_json::from_str(&text).expect("311 settings JSON parses back");
+        assert_eq!(parsed, expected);
+
+        // Explicit JSON nulls for the Option fields -> None; the
+        // interval takes its missing-field default (300).
+        let nulls: Settings = serde_json::from_str(
+            r#"{"audio_output_device": null, "default_audio_channels": null}"#,
+        )
+        .expect("explicit-null 311 JSON parses");
+        assert_eq!(nulls.autosave_interval_sec, DEFAULT_AUTOSAVE_INTERVAL_SEC);
+        assert_eq!(nulls.audio_output_device, None);
+        assert_eq!(nulls.default_audio_channels, None);
+
+        // Legacy JSON without any of the three fields (and the
+        // empty object) -> defaults, by raw parse and file load.
+        for json in [r#"{"language": "fr"}"#, "{}"] {
+            let legacy: Settings =
+                serde_json::from_str(json).expect("legacy 311 JSON parses");
+            assert_eq!(
+                legacy.autosave_interval_sec,
+                DEFAULT_AUTOSAVE_INTERVAL_SEC,
+                "json: {json}"
+            );
+            assert_eq!(legacy.audio_output_device, None, "json: {json}");
+            assert_eq!(legacy.default_audio_channels, None, "json: {json}");
+        }
+
+        let dir = temp_dir("audit-311-fields");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"{"language": "fr", "theme_dark": false, "autosave": false}"#,
+        )
+        .expect("write legacy 311-less file");
+        let loaded = Settings::load_from_path(&path);
+        assert_eq!(loaded.autosave_interval_sec, DEFAULT_AUTOSAVE_INTERVAL_SEC);
+        assert_eq!(loaded.audio_output_device, None);
+        assert_eq!(loaded.default_audio_channels, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

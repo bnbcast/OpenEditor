@@ -476,7 +476,7 @@ impl HelpTourState {
 }
 
 /// `(current, total)` tour progress (Migration 3.12.5, partial):
-/// `total` is [`HELP_TOUR_STEPS`]`' len; `current` is the 1-based
+/// `total` is the len of [`HELP_TOUR_STEPS`]; `current` is the 1-based
 /// index of the showing step, or `0` when the tour is not showing.
 /// An out-of-range `current` clamps to the last step.
 pub fn tour_progress(state: &HelpTourState) -> (usize, usize) {
@@ -537,10 +537,11 @@ pub fn render_help_tour(ui: &mut Ui, state: &mut HelpTourState) {
 /// sets it to `false`.
 ///
 /// Compatibility shim (T895): a bare `&mut bool` has nowhere to keep
-/// the search query between frames, so this entry renders the full
-/// unfiltered list with no search box. Prefer
+/// the search query (or, Migration 3.12.5, the guided-tour state)
+/// between frames, so this entry renders the full unfiltered list
+/// with no search box and a throwaway tour state. Prefer
 /// [`render_shortcuts_help_window`] with a [`ShortcutsHelpState`] so
-/// the filter persists.
+/// the filter (and tour) persists.
 pub fn render_shortcuts_help(ctx: &Context, open: &mut bool) {
     render_shortcuts_help_with(ctx, open, &|key: &str| key.to_owned());
 }
@@ -571,7 +572,8 @@ pub fn render_shortcuts_help_with(ctx: &Context, open: &mut bool, t: &dyn Fn(&st
 /// [`filter_shortcuts`] (a blank query shows every row; a query with
 /// no matches shows a "No shortcuts match" label). The caller owns
 /// `state` (e.g. a field on the app struct) so typed text persists
-/// across frames.
+/// across frames; `state.tour` likewise carries the guided-tour
+/// step/seen history between frames (rendered below the list).
 pub fn render_shortcuts_help_window(ctx: &Context, state: &mut ShortcutsHelpState) {
     render_shortcuts_help_window_with(ctx, state, &|key: &str| key.to_owned());
 }
@@ -1060,6 +1062,9 @@ mod tests {
         let state = ShortcutsHelpState::default();
         assert!(!state.open);
         assert_eq!(state.query, "");
+        // Migration 3.12.5: the tour also starts idle and unseen.
+        assert_eq!(state.tour, HelpTourState::default());
+        assert_eq!(state.tour.current, None);
     }
 
     #[test]
@@ -1084,6 +1089,7 @@ mod tests {
         let mut no_match = ShortcutsHelpState {
             open: true,
             query: "zzzz-not-a-shortcut".to_owned(),
+            tour: HelpTourState::default(),
         };
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_shortcuts_help_window(ctx, &mut no_match);
@@ -1190,5 +1196,234 @@ mod tests {
                 "markdown export is missing row for {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn help_tour_catalog_ids_unique_and_cover_required_areas() {
+        // welcome/import, timeline basics, preview transport,
+        // inspector, export — one step each, in that order.
+        let ids: Vec<&str> = HELP_TOUR_STEPS.iter().map(|step| step.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "welcome-import",
+                "timeline-basics",
+                "preview-transport",
+                "inspector",
+                "export"
+            ]
+        );
+        for (index, step) in HELP_TOUR_STEPS.iter().enumerate() {
+            assert!(!step.title.trim().is_empty(), "empty title for {index}");
+            assert!(!step.body.trim().is_empty(), "empty body for {}", step.id);
+            assert!(!step.anchor.trim().is_empty(), "empty anchor for {}", step.id);
+            assert!(
+                HELP_TOUR_STEPS.iter().skip(index + 1).all(|later| later.id != step.id),
+                "duplicate tour step id: {:?}",
+                step.id
+            );
+        }
+        // Anchors are the exact native UI labels grep-verified in
+        // `app`/`media_pool`/`preview`/`inspector`/`export_dialog`:
+        // the "Import media" button, the "Timeline" heading, the
+        // preview "Play" button, the "Inspector" heading, and the
+        // File-menu "Export MP4..." item.
+        let anchors: Vec<&str> = HELP_TOUR_STEPS.iter().map(|step| step.anchor).collect();
+        assert_eq!(
+            anchors,
+            ["Import media", "Timeline", "Play", "Inspector", "Export MP4..."]
+        );
+        // Bodies name those same real labels (quoted), not invented
+        // panel names.
+        let body_for = |id: &str| {
+            HELP_TOUR_STEPS
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| step.body)
+                .unwrap_or_else(|| panic!("missing tour step {id:?}"))
+        };
+        assert!(body_for("welcome-import").contains("\"Media Pool\""));
+        assert!(body_for("welcome-import").contains("\"Import media\""));
+        assert!(body_for("timeline-basics").contains("\"Timeline\""));
+        assert!(body_for("preview-transport").contains("\"Play\"/\"Pause\""));
+        assert!(body_for("preview-transport").contains("\"Step -\"/\"Step +\""));
+        assert!(body_for("inspector").contains("\"Inspector\""));
+        assert!(body_for("inspector").contains("\"No clip selected.\""));
+        assert!(body_for("export").contains("\"Export MP4...\""));
+        assert!(body_for("export").contains("\"Export Video\""));
+        assert!(body_for("export").contains("\"Export\""));
+    }
+
+    #[test]
+    fn help_tour_navigation_bounds_and_progress() {
+        let total = HELP_TOUR_STEPS.len();
+        assert_eq!(total, 5);
+
+        let mut state = HelpTourState::default();
+        assert_eq!(state.current, None);
+        assert_eq!(tour_progress(&state), (0, total));
+        assert!(!state.is_first());
+        assert!(!state.is_last());
+        assert!(state.current_step().is_none());
+
+        // Back from idle cannot start the tour; Next from idle does.
+        state.prev();
+        assert_eq!(state.current, None);
+        state.next();
+        assert_eq!(state.current, Some(0));
+        assert!(state.is_first());
+        assert!(!state.is_last());
+        assert_eq!(tour_progress(&state), (1, total));
+        assert_eq!(state.current_step().map(|step| step.id), Some("welcome-import"));
+
+        // Back at the first step stays put (no wrap to the end).
+        state.prev();
+        assert_eq!(state.current, Some(0));
+
+        // Walk to the last step; progress tracks the 1-based index.
+        while !state.is_last() {
+            state.next();
+        }
+        assert_eq!(state.current, Some(total - 1));
+        assert_eq!(tour_progress(&state), (total, total));
+        assert_eq!(state.current_step().map(|step| step.id), Some("export"));
+
+        // Next at the last step stays put (no wrap, no auto-finish).
+        state.next();
+        assert_eq!(state.current, Some(total - 1));
+        assert!(state.seen.is_empty(), "navigation alone records nothing as seen");
+
+        state.prev();
+        assert_eq!(state.current, Some(total - 2));
+        assert_eq!(tour_progress(&state), (total - 1, total));
+
+        // A hand-set out-of-range index clamps to the last step.
+        state.current = Some(999);
+        assert!(state.is_last());
+        assert_eq!(tour_progress(&state), (total, total));
+        state.next();
+        assert_eq!(state.current, Some(total - 1));
+        state.current = Some(999);
+        state.prev();
+        assert_eq!(state.current, Some(total - 2));
+    }
+
+    #[test]
+    fn help_tour_finish_marks_seen_skip_does_not_and_reset_clears() {
+        let mut state = HelpTourState::default();
+
+        // Finish from idle records nothing.
+        state.finish();
+        assert_eq!(state.current, None);
+        assert!(state.seen.is_empty());
+
+        // Finish records the current step once and hides the tour.
+        state.start();
+        assert_eq!(state.current, Some(0));
+        state.next();
+        state.finish();
+        assert_eq!(state.current, None);
+        assert_eq!(state.seen, ["timeline-basics"]);
+
+        // Re-finishing the same step on a later pass does not
+        // duplicate the seen entry.
+        state.start();
+        state.next();
+        state.finish();
+        assert_eq!(state.seen, ["timeline-basics"]);
+
+        // Skip hides the tour without marking the current step.
+        state.start();
+        state.next();
+        state.next();
+        state.skip();
+        assert_eq!(state.current, None);
+        assert_eq!(state.seen, ["timeline-basics"]);
+
+        // Finish on the last step records that step too.
+        state.start();
+        while !state.is_last() {
+            state.next();
+        }
+        state.finish();
+        assert_eq!(state.seen, ["timeline-basics", "export"]);
+
+        // Reset forgets both the position and the seen history.
+        state.start();
+        state.reset();
+        assert_eq!(state.current, None);
+        assert!(state.seen.is_empty());
+        assert_eq!(tour_progress(&state), (0, HELP_TOUR_STEPS.len()));
+    }
+
+    #[test]
+    fn render_help_tour_smoke_idle_and_mid_tour() {
+        let ctx = Context::default();
+
+        // Idle: renders the "Take a tour" branch; with no click
+        // simulated the tour stays idle.
+        let mut idle = HelpTourState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_help_tour(ui, &mut idle);
+            });
+        });
+        assert_eq!(idle.current, None);
+
+        // Mid-tour: renders the current step; no click simulated,
+        // so the position and seen history are unchanged.
+        let mut mid = HelpTourState::default();
+        mid.start();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_help_tour(ui, &mut mid);
+            });
+        });
+        assert_eq!(mid.current, Some(0));
+        assert!(mid.seen.is_empty());
+
+        // Last step renders too (Finish branch, Next disabled).
+        mid.current = Some(HELP_TOUR_STEPS.len() - 1);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_help_tour(ui, &mut mid);
+            });
+        });
+        assert!(mid.is_last());
+    }
+
+    #[test]
+    fn render_help_window_with_tour_keeps_tour_state() {
+        let ctx = Context::default();
+
+        // Tour showing a step: the window renders the tour section
+        // below the shortcuts list and leaves the tour untouched
+        // when no button is clicked.
+        let mut state = ShortcutsHelpState {
+            open: true,
+            query: String::new(),
+            tour: HelpTourState {
+                current: Some(1),
+                seen: Vec::new(),
+            },
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_shortcuts_help_window(ctx, &mut state);
+        });
+        assert!(state.open);
+        assert_eq!(state.tour.current, Some(1));
+        assert!(state.tour.seen.is_empty());
+
+        // Tour idle: the window renders its "Take a tour" branch
+        // and stays idle without a click.
+        let mut idle_state = ShortcutsHelpState {
+            open: true,
+            ..ShortcutsHelpState::default()
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_shortcuts_help_window(ctx, &mut idle_state);
+        });
+        assert!(idle_state.open);
+        assert_eq!(idle_state.tour.current, None);
     }
 }

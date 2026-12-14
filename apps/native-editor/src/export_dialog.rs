@@ -49,7 +49,8 @@ use egui::{Button, Context, DragValue, Grid, ProgressBar, TextEdit, Ui};
 use serde_json::Value;
 
 use crate::export::{
-    build_ffmpeg_args, check_output_file, ffmpeg_program, run_export_pipe_frames_with_effects,
+    build_ffmpeg_args, check_output_file, ffmpeg_program, resolution_hint_label,
+    run_export_pipe_frames_with_effects, smart_render_hint, suggest_export_resolution,
     ExportFormat, ExportProgress, ExportSettings, VideoInputSpec, EXPORT_RESOLUTION_PRESETS,
 };
 use crate::export_queue::{
@@ -507,8 +508,8 @@ pub fn settings_from_json_value(value: &Value) -> Result<ExportSettings, String>
 /// stored dialog state -- because the caller owns the queue (in
 /// `app.rs`, an `Arc<Mutex<ExportQueue>>`) and should own the snapshot
 /// location too; [`ExportDialogState`] deliberately stays exactly the
-/// settings, dialog-only burn-in/loudnorm toggles and range fields,
-/// and run-result fields documented on it.
+/// settings, dialog-only burn-in/loudnorm toggles, range fields and
+/// source dimensions, and run-result fields documented on it.
 pub fn save_queue_snapshot(queue: &ExportQueue, path: &Path) -> Result<(), String> {
     save_queue_to_path(queue, path)
 }
@@ -719,9 +720,10 @@ where
 // ---------------------------------------------------------------------------
 
 /// State for the export dialog window: the settings being edited, the
-/// dialog-only caption burn-in and loudness-normalize toggles and the
-/// dialog-only export-range fields, plus the progress/result of the
-/// last (or in-flight) export.
+/// dialog-only caption burn-in and loudness-normalize toggles, the
+/// dialog-only export-range fields and caller-supplied source
+/// dimensions, plus the progress/result of the last (or in-flight)
+/// export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -788,6 +790,26 @@ pub struct ExportDialogState {
     /// only, with the same snapshot/runner follow-up status as
     /// [`Self::range_in_sec`].
     pub range_out_sec: Option<f64>,
+    /// Source `(width, height)` dimensions supplied by the caller via
+    /// [`Self::set_source_dimensions`] (default empty; [`Self::new`]
+    /// also starts empty, and [`Self::reset`] keeps the stored pairs --
+    /// the caller replaces them on the next open).
+    ///
+    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`/
+    /// range precedent): this is deliberately *not* a field of
+    /// [`ExportSettings`] and is *not* written by
+    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
+    /// so persisted settings/queue snapshots are unchanged and
+    /// [`Self::restore_settings_json`] leaves it untouched. The dialog
+    /// uses it read-only, after the resolution-preset row: the
+    /// suggested source resolution (`suggest_export_resolution` +
+    /// `resolution_hint_label`) and the source-matched smart-render
+    /// hint (`smart_render_hint`) are shown as labels only -- a
+    /// suggestion is never auto-applied to `settings` (the user
+    /// applies it via a preset or the width/height drags). Empty (or
+    /// all-zero, which the setter drops) hides both hints. App wiring
+    /// is a follow-up: see [`Self::set_source_dimensions`].
+    pub source_dimensions: Vec<(u32, u32)>,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -808,10 +830,42 @@ impl ExportDialogState {
             loudnorm: false,
             range_in_sec: None,
             range_out_sec: None,
+            source_dimensions: Vec::new(),
             started: false,
             progress: None,
             result: None,
         }
+    }
+
+    /// Replace the caller-supplied source dimensions (see the
+    /// `source_dimensions` field doc): pairs with a zero width or
+    /// height are dropped, the remaining order and duplicates are
+    /// preserved (the engine's suggestion counts frequencies, so
+    /// de-duplicating here would change the suggestion), and any
+    /// previously stored pairs are replaced wholesale -- an empty or
+    /// all-zero input therefore clears the hints. `settings` are
+    /// untouched: the hints derived from these pairs are labels only.
+    ///
+    /// App follow-up (not wired in this module): the app's
+    /// `start_export` / open-export path computes the dimensions from
+    /// its media pool / project sources and calls this before opening
+    /// the dialog, e.g.
+    ///
+    /// ```text
+    /// // app.rs, start_export (follow-up integrator):
+    /// let dims: Vec<(u32, u32)> = /* media pool / project sources */
+    ///     .iter().map(|source| (source.width, source.height)).collect();
+    /// export_dialog.set_source_dimensions(dims);
+    /// export_dialog.window(ctx, &mut open, total_frames);
+    /// ```
+    ///
+    /// (with `source.width`/`source.height` standing for the app's
+    /// real source accessors); this module stores only the pairs.
+    pub fn set_source_dimensions(&mut self, dims: Vec<(u32, u32)>) {
+        self.source_dimensions = dims
+            .into_iter()
+            .filter(|&(width, height)| width > 0 && height > 0)
+            .collect();
     }
 
     /// Snapshot only the settings fields of this dialog as JSON (see
@@ -830,7 +884,11 @@ impl ExportDialogState {
     /// (`range_in_sec`/`range_out_sec`) are likewise deliberately
     /// *not* included: they are not [`ExportSettings`] fields (see
     /// the field docs), and the runner-threaded follow-up that would
-    /// trim by them has not landed yet.
+    /// trim by them has not landed yet. `source_dimensions` is
+    /// likewise deliberately *not* included: it is caller-supplied
+    /// dialog context (not an [`ExportSettings`] field, see the field
+    /// doc), re-supplied via [`Self::set_source_dimensions`] on the
+    /// next open rather than restored from a snapshot.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -839,10 +897,10 @@ impl ExportDialogState {
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
     /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`,
-    /// `range_in_sec`/`range_out_sec`, and
+    /// `range_in_sec`/`range_out_sec`, `source_dimensions`, and
     /// `started`/`progress`/`result` are left untouched (restoring
     /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
-    /// nor touches the export range), and
+    /// nor touches the export range or the source dimensions), and
     /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
@@ -856,8 +914,8 @@ impl ExportDialogState {
     ///
     /// There is deliberately no stored `queue_path` field to consult:
     /// [`ExportDialogState`] is exactly the settings, dialog-only
-    /// burn-in/loudnorm toggles and range fields, and run-state fields
-    /// documented above, the
+    /// burn-in/loudnorm toggles, range fields and source dimensions,
+    /// and run-state fields documented above, the
     /// caller owns the queue, and the snapshot
     /// location should be the caller's explicit choice. Callers with a
     /// settings-driven path should call
@@ -885,7 +943,10 @@ impl ExportDialogState {
     /// `burn_in_captions`/`loudnorm` toggles, and the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
     /// back to a pristine dialog. Settings are kept (the toggles and
-    /// range are not settings, so they are not kept).
+    /// range are not settings, so they are not kept), as are the
+    /// caller-supplied `source_dimensions` (external context the
+    /// caller re-supplies via [`Self::set_source_dimensions`], not a
+    /// dialog edit to undo).
     pub fn reset(&mut self) {
         self.started = false;
         self.progress = None;
@@ -1250,6 +1311,24 @@ impl ExportDialogState {
                 }
             });
             apply_resolution_preset(&mut self.settings, preset_width, preset_height);
+        }
+
+        // Source-resolution / smart-render hints (T1712 helpers):
+        // read-only labels under the preset row, derived from the
+        // caller-supplied `source_dimensions` (empty hides both --
+        // `suggest_export_resolution` yields `None` and
+        // `smart_render_hint` requires a non-empty source list).
+        // Neither hint mutates `settings`: the suggestion is offered,
+        // never auto-applied, so a headless/no-click render leaves
+        // the current size untouched.
+        let suggested = suggest_export_resolution(&self.source_dimensions);
+        if let Some(label) =
+            resolution_hint_label((self.settings.width, self.settings.height), suggested)
+        {
+            ui.label(label);
+        }
+        if let Some(hint) = smart_render_hint(&self.settings, &self.source_dimensions) {
+            ui.label(hint);
         }
 
         Grid::new("export_settings")
@@ -2041,15 +2120,16 @@ mod tests {
             loudnorm: true,
             range_in_sec: Some(1.5),
             range_out_sec: Some(4.5),
+            source_dimensions: vec![(1920, 1080), (1280, 720)],
             ..Default::default()
         };
         state.finish(Ok("renders/final.mp4".to_string()));
 
         let snapshot = state.snapshot_settings_json();
         assert_eq!(snapshot, settings_to_json_value(&state.settings));
-        // Run state and the dialog-only burn-in/loudnorm toggles and
-        // range fields are not persisted: exactly the seven settings
-        // fields.
+        // Run state and the dialog-only burn-in/loudnorm toggles,
+        // range fields and source dimensions are not persisted:
+        // exactly the seven settings fields.
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
         for run_field in [
@@ -2060,18 +2140,21 @@ mod tests {
             "loudnorm",
             "range_in_sec",
             "range_out_sec",
+            "source_dimensions",
         ] {
             assert!(!object.contains_key(run_field), "{run_field} leaked");
         }
 
         // Restoring replaces only the settings; run state, the
-        // burn-in/loudnorm toggles, and the range fields are untouched.
+        // burn-in/loudnorm toggles, the range fields and the source
+        // dimensions are untouched.
         let mut restored = ExportDialogState {
             started: true,
             burn_in_captions: true,
             loudnorm: true,
             range_in_sec: Some(0.5),
             range_out_sec: Some(9.0),
+            source_dimensions: vec![(640, 360)],
             result: Some(Err("keep me".to_string())),
             ..Default::default()
         };
@@ -2098,6 +2181,11 @@ mod tests {
             Some(9.0),
             "restore must not touch the dialog-only range end"
         );
+        assert_eq!(
+            restored.source_dimensions,
+            vec![(640, 360)],
+            "restore must not touch the caller-supplied source dimensions"
+        );
         assert_eq!(restored.result, Some(Err("keep me".to_string())));
 
         // A failed restore leaves the whole state unchanged.
@@ -2118,6 +2206,7 @@ mod tests {
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
         assert_eq!(state.range_out_sec, None);
+        assert!(state.source_dimensions.is_empty());
         assert!(!state.started);
         assert_eq!(state.progress, None);
         assert_eq!(state.result, None);
@@ -2162,8 +2251,84 @@ mod tests {
         assert!(!state.loudnorm);
         assert_eq!(state.range_in_sec, None);
         assert_eq!(state.range_out_sec, None);
+        assert!(state.source_dimensions.is_empty());
         assert!(!state.started);
         assert_eq!(state.result, None);
+    }
+
+    #[test]
+    fn set_source_dimensions_drops_zero_dimensions_and_replaces() {
+        // Default/`new` start empty; the setter drops any pair with a
+        // zero dimension, preserving order (and duplicates, which the
+        // engine's frequency-based suggestion relies on), and never
+        // touches `settings`.
+        let mut state = ExportDialogState::default();
+        assert!(state.source_dimensions.is_empty());
+        let settings_before = state.settings.clone();
+        state.set_source_dimensions(vec![
+            (1920, 1080),
+            (0, 720),
+            (640, 0),
+            (0, 0),
+            (1280, 720),
+            (1920, 1080),
+        ]);
+        assert_eq!(
+            state.source_dimensions,
+            vec![(1920, 1080), (1280, 720), (1920, 1080)]
+        );
+        assert_eq!(state.settings, settings_before);
+
+        // Replacement is wholesale: an all-zero (or empty) input
+        // clears the stored pairs rather than appending to them.
+        state.set_source_dimensions(vec![(0, 0), (0, 360)]);
+        assert!(state.source_dimensions.is_empty());
+        state.set_source_dimensions(vec![(640, 360)]);
+        assert_eq!(state.source_dimensions, vec![(640, 360)]);
+        state.set_source_dimensions(Vec::new());
+        assert!(state.source_dimensions.is_empty());
+        assert_eq!(state.settings, settings_before);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_source_dimensions_leaves_settings_unchanged() {
+        // Source dims set (via the setter): with the current size
+        // mismatching the suggested source resolution the hint label
+        // renders under the preset row, and with every source
+        // matching, the smart-render hint renders too -- but either
+        // way the no-click headless pass neither applies the
+        // suggestion nor changes any state.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        state.set_source_dimensions(vec![(1920, 1080), (1920, 1080), (1280, 720)]);
+        apply_resolution_preset(&mut state.settings, 1280, 720);
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!(
+            (state.settings.width, state.settings.height),
+            (1280, 720),
+            "the suggested 1920x1080 must not be auto-applied"
+        );
+
+        // Every source matching the current size: both hints render,
+        // still without mutating anything.
+        state.set_source_dimensions(vec![(1280, 720), (1280, 720)]);
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 90);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+        assert_eq!(state.source_dimensions, vec![(1280, 720), (1280, 720)]);
     }
 
     #[test]

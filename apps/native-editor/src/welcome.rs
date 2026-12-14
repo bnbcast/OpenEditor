@@ -38,6 +38,17 @@
 //! in `new_project_from_welcome` (placeholder clips/media only —
 //! real web template content is not instantiated).
 //!
+//! New-project name / frame rate (T1745, AUDIT-ONBOARD-2x §2.3):
+//! [`NewProjectSpec`] carries a `name` (every pre-existing
+//! constructor still defaults it to `"Untitled"`, so the app shell
+//! no longer needs to hard-code that string) and a fractional
+//! `fps: f64` (default 30.0, web-parity presets in
+//! [`NEW_PROJECT_FPS_PRESETS`]) instead of an always-30 `u32`. The
+//! format cards still emit the Untitled/30 presets; a name+fps
+//! dialog is an app follow-up — see [`sanitize_spec`] for the
+//! integration snippet and the exact app-side sites this change
+//! touches.
+//!
 //! Crash-recovery prompting (T842) is welcome-side state only:
 //! [`WelcomeState::check_recovery`] asks
 //! [`crate::autosave::recovery_decision`] (against the sibling path
@@ -348,64 +359,121 @@ impl ProjectFormat {
     }
 }
 
-/// Dimensions of a project created from the welcome screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Frame rates offered by a (future) new-project dialog, web
+/// parity (T1745): film 23.976/24, PAL 25, NTSC 29.97, the default
+/// 30, and 50/59.94/60 for high-frame-rate sources. Sorted strictly
+/// ascending, no duplicates, all inside the sanitize range
+/// `1.0..=240.0` (see [`sanitize_spec`]).
+pub const NEW_PROJECT_FPS_PRESETS: &[f64] =
+    &[23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
+
+/// Dimensions, name and frame rate of a project created from the
+/// welcome screen.
+///
+/// Integrator notes (T1745 literal/type audit): the pre-T1745
+/// `Copy + Eq + Hash` spec (`fps: u32`) gains `name: String` and a
+/// fractional `fps: f64`, so it is now `Clone + PartialEq` only —
+/// `String` is not `Copy` and `f64` is neither `Eq` nor `Hash`.
+/// Adding fields breaks no exhaustive `NewProjectSpec { .. }`
+/// literal outside this module (the only one was a test literal
+/// here, updated), but the `VERTICAL`/`HORIZONTAL`/`SQUARE`
+/// associated consts are gone (a `String` name cannot be a const;
+/// every use was internal to this module) — use
+/// [`Self::vertical`]/[`Self::horizontal`]/[`Self::square`].
+/// `DefaultProjectState` and `WelcomeAction` likewise drop `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewProjectSpec {
+    /// Project name; every pre-existing constructor defaults this
+    /// to [`Self::DEFAULT_NAME`] (`"Untitled"`).
+    pub name: String,
     pub width: u32,
     pub height: u32,
-    pub fps: u32,
+    /// Frame rate, fractional so web rates (23.976, 29.97, …) are
+    /// representable; defaults to [`Self::DEFAULT_FPS`] (30.0).
+    pub fps: f64,
 }
 
 impl NewProjectSpec {
+    /// Name used by every pre-existing constructor.
+    pub const DEFAULT_NAME: &str = "Untitled";
+
     /// Frame rate used by all three quick-start formats.
-    pub const DEFAULT_FPS: u32 = 30;
+    pub const DEFAULT_FPS: f64 = 30.0;
 
-    /// 1080x1920 at 30 fps (9:16).
-    pub const VERTICAL: Self = Self {
-        width: 1080,
-        height: 1920,
-        fps: Self::DEFAULT_FPS,
-    };
+    /// Lowest frame rate [`sanitize_spec`] clamps to.
+    pub const MIN_FPS: f64 = 1.0;
 
-    /// 1920x1080 at 30 fps (16:9).
-    pub const HORIZONTAL: Self = Self {
-        width: 1920,
-        height: 1080,
-        fps: Self::DEFAULT_FPS,
-    };
+    /// Highest frame rate [`sanitize_spec`] clamps to.
+    pub const MAX_FPS: f64 = 240.0;
 
-    /// 1080x1080 at 30 fps (1:1).
-    pub const SQUARE: Self = Self {
-        width: 1080,
-        height: 1080,
-        fps: Self::DEFAULT_FPS,
-    };
+    /// A spec with the default [`Self::DEFAULT_NAME`] name.
+    pub fn new(width: u32, height: u32, fps: f64) -> Self {
+        Self {
+            name: Self::DEFAULT_NAME.to_string(),
+            width,
+            height,
+            fps,
+        }
+    }
 
+    fn preset(width: u32, height: u32) -> Self {
+        Self::new(width, height, Self::DEFAULT_FPS)
+    }
+
+    /// 1080x1920 at 30 fps, named `"Untitled"` (9:16).
     pub fn vertical() -> Self {
-        Self::VERTICAL
+        Self::preset(1080, 1920)
     }
 
+    /// 1920x1080 at 30 fps, named `"Untitled"` (16:9).
     pub fn horizontal() -> Self {
-        Self::HORIZONTAL
+        Self::preset(1920, 1080)
     }
 
+    /// 1080x1080 at 30 fps, named `"Untitled"` (1:1).
     pub fn square() -> Self {
-        Self::SQUARE
+        Self::preset(1080, 1080)
     }
 
     pub fn for_format(format: ProjectFormat) -> Self {
         match format {
-            ProjectFormat::Vertical => Self::VERTICAL,
-            ProjectFormat::Horizontal => Self::HORIZONTAL,
-            ProjectFormat::Square => Self::SQUARE,
+            ProjectFormat::Vertical => Self::vertical(),
+            ProjectFormat::Horizontal => Self::horizontal(),
+            ProjectFormat::Square => Self::square(),
         }
     }
 
-    /// The quick-start format with exactly these dimensions, if any.
+    /// Builder-style rename; the name is stored verbatim (trim it
+    /// / fall back via [`sanitize_spec`] at the dialog boundary).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Builder-style frame-rate change; stored verbatim (clamp /
+    /// fallback via [`sanitize_spec`] at the dialog boundary).
+    pub fn with_fps(mut self, fps: f64) -> Self {
+        self.fps = fps;
+        self
+    }
+
+    /// [`sanitize_spec`] as a method.
+    pub fn sanitized(self) -> Self {
+        sanitize_spec(self)
+    }
+
+    /// The quick-start format with exactly these dimensions and
+    /// frame rate, if any. The `name` is ignored (a renamed
+    /// vertical project is still the Vertical format); the frame
+    /// rate is *not* ignored, matching the pre-T1745 whole-spec
+    /// comparison for the remaining fields.
     pub fn format(&self) -> Option<ProjectFormat> {
-        ProjectFormat::ALL
-            .into_iter()
-            .find(|format| format.spec() == *self)
+        ProjectFormat::ALL.into_iter().find(|format| {
+            let preset = format.spec();
+            preset.width == self.width
+                && preset.height == self.height
+                && preset.fps == self.fps
+        })
     }
 
     /// Reduced aspect ratio, e.g. `"9:16"` for 1080x1920.
@@ -430,10 +498,51 @@ impl NewProjectSpec {
 }
 
 impl Default for NewProjectSpec {
-    /// Horizontal 1920x1080 at 30 fps.
+    /// Horizontal 1920x1080 at 30 fps, named `"Untitled"`.
     fn default() -> Self {
-        Self::HORIZONTAL
+        Self::horizontal()
     }
+}
+
+/// Sanitize a dialog-drafted spec at the trust boundary (T1745):
+/// trim `name`, falling back to [`NewProjectSpec::DEFAULT_NAME`]
+/// when blank after trimming; clamp a finite `fps` into
+/// `1.0..=240.0`, falling back to [`NewProjectSpec::DEFAULT_FPS`]
+/// (30.0) when it is NaN or infinite. `width`/`height` pass through
+/// untouched — dimension validation stays with the format card /
+/// dialog that produced them.
+///
+/// Constructors do *not* sanitize (a hand-built spec is stored
+/// verbatim); the future name+fps dialog (app follow-up, not
+/// rendered here yet) should build the spec like:
+///
+/// ```ignore
+/// let mut draft = NewProjectSpec::for_format(format);
+/// ui.text_edit_singleline(&mut draft.name);
+/// let mut fps = draft.fps;
+/// egui::ComboBox::from_label("Frame rate")
+///     .selected_text(format!("{fps}"))
+///     .show_ui(ui, |ui| {
+///         for preset in NEW_PROJECT_FPS_PRESETS {
+///             ui.selectable_value(&mut fps, *preset, format!("{preset}"));
+///         }
+///     });
+/// let spec = sanitize_spec(draft.with_fps(fps));
+/// let action = WelcomeAction::NewProject(spec);
+/// ```
+pub fn sanitize_spec(mut spec: NewProjectSpec) -> NewProjectSpec {
+    let trimmed = spec.name.trim();
+    spec.name = if trimmed.is_empty() {
+        NewProjectSpec::DEFAULT_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    spec.fps = if spec.fps.is_finite() {
+        spec.fps.clamp(NewProjectSpec::MIN_FPS, NewProjectSpec::MAX_FPS)
+    } else {
+        NewProjectSpec::DEFAULT_FPS
+    };
+    spec
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -512,7 +621,7 @@ impl DefaultTrack {
 /// [`Self::template_id`] holds the chosen template's id, so the app
 /// shell can still apply that template's contents (T607); the tracks
 /// stay the minimal default pair until then.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DefaultProjectState {
     pub spec: NewProjectSpec,
     pub tracks: Vec<DefaultTrack>,
@@ -575,7 +684,7 @@ impl From<NewProjectSpec> for DefaultProjectState {
 
 /// Outcome of interacting with the welcome screen, returned by
 /// [`show_welcome`] / [`show_welcome_panel`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum WelcomeAction {
     /// A format card was clicked: create a project with this spec.
     NewProject(NewProjectSpec),
@@ -638,22 +747,22 @@ impl From<TemplatesAction> for WelcomeAction {
 /// TikTok/Instagram are vertical, everything else horizontal.
 pub fn new_project_spec_for_template(template: &TemplateSpec) -> NewProjectSpec {
     match template.id {
-        "builtin-quote-card" => NewProjectSpec::SQUARE,
+        "builtin-quote-card" => NewProjectSpec::square(),
         "builtin-tiktok-promo"
         | "builtin-instagram-reel"
         | "builtin-youtube-shorts"
         | "builtin-product-promo"
-        | "builtin-countdown" => NewProjectSpec::VERTICAL,
+        | "builtin-countdown" => NewProjectSpec::vertical(),
         "builtin-youtube-intro" | "builtin-lower-third" | "builtin-slideshow" => {
-            NewProjectSpec::HORIZONTAL
+            NewProjectSpec::horizontal()
         }
         _ => match template.category {
             templates::TemplateCategory::TikTok | templates::TemplateCategory::Instagram => {
-                NewProjectSpec::VERTICAL
+                NewProjectSpec::vertical()
             }
             templates::TemplateCategory::YouTube
             | templates::TemplateCategory::General
-            | templates::TemplateCategory::All => NewProjectSpec::HORIZONTAL,
+            | templates::TemplateCategory::All => NewProjectSpec::horizontal(),
         },
     }
 }
@@ -2561,7 +2670,7 @@ mod tests {
         let vertical = NewProjectSpec::vertical();
         assert_eq!(
             (vertical.width, vertical.height, vertical.fps),
-            (1080, 1920, 30)
+            (1080, 1920, 30.0)
         );
         assert_eq!(vertical.aspect_label(), "9:16");
         assert_eq!(vertical.dimensions_label(), "1080 × 1920");
@@ -2570,19 +2679,19 @@ mod tests {
         let horizontal = NewProjectSpec::horizontal();
         assert_eq!(
             (horizontal.width, horizontal.height, horizontal.fps),
-            (1920, 1080, 30)
+            (1920, 1080, 30.0)
         );
         assert_eq!(horizontal.aspect_label(), "16:9");
         assert_eq!(horizontal.format(), Some(ProjectFormat::Horizontal));
 
         let square = NewProjectSpec::square();
-        assert_eq!((square.width, square.height, square.fps), (1080, 1080, 30));
+        assert_eq!((square.width, square.height, square.fps), (1080, 1080, 30.0));
         assert_eq!(square.aspect_label(), "1:1");
         assert_eq!(square.format(), Some(ProjectFormat::Square));
 
-        // Constants, constructors and for_format agree; cards cover
+        // Constructors and for_format agree; cards cover
         // exactly the three formats in display order.
-        assert_eq!(NewProjectSpec::VERTICAL, vertical);
+        assert_eq!(NewProjectSpec::vertical(), vertical);
         assert_eq!(NewProjectSpec::for_format(ProjectFormat::Square), square);
         assert_eq!(
             ProjectFormat::ALL,
@@ -2603,12 +2712,108 @@ mod tests {
         // Default spec is horizontal; arbitrary sizes reduce by gcd.
         assert_eq!(NewProjectSpec::default(), horizontal);
         let custom = NewProjectSpec {
+            name: "Custom".to_string(),
             width: 1280,
             height: 720,
-            fps: 24,
+            fps: 24.0,
         };
         assert_eq!(custom.aspect_label(), "16:9");
         assert_eq!(custom.format(), None);
+    }
+
+    #[test]
+    fn spec_defaults_to_untitled_at_30fps_and_builders_store_verbatim() {
+        // Every pre-existing constructor path keeps the byte-identical
+        // Untitled/30 behaviour the app shell used to hard-code.
+        for spec in [
+            NewProjectSpec::vertical(),
+            NewProjectSpec::horizontal(),
+            NewProjectSpec::square(),
+            NewProjectSpec::default(),
+            NewProjectSpec::for_format(ProjectFormat::Vertical),
+            ProjectFormat::Square.spec(),
+        ] {
+            assert_eq!(spec.name, NewProjectSpec::DEFAULT_NAME);
+            assert_eq!(spec.name, "Untitled");
+            assert_eq!(spec.fps, 30.0);
+        }
+        let custom = NewProjectSpec::new(1280, 720, 29.97);
+        assert_eq!(custom.name, "Untitled");
+        assert_eq!(custom.fps, 29.97);
+
+        // Builders store verbatim; sanitizing is the caller's step.
+        let renamed = NewProjectSpec::vertical()
+            .with_name("  My Film  ")
+            .with_fps(23.976);
+        assert_eq!(renamed.name, "  My Film  ");
+        assert_eq!(renamed.fps, 23.976);
+        // format() ignores the name but not the frame rate.
+        assert_eq!(renamed.format(), None);
+        let named_only = NewProjectSpec::vertical().with_name("My Film");
+        assert_eq!(named_only.format(), Some(ProjectFormat::Vertical));
+    }
+
+    #[test]
+    fn sanitize_spec_trims_names_and_clamps_fps() {
+        // (raw name, raw fps, expected name, expected fps)
+        let cases: [(&str, f64, &str, f64); 10] = [
+            ("  My Film  ", 29.97, "My Film", 29.97),
+            ("", 30.0, "Untitled", 30.0),
+            ("   ", 0.0, "Untitled", 1.0),
+            ("x", f64::NAN, "x", 30.0),
+            ("x", f64::INFINITY, "x", 30.0),
+            ("x", f64::NEG_INFINITY, "x", 30.0),
+            ("x", -5.0, "x", 1.0),
+            ("x", 0.5, "x", 1.0),
+            ("x", 241.0, "x", 240.0),
+            ("x", 240.0, "x", 240.0),
+        ];
+        for (raw_name, raw_fps, expected_name, expected_fps) in cases {
+            let spec = sanitize_spec(
+                NewProjectSpec::new(1920, 1080, raw_fps).with_name(raw_name),
+            );
+            assert_eq!(spec.name, expected_name, "name={raw_name:?}");
+            assert_eq!(spec.fps, expected_fps, "fps={raw_fps}");
+            // Dimensions pass through untouched.
+            assert_eq!((spec.width, spec.height), (1920, 1080));
+        }
+        // The method form agrees with the free function.
+        assert_eq!(
+            NewProjectSpec::vertical()
+                .with_name(" ")
+                .with_fps(f64::NAN)
+                .sanitized(),
+            sanitize_spec(
+                NewProjectSpec::vertical()
+                    .with_name(" ")
+                    .with_fps(f64::NAN)
+            )
+        );
+    }
+
+    #[test]
+    fn new_project_fps_presets_are_unique_sorted_web_parity() {
+        let expected = [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
+        assert_eq!(NEW_PROJECT_FPS_PRESETS.len(), expected.len());
+        for (actual, expected) in NEW_PROJECT_FPS_PRESETS.iter().zip(expected.iter()) {
+            assert_eq!(actual, expected);
+        }
+        assert!(NEW_PROJECT_FPS_PRESETS.contains(&NewProjectSpec::DEFAULT_FPS));
+        assert!(NEW_PROJECT_FPS_PRESETS
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        // Each preset occurs exactly once (`f64` is not `Hash`, so
+        // no HashSet-based uniqueness check).
+        for fps in NEW_PROJECT_FPS_PRESETS {
+            assert_eq!(
+                NEW_PROJECT_FPS_PRESETS.iter().filter(|preset| *preset == fps).count(),
+                1,
+                "duplicate preset {fps}"
+            );
+        }
+        assert!(NEW_PROJECT_FPS_PRESETS
+            .iter()
+            .all(|fps| fps.is_finite() && (1.0..=240.0).contains(fps)));
     }
 
     #[test]
@@ -3076,7 +3281,7 @@ mod tests {
             state
                 .ordered_recents()
                 .iter()
-                .map(|project| project.name.as_str())
+                .map(|project| project.name.clone())
                 .collect::<Vec<_>>()
         };
 
@@ -3158,7 +3363,7 @@ mod tests {
         assert_eq!(state.visible_ordered_recent_indices(), [2, 0, 1]);
 
         let ctx = egui::Context::default();
-        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             action = show_welcome_panel(ctx, &mut state);
         });
@@ -3338,7 +3543,7 @@ mod tests {
         state.selected = Some(2);
         let ctx = egui::Context::default();
         // Sentinel: proves each `run` actually produced its action.
-        let sentinel = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let sentinel = WelcomeAction::NewProject(NewProjectSpec::vertical());
 
         // No-match query: the `NO_MATCHING_RECENT_TEXT` branch
         // renders, nothing is clicked, the query field round-trips
@@ -3444,7 +3649,7 @@ mod tests {
             state: &mut WelcomeState,
             key: egui::Key,
         ) -> WelcomeAction {
-            let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
             let ev = |pressed: bool| Event::Key {
                 key,
                 physical_key: None,
@@ -3785,7 +3990,7 @@ mod tests {
         // and no action is produced.
         assert_eq!(LOADING_RECENT_TEXT, "Loading recent projects…");
         let ctx = egui::Context::default();
-        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             action = show_welcome_panel(ctx, &mut state);
         });
@@ -3800,7 +4005,7 @@ mod tests {
         assert!(state.is_scanned());
         assert_eq!(state.recent.len(), 1);
         assert_eq!(state.selected, Some(0));
-        let mut action = WelcomeAction::NewProject(NewProjectSpec::VERTICAL);
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             action = show_welcome_panel(ctx, &mut state);
         });
@@ -3907,26 +4112,31 @@ mod tests {
         // (id, spec) from the web `BUILTIN_TEMPLATES` settings in
         // template-engine.ts; every built-in is 30 fps.
         let expected: [(&str, NewProjectSpec); 9] = [
-            ("builtin-youtube-intro", NewProjectSpec::HORIZONTAL),
-            ("builtin-tiktok-promo", NewProjectSpec::VERTICAL),
-            ("builtin-lower-third", NewProjectSpec::HORIZONTAL),
-            ("builtin-slideshow", NewProjectSpec::HORIZONTAL),
-            ("builtin-instagram-reel", NewProjectSpec::VERTICAL),
-            ("builtin-youtube-shorts", NewProjectSpec::VERTICAL),
-            ("builtin-quote-card", NewProjectSpec::SQUARE),
-            ("builtin-product-promo", NewProjectSpec::VERTICAL),
-            ("builtin-countdown", NewProjectSpec::VERTICAL),
+            ("builtin-youtube-intro", NewProjectSpec::horizontal()),
+            ("builtin-tiktok-promo", NewProjectSpec::vertical()),
+            ("builtin-lower-third", NewProjectSpec::horizontal()),
+            ("builtin-slideshow", NewProjectSpec::horizontal()),
+            ("builtin-instagram-reel", NewProjectSpec::vertical()),
+            ("builtin-youtube-shorts", NewProjectSpec::vertical()),
+            ("builtin-quote-card", NewProjectSpec::square()),
+            ("builtin-product-promo", NewProjectSpec::vertical()),
+            ("builtin-countdown", NewProjectSpec::vertical()),
         ];
         assert_eq!(
             expected.len(),
             crate::templates::BUILTIN_TEMPLATES.len()
         );
         for (id, spec) in expected {
-            assert_eq!(new_project_spec_for_template_id(id), Some(spec), "{id}");
+            assert_eq!(
+                new_project_spec_for_template_id(id),
+                Some(spec.clone()),
+                "{id}"
+            );
             let template =
                 crate::templates::template_by_id(id).expect("built-in template");
             assert_eq!(new_project_spec_for_template(template), spec, "{id}");
-            assert_eq!(spec.fps, 30, "{id}");
+            assert_eq!(spec.fps, 30.0, "{id}");
+            assert_eq!(spec.name, "Untitled", "{id}");
         }
         assert_eq!(new_project_spec_for_template_id("builtin-nope"), None);
         assert_eq!(new_project_spec_for_template_id(""), None);
@@ -3937,12 +4147,12 @@ mod tests {
         custom.id = "custom-vertical";
         assert_eq!(
             new_project_spec_for_template(&custom),
-            NewProjectSpec::VERTICAL
+            NewProjectSpec::vertical()
         );
         custom.category = crate::templates::TemplateCategory::YouTube;
         assert_eq!(
             new_project_spec_for_template(&custom),
-            NewProjectSpec::HORIZONTAL
+            NewProjectSpec::horizontal()
         );
     }
 
@@ -3961,7 +4171,7 @@ mod tests {
         assert_eq!(hook, None);
         assert!(screen.is_editor());
         let created = project.expect("project created from template");
-        assert_eq!(created.spec, NewProjectSpec::SQUARE);
+        assert_eq!(created.spec, NewProjectSpec::square());
         assert_eq!(created.template_id.as_deref(), Some("builtin-quote-card"));
         assert_eq!(created.track_count(), 2);
         assert!(created.video_track().expect("video").is_empty());

@@ -20,6 +20,7 @@
 //! (private `fn`/`struct` in export_probe.rs) so shells and tests can call
 //! the named parsers directly; all helper bodies are identical.
 
+use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -234,7 +235,14 @@ pub fn parse_audio_stream_line(line: &str) -> Option<ParsedAudioStream> {
 /// Loudness measurements from ffmpeg's `loudnorm` filter summary
 /// (`print_format=json`), one `pub` field per measured input value plus
 /// the `target_offset` the filter reports for a second measuring pass.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Derives `Serialize` (T1759): the keys are the field names verbatim --
+/// `input_i`, `input_tp`, `input_lra`, `input_thresh`, `target_offset`,
+/// in declaration order -- matching the `probe.rs`
+/// `serialize_loudness_option` shim (T1695) byte-for-byte, so the
+/// follow-up sweep can drop that shim and `serialize_with` from
+/// `probe.rs` without changing `MediaProbe` JSON output.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct LoudnormStats {
     pub input_i: f64,
     pub input_tp: f64,
@@ -1671,6 +1679,59 @@ trailing progress line without braces\n";
             input_thresh: -33.75,
             target_offset: 0.25,
         }
+    }
+
+    #[test]
+    fn loudnorm_stats_serializing_matches_probe_shim_keys() {
+        // T1759: derived `Serialize` must reproduce the `probe.rs`
+        // `serialize_loudness_option` shim (T1695) output byte-for-byte:
+        // the five snake_case loudnorm keys verbatim, in shim order.
+        // No `#[serde(rename)]` is needed -- the field names already
+        // are those keys. Distinct values per field (the probe shim
+        // test's values) so a swapped mapping cannot pass. The shim
+        // itself stays in `probe.rs` until the follow-up sweep removes
+        // it; this test pins the parity that makes that removal safe.
+        let stats = LoudnormStats {
+            input_i: -23.0,
+            input_tp: -1.5,
+            input_lra: 7.0,
+            input_thresh: -33.0,
+            target_offset: 0.5,
+        };
+        let value = serde_json::to_value(&stats).expect("stats serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "input_i": -23.0,
+                "input_tp": -1.5,
+                "input_lra": 7.0,
+                "input_thresh": -33.0,
+                "target_offset": 0.5,
+            })
+        );
+        // Exact key set (order-independent): no extra or missing keys.
+        let keys: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .expect("stats serialize to a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "input_i",
+                "input_tp",
+                "input_lra",
+                "input_thresh",
+                "target_offset",
+            ])
+        );
+        // Direct serialization emits fields in declaration order,
+        // the shim's order, byte-for-byte.
+        assert_eq!(
+            serde_json::to_string(&stats).expect("stats serialize to string"),
+            r#"{"input_i":-23.0,"input_tp":-1.5,"input_lra":7.0,"input_thresh":-33.0,"target_offset":0.5}"#
+        );
     }
 
     #[test]

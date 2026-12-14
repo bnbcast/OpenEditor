@@ -286,6 +286,121 @@ fn build_whisper_wav_args_inner(
     args
 }
 
+// --- Thumbnail / frame extract builder (T1750) ------------------------
+// One-shot still extraction feeding media_pool thumbnails (T1741
+// follow-up). This is the sole canonical spelling: there is
+// deliberately no `build_frame_extract_args` alias, so callers get
+// exactly one documented argv shape to depend on.
+
+/// ffmpeg argv extracting a single thumbnail frame from `input` at
+/// `at_sec` seconds, scaled to `width` pixels wide, written to
+/// `output`:
+///
+/// `-hide_banner -protocol_whitelist file -ss <at_sec> -i <input>
+/// -frames:v 1 -vf scale=<width>:-2 <output>`
+///
+/// Exact order, mirroring the one-shot local-file builders
+/// ([`build_audio_wav_args`], [`build_whisper_wav_args_for_range`]):
+/// only `-hide_banner` heads the argv, and `-protocol_whitelist file`
+/// immediately precedes the input options, narrowed to local files.
+/// `-ss <at_sec>` is an input option *before* `-i` (fast seeking, as
+/// in [`build_decode_args`]): ffmpeg jumps straight to the seek
+/// position instead of decoding from the start. That is the
+/// documented tradeoff for thumbnails -- speed in exchange for the
+/// frame-exact guarantee an output-side seek would give: the output
+/// is the first frame decoded from where the seek lands, so it may
+/// differ from the frame at exactly `at_sec` by a small number of
+/// frames. `-frames:v 1` keeps that to a single frame, and
+/// `-vf scale=<width>:-2` preserves the aspect ratio with the height
+/// rounded to an even value (`-2`), avoiding odd heights that
+/// encoders using 4:2:0 chroma subsampling can reject. No `-f`,
+/// `-c:v` or `-q:v` is emitted: the `output` suffix (`.png`, `.jpg`
+/// or `.jpeg`, matched ASCII case-insensitively, as ffmpeg matches
+/// extensions) makes ffmpeg infer the `image2` muxer and the
+/// png/mjpeg encoder, with their default settings. `output` is the
+/// final argv element. Pure argv construction: no spawn and no `-y`
+/// (the caller owns any existing-file handling).
+///
+/// `at_sec` is rendered at millisecond precision: `{:.3}` with
+/// trailing zeros (and a bare trailing `.`) trimmed, so `1.5` stays
+/// `1.5`, `0.0` and `-0.0` render as `0`, and a value between
+/// milliseconds rounds to the nearest millisecond. This file has no
+/// `format_sec` helper; the seconds helper used by
+/// [`build_whisper_wav_args_for_range`] is
+/// `crate::audio_probe::fmt_f64` (`{:.4}` trimmed), but thumbnail
+/// seek positions are specified here at millisecond precision.
+///
+/// # Errors
+/// Checked in this order, first failure wins, no argv produced:
+/// 1. `at_sec` negative or non-finite (`NaN`, `±inf`):
+///    `Err("at_sec must be finite and >= 0, got {at_sec}")`.
+/// 2. `width` outside `16..=1920`:
+///    `Err("width must be in 16..=1920, got {width}")`. Out-of-range
+///    widths are rejected rather than clamped (following
+///    [`build_audio_wav_args`]'s range validation): clamping would
+///    silently produce a thumbnail at a size the caller never asked
+///    for, masking a caller bug.
+/// 3. `output` extension not `.png` / `.jpg` / `.jpeg`:
+///    `Err("output extension must be .png, .jpg, or .jpeg, got {output}")`.
+pub fn build_thumbnail_extract_args(
+    input: &str,
+    output: &str,
+    at_sec: f64,
+    width: u32,
+) -> Result<Vec<String>, String> {
+    if !at_sec.is_finite() || at_sec < 0.0 {
+        return Err(format!("at_sec must be finite and >= 0, got {at_sec}"));
+    }
+    if !(16..=1920).contains(&width) {
+        return Err(format!("width must be in 16..=1920, got {width}"));
+    }
+    let extension = Path::new(output)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    if !matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg")) {
+        return Err(format!(
+            "output extension must be .png, .jpg, or .jpeg, got {output}"
+        ));
+    }
+    let mut args: Vec<String> = ["-hide_banner", "-protocol_whitelist", "file"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        "-ss".to_string(),
+        fmt_thumbnail_at_sec(at_sec),
+        "-i".to_string(),
+        input.to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-vf".to_string(),
+        format!("scale={width}:-2"),
+        output.to_string(),
+    ]);
+    Ok(args)
+}
+
+/// Format a pre-validated (finite, `>= 0`) thumbnail seek position at
+/// millisecond precision: `{:.3}` with trailing zeros -- and a bare
+/// trailing `.` left behind by trimming them -- removed, so `1.5`
+/// stays `1.5` and `0.0` renders as `0`. A value that rounds to zero
+/// loses any sign (`-0.0` -> `"0"`, not `"-0"`), mirroring the
+/// trimming of `crate::audio_probe::fmt_f64` at this builder's
+/// millisecond precision.
+fn fmt_thumbnail_at_sec(at_sec: f64) -> String {
+    let raw = format!("{at_sec:.3}");
+    if !raw.contains('.') {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 // --- Channel remix / downmix builders (MIGRATION 3.5.11 channels) ----
 // The remix is expressed with the `-ac <n> -channel_layout <layout>`
 // output options rather than `-af channelmap=...`: `channelmap` needs
@@ -978,6 +1093,215 @@ mod tests {
     }
 
     #[test]
+    fn channel_count_table_exact() {
+        for (layout, expected) in [
+            ("mono", 1),
+            ("stereo", 2),
+            ("3.0", 3),
+            ("4.0", 4),
+            ("5.0", 5),
+            ("5.1", 6),
+            ("7.1", 8),
+        ] {
+            assert_eq!(channel_count(layout), Some(expected), "layout={layout}");
+        }
+        // Exact match only: no trimming, no case folding, and names
+        // other crate parsers accept (`2.1`, `quad`, `5.1(side)`) or
+        // the downmix-only `"any"` sentinel are all outside this table.
+        for layout in [
+            "",
+            "any",
+            "Stereo",
+            "MONO",
+            "2.1",
+            "quad",
+            "5.1(side)",
+            "6.1",
+            "7.0",
+            "3 channels",
+            "surround",
+            " stereo",
+            "stereo ",
+        ] {
+            assert_eq!(channel_count(layout), None, "layout={layout:?}");
+        }
+    }
+
+    #[test]
+    fn channel_remix_args_exact_argv_mono_and_51_to_stereo() {
+        let args = build_channel_remix_args("in.mov", "out.wav", "mono", "stereo").unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "in.mov",
+            "-vn",
+            "-ac",
+            "2",
+            "-channel_layout",
+            "stereo",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "out.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // No `channelmap` filter and no resampling: the remix is
+        // `-ac`/`-channel_layout` only, sample rate preserved.
+        assert!(!args.iter().any(|a| a == "-af"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-ar"), "{args:?}");
+        // Whitelist immediately precedes `-i`; output is last.
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[i - 2].as_str(), "-protocol_whitelist");
+        assert_eq!(args[i - 1].as_str(), "file");
+        assert_eq!(args.last().unwrap().as_str(), "out.wav");
+
+        let args = build_channel_remix_args("movie51.mkv", "out.wav", "5.1", "stereo").unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "movie51.mkv",
+            "-vn",
+            "-ac",
+            "2",
+            "-channel_layout",
+            "stereo",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "out.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn channel_remix_args_target_table_drives_ac_and_layout() {
+        for (to_layout, channels) in [
+            ("mono", 1),
+            ("stereo", 2),
+            ("3.0", 3),
+            ("4.0", 4),
+            ("5.0", 5),
+            ("5.1", 6),
+            ("7.1", 8),
+        ] {
+            // Pick a source distinct from the target so the
+            // identical-layout rejection never fires.
+            let from_layout = if to_layout == "stereo" { "mono" } else { "stereo" };
+            let args =
+                build_channel_remix_args("in.mov", "out.wav", from_layout, to_layout).unwrap();
+            let j = joined(&args);
+            assert!(
+                j.contains(&format!("-ac {channels} -channel_layout {to_layout}")),
+                "from={from_layout} to={to_layout}: {j}"
+            );
+            assert_eq!(args.last().unwrap().as_str(), "out.wav");
+        }
+    }
+
+    #[test]
+    fn channel_remix_args_rejects_unknown_layouts_naming_value() {
+        // Unknown source is reported first ...
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "surround", "stereo"),
+            Err("unknown channel layout: surround".to_string())
+        );
+        // ... then unknown target ...
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "mono", "bogus"),
+            Err("unknown channel layout: bogus".to_string())
+        );
+        // ... so when both are unknown the source is named, even if
+        // the two strings are identical (validation precedes the
+        // identical-layout check).
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "bogus", "also-bogus"),
+            Err("unknown channel layout: bogus".to_string())
+        );
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "bogus", "bogus"),
+            Err("unknown channel layout: bogus".to_string())
+        );
+        // `"any"` is the downmix-only sentinel: rejected here.
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "any", "stereo"),
+            Err("unknown channel layout: any".to_string())
+        );
+        assert_eq!(
+            build_channel_remix_args("in.mov", "out.wav", "", "stereo"),
+            Err("unknown channel layout: ".to_string())
+        );
+        // Exact match: case, whitespace and `5.1(side)` variants fail.
+        for (from_layout, to_layout, bad) in [
+            ("Stereo", "stereo", "Stereo"),
+            ("mono", "5.1(side)", "5.1(side)"),
+            ("mono", " stereo", " stereo"),
+            ("mono", "7.0", "7.0"),
+        ] {
+            assert_eq!(
+                build_channel_remix_args("in.mov", "out.wav", from_layout, to_layout),
+                Err(format!("unknown channel layout: {bad}")),
+                "from={from_layout:?} to={to_layout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_remix_args_rejects_identical_layouts() {
+        for layout in ["mono", "stereo", "3.0", "4.0", "5.0", "5.1", "7.1"] {
+            assert_eq!(
+                build_channel_remix_args("in.mov", "out.wav", layout, layout),
+                Err("source and target layouts identical".to_string()),
+                "layout={layout}"
+            );
+        }
+    }
+
+    #[test]
+    fn downmix_args_exact_argv_matches_any_to_stereo_remix() {
+        let args = build_downmix_args("movie51.mkv", "out.wav").unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "movie51.mkv",
+            "-vn",
+            "-ac",
+            "2",
+            "-channel_layout",
+            "stereo",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "out.wav",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // No source layout is assumed: the `"any"` -> stereo remix is
+        // byte-identical to a known-source (`5.1`) -> stereo remix,
+        // because ffmpeg remixes the layout it probes from the input.
+        assert_eq!(
+            args,
+            build_channel_remix_args("movie51.mkv", "out.wav", "5.1", "stereo").unwrap()
+        );
+    }
+
+    #[test]
     fn whisper_wav_args_for_range_exact_argv() {
         let args = build_whisper_wav_args_for_range("in.mov", "whisper.wav", 1.5, 2.5).unwrap();
         let expected: Vec<String> = [
@@ -1061,6 +1385,144 @@ mod tests {
         let neg_zero =
             build_whisper_wav_args_for_range("in.mov", "whisper.wav", -0.0, -0.0).unwrap();
         assert!(joined(&neg_zero).contains("-ss 0 -i in.mov"), "{neg_zero:?}");
+    }
+
+    #[test]
+    fn thumbnail_extract_args_exact_argv_png_fast_seek() {
+        let args = build_thumbnail_extract_args("in.mov", "thumb.png", 1.5, 320).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            "1.5",
+            "-i",
+            "in.mov",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:-2",
+            "thumb.png",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // Fast seek: the whitelist precedes `-ss`, and `-ss` precedes
+        // `-i`; `-f`/`-q:v` are omitted (the `.png` suffix makes
+        // ffmpeg infer the image2 muxer and png encoder); output last.
+        let ss = args.iter().position(|a| a == "-ss").unwrap();
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert!(ss < i, "{args:?}");
+        assert_eq!(args[1].as_str(), "-protocol_whitelist");
+        assert_eq!(args[2].as_str(), "file");
+        assert!(!args.iter().any(|a| a == "-f"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-q:v"), "{args:?}");
+        assert_eq!(args.last().unwrap().as_str(), "thumb.png");
+    }
+
+    #[test]
+    fn thumbnail_extract_args_exact_argv_jpg_and_jpeg() {
+        let args = build_thumbnail_extract_args("in.mov", "thumb.jpg", 2.5, 640).unwrap();
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            "2.5",
+            "-i",
+            "in.mov",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "thumb.jpg",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
+        // `.jpeg` takes the same argv shape (once more, the suffix
+        // alone selects the mjpeg encoder), as do upper-case suffixes,
+        // which ffmpeg's extension matching accepts. `0.0` renders as
+        // `0` under the millisecond-trimmed formatting.
+        for output in ["thumb.jpeg", "thumb.JPG", "thumb.PNG"] {
+            let args = build_thumbnail_extract_args("in.mov", output, 0.0, 16).unwrap();
+            let j = joined(&args);
+            assert!(j.contains("-ss 0 -i in.mov"), "output={output}: {j}");
+            assert!(j.contains("-vf scale=16:-2"), "output={output}: {j}");
+            assert!(!args.iter().any(|a| a == "-f"), "output={output}: {args:?}");
+            assert_eq!(args.last().unwrap().as_str(), output);
+        }
+    }
+
+    #[test]
+    fn thumbnail_extract_args_rejects_invalid_at_sec() {
+        for (at_sec, expected_err) in [
+            (-1.0, "at_sec must be finite and >= 0, got -1"),
+            (f64::NAN, "at_sec must be finite and >= 0, got NaN"),
+            (f64::INFINITY, "at_sec must be finite and >= 0, got inf"),
+            (
+                f64::NEG_INFINITY,
+                "at_sec must be finite and >= 0, got -inf",
+            ),
+        ] {
+            assert_eq!(
+                build_thumbnail_extract_args("in.mov", "thumb.png", at_sec, 320),
+                Err(expected_err.to_string()),
+                "at_sec={at_sec}"
+            );
+        }
+        // -0.0 is neither negative nor > 0: accepted, renders as `0`.
+        let neg_zero = build_thumbnail_extract_args("in.mov", "thumb.png", -0.0, 320).unwrap();
+        assert!(joined(&neg_zero).contains("-ss 0 -i in.mov"), "{neg_zero:?}");
+    }
+
+    #[test]
+    fn thumbnail_extract_args_rejects_out_of_range_width() {
+        // Rejected, not clamped: see the builder docs.
+        for (width, expected_err) in [
+            (0, "width must be in 16..=1920, got 0"),
+            (15, "width must be in 16..=1920, got 15"),
+            (1921, "width must be in 16..=1920, got 1921"),
+            (u32::MAX, "width must be in 16..=1920, got 4294967295"),
+        ] {
+            assert_eq!(
+                build_thumbnail_extract_args("in.mov", "thumb.png", 1.5, width),
+                Err(expected_err.to_string()),
+                "width={width}"
+            );
+        }
+        // Inclusive boundaries are accepted.
+        for width in [16, 1920] {
+            let args = build_thumbnail_extract_args("in.mov", "thumb.png", 1.5, width).unwrap();
+            let j = joined(&args);
+            assert!(j.contains(&format!("-vf scale={width}:-2")), "width={width}: {j}");
+            assert_eq!(args.last().unwrap().as_str(), "thumb.png");
+        }
+    }
+
+    #[test]
+    fn thumbnail_extract_args_rejects_bad_output_extension() {
+        for output in ["thumb.gif", "thumb", "thumb.png.bak", "thumb.webp"] {
+            assert_eq!(
+                build_thumbnail_extract_args("in.mov", output, 1.5, 320),
+                Err(format!(
+                    "output extension must be .png, .jpg, or .jpeg, got {output}"
+                )),
+                "output={output}"
+            );
+        }
+        // Validation order is at_sec, then width, then extension:
+        // the first failure wins when several parameters are invalid.
+        assert_eq!(
+            build_thumbnail_extract_args("in.mov", "thumb.gif", -1.0, 0),
+            Err("at_sec must be finite and >= 0, got -1".to_string())
+        );
+        assert_eq!(
+            build_thumbnail_extract_args("in.mov", "thumb.gif", 1.5, 0),
+            Err("width must be in 16..=1920, got 0".to_string())
+        );
     }
 
     // Runner tests cover only deterministic offline error paths: the

@@ -2877,4 +2877,449 @@ mod tests {
         });
         assert_eq!(on_jump, None, "no clicks in default headless input");
     }
+
+    // --- T1692: insert / overwrite edits ------------------------------------
+
+    fn labelled_clip(
+        track: usize,
+        start_sec: f32,
+        duration_sec: f32,
+        label: &str,
+    ) -> TimelineClip {
+        let mut value = clip_on(track, start_sec, duration_sec);
+        value.label = label.to_owned();
+        value
+    }
+
+    fn find_labelled<'a>(clips: &'a [TimelineClip], label: &str) -> &'a TimelineClip {
+        clips
+            .iter()
+            .find(|clip| clip.label == label)
+            .unwrap_or_else(|| panic!("no clip labelled {label}"))
+    }
+
+    #[test]
+    fn insert_ripple_shifts_followers_and_splits_straddler() {
+        // a 0..2, b 2..6 (straddles the insert point 4), c 6..8,
+        // d 10..11 on track 0; x on track 1 overlapping everything.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 2.0, 4.0, "b"),
+            labelled_clip(0, 6.0, 2.0, "c"),
+            labelled_clip(0, 10.0, 1.0, "d"),
+            labelled_clip(1, 4.0, 5.0, "x"),
+        ];
+        let preceding = clips[0].clone();
+        let other_track = clips[4].clone();
+        // The source's own stored start (999) is ignored.
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 999.0, 2.0, "new"),
+            4.0,
+            true
+        ));
+        assert_eq!(clips.len(), 7);
+        // Preceding clip and the other track are untouched.
+        assert_eq!(clips[0], preceding);
+        assert_eq!(clips[6], other_track);
+        // Straddler split at 4: left piece stays 2..4, right piece
+        // shifts with the followers to 6..8 with the derived label.
+        let left = find_labelled(&clips, "b");
+        approx(left.start_sec, 2.0);
+        approx(left.duration_sec, 2.0);
+        let right = find_labelled(&clips, "b (2)");
+        approx(right.start_sec, 6.0);
+        approx(right.duration_sec, 2.0);
+        // Inserted source sits in the opened space.
+        let inserted = find_labelled(&clips, "new");
+        approx(inserted.start_sec, 4.0);
+        approx(inserted.duration_sec, 2.0);
+        assert_eq!(inserted.track, 0);
+        // Followers shift by exactly the source duration, gaps kept.
+        approx(find_labelled(&clips, "c").start_sec, 8.0);
+        approx(find_labelled(&clips, "c").duration_sec, 2.0);
+        approx(find_labelled(&clips, "d").start_sec, 12.0);
+        approx(find_labelled(&clips, "d").duration_sec, 1.0);
+
+        // Inserting exactly at a follower's start is not a straddle:
+        // a 0..6 ends at the point and stays whole, b 6..8 shifts.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 6.0, "a"),
+            labelled_clip(0, 6.0, 2.0, "b"),
+        ];
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 2.0, "new"),
+            6.0,
+            true
+        ));
+        approx(find_labelled(&clips, "a").start_sec, 0.0);
+        approx(find_labelled(&clips, "a").duration_sec, 6.0);
+        approx(find_labelled(&clips, "new").start_sec, 6.0);
+        approx(find_labelled(&clips, "b").start_sec, 8.0);
+    }
+
+    #[test]
+    fn insert_on_empty_track_and_with_no_same_track_followers() {
+        // Empty vec, both modes place the source.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(insert_clip_at(
+            &mut empty,
+            labelled_clip(2, 0.0, 1.5, "new"),
+            3.0,
+            true
+        ));
+        assert_eq!(empty.len(), 1);
+        approx(empty[0].start_sec, 3.0);
+        approx(empty[0].duration_sec, 1.5);
+        assert_eq!(empty[0].track, 2);
+
+        // Only an other-track clip exists: it does not shift, and an
+        // overlap with it does not reject a non-ripple insert.
+        let mut clips = vec![labelled_clip(1, 0.0, 4.0, "x")];
+        let other_track = clips[0].clone();
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 2.0, "new"),
+            1.0,
+            false
+        ));
+        assert_eq!(clips[0], other_track);
+        approx(find_labelled(&clips, "new").start_sec, 1.0);
+
+        // Only an earlier same-track clip: ripple shifts nothing and
+        // the source lands after the existing clip.
+        let mut clips = vec![labelled_clip(0, 0.0, 2.0, "a")];
+        let preceding = clips[0].clone();
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 1.0, "new"),
+            5.0,
+            true
+        ));
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0], preceding);
+        approx(find_labelled(&clips, "new").start_sec, 5.0);
+    }
+
+    #[test]
+    fn insert_non_ripple_fits_gap_and_touching_edges() {
+        // a 0..2 and b 6..8 leave the gap 2..6 on track 0.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 6.0, 2.0, "b"),
+        ];
+        // 2..5 touches a's end.
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 3.0, "n1"),
+            2.0,
+            false
+        ));
+        // 5..6 touches b's start (and n1's end).
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 1.0, "n2"),
+            5.0,
+            false
+        ));
+        assert_eq!(clips.len(), 4);
+        // Nothing moved: only the two sources were added.
+        approx(find_labelled(&clips, "a").start_sec, 0.0);
+        approx(find_labelled(&clips, "n1").start_sec, 2.0);
+        approx(find_labelled(&clips, "n2").start_sec, 5.0);
+        approx(find_labelled(&clips, "b").start_sec, 6.0);
+
+        // Empty track, non-ripple.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(insert_clip_at(
+            &mut empty,
+            labelled_clip(0, 0.0, 2.0, "new"),
+            1.5,
+            false
+        ));
+        approx(empty[0].start_sec, 1.5);
+    }
+
+    #[test]
+    fn insert_non_ripple_rejects_overlap_and_leaves_clips_untouched() {
+        // a 0..4, b 6..8 on track 0; x on track 1.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 6.0, 2.0, "b"),
+            labelled_clip(1, 0.0, 4.0, "x"),
+        ];
+        let before = clips.clone();
+        // 2..5 overlaps a; 3..5 straddles a's interior; 5..8 overlaps b.
+        for (at, duration) in [(2.0, 3.0), (3.0, 2.0), (5.0, 3.0)] {
+            assert!(
+                !insert_clip_at(&mut clips, labelled_clip(0, 0.0, duration, "n"), at, false),
+                "at {at} dur {duration}"
+            );
+            assert_eq!(clips, before, "at {at} dur {duration}");
+        }
+        // Overlap on a track with no same-track clip is no rejection:
+        // track 2 is empty even though tracks 0/1 are busy at t=0.
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(2, 0.0, 4.0, "n"),
+            0.0,
+            false
+        ));
+        // Touching b's end (8..10) is fine on track 0.
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 2.0, "tail"),
+            8.0,
+            false
+        ));
+        approx(find_labelled(&clips, "a").start_sec, 0.0);
+        approx(find_labelled(&clips, "b").start_sec, 6.0);
+    }
+
+    #[test]
+    fn insert_rejects_non_finite_time_and_bad_duration() {
+        let mut clips = vec![labelled_clip(0, 0.0, 2.0, "a")];
+        let before = clips.clone();
+        for bad_at in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for ripple in [true, false] {
+                assert!(
+                    !insert_clip_at(&mut clips, labelled_clip(0, 0.0, 1.0, "n"), bad_at, ripple),
+                    "at {bad_at} ripple {ripple}"
+                );
+                assert_eq!(clips, before, "at {bad_at} ripple {ripple}");
+            }
+        }
+        for bad_duration in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut source = labelled_clip(0, 0.0, 1.0, "n");
+            source.duration_sec = bad_duration;
+            assert!(
+                !insert_clip_at(&mut clips, source, 1.0, true),
+                "duration {bad_duration}"
+            );
+            assert_eq!(clips, before, "duration {bad_duration}");
+        }
+        // A negative finite time clamps to the timeline start.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(insert_clip_at(
+            &mut empty,
+            labelled_clip(0, 0.0, 1.0, "new"),
+            -5.0,
+            false
+        ));
+        assert_eq!(empty[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn overwrite_middle_replaces_range_and_trims_neighbours() {
+        // p 0..2, a 2..6, b 6..10, c 10..12 on track 0; x on track 1.
+        // Overwriting 4..8 trims a's right edge and b's left edge.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "p"),
+            labelled_clip(0, 2.0, 4.0, "a"),
+            labelled_clip(0, 6.0, 4.0, "b"),
+            labelled_clip(0, 10.0, 2.0, "c"),
+            labelled_clip(1, 0.0, 20.0, "x"),
+        ];
+        let preceding = clips[0].clone();
+        let following = clips[3].clone();
+        let other_track = clips[4].clone();
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 999.0, 4.0, "new"), 4.0);
+        approx(inserted, 4.0);
+        assert_eq!(clips.len(), 6);
+        // Outside the range, and on the other track: verbatim.
+        assert_eq!(clips[0], preceding);
+        assert_eq!(clips[4], following);
+        assert_eq!(clips[5], other_track);
+        // Left neighbour trimmed to end at the range start.
+        let left = find_labelled(&clips, "a");
+        approx(left.start_sec, 2.0);
+        approx(left.duration_sec, 2.0);
+        // Source placed exactly on the range.
+        let source = find_labelled(&clips, "new");
+        approx(source.start_sec, 4.0);
+        approx(source.duration_sec, 4.0);
+        // Right neighbour keeps its remnant from the range end.
+        let right = find_labelled(&clips, "b (2)");
+        approx(right.start_sec, 8.0);
+        approx(right.duration_sec, 2.0);
+    }
+
+    #[test]
+    fn overwrite_straddling_clip_keeps_both_remnants() {
+        // One clip 0..10 overwritten over 3..5 splits into both pieces.
+        let mut original = labelled_clip(0, 0.0, 10.0, "a");
+        original.keyframe_secs = vec![1.0, 4.0, 9.0];
+        original.peaks = Some(vec![0.25, 0.75]);
+        let mut clips = vec![original];
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 2.0, "new"), 3.0);
+        approx(inserted, 2.0);
+        assert_eq!(clips.len(), 3);
+        let left = find_labelled(&clips, "a");
+        approx(left.start_sec, 0.0);
+        approx(left.duration_sec, 3.0);
+        // Keyframes before the cut stay; the one at 4 (inside the
+        // replaced range) is gone from both pieces.
+        assert_eq!(left.keyframe_secs, vec![1.0]);
+        let source = find_labelled(&clips, "new");
+        approx(source.start_sec, 3.0);
+        approx(source.duration_sec, 2.0);
+        let right = find_labelled(&clips, "a (2)");
+        approx(right.start_sec, 5.0);
+        approx(right.duration_sec, 5.0);
+        // Right piece keyframes rebased to the cut at 5: 9 -> 4.
+        assert_eq!(right.keyframe_secs, vec![4.0]);
+        // Peaks carry verbatim, as in split_at_playhead.
+        assert_eq!(right.peaks, Some(vec![0.25, 0.75]));
+    }
+
+    #[test]
+    fn overwrite_removes_clips_fully_inside_range() {
+        // a 0..2, b 2..5, c 5..6, d 6..12; overwriting 2..6 removes
+        // b and c whole, and merely touches a's end and d's start.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 2.0, "a"),
+            labelled_clip(0, 2.0, 3.0, "b"),
+            labelled_clip(0, 5.0, 1.0, "c"),
+            labelled_clip(0, 6.0, 6.0, "d"),
+        ];
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 4.0, "new"), 2.0);
+        approx(inserted, 4.0);
+        assert_eq!(clips.len(), 3);
+        assert_eq!(
+            clips.iter().map(|clip| clip.label.as_str()).collect::<Vec<_>>(),
+            vec!["a", "new", "d"]
+        );
+        approx(find_labelled(&clips, "a").duration_sec, 2.0);
+        approx(find_labelled(&clips, "new").start_sec, 2.0);
+        approx(find_labelled(&clips, "new").duration_sec, 4.0);
+        approx(find_labelled(&clips, "d").start_sec, 6.0);
+        approx(find_labelled(&clips, "d").duration_sec, 6.0);
+    }
+
+    #[test]
+    fn overwrite_at_track_edges_and_past_last_clip() {
+        // At the very start of the track: no left remnant, the
+        // overwritten clip keeps only its right remnant.
+        let mut clips = vec![labelled_clip(0, 0.0, 6.0, "a")];
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 2.0, "new"), 0.0);
+        approx(inserted, 2.0);
+        assert_eq!(clips.len(), 2);
+        approx(find_labelled(&clips, "new").start_sec, 0.0);
+        let right = find_labelled(&clips, "a (2)");
+        approx(right.start_sec, 2.0);
+        approx(right.duration_sec, 4.0);
+
+        // Past the last clip's end: the last clip keeps its left
+        // remnant, nothing follows the source.
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 3.0, "a"),
+            labelled_clip(0, 3.0, 2.0, "b"),
+        ];
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 4.0, "new"), 4.0);
+        approx(inserted, 4.0);
+        assert_eq!(clips.len(), 3);
+        approx(find_labelled(&clips, "a").duration_sec, 3.0);
+        let left = find_labelled(&clips, "b");
+        approx(left.start_sec, 3.0);
+        approx(left.duration_sec, 1.0);
+        approx(find_labelled(&clips, "new").start_sec, 4.0);
+        approx(find_labelled(&clips, "new").duration_sec, 4.0);
+
+        // Exactly covering a whole clip replaces it with no remnants.
+        let mut clips = vec![labelled_clip(0, 2.0, 3.0, "a")];
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 3.0, "new"), 2.0);
+        approx(inserted, 3.0);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].label, "new");
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 3.0);
+    }
+
+    #[test]
+    fn overwrite_on_empty_track_places_source() {
+        // Empty vec: the source is simply placed, full duration back.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        let inserted =
+            overwrite_clip_at(&mut empty, labelled_clip(1, 999.0, 2.5, "new"), 3.0);
+        approx(inserted, 2.5);
+        assert_eq!(empty.len(), 1);
+        approx(empty[0].start_sec, 3.0);
+        approx(empty[0].duration_sec, 2.5);
+        assert_eq!(empty[0].track, 1);
+
+        // Only other-track clips: they are untouched and the source
+        // is appended on its own (empty) track.
+        let mut clips = vec![labelled_clip(1, 0.0, 4.0, "x")];
+        let other_track = clips[0].clone();
+        let inserted = overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 2.0, "new"), 1.0);
+        approx(inserted, 2.0);
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0], other_track);
+        approx(find_labelled(&clips, "new").start_sec, 1.0);
+    }
+
+    #[test]
+    fn overwrite_rejects_invalid_and_returns_zero_untouched() {
+        let mut clips = vec![labelled_clip(0, 0.0, 4.0, "a")];
+        let before = clips.clone();
+        for bad_at in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let inserted =
+                overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 1.0, "n"), bad_at);
+            assert_eq!(inserted, 0.0, "at {bad_at}");
+            assert_eq!(clips, before, "at {bad_at}");
+        }
+        for bad_duration in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut source = labelled_clip(0, 0.0, 1.0, "n");
+            source.duration_sec = bad_duration;
+            let inserted = overwrite_clip_at(&mut clips, source, 1.0);
+            assert_eq!(inserted, 0.0, "duration {bad_duration}");
+            assert_eq!(clips, before, "duration {bad_duration}");
+        }
+        // A negative finite time clamps to the timeline start.
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        let inserted = overwrite_clip_at(&mut empty, labelled_clip(0, 0.0, 1.0, "new"), -2.0);
+        approx(inserted, 1.0);
+        assert_eq!(empty[0].start_sec, 0.0);
+    }
+
+    #[test]
+    fn insert_and_overwrite_leave_linked_partners_on_other_tracks_untouched() {
+        // Documented limitation (see the T1692 section docs): like the
+        // existing structural ops, these edits are track-local, so a
+        // `group_id` partner on another track neither shifts (ripple
+        // insert) nor is replaced (overwrite).
+        let mut clips = vec![
+            grouped_on(0, 0.0, 4.0, "av-1"),
+            grouped_on(1, 0.0, 4.0, "av-1"),
+            labelled_clip(0, 6.0, 2.0, "follow"),
+        ];
+        let partner = clips[1].clone();
+        let mut source = grouped_on(0, 0.0, 2.0, "av-1");
+        source.label = "new".to_owned();
+        assert!(insert_clip_at(&mut clips, source, 2.0, true));
+        assert_eq!(clips.len(), 5);
+        // Track 0 rippled (straddler split at 2, follower 6 -> 8)...
+        approx(find_labelled(&clips, "follow").start_sec, 8.0);
+        let inserted = find_labelled(&clips, "new");
+        approx(inserted.start_sec, 2.0);
+        assert_eq!(inserted.group_id.as_deref(), Some("av-1"));
+        // ...while the track-1 partner is verbatim at its old start.
+        assert_eq!(clips[3], partner);
+
+        let mut clips = vec![grouped_on(0, 0.0, 4.0, "av-1"), grouped_on(1, 0.0, 4.0, "av-1")];
+        let partner = clips[1].clone();
+        let mut source = grouped_on(0, 0.0, 2.0, "av-1");
+        source.label = "new".to_owned();
+        approx(overwrite_clip_at(&mut clips, source, 0.0), 2.0);
+        assert_eq!(clips.len(), 3);
+        approx(find_labelled(&clips, "new").start_sec, 0.0);
+        // The overwritten clip's right remnant keeps the group id...
+        let right = &clips[1];
+        approx(right.start_sec, 2.0);
+        assert_eq!(right.group_id.as_deref(), Some("av-1"));
+        assert_eq!(right.track, 0);
+        // ...and the partner on track 1 is untouched.
+        assert_eq!(clips[2], partner);
+    }
 }

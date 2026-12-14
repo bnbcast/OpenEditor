@@ -11,9 +11,12 @@
 //! - **Reverse shuttle is silent.** The ring is a forward stream; a
 //!   negative rate latches the gate off and [`AudioPreviewHandle::status_text`]
 //!   reports `Audio: reverse shuttle silent` instead of playing garbage.
-//! - **Default output device only.** No device selection/enumeration in
-//!   P0 (design section 8 defers that); the default device is re-probed
-//!   on each stream build and on the next play after a device loss.
+//! - **Default output device only (stream routing).** Enumeration and
+//!   name-resolution helpers ([`enumerate_output_devices`] /
+//!   [`resolve_output_device_name`]) exist (MIGRATION 3.9.5, T1711), but
+//!   the stream builder still probes the default device on each build
+//!   and on the next play after a device loss; routing a stream to a
+//!   selected device and persisting that selection are follow-ups.
 //! - **Audio failure never affects video.** Every failure is a typed
 //!   [`AudioPreviewError`] return or a [`PreviewAudioEvent`]; the worst
 //!   case is labelled silence (the pre-existing behaviour).
@@ -902,6 +905,136 @@ pub fn pump_status_text_for(
     error: Option<&str>,
 ) -> String {
     status_text_for(position_sec, duration_sec, playing, reverse, error)
+}
+
+// ---------------------------------------------------------------------------
+// Audio output device enumeration + selection (MIGRATION 3.9.5 PARTIAL,
+// T1711): lib-side enumeration/resolution only. Routing the preview
+// stream to a selected device and persisting the selection (a settings
+// field holding `Option<String>`; `None`/blank = system default) are
+// follow-ups owned by the caller.
+// ---------------------------------------------------------------------------
+
+/// Trimmed, non-empty device name from a cpal enumeration; `None` for
+/// blank names. Mirrors `voiceover::trimmed_nonempty` (private there,
+/// read-only reference).
+fn trimmed_nonempty(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// One enumerated audio output device. `name` is the trimmed device
+/// name as reported by cpal (devices from
+/// [`enumerate_output_devices`] always have a trimmed, non-empty
+/// name); `is_default` marks the system-default output, if the
+/// platform could name it (enumeration marks at most one entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    /// Trimmed output device name (e.g. `"Speakers"`).
+    pub name: String,
+    /// Whether this is the system-default output device.
+    pub is_default: bool,
+}
+
+/// Enumerate audio output devices via the default cpal host, marking
+/// the entry whose trimmed name equals the default output device's
+/// trimmed name.
+///
+/// Never panics: an unavailable host (`cpal::available_hosts()` empty)
+/// or a failed `output_devices()` call yields an empty vec, a device
+/// whose `name()` fails or is blank-after-trimming is skipped, and a
+/// default device whose `name()` fails simply leaves every entry
+/// unmarked (`is_default == false`, since the comparison is against
+/// no name). Only the first name-matching entry is marked, so the
+/// result contains at most one default even if the platform reports
+/// duplicate names.
+pub fn enumerate_output_devices() -> Vec<AudioDeviceInfo> {
+    if cpal::available_hosts().is_empty() {
+        return Vec::new();
+    }
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|device| device.name().ok())
+        .and_then(|name| trimmed_nonempty(&name));
+    let iter = match host.output_devices() {
+        Ok(iter) => iter,
+        Err(_) => return Vec::new(),
+    };
+    let mut devices = Vec::new();
+    let mut default_claimed = false;
+    for device in iter {
+        if let Ok(name) = device.name() {
+            if let Some(trimmed) = trimmed_nonempty(&name) {
+                let is_default =
+                    !default_claimed && default_name.as_deref() == Some(trimmed.as_str());
+                if is_default {
+                    default_claimed = true;
+                }
+                devices.push(AudioDeviceInfo {
+                    name: trimmed,
+                    is_default,
+                });
+            }
+        }
+    }
+    devices
+}
+
+/// Resolve which output device name a caller should open.
+///
+/// - `None`, or `Some` blank/whitespace-only: the device marked
+///   `is_default` (first such entry with a usable name), else the
+///   first entry with a usable name — i.e. the system default when
+///   known. Surrounding whitespace on device names is never
+///   significant (names are compared and returned trimmed).
+/// - `Some(name)`: an exact, case-sensitive match of the trimmed
+///   request against a trimmed device name; the canonical (trimmed)
+///   device name is returned. No match yields `None` — the caller
+///   then explicitly falls back to the system-default device, so a
+///   vanished remembered device never silently routes to a wrong
+///   named device here.
+///
+/// `None` overall when `devices` has no usable (non-blank) name.
+pub fn resolve_output_device_name(
+    requested: Option<&str>,
+    devices: &[AudioDeviceInfo],
+) -> Option<String> {
+    if let Some(wanted) = requested.and_then(|name| trimmed_nonempty(name)) {
+        return devices.iter().find_map(|device| {
+            let trimmed = trimmed_nonempty(&device.name)?;
+            if trimmed == wanted {
+                Some(trimmed)
+            } else {
+                None
+            }
+        });
+    }
+    devices
+        .iter()
+        .filter(|device| device.is_default)
+        .find_map(|device| trimmed_nonempty(&device.name))
+        .or_else(|| {
+            devices
+                .iter()
+                .find_map(|device| trimmed_nonempty(&device.name))
+        })
+}
+
+/// One-line summary of the effective default output device, using
+/// exactly two shapes: `"System default: {name}"` (with `name` from
+/// [`resolve_output_device_name`] for `None` — the marked default
+/// when present, else the first usable device) or, when no usable
+/// device exists, `"No output devices"`.
+pub fn output_device_summary(devices: &[AudioDeviceInfo]) -> String {
+    match resolve_output_device_name(None, devices) {
+        Some(name) => format!("System default: {name}"),
+        None => "No output devices".to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2605,6 +2738,13 @@ mod tests {
         }
     }
 
+    fn output_device(name: &str, is_default: bool) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            name: name.to_string(),
+            is_default,
+        }
+    }
+
     fn collect_until<F>(
         handle: &mut AudioPreviewHandle,
         timeout_ms: u64,
@@ -2800,6 +2940,146 @@ mod tests {
             pump_status_text_for(1.24, 3.44, false, false, None),
             status_text_for(1.24, 3.44, false, false, None)
         );
+    }
+
+    // --- Audio output device selection (MIGRATION 3.9.5, T1711) -------------
+
+    #[test]
+    fn resolve_output_device_name_table() {
+        let empty: Vec<AudioDeviceInfo> = Vec::new();
+        assert_eq!(resolve_output_device_name(None, &empty), None);
+        assert_eq!(resolve_output_device_name(Some(""), &empty), None);
+        assert_eq!(resolve_output_device_name(Some("   "), &empty), None);
+        assert_eq!(resolve_output_device_name(Some("Speakers"), &empty), None);
+
+        let with_default = vec![
+            output_device("Headphones", false),
+            output_device("Speakers", true),
+            output_device("USB Mic", false),
+        ];
+        // None/blank -> the marked default.
+        for requested in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                resolve_output_device_name(requested, &with_default),
+                Some("Speakers".to_string()),
+                "{requested:?}"
+            );
+        }
+        // Exact (case-sensitive) matches; the request is trimmed first.
+        assert_eq!(
+            resolve_output_device_name(Some("Headphones"), &with_default),
+            Some("Headphones".to_string())
+        );
+        assert_eq!(
+            resolve_output_device_name(Some("  USB Mic  "), &with_default),
+            Some("USB Mic".to_string())
+        );
+        // Unknown / differently-cased names -> None (the caller falls
+        // back to the system-default device explicitly; resolve itself
+        // never substitutes a different named device).
+        assert_eq!(resolve_output_device_name(Some("Missing"), &with_default), None);
+        assert_eq!(resolve_output_device_name(Some("speakers"), &with_default), None);
+
+        // No marked default -> first usable device.
+        let no_default = vec![
+            output_device("Headphones", false),
+            output_device("Speakers", false),
+        ];
+        assert_eq!(
+            resolve_output_device_name(None, &no_default),
+            Some("Headphones".to_string())
+        );
+        assert_eq!(
+            resolve_output_device_name(Some("  "), &no_default),
+            Some("Headphones".to_string())
+        );
+        assert_eq!(
+            resolve_output_device_name(Some("Speakers"), &no_default),
+            Some("Speakers".to_string())
+        );
+
+        // Multiple marked defaults (fake list) -> the first marked one.
+        let multi_default = vec![
+            output_device("A", false),
+            output_device("B", true),
+            output_device("C", true),
+        ];
+        assert_eq!(
+            resolve_output_device_name(None, &multi_default),
+            Some("B".to_string())
+        );
+
+        // Enumeration output is already trimmed; padded/blank fake
+        // names are canonicalised/skipped by the pure helper.
+        let padded = vec![output_device("  ", true), output_device("  Speakers  ", false)];
+        assert_eq!(
+            resolve_output_device_name(None, &padded),
+            Some("Speakers".to_string())
+        );
+        assert_eq!(
+            resolve_output_device_name(Some("Speakers"), &padded),
+            Some("Speakers".to_string())
+        );
+        assert_eq!(
+            resolve_output_device_name(Some("  Speakers  "), &padded),
+            Some("Speakers".to_string())
+        );
+    }
+
+    #[test]
+    fn output_device_summary_table() {
+        assert_eq!(output_device_summary(&[]), "No output devices");
+        assert_eq!(
+            output_device_summary(&[output_device("  ", false)]),
+            "No output devices",
+            "no usable name is no device"
+        );
+        assert_eq!(
+            output_device_summary(&[
+                output_device("Speakers", true),
+                output_device("Headphones", false),
+            ]),
+            "System default: Speakers"
+        );
+        assert_eq!(
+            output_device_summary(&[
+                output_device("Headphones", false),
+                output_device("Speakers", true),
+            ]),
+            "System default: Speakers",
+            "marked default wins wherever it sits"
+        );
+        // No marked default: the resolve fallback (first usable device)
+        // is what the summary reports.
+        assert_eq!(
+            output_device_summary(&[
+                output_device("Headphones", false),
+                output_device("Speakers", false),
+            ]),
+            "System default: Headphones"
+        );
+    }
+
+    #[test]
+    fn enumerate_output_devices_shape_only() {
+        // Host-dependent shape test: CI runners may have no audio host
+        // or devices, in which case an empty vec is the correct shape.
+        // No device population is asserted -- only invariants every
+        // host must satisfy (and that enumeration never panics).
+        let devices = enumerate_output_devices();
+        assert!(
+            devices.iter().filter(|device| device.is_default).count() <= 1,
+            "at most one default: {devices:?}"
+        );
+        for device in &devices {
+            assert!(!device.name.is_empty(), "name non-empty: {device:?}");
+            assert_eq!(device.name, device.name.trim(), "name trimmed: {device:?}");
+        }
+        if devices.is_empty() {
+            assert_eq!(output_device_summary(&devices), "No output devices");
+        } else {
+            assert!(output_device_summary(&devices).starts_with("System default: "));
+        }
     }
 
     #[test]

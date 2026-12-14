@@ -152,6 +152,15 @@ struct ExportSource {
     /// True when `source_bound_sec` is the derived fallback (not a
     /// physical/trim bound) — only affects gate message wording.
     source_bound_is_derived: bool,
+    /// Effects snapshot for the legacy frame-provider export
+    /// (T1719 / triage 3.6.1): `start_export` fills this with
+    /// `vec![self.effect_state.clone()]` right after `export_source`
+    /// (whose literals leave it empty), so the provider closure
+    /// grabs effected frames when the snapshot yields a visible
+    /// filter chain. The downstream pipe encode applies no effects
+    /// (`confirm_and_start_export` -> `run_export_png_frames` passes
+    /// `&[]`), so per-frame application here is exactly once.
+    effects: Vec<crate::effects::EffectState>,
 }
 
 /// Selected-clip snapshot for one transcription job (T1293 §7.2,
@@ -397,6 +406,12 @@ fn run_transcribe_job(
                 .with_model(PathBuf::from(m)),
             None => crate::whisper_sidecar::WhisperSidecarBackend::new(),
         };
+        // T1732 P0: plain trait `transcribe()` (backend `word_timings`
+        // defaults to `false` above). Switching to the concrete
+        // `transcribe_with_words` and mapping `SegmentWithWords` words
+        // onto `model::SubtitleWord`s is the documented follow-up (see
+        // `poll_transcribe` / transcript.rs module docs); measured
+        // words are not fabricated here.
         let mut segments = backend.transcribe(&req)?;
         // Clamp to the used source span, then shift source -> timeline
         // (landed T1390 signatures: offset args are
@@ -562,6 +577,16 @@ pub(crate) fn export_tail_retry_step(
     };
     let stepped = (t - quantum_sec).max(in_point);
     (stepped < t).then_some(stepped)
+}
+
+/// Whether the legacy export provider must grab through the
+/// effects-aware variant (T1719 / triage 3.6.1): exactly when
+/// `effects` yields a visible `ffmpeg_filter_chain`. Empty,
+/// all-disabled, or all-neutral snapshots use the plain
+/// `grab_frame_rgba_with`, whose argv is identical to the effected
+/// variant's in that case. Pure; no I/O.
+pub(crate) fn export_grab_uses_effects(effects: &[crate::effects::EffectState]) -> bool {
+    crate::effects::ffmpeg_filter_chain(effects).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +807,30 @@ fn close_guard(dirty: bool) -> CloseGuard {
     }
 }
 
+/// Pure project-lock save gate (T1720, design §6 step 2a): a save onto
+/// the currently locked path is blocked exactly when we hold a guard
+/// whose heartbeat has lost the lock. No guard (never acquired / held
+/// elsewhere) is decided by the synchronous probe-acquire in
+/// `save_project_inner`, not here.
+pub(crate) fn save_blocked_by_lock(guard_present: bool, lost: bool) -> bool {
+    guard_present && lost
+}
+
+/// Holder description for status/banner text (T1720, design §5.2):
+/// `pid … on … since …` for a real holder; the synthetic `pid == 0`
+/// holder (young unreadable lock file) has no identity to show.
+fn describe_lock_holder(info: &project_io::ProjectLockInfo) -> String {
+    if info.pid == 0 {
+        return "another editor".to_string();
+    }
+    let host = if info.hostname.is_empty() {
+        "unknown host"
+    } else {
+        info.hostname.as_str()
+    };
+    format!("pid {} on {host} since {}", info.pid, info.started_at_unix)
+}
+
 /// The user's answer in the unsaved-changes dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseChoice {
@@ -877,7 +926,7 @@ fn default_transform() -> model::Transform {
 /// `NewProject` choice: schema `1.2.0`, one empty track per
 /// [`welcome::DefaultProjectState`] track (video + audio), 48 kHz stereo.
 fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectFile {
-    let spec = state.spec;
+    let spec = state.spec.clone();
     let now = now_ms();
     let tracks = state
         .tracks
@@ -1292,6 +1341,10 @@ pub struct NativeEditorApp {
     /// Shared-handle mirror the undo commands mutate; synced with
     /// `timeline_clips` around drag/undo/redo/add operations.
     undo_clips: undo::SharedClips<timeline::TimelineClip>,
+    /// Whether the toggled history window is showing (View menu,
+    /// T1727); its rows are derived per frame from `undo_stack`
+    /// (`history_window`), so no extra panel state is held.
+    history_open: bool,
     waveform_peaks: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
     waveform_for: Option<PathBuf>,
@@ -1356,6 +1409,17 @@ pub struct NativeEditorApp {
     /// cleared by a successful save or a fresh project load. Drives the
     /// `*` window-title suffix and the close guard ([`close_guard`]).
     dirty: bool,
+    /// Owned project lock (T1720, design §5.2): `Some` while this
+    /// instance holds `<project>.lock` for the loaded project; its
+    /// heartbeat thread keeps the lock fresh and drops/releases it on
+    /// project replace (rebuild, see `rebuild_from_project`) or app
+    /// exit. `None` for pathless projects, held-elsewhere opens, and
+    /// unsupported (unwritable) lock locations.
+    project_lock: Option<crate::project_io::ProjectLockGuard>,
+    /// Holder description when the loaded project is held by another
+    /// instance (T1720, design §5.2 read-only state): set on a
+    /// `HeldBy` open/probe, cleared when a lock is (re)acquired.
+    project_lock_readonly: Option<String>,
     /// Background autosave worker (T1250 §2B/§3): present only while a
     /// project with a non-empty path and a typed model is loaded. The
     /// worker owns its private `AutosaveState`; no mirror is kept here.
@@ -1480,6 +1544,11 @@ pub struct NativeEditorApp {
     /// the loaded project, so `rebuild_from_project` keeps it.
     templates_state: crate::templates::TemplatesState,
     templates_open: bool,
+    /// Template preview modal state (T1727, hosted by
+    /// `templates_window`): closed by default, armed via
+    /// `TemplatePreviewState::open_for` from the preview toolbar,
+    /// and closed on every `rebuild_from_project`.
+    template_preview: crate::templates::TemplatePreviewState,
     /// Shape clips painted over the preview (T723), derived from the
     /// typed project's `shape_clips` in `rebuild_from_project`.
     shape_overlay_clips: Vec<crate::shapes::ShapeOverlayClip>,
@@ -1551,6 +1620,7 @@ impl NativeEditorApp {
             text_clips: Vec::new(),
             undo_stack: undo::CommandStack::new(),
             undo_clips: Rc::new(RefCell::new(Vec::new())),
+            history_open: false,
             waveform_peaks: Vec::new(),
             waveform_rx: None,
             waveform_for: None,
@@ -1568,6 +1638,8 @@ impl NativeEditorApp {
             mcp_state: None,
             last_theme_applied: None,
             dirty: false,
+            project_lock: None,
+            project_lock_readonly: None,
             autosave_worker: None,
             autosave_snapshot: None,
             autosave_path: None,
@@ -1628,6 +1700,7 @@ impl NativeEditorApp {
             render_cache_open: false,
             templates_state: crate::templates::TemplatesState::default(),
             templates_open: false,
+            template_preview: crate::templates::TemplatePreviewState::default(),
             shape_overlay_clips: Vec::new(),
             shapes_open: false,
             shape_selected: None,
@@ -2153,6 +2226,9 @@ impl NativeEditorApp {
                     }
                     if ui.button(self.i18n.t("Templates", &[])).clicked() {
                         self.templates_open = true;
+                    }
+                    if ui.button(self.i18n.t("History", &[])).clicked() {
+                        self.history_open = true;
                     }
                     if ui.button(self.i18n.t("Shapes", &[])).clicked() {
                         self.shapes_open = true;
@@ -2738,6 +2814,43 @@ impl NativeEditorApp {
         }
     }
 
+    /// History panel (T1727, MIGRATION 3.4.15 partial): toggled
+    /// window (View menu) hosting
+    /// `crate::timeline_ops::render_history_panel` over the undo
+    /// stack's combined entries
+    /// (`CommandStack::history_entries`, T1657). Clicking a row
+    /// requests a jump, applied after the render via
+    /// `jump_to_history_index` — commands self-apply through their
+    /// shared clips handle (no clips argument), so the app then
+    /// copies the shared mirror back into `timeline_clips` exactly
+    /// as `do_undo`/`do_redo` do, and marks dirty only when the
+    /// jump actually landed.
+    fn history_window(&mut self, ctx: &egui::Context) {
+        if !self.history_open {
+            return;
+        }
+        let entries = self.undo_stack.history_entries();
+        let mut open = self.history_open;
+        let mut jump_request: Option<usize> = None;
+        egui::Window::new(self.i18n.t("History", &[]))
+            .id(egui::Id::new("openeditor.history"))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                crate::timeline_ops::render_history_panel(ui, &entries, &mut jump_request);
+            });
+        self.history_open = open;
+        if let Some(index) = jump_request {
+            if self.undo_stack.jump_to_history_index(index) {
+                self.timeline_clips = self.undo_clips.borrow().clone();
+                // T1261 T4b: same text re-sync as `do_undo`/`do_redo`.
+                for idx in 0..self.timeline_clips.len() {
+                    self.sync_and_apply_text_clip_at(idx);
+                }
+                self.mark_dirty();
+            }
+        }
+    }
+
     /// Captions panel (T757): toggled window hosting
     /// `render_captions_panel`, seeded from the project's subtitles
     /// in `rebuild_from_project`. A clicked cue seeks the transport.
@@ -2787,8 +2900,10 @@ impl NativeEditorApp {
     }
 
     /// Transcript panel (T757): toggled window hosting
-    /// `render_transcript_panel`, seeded from the project's
-    /// subtitles. A clicked word/cue header seeks the transport.
+    /// `render_transcript_panel_with_playhead` (T1732 playhead sync:
+    /// the active cue/word at the transport playhead is highlighted),
+    /// seeded from the project's subtitles. A clicked word/cue header
+    /// seeks the transport.
     /// The panel's Transcribe button latches
     /// `transcript_panel.transcribe_pending`; the worker is started
     /// here after the render (the render closure borrows
@@ -2799,15 +2914,20 @@ impl NativeEditorApp {
         if !self.transcript_open {
             return;
         }
+        // T1732: playhead-sync highlight. Captured by value before the
+        // render closure borrows the panel (same `self.transport.playhead_sec`
+        // field pattern as `captions_window`/`markers_window` above).
+        let playhead_sec = self.transport.playhead_sec;
         let mut open = self.transcript_open;
         let mut seek_target: Option<f64> = None;
         egui::Window::new(self.i18n.t("Transcript", &[]))
             .id(egui::Id::new("openeditor.transcript"))
             .open(&mut open)
             .show(ctx, |ui| {
-                seek_target = crate::transcript::render_transcript_panel(
+                seek_target = crate::transcript::render_transcript_panel_with_playhead(
                     ui,
                     &mut self.transcript_panel,
+                    Some(playhead_sec),
                 );
             });
         self.transcript_open = open;
@@ -3405,20 +3525,62 @@ impl NativeEditorApp {
     /// `show_templates_gallery` over `templates_state`. Choosing a
     /// template applies it append-only to the typed project via
     /// [`Self::apply_template_by_id`].
+    ///
+    /// Template preview (T1727): `TemplatesState` carries no
+    /// selected-template id (only the category pill;
+    /// `TemplatesGalleryState` adds only a search query) and a
+    /// gallery card click already means `UseTemplate(id)`, so the
+    /// preview trigger is a toolbar row under the gallery — one
+    /// "Preview {name}" button per template in the active pill,
+    /// arming `template_preview` for that spec. While armed, the
+    /// preview modal renders via `show_template_preview`; its
+    /// Use-template click returns the customized spec, applied
+    /// through the shared [`Self::apply_template_spec`] path.
     fn templates_window(&mut self, ctx: &egui::Context) {
         if !self.templates_open {
             return;
         }
         let mut open = self.templates_open;
         let mut action = crate::templates::TemplatesAction::None;
+        let mut previewed: Option<crate::templates::TemplateSpec> = None;
         egui::Window::new(self.i18n.t("Templates", &[]))
             .id(egui::Id::new("openeditor.templates"))
             .open(&mut open)
             .show(ctx, |ui| {
                 action = crate::templates::show_templates_gallery(ui, &mut self.templates_state);
+                ui.separator();
+                let filter = self.templates_state.filter;
+                let mut preview_request: Option<&'static crate::templates::TemplateSpec> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Preview:");
+                    for spec in crate::templates::filtered_templates(filter) {
+                        if ui.button(format!("Preview {}", spec.name)).clicked() {
+                            preview_request = Some(spec);
+                        }
+                    }
+                });
+                if let Some(spec) = preview_request {
+                    self.template_preview.open_for(spec);
+                }
+                if self.template_preview.is_open() {
+                    if let Some(spec) = self
+                        .template_preview
+                        .template_id
+                        .as_deref()
+                        .and_then(crate::templates::template_by_id)
+                    {
+                        previewed = crate::templates::show_template_preview(
+                            ui,
+                            spec,
+                            &mut self.template_preview,
+                        );
+                    }
+                }
             });
         self.templates_open = open;
-        if let crate::templates::TemplatesAction::UseTemplate(id) = action {
+        if let Some(customized) = previewed {
+            self.apply_template_spec(&customized);
+        } else if let crate::templates::TemplatesAction::UseTemplate(id) = action {
             self.apply_template_by_id(id);
         }
     }
@@ -3532,6 +3694,27 @@ impl NativeEditorApp {
     /// loaded, or for an unknown/rejected template, only the status
     /// line changes; nothing is mutated.
     fn apply_template_by_id(&mut self, id: &str) {
+        match crate::templates::template_by_id(id) {
+            Some(spec) => self.apply_template_spec(spec),
+            None => {
+                // Preserve the pre-factor failure path exactly: the
+                // guarded mirror flush still runs when a typed
+                // project is loaded, then only the status changes.
+                if self.project_file.is_some() {
+                    self.sync_typed_from_mirror();
+                }
+                self.status_line = format!("Template apply failed: unknown template id: {id}");
+            }
+        }
+    }
+
+    /// Apply an already-resolved template `spec` to the typed
+    /// project (T1727 shared factor): the gallery-by-id path above
+    /// and the preview-customized path in `templates_window` both
+    /// funnel here, so flush / apply / rebuild / re-dirty / status
+    /// sequencing lives in exactly one place. With no typed project,
+    /// or for a rejected spec, only the status line changes.
+    fn apply_template_spec(&mut self, spec: &crate::templates::TemplateSpec) {
         // T1396 residual 1: flush unsynced mirror edits into the typed
         // model before applying, so the `rebuild_from_project` below
         // cannot discard a drag that only lives in the mirror. Guarded
@@ -3541,19 +3724,12 @@ impl NativeEditorApp {
             self.sync_typed_from_mirror();
         }
         let applied = match self.project_file.as_mut() {
-            Some(f) => match crate::templates::template_by_id(id) {
-                Some(template) => {
-                    crate::templates::apply_template_to_project(template, &mut f.project)
-                }
-                None => Err(format!("unknown template id: {id}")),
-            },
+            Some(f) => crate::templates::apply_template_to_project(spec, &mut f.project),
             None => Err("no project loaded — open or create a project first".to_string()),
         };
         match applied {
             Ok(added) => {
-                let name = crate::templates::template_by_id(id)
-                    .map(|template| template.name)
-                    .unwrap_or(id);
+                let name = spec.name;
                 self.rebuild_from_project();
                 self.mark_dirty();
                 self.status_line = format!("Applied template \"{name}\" ({added} clips added)");
@@ -3759,6 +3935,7 @@ impl NativeEditorApp {
                 speed,
                 source_bound_sec,
                 source_bound_is_derived,
+                effects: Vec::new(),
             });
         }
         let source = self.preview.source()?;
@@ -3775,6 +3952,7 @@ impl NativeEditorApp {
             speed: 1.0,
             source_bound_sec,
             source_bound_is_derived: false,
+            effects: Vec::new(),
         })
     }
 
@@ -3912,7 +4090,9 @@ impl NativeEditorApp {
     /// backend here), reproduces `attempt_transcription`'s failure
     /// semantics, and surfaces a silently-dead worker as an error.
     /// Called from `update()` beside `poll_waveform`, so results
-    /// land even while the transcript window is closed.
+    /// land even while the transcript window is closed. On success it
+    /// also performs the T1732 auto-captions write-back: the generated
+    /// cues REPLACE `captions_panel.cues` (see the `Ok` arm).
     fn poll_transcribe(&mut self, ctx: &egui::Context) {
         if !self.transcript_panel.transcribe_pending {
             return;
@@ -3925,6 +4105,55 @@ impl NativeEditorApp {
             Ok(Ok(segments)) => {
                 self.transcript_panel.apply_transcription(&segments);
                 self.transcript_panel.transcribe_pending = false;
+                // T1732 auto-captions write-back (AUDIT-TRANSCRIPT-38
+                // §3.8.5): populate the captions panel from the SAME
+                // segments, via the existing `segments_to_cues`
+                // conversion (sanitize/sort; words synthetic — see the
+                // measured-words follow-up below). REPLACE semantics:
+                // `captions_panel.cues` becomes exactly the generated
+                // cues, mirroring web auto-caption generate (not an
+                // append/merge into existing captions). Setting
+                // `changed = true` hands the cues to the existing
+                // captions write-back (`captions_window`'s
+                // `take_changed` -> `apply_captions_to_model` ->
+                // `mark_dirty`), which applies them to the model on the
+                // same frame when the captions window is open (next
+                // open when it is closed — `changed` is panel state,
+                // and `poll_transcribe` runs even with windows closed).
+                // The captions selection is cleared (it indexed the old
+                // cue list and would be stale). Empty/invalid-only
+                // segments generate no cues, so captions, the selection,
+                // and `status_line` are all left untouched and the
+                // transcript panel's existing message path (which
+                // `apply_transcription` leaves alone when nothing was
+                // added) is preserved verbatim.
+                //
+                // Measured word timings are deliberately NOT written
+                // (documented follow-up, T1732 scope P0): the worker
+                // keeps the plain trait `transcribe()` (backend
+                // `word_timings` defaults to `false`), `transcript.rs`
+                // has no `SegmentWithWords -> model::SubtitleWord`
+                // mapping, and `CaptionCueView` carries no words, so
+                // writing `subtitle.words` by index is deferred until
+                // the worker switches to `transcribe_with_words`.
+                let generated = crate::transcript::segments_to_cues(&segments);
+                if !generated.is_empty() {
+                    let generated_count = generated.len();
+                    self.captions_panel.cues = generated
+                        .iter()
+                        .map(|cue| {
+                            crate::captions::CaptionCueView::new(
+                                cue.start_sec,
+                                cue.end_sec,
+                                cue.text.clone(),
+                                cue.speaker.clone(),
+                            )
+                        })
+                        .collect();
+                    self.captions_panel.selected = None;
+                    self.captions_panel.changed = true;
+                    self.status_line = format!("Generated {generated_count} captions");
+                }
             }
             Ok(Err(error)) => {
                 self.transcript_panel.transcribe_error = Some(error.to_string());
@@ -3958,7 +4187,13 @@ impl NativeEditorApp {
     /// Legacy frame provider (no-typed-project fallback only):
     /// per-frame *synchronous* grabs via the public
     /// [`crate::preview::grab_frame_rgba_with`] (one ffmpeg spawn +
-    /// seek per frame, scaled to the dialog's width/height). That is
+    /// seek per frame, scaled to the dialog's width/height), or
+    /// [`crate::preview::grab_frame_rgba_with_effects`] when the
+    /// `effect_state` snapshot captured into [`ExportSource`]
+    /// yields a visible filter chain ([`export_grab_uses_effects`],
+    /// T1719 / triage 3.6.1; same internal grab timeout, no crop,
+    /// and the downstream pipe encode applies no effects, so the
+    /// chain is applied exactly once per frame). That is
     /// slow, but it is the simplest correct source: every frame index
     /// seeks independently, so correctness does not depend on call
     /// order. The streaming alternative, `playback::FramePump`, was
@@ -4065,7 +4300,14 @@ impl NativeEditorApp {
             }
         }
         self.media_pool.poll_probe_results();
-        let source = self.export_source();
+        let mut source = self.export_source();
+        // T1719 / triage 3.6.1: snapshot the shared effects state
+        // into the source captured by the provider closure below, so
+        // a later panel edit cannot mutate a running export and the
+        // provider can grab effected frames (see the doc above).
+        if let Some(src) = source.as_mut() {
+            src.effects = vec![self.effect_state.clone()];
+        }
         let width = self.export_dialog.settings.width;
         let height = self.export_dialog.settings.height;
         let fps = {
@@ -4180,10 +4422,20 @@ impl NativeEditorApp {
                 source.speed,
             );
             let mut retries = 0usize;
+            // T1719: effected grab only when the captured snapshot
+            // yields a visible chain; both variants share the same
+            // internal grab timeout and no-crop argv otherwise.
+            let use_effects = export_grab_uses_effects(&source.effects);
             loop {
-                match crate::preview::grab_frame_rgba_with(
-                    &ffmpeg, &source.path, t, width, height,
-                ) {
+                match if use_effects {
+                    crate::preview::grab_frame_rgba_with_effects(
+                        &ffmpeg, &source.path, t, width, height, &source.effects,
+                    )
+                } else {
+                    crate::preview::grab_frame_rgba_with(
+                        &ffmpeg, &source.path, t, width, height,
+                    )
+                } {
                     Ok(frame) => return Ok(frame),
                     Err(error) => {
                         let at_tail = source.source_bound_sec.is_some_and(|bound| {
@@ -4774,7 +5026,7 @@ impl NativeEditorApp {
             self.welcome_recovery_checked_for = None;
             return;
         };
-        let spec = state.spec;
+        let spec = state.spec.clone();
         let mut file = minimal_project_file(&state);
         if let Some(template_id) = state.template_id.as_deref() {
             if let Some(template) = crate::templates::template_by_id(template_id) {
@@ -4810,9 +5062,53 @@ impl NativeEditorApp {
                     .clone()
                     .unwrap_or_else(|| "Untitled".to_string());
                 self.project = Some(model);
+                // T1720 project lock (design §5.3 order: load ->
+                // acquire -> rebuild/display). Acquire BEFORE rebuild
+                // into a local: rebuild drops the OLD guard when the
+                // project path changes, and the local is only stored
+                // afterwards, so it cannot drop the just-acquired
+                // guard. A failed load never reaches here, so the
+                // previous project's lock stays held (§5.3 step 1).
+                // Re-opening the path we already hold keeps the
+                // existing guard (a fresh acquire would see our own
+                // lock as HeldBy).
+                let target_lock_path = project_io::lock_path_for(&path);
+                let already_held = self.project_lock.as_ref().is_some_and(|guard| {
+                    guard.lock_path() == target_lock_path.as_path() && !guard.lost()
+                });
+                let mut pending_guard: Option<crate::project_io::ProjectLockGuard> = None;
+                let mut readonly_holder: Option<String> = None;
+                let mut lock_note = String::new();
+                if !already_held {
+                    match crate::project_io::ProjectLockGuard::acquire(
+                        &path,
+                        env!("CARGO_PKG_VERSION"),
+                    ) {
+                        Ok(guard) => pending_guard = Some(guard),
+                        Err(crate::project_io::LockAcquireError::HeldBy(info)) => {
+                            // Design §5.2: load still succeeds and the
+                            // editor opens read-only-for-writing
+                            // behind the banner (never refuse here).
+                            let holder = describe_lock_holder(&info);
+                            lock_note = format!(" — read-only (open elsewhere: {holder})");
+                            readonly_holder = Some(holder);
+                        }
+                        Err(crate::project_io::LockAcquireError::Io(reason)) => {
+                            // Design §5.4: unsupported is editable.
+                            lock_note =
+                                format!(" — could not lock ({reason}) — editing without a lock");
+                        }
+                    }
+                }
                 self.rebuild_from_project();
+                if !already_held {
+                    // Assignment releases the old guard (design §7:
+                    // after the new acquire outcome is known).
+                    self.project_lock = pending_guard;
+                    self.project_lock_readonly = readonly_holder;
+                }
                 self.screen = welcome::AppScreen::Editor;
-                self.status_line = format!("Opened {name} ({})", path.display());
+                self.status_line = format!("Opened {name} ({}){lock_note}", path.display());
                 true
             }
             Err(e) => {
@@ -4839,6 +5135,31 @@ impl NativeEditorApp {
         // project is clean again (callers re-dirty when appropriate,
         // e.g. a brand-new never-saved project).
         self.dirty = false;
+        // T1720 project lock (design §5.3/§7): drop the held lock when
+        // the rebuilt project is pathless or lives at a different path
+        // (open-other / new-project replace the lock's project), but
+        // keep it when the path is unchanged (template-apply rebuild,
+        // same-path reload) so its heartbeat never lapses.
+        let rebuilt_path = self.project.as_ref().and_then(|model| {
+            if model.path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(model.path.clone())
+            }
+        });
+        let lock_mismatched = self.project_lock.as_ref().is_some_and(|guard| {
+            match &rebuilt_path {
+                Some(path) => {
+                    let expected = crate::project_io::lock_path_for(path);
+                    guard.lock_path() != expected.as_path()
+                }
+                None => true,
+            }
+        });
+        if lock_mismatched {
+            self.project_lock = None;
+            self.project_lock_readonly = None;
+        }
         self.preview.clear_source();
         self.waveform_peaks.clear();
         self.waveform_rx = None;
@@ -4890,6 +5211,10 @@ impl NativeEditorApp {
         self.color_wb = crate::color::ColorPanelState::default();
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
+        // T1727: a project rebuild closes any template preview (its
+        // edits belong to the pre-rebuild project); the held
+        // `template_id` is kept until the next `open_for`.
+        self.template_preview.close();
         self.transport = transport::TransportState::default();
         self.timeline_view = transport::TimelineViewState::default();
         self.timeline = timeline::TimelineState::default();
@@ -5275,6 +5600,9 @@ impl NativeEditorApp {
             .as_ref()
             .map(|f| format!("{}.oreel", f.project.name))
             .unwrap_or_else(|| project_io::DEFAULT_PROJECT_FILE_NAME.to_string());
+        // Kept for the T1720 lock gate below (`existing` is moved by
+        // the target resolution that follows).
+        let existing_for_lock = existing.clone();
         let target = if force_dialog {
             // Save As (T750): the known path is deliberately not reused.
             project_io::save_project_dialog(&default_name)
@@ -5288,6 +5616,48 @@ impl NativeEditorApp {
             self.status_line = "Save cancelled".to_string();
             return false;
         };
+        // T1720 project-lock write gate (design §6 step 2, phase 1),
+        // before any bytes are written:
+        // - plain save onto a lost lock: blocked outright;
+        // - target not covered by our guard (no guard, read-only
+        //   held-elsewhere open, Save As / first save): probe-acquire
+        //   the target into `pending_lock`; HeldBy blocks with the
+        //   holder named, Io proceeds editable (§5.4). A probe guard
+        //   is adopted only after the write lands (§6 step 5) and
+        //   dropped (releasing its lock file) on failure.
+        let target_is_current = existing_for_lock.as_deref() == Some(path.as_path());
+        let guard_lost = self
+            .project_lock
+            .as_ref()
+            .is_some_and(|guard| guard.lost());
+        if target_is_current && save_blocked_by_lock(self.project_lock.is_some(), guard_lost) {
+            self.status_line = "Project lock lost - save blocked (another editor may have taken over this project)".to_string();
+            return false;
+        }
+        let target_lock_path = project_io::lock_path_for(&path);
+        let guard_covers_target = self
+            .project_lock
+            .as_ref()
+            .is_some_and(|guard| guard.lock_path() == target_lock_path.as_path());
+        let mut pending_lock: Option<crate::project_io::ProjectLockGuard> = None;
+        if !guard_covers_target {
+            match crate::project_io::ProjectLockGuard::acquire(
+                &path,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok(guard) => pending_lock = Some(guard),
+                Err(crate::project_io::LockAcquireError::HeldBy(info)) => {
+                    let holder = describe_lock_holder(&info);
+                    self.project_lock_readonly = Some(holder.clone());
+                    self.status_line = format!(
+                        "{} is open elsewhere ({holder}). Choose another name or close it there first.",
+                        path.display()
+                    );
+                    return false;
+                }
+                Err(crate::project_io::LockAcquireError::Io(_)) => {}
+            }
+        }
         // Typed projects write via `project_io::save_project_as`
         // (T733), which reaches the same atomic
         // `save_project`/`save_project_model` write; projects without
@@ -5308,6 +5678,13 @@ impl NativeEditorApp {
                     self.autosave_path.as_deref() != Some(written.as_path());
                 self.project = Some(project_io::ProjectModel::from_value(written.clone(), value));
                 self.dirty = false;
+                // T1720 (design §6 step 5): the write landed on the
+                // probe-acquired target, so adopt its guard — this
+                // drops/releases the old lock — and clear read-only.
+                if let Some(guard) = pending_lock.take() {
+                    self.project_lock = Some(guard);
+                    self.project_lock_readonly = None;
+                }
                 if path_changed {
                     self.restart_autosave_worker();
                 } else if let Some(h) = &self.autosave_worker {
@@ -5317,6 +5694,9 @@ impl NativeEditorApp {
                 true
             }
             Err(e) => {
+                // T1720 (design §6 step 5): no transfer on failure —
+                // dropping the probe guard releases its lock file.
+                drop(pending_lock);
                 self.status_line = format!("Save failed: {e}");
                 false
             }
@@ -6549,6 +6929,35 @@ impl NativeEditorApp {
 
         self.reconcile_inspector();
 
+        // T1720 project-lock banner (design §5.2, phase-1 label form):
+        // persistent top strip while the lock is lost (heartbeat
+        // stand-down) or the project is held elsewhere (read-only).
+        // Polled straight off the guard each frame; the save path
+        // re-checks synchronously regardless (§6), so a missed frame
+        // can never cause a bad write.
+        let lock_lost = self
+            .project_lock
+            .as_ref()
+            .is_some_and(|guard| guard.lost());
+        let lock_readonly = self.project_lock_readonly.clone();
+        if lock_lost || lock_readonly.is_some() {
+            egui::TopBottomPanel::top("project_lock_banner").show(ctx, |ui| {
+                if lock_lost {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        "Project lock lost — changes may be overwritten by another editor",
+                    );
+                } else if let Some(holder) = &lock_readonly {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        format!(
+                            "Read-only. This project is open in {holder}, so saving to it is disabled here."
+                        ),
+                    );
+                }
+            });
+        }
+
         // Left: media pool (panel first; actions applied right after).
         let mut pool_actions: Vec<media_pool::MediaPoolAction> = Vec::new();
         egui::SidePanel::left("media_pool_panel")
@@ -6604,6 +7013,7 @@ impl NativeEditorApp {
         self.share_window(ctx);
         self.render_cache_window(ctx);
         self.templates_window(ctx);
+        self.history_window(ctx);
         self.shapes_window(ctx);
 
         // Bottom: timeline.
@@ -7679,6 +8089,13 @@ mod tests {
             app.templates_state,
             crate::templates::TemplatesState::default()
         );
+        // T1727: history window closed, template preview closed/idle.
+        assert!(!app.history_open);
+        assert_eq!(
+            app.template_preview,
+            crate::templates::TemplatePreviewState::default()
+        );
+        assert!(!app.template_preview.is_open());
         assert!(app.shape_overlay_clips.is_empty());
         // T1651: `blank()` spawns no font loader (only `new` does).
         assert!(app.font_rx.is_none());
@@ -8162,6 +8579,17 @@ mod tests {
     #[test]
     fn poll_transcribe_applies_segments_and_clears_pending() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // T1732 seeding: a stale captions cue + selection that the
+        // auto-captions write-back must REPLACE (not append to), with
+        // the selection cleared and the `changed` write-back flag set.
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "stale caption",
+            Some("Ada".to_string()),
+        )];
+        app.captions_panel.selected = Some(0);
+        assert!(!app.captions_panel.changed);
         let (tx, rx) = std::sync::mpsc::channel::<Result<
             Vec<crate::transcript::TranscriptSegment>,
             crate::transcript::TranscribeError,
@@ -8176,6 +8604,51 @@ mod tests {
         assert!(app.transcribe_rx.is_none());
         assert_eq!(app.transcript_panel.cues.len(), 1);
         assert!(app.transcript_panel.transcribe_error.is_none());
+        // T1732: captions replaced with the generated cue (same span /
+        // text / speaker as the segment), selection cleared for the
+        // replaced list, `changed` set for the existing captions
+        // write-back, and the status line reports the generation.
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        let caption = &app.captions_panel.cues[0];
+        assert_eq!(caption.start_sec, 1.0);
+        assert_eq!(caption.end_sec, 2.0);
+        assert_eq!(caption.text, "hello");
+        assert_eq!(caption.speaker, None);
+        assert_eq!(app.captions_panel.selected, None);
+        assert!(app.captions_panel.changed);
+        assert_eq!(app.status_line, "Generated 1 captions");
+    }
+
+    #[test]
+    fn poll_transcribe_empty_segments_leave_captions_unchanged() {
+        // T1732: an empty worker result generates no captions, so the
+        // captions panel (cues, selection, changed flag) and the app
+        // status line are untouched, and the transcript panel's
+        // existing message path is preserved.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "keep me",
+            None,
+        )];
+        app.captions_panel.selected = Some(0);
+        app.status_line = "previous status".to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<
+            Vec<crate::transcript::TranscriptSegment>,
+            crate::transcript::TranscribeError,
+        >>();
+        tx.send(Ok(vec![])).expect("send result");
+        app.transcribe_rx = Some(rx);
+        app.transcript_panel.transcribe_pending = true;
+        app.poll_transcribe(&egui::Context::default());
+        assert!(!app.transcript_panel.transcribe_pending);
+        assert!(app.transcript_panel.cues.is_empty());
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "keep me");
+        assert_eq!(app.captions_panel.selected, Some(0));
+        assert!(!app.captions_panel.changed);
+        assert_eq!(app.status_line, "previous status");
     }
 
     #[test]
@@ -8581,6 +9054,78 @@ mod tests {
             "mirror drag flushed before apply, got {}",
             model_clip.start_time
         );
+    }
+
+    #[test]
+    fn apply_template_spec_applies_customized_spec_and_closes_preview() {
+        // T1727: the preview-customized spec funnels through the
+        // same shared factor as the by-id path (flush -> apply ->
+        // rebuild -> re-dirty -> status), and the rebuild inside it
+        // closes the preview.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let spec = crate::templates::template_by_id("builtin-slideshow")
+            .expect("built-in slideshow spec");
+        // No typed project: honest failure, nothing mutates.
+        app.apply_template_spec(spec);
+        assert!(
+            app.status_line.contains("Template apply failed"),
+            "{}",
+            app.status_line
+        );
+        assert!(!app.dirty);
+
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.template_preview.open_for(spec);
+        app.template_preview
+            .placeholder_values
+            .insert("caption".to_string(), "Custom Caption".to_string());
+        let customized = app.template_preview.customized_spec(spec);
+        app.apply_template_spec(&customized);
+
+        assert!(app.dirty, "rebuild clears dirty, apply re-dirties after it");
+        assert!(
+            app.status_line.contains("Photo Slideshow"),
+            "{}",
+            app.status_line
+        );
+        assert!(
+            !app.template_preview.is_open(),
+            "rebuild inside the shared apply path closes the preview"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let texts = file
+            .project
+            .text_clips
+            .as_ref()
+            .expect("template apply initializes text_clips");
+        assert!(
+            texts.iter().any(|clip| clip.text == "Custom Caption"),
+            "customized caption text reaches the model, got {texts:?}"
+        );
+        // Mirrors rebuilt: 5 placeholders + 1 caption text mirror.
+        assert_eq!(app.timeline_clips.len(), 6);
+    }
+
+    #[test]
+    fn history_window_renders_empty_history_headless() {
+        // T1727: opening the history window over an empty undo stack
+        // renders its empty state without mutating anything.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.history_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.history_window(ctx),
+        );
+        assert!(app.history_open, "headless render must not close the window");
+        assert!(!app.dirty, "rendering history alone must not dirty");
     }
 
     #[test]
@@ -9361,6 +9906,11 @@ mod tests {
         assert_eq!(source.path, PathBuf::from("first.mp4"));
         assert_eq!(source.clip_start_sec, 3.0);
         assert_eq!(source.in_point_sec, 0.0);
+        // T1719: `export_source` alone leaves the effects snapshot
+        // empty (blank/default); `start_export` fills it from
+        // `effect_state` before the provider captures the source.
+        assert!(source.effects.is_empty(), "effects snapshot is filled by start_export");
+        assert!(!export_grab_uses_effects(&source.effects));
 
         // A selected non-visual clip also falls back to the first visual.
         app.selected_clip = Some(0);
@@ -9381,6 +9931,35 @@ mod tests {
         let source = spike.export_source().expect("preview source");
         assert_eq!(source.path, PathBuf::from("spike.mov"));
         assert_eq!(source.clip_start_sec, 0.0);
+        assert!(source.effects.is_empty(), "preview-spike source also starts empty");
+    }
+
+    #[test]
+    fn export_grab_uses_effects_only_for_visible_chain() {
+        // T1719 / triage 3.6.1: the provider grabs through the
+        // effects variant exactly when the captured snapshot would
+        // emit a filter chain.
+        assert!(!export_grab_uses_effects(&[]), "empty snapshot: plain grab");
+        assert!(
+            !export_grab_uses_effects(&[crate::effects::EffectState::default()]),
+            "blank/neutral effect_state: plain grab"
+        );
+        let mut disabled = crate::effects::EffectState::default();
+        disabled.brightness = 50.0;
+        disabled.enabled = false;
+        assert!(
+            !export_grab_uses_effects(&[disabled]),
+            "disabled brightness is inert: plain grab"
+        );
+
+        let mut bright = crate::effects::EffectState::default();
+        bright.brightness = 25.0;
+        assert!(
+            export_grab_uses_effects(std::slice::from_ref(&bright)),
+            "enabled brightness yields a chain: effected grab"
+        );
+        // The exact slice shape `start_export` captures.
+        assert!(export_grab_uses_effects(&[bright]));
     }
 
     #[test]
@@ -9855,5 +10434,126 @@ mod tests {
         app.transport.playing = false;
         app.transport.rate = 1.0;
         assert!(!app.pump_mirror_playing());
+    }
+
+    #[test]
+    fn blank_project_lock_fields_start_empty() {
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.project_lock.is_none());
+        assert!(app.project_lock_readonly.is_none());
+    }
+
+    #[test]
+    fn save_blocked_by_lock_truth_table() {
+        assert!(!save_blocked_by_lock(false, false));
+        assert!(!save_blocked_by_lock(false, true));
+        assert!(!save_blocked_by_lock(true, false));
+        assert!(save_blocked_by_lock(true, true));
+    }
+
+    #[test]
+    fn open_held_project_is_readonly_and_save_is_blocked() {
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t1720-held-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("movie.oreel");
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        project_io::save_project_as(&file, &project_path).expect("seed project file");
+        let saved_bytes = std::fs::read(&project_path).expect("seed bytes");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let holder = project_io::ProjectLockInfo {
+            pid: 424_242,
+            hostname: "other-host".to_string(),
+            started_at_unix: now,
+            app_version: "test".to_string(),
+            heartbeat_unix: now,
+        };
+        let lock_path =
+            project_io::try_acquire_project_lock(&project_path, &holder, now)
+                .expect("foreign lock");
+
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.open_project_path(project_path.clone()));
+        assert!(app.screen.is_editor());
+        assert!(app.project_lock.is_none());
+        assert!(app
+            .project_lock_readonly
+            .as_deref()
+            .is_some_and(|h| h.contains("other-host") && h.contains("424242")));
+        assert!(app.status_line.contains("read-only (open elsewhere"));
+        // The save gate probe-acquires, sees the foreign holder, and
+        // refuses without touching the project file.
+        assert!(!app.save_project());
+        assert!(app.status_line.contains("open elsewhere"));
+        assert_eq!(std::fs::read(&project_path).expect("bytes"), saved_bytes);
+
+        assert!(project_io::release_project_lock(
+            &lock_path,
+            holder.pid,
+            holder.started_at_unix
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_acquires_project_lock_and_save_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t1720-free-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("movie.oreel");
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        project_io::save_project_as(&file, &project_path).expect("seed project file");
+
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
+        let mut app = NativeEditorApp::blank(test_settings);
+        assert!(app.open_project_path(project_path.clone()));
+        assert!(app.project_lock.is_some());
+        assert!(app.project_lock_readonly.is_none());
+        let lock_path = app
+            .project_lock
+            .as_ref()
+            .expect("guard")
+            .lock_path()
+            .to_path_buf();
+        assert!(!app
+            .project_lock
+            .as_ref()
+            .expect("guard")
+            .lost());
+        assert!(lock_path.is_file());
+        // Same-path rebuild (e.g. template apply) keeps the guard.
+        app.rebuild_from_project();
+        assert!(app.project_lock.is_some());
+        // Held lock covers the plain-save target: no probe, write lands.
+        assert!(app.save_project());
+        assert!(app.project_lock.is_some());
+        assert!(lock_path.is_file());
+
+        app.shutdown_autosave_worker();
+        app.project_lock = None;
+        assert!(!lock_path.exists(), "dropping the guard releases the lock");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

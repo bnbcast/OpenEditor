@@ -17,9 +17,11 @@
 //! vec, index-matched — see its docs), paired with
 //! [`captions_from_project`] for reading the vec back into views.
 //!
-//! Style presets ([`CaptionStylePreset`]) are panel state only for now:
-//! they are not mapped onto `Subtitle.style`/`animation_style` and drive no
-//! preview rendering yet.
+//! Style presets ([`CaptionStylePreset`]) are the panel's style cards:
+//! [`style_card_to_model`] maps each onto `Subtitle.style` (a
+//! `model::SubtitleStyle`), and the style row queues cards for the
+//! selected/batch cue(s) in `pending_style_cards` for the integrator to
+//! apply (preview rendering of the mapped style is still separate).
 //!
 //! Wire-up (integrator owns transport): hold a [`CaptionsPanelState`] and
 //! call [`render_captions_panel`] each frame; it returns `Some(start_sec)`
@@ -95,7 +97,8 @@
 //! [`CaptionsPanelState`] wraps them (`shift_cues` / `shift_selected` /
 //! `nudge_selected_edge` / `trim_cues_to_range` /
 //! `split_selected_at_playhead` / `merge_selected_with_next`) keeping the
-//! selection valid; no panel buttons are wired for them yet.
+//! selection valid; the selected-cue inspector wires Split / Merge /
+//! Nudge-left / Nudge-right buttons to the split/merge/shift wrappers.
 //!
 //! Pure caption find & replace ([`CaptionSearchOptions`] /
 //! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
@@ -107,6 +110,23 @@
 //! and `whole_word` requires non-word neighbours. The panel find row in
 //! [`render_captions_panel`] drives the same ops via
 //! [`CaptionsPanelState::caption_search`] / `replacement`.
+//!
+//! Pure caption QC ([`run_caption_qc`] / [`qc_summary`] /
+//! [`render_caption_qc_section`]) mirrors web `checkCaptions` in
+//! `packages/core/src/captions/caption-qc.ts` (`DEFAULT_CAPTION_QC` at
+//! its lines 66-75): at most 17 chars/sec and 180 words/min, 2 rows of
+//! 42 chars, 5/6s..7s duration, and a 2-frame (at 25fps) minimum gap
+//! between cues. Adaptations for the native view type: issues carry a
+//! 0-based [`CaptionQcIssue::cue_index`] into the input slice (web's
+//! `cueId` + 1-based time-order `cueIndex` have no native home —
+//! [`CaptionCueView`] has no id or `caption_track_id`, so the web track
+//! filter and custom-limit overrides are not ported), while issue
+//! *messages* keep web's 1-based time-order cue numbers verbatim. There
+//! is deliberately no inverted-time kind (web has none): a zero or
+//! negative duration surfaces as [`CaptionQcKind::VeryShortDuration`]
+//! (cps/wpm are skipped for `duration <= 0`, exactly as web's
+//! `duration > 0` guard), and severity is not carried by the native
+//! issue struct.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -145,6 +165,12 @@ pub const MIN_CUE_DURATION_SEC: f64 = 0.1;
 /// Alias for [`MIN_CUE_DURATION_SEC`] (same **0.1s** value, without the
 /// `_SEC` suffix).
 pub const MIN_CUE_DURATION: f64 = MIN_CUE_DURATION_SEC;
+
+/// Step (seconds) of the selected-cue inspector's "Nudge left/right"
+/// buttons: a whole-cue shift by this amount via
+/// [`CaptionsPanelState::shift_selected`] (both edges, duration kept),
+/// distinct from the single-edge [`CaptionsPanelState::nudge_selected_edge`].
+pub const CUE_NUDGE_STEP_SEC: f64 = 0.1;
 
 /// Same sanitize rule as `preview.rs::sanitize_sec`: non-finite or negative
 /// times become `0.0`.
@@ -1111,6 +1137,518 @@ pub fn replace_caption_matches(
 }
 
 // ---------------------------------------------------------------------------
+// Pure caption QC (web `checkCaptions` parity)
+// ---------------------------------------------------------------------------
+//
+// Web reference, verbatim (`packages/core/src/captions/caption-qc.ts`):
+//
+// * `DEFAULT_CAPTION_QC` (lines 66-75): `frameRate: 25`, `maxCps: 17`,
+//   `maxWpm: 180`, `maxLines: 2`, `maxCharsPerLine: 42`,
+//   `minDuration: 5 / 6`, `maxDuration: 7`, `minGapFrames: 2` — mirrored
+//   one-to-one by the `CAPTION_QC_*` constants below.
+// * `CaptionQcCode` (lines 31-40): `"empty" | "cps" | "wpm" |
+//   "max-lines" | "max-chars" | "min-duration" | "max-duration" |
+//   "gap" | "overlap"` — these nine are *all* the kinds web checks, so
+//   [`CaptionQcKind`] has exactly these nine (in web's order, see
+//   [`CaptionQcKind::code`]). In particular web has no
+//   negative/inverted-time code and no total-text-length code: an
+//   inverted duration is caught by the minimum-duration rule alone, and
+//   "too long text" on web means a row over 42 chars
+//   ([`CaptionQcKind::TooLongText`]) or more than 2 rows
+//   ([`CaptionQcKind::TooManyLines`]).
+// * `checkCaptions` (lines 92-230): cues are sorted by start then end;
+//   `visibleRows` strips `<...>` tags and `{\...}` blocks, trims rows
+//   and drops blank ones; an empty cue yields only the `empty` issue
+//   (web `return`s, so it also never updates the latest-end tracking
+//   for gap/overlap); cps/wpm are checked only when `duration > 0`;
+//   durations use a `1e-9` epsilon around the bounds; overlap/gap are
+//   measured against the *latest end among earlier cues* (not just the
+//   immediate predecessor), with overlap taking precedence over the
+//   minimum-gap warning; issues are finally sorted by cue time, then
+//   cue position. All of that is reproduced below, including the exact
+//   message templates (web uses 1-based time-order cue numbers there).
+//
+// Native adaptations (documented divergence, not silent):
+//
+// * [`CaptionCueView`] carries no `id`/`caption_track_id`, so web's
+//   `cueId`, `captionTrackId` filter and the severity/value/limit
+//   report fields are not ported: [`CaptionQcIssue`] is exactly
+//   `{cue_index, kind, message}`, where `cue_index` is the 0-based
+//   index into the *input* slice (so a caller can index straight back
+//   into its own cues, even when the input is unsorted — the sort only
+//   affects processing/message numbering). Web's editable limits and
+//   project frame rate are likewise not ported; [`run_caption_qc`]
+//   always uses the `CAPTION_QC_*` defaults, which are web's defaults.
+// * Only `CaptionCueView::text` is measured (speaker names are never
+//   counted, matching web counting `Subtitle.text` rows only), and QC
+//   never sanitizes times: comparisons run on the raw seconds, so a
+//   non-finite time simply fails every `>`/`<` comparison (in both JS
+//   and Rust) instead of becoming `0.0` the way the exporters treat it.
+
+/// Web QC default frame rate (**25**, `caption-qc.ts:67`): only used to
+/// turn [`CAPTION_QC_MIN_GAP_FRAMES`] into seconds.
+pub const CAPTION_QC_FRAME_RATE: f64 = 25.0;
+
+/// Web QC reading-speed limit in characters per second, spaces
+/// included (**17**, `caption-qc.ts:15,68` — "adult content").
+pub const CAPTION_QC_MAX_CPS: f64 = 17.0;
+
+/// Web QC reading-speed limit in words per minute (**180**,
+/// `caption-qc.ts:17,69`).
+pub const CAPTION_QC_MAX_WPM: f64 = 180.0;
+
+/// Web QC maximum rows (lines) per cue (**2**, `caption-qc.ts:19,70`).
+pub const CAPTION_QC_MAX_LINES: usize = 2;
+
+/// Web QC maximum characters per row (**42**, `caption-qc.ts:21,71`),
+/// counted in Unicode scalar values like web's `[...row].length`.
+pub const CAPTION_QC_MAX_CHARS_PER_LINE: usize = 42;
+
+/// Web QC minimum cue duration in seconds (**5/6s** ≈ 0.833s,
+/// `caption-qc.ts:23-24,72` — "20 frames at 24").
+pub const CAPTION_QC_MIN_DURATION_SEC: f64 = 5.0 / 6.0;
+
+/// Web QC maximum cue duration in seconds (**7**, `caption-qc.ts:25,73`).
+pub const CAPTION_QC_MAX_DURATION_SEC: f64 = 7.0;
+
+/// Web QC minimum gap between cues, in frames (**2**,
+/// `caption-qc.ts:27-28,74`): at [`CAPTION_QC_FRAME_RATE`] that is
+/// 0.08s. A smaller non-overlapping gap is [`CaptionQcKind::GapTooShort`].
+pub const CAPTION_QC_MIN_GAP_FRAMES: f64 = 2.0;
+
+/// How many issues [`render_caption_qc_section`] lists before folding
+/// the rest into a "… and N more" line.
+pub const CAPTION_QC_MAX_LISTED_ISSUES: usize = 20;
+
+/// The kind of a caption-QC issue: the native names for web's nine
+/// `CaptionQcCode`s (`caption-qc.ts:31-40`), in web's order. See
+/// [`Self::code`] for the web string of each kind. There is no
+/// inverted/negative-time kind — web has none (see the section docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionQcKind {
+    /// Web `"empty"`: the cue has no visible text (markup/blank only).
+    EmptyText,
+    /// Web `"cps"`: reading faster than [`CAPTION_QC_MAX_CPS`] chars/sec.
+    TooFastReading,
+    /// Web `"wpm"`: reading faster than [`CAPTION_QC_MAX_WPM`] words/min.
+    TooFastWords,
+    /// Web `"max-lines"`: more than [`CAPTION_QC_MAX_LINES`] rows.
+    TooManyLines,
+    /// Web `"max-chars"`: a row longer than
+    /// [`CAPTION_QC_MAX_CHARS_PER_LINE`] characters (not total text —
+    /// web has no total-length rule).
+    TooLongText,
+    /// Web `"min-duration"`: on screen shorter than
+    /// [`CAPTION_QC_MIN_DURATION_SEC`] (also how inverted/zero
+    /// durations surface).
+    VeryShortDuration,
+    /// Web `"max-duration"`: on screen longer than
+    /// [`CAPTION_QC_MAX_DURATION_SEC`].
+    VeryLongDuration,
+    /// Web `"gap"`: starts less than [`CAPTION_QC_MIN_GAP_FRAMES`]
+    /// frames after an earlier cue ends, without overlapping it.
+    GapTooShort,
+    /// Web `"overlap"`: starts before an earlier cue ends (the cue
+    /// with the latest end among earlier cues).
+    OverlappingCues,
+}
+
+impl CaptionQcKind {
+    /// Web `CaptionQcCode` string for this kind (`caption-qc.ts:31-40`),
+    /// e.g. `EmptyText.code() == "empty"`. Pure.
+    pub const fn code(self) -> &'static str {
+        match self {
+            CaptionQcKind::EmptyText => "empty",
+            CaptionQcKind::TooFastReading => "cps",
+            CaptionQcKind::TooFastWords => "wpm",
+            CaptionQcKind::TooManyLines => "max-lines",
+            CaptionQcKind::TooLongText => "max-chars",
+            CaptionQcKind::VeryShortDuration => "min-duration",
+            CaptionQcKind::VeryLongDuration => "max-duration",
+            CaptionQcKind::GapTooShort => "gap",
+            CaptionQcKind::OverlappingCues => "overlap",
+        }
+    }
+}
+
+/// One caption-QC issue found by [`run_caption_qc`].
+///
+/// `cue_index` is the **0-based index into the input slice** passed to
+/// [`run_caption_qc`] (web's report instead carries `cueId` plus a
+/// 1-based time-order `cueIndex`, neither of which the native view can
+/// supply; the issue *messages* keep web's 1-based time-order numbers,
+/// so on an unsorted input the message number and `cue_index + 1` can
+/// legitimately differ). `message` is web's template text verbatim,
+/// e.g. `"Cue 2 reads at 18 characters/second (limit 17)."`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionQcIssue {
+    /// 0-based index of the offending cue in the slice given to
+    /// [`run_caption_qc`].
+    pub cue_index: usize,
+    /// Which web rule fired (see [`CaptionQcKind::code`]).
+    pub kind: CaptionQcKind,
+    /// Human-readable issue text (web message template, verbatim).
+    pub message: String,
+}
+
+/// Visible text rows of a cue for QC counting, mirroring web
+/// `visibleRows` (`caption-qc.ts:82-90`): `<...>` tags are removed
+/// (a `<` with no later `>`, or an empty `<>`, stays — the regex is
+/// `<[^>]+>`), `{\...}` override blocks are removed, the remainder is
+/// split on `\n`/`\r\n`, each row is trimmed, and blank rows drop out.
+/// Character counting elsewhere is over these rows' `char`s, matching
+/// web's `[...row].length` code-point count. Pure.
+pub fn caption_qc_visible_rows(text: &str) -> Vec<String> {
+    // Pass 1 (web's `<[^>]+>`): drop `<`, at least one non-`>`, `>`.
+    let chars: Vec<char> = text.chars().collect();
+    let mut without_tags: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let close = i + 1 + rel;
+                if close > i + 1 {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        without_tags.push(chars[i]);
+        i += 1;
+    }
+    // Pass 2 (web's `/\{\\[^}]*\}/`): drop `{\`, up to the first `}`.
+    let mut stripped: Vec<char> = Vec::with_capacity(without_tags.len());
+    let mut i = 0usize;
+    while i < without_tags.len() {
+        if without_tags[i] == '{' && without_tags.get(i + 1) == Some(&'\\') {
+            if let Some(rel) = without_tags[i + 2..].iter().position(|&c| c == '}') {
+                i = i + 2 + rel + 1;
+                continue;
+            }
+        }
+        stripped.push(without_tags[i]);
+        i += 1;
+    }
+    let stripped: String = stripped.iter().collect();
+    stripped
+        .lines()
+        .map(|row| row.trim().to_string())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+/// JS `Math.round(n * 10^places) / 10^places` (`caption-qc.ts:77-80`):
+/// rounds half up via `floor(x + 0.5)` (so `-0.5` rounds to `0`, unlike
+/// Rust's half-away-from-zero `f64::round`). Pure.
+fn qc_round(value: f64, places: i32) -> f64 {
+    let factor = 10f64.powi(places);
+    ((value * factor) + 0.5).floor() / factor
+}
+
+/// Queue one issue, keeping the cue's start time and time-order
+/// position alongside for web's final issue sort (`caption-qc.ts:217`).
+fn push_qc_issue(
+    timed: &mut Vec<(f64, usize, CaptionQcIssue)>,
+    cue_start: f64,
+    sorted_pos: usize,
+    cue_index: usize,
+    kind: CaptionQcKind,
+    message: String,
+) {
+    timed.push((
+        cue_start,
+        sorted_pos,
+        CaptionQcIssue {
+            cue_index,
+            kind,
+            message,
+        },
+    ));
+}
+
+/// Run the web caption-QC rules over `cues` and return every issue,
+/// sorted by cue start time then time-order position (web
+/// `caption-qc.ts:217`). Pure: `cues` is never mutated or reordered —
+/// a sorted copy of the indices drives the checks.
+///
+/// Rules and thresholds (web `checkCaptions`, `caption-qc.ts:115-215`,
+/// defaults in the `CAPTION_QC_*` constants):
+///
+/// * **Empty** ([`CaptionQcKind::EmptyText`]): no visible rows (see
+///   [`caption_qc_visible_rows`]). Web returns early for such a cue, so
+///   it gets no other issue and does not update the latest-end
+///   tracking below — reproduced exactly.
+/// * **Reading speed** (only when `duration > 0`): chars/sec over
+///   [`CAPTION_QC_MAX_CPS`] → [`CaptionQcKind::TooFastReading`];
+///   words/min over [`CAPTION_QC_MAX_WPM`] → [`CaptionQcKind::TooFastWords`].
+///   Chars are code points summed over visible rows (so multi-row
+///   newlines themselves are not counted); words are whitespace runs
+///   over the rows joined with one space. Speaker is ignored.
+/// * **Rows**: more than [`CAPTION_QC_MAX_LINES`] rows →
+///   [`CaptionQcKind::TooManyLines`]; longest row over
+///   [`CAPTION_QC_MAX_CHARS_PER_LINE`] → [`CaptionQcKind::TooLongText`].
+/// * **Duration**: `< min - 1e-9` → [`CaptionQcKind::VeryShortDuration`]
+///   (zero/negative durations land here — there is no separate
+///   inverted-time kind on web); `> max + 1e-9` →
+///   [`CaptionQcKind::VeryLongDuration`].
+/// * **Gap/overlap**: against the latest end among earlier
+///   (time-ordered, non-empty) cues — `gap < -1e-9` →
+///   [`CaptionQcKind::OverlappingCues`], else `gap` under
+///   [`CAPTION_QC_MIN_GAP_FRAMES`] frames (0.08s at 25fps, so touching
+///   cues *are* flagged) → [`CaptionQcKind::GapTooShort`]. A gap of
+///   exactly 2 frames is fine.
+///
+/// Each issue's `cue_index` is the 0-based index into the input slice;
+/// `message` numbers cues 1-based in time order, verbatim from web.
+pub fn run_caption_qc(cues: &[CaptionCueView]) -> Vec<CaptionQcIssue> {
+    // Time-order processing copy (web sorts by start, then end —
+    // `caption-qc.ts:104`); the input slice itself is untouched.
+    let mut order: Vec<usize> = (0..cues.len()).collect();
+    order.sort_by(|&a, &b| {
+        cues[a]
+            .start_sec
+            .partial_cmp(&cues[b].start_sec)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                cues[a]
+                    .end_sec
+                    .partial_cmp(&cues[b].end_sec)
+                    .unwrap_or(Ordering::Equal)
+            })
+    });
+
+    let frame = 1.0 / CAPTION_QC_FRAME_RATE;
+    let mut timed: Vec<(f64, usize, CaptionQcIssue)> = Vec::new();
+    // Latest end among earlier non-empty cues (web `latestEnd` /
+    // `latestEndIndex`, `caption-qc.ts:112-113,188-194`); the index is
+    // web's 1-based time-order number, hence the `0` before any cue.
+    let mut latest_end = f64::NEG_INFINITY;
+    let mut latest_end_n = 0usize;
+
+    for (sorted_pos, &cue_index) in order.iter().enumerate() {
+        let cue = &cues[cue_index];
+        let n = sorted_pos + 1;
+        let rows = caption_qc_visible_rows(&cue.text);
+        let duration = cue.end_sec - cue.start_sec;
+        if rows.is_empty() {
+            // Web `return` (`caption-qc.ts:120-123`): only this issue,
+            // and the cue never reaches the latest-end update below.
+            push_qc_issue(
+                &mut timed,
+                cue.start_sec,
+                sorted_pos,
+                cue_index,
+                CaptionQcKind::EmptyText,
+                format!("Cue {n} has no text."),
+            );
+            continue;
+        }
+
+        let chars: usize = rows.iter().map(|row| row.chars().count()).sum();
+        let words = rows.join(" ").split_whitespace().count();
+        if duration > 0.0 {
+            let cps = chars as f64 / duration;
+            if cps > CAPTION_QC_MAX_CPS {
+                push_qc_issue(
+                    &mut timed,
+                    cue.start_sec,
+                    sorted_pos,
+                    cue_index,
+                    CaptionQcKind::TooFastReading,
+                    format!(
+                        "Cue {n} reads at {} characters/second (limit {}).",
+                        qc_round(cps, 1),
+                        CAPTION_QC_MAX_CPS
+                    ),
+                );
+            }
+            let wpm = (words as f64 / duration) * 60.0;
+            if wpm > CAPTION_QC_MAX_WPM {
+                push_qc_issue(
+                    &mut timed,
+                    cue.start_sec,
+                    sorted_pos,
+                    cue_index,
+                    CaptionQcKind::TooFastWords,
+                    format!(
+                        "Cue {n} reads at {} words/minute (limit {}).",
+                        qc_round(wpm, 0),
+                        CAPTION_QC_MAX_WPM
+                    ),
+                );
+            }
+        }
+
+        if rows.len() > CAPTION_QC_MAX_LINES {
+            push_qc_issue(
+                &mut timed,
+                cue.start_sec,
+                sorted_pos,
+                cue_index,
+                CaptionQcKind::TooManyLines,
+                format!(
+                    "Cue {n} has {} rows (limit {}).",
+                    rows.len(),
+                    CAPTION_QC_MAX_LINES
+                ),
+            );
+        }
+        let longest = rows.iter().map(|row| row.chars().count()).max().unwrap_or(0);
+        if longest > CAPTION_QC_MAX_CHARS_PER_LINE {
+            push_qc_issue(
+                &mut timed,
+                cue.start_sec,
+                sorted_pos,
+                cue_index,
+                CaptionQcKind::TooLongText,
+                format!(
+                    "Cue {n} has a row of {longest} characters (limit {}).",
+                    CAPTION_QC_MAX_CHARS_PER_LINE
+                ),
+            );
+        }
+
+        if duration < CAPTION_QC_MIN_DURATION_SEC - 1e-9 {
+            push_qc_issue(
+                &mut timed,
+                cue.start_sec,
+                sorted_pos,
+                cue_index,
+                CaptionQcKind::VeryShortDuration,
+                format!(
+                    "Cue {n} is on screen for {}s (minimum {}s).",
+                    qc_round(duration, 2),
+                    qc_round(CAPTION_QC_MIN_DURATION_SEC, 2)
+                ),
+            );
+        }
+        if duration > CAPTION_QC_MAX_DURATION_SEC + 1e-9 {
+            push_qc_issue(
+                &mut timed,
+                cue.start_sec,
+                sorted_pos,
+                cue_index,
+                CaptionQcKind::VeryLongDuration,
+                format!(
+                    "Cue {n} is on screen for {}s (maximum {}s).",
+                    qc_round(duration, 2),
+                    qc_round(CAPTION_QC_MAX_DURATION_SEC, 2)
+                ),
+            );
+        }
+
+        // Gap/overlap against the latest earlier end. Web snapshots
+        // the previous latest end *before* folding in the current cue
+        // (`caption-qc.ts:188-197`), so replicate that ordering.
+        let has_previous = sorted_pos > 0;
+        let previous_n = latest_end_n;
+        let previous_end = latest_end;
+        if cue.end_sec > latest_end {
+            latest_end = cue.end_sec;
+            latest_end_n = n;
+        }
+        if has_previous {
+            let gap = cue.start_sec - previous_end;
+            if gap < -1e-9 {
+                push_qc_issue(
+                    &mut timed,
+                    cue.start_sec,
+                    sorted_pos,
+                    cue_index,
+                    CaptionQcKind::OverlappingCues,
+                    format!(
+                        "Cue {n} starts {}s before cue {previous_n} ends.",
+                        qc_round(-gap, 2)
+                    ),
+                );
+            } else if gap < CAPTION_QC_MIN_GAP_FRAMES * frame - 1e-9 {
+                push_qc_issue(
+                    &mut timed,
+                    cue.start_sec,
+                    sorted_pos,
+                    cue_index,
+                    CaptionQcKind::GapTooShort,
+                    format!(
+                        "Only {} frame(s) between cue {previous_n} and cue {n} \
+                         (minimum {}).",
+                        qc_round(gap / frame, 0),
+                        CAPTION_QC_MIN_GAP_FRAMES
+                    ),
+                );
+            }
+        }
+    }
+
+    timed.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    timed.into_iter().map(|(_, _, issue)| issue).collect()
+}
+
+/// One-line summary of a QC report: exactly `"No issues"` for an empty
+/// report, otherwise `"{n} caption issues"` (always plural, including
+/// for `n == 1` — the native summary has no singular special case).
+/// Pure.
+pub fn qc_summary(issues: &[CaptionQcIssue]) -> String {
+    if issues.is_empty() {
+        "No issues".to_string()
+    } else {
+        format!("{} caption issues", issues.len())
+    }
+}
+
+/// At most [`CAPTION_QC_MAX_LISTED_ISSUES`] display lines for `issues`:
+/// the cue's timecode range (via [`timecode_range`], resolved through
+/// each issue's input-slice `cue_index`) followed by the issue message;
+/// an out-of-range index (impossible for issues from [`run_caption_qc`]
+/// on the same slice) degrades to the bare message. Pure.
+fn caption_qc_display_lines(
+    cues: &[CaptionCueView],
+    issues: &[CaptionQcIssue],
+) -> Vec<String> {
+    issues
+        .iter()
+        .take(CAPTION_QC_MAX_LISTED_ISSUES)
+        .map(|issue| match cues.get(issue.cue_index) {
+            Some(cue) => format!("{} {}", cue.timecode_range(), issue.message),
+            None => issue.message.clone(),
+        })
+        .collect()
+}
+
+/// Render the stateless caption-QC section: a "Run caption QC" button,
+/// the [`qc_summary`] line, and the first
+/// [`CAPTION_QC_MAX_LISTED_ISSUES`] issues as timecode + message labels
+/// (plus a "… and N more" line when truncated).
+///
+/// Stateless by design: nothing is stored anywhere (no panel-state
+/// field, no egui memory) — [`run_caption_qc`] runs on the current
+/// `cues` *every frame* (it is a cheap linear pass), so the button
+/// click has no stored effect; it is the section's discoverable
+/// re-run affordance, mirroring web's always-live `checkCaptions`
+/// report (`CaptionQcPanel.tsx:79`). The section is appended at the
+/// end of [`render_captions_panel`]; integrators that want it
+/// standalone can call this directly.
+pub fn render_caption_qc_section(ui: &mut Ui, cues: &[CaptionCueView]) {
+    // Deliberately no state latch: the issues below are recomputed
+    // from `cues` on every frame (see the doc comment).
+    let _ = ui.button("Run caption QC").clicked();
+    let issues = run_caption_qc(cues);
+    ui.label(qc_summary(&issues));
+    for line in caption_qc_display_lines(cues, &issues) {
+        ui.label(line);
+    }
+    if issues.len() > CAPTION_QC_MAX_LISTED_ISSUES {
+        ui.label(format!(
+            "... and {} more",
+            issues.len() - CAPTION_QC_MAX_LISTED_ISSUES
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Export: pure SRT / WebVTT / ASS string builders
 // ---------------------------------------------------------------------------
 
@@ -1515,7 +2053,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<CaptionCueView>, String> {
     let mut cues: Vec<CaptionCueView> = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let block_no = index + 1;
-        let mut lines = block.iter().map(String::as_str);
+        let mut lines = block.iter().map(|line| line.as_str());
         let mut timing_line = lines.next().unwrap_or("");
         let mut declared_index: Option<&str> = None;
         let first = timing_line.trim();
@@ -1549,14 +2087,16 @@ pub fn parse_srt(text: &str) -> Result<Vec<CaptionCueView>, String> {
 /// * `NOTE` blocks (first line `NOTE` or `NOTE` followed by a
 ///   space/tab) are skipped, as are the non-cue `REGION` and `STYLE`
 ///   blocks (first line exactly that keyword). An optional
-///   cue-identifier line may precede the timing line. Cue settings after the end timestamp
-///   are ignored. Timestamps are `HH:MM:SS.mmm` (or `MM:SS.mmm`).
-///   CRLF/CR/LF endings and repeated blank lines are tolerated.
+///   cue-identifier line may precede the timing line. Cue settings
+///   after the end timestamp are ignored. Timestamps are
+///   `HH:MM:SS.mmm` (or `MM:SS.mmm`). CRLF/CR/LF endings and repeated
+///   blank lines are tolerated.
 /// * `<v Name>…</v>` voice tags yield `speaker` (see
-///   [`extract_vtt_voice`]); `&lt;`/`&gt;`/`&amp;` entities in the
+///   `extract_vtt_voice`); `&lt;`/`&gt;`/`&amp;` entities in the
 ///   name and text are unescaped. Multiline payloads join with `\n`.
 /// * A missing/malformed timing line is an `Err` naming the cue
-///   block (1-based among non-`NOTE` blocks) and the offending line.
+///   block (1-based among cue blocks, skipped blocks not counted)
+///   and the offending line.
 /// * Cues whose sanitized end is at/before their start, or whose
 ///   text is blank, are dropped (the `exportable_cues` rule). File
 ///   order is preserved; no sorting is done. A header-only document
@@ -1592,6 +2132,8 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
         if first_line == "NOTE"
             || first_line.starts_with("NOTE ")
             || first_line.starts_with("NOTE\t")
+            || first_line == "REGION"
+            || first_line == "STYLE"
         {
             continue;
         }
@@ -1915,12 +2457,15 @@ pub fn build_ass_with_style(cues: &[CaptionCueView], style: &AssStyle) -> String
 }
 
 // ---------------------------------------------------------------------------
-// Style presets (panel state only)
+// Style presets (panel cards + model mapping)
 // ---------------------------------------------------------------------------
 
-/// Caption style presets. State only: selecting one records the choice in
-/// [`CaptionsPanelState::style_preset`]; nothing maps it onto
-/// `model::Subtitle` or the preview renderer yet.
+/// Caption style presets (the panel's three style cards). Selecting one
+/// records the choice in [`CaptionsPanelState::style_preset`] and, via
+/// [`CaptionsPanelState::apply_style_card_to_selected`] /
+/// [`CaptionsPanelState::apply_style_card_to_batch`], queues it in
+/// `pending_style_cards` for the selected/batch cue(s); the model-side
+/// mapping is [`style_card_to_model`] / [`apply_style_card`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptionStylePreset {
@@ -1947,6 +2492,96 @@ impl CaptionStylePreset {
     }
 }
 
+/// Map a style card onto the persistence model (`model::Subtitle::style`
+/// is `Option<model::SubtitleStyle>` — a custom struct, not JSON), returning
+/// the bare style value. Only the five required fields are set (font
+/// family/size, text colour, background colour, position `bottom`); every
+/// optional field is `None` and `extra` is empty.
+///
+/// Values: `Minimal`/`Bold` are verbatim from web core's
+/// `SUBTITLE_STYLE_PRESETS` in `packages/core/src/text/subtitle-engine.ts`
+/// (Roboto 22 white/transparent; Impact 32 `#ffff00` on
+/// `rgba(0, 0, 0, 0.8)`). `Pop` has no core preset, so it takes the web
+/// `pop-words` reference colours from `reference-caption-style.ts`
+/// (Inter base, `#111111` on `#f5d547`) at size 28. Pure.
+pub fn style_card_to_model(card: CaptionStylePreset) -> model::SubtitleStyle {
+    let (font_family, font_size, color, background_color) = match card {
+        CaptionStylePreset::Pop => ("Inter", 28.0, "#111111", "#f5d547"),
+        CaptionStylePreset::Minimal => ("Roboto", 22.0, "#ffffff", "transparent"),
+        CaptionStylePreset::Bold => ("Impact", 32.0, "#ffff00", "rgba(0, 0, 0, 0.8)"),
+    };
+    model::SubtitleStyle {
+        font_family: font_family.to_string(),
+        font_size,
+        color: color.to_string(),
+        background_color: background_color.to_string(),
+        position: "bottom".to_string(),
+        highlight_color: None,
+        upcoming_color: None,
+        stroke_color: None,
+        stroke_width: None,
+        shadow_color: None,
+        shadow_blur: None,
+        shadow_offset_x: None,
+        shadow_offset_y: None,
+        box_padding_x: None,
+        box_padding_y: None,
+        box_radius: None,
+        safe_margin: None,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// Apply a style card to a persistence-model subtitle: `style` is replaced
+/// wholesale with [`style_card_to_model`] (so any previous optional fields
+/// or `extra` entries on the old style are dropped); every other field of
+/// `subtitle` is untouched.
+pub fn apply_style_card(subtitle: &mut model::Subtitle, card: CaptionStylePreset) {
+    subtitle.style = Some(style_card_to_model(card));
+}
+
+/// Index into [`CaptionStylePreset::ALL`] of the card whose mapped fields
+/// match `subtitle.style`, or `None` when the subtitle has no style or its
+/// style matches no card. Matching compares only the fields
+/// [`style_card_to_model`] sets (font family/size, colours, position,
+/// `font_size` by exact `==` of the mapped literal), so a style that adds
+/// optional fields (stroke, shadow, ...) on top of a card's core fields
+/// still reports that card.
+pub fn style_card_selected_index(subtitle: &model::Subtitle) -> Option<usize> {
+    let style = subtitle.style.as_ref()?;
+    CaptionStylePreset::ALL.iter().position(|&card| {
+        let mapped = style_card_to_model(card);
+        style.font_family == mapped.font_family
+            && style.font_size == mapped.font_size
+            && style.color == mapped.color
+            && style.background_color == mapped.background_color
+            && style.position == mapped.position
+    })
+}
+
+/// Apply a style card to every cue in `batch`, returning how many cues
+/// were styled. `batch` is treated as a set: it is sorted and deduplicated
+/// internally, indices outside `cues` are skipped (never panics), and the
+/// remaining cues get [`apply_style_card`]. Pure index semantics, matching
+/// [`apply_captions_to_model`]'s positional pairing.
+pub fn apply_style_to_batch(
+    cues: &mut [model::Subtitle],
+    batch: &[usize],
+    card: CaptionStylePreset,
+) -> usize {
+    let mut indices: Vec<usize> = batch.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut applied = 0usize;
+    for index in indices {
+        if let Some(subtitle) = cues.get_mut(index) {
+            apply_style_card(subtitle, card);
+            applied += 1;
+        }
+    }
+    applied
+}
+
 // ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
@@ -1964,7 +2599,24 @@ pub struct CaptionsPanelState {
     /// external mutation of `cues`/`selected` can leave it stale — accessors
     /// guard with `.get()`/bounds checks.
     pub selected: Option<usize>,
+    /// Batch (multi) selection: cue indices ticked via the cue-list
+    /// checkboxes, kept sorted ascending and deduplicated by
+    /// [`Self::toggle_batch_select`]. Additive to — never replaces — the
+    /// single [`Self::selected`] index above. Like `selected`, indices
+    /// are plain positions into `cues`: direct external mutation of
+    /// `cues` can leave them stale; consumers skip out-of-bounds entries
+    /// (see [`Self::apply_style_card_to_batch`]).
+    pub batch_selection: Vec<usize>,
     pub style_preset: CaptionStylePreset,
+    /// Style cards queued against cue indices by the style row (see
+    /// [`Self::apply_style_card_to_selected`]), keyed by cue index at
+    /// click time. [`CaptionCueView`] carries no style field, so this is
+    /// the panel-side bridge to `model::Subtitle::style`: the integrator
+    /// consumes it on `take_changed()` via
+    /// [`Self::apply_pending_style_cards`] (app.rs follow-up), then
+    /// [`Self::clear_pending_style_cards`]. Out-of-bounds keys are
+    /// skipped when applied.
+    pub pending_style_cards: BTreeMap<usize, CaptionStylePreset>,
     /// Draft text for the next added cue; blank falls back to
     /// [`DEFAULT_NEW_CUE_TEXT`]. Cleared after a successful add.
     pub draft_text: String,
@@ -1988,10 +2640,12 @@ pub struct CaptionsPanelState {
     /// `Default` start clean) or the last [`Self::take_changed`] /
     /// [`Self::mark_clean`]. Set only on an actual value change:
     /// successful add/delete/split/merge, a shift/nudge that moved a
-    /// time, a sort/trim/replace whose snapshot differs, and a text
-    /// edit to a different string. Selection-only moves and panel-only
-    /// fields (`draft_text`, find/replacement, `style_preset`,
-    /// `ass_style`) never set it. `pub` like the other fields here, but
+    /// time, a sort/trim/replace whose snapshot differs, a text
+    /// edit to a different string, and a style card queued for a cue
+    /// whose pending card differs. Selection-only moves (including batch
+    /// toggles) and panel-only fields (`draft_text`, find/replacement,
+    /// `style_preset` on its own, `ass_style`) never set it. `pub` like
+    /// the other fields here, but
     /// prefer [`Self::has_changed`] / [`Self::take_changed`]; direct
     /// mutation of the pub `cues` vec bypasses this flag by design.
     pub changed: bool,
@@ -2006,7 +2660,9 @@ impl CaptionsPanelState {
         Self {
             cues,
             selected: None,
+            batch_selection: Vec::new(),
             style_preset: CaptionStylePreset::default(),
+            pending_style_cards: BTreeMap::new(),
             draft_text: String::new(),
             caption_search: CaptionSearchOptions::default(),
             replacement: String::new(),
@@ -2062,6 +2718,119 @@ impl CaptionsPanelState {
     /// `None` when out of bounds.
     pub fn seek_target_for_cue(&self, index: usize) -> Option<f64> {
         self.cues.get(index).map(seek_target)
+    }
+
+    /// Toggle `index` in the batch selection, returning whether it is
+    /// selected afterwards. Maintains [`Self::batch_selection`] sorted
+    /// ascending with no duplicates (assuming it started valid/empty, as
+    /// seeding leaves it). An out-of-bounds `index` changes nothing and
+    /// reports its current membership (`false` for a normally maintained
+    /// batch). Never touches the single [`Self::selected`] index or the
+    /// `changed` flag (selection-only).
+    pub fn toggle_batch_select(&mut self, index: usize) -> bool {
+        if index >= self.cues.len() {
+            return self.batch_selection.contains(&index);
+        }
+        match self.batch_selection.binary_search(&index) {
+            Ok(pos) => {
+                self.batch_selection.remove(pos);
+                false
+            }
+            Err(pos) => {
+                self.batch_selection.insert(pos, index);
+                true
+            }
+        }
+    }
+
+    /// Whether `index` is currently in the batch selection.
+    pub fn is_batch_selected(&self, index: usize) -> bool {
+        self.batch_selection.contains(&index)
+    }
+
+    /// Number of indices in [`Self::batch_selection`] (raw length; direct
+    /// external mutation of `cues` can leave stale out-of-bounds entries
+    /// counted here until [`Self::clear_batch`] — batch consumers skip
+    /// them).
+    pub fn batch_count(&self) -> usize {
+        self.batch_selection.len()
+    }
+
+    /// Empty the batch selection. The single [`Self::selected`] index and
+    /// any queued `pending_style_cards` are left untouched.
+    pub fn clear_batch(&mut self) {
+        self.batch_selection.clear();
+    }
+
+    /// Queue `card` for the selected cue (see the `pending_style_cards`
+    /// field docs) and record it as the current [`Self::style_preset`].
+    /// Returns `false` (preset still recorded) when nothing valid is
+    /// selected; a stale out-of-bounds selection is cleared, matching
+    /// [`Self::update_selected_text`]. Sets `changed` only when the queued
+    /// card for that cue actually differs from the card already queued.
+    pub fn apply_style_card_to_selected(&mut self, card: CaptionStylePreset) -> bool {
+        self.style_preset = card;
+        let idx = match self.selected.filter(|idx| *idx < self.cues.len()) {
+            Some(idx) => idx,
+            None => {
+                self.selected = None;
+                return false;
+            }
+        };
+        if self.pending_style_cards.get(&idx) != Some(&card) {
+            self.pending_style_cards.insert(idx, card);
+            self.changed = true;
+        }
+        true
+    }
+
+    /// Queue `card` for every in-bounds cue in [`Self::batch_selection`]
+    /// (deduplicated; out-of-bounds entries skipped) and record it as the
+    /// current [`Self::style_preset`]. Returns how many distinct cues were
+    /// queued. Sets `changed` only when at least one cue's queued card
+    /// actually differs from the card already queued for it.
+    pub fn apply_style_card_to_batch(&mut self, card: CaptionStylePreset) -> usize {
+        self.style_preset = card;
+        let mut indices: Vec<usize> = self
+            .batch_selection
+            .iter()
+            .copied()
+            .filter(|&idx| idx < self.cues.len())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut applied = 0usize;
+        for idx in indices {
+            if self.pending_style_cards.get(&idx) != Some(&card) {
+                self.pending_style_cards.insert(idx, card);
+                self.changed = true;
+            }
+            applied += 1;
+        }
+        applied
+    }
+
+    /// Apply every queued pending style card onto `subtitles` (model
+    /// side, via [`apply_style_card`]), skipping out-of-bounds cue indices
+    /// and returning how many subtitles were styled. Pure read of the
+    /// queue — clear it afterwards with
+    /// [`Self::clear_pending_style_cards`]. Integrator follow-up: the
+    /// app's captions window calls this on `take_changed()` alongside
+    /// `apply_captions_to_model` (which itself preserves the old style).
+    pub fn apply_pending_style_cards(&self, subtitles: &mut [model::Subtitle]) -> usize {
+        let mut applied = 0usize;
+        for (&idx, &card) in &self.pending_style_cards {
+            if let Some(subtitle) = subtitles.get_mut(idx) {
+                apply_style_card(subtitle, card);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Drop all queued pending style cards without applying them.
+    pub fn clear_pending_style_cards(&mut self) {
+        self.pending_style_cards.clear();
     }
 
     /// Replace the selected cue's text (the panel's edit field writes
@@ -2354,16 +3123,23 @@ impl CaptionsPanelState {
 /// [`CaptionsPanelState::caption_search`] / `replacement`, applying
 /// [`CaptionsPanelState::replace_all_matches`]), the cue list (timecode
 /// range + speaker + text; clicking a row selects it), and — for the
-/// selected cue — a multiline text edit field plus "Delete cue". A final
+/// selected cue — a multiline text edit field, Split/Merge/Nudge-left/
+/// Nudge-right buttons, plus "Delete cue" (each cue-list row also carries
+/// a batch-selection checkbox bound to
+/// [`CaptionsPanelState::toggle_batch_select`], and clicking a style card
+/// queues that card for the batch when one is ticked, else the selected
+/// cue). A final
 /// export row copies the current cue
 /// list as SRT, WebVTT, or ASS ("Copy SRT" / "Copy VTT" / "Copy ASS")
 /// to the clipboard via `ui.ctx().copy_text`; the row also carries an
 /// ASS font-size drag value over [`CaptionsPanelState::ass_style`], and
-/// "Copy ASS" exports via [`build_ass_with_style`] with that style.
+/// "Copy ASS" exports via [`build_ass_with_style`] with that style. A
+/// stateless caption-QC section ([`render_caption_qc_section`]) closes
+/// the panel.
 ///
-/// `playhead_sec` is the current transport playhead, used only by the add
-/// button. Returns `Some(start_sec)` when a cue row was clicked this
-/// frame: the seek target the caller should apply to the playhead.
+/// `playhead_sec` is the current transport playhead, used by the add
+/// button and the split-at-playhead op. Returns `Some(start_sec)` when a
+/// cue row was clicked this frame: the seek target for the caller.
 pub fn render_captions_panel(
     ui: &mut Ui,
     state: &mut CaptionsPanelState,
@@ -2373,11 +3149,22 @@ pub fn render_captions_panel(
 
     ui.heading("Captions");
 
-    // Style preset (state only).
+    // Style cards: clicking one queues it for the batch when a batch
+    // selection is ticked, otherwise for the selected cue (both record
+    // `style_preset`; the model-side mapping is `apply_style_card`).
     ui.horizontal(|ui| {
         ui.label("Style:");
         for preset in CaptionStylePreset::ALL {
-            ui.selectable_value(&mut state.style_preset, preset, preset.label());
+            let clicked = ui
+                .selectable_label(state.style_preset == preset, preset.label())
+                .clicked();
+            if clicked {
+                if state.batch_count() > 0 {
+                    state.apply_style_card_to_batch(preset);
+                } else {
+                    state.apply_style_card_to_selected(preset);
+                }
+            }
         }
     });
 
@@ -2445,9 +3232,17 @@ pub fn render_captions_panel(
                         state.selected == Some(idx),
                     )
                 };
-                if ui.selectable_label(is_selected, label).clicked() {
-                    seek_target = state.click_cue(idx);
-                }
+                ui.horizontal(|ui| {
+                    // Batch checkbox: the widget flips a local copy, the
+                    // state vec (source of truth) toggles to match.
+                    let mut checked = state.is_batch_selected(idx);
+                    if ui.checkbox(&mut checked, "").changed() {
+                        state.toggle_batch_select(idx);
+                    }
+                    if ui.selectable_label(is_selected, label).clicked() {
+                        seek_target = state.click_cue(idx);
+                    }
+                });
             }
         });
 
@@ -2464,6 +3259,49 @@ pub fn render_captions_panel(
             if response.changed() && state.cues[idx].text != text_before {
                 state.changed = true;
             }
+            // Split/merge/nudge ops on the selected cue. Disabled states
+            // mirror the ops' own guards: split needs the playhead
+            // strictly inside the cue, merge needs a next cue, and a
+            // whole-cue nudge left needs a finite start above zero.
+            let (can_split, can_nudge_left, can_nudge_right) = {
+                let cue = &state.cues[idx];
+                (
+                    cue.start_sec.is_finite()
+                        && cue.end_sec.is_finite()
+                        && playhead_sec.is_finite()
+                        && cue.start_sec < playhead_sec
+                        && playhead_sec < cue.end_sec,
+                    cue.start_sec.is_finite() && cue.start_sec > 0.0,
+                    cue.start_sec.is_finite() && cue.end_sec.is_finite(),
+                )
+            };
+            let has_next = idx + 1 < state.cues.len();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_split, egui::Button::new("Split at playhead"))
+                    .clicked()
+                {
+                    state.split_selected_at_playhead(playhead_sec);
+                }
+                if ui
+                    .add_enabled(has_next, egui::Button::new("Merge with next"))
+                    .clicked()
+                {
+                    state.merge_selected_with_next();
+                }
+                if ui
+                    .add_enabled(can_nudge_left, egui::Button::new("Nudge left"))
+                    .clicked()
+                {
+                    state.shift_selected(-CUE_NUDGE_STEP_SEC);
+                }
+                if ui
+                    .add_enabled(can_nudge_right, egui::Button::new("Nudge right"))
+                    .clicked()
+                {
+                    state.shift_selected(CUE_NUDGE_STEP_SEC);
+                }
+            });
             if ui.button("Delete cue").clicked() {
                 state.delete_selected();
             }
@@ -2496,6 +3334,10 @@ pub fn render_captions_panel(
                 .copy_text(build_ass_with_style(&state.cues, &state.ass_style));
         }
     });
+
+    // Caption QC section (stateless: recomputed from the current cues
+    // every frame, lists the first 20 issues).
+    render_caption_qc_section(ui, &state.cues);
 
     seek_target
 }
@@ -3124,6 +3966,180 @@ mod tests {
     }
 
     #[test]
+    fn style_card_mapping_roundtrip_for_every_card() {
+        // Core-preset values are locked to web `SUBTITLE_STYLE_PRESETS`.
+        let bold = style_card_to_model(CaptionStylePreset::Bold);
+        assert_eq!(
+            (bold.font_family.as_str(), bold.font_size, bold.color.as_str(), bold.background_color.as_str(), bold.position.as_str()),
+            ("Impact", 32.0, "#ffff00", "rgba(0, 0, 0, 0.8)", "bottom")
+        );
+        let minimal = style_card_to_model(CaptionStylePreset::Minimal);
+        assert_eq!(
+            (minimal.font_family.as_str(), minimal.font_size, minimal.color.as_str(), minimal.background_color.as_str()),
+            ("Roboto", 22.0, "#ffffff", "transparent")
+        );
+        // Every card is distinct and round-trips through the model.
+        for (index, card) in CaptionStylePreset::ALL.iter().enumerate() {
+            let mut subtitle = model_subtitle();
+            let before = subtitle.clone();
+            apply_style_card(&mut subtitle, *card);
+            assert_eq!(subtitle.style, Some(style_card_to_model(*card)), "{card:?}");
+            assert_eq!(style_card_selected_index(&subtitle), Some(index), "{card:?}");
+            // Only `style` changes; every other model field survives.
+            assert_eq!(subtitle.id, before.id);
+            assert_eq!(subtitle.text, before.text);
+            assert_eq!(subtitle.extra, before.extra);
+            assert_eq!(subtitle.animation_style, before.animation_style);
+            assert_eq!(subtitle.words, before.words);
+        }
+    }
+
+    #[test]
+    fn style_card_selected_index_none_and_lenient_cases() {
+        // No style at all -> no card.
+        assert_eq!(style_card_selected_index(&model_subtitle()), None);
+        // A core-field mismatch (font size off the mapped literal) -> none.
+        let mut subtitle = model_subtitle();
+        apply_style_card(&mut subtitle, CaptionStylePreset::Pop);
+        subtitle.style.as_mut().expect("styled").font_size += 1.0;
+        assert_eq!(style_card_selected_index(&subtitle), None);
+        // Extra optional fields on top of a card's core fields still match.
+        let mut subtitle = model_subtitle();
+        apply_style_card(&mut subtitle, CaptionStylePreset::Pop);
+        let style = subtitle.style.as_mut().expect("styled");
+        style.stroke_color = Some("#000000".to_string());
+        style.stroke_width = Some(2.0);
+        assert_eq!(style_card_selected_index(&subtitle), Some(0));
+    }
+
+    #[test]
+    fn apply_style_to_batch_skips_oob_dedupes_and_counts() {
+        let mut subtitles = vec![model_subtitle(), model_subtitle(), model_subtitle()];
+        // Unsorted, duplicated, and out-of-bounds indices in one batch.
+        let applied = apply_style_to_batch(
+            &mut subtitles,
+            &[2, 99, 0, 2, 5],
+            CaptionStylePreset::Bold,
+        );
+        assert_eq!(applied, 2);
+        let bold = Some(style_card_to_model(CaptionStylePreset::Bold));
+        assert_eq!(subtitles[0].style, bold);
+        assert_eq!(subtitles[1].style, None, "untouched cue keeps its style");
+        assert_eq!(subtitles[2].style, bold);
+        assert_eq!(
+            apply_style_to_batch(&mut subtitles, &[], CaptionStylePreset::Pop),
+            0
+        );
+        assert_eq!(
+            apply_style_to_batch(&mut subtitles, &[42], CaptionStylePreset::Pop),
+            0
+        );
+    }
+
+    #[test]
+    fn batch_toggle_keeps_sorted_unique_and_clear_resets() {
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "a"), cue(2.0, 3.0, "b"), cue(4.0, 5.0, "c")],
+            selected: Some(1),
+            ..CaptionsPanelState::default()
+        };
+        assert!(state.batch_selection.is_empty());
+        assert_eq!(state.batch_count(), 0);
+        // Insert out of order: the vec stays sorted ascending.
+        assert!(state.toggle_batch_select(2));
+        assert!(state.toggle_batch_select(0));
+        assert_eq!(state.batch_selection, vec![0, 2]);
+        assert!(state.is_batch_selected(0) && state.is_batch_selected(2));
+        assert!(!state.is_batch_selected(1));
+        assert_eq!(state.batch_count(), 2);
+        // Toggling a ticked index removes it (never duplicates).
+        assert!(!state.toggle_batch_select(2));
+        assert_eq!(state.batch_selection, vec![0]);
+        // Out-of-bounds toggle is a no-op.
+        assert!(!state.toggle_batch_select(99));
+        assert_eq!(state.batch_selection, vec![0]);
+        // Batch ops never disturb the single selection or the dirty flag.
+        assert_eq!(state.selected, Some(1));
+        assert!(!state.has_changed());
+        state.clear_batch();
+        assert!(state.batch_selection.is_empty());
+        assert_eq!(state.batch_count(), 0);
+        assert_eq!(state.selected, Some(1));
+    }
+
+    #[test]
+    fn pending_style_cards_selected_batch_and_model_apply() {
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 1.0, "a"), cue(2.0, 3.0, "b"), cue(4.0, 5.0, "c")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        // Selected-cue queueing dirties once; re-queueing the same card is clean.
+        assert!(state.apply_style_card_to_selected(CaptionStylePreset::Bold));
+        assert_eq!(state.style_preset, CaptionStylePreset::Bold);
+        assert!(state.has_changed());
+        state.mark_clean();
+        assert!(state.apply_style_card_to_selected(CaptionStylePreset::Bold));
+        assert!(!state.has_changed(), "identical queued card is a no-op");
+        // Batch queueing covers every ticked cue, distinct-counted.
+        state.toggle_batch_select(0);
+        state.toggle_batch_select(2);
+        assert_eq!(
+            state.apply_style_card_to_batch(CaptionStylePreset::Minimal),
+            2
+        );
+        assert_eq!(state.pending_style_cards.len(), 2);
+        assert_eq!(
+            state.pending_style_cards.get(&2),
+            Some(&CaptionStylePreset::Minimal)
+        );
+        // Consuming the queue styles the model cues; cue 1 is untouched.
+        let mut subtitles = vec![model_subtitle(), model_subtitle(), model_subtitle()];
+        assert_eq!(state.apply_pending_style_cards(&mut subtitles), 2);
+        assert_eq!(subtitles[0].style, Some(style_card_to_model(CaptionStylePreset::Minimal)));
+        assert_eq!(subtitles[1].style, None);
+        assert_eq!(subtitles[2].style, Some(style_card_to_model(CaptionStylePreset::Minimal)));
+        state.clear_pending_style_cards();
+        assert!(state.pending_style_cards.is_empty());
+        assert_eq!(state.apply_pending_style_cards(&mut subtitles), 0);
+        // Nothing selected: preset is recorded, nothing queued.
+        let mut empty = CaptionsPanelState::default();
+        assert!(!empty.apply_style_card_to_selected(CaptionStylePreset::Pop));
+        assert_eq!(empty.style_preset, CaptionStylePreset::Pop);
+        assert!(empty.pending_style_cards.is_empty());
+    }
+
+    #[test]
+    fn render_panel_ops_smoke_headless() {
+        // Headless egui smoke (house pattern): rendering the full panel —
+        // style row, batch checkboxes, selected-cue Split/Merge/Nudge
+        // buttons — with no input events must not panic and must not
+        // mutate the cues (buttons only fire on real clicks).
+        let ctx = egui::Context::default();
+        let mut state = CaptionsPanelState {
+            cues: vec![cue(0.0, 2.0, "hello world"), cue(3.0, 5.0, "next cue")],
+            selected: Some(0),
+            ..CaptionsPanelState::default()
+        };
+        let before = state.cues.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_captions_panel(ui, &mut state, 1.0);
+            });
+        });
+        assert_eq!(state.cues, before, "render without clicks mutates nothing");
+        assert_eq!(state.selected, Some(0));
+        // Empty panel renders too.
+        let mut empty = CaptionsPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_captions_panel(ui, &mut empty, 0.0);
+            });
+        });
+        assert!(empty.cues.is_empty());
+    }
+
+    #[test]
     fn timecode_range_formats_both_ends() {
         let c = cue(65.5, 68.0, "hi");
         assert_eq!(c.timecode_range(), "01:05.5 – 01:08.0");
@@ -3364,6 +4380,8 @@ mod tests {
             "WEBVTT - a title follows the header\r\n\r\n",
             "NOTE this block is skipped\r\nstill skipped\r\n\r\n",
             "NOTE\r\na multiline note\r\n\r\n",
+            "REGION\r\nid:fred\r\n\r\n",
+            "STYLE\r\n::cue { color: lime }\r\n\r\n",
             "cue-1\r\n00:00:01.000 --> 00:00:02.500 align:start position:0%\r\nStyled\r\n\r\n",
             "00:03.000 --> 00:04.500\r\nsecond cue without identifier",
         );
@@ -4952,5 +5970,311 @@ mod tests {
         state.caption_search.query = "zzz".to_string();
         assert_eq!(state.replace_all_matches(), 0);
         assert!(!state.has_changed());
+    }
+
+    // -- caption QC: web `checkCaptions` parity ----------------------------
+
+    fn qc_kinds(cues: &[CaptionCueView]) -> Vec<CaptionQcKind> {
+        run_caption_qc(cues).iter().map(|issue| issue.kind).collect()
+    }
+
+    #[test]
+    fn caption_qc_constants_and_kind_codes_match_web_defaults() {
+        // `DEFAULT_CAPTION_QC` verbatim (`caption-qc.ts:66-75`).
+        assert_eq!(CAPTION_QC_FRAME_RATE, 25.0);
+        assert_eq!(CAPTION_QC_MAX_CPS, 17.0);
+        assert_eq!(CAPTION_QC_MAX_WPM, 180.0);
+        assert_eq!(CAPTION_QC_MAX_LINES, 2);
+        assert_eq!(CAPTION_QC_MAX_CHARS_PER_LINE, 42);
+        assert_eq!(CAPTION_QC_MIN_DURATION_SEC, 5.0 / 6.0);
+        assert_eq!(CAPTION_QC_MAX_DURATION_SEC, 7.0);
+        assert_eq!(CAPTION_QC_MIN_GAP_FRAMES, 2.0);
+        assert_eq!(CAPTION_QC_MAX_LISTED_ISSUES, 20);
+        // Web's nine `CaptionQcCode`s, in web's declaration order.
+        let codes: Vec<&str> = [
+            CaptionQcKind::EmptyText,
+            CaptionQcKind::TooFastReading,
+            CaptionQcKind::TooFastWords,
+            CaptionQcKind::TooManyLines,
+            CaptionQcKind::TooLongText,
+            CaptionQcKind::VeryShortDuration,
+            CaptionQcKind::VeryLongDuration,
+            CaptionQcKind::GapTooShort,
+            CaptionQcKind::OverlappingCues,
+        ]
+        .iter()
+        .map(|&kind| kind.code())
+        .collect();
+        assert_eq!(
+            codes,
+            [
+                "empty",
+                "cps",
+                "wpm",
+                "max-lines",
+                "max-chars",
+                "min-duration",
+                "max-duration",
+                "gap",
+                "overlap"
+            ]
+        );
+    }
+
+    #[test]
+    fn caption_qc_empty_cues_clean_cues_and_summary_strings() {
+        assert_eq!(run_caption_qc(&[]), vec![]);
+        assert_eq!(qc_summary(&[]), "No issues");
+
+        // Web's well-formed fixture (`caption-qc.test.ts:16-21`).
+        let clean = vec![
+            cue(1.0, 3.5, "A calm sentence."),
+            cue(4.0, 6.5, "Another one here."),
+        ];
+        assert_eq!(run_caption_qc(&clean), vec![]);
+        assert_eq!(qc_summary(&run_caption_qc(&clean)), "No issues");
+
+        // Exact summary templates: always plural "issues", even for 1.
+        let one = vec![CaptionQcIssue {
+            cue_index: 0,
+            kind: CaptionQcKind::EmptyText,
+            message: "Cue 1 has no text.".to_string(),
+        }];
+        assert_eq!(qc_summary(&one), "1 caption issues");
+        let mut three = one.clone();
+        three.extend(one.iter().cloned());
+        assert_eq!(qc_summary(&three), "3 caption issues");
+    }
+
+    #[test]
+    fn caption_qc_empty_text_is_only_issue_and_markup_is_ignored() {
+        let issues = run_caption_qc(&[cue(1.0, 3.0, "  \n ")]);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].cue_index, 0);
+        assert_eq!(issues[0].kind, CaptionQcKind::EmptyText);
+        assert_eq!(issues[0].message, "Cue 1 has no text.");
+
+        // `visibleRows` parity: tags and `{\...}` blocks stripped,
+        // rows trimmed, blank rows dropped (`caption-qc.test.ts:66`).
+        assert_eq!(
+            caption_qc_visible_rows("<i>a</i>\n{\\an8}b"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            caption_qc_visible_rows("a\n\n b \r\nc"),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // Markup does not count toward cps (`caption-qc.test.ts:67`):
+        // 30 visible chars over 2s is 15cps, under the 17 limit.
+        let marked = format!("<i>{}</i>", "x".repeat(30));
+        assert_eq!(qc_kinds(&[cue(1.0, 3.0, &marked)]), vec![]);
+
+        // Web early-return quirk: an empty cue never updates the
+        // latest-end tracking, so the following cue sees no gap or
+        // overlap from it (`caption-qc.ts:120-123` returns first).
+        let cues = vec![cue(0.0, 10.0, ""), cue(11.0, 13.0, "ok")];
+        assert_eq!(qc_kinds(&cues), vec![CaptionQcKind::EmptyText]);
+    }
+
+    #[test]
+    fn caption_qc_cps_threshold_boundary_and_message() {
+        // 36 chars / 2s = 18cps > 17 (web warning fixture, minus the
+        // severity the native struct does not carry).
+        let fast = [cue(0.0, 2.0, &"x".repeat(36))];
+        let issues = run_caption_qc(&fast);
+        assert_eq!(qc_kinds(&fast), vec![CaptionQcKind::TooFastReading]);
+        assert_eq!(
+            issues[0].message,
+            "Cue 1 reads at 18 characters/second (limit 17)."
+        );
+        // Exactly at the limit (34 / 2s = 17cps) is not flagged.
+        assert_eq!(qc_kinds(&[cue(0.0, 2.0, &"x".repeat(34))]), vec![]);
+    }
+
+    #[test]
+    fn caption_qc_wpm_threshold_boundary_and_message() {
+        // 7 words / 2s = 210wpm > 180, at only 6.5cps.
+        let fast = [cue(0.0, 2.0, "a b c d e f g")];
+        let issues = run_caption_qc(&fast);
+        assert_eq!(qc_kinds(&fast), vec![CaptionQcKind::TooFastWords]);
+        assert_eq!(
+            issues[0].message,
+            "Cue 1 reads at 210 words/minute (limit 180)."
+        );
+        // Exactly 180wpm (6 words / 2s) is not flagged.
+        assert_eq!(qc_kinds(&[cue(0.0, 2.0, "a b c d e f")]), vec![]);
+    }
+
+    #[test]
+    fn caption_qc_max_lines_and_chars_boundaries() {
+        // Long durations below also trip max-duration (8s > 7s); assert
+        // on the specific kind, as web's test does with `toContain`.
+        let issues = run_caption_qc(&[cue(1.0, 9.0, "one\ntwo\nthree")]);
+        assert!(issues
+            .iter()
+            .any(|i| i.kind == CaptionQcKind::TooManyLines));
+        assert_eq!(
+            issues
+                .iter()
+                .find(|i| i.kind == CaptionQcKind::TooManyLines)
+                .expect("max-lines issue")
+                .message,
+            "Cue 1 has 3 rows (limit 2)."
+        );
+        // Exactly 2 rows is fine.
+        assert_eq!(qc_kinds(&[cue(1.0, 4.0, "one\ntwo")]), vec![]);
+
+        let issues = run_caption_qc(&[cue(1.0, 9.0, &"x".repeat(43))]);
+        assert_eq!(
+            issues
+                .iter()
+                .find(|i| i.kind == CaptionQcKind::TooLongText)
+                .expect("max-chars issue")
+                .message,
+            "Cue 1 has a row of 43 characters (limit 42)."
+        );
+        // Exactly 42 chars in a row is fine (`caption-qc.test.ts:43`).
+        assert!(!qc_kinds(&[cue(1.0, 9.0, &"x".repeat(42))])
+            .contains(&CaptionQcKind::TooLongText));
+    }
+
+    #[test]
+    fn caption_qc_duration_boundaries() {
+        let issues = run_caption_qc(&[cue(1.0, 1.5, "ok")]);
+        assert_eq!(qc_kinds(&[cue(1.0, 1.5, "ok")]), vec![CaptionQcKind::VeryShortDuration]);
+        assert_eq!(
+            issues[0].message,
+            "Cue 1 is on screen for 0.5s (minimum 0.83s)."
+        );
+        // Exactly 5/6s is not flagged; just under it is.
+        assert!(!qc_kinds(&[cue(1.0, 1.0 + 5.0 / 6.0, "ok")])
+            .contains(&CaptionQcKind::VeryShortDuration));
+        assert!(qc_kinds(&[cue(1.0, 1.0 + 5.0 / 6.0 - 0.01, "ok")])
+            .contains(&CaptionQcKind::VeryShortDuration));
+
+        let issues = run_caption_qc(&[cue(1.0, 9.0, "ok")]);
+        assert_eq!(qc_kinds(&[cue(1.0, 9.0, "ok")]), vec![CaptionQcKind::VeryLongDuration]);
+        assert_eq!(
+            issues[0].message,
+            "Cue 1 is on screen for 8s (maximum 7s)."
+        );
+        // Exactly 7s is not flagged; just over it is.
+        assert_eq!(qc_kinds(&[cue(1.0, 8.0, "ok")]), vec![]);
+        assert!(qc_kinds(&[cue(1.0, 8.01, "ok")]).contains(&CaptionQcKind::VeryLongDuration));
+    }
+
+    #[test]
+    fn caption_qc_gap_and_overlap_boundaries() {
+        // 1 frame (0.04s at 25fps) and touching (0 frames) are both
+        // under the 2-frame minimum; exactly 2 frames is fine
+        // (`caption-qc.test.ts:52-62`).
+        let near = vec![cue(1.0, 3.0, "one"), cue(3.0 + 1.0 / 25.0, 5.0, "two")];
+        let issues = run_caption_qc(&near);
+        assert_eq!(qc_kinds(&near), vec![CaptionQcKind::GapTooShort]);
+        assert_eq!(
+            issues[0].message,
+            "Only 1 frame(s) between cue 1 and cue 2 (minimum 2)."
+        );
+
+        let touching = vec![cue(1.0, 3.0, "one"), cue(3.0, 5.0, "two")];
+        let issues = run_caption_qc(&touching);
+        assert_eq!(qc_kinds(&touching), vec![CaptionQcKind::GapTooShort]);
+        assert_eq!(
+            issues[0].message,
+            "Only 0 frame(s) between cue 1 and cue 2 (minimum 2)."
+        );
+
+        let ok = vec![cue(1.0, 3.0, "one"), cue(3.0 + 2.0 / 25.0, 5.0, "two")];
+        assert_eq!(qc_kinds(&ok), vec![]);
+
+        let over = vec![cue(1.0, 3.0, "one"), cue(2.5, 5.0, "two")];
+        let issues = run_caption_qc(&over);
+        assert_eq!(qc_kinds(&over), vec![CaptionQcKind::OverlappingCues]);
+        assert_eq!(issues[0].cue_index, 1);
+        assert_eq!(issues[0].message, "Cue 2 starts 0.5s before cue 1 ends.");
+
+        // Overlap is measured against the *latest* earlier end, not
+        // the immediate predecessor: cue 3 still overlaps the long
+        // cue 1 (web `caption-qc.ts:111`).
+        let long = vec![
+            cue(0.0, 10.0, "one"),
+            cue(1.0, 2.0, "two"),
+            cue(5.0, 6.0, "three"),
+        ];
+        let overlaps: Vec<&str> = run_caption_qc(&long)
+            .iter()
+            .filter(|i| i.kind == CaptionQcKind::OverlappingCues)
+            .map(|i| i.message.as_str())
+            .collect();
+        assert_eq!(
+            overlaps,
+            [
+                "Cue 2 starts 9s before cue 1 ends.",
+                "Cue 3 starts 5s before cue 1 ends."
+            ]
+        );
+    }
+
+    #[test]
+    fn caption_qc_inverted_and_zero_durations_surface_as_too_short() {
+        // No inverted-time kind exists on web (or here): a negative or
+        // zero duration is simply under the 5/6s minimum, and cps/wpm
+        // are skipped by web's `duration > 0` guard.
+        let inverted = run_caption_qc(&[cue(3.0, 2.0, "ok")]);
+        assert_eq!(
+            inverted.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![CaptionQcKind::VeryShortDuration]
+        );
+        assert_eq!(
+            inverted[0].message,
+            "Cue 1 is on screen for -1s (minimum 0.83s)."
+        );
+        assert_eq!(
+            qc_kinds(&[cue(2.0, 2.0, "ok")]),
+            vec![CaptionQcKind::VeryShortDuration]
+        );
+    }
+
+    #[test]
+    fn caption_qc_sorts_by_time_but_keeps_input_cue_index() {
+        // Input is deliberately reverse-chronological. Processing (and
+        // the 1-based numbers in messages) follow time order, issues
+        // come back sorted by cue time, but `cue_index` stays the
+        // 0-based index into this input slice.
+        let cues = vec![cue(10.0, 10.5, "late"), cue(4.0, 4.5, "early")];
+        let issues = run_caption_qc(&cues);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].cue_index, 1);
+        assert_eq!(
+            issues[0].message,
+            "Cue 1 is on screen for 0.5s (minimum 0.83s)."
+        );
+        assert_eq!(issues[1].cue_index, 0);
+        assert_eq!(
+            issues[1].message,
+            "Cue 2 is on screen for 0.5s (minimum 0.83s)."
+        );
+        // Pure: the input order is untouched.
+        assert_eq!(cues[0].start_sec, 10.0);
+        assert_eq!(cues[1].start_sec, 4.0);
+        // Display lines resolve the timecode through the input index.
+        let lines = caption_qc_display_lines(&cues, &issues);
+        assert_eq!(
+            lines[0],
+            format!("{} {}", cues[1].timecode_range(), issues[0].message)
+        );
+    }
+
+    #[test]
+    fn caption_qc_display_lines_cap_at_twenty() {
+        let cues: Vec<CaptionCueView> = (0..25)
+            .map(|i| cue(i as f64 * 2.0, i as f64 * 2.0 + 0.5, "ok"))
+            .collect();
+        let issues = run_caption_qc(&cues);
+        assert_eq!(issues.len(), 25);
+        assert_eq!(qc_summary(&issues), "25 caption issues");
+        let lines = caption_qc_display_lines(&cues, &issues);
+        assert_eq!(lines.len(), CAPTION_QC_MAX_LISTED_ISSUES);
+        assert!(lines[0].starts_with(&cues[0].timecode_range()));
     }
 }

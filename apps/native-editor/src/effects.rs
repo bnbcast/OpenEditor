@@ -101,6 +101,24 @@
 //! (the input is never mutated), so non-finite values serialize as
 //! neutral `0` rather than failing.
 //!
+//! User-preset persistence (T1742, migration 3.6.1 presets
+//! persistence gap): presets were previously built-in only —
+//! [`EFFECT_PRESETS`] is a static table of [`EffectPreset`] values
+//! whose `&'static str` name/description cannot hold a name loaded
+//! from disk, and there was no user-preset storage (nor any serde
+//! derive on [`EffectState`] to reuse — see above). User presets are
+//! therefore a separate owned wrapper, [`UserEffectPreset`]
+//! (`name: String` + `state: EffectState`), persisted as a pretty
+//! JSON array of `{"name", "state"}` objects (the nested `state`
+//! reusing the standalone keys above) at [`user_presets_path`] via
+//! [`save_user_presets`] / [`load_user_presets`], with
+//! [`upsert_user_preset`] / [`remove_user_preset`] as the in-memory
+//! by-name editing operations. Built-in and user presets remain
+//! separate collections (nothing here merges, shadows or persists
+//! the built-ins); an integrator loads/saves around its own
+//! preset-editing UI — this section is pure file IO plus Vec ops,
+//! with no panel wiring.
+//!
 //! Clip entry/exit animation builders (T1667, migration 3.6.2
 //! partial): pure [`ClipAnimation`] / [`animation_progress`] /
 //! [`sample_animation`] / [`animation_filter_chain`] helpers for the
@@ -147,7 +165,7 @@
 
 use egui::{RichText, Slider, Ui};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Minimum brightness / contrast / saturation slider value.
 pub const MIN_ADJUSTMENT: f32 = -100.0;
@@ -1125,6 +1143,374 @@ pub fn model_effects_from_state(states: &[EffectState]) -> Vec<crate::model::Eff
         }
     }
     effects
+}
+
+// --- User preset persistence (T1742, migration 3.6.1 presets gap) -------
+
+/// File name of the persisted user-presets JSON inside the config
+/// directory (see [`user_presets_path`]).
+pub const USER_PRESETS_FILE_NAME: &str = "effects-presets.json";
+
+/// One user-saved effect preset: an owned name plus the
+/// [`EffectState`] to apply (the persisted counterpart of a built-in
+/// [`EffectPreset`]).
+///
+/// This is a separate type from [`EffectPreset`] because the
+/// built-in's `&'static str` name/description cannot hold a name
+/// loaded from disk (see the module docs); [`EffectState`] likewise
+/// has no serde derive to reuse, so the JSON handling below builds
+/// and parses `serde_json::Value` objects, delegating the nested
+/// state to [`effects_from_json`]’s standalone format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserEffectPreset {
+    /// Display / lookup name, e.g. `"My Look"`. Stored verbatim;
+    /// matching (see [`upsert_user_preset`] / [`remove_user_preset`])
+    /// trims surrounding whitespace and ignores ASCII case, like
+    /// [`preset_by_name`]. A name that is empty after trimming is
+    /// rejected by [`save_user_presets`] / [`load_user_presets`].
+    pub name: String,
+    /// The adjustments to copy into a state on apply (through
+    /// [`apply_preset`]-style overwrite semantics at the call site,
+    /// or by cloning the state directly).
+    pub state: EffectState,
+}
+
+impl UserEffectPreset {
+    /// Build a user preset from a name and a state.
+    ///
+    /// Both are stored verbatim (no trimming or sanitizing):
+    /// [`save_user_presets`] persists a sanitized copy of the state
+    /// and rejects blank names, and [`load_user_presets`] sanitizes
+    /// every loaded state.
+    pub fn new(name: impl Into<String>, state: EffectState) -> Self {
+        Self {
+            name: name.into(),
+            state,
+        }
+    }
+}
+
+/// `std::env` value `name` as a path, treating unset, empty, and
+/// whitespace-only values as absent; non-UTF-8 values are kept as-is
+/// (mirrors the `env_path` helper in `fonts.rs`).
+fn user_presets_env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(text) = path.to_str() {
+        if text.trim().is_empty() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Home directory from the environment only: `USERPROFILE` then
+/// `HOME` on Windows, `HOME` then `USERPROFILE` elsewhere; `None`
+/// when neither is set and non-blank (mirrors `fonts.rs::home_dir`).
+fn user_presets_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        user_presets_env_path("USERPROFILE").or_else(|| user_presets_env_path("HOME"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        user_presets_env_path("HOME").or_else(|| user_presets_env_path("USERPROFILE"))
+    }
+}
+
+/// Default location of the persisted user presets:
+/// `effects-presets.json` inside the per-user config directory —
+///
+/// - `$APPDATA/openeditor/` when `APPDATA` is set and non-blank,
+/// - else `$XDG_CONFIG_HOME/openeditor/` when `XDG_CONFIG_HOME` is
+///   set and non-blank,
+/// - else `<home>/.config/openeditor/` (`HOME`, with `USERPROFILE`
+///   as the fallback on Windows and vice versa elsewhere — see
+///   `user_presets_home_dir`),
+/// - else the relative path `.config/openeditor/`.
+///
+/// Resolved with `std::env` only (no platform/user crates), mirroring
+/// the `fonts.rs::user_fonts_dir` convention and the precedence of
+/// `settings.rs::config_dir` (`APPDATA` before `XDG_CONFIG_HOME`
+/// before `<home>/.config`; note this uses the lowercase
+/// `openeditor` directory name as specified for this file, unlike
+/// settings’ `OpenEditor`). The result is never empty. The directory
+/// is not created here — [`save_user_presets`] creates it.
+pub fn user_presets_path() -> PathBuf {
+    user_presets_path_with(
+        user_presets_env_path("APPDATA").as_deref(),
+        user_presets_env_path("XDG_CONFIG_HOME").as_deref(),
+        user_presets_home_dir().as_deref(),
+    )
+}
+
+/// Pure core of [`user_presets_path`] over already-read environment
+/// values, so every precedence shape is testable without mutating
+/// process environment (mirroring `fonts.rs::user_fonts_dir_with`).
+fn user_presets_path_with(
+    appdata: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = appdata {
+        return dir.join("openeditor").join(USER_PRESETS_FILE_NAME);
+    }
+    if let Some(dir) = xdg_config_home {
+        return dir.join("openeditor").join(USER_PRESETS_FILE_NAME);
+    }
+    if let Some(home) = home {
+        return home
+            .join(".config")
+            .join("openeditor")
+            .join(USER_PRESETS_FILE_NAME);
+    }
+    PathBuf::from(".config")
+        .join("openeditor")
+        .join(USER_PRESETS_FILE_NAME)
+}
+
+/// Save `presets` to `path` as a pretty-printed JSON array of
+/// `{"name": ..., "state": {...}}` objects, where each nested
+/// `state` uses exactly the standalone [`effects_to_json`] keys
+/// (`brightness` / `contrast` / `saturation` / `blur_px` numbers in
+/// slider units, `enabled` bool). An empty slice serializes as
+/// `"[]"`.
+///
+/// Parent directories are created when missing (unlike
+/// [`save_effects_to_path`], whose caller owns the parent), and the
+/// write is atomic: the JSON goes to a sibling `.json.tmp` file
+/// (`path.with_extension("json.tmp")`) that is then renamed over
+/// the destination, with the settings.rs `Settings::save_to_path`
+/// Windows retry — on a failed rename the destination is removed
+/// (best-effort) and the rename retried once, and if that also
+/// fails the temp file is removed and the first error returned —
+/// so an interrupted save cannot leave a half-written file at
+/// `path` (`settings.rs`, `save_to_path`).
+///
+/// Each state is sanitized on a copy first (the slice is never
+/// mutated), so a round trip through [`load_user_presets`]
+/// preserves every in-range preset exactly (names stored verbatim)
+/// and clamps the rest. A preset whose name is empty after trimming
+/// is an `Err` naming its index and `path` (nothing is written),
+/// which keeps every successfully saved file loadable. IO and
+/// serialization failures are `Err`s describing `path`.
+pub fn save_user_presets(path: &Path, presets: &[UserEffectPreset]) -> Result<(), String> {
+    for (index, preset) in presets.iter().enumerate() {
+        if preset.name.trim().is_empty() {
+            return Err(format!(
+                "invalid user preset in {}: presets[{index}].name: \
+                 preset name must not be empty",
+                path.display()
+            ));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create directory for user presets at {}: {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    let entries: Vec<serde_json::Value> = presets
+        .iter()
+        .map(|preset| {
+            let mut clean = preset.state.clone();
+            clean.sanitize();
+            serde_json::json!({
+                "name": preset.name,
+                "state": {
+                    "brightness": f64::from(clean.brightness),
+                    "contrast": f64::from(clean.contrast),
+                    "saturation": f64::from(clean.saturation),
+                    "blur_px": f64::from(clean.blur_px),
+                    "enabled": clean.enabled,
+                },
+            })
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&serde_json::Value::Array(entries))
+        .map_err(|e| format!("failed to serialize user presets for {}: {e}", path.display()))?;
+    // Atomic sibling-temp rename, mirroring
+    // `settings.rs::Settings::save_to_path`: write a `.json.tmp`
+    // sibling, rename it over the destination, and on a failed
+    // rename (Windows refuses to replace an existing file) remove
+    // the destination best-effort and retry once.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| {
+        format!(
+            "failed to write user presets to {}: {e}",
+            tmp.display()
+        )
+    })?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!(
+                        "failed to save user presets to {}: {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Parse the user-presets JSON written by [`save_user_presets`].
+///
+/// The top level must be a JSON array of objects, each carrying a
+/// string `name` (non-empty after trimming) and a `state` object in
+/// the standalone [`effects_from_json`] format; unknown keys are
+/// ignored. Errors name the offending preset index
+/// (`presets[<i>].name` / `presets[<i>].state.…`). Every state is
+/// sanitized (via [`effects_from_json`]) before being returned.
+/// Duplicate names (only possible in a hand-edited file, since
+/// [`upsert_user_preset`] keeps at most one entry per name) are
+/// preserved as stored.
+fn user_presets_from_json(json: &str) -> Result<Vec<UserEffectPreset>, String> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("invalid user presets JSON: {e}"))?;
+    let entries = value.as_array().ok_or_else(|| {
+        format!(
+            "invalid user presets JSON: expected a top-level array of \
+             preset objects, found {}",
+            json_type_name(&value)
+        )
+    })?;
+    let mut presets = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            format!(
+                "presets[{index}]: expected an object, found {}",
+                json_type_name(entry)
+            )
+        })?;
+        let name_value = object
+            .get("name")
+            .ok_or_else(|| format!("presets[{index}].name: missing preset name"))?;
+        let name = name_value.as_str().ok_or_else(|| {
+            format!(
+                "presets[{index}].name: expected a string, found {}",
+                json_type_name(name_value)
+            )
+        })?;
+        if name.trim().is_empty() {
+            return Err(format!(
+                "presets[{index}].name: preset name must not be empty"
+            ));
+        }
+        let state_value = object
+            .get("state")
+            .ok_or_else(|| format!("presets[{index}].state: missing preset state"))?;
+        // Reuse the standalone states parser (its sanitizing and
+        // per-field type checks included) on a one-element array,
+        // remapping its `effects[0]` index prefix to this preset's
+        // `presets[<i>].state`.
+        let state_json = serde_json::to_string(state_value)
+            .map_err(|e| format!("presets[{index}].state: {e}"))?;
+        let states = effects_from_json(&format!("[{state_json}]")).map_err(|e| {
+            e.replace("effects[0]", &format!("presets[{index}].state"))
+        })?;
+        let state = states.into_iter().next().ok_or_else(|| {
+            format!("presets[{index}].state: missing preset state")
+        })?;
+        presets.push(UserEffectPreset {
+            name: name.to_string(),
+            state,
+        });
+    }
+    Ok(presets)
+}
+
+/// Read user presets previously written by [`save_user_presets`].
+///
+/// A missing file (including a missing parent directory) is
+/// `Ok(vec![])` — the first-run case, with no presets saved yet.
+/// Any other read failure, malformed JSON, a non-array top level,
+/// or a malformed entry (missing/non-string/blank `name`, missing
+/// or wrongly-typed `state` fields — see `user_presets_from_json`)
+/// is an `Err` naming `path` (entry errors also name the preset
+/// index). Unlike [`load_effects_from_path`], a missing file is
+/// therefore not an error here.
+pub fn load_user_presets(path: &Path) -> Result<Vec<UserEffectPreset>, String> {
+    let json = match std::fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "failed to read user presets from {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    user_presets_from_json(&json)
+        .map_err(|e| format!("invalid user presets in {}: {e}", path.display()))
+}
+
+/// Insert `preset` into `presets`, replacing the existing entry with
+/// the same name in place (position preserved; the new entry —
+/// including its name spelling — wins wholesale).
+///
+/// Name matching trims surrounding whitespace and ignores ASCII
+/// case on both sides, mirroring [`preset_by_name`], so upserting
+/// `"vivid"` over a stored `"Vivid"` (or `"  Vivid  "`) replaces it
+/// instead of appending a near-duplicate. Only the first matching
+/// entry is replaced (a hand-edited file loaded via
+/// [`load_user_presets`] could contain duplicates; files written
+/// through this function contain at most one entry per name). A
+/// preset whose name is empty after trimming is not stored at all
+/// (blank names are rejected by [`save_user_presets`], so storing
+/// one could never persist). Pure Vec operation; the caller owns
+/// saving with [`save_user_presets`] afterwards if it wants the
+/// change persisted.
+pub fn upsert_user_preset(presets: &mut Vec<UserEffectPreset>, preset: UserEffectPreset) {
+    let needle = preset.name.trim().to_string();
+    if needle.is_empty() {
+        return;
+    }
+    if let Some(existing) = presets
+        .iter_mut()
+        .find(|existing| existing.name.trim().eq_ignore_ascii_case(&needle))
+    {
+        *existing = preset;
+    } else {
+        presets.push(preset);
+    }
+}
+
+/// Remove the first preset named `name` from `presets`, returning
+/// `true` if one was removed and `false` if none matched (the slice
+/// is then unchanged).
+///
+/// Matching trims surrounding whitespace and ignores ASCII case,
+/// mirroring [`preset_by_name`]; an empty/whitespace-only `name`
+/// never matches. Pure Vec operation; the caller owns saving with
+/// [`save_user_presets`] afterwards if it wants the removal
+/// persisted.
+pub fn remove_user_preset(presets: &mut Vec<UserEffectPreset>, name: &str) -> bool {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if let Some(index) = presets
+        .iter()
+        .position(|preset| preset.name.trim().eq_ignore_ascii_case(needle))
+    {
+        presets.remove(index);
+        true
+    } else {
+        false
+    }
 }
 
 // --- Clip entry animation builders (T1667, migration 3.6.2 partial) -----
@@ -2495,6 +2881,263 @@ mod tests {
         assert!(load_effects_from_path(&dir.join("absent.json")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- user preset persistence (T1742, migration 3.6.1) ----------------
+
+    fn user_preset(name: &str, preset_state: EffectState) -> UserEffectPreset {
+        UserEffectPreset {
+            name: name.to_string(),
+            state: preset_state,
+        }
+    }
+
+    #[test]
+    fn user_presets_path_pure_core_precedence_and_fallbacks() {
+        // APPDATA wins over XDG_CONFIG_HOME and home.
+        assert_eq!(
+            user_presets_path_with(
+                Some(Path::new("/appdata")),
+                Some(Path::new("/xdg-config")),
+                Some(Path::new("/home/u")),
+            ),
+            Path::new("/appdata")
+                .join("openeditor")
+                .join(USER_PRESETS_FILE_NAME)
+        );
+        // XDG_CONFIG_HOME next, then <home>/.config/openeditor.
+        assert_eq!(
+            user_presets_path_with(None, Some(Path::new("/xdg-config")), Some(Path::new("/home/u"))),
+            Path::new("/xdg-config")
+                .join("openeditor")
+                .join(USER_PRESETS_FILE_NAME)
+        );
+        assert_eq!(
+            user_presets_path_with(None, None, Some(Path::new("/home/u"))),
+            Path::new("/home/u")
+                .join(".config")
+                .join("openeditor")
+                .join(USER_PRESETS_FILE_NAME)
+        );
+        // No usable env at all: a relative fallback, never empty.
+        let bare = user_presets_path_with(None, None, None);
+        assert_eq!(
+            bare,
+            PathBuf::from(".config")
+                .join("openeditor")
+                .join(USER_PRESETS_FILE_NAME)
+        );
+        assert!(!bare.as_os_str().is_empty());
+        // The env-reading wrapper keeps the documented file name.
+        let path = user_presets_path();
+        assert!(!path.as_os_str().is_empty());
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(USER_PRESETS_FILE_NAME)
+        );
+        assert!(path.ends_with(USER_PRESETS_FILE_NAME), "{path:?}");
+    }
+
+    #[test]
+    fn user_preset_save_load_roundtrip_in_temp_dir() {
+        let dir = temp_dir("user-presets-roundtrip");
+        // Nested path: the parent directories do not exist yet and
+        // save_user_presets must create them (settings.rs pattern).
+        let path = dir.join("nested").join("deep").join(USER_PRESETS_FILE_NAME);
+
+        let mut disabled = state(-50.0, 12.5, -25.0, 2.5);
+        disabled.enabled = false;
+        // Out-of-range state: persisted sanitized, input untouched.
+        let dirty = state(999.0, 0.0, 0.0, 999.0);
+        let presets = vec![
+            UserEffectPreset::new("My Look", state(25.0, 20.0, -30.0, 4.0)),
+            user_preset("Off", disabled.clone()),
+            user_preset("Clamped", dirty.clone()),
+        ];
+        save_user_presets(&path, &presets).expect("save user presets");
+
+        let text = std::fs::read_to_string(&path).expect("user presets file written");
+        assert!(text.contains('\n'), "pretty JSON expected:\n{text}");
+        assert!(text.contains("\"My Look\""), "{text}");
+        assert!(text.contains("\"state\""), "{text}");
+        assert!(text.contains("\"brightness\""), "{text}");
+        assert!(text.contains("\"enabled\": false"), "{text}");
+        // Savings clamps: the dirty preset persists as clamped values.
+        assert!(text.contains("100.0"), "{text}");
+
+        let expected = vec![
+            user_preset("My Look", state(25.0, 20.0, -30.0, 4.0)),
+            user_preset("Off", disabled),
+            user_preset("Clamped", state(100.0, 0.0, 0.0, 100.0)),
+        ];
+        assert_eq!(load_user_presets(&path), Ok(expected));
+        assert_eq!(dirty.brightness, 999.0, "input untouched");
+        assert_eq!(dirty.blur_px, 999.0, "input untouched");
+
+        // Saving again over the existing file succeeds (the atomic
+        // rename-over-existing path, exercised on Windows too).
+        let replacement = vec![user_preset("Only", EffectState::default())];
+        save_user_presets(&path, &replacement).expect("re-save user presets");
+        assert_eq!(load_user_presets(&path), Ok(replacement));
+
+        // An empty preset list round-trips as an empty file.
+        save_user_presets(&path, &[]).expect("save empty user presets");
+        assert_eq!(load_user_presets(&path), Ok(Vec::new()));
+
+        // A blank name is rejected and writes nothing.
+        let blank = vec![user_preset("   ", EffectState::default())];
+        let err = save_user_presets(&path, &blank).expect_err("blank name must fail");
+        assert!(err.contains("presets[0].name"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert_eq!(
+            load_user_presets(&path),
+            Ok(Vec::new()),
+            "previous (empty) content untouched by the rejected save"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_presets_missing_file_is_ok_empty() {
+        let dir = temp_dir("user-presets-missing");
+        // Parent dir itself does not exist: still Ok(empty), the
+        // documented first-run case.
+        let missing = dir.join("no-such-dir").join(USER_PRESETS_FILE_NAME);
+        assert_eq!(load_user_presets(&missing), Ok(Vec::new()));
+
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        assert_eq!(
+            load_user_presets(&dir.join(USER_PRESETS_FILE_NAME)),
+            Ok(Vec::new())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_presets_malformed_is_err_naming_the_path() {
+        let dir = temp_dir("user-presets-malformed");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(USER_PRESETS_FILE_NAME);
+        let path_text = path.display().to_string();
+
+        let cases: &[(&str, &str)] = &[
+            ("{ not json !!!", "JSON"),
+            ("", "JSON"),
+            ("{}", "array"),
+            ("42", "array"),
+            ("[42]", "presets[0]"),
+            (r#"[{"state": {}}]"#, "presets[0].name"),
+            (r#"[{"name": 42, "state": {}}]"#, "presets[0].name"),
+            (r#"[{"name": "  ", "state": {}}]"#, "presets[0].name"),
+            (r#"[{"name": "x"}]"#, "presets[0].state"),
+            (
+                r#"[{"name": "x", "state": {"brightness": "high"}}]"#,
+                "presets[0].state.brightness",
+            ),
+            (
+                r#"[{"name": "x", "state": {"enabled": "yes"}}]"#,
+                "presets[0].state.enabled",
+            ),
+            (
+                r#"[{"name": "ok", "state": {}}, {"name": "y", "state": []}]"#,
+                "presets[1].state",
+            ),
+        ];
+        for (contents, needle) in cases {
+            std::fs::write(&path, contents).expect("write malformed presets");
+            let err = load_user_presets(&path).expect_err("malformed presets must fail");
+            assert!(err.contains(&path_text), "{contents:?} -> {err}");
+            assert!(err.contains(needle), "{contents:?} -> {err}");
+        }
+
+        // Unknown keys are ignored, missing state fields default
+        // neutral, and out-of-range state values clamp on load.
+        std::fs::write(
+            &path,
+            r#"[{"name": "Loose", "extra": 1, "state": {"brightness": 999}}]"#,
+        )
+        .expect("write loose presets");
+        assert_eq!(
+            load_user_presets(&path),
+            Ok(vec![user_preset("Loose", state(100.0, 0.0, 0.0, 0.0))])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_user_preset_replaces_by_name_case_insensitively() {
+        let mut presets = vec![
+            user_preset("Alpha", state(10.0, 0.0, 0.0, 0.0)),
+            user_preset("Beta", state(0.0, 20.0, 0.0, 0.0)),
+        ];
+
+        // Same name, different case: replaced in place (position
+        // and order preserved), adopting the new spelling/state.
+        upsert_user_preset(
+            &mut presets,
+            user_preset("ALPHA", state(-15.0, 0.0, 3.0, 0.0)),
+        );
+        assert_eq!(
+            presets,
+            vec![
+                user_preset("ALPHA", state(-15.0, 0.0, 3.0, 0.0)),
+                user_preset("Beta", state(0.0, 20.0, 0.0, 0.0)),
+            ]
+        );
+
+        // Surrounding whitespace is trimmed for matching on both
+        // sides, so this replaces Beta rather than appending.
+        upsert_user_preset(
+            &mut presets,
+            user_preset("  beta  ", state(0.0, -5.0, 0.0, 1.0)),
+        );
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[1], user_preset("  beta  ", state(0.0, -5.0, 0.0, 1.0)));
+
+        // A new name appends at the end.
+        upsert_user_preset(
+            &mut presets,
+            user_preset("Gamma", state(0.0, 0.0, 0.0, 2.0)),
+        );
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[2].name, "Gamma");
+
+        // Blank names are not stored.
+        upsert_user_preset(&mut presets, user_preset("   ", EffectState::default()));
+        upsert_user_preset(&mut presets, user_preset("", EffectState::default()));
+        assert_eq!(presets.len(), 3);
+    }
+
+    #[test]
+    fn remove_user_preset_matches_case_insensitively_and_reports() {
+        let mut presets = vec![
+            user_preset("Alpha", state(10.0, 0.0, 0.0, 0.0)),
+            user_preset("Beta", state(0.0, 20.0, 0.0, 0.0)),
+            user_preset("Gamma", state(0.0, 0.0, 0.0, 2.0)),
+        ];
+
+        // Case-insensitive, trimmed; order of the survivors kept.
+        assert!(remove_user_preset(&mut presets, "  beta "));
+        assert_eq!(
+            presets,
+            vec![
+                user_preset("Alpha", state(10.0, 0.0, 0.0, 0.0)),
+                user_preset("Gamma", state(0.0, 0.0, 0.0, 2.0)),
+            ]
+        );
+
+        // Missing and blank names report false and change nothing.
+        assert!(!remove_user_preset(&mut presets, "Beta"));
+        assert!(!remove_user_preset(&mut presets, ""));
+        assert!(!remove_user_preset(&mut presets, "   "));
+        assert_eq!(presets.len(), 2);
+
+        assert!(remove_user_preset(&mut presets, "ALPHA"));
+        assert!(remove_user_preset(&mut presets, "gamma"));
+        assert!(presets.is_empty());
+        assert!(!remove_user_preset(&mut presets, "Alpha"));
     }
 
     // --- model::Effect <-> EffectState mapping (T1372) ---------------------

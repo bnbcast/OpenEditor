@@ -594,6 +594,274 @@ pub fn export_crash_bundle(log_path: &Path, dest_dir: &Path) -> Result<PathBuf, 
     Ok(dest_path)
 }
 
+// -- Toasts (T1758, AUDIT-LAYOUT-3x §3.2.3) -----------------------------------
+//
+// Toast core only. Per the audit, user feedback today has exactly one
+// channel — the `status_line` string — and `toast` appears nowhere in
+// the native editor, so this section adds the queue/render core
+// without changing any existing behaviour.
+//
+// App-mount follow-up (not done here; this task is confined to
+// `crash.rs`): `NativeEditorApp` in `app.rs` should own a
+// `toasts: ToastQueue` field, push toasts from the action handlers
+// that currently only set `status_line` (keeping the status line as
+// the persistent text channel), supply `now_unix_secs` from
+// `SystemTime::now()` at the call site, and call
+// [`render_toasts`] once per frame. Until that mount lands nothing
+// calls this code. `render_toasts` is pure with respect to the
+// clock: the caller passes `now_unix_secs` in, so tests drive it
+// with a fake `now`.
+
+/// Maximum number of toasts a [`ToastQueue`] retains; pushing past
+/// the cap drops the oldest toast.
+pub const MAX_TOASTS: usize = 5;
+
+/// Severity of a [`Toast`], driving its [`label`](ToastSeverity::label)
+/// and [`color`](ToastSeverity::color) in the rendered stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ToastSeverity {
+    /// Short heading shown before the toast message: `"Info"`,
+    /// `"Success"`, `"Warning"` or `"Error"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "Info",
+            Self::Success => "Success",
+            Self::Warning => "Warning",
+            Self::Error => "Error",
+        }
+    }
+
+    /// Colour of the severity label. Constructors mirror proven
+    /// crate usage: `Color32::from_rgb` for Info/Success/Warning
+    /// (`ai_chat.rs` `ToolCallStatus::color`, `ai_settings.rs`
+    /// warning label) and `Color32::RED` for Error (`ai_chat.rs`
+    /// Failed status).
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            Self::Info => egui::Color32::from_rgb(80, 140, 220),
+            Self::Success => egui::Color32::from_rgb(62, 160, 84),
+            Self::Warning => egui::Color32::from_rgb(0xE5, 0xB5, 0x44),
+            Self::Error => egui::Color32::RED,
+        }
+    }
+}
+
+/// One notification: a severity, message text, creation time and
+/// time-to-live, both in Unix seconds. A `ttl_secs <= 0` means the
+/// toast is sticky and never expires on its own (see
+/// [`is_expired`](Toast::is_expired)); it leaves the queue only via
+/// dismissal, [`ToastQueue::clear`], or cap eviction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub severity: ToastSeverity,
+    pub message: String,
+    pub created_unix_secs: i64,
+    pub ttl_secs: i64,
+}
+
+impl Toast {
+    /// Whether this toast has expired at `now_unix_secs`.
+    ///
+    /// Sticky toasts (`ttl_secs <= 0`) never expire. Otherwise the
+    /// toast expires at `created_unix_secs + ttl_secs` (saturating):
+    /// exactly at that second it is already expired, one second
+    /// before it is still active, and a `now` before creation
+    /// (clock skew) is not expired.
+    pub fn is_expired(&self, now_unix_secs: i64) -> bool {
+        if self.ttl_secs <= 0 {
+            return false;
+        }
+        now_unix_secs >= self.created_unix_secs.saturating_add(self.ttl_secs)
+    }
+}
+
+/// Bounded FIFO of toasts in insertion order, capped at
+/// [`MAX_TOASTS`]. The store is private: read it through
+/// [`active`](ToastQueue::active), mutate it through
+/// [`push`](ToastQueue::push), [`prune`](ToastQueue::prune),
+/// [`dismiss_at`](ToastQueue::dismiss_at) and
+/// [`clear`](ToastQueue::clear).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToastQueue {
+    toasts: Vec<Toast>,
+}
+
+impl ToastQueue {
+    /// An empty queue.
+    pub fn new() -> Self {
+        Self { toasts: Vec::new() }
+    }
+
+    /// Number of stored toasts, including any already-expired ones
+    /// not yet pruned.
+    pub fn len(&self) -> usize {
+        self.toasts.len()
+    }
+
+    /// Whether no toasts are stored.
+    pub fn is_empty(&self) -> bool {
+        self.toasts.is_empty()
+    }
+
+    /// Append a toast created at `now_unix_secs` with the given
+    /// `ttl_secs` (`<= 0` = sticky, never expires).
+    ///
+    /// The message is trimmed before storing. A message that is
+    /// empty after trimming is skipped: nothing is stored and
+    /// `false` is returned. When the queue already holds
+    /// [`MAX_TOASTS`] toasts the oldest is dropped to make room.
+    /// Returns `true` iff the toast was stored. Expired stored
+    /// toasts are not pruned here; call [`prune`](Self::prune) (or
+    /// render, which prunes) to reclaim them.
+    pub fn push(
+        &mut self,
+        severity: ToastSeverity,
+        message: impl Into<String>,
+        now_unix_secs: i64,
+        ttl_secs: i64,
+    ) -> bool {
+        let message = message.into();
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.toasts.len() >= MAX_TOASTS {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            severity,
+            message: trimmed.to_owned(),
+            created_unix_secs: now_unix_secs,
+            ttl_secs,
+        });
+        true
+    }
+
+    /// The non-expired toasts at `now_unix_secs`, in insertion
+    /// order. Pure query: expired stored toasts stay stored until
+    /// [`prune`](Self::prune) removes them.
+    pub fn active(&self, now_unix_secs: i64) -> Vec<&Toast> {
+        self.toasts
+            .iter()
+            .filter(|toast| !toast.is_expired(now_unix_secs))
+            .collect()
+    }
+
+    /// Remove every toast expired at `now_unix_secs`; returns how
+    /// many were removed.
+    pub fn prune(&mut self, now_unix_secs: i64) -> usize {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| !toast.is_expired(now_unix_secs));
+        before - self.toasts.len()
+    }
+
+    /// Remove the `visible_index`-th *visible* (active) toast.
+    ///
+    /// `visible_index` counts only non-expired toasts, in the order
+    /// [`active`](Self::active) returns them, and is mapped back to
+    /// the stored toast at that visible position — expired stored
+    /// toasts sitting between visible ones are skipped (and left
+    /// stored). Returns `false`, leaving the queue unchanged, when
+    /// `visible_index` is out of range.
+    pub fn dismiss_at(&mut self, visible_index: usize, now_unix_secs: i64) -> bool {
+        let mut visible = 0usize;
+        for stored_index in 0..self.toasts.len() {
+            if self.toasts[stored_index].is_expired(now_unix_secs) {
+                continue;
+            }
+            if visible == visible_index {
+                self.toasts.remove(stored_index);
+                return true;
+            }
+            visible += 1;
+        }
+        false
+    }
+
+    /// Drop every stored toast, visible or expired alike.
+    pub fn clear(&mut self) {
+        self.toasts.clear();
+    }
+}
+
+/// Render the active toasts of `queue` for one frame at
+/// `now_unix_secs`.
+///
+/// First prunes expired toasts from `queue`, then — when anything
+/// remains — shows a single bottom-right-anchored
+/// [`egui::Window`] (id `"openeditor.toasts"`, anchored
+/// `Align2::RIGHT_BOTTOM` with a `(-8, -8)` offset, mirroring the
+/// `.id()` / `.anchor()` pattern of the template-preview window in
+/// `templates.rs`; no `.frame(...)` is set because no `Frame` API
+/// is proven anywhere in this crate) holding one row per active
+/// toast: the severity's coloured
+/// [`label`](ToastSeverity::label), the message, and a `×` dismiss
+/// button. Clicked dismissals are collected while rendering and
+/// applied to `queue` afterwards (last-clicked first, so visible
+/// indices stay valid), mapping through
+/// [`ToastQueue::dismiss_at`].
+///
+/// When the queue has non-sticky toasts a repaint is requested for
+/// the soonest expiry so they leave on time even on an otherwise
+/// idle frame loop. `now_unix_secs` is caller-supplied (see the
+/// app-mount follow-up in the section docs above); this function
+/// reads no clock itself.
+pub fn render_toasts(ui_ctx: &egui::Context, queue: &mut ToastQueue, now_unix_secs: i64) {
+    queue.prune(now_unix_secs);
+    if queue.is_empty() {
+        return;
+    }
+    if let Some(remaining) = queue
+        .active(now_unix_secs)
+        .iter()
+        .filter(|toast| toast.ttl_secs > 0)
+        .map(|toast| {
+            toast
+                .created_unix_secs
+                .saturating_add(toast.ttl_secs)
+                .saturating_sub(now_unix_secs)
+        })
+        .min()
+    {
+        ui_ctx.request_repaint_after(std::time::Duration::from_secs(remaining.max(1) as u64));
+    }
+    // Snapshot the visible rows so rendering never holds a borrow
+    // of `queue` across the window closure that collects clicks.
+    let visible: Vec<(ToastSeverity, String)> = queue
+        .active(now_unix_secs)
+        .into_iter()
+        .map(|toast| (toast.severity, toast.message.clone()))
+        .collect();
+    let mut dismissals: Vec<usize> = Vec::new();
+    egui::Window::new("Notifications")
+        .id(egui::Id::new("openeditor.toasts"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-8.0, -8.0))
+        .default_width(320.0)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui_ctx, |ui| {
+            for (visible_index, (severity, message)) in visible.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(severity.color(), severity.label());
+                    ui.label(message.as_str());
+                    if ui.button("×").clicked() {
+                        dismissals.push(visible_index);
+                    }
+                });
+            }
+        });
+    for visible_index in dismissals.iter().rev() {
+        queue.dismiss_at(*visible_index, now_unix_secs);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,5 +1542,230 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- Toasts (T1758) ---------------------------------------------------
+
+    fn toast_messages(queue: &ToastQueue, now_unix_secs: i64) -> Vec<String> {
+        queue
+            .active(now_unix_secs)
+            .iter()
+            .map(|toast| toast.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn toast_severity_labels_and_colors_match_proven_constructors() {
+        assert_eq!(ToastSeverity::Info.label(), "Info");
+        assert_eq!(ToastSeverity::Success.label(), "Success");
+        assert_eq!(ToastSeverity::Warning.label(), "Warning");
+        assert_eq!(ToastSeverity::Error.label(), "Error");
+
+        assert_eq!(
+            ToastSeverity::Info.color(),
+            egui::Color32::from_rgb(80, 140, 220)
+        );
+        assert_eq!(
+            ToastSeverity::Success.color(),
+            egui::Color32::from_rgb(62, 160, 84)
+        );
+        assert_eq!(
+            ToastSeverity::Warning.color(),
+            egui::Color32::from_rgb(0xE5, 0xB5, 0x44)
+        );
+        assert_eq!(ToastSeverity::Error.color(), egui::Color32::RED);
+
+        // Every severity reads distinctly at a glance.
+        let colors = [
+            ToastSeverity::Info.color(),
+            ToastSeverity::Success.color(),
+            ToastSeverity::Warning.color(),
+            ToastSeverity::Error.color(),
+        ];
+        for (index, color) in colors.iter().enumerate() {
+            assert!(
+                !colors[..index].contains(color),
+                "severity color {index} duplicates an earlier one"
+            );
+        }
+    }
+
+    #[test]
+    fn toast_is_expired_at_created_plus_ttl_boundary_and_sticky_never_expires() {
+        let toast = Toast {
+            severity: ToastSeverity::Info,
+            message: "m".to_owned(),
+            created_unix_secs: 100,
+            ttl_secs: 5,
+        };
+        // Before creation (clock skew) and up to the last live second.
+        assert!(!toast.is_expired(99));
+        assert!(!toast.is_expired(100));
+        assert!(!toast.is_expired(104));
+        // Exactly at created + ttl it is already expired.
+        assert!(toast.is_expired(105));
+        assert!(toast.is_expired(106));
+
+        // ttl <= 0 is sticky: never expires, however far `now` runs.
+        for ttl_secs in [0, -1, -10] {
+            let sticky = Toast {
+                severity: ToastSeverity::Warning,
+                message: "sticky".to_owned(),
+                created_unix_secs: 100,
+                ttl_secs,
+            };
+            assert!(!sticky.is_expired(100), "ttl {ttl_secs} starts live");
+            assert!(!sticky.is_expired(i64::MAX), "ttl {ttl_secs} never expires");
+        }
+    }
+
+    #[test]
+    fn toast_push_trims_message_and_stores_fields() {
+        let mut queue = ToastQueue::default();
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+
+        assert!(queue.push(ToastSeverity::Success, "  saved  ", 100, 5));
+        // `String` messages take the same `Into<String>` path.
+        assert!(queue.push(ToastSeverity::Info, String::from("second"), 100, 0));
+        assert_eq!(queue.len(), 2);
+
+        let active = queue.active(100);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].severity, ToastSeverity::Success);
+        assert_eq!(active[0].message.as_str(), "saved");
+        assert_eq!(active[0].created_unix_secs, 100);
+        assert_eq!(active[0].ttl_secs, 5);
+        assert_eq!(active[1].message.as_str(), "second");
+    }
+
+    #[test]
+    fn toast_push_skips_blank_messages() {
+        let mut queue = ToastQueue::new();
+        for blank in ["", "   ", "\t\n "] {
+            assert!(
+                !queue.push(ToastSeverity::Error, blank, 100, 5),
+                "blank message {blank:?} must be skipped"
+            );
+        }
+        assert!(queue.is_empty(), "no blank toast is stored");
+        assert_eq!(queue.prune(100), 0);
+    }
+
+    #[test]
+    fn toast_push_caps_at_max_toasts_dropping_oldest() {
+        assert_eq!(MAX_TOASTS, 5);
+        let mut queue = ToastQueue::new();
+        for index in 0..6 {
+            assert!(queue.push(ToastSeverity::Info, format!("m{index}"), 100, 0));
+        }
+        assert_eq!(queue.len(), MAX_TOASTS);
+        assert_eq!(
+            toast_messages(&queue, 100),
+            vec![
+                "m1".to_owned(),
+                "m2".to_owned(),
+                "m3".to_owned(),
+                "m4".to_owned(),
+                "m5".to_owned()
+            ],
+            "oldest toast dropped past the cap, insertion order kept"
+        );
+    }
+
+    #[test]
+    fn toast_active_filters_expired_without_mutating_and_prune_counts() {
+        let mut queue = ToastQueue::new();
+        assert!(queue.push(ToastSeverity::Info, "old", 0, 1));
+        assert!(queue.push(ToastSeverity::Success, "live", 10, 100));
+        assert!(queue.push(ToastSeverity::Warning, "sticky", 10, 0));
+        // Expires exactly at the probe time (10 + 5 == 15).
+        assert!(queue.push(ToastSeverity::Error, "boundary", 10, 5));
+
+        assert_eq!(
+            toast_messages(&queue, 15),
+            vec!["live".to_owned(), "sticky".to_owned()],
+            "active keeps non-expired toasts in order"
+        );
+        assert_eq!(queue.len(), 4, "active is a pure query; nothing pruned yet");
+
+        assert_eq!(queue.prune(15), 2, "prune reports the two expired toasts");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.prune(15), 0, "second prune removes nothing");
+        assert_eq!(
+            toast_messages(&queue, 15),
+            vec!["live".to_owned(), "sticky".to_owned()]
+        );
+    }
+
+    #[test]
+    fn toast_dismiss_at_maps_visible_index_past_expired_stored_toasts() {
+        let mut queue = ToastQueue::new();
+        // Stored first but already expired at now == 10.
+        assert!(queue.push(ToastSeverity::Error, "expired-a", 0, 1));
+        assert!(queue.push(ToastSeverity::Info, "b", 10, 0));
+        assert!(queue.push(ToastSeverity::Success, "c", 10, 100));
+        assert!(queue.push(ToastSeverity::Warning, "d", 10, 0));
+        assert_eq!(
+            toast_messages(&queue, 10),
+            vec!["b".to_owned(), "c".to_owned(), "d".to_owned()]
+        );
+
+        // Out of range leaves the queue untouched.
+        assert!(!queue.dismiss_at(3, 10));
+        assert!(!queue.dismiss_at(99, 10));
+        assert_eq!(queue.len(), 4);
+
+        // Visible index 1 is "c", skipping the expired stored head.
+        assert!(queue.dismiss_at(1, 10));
+        assert_eq!(toast_messages(&queue, 10), vec!["b".to_owned(), "d".to_owned()]);
+        assert_eq!(queue.len(), 3, "expired-a remains stored until pruned");
+
+        // Visible index 0 is now "b".
+        assert!(queue.dismiss_at(0, 10));
+        assert_eq!(toast_messages(&queue, 10), vec!["d".to_owned()]);
+
+        assert_eq!(queue.prune(10), 1, "prune reclaims the expired head");
+        assert_eq!(toast_messages(&queue, 10), vec!["d".to_owned()]);
+
+        queue.clear();
+        assert!(queue.is_empty());
+        assert!(!queue.dismiss_at(0, 10), "nothing to dismiss after clear");
+    }
+
+    #[test]
+    fn toast_render_smoke_prunes_expired_with_fake_now() {
+        // Headless smoke (the `Context::default` + `ctx.run` pattern
+        // used by the templates.rs preview tests): no input events,
+        // so no `×` is clicked, but rendering must run and prune.
+        let ctx = egui::Context::default();
+        let mut queue = ToastQueue::default();
+        assert!(queue.push(ToastSeverity::Error, "expired", 0, 1));
+        assert!(queue.push(ToastSeverity::Success, "live", 100, 60));
+        assert!(queue.push(ToastSeverity::Info, "sticky", 100, 0));
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_toasts(ctx, &mut queue, 100);
+        });
+        assert_eq!(queue.len(), 2, "render pruned the expired toast");
+        assert_eq!(
+            toast_messages(&queue, 100),
+            vec!["live".to_owned(), "sticky".to_owned()],
+            "no click may dismiss while rendering headless"
+        );
+
+        // Boundary frame: "live" expires at 160 and is pruned.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_toasts(ctx, &mut queue, 160);
+        });
+        assert_eq!(queue.len(), 1);
+        assert_eq!(toast_messages(&queue, 160), vec!["sticky".to_owned()]);
+
+        // Empty queue: renders nothing, prunes nothing, never panics.
+        queue.clear();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_toasts(ctx, &mut queue, 160);
+        });
+        assert!(queue.is_empty());
     }
 }

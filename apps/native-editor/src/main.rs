@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! cargo run -p openreel-native-editor -- [--version | --help] [--project <path> | <project-path.oreel>]
+//! cargo run -p openreel-native-editor -- --mcp-stdio  (MCP stdio transport, no GUI)
 //! cargo run -p openreel-native-editor -- <media-path> <width> <height> [duration-sec] [fps]
 //! cargo run -p openreel-native-editor -- --preview <media-path> --width <n> --height <n> [--duration <s>] [--fps <f>]
 //! ```
@@ -39,6 +40,17 @@
 //! untouched positional classifier (so a pure flag attempt lands
 //! in `Editor` mode, with a usage hint from `main`).
 //!
+//! T1760 adds `--mcp-stdio`: an exact `--mcp-stdio` token anywhere
+//! after argv0 (before a `--` separator) selects
+//! `CliLaunchMode::McpStdio`, which wins over both GUI modes
+//! (`Preview`/`Editor`, including any project or preview
+//! positional). `--version`/`--help` keep their existing higher
+//! precedence: they exit in `main` before the mode is consulted
+//! (the classifier reports them as inert `Editor { None }`). In
+//! `McpStdio` mode `main` serves JSON-RPC lines from stdin to
+//! stdout via `mcp_server::run_stdio_reader` and never launches
+//! the GUI.
+//!
 //! With no (valid) preview-spike arguments the full editor starts on
 //! the welcome screen via the wgpu->glow fallback in `app.rs`.
 //! ffmpeg is looked up via `OPENREEL_FFMPEG` (see `preview::ffmpeg_path`).
@@ -46,6 +58,7 @@
 use main::app::{
     run_native_with_app, run_native_with_fallback, NativeEditorApp,
 };
+use main::mcp_server::{run_stdio_reader, NativeMcpState};
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -65,6 +78,9 @@ pub struct CliArgs {
     pub print_version: bool,
     /// `--help` or `-h` was given.
     pub show_help: bool,
+    /// `--mcp-stdio` was given (exact token; see
+    /// [`classify_launch_mode`] for its precedence).
+    pub mcp_stdio: bool,
 }
 
 /// Core CLI parser over `OsString` arguments (argv0 included).
@@ -73,9 +89,11 @@ pub struct CliArgs {
 /// - The first item (argv0) is always skipped, whatever it contains;
 ///   an empty iterator yields all defaults.
 /// - `--version` / `-V` set `print_version`; `--help` / `-h` set
-///   `show_help`. Matching is exact (no bundling like `-hV`, no
-///   `--version=x` forms) and is done on a lossy view of the token,
-///   so non-UTF-8 tokens can never match a flag.
+///   `show_help`; `--mcp-stdio` sets `mcp_stdio`. Matching is exact
+///   (no bundling like `-hV`, no `--version=x` / `--mcp-stdio=x`
+///   forms) and is done on a lossy view of the token, so non-UTF-8
+///   tokens can never match a flag. Flags are recognised anywhere
+///   after argv0 (including after a positional), until `--`.
 /// - `--` stops flag parsing: every later token is positional, even
 ///   `--version` (a second `--` is itself a positional).
 /// - Unknown flags (tokens starting with `-`, longer than one byte)
@@ -87,13 +105,14 @@ pub struct CliArgs {
 ///
 /// The parser only records flags: when both `--version` and `--help`
 /// are given both fields are set, and `main` applies its precedence
-/// (version first, then help).
+/// (version first, then help, then `--mcp-stdio`).
 pub fn parse_cli_args_os<I: IntoIterator<Item = OsString>>(args: I) -> CliArgs {
     #[derive(Clone, Copy)]
     enum ArgKind {
         Separator,
         Version,
         Help,
+        McpStdio,
         UnknownFlag,
         Positional,
     }
@@ -103,6 +122,7 @@ pub fn parse_cli_args_os<I: IntoIterator<Item = OsString>>(args: I) -> CliArgs {
         project_path: None,
         print_version: false,
         show_help: false,
+        mcp_stdio: false,
     };
     let mut flags_ended = false;
     for arg in argv.into_iter().skip(1) {
@@ -115,6 +135,7 @@ pub fn parse_cli_args_os<I: IntoIterator<Item = OsString>>(args: I) -> CliArgs {
                     "--" => ArgKind::Separator,
                     "--version" | "-V" => ArgKind::Version,
                     "--help" | "-h" => ArgKind::Help,
+                    "--mcp-stdio" => ArgKind::McpStdio,
                     text if text.len() > 1 && text.starts_with('-') => ArgKind::UnknownFlag,
                     _ => ArgKind::Positional,
                 }
@@ -123,6 +144,7 @@ pub fn parse_cli_args_os<I: IntoIterator<Item = OsString>>(args: I) -> CliArgs {
                 ArgKind::Separator => flags_ended = true,
                 ArgKind::Version => cli.print_version = true,
                 ArgKind::Help => cli.show_help = true,
+                ArgKind::McpStdio => cli.mcp_stdio = true,
                 ArgKind::UnknownFlag => {}
                 ArgKind::Positional => {
                     if cli.project_path.is_none() {
@@ -157,6 +179,9 @@ pub fn cli_args_from_env() -> CliArgs {
 /// Launch mode resolved from the raw argv (T896): the first
 /// positional is a preview media path only when followed by a valid
 /// preview tail, otherwise it (if any) is the editor project path.
+/// T1760: an exact `--mcp-stdio` flag instead selects
+/// [`CliLaunchMode::McpStdio`] (see [`classify_launch_mode`] for the
+/// full precedence).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliLaunchMode {
     /// Preview-spike launch: `<media-path> <width> <height>
@@ -173,6 +198,13 @@ pub enum CliLaunchMode {
         duration: f64,
         fps: f64,
     },
+    /// MCP stdio launch (T1760): serve JSON-RPC over stdin/stdout
+    /// (`mcp_server::run_stdio_reader`), no GUI. Selected by an
+    /// exact `--mcp-stdio` token anywhere after argv0 (before any
+    /// `--` separator); wins over the `Preview`/`Editor` GUI
+    /// modes, but not over `--version`/`--help` (see
+    /// [`classify_launch_mode`]).
+    McpStdio,
     /// Full-editor launch. `project_path` is `None` for no
     /// positional and whenever `--version`/`--help` was given (see
     /// [`classify_launch_mode`]).
@@ -230,6 +262,26 @@ fn preview_flag_index(args: &[OsString]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether `args` (argv0 included) carries an exact `--mcp-stdio`
+/// token anywhere after argv0, stopping the search at a `--`
+/// separator (which ends flag parsing, mirroring
+/// `parse_cli_args_os` / [`preview_flag_index`], so a
+/// `--mcp-stdio` after `--` is a positional, not the flag). Pure:
+/// no I/O, no panics; matching is on a lossy view, so non-UTF-8
+/// tokens can never match.
+fn has_mcp_stdio_flag(args: &[OsString]) -> bool {
+    for arg in args.iter().skip(1) {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--" {
+            return false;
+        }
+        if lossy == "--mcp-stdio" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse the explicit long-flag preview form (T1009) from `args`
@@ -332,10 +384,17 @@ pub fn is_preview_invocation(args: &[OsString]) -> bool {
 /// `args` (argv0 included): `cli.project_path`, except `None`
 /// when the invocation is a preview invocation in either form
 /// (positional tail or valid `--preview` flags; its first
-/// positional is a media path, not a project) or when
-/// `--version`/`--help` was given (those exit before any launch).
+/// positional is a media path, not a project), when
+/// `--version`/`--help` was given (those exit before any launch),
+/// or when `--mcp-stdio` was given (T1760; that mode exits before
+/// any launch too, and no project is opened over stdio).
 pub fn effective_project_path(cli: &CliArgs, args: &[OsString]) -> Option<PathBuf> {
-    if cli.print_version || cli.show_help || is_preview_invocation(args) {
+    if cli.print_version
+        || cli.show_help
+        || cli.mcp_stdio
+        || has_mcp_stdio_flag(args)
+        || is_preview_invocation(args)
+    {
         None
     } else {
         cli.project_path.clone()
@@ -346,12 +405,16 @@ pub fn effective_project_path(cli: &CliArgs, args: &[OsString]) -> Option<PathBu
 /// included) in the same precedence `main` has always applied:
 /// `--version`/`--help` first (reported as inert `Editor { None }`
 /// -- the enum has no exit variants, and `main` returns on those
-/// flags before consulting the mode), then a valid `--preview`
-/// long-flag form (T1009; `parse_preview_flags` -- a `--preview`
-/// token anywhere after argv0, before `--`, triggers it, so a
-/// valid flag form wins even over an earlier positional), then
-/// a valid positional preview tail (`Preview`), otherwise the
-/// full editor with [`effective_project_path`] as its project.
+/// flags before consulting the mode), then `--mcp-stdio` (T1760;
+/// an exact token anywhere after argv0, before `--`, so it wins
+/// over every GUI mode -- a project path, a positional preview
+/// tail, or a valid `--preview` flag form, wherever they sit),
+/// then a valid `--preview` long-flag form (T1009;
+/// `parse_preview_flags` -- a `--preview` token anywhere after
+/// argv0, before `--`, triggers it, so a valid flag form wins
+/// even over an earlier positional), then a valid positional
+/// preview tail (`Preview`), otherwise the full editor with
+/// [`effective_project_path`] as its project.
 ///
 /// A `--preview` form with missing/invalid dimensions parses to
 /// `None` and falls through to the untouched positional logic
@@ -364,6 +427,9 @@ pub fn classify_launch_mode(cli: &CliArgs, args: &[OsString]) -> CliLaunchMode {
         return CliLaunchMode::Editor {
             project_path: None,
         };
+    }
+    if cli.mcp_stdio || has_mcp_stdio_flag(args) {
+        return CliLaunchMode::McpStdio;
     }
     if let Some(mode) = parse_preview_flags(args) {
         return mode;
@@ -429,11 +495,18 @@ fn explicit_project_arg(args: &[OsString]) -> Option<PathBuf> {
 /// Returns `None` for preview invocations in either form (see
 /// [`is_preview_invocation`] -- e.g. `<media> 640 480`, even when
 /// the media is named `*.oreel`), for `--version`/`--help`
-/// invocations (those exit in `main` before any launch), for a
-/// missing `--project` value, and when no candidate token exists.
+/// invocations (those exit in `main` before any launch), for
+/// `--mcp-stdio` invocations (T1760; that mode also exits in
+/// `main` before any launch), for a missing `--project` value,
+/// and when no candidate token exists.
 pub fn take_project_arg(args: &[OsString]) -> Option<PathBuf> {
     let cli = parse_cli_args_os(args.iter().cloned());
-    if cli.print_version || cli.show_help || is_preview_invocation(args) {
+    if cli.print_version
+        || cli.show_help
+        || cli.mcp_stdio
+        || has_mcp_stdio_flag(args)
+        || is_preview_invocation(args)
+    {
         return None;
     }
     if let Some(path) = explicit_project_arg(args) {
@@ -501,6 +574,7 @@ fn main() -> eframe::Result<()> {
         println!("Options:");
         println!("  -h, --help       Print help and exit");
         println!("  -V, --version    Print version and exit");
+        println!("      --mcp-stdio    MCP stdio transport: JSON-RPC over stdin/stdout, no GUI (wins over preview/editor; --version/--help still exit first)");
         println!("      --project <path>  Project file to open at startup (also --project=<path>)");
         println!("  --preview <media>  Preview spike launch; <media> follows --preview (requires --width and --height)");
         println!("      --width <n>    Preview width, > 0 (required with --preview)");
@@ -523,6 +597,28 @@ fn main() -> eframe::Result<()> {
     // positional predicate (see `classify_launch_mode`).
     let raw_args: Vec<OsString> = env::args_os().collect();
     let mode = classify_launch_mode(&cli, &raw_args);
+    // T1760: MCP stdio mode, handled here before any GUI init and
+    // before `validated_project_arg` below (so no project-file
+    // check or warning runs on this path). `--version`/`--help`
+    // already exited above, so they keep precedence over
+    // `--mcp-stdio`; `--mcp-stdio` in turn wins over both GUI
+    // modes (`Preview`/`Editor`). Exit 0 when the reader finishes
+    // cleanly; on an I/O error report it on stderr and exit 1
+    // (stdout carries only JSON-RPC lines in this mode).
+    if matches!(mode, CliLaunchMode::McpStdio) {
+        let state = NativeMcpState::default();
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let reader = stdin.lock();
+        let mut writer = stdout.lock();
+        match run_stdio_reader(reader, &mut writer, &state) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                eprintln!("mcp-stdio: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Hoisted above the launch `match` (T1405): computed once here
     // so the `Editor` arm below can borrow it for its log line and
     // the final call can move it. The `Preview` arm returns early,
@@ -532,6 +628,13 @@ fn main() -> eframe::Result<()> {
     // filesystem check or warning on that path.
     let validated = validated_project_arg(&raw_args);
     match mode {
+        CliLaunchMode::McpStdio => {
+            // Handled (and returned/exited) above, before
+            // `validated` was computed; unreachable in practice.
+            // A harmless success exit (not a panic) keeps the
+            // `match` exhaustive.
+            return Ok(());
+        }
         CliLaunchMode::Preview {
             path,
             width,
@@ -638,6 +741,7 @@ mod tests {
             project_path: None,
             print_version: false,
             show_help: false,
+            mcp_stdio: false,
         }
     }
 
@@ -1497,5 +1601,180 @@ mod tests {
             Some(raw)
         );
         assert!(!cli.print_version && !cli.show_help);
+    }
+
+    // ---- T1760: `--mcp-stdio` mode ----
+
+    #[test]
+    fn mcp_stdio_flag_is_parsed_exactly_anywhere() {
+        // Alone, before/after a positional, and after an unknown
+        // flag (ignored, does not consume the next token). The
+        // parser still records a following positional as
+        // `project_path`; `classify_launch_mode`/`main` are what
+        // discard it in this mode.
+        for args in [
+            &["openeditor-native", "--mcp-stdio"][..],
+            &["openeditor-native", "--mcp-stdio", "proj.oreel"][..],
+            &["openeditor-native", "proj.oreel", "--mcp-stdio"][..],
+            &["openeditor-native", "--bogus", "--mcp-stdio", "proj.oreel"][..],
+        ] {
+            let cli = parse_strs(args);
+            assert!(cli.mcp_stdio, "{args:?} should set mcp_stdio");
+            assert!(!cli.print_version && !cli.show_help, "{args:?}");
+        }
+        assert_eq!(
+            parse_strs(&["openeditor-native", "--mcp-stdio"]).project_path,
+            None
+        );
+        assert_eq!(
+            parse_strs(&["openeditor-native", "--mcp-stdio", "proj.oreel"]).project_path,
+            Some(PathBuf::from("proj.oreel"))
+        );
+        // Exact match only: `--flag=value` spellings, suffixes, and
+        // other cases are unknown flags (ignored, next token stays
+        // positional), exactly like `--version=x`.
+        for flag in ["--mcp-stdio=x", "--mcp-stdiox", "--MCP-STDIO", "-m"] {
+            let cli = parse_strs(&["openeditor-native", flag, "proj.oreel"]);
+            assert!(!cli.mcp_stdio, "{flag} must not set mcp_stdio");
+            assert_eq!(cli.project_path, Some(PathBuf::from("proj.oreel")));
+        }
+        // `--` ends flag parsing: the token becomes a positional.
+        let cli = parse_strs(&["openeditor-native", "--", "--mcp-stdio"]);
+        assert!(!cli.mcp_stdio);
+        assert_eq!(cli.project_path, Some(PathBuf::from("--mcp-stdio")));
+        // argv0 is always skipped, whatever it contains.
+        assert_eq!(parse_strs(&["--mcp-stdio"]), defaults());
+        // The parser records flags without deciding precedence:
+        // `--help` alongside `--mcp-stdio` sets both fields; `main`
+        // (and the classifier) let help/version win.
+        let cli = parse_strs(&["openeditor-native", "--mcp-stdio", "--help"]);
+        assert!(cli.mcp_stdio && cli.show_help);
+    }
+
+    #[test]
+    fn classify_mcp_stdio_wins_over_gui_modes() {
+        // Bare flag.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--mcp-stdio"]),
+            CliLaunchMode::McpStdio
+        );
+        // Precedence over a project path, on either side of it.
+        for args in [
+            &["openeditor-native", "--mcp-stdio", "proj.oreel"][..],
+            &["openeditor-native", "proj.oreel", "--mcp-stdio"][..],
+        ] {
+            assert_eq!(classify_strs(args), CliLaunchMode::McpStdio, "{args:?}");
+        }
+        // Precedence over a positional preview tail.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "media.mp4", "640", "480", "--mcp-stdio"]),
+            CliLaunchMode::McpStdio
+        );
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--mcp-stdio", "media.mp4", "640", "480"]),
+            CliLaunchMode::McpStdio
+        );
+        // Precedence over a valid `--preview` flag form, on either
+        // side of it.
+        for args in [
+            &[
+                "openeditor-native",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--mcp-stdio",
+            ][..],
+            &[
+                "openeditor-native",
+                "--mcp-stdio",
+                "--preview",
+                "media.mp4",
+                "--width",
+                "640",
+                "--height",
+                "480",
+            ][..],
+        ] {
+            assert_eq!(classify_strs(args), CliLaunchMode::McpStdio, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn classify_version_help_keep_precedence_over_mcp_stdio() {
+        // Existing early-exit order is preserved: `--version` /
+        // `--help` exit in `main` before the mode is consulted, so
+        // the classifier reports them as inert `Editor { None }`
+        // even with `--mcp-stdio` present (on either side).
+        for args in [
+            &["openeditor-native", "--mcp-stdio", "--version"][..],
+            &["openeditor-native", "--version", "--mcp-stdio"][..],
+            &["openeditor-native", "--mcp-stdio", "--help"][..],
+            &["openeditor-native", "--help", "--mcp-stdio"][..],
+            &["openeditor-native", "--mcp-stdio", "-h"][..],
+            &["openeditor-native", "--mcp-stdio", "-V"][..],
+        ] {
+            assert_eq!(
+                classify_strs(args),
+                CliLaunchMode::Editor { project_path: None },
+                "{args:?}"
+            );
+        }
+        // After `--` the token is a positional, not the flag:
+        // editor mode with that token as the project.
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--", "--mcp-stdio"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("--mcp-stdio")),
+            }
+        );
+        // argv0 is skipped: a `--mcp-stdio` argv0 does not count.
+        assert_eq!(
+            classify_strs(&["--mcp-stdio", "proj.oreel"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+        // Near-miss spellings are unknown flags: editor mode, with
+        // the following positional as the project (unchanged).
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--mcp-stdio=x", "proj.oreel"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_suppresses_project_unknown_flags_unchanged() {
+        let effective = |args: &[&str]| {
+            let raw = os_args(args);
+            let cli = parse_cli_args_os(raw.iter().cloned());
+            effective_project_path(&cli, &raw)
+        };
+        // `--mcp-stdio` suppresses any project, on either side.
+        for args in [
+            &["openeditor-native", "--mcp-stdio", "proj.oreel"][..],
+            &["openeditor-native", "proj.oreel", "--mcp-stdio"][..],
+        ] {
+            assert_eq!(effective(args), None, "{args:?}");
+            assert_eq!(take_project_arg(&os_args(args)), None, "{args:?}");
+        }
+        // Unknown flags are unchanged: ignored without consuming
+        // the next token, and no `mcp_stdio` is set.
+        let cli = parse_strs(&["openeditor-native", "--bogus"]);
+        assert_eq!(cli, defaults());
+        assert_eq!(
+            classify_strs(&["openeditor-native", "--bogus", "proj.oreel"]),
+            CliLaunchMode::Editor {
+                project_path: Some(PathBuf::from("proj.oreel")),
+            }
+        );
+        assert_eq!(
+            take_project_arg(&os_args(&["openeditor-native", "--bogus", "proj.oreel"])),
+            Some(PathBuf::from("proj.oreel"))
+        );
     }
 }

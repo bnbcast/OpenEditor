@@ -97,6 +97,17 @@
 //! restarts from the first frame and is never resumed mid-encode.
 //! Terminal jobs (`Done` / `Failed` / `Cancelled`) restore exactly as
 //! saved.
+//!
+//! The app-facing file layer on top of that DTO (3.10.5 B-wiring) is
+//! [`save_queue_snapshot`] / [`load_queue_snapshot`] /
+//! [`sanitize_loaded_queue`] / [`default_queue_path`]: an atomic
+//! temp-sibling save (the `crate::settings` `save_to_path` pattern),
+//! a load where a missing file is a fresh empty queue, and the
+//! default location beside `settings.json` in the shared config
+//! directory. App startup load / save-on-change wiring is a follow-up
+//! in the app layer (see [`default_queue_path`]); the older
+//! `save_queue_to_path` / `load_queue_from_path` pair (project_io
+//! rolling `.bak`, missing file is an `Err`) is unchanged.
 
 use crate::export::{
     assembled_command, build_ffmpeg_args, check_output_file, expected_rgba_frame_bytes,
@@ -1150,6 +1161,192 @@ pub fn load_queue_from_path(path: impl AsRef<Path>) -> Result<ExportQueue, Strin
         .map_err(|error| format!("failed to read export queue from '{}': {error}", path.display()))?;
     queue_from_json(&text)
         .map_err(|error| format!("invalid export queue in '{}': {error}", path.display()))
+}
+
+/// File name of the persisted queue snapshot inside the config
+/// directory (see [`default_queue_path`]).
+pub const EXPORT_QUEUE_FILE_NAME: &str = "export-queue.json";
+
+/// Default location of the persisted queue snapshot:
+/// `config_dir()/export-queue.json`, beside `settings.json`.
+///
+/// The directory is resolved with `std::env` only -- no platform or
+/// user-directory crates -- which is the same convention `fonts.rs`
+/// uses for its per-user directories (`fonts::user_fonts_dir` over
+/// its `env_path` helper: blank/whitespace-only values count as
+/// unset, and each OS has a native fallback shape). For the queue
+/// that resolution is the shared [`crate::settings::config_dir`]:
+/// `$OPENREEL_CONFIG_DIR` verbatim when set (non-blank), else
+/// `%APPDATA%/OpenEditor`, else `$XDG_CONFIG_HOME/OpenEditor`, else
+/// `$HOME/.config/OpenEditor`, else the relative `.config/OpenEditor`
+/// fallback -- so on every platform the queue snapshot follows the
+/// same convention as (and sits next to) the settings file, and a
+/// caller overriding the config dir moves both together. The
+/// directory is not created here; [`save_queue_snapshot`] creates
+/// missing parents.
+///
+/// App wiring (follow-up in the app layer, not this file -- startup
+/// load plus save-on-change):
+///
+/// ```text
+/// // app.rs startup:
+/// let mut queue = load_queue_snapshot(&default_queue_path())
+///     .unwrap_or_else(|error| {
+///         eprintln!("export queue: {error}; starting with an empty queue");
+///         ExportQueue::default()
+///     });
+/// sanitize_loaded_queue(&mut queue); // load already ran it; idempotent
+/// let shared_queue = Arc::new(Mutex::new(queue));
+///
+/// // after every queue mutation (enqueue/cancel/retry/clear) and
+/// // after each runner write-back, persist a snapshot:
+/// {
+///     let queue = shared_queue.lock().unwrap_or_else(|p| p.into_inner());
+///     if let Err(error) = save_queue_snapshot(&default_queue_path(), &queue) {
+///         eprintln!("export queue: {error}");
+///     }
+/// }
+/// ```
+pub fn default_queue_path() -> PathBuf {
+    crate::settings::config_dir().join(EXPORT_QUEUE_FILE_NAME)
+}
+
+/// Reset volatile load-time state on a queue that came back from
+/// disk (or was assembled by hand): every [`JobState::Running`] job
+/// goes back to [`JobState::Queued`], in place.
+///
+/// Why running jobs restart: `Running { progress01 }` is a volatile
+/// marker for a live runner thread, and no runner survives a restart
+/// -- an interrupted encode RESTARTS from the first frame when the
+/// job is claimed again and is never resumed mid-encode (a pipe
+/// encode has no resumable state; the runner overwrites any partial
+/// output). Clearing the marker also clears the progress: `Queued`
+/// carries no `progress01`, and the next claim re-creates
+/// `Running { progress01: 0.0 }`. This is the same rule
+/// [`queue_from_json`] already applies on load (via
+/// `JobStateSnapshot::to_state`), so on a queue loaded through
+/// [`load_queue_snapshot`] this is an idempotent no-op second pass;
+/// it matters for queues built/pushed in memory or restored by a
+/// future loader that preserves the saved `Running` verbatim.
+///
+/// Everything else is kept verbatim: queued jobs, terminal jobs
+/// (`Done { path }`, `Failed { error }`, `Cancelled`), queue order,
+/// and each job's id, label, settings, `attempts` and `warning`.
+/// In particular a job whose `settings.output_path` does not exist
+/// (or whose parent directory is gone) is KEPT: this function does
+/// no filesystem checks -- existence is the runner's pre-spawn
+/// validation concern, and dropping such a job here would silently
+/// lose queued work whose directory the user may recreate. The id
+/// counter (`next_id`) is likewise untouched here; resuming it past
+/// restored ids is [`queue_from_json`]'s job.
+pub fn sanitize_loaded_queue(queue: &mut ExportQueue) {
+    for job in &mut queue.jobs {
+        if matches!(job.state, JobState::Running { .. }) {
+            job.state = JobState::Queued;
+        }
+    }
+}
+
+/// Atomically save queue STATE to `path` as pretty JSON (the
+/// app-facing counterpart of [`save_queue_to_path`]; see
+/// [`default_queue_path`] for the startup/save-on-change wiring
+/// snippet that consumes this pair).
+///
+/// Serializes via the existing [`queue_to_json`] DTO, then writes
+/// following the `Settings::save_to_path` pattern in
+/// `crate::settings` (`settings.rs`): missing parent directories
+/// are created, the JSON goes to a sibling `.json.tmp` file, and
+/// that temp file is renamed over `path`. Windows `rename` refuses
+/// to replace an existing destination, so on a first rename failure
+/// the destination is removed and the rename retried once (the
+/// `settings.rs` remove-retry); if the retry also fails the temp
+/// file is cleaned up best-effort and the first error is returned,
+/// named with `path`. A write failure before the rename leaves any
+/// previous snapshot at `path` intact.
+///
+/// Unlike [`save_queue_to_path`] -- which delegates to
+/// `crate::project_io::save_project` and keeps a rolling
+/// `<path>.bak` of the previous save -- this layer keeps no backup:
+/// it is the lightweight per-launch persistence file, and the two
+/// helpers intentionally coexist for their different callers.
+/// Restore semantics are [`queue_from_json`]'s (running jobs reload
+/// as queued; terminal jobs preserved), additionally passed through
+/// [`sanitize_loaded_queue`] by [`load_queue_snapshot`].
+pub fn save_queue_snapshot(path: &Path, queue: &ExportQueue) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "failed to create export queue directory '{}': {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let json = queue_to_json(queue);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &json).map_err(|error| {
+        format!(
+            "failed to write export queue snapshot to '{}': {error}",
+            path.display()
+        )
+    })?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file
+            // (the `settings.rs` `save_to_path` remove-retry).
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(format!(
+                        "failed to save export queue snapshot to '{}': {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Load queue STATE previously written by [`save_queue_snapshot`]
+/// from `path`.
+///
+/// First-run semantics: a missing file (`ErrorKind::NotFound`,
+/// including a missing parent directory) is `Ok` with a default
+/// empty [`ExportQueue`] (no jobs, next id `ExportJobId(1)`) --
+/// unlike [`load_queue_from_path`], where a missing file is an
+/// `Err`. This is the startup path: no snapshot yet simply means
+/// nothing was ever queued. Any other read failure (permission,
+/// path is a directory, ...) is an `Err` naming `path`.
+///
+/// Malformed content is likewise an `Err` naming `path` -- invalid
+/// JSON (including an empty file), an unsupported snapshot
+/// `version`, duplicate job ids, or an unknown settings format,
+/// via [`queue_from_json`] -- never a silently emptied queue. A
+/// successfully parsed queue is passed through
+/// [`sanitize_loaded_queue`] before returning (idempotent here:
+/// `queue_from_json` already restores saved-running jobs as
+/// queued), so the returned queue never contains a `Running` job.
+pub fn load_queue_snapshot(path: &Path) -> Result<ExportQueue, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExportQueue::default());
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to read export queue snapshot from '{}': {error}",
+                path.display()
+            ));
+        }
+    };
+    let mut queue = queue_from_json(&text)
+        .map_err(|error| format!("invalid export queue snapshot in '{}': {error}", path.display()))?;
+    sanitize_loaded_queue(&mut queue);
+    Ok(queue)
 }
 
 /// Run the next queued job on a background thread.
@@ -6219,6 +6416,166 @@ mod tests {
         assert_eq!(restored.get(running).unwrap().state, JobState::Cancelled);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queue_snapshot_file_roundtrip_preserves_fields_and_creates_parent_dir() {
+        let dir = persistence_temp_dir("snapshot-file-roundtrip");
+        // Neither `deep` nor `nested` exists yet: saving must create
+        // the missing parent chain.
+        let path = dir.join("deep").join("nested").join(EXPORT_QUEUE_FILE_NAME);
+        assert!(!path.parent().unwrap().exists());
+
+        let mut queue = ExportQueue::new();
+        let queued = queue.enqueue(settings("render/final cut.mp4"), "Final cut");
+        queue.jobs[0].settings.width = 1280;
+        queue.jobs[0].settings.height = 720;
+        queue.jobs[0].settings.fps = 29.97;
+        queue.jobs[0].settings.video_bitrate_kbps = 8000;
+        queue.jobs[0].settings.audio_bitrate_kbps = 128;
+        let running = queue.enqueue(settings("render/running.mp4"), "Running render");
+        queue.jobs[1].state = JobState::Running { progress01: 0.4 };
+        let done = queue.enqueue(settings("render/done.mp4"), "Done render");
+        queue.jobs[2].state = JobState::Done {
+            path: PathBuf::from("render/done.mp4"),
+        };
+        queue.jobs[2].attempts = 2;
+        queue.jobs[2].warning = Some("fallback notice".to_string());
+
+        save_queue_snapshot(&path, &queue).expect("queue snapshot saves");
+        assert!(path.parent().unwrap().is_dir(), "parent chain created");
+        assert!(path.is_file());
+        // The temp sibling is renamed away, not left behind.
+        assert!(!path.with_extension("json.tmp").exists());
+
+        // Expected restore: identical except the interrupted encode
+        // restarts queued (sanitize semantics), never resumed.
+        let mut expected = queue.clone();
+        sanitize_loaded_queue(&mut expected);
+        let restored = load_queue_snapshot(&path).expect("queue snapshot loads");
+        assert_eq!(restored, expected);
+        assert_eq!(restored.get(queued).unwrap().settings.width, 1280);
+        assert_eq!(restored.get(queued).unwrap().settings.fps, 29.97);
+        assert_eq!(restored.get(running).unwrap().state, JobState::Queued);
+        assert_eq!(restored.get(done).unwrap().attempts, 2);
+        assert_eq!(
+            restored.get(done).unwrap().warning.as_deref(),
+            Some("fallback notice")
+        );
+        // Saving must not mutate the source queue.
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.4 }
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queue_snapshot_load_missing_file_returns_default_empty_queue() {
+        let dir = persistence_temp_dir("snapshot-missing");
+        let path = dir.join("never-written").join(EXPORT_QUEUE_FILE_NAME);
+
+        let mut restored = load_queue_snapshot(&path).expect("missing snapshot is empty queue");
+        assert_eq!(restored, ExportQueue::default());
+        assert!(restored.is_empty());
+        // The id counter starts at 1, exactly like a fresh queue.
+        assert_eq!(
+            restored.enqueue(settings("a.mp4"), "a"),
+            ExportJobId(1)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queue_snapshot_load_malformed_file_errors_naming_path() {
+        let dir = persistence_temp_dir("snapshot-malformed");
+        let path = dir.join(EXPORT_QUEUE_FILE_NAME);
+
+        std::fs::write(&path, "not json {").expect("malformed snapshot writes");
+        let err = load_queue_snapshot(&path).expect_err("malformed snapshot must fail");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "error names the path: {err}"
+        );
+        assert!(err.contains("invalid export queue snapshot"), "{err}");
+
+        // An empty file is malformed, not missing: still a named Err,
+        // never a silently emptied queue.
+        std::fs::write(&path, "").expect("empty snapshot writes");
+        let err = load_queue_snapshot(&path).expect_err("empty snapshot must fail");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "error names the path: {err}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queue_snapshot_sanitize_resets_running_only_and_keeps_everything_else() {
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/running.mp4"), "Running render");
+        queue.jobs[0].state = JobState::Running { progress01: 0.75 };
+        queue.jobs[0].attempts = 1;
+        queue.jobs[0].warning = Some("fallback notice".to_string());
+        let done = queue.enqueue(settings("render/done.mp4"), "Done render");
+        queue.jobs[1].state = JobState::Done {
+            path: PathBuf::from("render/done.mp4"),
+        };
+        // A queued job whose output directory does not exist is kept:
+        // sanitize does no filesystem checks.
+        let missing_output =
+            queue.enqueue(settings("no/such/dir/missing.mp4"), "Missing output");
+        let failed = queue.enqueue(settings("render/failed.mp4"), "Failed render");
+        queue.jobs[3].state = JobState::Failed {
+            error: "encode exploded".to_string(),
+        };
+
+        sanitize_loaded_queue(&mut queue);
+
+        // Volatile marker reset (progress gone with the Running
+        // variant); durable fields on the same job survive.
+        let reset = queue.get(running).unwrap();
+        assert_eq!(reset.state, JobState::Queued);
+        assert_eq!(reset.label, "Running render");
+        assert_eq!(reset.attempts, 1);
+        assert_eq!(reset.warning.as_deref(), Some("fallback notice"));
+        assert_eq!(reset.settings.output_path, PathBuf::from("render/running.mp4"));
+        // Terminal and queued jobs are untouched, missing output
+        // directory and all.
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("render/done.mp4")
+            }
+        );
+        assert_eq!(queue.get(missing_output).unwrap().state, JobState::Queued);
+        assert_eq!(queue.len(), 4);
+        assert_eq!(
+            queue.get(failed).unwrap().state,
+            JobState::Failed {
+                error: "encode exploded".to_string()
+            }
+        );
+        assert!(!queue.has_running_job());
+
+        // Idempotent: a second pass changes nothing.
+        let mut again = queue.clone();
+        sanitize_loaded_queue(&mut again);
+        assert_eq!(again, queue);
+    }
+
+    #[test]
+    fn queue_snapshot_default_path_is_config_dir_export_queue_json() {
+        let path = default_queue_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(EXPORT_QUEUE_FILE_NAME)
+        );
+        let config_dir = crate::settings::config_dir();
+        assert_eq!(path.parent(), Some(config_dir.as_path()));
     }
 
     // --- native-direct queue runner (T1535, spec Phase 1) ----------

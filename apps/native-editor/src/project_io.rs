@@ -3,8 +3,14 @@
 //! Covers the two halves of file I/O the egui shell needs:
 //!
 //! * Native open/save dialogs ([`open_project_dialog`],
-//!   [`save_project_dialog`]) via `rfd`'s blocking `FileDialog` API,
-//!   filtered to OpenReel project files (`.oreel` / `.openreel` / `.json`).
+//!   [`save_project_dialog`], and their directory-seeded variants
+//!   [`pick_open_project_with_dir`] / [`pick_save_project_with_dir`]) and
+//!   the folder picker ([`pick_folder`]) via `rfd`'s blocking
+//!   `FileDialog` API, the project dialogs filtered to OpenReel project
+//!   files (`.oreel` / `.openreel` / `.json`). Seeded variants take an
+//!   optional initial directory (see [`initial_dir_or_last`]); the
+//!   unseeded dialogs delegate with `None`, preserving the previous
+//!   platform-default-directory behaviour.
 //! * Extension-free load/save ([`load_project`], [`save_project`]). Saving
 //!   is atomic: the JSON is fully written (and flushed to disk) to a temp
 //!   sibling in the destination directory, then renamed over the target, so
@@ -52,8 +58,9 @@
 //!
 //! # Threading caveat (blocking dialogs)
 //!
-//! `rfd`'s synchronous `FileDialog::pick_file` / `save_file` block the
-//! calling thread until the user picks a file or cancels. They are intended
+//! `rfd`'s synchronous `FileDialog::pick_file` / `save_file` /
+//! `pick_folder` block the calling thread until the user picks a file
+//! or folder (or cancels). They are intended
 //! to be called directly from the egui `update()` handler in response to a
 //! menu/button click, e.g.
 //!
@@ -236,12 +243,38 @@ fn extract_duration_seconds(root: &Value) -> Option<f64> {
     }
 }
 
-/// Show the native open dialog for a project file. Returns the chosen
-/// path, or `None` if the user cancelled.
+/// Resolve a dialog seeding candidate: `Some(dir)` (owned) when
+/// `candidate` is an existing directory, else `None`.
+///
+/// Pure helper shared by [`pick_folder`],
+/// [`pick_open_project_with_dir`], and [`pick_save_project_with_dir`]:
+/// a candidate that is `None`, missing, or not a directory (e.g. a
+/// regular file) yields `None`, meaning "omit `set_directory` and let
+/// the platform pick its default starting directory" — exactly the
+/// pre-seeding behaviour. The app layer passes its remembered
+/// directory here, e.g. `settings.last_open_dir` as
+/// `initial_dir_or_last(last.as_deref().map(Path::new))`, and threads
+/// the result into the `initial_dir` parameter of the seeded pickers.
+pub fn initial_dir_or_last(candidate: Option<&Path>) -> Option<PathBuf> {
+    candidate
+        .filter(|path| path.is_dir())
+        .map(|path| path.to_path_buf())
+}
+
+/// Show the native folder picker with the given `title`, seeded at
+/// `initial_dir` when it resolves via [`initial_dir_or_last`] (an
+/// existing directory) and otherwise left at the platform default.
+/// Returns the chosen folder, or `None` if the user cancelled. No file
+/// filter is applied — any folder may be chosen.
+///
+/// Titles here are the caller's string; current call sites in this
+/// file pass hardcoded English titles, matching the existing dialog
+/// titles in this module. Localizing those titles is a follow-up in
+/// the app layer (which can pass a localized `title` here).
 ///
 /// Blocking: see the module-level threading caveat — call from the egui
 /// `update()` handler in response to a click.
-pub fn open_project_dialog() -> Option<PathBuf> {
+pub fn pick_folder(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     // PR-A (Android P0): rfd 0.15 has no Android backend (its backends
     // are cfg-gated to linux/macos/windows/wasm), so the dialog call is
     // gated out on Android and this returns `None` — the same value a
@@ -249,35 +282,125 @@ pub fn open_project_dialog() -> Option<PathBuf> {
     // desktop path below is unchanged.
     #[cfg(target_os = "android")]
     {
+        let _ = (title, initial_dir);
         None
     }
     #[cfg(not(target_os = "android"))]
     {
         // rfd 0.15's blocking FileDialog returns Option<PathBuf> directly
         // (FileHandle is the AsyncFileDialog API).
-        rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if let Some(dir) = initial_dir_or_last(initial_dir) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
+    }
+}
+
+/// Show the native open dialog for a project file, with no directory
+/// seeding (the platform default starting directory). Returns the
+/// chosen path, or `None` if the user cancelled.
+///
+/// This is the original, unseeded entry point; it delegates to
+/// [`pick_open_project_with_dir`] with `None`, so its behaviour is
+/// unchanged. The title is hardcoded English here, matching the
+/// existing dialog sites in this module (localization is a follow-up
+/// in the app layer, which can pass a localized title to
+/// [`pick_open_project_with_dir`]).
+///
+/// Blocking: see the module-level threading caveat — call from the egui
+/// `update()` handler in response to a click.
+pub fn open_project_dialog() -> Option<PathBuf> {
+    pick_open_project_with_dir("Open OpenReel Project", None)
+}
+
+/// Show the native open dialog for a project file with `title`, seeded
+/// at `initial_dir` when it resolves via [`initial_dir_or_last`] (an
+/// existing directory) and otherwise left at the platform default.
+/// Returns the chosen path, or `None` if the user cancelled.
+///
+/// Mirrors [`open_project_dialog`]'s filter ([`PROJECT_FILTER_NAME`] /
+/// [`PROJECT_EXTENSIONS`]) and blocking-picker behaviour; only the
+/// title and starting directory are caller-controlled. Titles passed
+/// by current callers in this file are hardcoded English, matching the
+/// existing dialog sites (localization follow-up in the app layer).
+///
+/// Blocking: see the module-level threading caveat — call from the egui
+/// `update()` handler in response to a click.
+pub fn pick_open_project_with_dir(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    // PR-A (Android P0): rfd 0.15 has no Android backend (its backends
+    // are cfg-gated to linux/macos/windows/wasm), so the dialog call is
+    // gated out on Android and this returns `None` — the same value a
+    // cancelled dialog yields — until a SAF picker lands (P1). The
+    // desktop path below is unchanged.
+    #[cfg(target_os = "android")]
+    {
+        let _ = (title, initial_dir);
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // rfd 0.15's blocking FileDialog returns Option<PathBuf> directly
+        // (FileHandle is the AsyncFileDialog API).
+        let mut dialog = rfd::FileDialog::new()
             .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
-            .set_title("Open OpenReel Project")
-            .pick_file()
+            .set_title(title);
+        if let Some(dir) = initial_dir_or_last(initial_dir) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_file()
     }
 }
 
 /// Show the native save dialog for a project file, pre-filled with
 /// `default_name` (its extension is preserved; `.oreel` is appended when
-/// the chosen name has none). Returns the chosen path, or `None` if the
+/// the chosen name has none), with no directory seeding (the platform
+/// default starting directory). Returns the chosen path, or `None` if the
 /// user cancelled. An empty `default_name` falls back to
 /// [`DEFAULT_PROJECT_FILE_NAME`].
+///
+/// This is the original, unseeded entry point; it delegates to
+/// [`pick_save_project_with_dir`] with `None`, so its behaviour is
+/// unchanged. The title is hardcoded English here, matching the
+/// existing dialog sites in this module (localization is a follow-up
+/// in the app layer, which can pass a localized title to
+/// [`pick_save_project_with_dir`]).
 ///
 /// Blocking: see the module-level threading caveat — call from the egui
 /// `update()` handler in response to a click.
 pub fn save_project_dialog(default_name: &str) -> Option<PathBuf> {
+    pick_save_project_with_dir("Save OpenReel Project", default_name, None)
+}
+
+/// Show the native save dialog for a project file with `title`,
+/// pre-filled with `default_name` (its extension is preserved;
+/// `.oreel` is appended when the chosen name has none; an empty
+/// `default_name` falls back to [`DEFAULT_PROJECT_FILE_NAME`]),
+/// seeded at `initial_dir` when it resolves via
+/// [`initial_dir_or_last`] (an existing directory) and otherwise left
+/// at the platform default. Returns the chosen path, or `None` if the
+/// user cancelled.
+///
+/// Mirrors [`save_project_dialog`]'s filter ([`PROJECT_FILTER_NAME`] /
+/// [`PROJECT_EXTENSIONS`]) and blocking-picker behaviour; only the
+/// title and starting directory are caller-controlled. Titles passed
+/// by current callers in this file are hardcoded English, matching the
+/// existing dialog sites (localization follow-up in the app layer).
+///
+/// Blocking: see the module-level threading caveat — call from the egui
+/// `update()` handler in response to a click.
+pub fn pick_save_project_with_dir(
+    title: &str,
+    default_name: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
     // PR-A (Android P0): rfd 0.15 has no Android backend, so the dialog
     // call is gated out on Android and this returns `None` — the same
     // value a cancelled dialog yields — until a SAF picker lands (P1).
     // The desktop path below is unchanged.
     #[cfg(target_os = "android")]
     {
-        let _ = default_name;
+        let _ = (title, default_name, initial_dir);
         None
     }
     #[cfg(not(target_os = "android"))]
@@ -287,10 +410,14 @@ pub fn save_project_dialog(default_name: &str) -> Option<PathBuf> {
         } else {
             default_name
         };
-        rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .add_filter(PROJECT_FILTER_NAME, PROJECT_EXTENSIONS)
-            .set_title("Save OpenReel Project")
-            .set_file_name(default_name)
+            .set_title(title)
+            .set_file_name(default_name);
+        if let Some(dir) = initial_dir_or_last(initial_dir) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog
             .save_file()
             .map(|path| ensure_project_extension(&path))
     }
@@ -3489,5 +3616,41 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Directory-seeded dialog helpers (T1748) ---
+
+    #[test]
+    fn initial_dir_or_last_keeps_existing_dirs_and_drops_the_rest() {
+        let dir = temp_test_dir("t1748-initial-dir");
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let file = dir.join("movie.oreel");
+        fs::write(&file, b"{}").unwrap();
+
+        // Existing directories (top-level and nested) pass through as
+        // owned copies: the app passes `settings.last_open_dir` here.
+        assert_eq!(initial_dir_or_last(Some(&dir)), Some(dir.clone()));
+        assert_eq!(initial_dir_or_last(Some(&nested)), Some(nested.clone()));
+
+        // A regular file, a missing path, an empty path, and `None`
+        // all drop to `None` (omit `set_directory`; platform default).
+        assert_eq!(initial_dir_or_last(Some(&file)), None);
+        assert_eq!(initial_dir_or_last(Some(&dir.join("missing"))), None);
+        assert_eq!(initial_dir_or_last(Some(Path::new(""))), None);
+        assert_eq!(initial_dir_or_last(None), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_dialog_filter_constants_match_existing_dialogs() {
+        // The seeded open/save variants reuse exactly these constants,
+        // so the filters cannot drift from the unseeded dialogs. The
+        // rfd title/filter/`set_directory` wiring itself is GUI-only
+        // and untestable headless (it would block on a modal dialog),
+        // so only the underlying constants are pinned here.
+        assert_eq!(PROJECT_FILTER_NAME, "OpenReel Project");
+        assert_eq!(*PROJECT_EXTENSIONS, ["oreel", "openreel", "json"]);
     }
 }

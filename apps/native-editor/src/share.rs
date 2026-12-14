@@ -67,10 +67,17 @@
 //! multipart upload (`file`, plus optional `expiresAt` in ms) on a
 //! named worker thread and reports through an mpsc channel;
 //! [`build_multipart_upload_body`] and
-//! [`parse_share_upload_response`] are its pure body/response halves.
+//! [`parse_share_upload_response_with_expiry`] are its pure
+//! body/response halves.
 //! [`ShareState::generate_async`]/[`ShareState::poll_upload`] own that
 //! channel, and [`ShareState::store_server_link`] stores a server URL
-//! directly, bypassing the T784 role funnel in `set_link`. Only
+//! directly, bypassing the T784 role funnel in `set_link`. The worker's
+//! success payload ([`ShareUploadSuccess`]) also carries the server's
+//! `expiresAt` (ms converted to Unix seconds), which `poll_upload`
+//! adopts via [`ShareState::store_server_link_for`] (or via
+//! `store_server_link` + setting the expiry when the upload carries no
+//! project provenance) so the panel label no longer reads `"No expiry"`
+//! for a 24 h server link (T1756, AUDIT-COLLAB-312 §3.12.3). Only
 //! `http://` bases are supported (the P0 loopback deployment); an
 //! `https://` base yields the honest error
 //! "https share upload requires TLS backend" via the channel. The
@@ -1185,11 +1192,79 @@ fn extract_json_string_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Successful `POST /shares` response (T1756): the share URL plus the
+/// server's expiry adopted into `expires_at_unix` form. The wire
+/// `expiresAt` field (design §3.1/§5.1, `201 {shareId, shareUrl,
+/// expiresAt}`) is milliseconds since the Unix epoch; it is converted
+/// to whole Unix seconds (Euclidean division, so a sub-second
+/// remainder floors away) when it is a parseable integer, and is
+/// `None` when the field is absent or unparseable/non-integer -- a
+/// link whose URL is usable still succeeds, it just carries no known
+/// expiry (the pre-T1756 behaviour for every upload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareUploadSuccess {
+    /// Share URL (the first usable of `shareUrl`/`url`/`shareId`/`id`;
+    /// see [`parse_share_upload_response_with_expiry`]).
+    pub url: String,
+    /// Server `expiresAt` as Unix epoch seconds, or `None` when the
+    /// response carried no parseable integer `expiresAt`.
+    pub expires_at_unix: Option<i64>,
+}
+
+/// Integer value of the first `"key"` field in a JSON object body
+/// (std-only companion to [`extract_json_string_field`], T1756): the
+/// value may be a JSON integer or a quoted integer string (both are
+/// accepted at face value rather than inventing a third wire form).
+/// Fractional/exponent numbers, non-numeric tokens, and absent keys
+/// yield `None` (a later duplicate integer field is still considered;
+/// a malformed first occurrence does not shadow it, unlike a parsed
+/// one). Keys are matched exactly (case-sensitive), like `expiresAt`.
+fn extract_json_i64_field(body: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0;
+    while let Some(rel) = body[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        let rest = body[after_key..].trim_start();
+        if let Some(value) = rest.strip_prefix(':') {
+            let value = value.trim_start();
+            if let Some(parsed) = parse_json_string_at(value) {
+                if let Ok(parsed) = parsed.trim().parse::<i64>() {
+                    return Some(parsed);
+                }
+            } else {
+                let token_end = value
+                    .find(|c: char| !(c.is_ascii_digit() || c == '-' || c == '+'))
+                    .unwrap_or(value.len());
+                // A fraction/exponent suffix is not an integer-ms
+                // expiry; keep scanning rather than truncating it.
+                let fractional =
+                    matches!(value[token_end..].chars().next(), Some('.' | 'e' | 'E'));
+                if !fractional {
+                    if let Ok(parsed) = value[..token_end].parse::<i64>() {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+/// Wire `expiresAt` (ms since the Unix epoch) -> `expires_at_unix`
+/// (whole seconds, T1756): Euclidean division, so any sub-second
+/// remainder floors toward negative infinity (a server expiry is a
+/// positive ms instant in practice, where this is plain truncation).
+fn expires_at_unix_from_ms(expires_at_ms: Option<i64>) -> Option<i64> {
+    expires_at_ms.map(|ms| ms.div_euclid(1_000))
+}
+
 /// Classify a `POST /shares` response (T1130), mirroring the web
 /// share-service taxonomy (design §6, adapted from GET-info to the
-/// upload POST): on success returns the share URL string; on failure
-/// a sanitized taxonomy message (never raw body text, except a 400's
-/// allowlisted server `{error}` string per design §6).
+/// upload POST): on success returns a [`ShareUploadSuccess`] (the
+/// share URL plus the server's `expiresAt` as Unix seconds, T1756);
+/// on failure a sanitized taxonomy message (never raw body text,
+/// except a 400's allowlisted server `{error}` string per design §6).
 ///
 /// Order (web parity, `apps/web/src/services/share-service.ts`):
 /// 1. `410` -> [`SHARE_EXPIRED_MESSAGE`] (web:51-53), whatever the
@@ -1221,7 +1296,10 @@ fn extract_json_string_field(body: &str, key: &str) -> Option<String> {
 ///    server's hard-coded `shareUrl` host must not be trusted for
 ///    non-localhost deployments).
 /// Anything else (non-JSON, empty, no usable field) -> unavailable.
-pub fn parse_share_upload_response(status: u16, body: &str) -> Result<String, String> {
+pub fn parse_share_upload_response_with_expiry(
+    status: u16,
+    body: &str,
+) -> Result<ShareUploadSuccess, String> {
     if status == 410 {
         return Err(SHARE_EXPIRED_MESSAGE.to_string());
     }
@@ -1252,11 +1330,29 @@ pub fn parse_share_upload_response(status: u16, body: &str) -> Result<String, St
         if let Some(value) = extract_json_string_field(body, key) {
             let value = value.trim();
             if !value.is_empty() {
-                return Ok(value.to_string());
+                return Ok(ShareUploadSuccess {
+                    url: value.to_string(),
+                    // T1756: adopt the server's expiresAt (ms) instead
+                    // of dropping it (the pre-T1756 URL-only result
+                    // left the panel label at "No expiry").
+                    expires_at_unix: expires_at_unix_from_ms(extract_json_i64_field(
+                        body, "expiresAt",
+                    )),
+                });
             }
         }
     }
     Err(SHARE_UNAVAILABLE_MESSAGE.to_string())
+}
+
+/// URL-only form of [`parse_share_upload_response_with_expiry`]
+/// (T1130 signature, kept unchanged): the same taxonomy, returning
+/// just the share URL/id on success and dropping the server expiry.
+/// New callers that store the link in a [`ShareState`] should use the
+/// `with_expiry` form so [`ShareState::poll_upload`] can adopt the
+/// server's expiry instead of showing "No expiry" (T1756).
+pub fn parse_share_upload_response(status: u16, body: &str) -> Result<String, String> {
+    parse_share_upload_response_with_expiry(status, body).map(|success| success.url)
 }
 
 /// `now_ms + hours` in milliseconds (the `expiresAt` wire value,
@@ -1265,6 +1361,22 @@ fn expires_at_ms_after_hours(now_ms: i64, expires_hours: u64) -> Option<i64> {
     const MS_PER_HOUR: u64 = 3_600_000;
     let delta_ms = i64::try_from(expires_hours.checked_mul(MS_PER_HOUR)?).ok()?;
     now_ms.checked_add(delta_ms)
+}
+
+/// Panel absolute expiry -> request duration in whole hours (T1756):
+/// the inverse of [`expires_at_ms_after_hours`] used when a
+/// [`ShareUploadRequest`] leaves `expires_hours` unset (see
+/// [`ShareState::generate_async`]). `None` (never expires) stays
+/// `None` (field omitted, server default); a past expiry clamps to
+/// `Some(0)` (the worker sends `expiresAt = now`, which a
+/// design-conformant server rejects as `invalid_expiry` -- honest,
+/// never silently extended); the span saturates instead of
+/// overflowing at the `i64` extremes. Mirrors the `app.rs`
+/// `share_expires_hours` mapping so the two derivations agree.
+fn expiry_hours_from_expires_at_unix(expires_at_unix: Option<i64>, now_unix: i64) -> Option<u64> {
+    let expires_at = expires_at_unix?;
+    let secs = expires_at.saturating_sub(now_unix).max(0);
+    u64::try_from(secs / 3_600).ok()
 }
 
 /// Current Unix time in milliseconds, `None` before the epoch / on
@@ -1507,12 +1619,13 @@ fn share_connect_addr(host: &str, port: u16) -> Option<SocketAddr> {
 /// read the file, build the multipart body (with the converted
 /// `expiresAt` when requested), POST it over plain HTTP/1.1 with
 /// `Connection: close`, and classify the response with
-/// [`parse_share_upload_response`]. Every failure is an `Err(String)`
+/// [`parse_share_upload_response_with_expiry`] (T1756). Every failure
+/// is an `Err(String)`
 /// -- transport failures collapse to the sanitized unavailable
 /// message (design §6); local failures (bad base, unreadable file,
 /// expiry overflow) carry their own message. Never panics on
 /// network/file error paths.
-fn perform_share_upload(req: &ShareUploadRequest) -> Result<String, String> {
+fn perform_share_upload(req: &ShareUploadRequest) -> Result<ShareUploadSuccess, String> {
     let parsed = parse_share_upload_base(&req.base_url)?;
     let file_bytes = std::fs::read(&req.file_path).map_err(|error| {
         format!(
@@ -1569,13 +1682,15 @@ fn perform_share_upload(req: &ShareUploadRequest) -> Result<String, String> {
     // read at EOF promptly; the request is already fully sent.
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let (status, response_body) = read_share_upload_response(&mut stream)?;
-    parse_share_upload_response(status, &response_body)
+    parse_share_upload_response_with_expiry(status, &response_body)
 }
 
 /// Spawn the async share-upload worker (T1130): a thread named
 /// `"openreel-share-upload"` performs [`perform_share_upload`] and
-/// sends its `Result` (the server-issued share URL/id, or a
-/// sanitized taxonomy message) exactly once on the returned channel.
+/// sends its `Result` (the server-issued share URL/id plus its
+/// `expiresAt` as Unix seconds -- [`ShareUploadSuccess`], T1756 --
+/// or a sanitized taxonomy message) exactly once on the returned
+/// channel.
 /// `https://` bases are not dialled: the worker sends
 /// [`SHARE_HTTPS_REQUIRES_TLS_MESSAGE`] (this worker is std-only
 /// HTTP/1.1; a TLS backend is the T923 `ureq`+rustls follow-up, design
@@ -1585,7 +1700,7 @@ fn perform_share_upload(req: &ShareUploadRequest) -> Result<String, String> {
 pub fn spawn_share_upload(
     req: ShareUploadRequest,
 ) -> (
-    mpsc::Receiver<Result<String, String>>,
+    mpsc::Receiver<Result<ShareUploadSuccess, String>>,
     std::thread::JoinHandle<()>,
 ) {
     let (tx, rx) = mpsc::channel();
@@ -1618,6 +1733,8 @@ pub fn spawn_share_upload(
 /// it has been copied to the clipboard since, the project id it was
 /// generated for, its access [`role`](Self::role), its optional
 /// expiry ([`expires_at_unix`](Self::expires_at_unix), T784), its
+/// next-upload duration preset ([`expiry_preset`](Self::expiry_preset),
+/// T1756), its
 /// recent-links history ([`history`](Self::history), T1077), and its
 /// cloud-upload state ([`last_error`](Self::last_error) /
 /// [`upload_rx`](Self::upload_rx), T1130).
@@ -1658,6 +1775,23 @@ pub struct ShareState {
     /// [`generate_link_string`], [`Self::current_link_with_expiry`])
     /// append `exp={t}` when this is `Some`.
     pub expires_at_unix: Option<i64>,
+    /// Duration preset for the next cloud upload, in hours (T1756,
+    /// minimal picker state): `Some(h)` is sent as the request's
+    /// `expiresAt` (via [`ShareUploadRequest::expires_hours`], the
+    /// existing wire field) when the caller leaves that field unset;
+    /// `None` (the default) leaves the request untouched -- the field
+    /// is omitted and the server default applies, so pre-T1756
+    /// behaviour is unchanged. There is deliberately no preset enum
+    /// or invented server values: hours mirror the existing request
+    /// field, and after a successful upload `poll_upload` overwrites
+    /// [`Self::expires_at_unix`] with the server's authoritative
+    /// expiry (this preset is the *request*, not the stored truth).
+    /// Set directly (like `expires_at_unix`, expiry selection is
+    /// programmatic until a picker UI lands); cleared to `None` by
+    /// [`Self::reset`]. Precedence in [`Self::generate_async`]: an
+    /// explicit `ShareUploadRequest::expires_hours`, then this
+    /// preset, then the duration derived from `expires_at_unix`.
+    pub expiry_preset: Option<u64>,
     /// The (raw) project id passed to [`Self::generate`] /
     /// [`Self::generate_with`] when [`Self::link`] was produced, or
     /// `None` when there is no generated link -- including when a
@@ -1696,7 +1830,7 @@ pub struct ShareState {
     /// signal), drained by [`Self::poll_upload`], dropped by
     /// [`Self::reset`]. `None` when idle. Excluded from `Clone` (a
     /// clone starts idle) and from `PartialEq` (see the type docs).
-    pub upload_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    pub upload_rx: Option<mpsc::Receiver<Result<ShareUploadSuccess, String>>>,
 }
 
 impl Clone for ShareState {
@@ -1709,6 +1843,7 @@ impl Clone for ShareState {
             copied: self.copied,
             role: self.role,
             expires_at_unix: self.expires_at_unix,
+            expiry_preset: self.expiry_preset,
             generated_for_project_id: self.generated_for_project_id.clone(),
             history: self.history.clone(),
             last_error: self.last_error.clone(),
@@ -1725,6 +1860,7 @@ impl PartialEq for ShareState {
             && self.copied == other.copied
             && self.role == other.role
             && self.expires_at_unix == other.expires_at_unix
+            && self.expiry_preset == other.expiry_preset
             && self.generated_for_project_id == other.generated_for_project_id
             && self.history == other.history
             && self.last_error == other.last_error
@@ -2023,9 +2159,25 @@ impl ShareState {
     /// panel's pending state disables Generate, design §6). Even an
     /// `https://` request returns `true`: its rejection arrives via
     /// [`Self::poll_upload`] as [`Self::last_error`].
+    ///
+    /// Expiry wiring (T1756): when `req.expires_hours` is unset it is
+    /// filled from this state's [`Self::expiry_preset`] if set, else
+    /// from the duration derived from [`Self::expires_at_unix`] (see
+    /// `expiry_hours_from_expires_at_unix`); an explicit request value
+    /// always wins, and both state fields unset leaves the request
+    /// byte-identical to before (no `expiresAt` part, server default).
     pub fn generate_async(&mut self, req: ShareUploadRequest) -> bool {
         if self.upload_rx.is_some() {
             return false;
+        }
+        let mut req = req;
+        if req.expires_hours.is_none() {
+            req.expires_hours = self.expiry_preset.or_else(|| {
+                expiry_hours_from_expires_at_unix(
+                    self.expires_at_unix,
+                    system_now_unix(),
+                )
+            });
         }
         self.last_error = None;
         let (rx, handle) = spawn_share_upload(req);
@@ -2039,9 +2191,16 @@ impl ShareState {
     ///
     /// * Still running (or no upload ever started): `None`, state
     ///   unchanged.
-    /// * Worker sent `Ok(url)`: the receiver is taken,
-    ///   [`Self::store_server_link`] stores `url` verbatim (role
-    ///   funnel bypassed; provenance `None` -- see that method), and
+    /// * Worker sent `Ok(success)`: the receiver is taken and the
+    ///   server link is stored verbatim (role funnel bypassed) with
+    ///   the server's expiry adopted (T1756): via
+    ///   [`Self::store_server_link_for`] when a project provenance is
+    ///   already recorded, otherwise via [`Self::store_server_link`]
+    ///   plus setting [`Self::expires_at_unix`] (provenance stays
+    ///   `None` -- the request carries no project id). Either way
+    ///   `expires_at_unix` becomes the server's `expiresAt` in seconds
+    ///   (`None` when the response carried none), so the panel label
+    ///   reflects the real server expiry instead of "No expiry".
     ///   `Some(url)` is returned.
     /// * Worker sent `Err(msg)`: the receiver is taken,
     ///   [`Self::last_error`] is set to `msg`, an expired-share
@@ -2056,10 +2215,28 @@ impl ShareState {
             rx.try_recv()
         };
         match received {
-            Ok(Ok(url)) => {
+            Ok(Ok(success)) => {
                 self.upload_rx = None;
-                self.store_server_link(&url);
-                Some(url)
+                // T1756: thread the server's expiresAt (carried on the
+                // success payload) into the stored state instead of
+                // dropping it. `store_server_link_for` is the
+                // expiry-adopting variant; it needs a project id,
+                // which the upload request does not carry, so reuse
+                // the recorded provenance when there is one and keep
+                // the `None` provenance (plus the same adoption)
+                // otherwise.
+                match self.generated_for_project_id.clone() {
+                    Some(project_id) => self.store_server_link_for(
+                        &success.url,
+                        &project_id,
+                        success.expires_at_unix,
+                    ),
+                    None => {
+                        self.store_server_link(&success.url);
+                        self.expires_at_unix = success.expires_at_unix;
+                    }
+                }
+                Some(success.url)
             }
             Ok(Err(error)) => {
                 self.upload_rx = None;
@@ -2160,6 +2337,7 @@ impl ShareState {
         self.copied = false;
         self.role = ShareRole::Viewer;
         self.expires_at_unix = None;
+        self.expiry_preset = None;
         self.generated_for_project_id = None;
         self.history.clear();
         // T1130: forget any in-flight upload (dropping the receiver;
@@ -2733,6 +2911,8 @@ mod tests {
         assert_eq!(state.role, ShareRole::Viewer);
         assert_eq!(state.role, ShareRole::default());
         assert_eq!(state.expires_at_unix, None);
+        // T1756 default: no duration preset (request untouched).
+        assert_eq!(state.expiry_preset, None);
         // T1077 default: empty recent-links history.
         assert!(state.history.is_empty());
         assert!(state.history().is_empty());
@@ -2748,6 +2928,7 @@ mod tests {
             copied: true,
             role: ShareRole::Viewer,
             expires_at_unix: None,
+            expiry_preset: None,
             generated_for_project_id: Some("old-project".to_string()),
             history: Vec::new(),
             last_error: None,
@@ -2867,6 +3048,7 @@ mod tests {
             copied: true,
             role: ShareRole::Viewer,
             expires_at_unix: None,
+            expiry_preset: None,
             generated_for_project_id: Some("abc".to_string()),
             history: Vec::new(),
             last_error: None,
@@ -2884,11 +3066,13 @@ mod tests {
         let mut state = ShareState::default();
         state.set_role(ShareRole::Editor);
         state.set_expires_at_unix(Some(1_700_000_000));
+        state.expiry_preset = Some(3);
         state.generate("proj1");
         state.reset();
         assert_eq!(state, ShareState::default());
         assert_eq!(state.role, ShareRole::Viewer);
         assert_eq!(state.expires_at_unix, None);
+        assert_eq!(state.expiry_preset, None, "reset clears the preset (T1756)");
     }
 
     // -- expiry (T784) -----------------------------------------------------
@@ -4419,7 +4603,7 @@ mod tests {
     fn loopback_exchange<F>(
         make_req: F,
         response: Vec<u8>,
-    ) -> (Result<String, String>, String, Vec<u8>)
+    ) -> (Result<ShareUploadSuccess, String>, String, Vec<u8>)
     where
         F: FnOnce(u16) -> ShareUploadRequest,
     {
@@ -4581,6 +4765,87 @@ mod tests {
     }
 
     #[test]
+    fn parse_share_upload_response_with_expiry_carries_server_expires_at() {
+        // T1756 core: numeric expiresAt (ms) -> expires_at_unix (s);
+        // the URL-only shim above keeps returning the bare URL.
+        assert_eq!(
+            parse_share_upload_response_with_expiry(
+                201,
+                r#"{"shareId":"uuid-1","shareUrl":"https://x.test/#/share/uuid-1","expiresAt":1700000000000}"#
+            ),
+            Ok(ShareUploadSuccess {
+                url: "https://x.test/#/share/uuid-1".to_string(),
+                expires_at_unix: Some(1_700_000_000),
+            })
+        );
+        // Sub-second remainder floors (Euclidean) to whole seconds.
+        assert_eq!(
+            parse_share_upload_response_with_expiry(
+                201,
+                r#"{"shareId":"u","expiresAt":1700000000999}"#
+            )
+            .map(|s| s.expires_at_unix),
+            Ok(Some(1_700_000_000))
+        );
+        // Quoted integer string is accepted at face value.
+        assert_eq!(
+            parse_share_upload_response_with_expiry(
+                201,
+                r#"{"shareId":"u","expiresAt":"1700000000000"}"#
+            )
+            .map(|s| s.expires_at_unix),
+            Ok(Some(1_700_000_000))
+        );
+        // Absent / non-integer / fractional expiresAt: the link still
+        // succeeds with no known expiry (pre-T1756 behaviour).
+        for body in [
+            r#"{"shareId":"u"}"#,
+            r#"{"shareId":"u","expiresAt":null}"#,
+            r#"{"shareId":"u","expiresAt":1700000000000.5}"#,
+            r#"{"shareId":"u","expiresAt":"soon"}"#,
+        ] {
+            assert_eq!(
+                parse_share_upload_response_with_expiry(201, body),
+                Ok(ShareUploadSuccess {
+                    url: "u".to_string(),
+                    expires_at_unix: None,
+                }),
+                "body={body:?}"
+            );
+        }
+        // Error taxonomy is shared with the URL-only form.
+        assert_eq!(
+            parse_share_upload_response_with_expiry(410, r#"{"expiresAt":1}"#),
+            Err(SHARE_EXPIRED_MESSAGE.to_string())
+        );
+        assert_eq!(
+            expires_at_unix_from_ms(Some(-1)),
+            Some(-1),
+            "negative ms floors to the previous whole second"
+        );
+        assert_eq!(expires_at_unix_from_ms(None), None);
+    }
+
+    #[test]
+    fn expiry_hours_from_expires_at_unix_maps_and_clamps() {
+        // T1756 preset wiring helper (mirrors app.rs): None stays
+        // omitted, future spans floor to whole hours, past clamps to
+        // Some(0), and the i64 extremes saturate instead of overflowing.
+        assert_eq!(expiry_hours_from_expires_at_unix(None, 1_000), None);
+        assert_eq!(
+            expiry_hours_from_expires_at_unix(Some(1_000 + 7_300), 1_000),
+            Some(2)
+        );
+        assert_eq!(expiry_hours_from_expires_at_unix(Some(999), 1_000), Some(0));
+        assert_eq!(expiry_hours_from_expires_at_unix(Some(1_000), 1_000), Some(0));
+        assert!(expiry_hours_from_expires_at_unix(Some(i64::MAX), i64::MIN).is_some());
+        assert_eq!(
+            expiry_hours_from_expires_at_unix(Some(i64::MIN), i64::MAX),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn parse_share_upload_response_error_taxonomy() {
         // 410 -> expired (web exact), whatever the body, checked first.
         for body in [
@@ -4727,9 +4992,14 @@ mod tests {
             },
             response,
         );
+        // T1756: the server's expiresAt (1700000000000 ms) rides along
+        // as Unix seconds instead of being dropped.
         assert_eq!(
             result,
-            Ok("https://example.test/#/share/uuid-loop".to_string())
+            Ok(ShareUploadSuccess {
+                url: "https://example.test/#/share/uuid-loop".to_string(),
+                expires_at_unix: Some(1_700_000_000),
+            })
         );
         assert!(
             head.starts_with("POST /shares HTTP/1.1\r\n"),
@@ -4780,7 +5050,15 @@ mod tests {
             response,
         );
         let after_ms = current_unix_ms().expect("clock");
-        assert_eq!(result, Ok("uuid-2".to_string()), "shareId-only shape");
+        // shareId-only shape; expiresAt 123 ms floors to 0 s (T1756).
+        assert_eq!(
+            result,
+            Ok(ShareUploadSuccess {
+                url: "uuid-2".to_string(),
+                expires_at_unix: Some(0),
+            }),
+            "shareId-only shape"
+        );
         assert!(
             head.starts_with("POST /prefix/shares HTTP/1.1\r\n"),
             "prefix-joined path: {head:?}"
@@ -4824,7 +5102,9 @@ mod tests {
         );
         match result {
             Err(msg) => assert!(msg.contains("chunked"), "chunked error: {msg}"),
-            Ok(url) => panic!("chunked response must be an error, got Ok({url})"),
+            Ok(success) => {
+                panic!("chunked response must be an error, got Ok({})", success.url)
+            }
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -4873,7 +5153,9 @@ mod tests {
                 msg.starts_with("failed to read upload file"),
                 "missing file error: {msg}"
             ),
-            Ok(url) => panic!("missing file must error, got Ok({url})"),
+            Ok(success) => {
+                panic!("missing file must error, got Ok({})", success.url)
+            }
         }
     }
 
@@ -4978,6 +5260,8 @@ mod tests {
             !state.generate_async(req),
             "second start while pending must refuse"
         );
+        // Pre-upload (T1756 bug symptom): no expiry adopted yet.
+        assert_eq!(state.expiry_label(1_700_000_000 - 90_000), "No expiry");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut got = None;
@@ -5001,11 +5285,119 @@ mod tests {
         assert!(!state.copied);
         assert_eq!(state.last_error, None);
         assert!(!state.is_upload_pending());
+        // T1756 integration: the response's expiresAt (1700000000000 ms)
+        // is adopted as Unix seconds, so the T1689 label shows the real
+        // remaining lifetime instead of "No expiry" for this 24 h link.
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(
+            state.expiry_label(1_700_000_000 - 90_000),
+            "Expires in 1d 1h"
+        );
+        assert_eq!(state.expiry_label(1_700_000_000), "Expired");
 
-        let (head, _body) = obs_rx
+        let (head, body) = obs_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("server observed request");
         assert!(head.starts_with("POST /shares HTTP/1.1\r\n"), "{head:?}");
+        // Preset/expiry both unset (None default): no expiresAt part
+        // is sent, exactly as before T1756.
+        assert!(
+            !String::from_utf8_lossy(&body).contains("name=\"expiresAt\""),
+            "None-expires upload must omit the expiresAt part"
+        );
+        server.join().expect("loopback server thread panicked");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poll_upload_adopts_server_expiry_with_recorded_provenance() {
+        // T1756: with a project provenance already recorded, the poll
+        // success path goes through store_server_link_for: provenance
+        // preserved, server expiry adopted verbatim (overwriting any
+        // locally picked expiry), role funnel still bypassed.
+        let mut state = ShareState::default();
+        state.set_role(ShareRole::Editor);
+        state.set_expires_at_unix(Some(42));
+        state.generated_for_project_id = Some("proj-9".to_string());
+        state.copied = true;
+        let (tx, rx) = mpsc::channel();
+        state.upload_rx = Some(rx);
+        tx.send(Ok(ShareUploadSuccess {
+            url: "https://host.test/#/share/uuid-5".to_string(),
+            expires_at_unix: Some(1_700_000_000),
+        }))
+        .expect("send success");
+        assert_eq!(
+            state.poll_upload(),
+            Some("https://host.test/#/share/uuid-5".to_string())
+        );
+        assert_eq!(
+            state.link.as_deref(),
+            Some("https://host.test/#/share/uuid-5")
+        );
+        assert!(!state.link.as_deref().unwrap_or("").contains("role="));
+        assert_eq!(state.generated_for_project_id.as_deref(), Some("proj-9"));
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert!(!state.copied);
+        assert_eq!(state.last_error, None);
+        assert!(!state.is_upload_pending());
+    }
+
+    #[test]
+    fn generate_async_sends_expiry_preset_and_poll_adopts_server_expiry() {
+        // T1756 preset wiring: expiry_preset (hours) fills an unset
+        // request expires_hours, so the worker sends expiresAt; the
+        // response's own expiresAt is then adopted by poll_upload.
+        let path = temp_upload_file("preset-clip.mp4", b"preset-bytes");
+        let json = r#"{"shareId":"uuid-preset","expiresAt":1700000000000}"#;
+        let response = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes();
+        let (port, server, obs_rx) = spawn_loopback_server(response);
+
+        let mut state = ShareState::default();
+        state.expiry_preset = Some(2);
+        let before_ms = current_unix_ms().expect("clock");
+        assert!(state.generate_async(ShareUploadRequest {
+            base_url: format!("http://127.0.0.1:{port}"),
+            file_path: path.clone(),
+            expires_hours: None,
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(url) = state.poll_upload() {
+                got = Some(url);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_ms = current_unix_ms().expect("clock");
+        assert_eq!(got, Some("uuid-preset".to_string()));
+        assert_eq!(state.expires_at_unix, Some(1_700_000_000));
+        assert_eq!(
+            state.expiry_label(1_700_000_000 - 90_000),
+            "Expires in 1d 1h"
+        );
+
+        let (_head, body) = obs_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server observed request");
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let marker = "name=\"expiresAt\"\r\n\r\n";
+        let expiry_at = text
+            .find(marker)
+            .expect("preset must put an expiresAt part on the wire");
+        let rest = &text[expiry_at + marker.len()..];
+        let sent_ms: i64 = rest[..rest.find("\r\n").expect("expiry CRLF")]
+            .parse()
+            .expect("expiresAt is ms epoch");
+        assert!(
+            (before_ms + 2 * 3_600_000..=after_ms + 2 * 3_600_000).contains(&sent_ms),
+            "preset 2h: expiresAt {sent_ms} must be now+2h"
+        );
         server.join().expect("loopback server thread panicked");
         let _ = std::fs::remove_file(&path);
     }
@@ -5094,9 +5486,11 @@ mod tests {
         assert_eq!(state.last_error, None);
         assert!(!state.is_upload_pending());
 
-        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        state.expiry_preset = Some(5);
+        let (tx, rx) = mpsc::channel::<Result<ShareUploadSuccess, String>>();
         state.upload_rx = Some(rx);
         let cloned = state.clone();
+        assert_eq!(cloned.expiry_preset, Some(5), "clone carries the preset");
         assert!(cloned.upload_rx.is_none(), "a clone starts with no upload");
         assert_eq!(cloned, state, "equality ignores the receiver");
         drop(tx);

@@ -35,6 +35,21 @@
 //! position to the conventional `0.0` / `0.5` / `1.0` stops (distinct
 //! from the text `align` string).
 //!
+//! Linked-group & nested-sequence sections (T1728, migration 3.5.2
+//! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
+//! display info from a `model::Clip` — the linked group from
+//! `clip.group_id`, the nested sequence from the TS compound-clip
+//! convention (`metadata.compoundClipId`, else a `compound:`-prefixed
+//! `media_id`; see [`nested_sequence_info`]) — and
+//! [`render_linked_section`] / [`render_nested_sequence_section`]
+//! render them read-only. [`ClipPropsView`] carries display snapshots
+//! of both (populated by `from_model_clip*`, never written back by
+//! `apply_to_model_clip`) so [`render_inspector`] can show them after
+//! Transform, before Stabilization. App follow-up: `render_inspector`
+//! has no project, so its nested section shows the label only;
+//! callers holding `project.sequences` pass `(id, name)` pairs to
+//! [`render_nested_sequence_section`] for the highlighted list.
+//!
 //! Wire-up in the app crate: declare `mod inspector;` and, in the update
 //! closure, call [`render_inspector_panel`]:
 //!
@@ -166,6 +181,12 @@ pub const ALIGN_POSITION_MAX: f32 = 1.0;
 /// (`crate::speed::render_speed_panel`).
 pub const SPEED_RAMP_SUMMARY_NOTE: &str =
     "Ramp preview only — edit speed ramps in the Speed panel; presets set the base speed";
+/// Media-id prefix marking a nest (compound) clip in the TS model: a
+/// clip whose `media_id` is `compound:<sequenceId>` nests that
+/// sequence (`packages/core/src/timeline/sequences.ts`). Mirrored by
+/// [`nested_sequence_info`], which prefers the metadata form
+/// (`metadata.compoundClipId`) exactly as TS `getCompoundClipId` does.
+pub const COMPOUND_MEDIA_ID_PREFIX: &str = "compound:";
 
 /// Clamp a scale percentage into `10..=400`.
 ///
@@ -814,6 +835,32 @@ pub struct ClipPropsView {
     /// only meaningful for text clips while `show_background` is set.
     /// Maps to `text_clip::TextClipStyle::bg`.
     pub background_color: [f32; 4],
+    /// Linked-group id of this clip (snapshot from
+    /// `model::Clip::group_id` by `from_model_clip*`, via
+    /// [`linked_group_id`]); `None` when ungrouped. Display-only in
+    /// the inspector (see [`render_linked_section`]): unlike the
+    /// editable fields above it is never written back by
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip), so a view
+    /// built with [`ClipPropsView::new`] (where this is `None`) cannot
+    /// accidentally clear the model's group. Sanitized by
+    /// [`sanitize`](Self::sanitize) (trimmed; blank becomes `None`).
+    pub group_id: Option<String>,
+    /// Nested-sequence id this clip nests, when it is a nest clip
+    /// (snapshot from [`nested_sequence_info`] by `from_model_clip*`:
+    /// `metadata.compoundClipId`, else a `compound:`-prefixed
+    /// `media_id`); `None` for ordinary clips. Display-only, exactly
+    /// like [`group_id`](Self::group_id): never written back, so
+    /// `media_id`/`metadata` on the model clip are preserved
+    /// untouched. Sanitized like `group_id`.
+    pub nested_sequence_id: Option<String>,
+    /// Display name of the nested sequence in
+    /// [`nested_sequence_id`](Self::nested_sequence_id), from
+    /// `metadata.compoundClipName` when present; `None` when the clip
+    /// carries no name (the id is then shown instead, and callers
+    /// with a project sequence list can resolve the name there — see
+    /// [`render_nested_sequence_section`]). Display-only, sanitized
+    /// like [`group_id`](Self::group_id).
+    pub nested_sequence_name: Option<String>,
 }
 
 /// Alias matching the shorthand name used for the inspector's bound struct.
@@ -846,6 +893,9 @@ impl ClipPropsView {
             align: DEFAULT_ALIGN.to_string(),
             show_background: false,
             background_color: [0.0, 0.0, 0.0, 1.0],
+            group_id: None,
+            nested_sequence_id: None,
+            nested_sequence_name: None,
         }
     }
 
@@ -879,6 +929,10 @@ impl ClipPropsView {
         let align = sanitize_align(&self.align);
         self.align = align;
         self.background_color = clamp_rgba(self.background_color);
+        // Linked/nested display snapshots (T1728): trimmed, blank -> None.
+        sanitize_optional_id(&mut self.group_id);
+        sanitize_optional_id(&mut self.nested_sequence_id);
+        sanitize_optional_id(&mut self.nested_sequence_name);
     }
 
     /// Set the horizontal scale percent.
@@ -1105,7 +1159,12 @@ impl ClipPropsView {
     /// neutral default because this adapter does not read
     /// `model::Clip::stabilization` (the opt-in T1421 bridge
     /// [`stabilization_state_from_model_clip`] exists but is unwired
-    /// here; see [`StabilizationState`]). Bounded fields are clamped by
+    /// here; see [`StabilizationState`]). The T1728 display snapshots
+    /// are read here, though: [`group_id`](Self::group_id) from
+    /// `clip.group_id` (see [`linked_group_id`]) and
+    /// [`nested_sequence_id`](Self::nested_sequence_id) /
+    /// [`nested_sequence_name`](Self::nested_sequence_name) from
+    /// [`nested_sequence_info`]. Bounded fields are clamped by
     /// [`sanitize`](Self::sanitize).
     pub fn from_model_clip(clip: &model::Clip) -> Self {
         Self::from_model_clip_with_kind(clip, ClipKind::Video)
@@ -1136,6 +1195,12 @@ impl ClipPropsView {
         // Effective rendered opacity: TS multiplies `transform.opacity`
         // by the `blend_opacity / 100` factor (see `blend_opacity_factor`).
         let opacity = clip.transform.opacity * blend_opacity_factor(clip.blend_opacity);
+        // Linked/nested display snapshots (T1728): read from the model
+        // clip once here; `apply_to_model_clip` never writes them back.
+        let (nested_sequence_id, nested_sequence_name) = match nested_sequence_info(clip) {
+            Some(info) => (Some(info.sequence_id), info.sequence_name),
+            None => (None, None),
+        };
         let mut view = Self {
             name: name.into(),
             kind,
@@ -1182,6 +1247,9 @@ impl ClipPropsView {
             align: DEFAULT_ALIGN.to_string(),
             show_background: false,
             background_color: [0.0, 0.0, 0.0, 1.0],
+            group_id: linked_group_id(clip),
+            nested_sequence_id,
+            nested_sequence_name,
         };
         view.sanitize();
         view
@@ -1251,9 +1319,14 @@ impl ClipPropsView {
     /// [`stabilization_state_from_model_clip`]) can persist/read the
     /// legacy `{enabled, strength}` subset opaquely, but this fn
     /// deliberately does not call it — persistence stays unwired here
-    /// until an integrator opts in. All other model fields
-    /// (identity, in/out points, effects, anchor, ...) are left
-    /// untouched.
+    /// until an integrator opts in. The T1728 linked/nested display
+    /// snapshots ([`group_id`](Self::group_id),
+    /// [`nested_sequence_id`](Self::nested_sequence_id)) are likewise
+    /// not written: `clip.group_id`, `clip.media_id`, and
+    /// `clip.metadata` are preserved untouched, so a default
+    /// (`None`) snapshot can never clear a real link/nest. All other
+    /// model fields (identity, in/out points, effects, anchor, ...)
+    /// are left untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
     /// moves this clip's end (`start_time + duration`) but never
@@ -2041,6 +2114,194 @@ pub fn render_stabilization_section(
         });
 }
 
+/// Trim an optional display id/name in place: surrounding whitespace
+/// is stripped and a blank result becomes `None` (the ungrouped /
+/// not-a-nest state). Used by [`ClipPropsView::sanitize`] and the
+/// [`linked_group_id`] / [`nested_sequence_info`] extractors so every
+/// surface agrees on what "absent" means.
+fn sanitize_optional_id(value: &mut Option<String>) {
+    if let Some(raw) = value.take() {
+        let trimmed = raw.trim().to_string();
+        *value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+}
+
+/// Trimmed copy of `raw`, or `None` when it is empty/blank.
+fn non_blank_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// The linked-group id carried by a model clip: its
+/// `model::Clip::group_id`, trimmed, or `None` when absent/blank
+/// (mirroring `timeline.rs`, where an empty `group_id` stores as
+/// ungrouped). Clips sharing a non-blank group id are linked partners
+/// (e.g. a video clip and its audio) that select/move together.
+pub fn linked_group_id(clip: &model::Clip) -> Option<String> {
+    clip.group_id.as_deref().and_then(non_blank_trimmed)
+}
+
+/// Display label for a (sanitized, non-blank) linked-group id.
+fn linked_group_label(group_id: &str) -> String {
+    format!("Linked group: {group_id}")
+}
+
+/// Linked-group display label for a model clip: `Some("Linked group:
+/// {id}")` with the trimmed `model::Clip::group_id`, or `None` when
+/// the clip is ungrouped (absent/blank id — see [`linked_group_id`]).
+pub fn linked_group_info(clip: &model::Clip) -> Option<String> {
+    linked_group_id(clip).map(|id| linked_group_label(&id))
+}
+
+/// Nested-sequence reference extracted from a model clip (T1728):
+/// the sequence a nest clip points at, plus the display name the clip
+/// itself carries, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NestedSequenceInfo {
+    /// Id of the nested sequence (never blank; see
+    /// [`nested_sequence_info`] for the extraction precedence).
+    pub sequence_id: String,
+    /// Sequence display name from `metadata.compoundClipName`
+    /// (trimmed), or `None` when the clip carries no (usable) name —
+    /// callers with a project sequence list can resolve the name
+    /// from `sequence_id` there instead.
+    pub sequence_name: Option<String>,
+}
+
+/// Extract the nested-sequence reference of a model clip, if it is a
+/// nest clip.
+///
+/// There is no typed `nested_sequence_id` on `model::Clip`: the TS
+/// model encodes a nest as an ordinary clip whose compound/sequence
+/// id is resolved by `getCompoundClipId`
+/// (`packages/core/src/timeline/timeline-items.ts`), and this fn
+/// mirrors that precedence on the fields the native model does have:
+///
+/// 1. `metadata.compoundClipId` when `clip.metadata` is an object and
+///    the key is a string — authoritative even when blank (a blank
+///    string yields `None` overall, with no media-id fallback,
+///    matching TS where the empty string is falsy downstream). A
+///    non-string value (number, `null`, …) does not count and falls
+///    through to step 2, again as in TS.
+/// 2. Otherwise `clip.media_id` with the [`COMPOUND_MEDIA_ID_PREFIX`]
+///    (`"compound:"`) stripped, when present (case-sensitive, as in
+///    TS `startsWith`).
+///
+/// The resulting id is trimmed; blank yields `None` (not a nest —
+/// this covers a bare `"compound:"` media id). `sequence_name` is
+/// `metadata.compoundClipName` (trimmed, blank/non-string/absent ->
+/// `None`); TS nest clips carry it (`buildNestClip` in
+/// `packages/core/src/timeline/sequences.ts`) and renames keep it in
+/// sync, but older clips may not have it — the id alone is enough to
+/// highlight the sequence in a caller-supplied list (see
+/// [`render_nested_sequence_section`]).
+pub fn nested_sequence_info(clip: &model::Clip) -> Option<NestedSequenceInfo> {
+    let metadata = clip
+        .metadata
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
+    let sequence_id = match metadata
+        .and_then(|object| object.get("compoundClipId"))
+        .and_then(serde_json::Value::as_str)
+    {
+        // Authoritative TS form: a string `compoundClipId` decides
+        // alone, blank included (no media-id fallback).
+        Some(raw) => non_blank_trimmed(raw)?,
+        None => non_blank_trimmed(clip.media_id.strip_prefix(COMPOUND_MEDIA_ID_PREFIX)?)?,
+    };
+    let sequence_name = metadata
+        .and_then(|object| object.get("compoundClipName"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(non_blank_trimmed);
+    Some(NestedSequenceInfo {
+        sequence_id,
+        sequence_name,
+    })
+}
+
+/// Render the linked-group label section for `clip` (T1728, migration
+/// 3.5.2 partial): a "Linked" collapsing section showing
+/// [`linked_group_info`] when the clip carries a group id. An
+/// ungrouped clip renders nothing at all (no empty section). Read-only
+/// display — linking/unlinking clips is a timeline operation, not
+/// done here.
+pub fn render_linked_section(ui: &mut egui::Ui, clip: &model::Clip) {
+    if let Some(label) = linked_group_info(clip) {
+        show_linked_group(ui, &label);
+    }
+}
+
+/// Shared linked-section body over an already-extracted label, so
+/// [`render_inspector`] (which holds a [`ClipPropsView`], not a model
+/// clip) renders the identical section from its snapshot field.
+fn show_linked_group(ui: &mut egui::Ui, label: &str) {
+    let _ = egui::CollapsingHeader::new("Linked")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(label);
+        });
+}
+
+/// Render the nested-sequence section for `clip` (T1728, migration
+/// 3.5.2 partial): when [`nested_sequence_info`] finds a nest
+/// reference, a "Nested sequence" collapsing section showing the
+/// sequence name (or id) followed by a label list of `sequences` —
+/// `(id, name)` pairs the caller supplies from the project (e.g.
+/// `project.sequences`, mapped to `(id.clone(), name.clone())`) —
+/// with this clip's sequence highlighted (`selectable_label`
+/// selected). A list entry with a blank name displays its id. The
+/// highlight is display-only: rows are labels, clicks change nothing
+/// (opening/flattening a nest is out of scope here). An ordinary
+/// (non-nest) clip renders nothing at all; with an empty `sequences`
+/// list only the clip's own label is shown.
+pub fn render_nested_sequence_section(
+    ui: &mut egui::Ui,
+    clip: &model::Clip,
+    sequences: &[(String, String)],
+) {
+    if let Some(info) = nested_sequence_info(clip) {
+        show_nested_sequence(ui, &info, sequences);
+    }
+}
+
+/// Shared nested-section body over an already-extracted
+/// [`NestedSequenceInfo`], so [`render_inspector`] (which holds a
+/// [`ClipPropsView`], not a model clip or a sequence list) renders
+/// the identical label section from its snapshot fields.
+fn show_nested_sequence(
+    ui: &mut egui::Ui,
+    info: &NestedSequenceInfo,
+    sequences: &[(String, String)],
+) {
+    let _ = egui::CollapsingHeader::new("Nested sequence")
+        .default_open(true)
+        .show(ui, |ui| {
+            let title = info
+                .sequence_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&info.sequence_id);
+            ui.label(format!("Nested sequence: {title}"));
+            if let Some(name) = info.sequence_name.as_deref() {
+                if !name.is_empty() && name != info.sequence_id.as_str() {
+                    ui.label(egui::RichText::new(info.sequence_id.as_str()).small().weak());
+                }
+            }
+            for (id, name) in sequences {
+                let display = if name.trim().is_empty() { id.as_str() } else { name.as_str() };
+                let _ = ui.selectable_label(id == &info.sequence_id, display);
+            }
+        });
+}
+
 /// Render the inspector contents into an existing `ui`.
 ///
 /// Intended to be called from a right-hand side panel, e.g.
@@ -2230,6 +2491,30 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             ui.label(LOCK_ASPECT_VIEW_ONLY_NOTE);
                         }
                     });
+                ui.add_space(8.0);
+            }
+
+            // Linked group & nested sequence (T1728, migration 3.5.2
+            // partial; display-only snapshots populated by
+            // `from_model_clip*` — see `group_id` /
+            // `nested_sequence_id` on `ClipPropsView`): after
+            // Transform, before Stabilization, and shown for every
+            // kind when present (a linked partner or nest clip is not
+            // kind-specific). This fn holds no model clip or project
+            // sequence list, so the nested section shows its label
+            // only; callers with `project.sequences` use
+            // `render_nested_sequence_section` for the highlighted
+            // `(id, name)` list (app follow-up).
+            if let Some(group_id) = clip.group_id.clone() {
+                show_linked_group(ui, &linked_group_label(&group_id));
+                ui.add_space(8.0);
+            }
+            if let Some(sequence_id) = clip.nested_sequence_id.clone() {
+                let info = NestedSequenceInfo {
+                    sequence_id,
+                    sequence_name: clip.nested_sequence_name.clone(),
+                };
+                show_nested_sequence(ui, &info, &[]);
                 ui.add_space(8.0);
             }
 
@@ -3766,6 +4051,266 @@ mod tests {
             });
         });
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn linked_group_info_table() {
+        // Absent / blank group ids are ungrouped; a real id is trimmed
+        // into the `Linked group: {id}` label.
+        let cases: [(Option<&str>, Option<&str>, Option<&str>); 5] = [
+            (None, None, None),
+            (Some(""), None, None),
+            (Some("   "), None, None),
+            (
+                Some("av-1"),
+                Some("Linked group: av-1"),
+                Some("av-1"),
+            ),
+            (
+                Some("  av-1  "),
+                Some("Linked group: av-1"),
+                Some("av-1"),
+            ),
+        ];
+        for (group_id, expected_label, expected_id) in cases {
+            let mut clip = sample_model_clip();
+            clip.group_id = group_id.map(str::to_string);
+            assert_eq!(
+                linked_group_info(&clip).as_deref(),
+                expected_label,
+                "group_id={group_id:?}"
+            );
+            assert_eq!(
+                linked_group_id(&clip).as_deref(),
+                expected_id,
+                "group_id={group_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_sequence_info_table() {
+        let info = |media_id: &str, metadata: Option<serde_json::Value>| {
+            let mut clip = sample_model_clip();
+            clip.media_id = media_id.to_string();
+            clip.metadata = metadata;
+            nested_sequence_info(&clip)
+        };
+        let nest = |id: &str, name: Option<&str>| {
+            Some(NestedSequenceInfo {
+                sequence_id: id.to_string(),
+                sequence_name: name.map(str::to_string),
+            })
+        };
+
+        // Ordinary clip: no compound marker anywhere.
+        assert_eq!(info("media-1", None), None);
+        // Bare prefix and blank suffix are not nests.
+        assert_eq!(info("compound:", None), None);
+        assert_eq!(info("compound:   ", None), None);
+        // The prefix must be exact/case-sensitive (TS `startsWith`).
+        assert_eq!(info("Compound:seq-1", None), None);
+        assert_eq!(info("xcompound:seq-1", None), None);
+        // Media-id form (legacy): suffix trimmed, no name carried.
+        assert_eq!(info("compound:seq-2", None), nest("seq-2", None));
+        assert_eq!(info("compound:  seq-3 ", None), nest("seq-3", None));
+        // Metadata form wins over the media id, and carries the name.
+        assert_eq!(
+            info(
+                "media-1",
+                Some(serde_json::json!({
+                    "compoundClipId": "seq-9",
+                    "compoundClipName": "Intro Nest"
+                }))
+            ),
+            nest("seq-9", Some("Intro Nest"))
+        );
+        assert_eq!(
+            info(
+                "compound:seq-other",
+                Some(serde_json::json!({"compoundClipId": "seq-9"}))
+            ),
+            nest("seq-9", None)
+        );
+        // Name is trimmed; blank/non-string/absent names -> None.
+        assert_eq!(
+            info(
+                "media-1",
+                Some(serde_json::json!({
+                    "compoundClipId": " seq-9 ",
+                    "compoundClipName": "  Intro Nest  "
+                }))
+            ),
+            nest("seq-9", Some("Intro Nest"))
+        );
+        assert_eq!(
+            info(
+                "media-1",
+                Some(serde_json::json!({
+                    "compoundClipId": "seq-9",
+                    "compoundClipName": "   "
+                }))
+            ),
+            nest("seq-9", None)
+        );
+        assert_eq!(
+            info(
+                "media-1",
+                Some(serde_json::json!({
+                    "compoundClipId": "seq-9",
+                    "compoundClipName": 42
+                }))
+            ),
+            nest("seq-9", None)
+        );
+        // A string `compoundClipId` is authoritative even when blank:
+        // no media-id fallback (TS returns the empty string, falsy
+        // downstream).
+        assert_eq!(
+            info(
+                "compound:seq-4",
+                Some(serde_json::json!({"compoundClipId": ""}))
+            ),
+            None
+        );
+        assert_eq!(
+            info(
+                "compound:seq-4",
+                Some(serde_json::json!({"compoundClipId": "  "}))
+            ),
+            None
+        );
+        // A non-string `compoundClipId` falls through to the media id,
+        // as does non-object metadata.
+        assert_eq!(
+            info(
+                "compound:seq-4",
+                Some(serde_json::json!({"compoundClipId": 123}))
+            ),
+            nest("seq-4", None)
+        );
+        assert_eq!(
+            info("compound:seq-4", Some(serde_json::json!("not-an-object"))),
+            nest("seq-4", None)
+        );
+        assert_eq!(
+            info("compound:seq-4", Some(serde_json::json!(["seq-9"]))),
+            nest("seq-4", None)
+        );
+    }
+
+    #[test]
+    fn linked_and_nested_view_snapshots_from_model_clip() {
+        // Plain clip: all three snapshots start absent.
+        let clip = sample_model_clip();
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.group_id, None);
+        assert_eq!(view.nested_sequence_id, None);
+        assert_eq!(view.nested_sequence_name, None);
+
+        // Linked + nested clip: snapshots read from the model clip.
+        let mut clip = sample_model_clip();
+        clip.group_id = Some("  av-1 ".to_string());
+        clip.media_id = "compound:seq-2".to_string();
+        clip.metadata = Some(serde_json::json!({
+            "compoundClipName": "Intro Nest"
+        }));
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.group_id.as_deref(), Some("av-1"));
+        assert_eq!(view.nested_sequence_id.as_deref(), Some("seq-2"));
+        assert_eq!(view.nested_sequence_name.as_deref(), Some("Intro Nest"));
+
+        // `new` views carry no snapshots.
+        let view = ClipPropsView::new(ClipKind::Video, "clip");
+        assert_eq!(view.group_id, None);
+        assert_eq!(view.nested_sequence_id, None);
+        assert_eq!(view.nested_sequence_name, None);
+
+        // Sanitize trims direct writes and clears blanks.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.group_id = Some("  av-2 ".to_string());
+        view.nested_sequence_id = Some("   ".to_string());
+        view.nested_sequence_name = Some(" Nest ".to_string());
+        view.sanitize();
+        assert_eq!(view.group_id.as_deref(), Some("av-2"));
+        assert_eq!(view.nested_sequence_id, None);
+        assert_eq!(view.nested_sequence_name.as_deref(), Some("Nest"));
+    }
+
+    #[test]
+    fn linked_and_nested_snapshots_are_never_written_back() {
+        // Even a mutated snapshot must not reach the model clip:
+        // `group_id`/`media_id`/`metadata` are preserved untouched.
+        let mut clip = sample_model_clip();
+        clip.group_id = Some("av-1".to_string());
+        clip.media_id = "compound:seq-2".to_string();
+        clip.metadata = Some(serde_json::json!({"compoundClipName": "Intro Nest"}));
+        let metadata_before = clip.metadata.clone();
+
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.group_id = Some("changed".to_string());
+        view.nested_sequence_id = Some("seq-other".to_string());
+        view.nested_sequence_name = Some("Changed".to_string());
+        view.apply_to_model_clip(&mut clip);
+
+        assert_eq!(clip.group_id.as_deref(), Some("av-1"));
+        assert_eq!(clip.media_id, "compound:seq-2");
+        assert_eq!(clip.metadata, metadata_before);
+    }
+
+    #[test]
+    fn linked_and_nested_sections_smoke_render() {
+        // Headless render of the standalone model-clip sections —
+        // logic smoke only: no interaction is simulated and rendering
+        // alone must not mutate the clip or the sequence list.
+        let mut clip = sample_model_clip();
+        clip.group_id = Some("av-1".to_string());
+        clip.media_id = "compound:seq-2".to_string();
+        clip.metadata = Some(serde_json::json!({
+            "compoundClipName": "Intro Nest"
+        }));
+        let sequences: Vec<(String, String)> = vec![
+            ("seq-1".to_string(), "Sequence 1".to_string()),
+            ("seq-2".to_string(), "Intro Nest".to_string()),
+            ("seq-3".to_string(), String::new()),
+        ];
+        let sequences_before = sequences.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_linked_section(ui, &clip);
+                render_nested_sequence_section(ui, &clip, &sequences);
+                // Empty list: label-only form renders too.
+                render_nested_sequence_section(ui, &clip, &[]);
+            });
+        });
+        assert_eq!(clip.group_id.as_deref(), Some("av-1"));
+        assert_eq!(clip.media_id, "compound:seq-2");
+        assert_eq!(sequences, sequences_before);
+
+        // Ordinary clip: both sections render nothing (no panic).
+        let plain = sample_model_clip();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_linked_section(ui, &plain);
+                render_nested_sequence_section(ui, &plain, &sequences);
+            });
+        });
+
+        // The full inspector renders the wired sections (from the
+        // view snapshots) without dropping state.
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.group_id.as_deref(), Some("av-1"));
+        assert_eq!(view.nested_sequence_id.as_deref(), Some("seq-2"));
+        assert_eq!(view.nested_sequence_name.as_deref(), Some("Intro Nest"));
     }
 
     #[test]

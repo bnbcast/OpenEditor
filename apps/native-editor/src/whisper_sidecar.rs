@@ -1090,7 +1090,10 @@ mod tests {
         // Default: no explicit threads (whisper applies its own default).
         assert_eq!(WhisperSidecarBackend::new().threads, None);
         // 0 means "use the default" -> None, never Some(0).
-        assert_eq!(WhisperSidecarBackend::new().with_threads(0).threads, None);
+        assert_eq!(
+            WhisperSidecarBackend::new().with_threads(0).threads,
+            None
+        );
         // Switching back to 0 restores the default after a set value.
         assert_eq!(
             WhisperSidecarBackend::new().with_threads(8).with_threads(0).threads,
@@ -1150,11 +1153,19 @@ mod tests {
         // Without threads (None / pre-T1685 builders): byte-identical
         // to the existing goldens, `-t` absent everywhere.
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), None),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                None
+            ),
             os_args(&["-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-oj"])
         );
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), None),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                None
+            ),
             build_whisper_args(&req, Path::new("ggml-base.bin"))
         );
         assert_eq!(
@@ -1194,7 +1205,11 @@ mod tests {
         // With threads: `-t <n>` immediately after `-l <lang>`, before
         // `-oj`/`-ojf` (existing order `-m -f -l -oj -of` preserved).
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(4)),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Some(4)
+            ),
             os_args(&[
                 "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "4", "-oj"
             ])
@@ -1242,7 +1257,11 @@ mod tests {
         let req = TranscribeRequest::new("clip.wav", Some("de".to_string()), None);
         // Some(0) means default: no `-t` at all, in every builder shape.
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(0)),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Some(0)
+            ),
             build_whisper_args(&req, Path::new("ggml-base.bin"))
         );
         assert_eq!(
@@ -1261,21 +1280,33 @@ mod tests {
         );
         // Over-max values clamp to 1024 in argv; 1 stays 1.
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(1025)),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Some(1025)
+            ),
             os_args(&[
                 "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1024",
                 "-oj"
             ])
         );
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(u32::MAX)),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Some(u32::MAX)
+            ),
             os_args(&[
                 "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1024",
                 "-oj"
             ])
         );
         assert_eq!(
-            build_whisper_args_with_threads(&req, Path::new("ggml-base.bin"), Some(1)),
+            build_whisper_args_with_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Some(1)
+            ),
             os_args(&[
                 "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "de", "-t", "1", "-oj"
             ])

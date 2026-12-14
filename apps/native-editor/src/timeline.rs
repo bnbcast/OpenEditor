@@ -10,6 +10,9 @@
 //! there are no extra dependencies and the pixel/second math lives in
 //! small pure helpers ([`x_at_sec`], [`sec_at_x`], [`seek_from_x`],
 //! [`drag_delta_sec`], [`moved_start_sec`], [`snap_start_sec`],
+//! [`track_at_y`]/[`track_at_y_in_layout`]/[`track_row_top_y`],
+//! [`move_clip_to_track`] (T1740 vertical/cross-track move helpers;
+//! not yet wired into the widget drag — see the behaviour bullet),
 //! [`trim_edge_at_x`], [`trim_left_start_sec`], [`trim_right_end_sec`],
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
 //! [`duplicate_selected`], [`linked_indices`],
@@ -111,9 +114,17 @@
 //!   (clipped by the painter when off-screen).
 //! - Clips are painted per track row (`clip.track`, rows derived from
 //!   the slice, at least one row). Clicking selects (white outline);
-//!   dragging the body moves horizontally only (no track change, no
-//!   collision handling for moves — overlapping clips can be created),
-//!   while dragging within [`TRIM_EDGE_PX`] of the left/right edge
+//!   dragging the body moves horizontally only in the widget (no
+//!   track change during a drag, no collision handling for moves —
+//!   overlapping clips can be created). The pure cross-track helpers
+//!   [`track_at_y`]/[`track_at_y_in_layout`] (hit-test) and
+//!   [`move_clip_to_track`] (non-ripple, overlap-rejecting move) exist
+//!   since T1740 but are deliberately NOT wired into `ClipDrag` yet:
+//!   a vertical preview needs a `ClipDrag` track field, a track-aware
+//!   paint range/`clip_pixel_rect`, and a track-carrying outcome
+//!   (`ClipMove` has no track field today) — see the follow-up
+//!   snippet on [`move_clip_to_track`]. While dragging within
+//!   [`TRIM_EDGE_PX`] of the left/right edge
 //!   trims that edge (minimum [`MIN_CLIP_DURATION_SEC`], clamped to the
 //!   neighbouring clip on the same track). `Delete` deletes the
 //!   selection, `Shift+Delete` ripple-deletes it (closing the gap),
@@ -645,6 +656,24 @@ pub struct TrackHeaderPress {
 /// written against the earlier T616 helper layer.
 pub type TrackHeaderToggle = TrackHeaderPress;
 
+/// Y of track row `track`'s top edge for a canvas whose origin is at
+/// `canvas_min_y` (T1740): below the waveform overview strip
+/// ([`OVERVIEW_HEIGHT`]) and the ruler ([`RULER_HEIGHT`]), one
+/// [`TRACK_GAP`] down, then `track` pitches of
+/// [`TRACK_HEIGHT`] + [`TRACK_GAP`] each. Every row painted by the
+/// widget uses this formula — the track-header gutter
+/// ([`track_header_rect`]) and the track-row rects in
+/// `timeline_ui_readonly` both derive from it — so
+/// [`track_at_y_in_layout`] hit-tests exactly the rows that paint.
+/// Pure arithmetic (a non-finite `canvas_min_y` propagates).
+pub fn track_row_top_y(canvas_min_y: f32, track: usize) -> f32 {
+    canvas_min_y
+        + OVERVIEW_HEIGHT
+        + RULER_HEIGHT
+        + TRACK_GAP
+        + track as f32 * (TRACK_HEIGHT + TRACK_GAP)
+}
+
 /// Paint rect for one track row's header in the left gutter: the
 /// [`TRACK_HEADER_WIDTH`]-wide strip at the left of the row starting
 /// at `canvas_min` (the widget canvas origin, as passed from
@@ -656,14 +685,7 @@ pub fn track_header_rect(canvas_min: Pos2, track: usize) -> Rect {
         return Rect::from_min_max(Pos2::ZERO, Pos2::ZERO);
     }
     Rect::from_min_size(
-        Pos2::new(
-            canvas_min.x,
-            canvas_min.y
-                + OVERVIEW_HEIGHT
-                + RULER_HEIGHT
-                + TRACK_GAP
-                + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
-        ),
+        Pos2::new(canvas_min.x, track_row_top_y(canvas_min.y, track)),
         Vec2::new(TRACK_HEADER_WIDTH, TRACK_HEIGHT),
     )
 }
@@ -2078,6 +2100,249 @@ pub fn snap_start_sec(
         }
     }
     best.unwrap_or(start)
+}
+
+// ---------------------------------------------------------------------------
+// Vertical (cross-track) moves (T1740; pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+//
+// Audit (T1740): the widget drag is horizontal-only. `ClipDrag` carries
+// `preview_start_sec`/`preview_duration_sec` and no track, the
+// `DragMode::Move` arm derives its preview solely from the pointer's
+// x (`pointer_sec`), `paint_ranges` is `(start, duration)` only, and
+// `clip_pixel_rect` paints on `clip.track`; `ClipMove` likewise has no
+// track field and `apply_move_and_trim` only writes `start_sec`. So a
+// vertical drag preview is NOT wired in T1740: it needs (a) a
+// `preview_track` on `ClipDrag`, (b) a track-aware paint range, and
+// (c) a track-carrying outcome (extending `ClipMove` is an API break
+// for `app.rs` constructors) with overlap-reject-on-drop via
+// [`move_clip_to_track`]. What ships here is the hit-test + move
+// logic those follow-up edits need, plus the exact wiring snippet in
+// [`move_clip_to_track`]'s docs. The drag itself is unchanged.
+
+/// Track row under pointer y `y` (T1740): rows are laid out from
+/// `header_offset` — the y of row 0's *top edge*, in the same
+/// coordinate space as `y` (in the widget:
+/// `track_row_top_y(canvas_min_y, 0)`, i.e. below the overview strip
+/// and ruler; see [`track_at_y_in_layout`] for the layout-bound
+/// form). Row `i` occupies the half-open interval
+/// `[top_i, top_i + height_i)`, where each following row starts one
+/// [`TRACK_GAP`] below the previous row's bottom and
+/// `track_heights[i]` is row `i`'s height (the widget paints every
+/// row at [`TRACK_HEIGHT`]).
+///
+/// Boundaries, deliberately drag-friendly:
+///
+/// - `y` exactly at a row top is that row; exactly at a row bottom
+///   (the start of the [`TRACK_GAP`]) is the *next* row, so a drag
+///   crossing the 4pt gap enters the next track without a dead zone
+///   and the preview does not flicker off in the gap.
+/// - `y` above `header_offset` (overview/ruler/track-header area,
+///   per T1740 "skip header") is `None`, as is a `y` at or below the
+///   last row's bottom (including its trailing gap), a non-finite
+///   `y`/`header_offset`, or an empty `track_heights`. Callers that
+///   want clamping (a drag held past the last row previewing *on*
+///   the last row) clamp the `None` case themselves — see the
+///   follow-up snippet on [`move_clip_to_track`].
+/// - A non-finite or non-positive height entry falls back to
+///   [`TRACK_HEIGHT`] (the painted row height), so a bogus entry
+///   cannot silently shift every following row's hit area.
+pub fn track_at_y(y: f32, track_heights: &[f32], header_offset: f32) -> Option<usize> {
+    if !y.is_finite()
+        || !header_offset.is_finite()
+        || track_heights.is_empty()
+        || y < header_offset
+    {
+        return None;
+    }
+    let last_track = track_heights.len() - 1;
+    let mut row_top = header_offset;
+    for (track, raw_height) in track_heights.iter().enumerate() {
+        let height = if raw_height.is_finite() && *raw_height > 0.0 {
+            *raw_height
+        } else {
+            TRACK_HEIGHT
+        };
+        let row_bottom = row_top + height;
+        if y < row_bottom {
+            return Some(track);
+        }
+        if track == last_track {
+            return None;
+        }
+        // `y` is in this row's trailing gap (or further below): the
+        // next iteration resolves it to the next row when it lies
+        // above that row's bottom, gap pixels included.
+        row_top = row_bottom + TRACK_GAP;
+    }
+    None
+}
+
+/// Track row under pointer y `y` in the widget's actual layout
+/// (T1740): `rows` uniform [`TRACK_HEIGHT`] rows starting at
+/// `track_row_top_y(canvas_min_y, 0)`, matching the painted track
+/// rows and track headers exactly. Equivalent to
+/// `track_at_y(y, &[TRACK_HEIGHT; rows], track_row_top_y(canvas_min_y, 0))`
+/// (same boundaries: row tops inclusive, row bottoms exclusive into
+/// the following gap/next row, `None` above row 0, at/below the last
+/// row's bottom, for `rows == 0`, or on non-finite inputs), computed
+/// arithmetically without allocating the heights slice.
+pub fn track_at_y_in_layout(y: f32, canvas_min_y: f32, rows: usize) -> Option<usize> {
+    if !y.is_finite() || !canvas_min_y.is_finite() || rows == 0 {
+        return None;
+    }
+    let offset = track_row_top_y(canvas_min_y, 0);
+    if y < offset {
+        return None;
+    }
+    let pitch = TRACK_HEIGHT + TRACK_GAP;
+    let rel = y - offset;
+    let track = (rel / pitch).floor() as usize;
+    if track >= rows {
+        return None;
+    }
+    if rel - track as f32 * pitch < TRACK_HEIGHT {
+        Some(track)
+    } else if track + 1 < rows {
+        // In the gap below `track`: already entering the next row,
+        // exactly as in [`track_at_y`].
+        Some(track + 1)
+    } else {
+        None
+    }
+}
+
+/// Move the clip at `clip_index` to `target_track` at `at_time_sec`,
+/// logically remove + non-ripple insert (T1740), mirroring
+/// `timeline_ops::insert_clip_at(.., ripple = false)` (T1692)
+/// semantics on this module's flat `Vec<TimelineClip>`:
+///
+/// - The moved interval is
+///   `[at_time_sec, at_time_sec + duration)` with the clip's
+///   *sanitized* duration (`sanitize_non_negative`), all span math
+///   in `f64` from sanitized starts — as in `timeline_ops`'
+///   `edit_clip_span_sec`. Every other field (label, colour, peaks,
+///   thumb, keyframes, `group_id`, `speed_rate`) is carried verbatim;
+///   linked partners on other tracks are NOT moved (the T1692
+///   linked-group limitation; widget drags likewise act on the single
+///   primary clip).
+/// - Overlap on the *target* track rejects (positive-length overlap
+///   only; touching an edge is allowed), leaving `clips` completely
+///   untouched. Clips on other tracks never constrain the move and
+///   nothing ripples/shifts.
+/// - Physically the move is in place (only `track`, `start_sec` and
+///   the sanitized `duration_sec` are written), so slice order and
+///   therefore every other index — selection, an in-progress drag,
+///   undo records keyed by index — stays valid. (The existing remove
+///   helpers here cannot be reused: `delete_selected` needs a
+///   `TimelineState` and clears the selection, `ripple_delete_at`
+///   ripples same-track followers.) Literal remove+insert would
+///   renumber the moved clip to the end of the vec for no benefit.
+/// - `target_track` has no upper bound (tracks are derived from the
+///   clips, [`track_count`] = highest + 1, so moving to a fresh track
+///   number just adds rows — as with `insert_clip_at`'s source
+///   track); drag callers clamp to the painted rows themselves.
+///
+/// Returns `true` when the clip moved. Returns `false`, leaving
+/// `clips` untouched, when: `clip_index` is out of range (including
+/// an empty vec); `at_time_sec` is non-finite; the clip's duration
+/// sanitizes to `0.0`; the target interval overlaps a clip already
+/// on `target_track`; or `target_track` is the clip's *current*
+/// track — a same-track move is a no-op here even when
+/// `at_time_sec` differs (horizontal repositioning is the existing
+/// drag/`moved_start_sec` path, which intentionally permits
+/// overlap). A finite negative `at_time_sec` clamps to `0.0`, as in
+/// `insert_clip_at`.
+///
+/// # Pointer wiring (follow-up, deliberately not done in T1740)
+///
+/// The widget drag cannot use this yet (see the section audit
+/// above). Exact insertion points, all inside
+/// `timeline_ui_readonly`:
+///
+/// 1. `ClipDrag`: add `original_track: usize` and
+///    `preview_track: usize`, initialised to `clip.track` where the
+///    `ClipDrag { .. }` literal is built at drag start.
+/// 2. In the `DragMode::Move` arm of the `response.dragged()` block,
+///    next to the existing `snap_start_sec` preview, resolve the
+///    target row from the pointer's y (clamped to the painted rows;
+///    over the header/ruler above row 0 the preview track is kept —
+///    header skipped — and below the last row it clamps to the last
+///    row rather than dropping the preview):
+///
+///    ```ignore
+///    if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+///        let target_track = track_at_y_in_layout(pos.y, canvas.min.y, rows)
+///            .unwrap_or_else(|| {
+///                if pos.y < track_row_top_y(canvas.min.y, 0) {
+///                    drag.preview_track
+///                } else {
+///                    rows - 1 // rows >= 1: track_count's minimum
+///                }
+///            });
+///        if let Some(active) = state.drag.as_mut() {
+///            active.preview_track = target_track;
+///        }
+///    }
+///    ```
+///
+///    (`rows`/`canvas` are already in scope there; trim arms leave
+///    `preview_track` untouched.)
+/// 3. Paint: widen `paint_ranges` to `(f32, f32, usize)` (start,
+///    duration, track — seeded from `clip.track`, from the drag's
+///    `preview_track` while dragging) and give `clip_pixel_rect` a
+///    track parameter (it currently reads `clip.track`), so the
+///    preview paints on the target row. The T1210 interaction cull
+///    is time-range based and untouched.
+/// 4. Outcome/drop: carry the track on the report — e.g. add
+///    `track: usize` to `ClipMove` (breaking for `app.rs`
+///    constructors to update in the same change) or a new
+///    `ClipTrackMove { clip_index, track, start_sec }` outcome field
+///    set alongside `preview_move`/`moved_clip` — then in
+///    `apply_move_and_trim` apply a cross-track drop via this
+///    helper (its overlap reject is the drop-time collision
+///    behaviour; on `false` the clip keeps its old track/start,
+///    which the caller sees as "no move this frame"). Readonly
+///    callers apply the reported track+start the same way they
+///    apply `moved_clip` today.
+pub fn move_clip_to_track(
+    clips: &mut Vec<TimelineClip>,
+    clip_index: usize,
+    target_track: usize,
+    at_time_sec: f32,
+) -> bool {
+    let Some(subject) = clips.get(clip_index) else {
+        return false;
+    };
+    if !at_time_sec.is_finite() {
+        return false;
+    }
+    if target_track == subject.track {
+        return false;
+    }
+    let duration_sec = sanitize_non_negative(subject.duration_sec);
+    if duration_sec <= 0.0 {
+        return false;
+    }
+    let at_sec = sanitize_non_negative(at_time_sec) as f64;
+    let end_sec = at_sec + duration_sec as f64;
+    for (other_index, clip) in clips.iter().enumerate() {
+        if other_index == clip_index || clip.track != target_track {
+            continue;
+        }
+        let other_start_sec = sanitize_non_negative(clip.start_sec) as f64;
+        let other_end_sec = other_start_sec + sanitize_non_negative(clip.duration_sec) as f64;
+        if other_start_sec.max(at_sec) < other_end_sec.min(end_sec) {
+            return false;
+        }
+    }
+    let Some(clip) = clips.get_mut(clip_index) else {
+        return false;
+    };
+    clip.track = target_track;
+    clip.start_sec = sanitize_non_negative(at_time_sec);
+    clip.duration_sec = duration_sec;
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -4371,14 +4636,7 @@ pub fn timeline_ui_readonly(
         };
         let track_rect = |track: usize| {
             Rect::from_min_size(
-                Pos2::new(
-                    origin_x,
-                    canvas.min.y
-                        + OVERVIEW_HEIGHT
-                        + RULER_HEIGHT
-                        + TRACK_GAP
-                        + track as f32 * (TRACK_HEIGHT + TRACK_GAP),
-                ),
+                Pos2::new(origin_x, track_row_top_y(canvas.min.y, track)),
                 Vec2::new(timeline_width, TRACK_HEIGHT),
             )
         };
@@ -6060,6 +6318,107 @@ mod tests {
         assert_eq!(clips.len(), 2);
         assert!(clips[0].keyframe_secs.is_empty());
         assert!(clips[1].keyframe_secs.is_empty());
+    }
+
+    // -- editing: blade tool (MIGRATION 3.4.3) ------------------------------
+
+    #[test]
+    fn blade_split_time_at_inside_edges_and_outside() {
+        // Clip spans [2, 6); the default edge epsilon is the snap
+        // threshold at the default zoom (8px / 80px/s = 0.1s).
+        let clip = clip(0, 2.0, 4.0);
+        // Strictly inside, clear of both edges: the click time itself.
+        assert_eq!(blade_split_time_at(4.0, &clip), Some(4.0));
+        assert_eq!(blade_split_time_at(2.5, &clip), Some(2.5));
+        assert_eq!(blade_split_time_at(5.5, &clip), Some(5.5));
+        // Just beyond the epsilon from either edge still cuts.
+        assert_eq!(blade_split_time_at(2.11, &clip), Some(2.11));
+        assert_eq!(blade_split_time_at(5.89, &clip), Some(5.89));
+        // Exact edges and everything outside never cut.
+        for click in [0.0, 1.9, 2.0, 6.0, 6.1, 100.0, -1.0] {
+            assert_eq!(blade_split_time_at(click, &clip), None, "click {click}");
+        }
+        // Within the epsilon of an edge (inclusive of its boundary):
+        // no cut, so a trim-edge aim is never a blade cut.
+        for click in [2.05, 2.1, 5.9, 5.95] {
+            assert_eq!(blade_split_time_at(click, &clip), None, "click {click}");
+        }
+        // Non-finite clicks never cut.
+        for click in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(blade_split_time_at(click, &clip), None, "click {click}");
+        }
+        // A zero-duration clip has no inside.
+        let empty = clip(0, 3.0, 0.0);
+        assert_eq!(blade_split_time_at(3.0, &empty), None);
+    }
+
+    #[test]
+    fn blade_split_time_at_with_epsilon_and_edge_epsilon_sec() {
+        let clip = clip(0, 2.0, 4.0);
+        // Zero epsilon: strictly-inside only (the split_at_playhead rule).
+        assert_eq!(blade_split_time_at_with_epsilon(2.001, &clip, 0.0), Some(2.001));
+        assert_eq!(blade_split_time_at_with_epsilon(2.0, &clip, 0.0), None);
+        assert_eq!(blade_split_time_at_with_epsilon(6.0, &clip, 0.0), None);
+        // A wide epsilon rejects clicks near the edges.
+        assert_eq!(blade_split_time_at_with_epsilon(2.5, &clip, 1.0), None);
+        assert_eq!(blade_split_time_at_with_epsilon(3.5, &clip, 1.0), Some(3.5));
+        assert_eq!(blade_split_time_at_with_epsilon(5.5, &clip, 1.0), None);
+        // Non-finite/negative epsilons read as 0.0.
+        for epsilon in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(
+                blade_split_time_at_with_epsilon(2.001, &clip, epsilon),
+                Some(2.001),
+                "epsilon {epsilon}"
+            );
+            assert_eq!(blade_split_time_at_with_epsilon(2.0, &clip, epsilon), None);
+        }
+        // Per-zoom epsilon: SNAP_THRESHOLD_PX worth of seconds; invalid
+        // zooms fall back to the default-zoom epsilon.
+        let approx_eps = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+        };
+        approx_eps(blade_edge_epsilon_sec(80.0), 0.1);
+        approx_eps(blade_edge_epsilon_sec(40.0), 0.2);
+        approx_eps(blade_edge_epsilon_sec(160.0), 0.05);
+        for bad_zoom in [0.0, -80.0, f32::NAN, f32::INFINITY] {
+            approx_eps(blade_edge_epsilon_sec(bad_zoom), BLADE_EDGE_EPSILON_SEC);
+        }
+        approx_eps(BLADE_EDGE_EPSILON_SEC, 0.1);
+    }
+
+    #[test]
+    fn split_clip_at_time_splits_only_the_target_clip() {
+        let color = Color32::from_rgb(10, 20, 30);
+        // Clip 0 also contains t=4, but the targeted clip 1 is the one
+        // that splits (unlike `split_at_playhead`'s first-containing).
+        let mut clips = vec![
+            clip(0, 0.0, 10.0),
+            TimelineClip::new(1, 2.0, 4.0, "Intro", color).with_keyframes(vec![0.5, 2.5]),
+        ];
+        assert!(split_clip_at_time(&mut clips, 1, 4.0));
+        assert_eq!(clips.len(), 3);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 10.0);
+        approx(clips[1].start_sec, 2.0);
+        approx(clips[1].duration_sec, 2.0);
+        assert_eq!(clips[1].label, "Intro");
+        assert_eq!(clips[1].track, 1);
+        assert_eq!(clips[1].keyframe_secs, vec![0.5]);
+        approx(clips[2].start_sec, 4.0);
+        approx(clips[2].duration_sec, 2.0);
+        assert_eq!(clips[2].label, "Intro (2)");
+        assert_eq!(clips[2].keyframe_secs, vec![0.5]);
+
+        // Edges, outside, non-finite and bad index are no-ops.
+        let base = vec![clip(0, 2.0, 4.0)];
+        for at_sec in [2.0, 6.0, 1.0, 7.0, f32::NAN, f32::INFINITY] {
+            let mut clips = base.clone();
+            assert!(!split_clip_at_time(&mut clips, 0, at_sec), "at {at_sec}");
+            assert_eq!(clips, base, "at {at_sec}");
+        }
+        let mut clips = base.clone();
+        assert!(!split_clip_at_time(&mut clips, 9, 4.0));
+        assert_eq!(clips, base);
     }
 
     // -- editing: freeze-frame (T555) -----------------------------------------
@@ -8914,6 +9273,119 @@ mod tests {
         assert!(state.snap_threshold_sec(80.0) > 0.0);
     }
 
+    // -- blade tool keys (MIGRATION 3.4.3) -----------------------------------
+
+    #[test]
+    fn timeline_tool_defaults_to_select_and_toggles() {
+        assert_eq!(TimelineTool::default(), TimelineTool::Select);
+        assert_eq!(TimelineState::default().tool, TimelineTool::Select);
+        assert_eq!(TimelineState::new().tool, TimelineTool::Select);
+        assert!(!TimelineTool::Select.is_blade());
+        assert!(TimelineTool::Blade.is_blade());
+        assert_eq!(TimelineTool::Select.toggled(), TimelineTool::Blade);
+        assert_eq!(TimelineTool::Blade.toggled(), TimelineTool::Select);
+        assert_eq!(
+            TimelineTool::Select.toggled().toggled(),
+            TimelineTool::Select
+        );
+        assert_ne!(TimelineTool::Select.label(), TimelineTool::Blade.label());
+        // A fresh outcome asks for no blade cut.
+        assert_eq!(TimelineOutcome::default().blade_split_requested, None);
+    }
+
+    #[test]
+    fn blade_and_escape_tool_keys_exact_modifiers() {
+        // Plain B toggles both ways; no B leaves the tool unchanged.
+        assert_eq!(
+            tool_after_blade_key(TimelineTool::Select, true, false, false, false),
+            TimelineTool::Blade
+        );
+        assert_eq!(
+            tool_after_blade_key(TimelineTool::Blade, true, false, false, false),
+            TimelineTool::Select
+        );
+        assert_eq!(
+            tool_after_blade_key(TimelineTool::Blade, false, false, false, false),
+            TimelineTool::Blade
+        );
+        assert!(blade_toggle_requested(true, false, false, false));
+        assert!(!blade_toggle_requested(false, false, false, false));
+        // Any modifier is a no-op: in particular Cmd+B (split at the
+        // playhead, see `apply_timeline_editing_key_presses`) and
+        // Shift+B/Alt+B never toggle.
+        for (shift, alt, cmd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert!(
+                !blade_toggle_requested(true, shift, alt, cmd),
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                tool_after_blade_key(TimelineTool::Select, true, shift, alt, cmd),
+                TimelineTool::Select,
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                tool_after_blade_key(TimelineTool::Blade, true, shift, alt, cmd),
+                TimelineTool::Blade,
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Plain Esc returns Blade (and Select) to Select; no Esc or a
+        // modified Esc leaves the tool unchanged.
+        assert_eq!(
+            tool_after_escape_key(TimelineTool::Blade, true, false, false, false),
+            TimelineTool::Select
+        );
+        assert_eq!(
+            tool_after_escape_key(TimelineTool::Select, true, false, false, false),
+            TimelineTool::Select
+        );
+        assert_eq!(
+            tool_after_escape_key(TimelineTool::Blade, false, false, false, false),
+            TimelineTool::Blade
+        );
+        assert!(select_tool_requested(true, false, false, false));
+        assert!(!select_tool_requested(false, false, false, false));
+        for (shift, alt, cmd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert!(
+                !select_tool_requested(true, shift, alt, cmd),
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+            assert_eq!(
+                tool_after_escape_key(TimelineTool::Blade, true, shift, alt, cmd),
+                TimelineTool::Blade,
+                "shift={shift} alt={alt} cmd={cmd}"
+            );
+        }
+
+        // Apply exactly as the widget key section does (blade key,
+        // then escape key, on `state.tool`): plain B enters Blade,
+        // plain B again leaves it, Esc from Blade returns to Select,
+        // and B+Esc in one frame ends at Select (cancel wins).
+        let mut state = TimelineState::default();
+        state.tool = tool_after_blade_key(state.tool, true, false, false, false);
+        assert_eq!(state.tool, TimelineTool::Blade);
+        state.tool = tool_after_blade_key(state.tool, true, false, false, false);
+        assert_eq!(state.tool, TimelineTool::Select);
+        state.tool = tool_after_blade_key(state.tool, true, false, false, false);
+        state.tool = tool_after_escape_key(state.tool, true, false, false, false);
+        assert_eq!(state.tool, TimelineTool::Select);
+        state.tool = tool_after_blade_key(state.tool, true, false, false, false);
+        state.tool = tool_after_blade_key(state.tool, true, false, false, false);
+        state.tool = tool_after_escape_key(state.tool, true, false, false, false);
+        assert_eq!(state.tool, TimelineTool::Select);
+    }
+
     // -- ripple trim ------------------------------------------------------------
 
     #[test]
@@ -8988,5 +9460,187 @@ mod tests {
         assert!(ripple_trim_clip(&mut clips, 0, 2.0));
         approx(clips[0].duration_sec, 2.0);
         approx(clips[1].start_sec, 2.0);
+    }
+
+    // -- vertical (cross-track) moves (T1740) ----------------------------
+
+    #[test]
+    fn track_at_y_row_boundaries_and_gaps() {
+        // Rows at [60, 96), [100, 136), [140, 176) with 4pt gaps at
+        // [96, 100) and [136, 140): a gap pixel already belongs to the
+        // next row, a row bottom is exclusive, a row top inclusive.
+        let heights = [TRACK_HEIGHT; 3];
+        assert_eq!(track_at_y(0.0, &heights, 60.0), None);
+        assert_eq!(track_at_y(59.9, &heights, 60.0), None);
+        assert_eq!(track_at_y(60.0, &heights, 60.0), Some(0));
+        assert_eq!(track_at_y(95.9, &heights, 60.0), Some(0));
+        assert_eq!(track_at_y(96.0, &heights, 60.0), Some(1));
+        assert_eq!(track_at_y(99.9, &heights, 60.0), Some(1));
+        assert_eq!(track_at_y(100.0, &heights, 60.0), Some(1));
+        assert_eq!(track_at_y(135.9, &heights, 60.0), Some(1));
+        assert_eq!(track_at_y(136.0, &heights, 60.0), Some(2));
+        assert_eq!(track_at_y(139.9, &heights, 60.0), Some(2));
+        assert_eq!(track_at_y(140.0, &heights, 60.0), Some(2));
+        assert_eq!(track_at_y(175.9, &heights, 60.0), Some(2));
+        // At/below the last row's bottom (trailing gap included): None.
+        assert_eq!(track_at_y(176.0, &heights, 60.0), None);
+        assert_eq!(track_at_y(10_000.0, &heights, 60.0), None);
+    }
+
+    #[test]
+    fn track_at_y_variable_and_invalid_heights() {
+        // Variable heights: rows [0, 10), [14, 34).
+        let heights = [10.0, 20.0];
+        assert_eq!(track_at_y(0.0, &heights, 0.0), Some(0));
+        assert_eq!(track_at_y(9.9, &heights, 0.0), Some(0));
+        assert_eq!(track_at_y(10.0, &heights, 0.0), Some(1));
+        assert_eq!(track_at_y(13.9, &heights, 0.0), Some(1));
+        assert_eq!(track_at_y(33.9, &heights, 0.0), Some(1));
+        assert_eq!(track_at_y(34.0, &heights, 0.0), None);
+        // A non-finite/non-positive height falls back to TRACK_HEIGHT
+        // instead of shifting the following rows' hit areas.
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let heights = [bad, TRACK_HEIGHT];
+            assert_eq!(track_at_y(1.0, &heights, 0.0), Some(0), "height {bad}");
+            assert_eq!(track_at_y(37.0, &heights, 0.0), Some(1), "height {bad}");
+            assert_eq!(track_at_y(76.0, &heights, 0.0), None, "height {bad}");
+        }
+    }
+
+    #[test]
+    fn track_at_y_rejects_non_finite_and_empty() {
+        let heights = [TRACK_HEIGHT; 2];
+        assert_eq!(track_at_y(f32::NAN, &heights, 0.0), None);
+        assert_eq!(track_at_y(f32::INFINITY, &heights, 0.0), None);
+        assert_eq!(track_at_y(1.0, &heights, f32::NAN), None);
+        assert_eq!(track_at_y(1.0, &heights, f32::INFINITY), None);
+        assert_eq!(track_at_y(1.0, &[], 0.0), None);
+    }
+
+    #[test]
+    fn track_at_y_in_layout_matches_painted_rows() {
+        // Canvas at y=100: rows start at 100 + 28 + 28 + 4 = 160 and
+        // pitch by TRACK_HEIGHT + TRACK_GAP = 40.
+        for track in 0..3 {
+            approx(track_row_top_y(100.0, track), 160.0 + 40.0 * track as f32);
+            approx(
+                track_row_top_y(100.0, track),
+                track_header_rect(Pos2::new(0.0, 100.0), track).min.y,
+            );
+        }
+        assert_eq!(track_at_y_in_layout(159.9, 100.0, 3), None);
+        assert_eq!(track_at_y_in_layout(160.0, 100.0, 3), Some(0));
+        assert_eq!(track_at_y_in_layout(195.9, 100.0, 3), Some(0));
+        assert_eq!(track_at_y_in_layout(196.0, 100.0, 3), Some(1));
+        assert_eq!(track_at_y_in_layout(200.0, 100.0, 3), Some(1));
+        assert_eq!(track_at_y_in_layout(239.9, 100.0, 3), Some(2));
+        assert_eq!(track_at_y_in_layout(240.0, 100.0, 3), Some(2));
+        assert_eq!(track_at_y_in_layout(275.9, 100.0, 3), Some(2));
+        assert_eq!(track_at_y_in_layout(276.0, 100.0, 3), None);
+        assert_eq!(track_at_y_in_layout(160.0, 100.0, 0), None);
+        assert_eq!(track_at_y_in_layout(160.0, f32::NAN, 3), None);
+        assert_eq!(track_at_y_in_layout(f32::NAN, 100.0, 3), None);
+        // The arithmetic layout form agrees with the generic slice form.
+        let heights = [TRACK_HEIGHT; 3];
+        for y in [160.0, 196.0, 200.0, 240.0, 276.0] {
+            assert_eq!(
+                track_at_y_in_layout(y, 100.0, 3),
+                track_at_y(y, &heights, track_row_top_y(100.0, 0)),
+                "y {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_clip_to_track_moves_and_preserves_everything_else() {
+        let subject = clip(0, 0.0, 4.0)
+            .with_peaks(vec![0.25, 0.75])
+            .with_group_id("av-1")
+            .with_speed_rate(2.0);
+        // The track-2 clip overlaps the destination interval in time
+        // but on another track, so it cannot constrain the move.
+        let mut clips = vec![subject, clip(1, 10.0, 2.0), clip(2, 2.0, 4.0)];
+        let before = clips.clone();
+        assert!(move_clip_to_track(&mut clips, 0, 1, 2.0));
+        assert_eq!(clips.len(), before.len());
+        assert_eq!(clips[0].track, 1);
+        approx(clips[0].start_sec, 2.0);
+        approx(clips[0].duration_sec, 4.0);
+        assert_eq!(clips[0].peaks, before[0].peaks);
+        assert_eq!(clips[0].group_id, before[0].group_id);
+        approx(clips[0].speed_rate, 2.0);
+        assert_eq!(clips[0].label, before[0].label);
+        assert_eq!(&clips[1..], &before[1..]);
+    }
+
+    #[test]
+    fn move_clip_to_track_touching_edges_is_not_overlap() {
+        // Destination interval [2, 4) touches the target clip's start.
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 4.0, 2.0)];
+        assert!(move_clip_to_track(&mut clips, 0, 1, 2.0));
+        // Destination interval [6, 8) touches the target clip's end.
+        let mut clips = vec![clip(0, 0.0, 2.0), clip(1, 4.0, 2.0)];
+        assert!(move_clip_to_track(&mut clips, 0, 1, 6.0));
+        approx(clips[0].start_sec, 6.0);
+    }
+
+    #[test]
+    fn move_clip_to_track_overlap_rejects_and_leaves_clips_untouched() {
+        // Target track holds [2, 6); a 4s subject overlaps it from
+        // every placement below (head, middle, tail), non-ripple.
+        for at_sec in [0.0, 1.0, 4.0, 5.0] {
+            let mut clips = vec![clip(0, 0.0, 4.0), clip(1, 2.0, 4.0)];
+            let before = clips.clone();
+            assert!(!move_clip_to_track(&mut clips, 0, 1, at_sec), "at {at_sec}");
+            assert_eq!(clips, before, "at {at_sec}");
+        }
+    }
+
+    #[test]
+    fn move_clip_to_track_same_track_is_a_noop() {
+        let mut clips = vec![clip(1, 2.0, 4.0), clip(1, 8.0, 2.0)];
+        let before = clips.clone();
+        // Even a different time: horizontal repositioning is the drag
+        // path, not this cross-track helper.
+        assert!(!move_clip_to_track(&mut clips, 0, 1, 20.0));
+        assert_eq!(clips, before);
+        assert!(!move_clip_to_track(&mut clips, 0, 1, 2.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn move_clip_to_track_rejects_bad_index_time_and_duration() {
+        let mut clips = vec![clip(0, 0.0, 4.0)];
+        let before = clips.clone();
+        assert!(!move_clip_to_track(&mut clips, 99, 1, 0.0));
+        assert!(!move_clip_to_track(&mut clips, usize::MAX, 1, 0.0));
+        assert_eq!(clips, before);
+        let mut empty: Vec<TimelineClip> = Vec::new();
+        assert!(!move_clip_to_track(&mut empty, 0, 1, 0.0));
+        assert!(empty.is_empty());
+        for bad_at in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut clips = before.clone();
+            assert!(!move_clip_to_track(&mut clips, 0, 1, bad_at), "at {bad_at}");
+            assert_eq!(clips, before, "at {bad_at}");
+        }
+        // Zero (sanitized) duration mirrors insert_clip_at's reject.
+        let mut clips = vec![clip(0, 0.0, 0.0)];
+        let before = clips.clone();
+        assert!(!move_clip_to_track(&mut clips, 0, 1, 0.0));
+        assert_eq!(clips, before);
+    }
+
+    #[test]
+    fn move_clip_to_track_negative_time_clamps_and_new_track_extends_rows() {
+        let mut clips = vec![clip(0, 5.0, 2.0)];
+        assert!(move_clip_to_track(&mut clips, 0, 3, -3.0));
+        assert_eq!(clips[0].track, 3);
+        approx(clips[0].start_sec, 0.0);
+        assert_eq!(track_count(&clips), 4);
+        // No upper bound on the target track (insert semantics):
+        // rows are derived from the clips, so this just adds rows.
+        assert!(move_clip_to_track(&mut clips, 0, 9, 1.0));
+        assert_eq!(clips[0].track, 9);
+        assert_eq!(track_count(&clips), 10);
     }
 }

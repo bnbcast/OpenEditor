@@ -88,6 +88,22 @@
 //! stamp the current key, and refuse to write (rather than write
 //! unkeyed) when the source cannot be keyed.
 //!
+//! Frame payloads (v2): [`store_preview_frame`] /
+//! [`load_preview_frame`] are the payload half of the keyed entries
+//! above — they write/read the raw RGBA bytes
+//! `RenderCacheEntry::payload_path` points at, stamping/checking the
+//! entry via [`store_render_cache_entry_with_key`] /
+//! [`lookup_render_cache_entry_with_key`] (callers pass `time_sec:
+//! f64`; the v2 key uses `time_sec.to_bits()`). Payloads land via a
+//! temp sibling + rename (the waveform v2 atomic-write style) before
+//! the entry is stamped, so a reader never sees a half-written frame
+//! and a load miss (stale source/effects, legacy entry, wrong-length
+//! payload) is `None`, never wrong bytes. Conventional locations:
+//! [`preview_frame_cache_path`] names an entry by its `key_v2` hex
+//! under a cache directory, [`preview_frame_payload_path`] is its
+//! `.frame` sibling — but the `payload_path` stored *in* the entry
+//! is authoritative on load.
+//!
 //! Showing the cache in the file explorer
 //! ([`reveal_in_file_explorer`]): reveals/selects the cache directory
 //! with the OS file manager — Windows `explorer /select,<path>`,
@@ -1202,6 +1218,262 @@ pub fn store_render_cache_entry_with_key(
     let json = serde_json::to_string_pretty(&entry).map_err(std::io::Error::other)?;
     std::fs::write(entry_path, format!("{json}\n"))?;
     Ok(entry)
+}
+
+// ---------------------------------------------------------------------------
+// Preview frame payload store/load (v2)
+// ---------------------------------------------------------------------------
+
+/// Extension of the entry sidecars named by
+/// [`preview_frame_cache_path`] (the JSON [`RenderCacheEntry`] files).
+pub const PREVIEW_FRAME_ENTRY_EXTENSION: &str = "json";
+
+/// Extension of the raw RGBA payload files named by
+/// [`preview_frame_payload_path`] (the `.frame` sibling of an entry).
+pub const PREVIEW_FRAME_PAYLOAD_EXTENSION: &str = "frame";
+
+/// Per-process counter making [`write_preview_frame_payload_atomically`]'s
+/// temp siblings unique within a run (combined with the pid, as in
+/// waveform's peaks-cache atomic writer).
+static PREVIEW_FRAME_WRITE_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Conventional entry path for a preview frame in `cache_dir`:
+/// `<cache_dir>/<key_v2 as 16 lowercase hex digits>.json` — e.g.
+/// `preview_frame_cache_path(dir, 0xabc)` is
+/// `<dir>/0000000000000abc.json`. Deterministic in `key_v2` (zero-
+/// padded to the full `u64` width), so the same source/effects/
+/// dimensions/time always names the same entry and different keys
+/// never collide. Callers derive `key_v2` with
+/// [`render_cache_key_v2`] (passing `time_sec.to_bits()`); a source
+/// that cannot be fingerprinted yields no key and hence no path.
+///
+/// This names the *entry* sidecar, not the payload: the payload
+/// paired with it is [`preview_frame_payload_path`] applied to the
+/// result (the `.frame` sibling). [`store_preview_frame`] takes both
+/// paths explicitly, so callers using this helper store with
+/// `store_preview_frame(&entry, &preview_frame_payload_path(&entry),
+/// ...)` and load back with `load_preview_frame(&entry, ...)`.
+pub fn preview_frame_cache_path(cache_dir: &Path, key_v2: u64) -> PathBuf {
+    cache_dir.join(format!(
+        "{key_v2:016x}.{PREVIEW_FRAME_ENTRY_EXTENSION}"
+    ))
+}
+
+/// Conventional payload path paired with `entry_path`: its `.frame`
+/// sibling, `entry_path.with_extension("frame")` (so `frame.json`
+/// pairs with `frame.frame`, and an extensionless `frame` pairs with
+/// `frame.frame` too — [`Path::with_extension`] replaces the last
+/// extension or appends one when there is none).
+///
+/// This is only the convention for *choosing* the `payload_path`
+/// argument of [`store_preview_frame`]. On load the payload location
+/// is **not** recomputed from the entry path: [`load_preview_frame`]
+/// reads the `payload_path` stored in the [`RenderCacheEntry`]
+/// itself (verbatim), so a payload stored at any other path still
+/// loads, and a `.frame` sibling the entry does not point at is
+/// never read.
+pub fn preview_frame_payload_path(entry_path: &Path) -> PathBuf {
+    entry_path.with_extension(PREVIEW_FRAME_PAYLOAD_EXTENSION)
+}
+
+/// Exact byte length of a `width`×`height` RGBA8 frame,
+/// `width * height * 4` with checked multiplication; `None` when
+/// the product overflows `usize` (reachable only with absurd
+/// dimensions, but checked rather than wrapping on every target).
+fn preview_frame_expected_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// Write `rgba` to `payload_path` atomically: create the parent
+/// directory chain ([`ensure_cache_dir_mode_0700`], skipped for a
+/// bare filename's empty parent), write + sync a uniquely named
+/// temp sibling in the same directory, then rename it over the
+/// destination. The temp-sibling-plus-rename shape follows
+/// waveform's `write_peaks_cache_text_atomically`; the rename retry
+/// (remove destination, rename once more) follows `settings`'
+/// save, because Windows `rename` refuses to replace an existing
+/// file. A cache payload is disposable, unlike waveform sidecars,
+/// so no rolling `.bak` is kept: a failed replace may lose the
+/// previous payload, but the entry key check on load still gates
+/// whatever remains (a missing/short payload is a miss, never
+/// wrong bytes). The temp sibling is removed on every failure path.
+fn write_preview_frame_payload_atomically(
+    payload_path: &Path,
+    rgba: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+
+    if let Some(parent) = payload_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_cache_dir_mode_0700(parent).map_err(|error| {
+            format!(
+                "cannot create preview frame payload directory {} for {}: {error}",
+                parent.display(),
+                payload_path.display()
+            )
+        })?;
+    }
+
+    let counter = PREVIEW_FRAME_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut temp_os = payload_path.as_os_str().to_owned();
+    temp_os.push(format!(".tmp-{}-{counter}", std::process::id()));
+    let temp_path = PathBuf::from(temp_os);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(rgba)?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "cannot write preview frame payload {}: {error}",
+            payload_path.display()
+        ));
+    }
+
+    match std::fs::rename(&temp_path, payload_path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file:
+            // clear the destination and retry once (settings style).
+            let _ = std::fs::remove_file(payload_path);
+            match std::fs::rename(&temp_path, payload_path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    Err(format!(
+                        "cannot write preview frame payload {}: {first_error}",
+                        payload_path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Store one rendered preview frame: write `rgba` as the payload at
+/// `payload_path`, then stamp its [`RenderCacheEntry`] sidecar at
+/// `entry_path` with the current v2 key (see
+/// [`store_render_cache_entry_with_key`], called with
+/// `time_sec.to_bits()`), recording `payload_path` in the entry.
+///
+/// Validation, before anything is written: `rgba.len()` must equal
+/// `width * height * 4` (checked multiplication — an overflowing
+/// dimension product is an `Err` naming the dimensions, a wrong
+/// length an `Err` naming the expected/actual lengths, the
+/// dimensions, and `payload_path`), and the source must be
+/// fingerprintable ([`render_cache_key_v2`] `Some` — otherwise the
+/// `Err` names `source` and no payload is orphaned for a render
+/// that could never be loaded back).
+///
+/// Write order: the payload lands first, via the atomic temp
+/// sibling + rename in `write_preview_frame_payload_atomically`
+/// (parent created with [`ensure_cache_dir_mode_0700`]; the entry
+/// store creates `entry_path`'s parent the same way), and the entry
+/// is stamped second. There is no cross-file transaction: if the
+/// entry store fails after the payload landed, the payload is left
+/// on disk as an orphan (or as the payload of a previous, still-
+/// keyed entry at the same path) — either way
+/// [`load_preview_frame`] gates it by exact key, so the leftover can
+/// only be evicted, never mistaken for a hit. Overwriting an
+/// existing frame/entry pair (re-render after invalidation) is plain
+/// replacement.
+pub fn store_preview_frame(
+    entry_path: &Path,
+    payload_path: &Path,
+    source: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec: f64,
+    rgba: &[u8],
+) -> Result<(), String> {
+    let Some(expected_len) = preview_frame_expected_len(width, height) else {
+        return Err(format!(
+            "preview frame dimensions overflow usize: width {width} * height {height} * 4 for payload {}",
+            payload_path.display()
+        ));
+    };
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "preview frame rgba length {} does not match width {width} * height {height} * 4 = {expected_len} for payload {}",
+            rgba.len(),
+            payload_path.display()
+        ));
+    }
+    let time_sec_bits = time_sec.to_bits();
+    if render_cache_key_v2(source, effects, width, height, time_sec_bits).is_none() {
+        return Err(format!(
+            "cannot stamp preview frame cache key for source {}: source does not exist or cannot be fingerprinted",
+            source.display()
+        ));
+    }
+    write_preview_frame_payload_atomically(payload_path, rgba)?;
+    store_render_cache_entry_with_key(
+        entry_path,
+        payload_path,
+        source,
+        effects,
+        width,
+        height,
+        time_sec_bits,
+    )
+    .map_err(|error| {
+        format!(
+            "cannot store preview frame cache entry {} for payload {} from source {}: {error}",
+            entry_path.display(),
+            payload_path.display(),
+            source.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Load a cached preview frame's RGBA bytes: look the entry at
+/// `entry_path` up by exact v2 key for `source`/`effects`/
+/// `width`×`height`/`time_sec` (via
+/// [`lookup_render_cache_entry_with_key`] with `time_sec.to_bits()`),
+/// read the payload at the `payload_path` stored *in* that entry
+/// (verbatim — never recomputed from `entry_path`; see
+/// [`preview_frame_payload_path`]), and return it only when its
+/// length is exactly `width * height * 4` (checked — an overflowing
+/// product is a miss).
+///
+/// Every failure is `None` (a miss, never an `Err` and never a
+/// panic): missing/unreadable/corrupt entry, a legacy entry with no
+/// key fields, a stale key (source changed, effects/dimensions/time
+/// differ, unkeyable source), a missing/unreadable payload, or a
+/// payload of the wrong length. Read-only: a miss deletes nothing;
+/// stale files stay evictable via [`plan_eviction`] /
+/// [`clear_cache_contents`].
+pub fn load_preview_frame(
+    entry_path: &Path,
+    source: &Path,
+    effects: &[crate::effects::EffectState],
+    width: u32,
+    height: u32,
+    time_sec: f64,
+) -> Option<Vec<u8>> {
+    let expected_len = preview_frame_expected_len(width, height)?;
+    let entry = lookup_render_cache_entry_with_key(
+        entry_path,
+        source,
+        effects,
+        width,
+        height,
+        time_sec.to_bits(),
+    )?;
+    let rgba = std::fs::read(&entry.payload_path).ok()?;
+    (rgba.len() == expected_len).then_some(rgba)
 }
 
 // ---------------------------------------------------------------------------
@@ -3062,6 +3334,280 @@ mod tests {
             None
         );
         assert!(entry_path.exists(), "the legacy miss does not delete the entry");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- preview frame payload store/load (v2) -----------------------------
+
+    fn preview_effect(brightness: f32) -> crate::effects::EffectState {
+        crate::effects::EffectState {
+            brightness,
+            contrast: 0.0,
+            saturation: 0.0,
+            blur_px: 0.0,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn preview_frame_cache_path_names_entry_by_key_hex_and_payload_sibling() {
+        let cache = Path::new("cache");
+        let entry = preview_frame_cache_path(cache, 0xabc);
+        // 16 lowercase hex digits, zero-padded, `.json` entry.
+        assert_eq!(entry, cache.join("0000000000000abc.json"));
+        assert_eq!(preview_frame_cache_path(cache, 0xabc), entry, "deterministic");
+        assert_ne!(preview_frame_cache_path(cache, 0xabd), entry);
+        // The payload is the entry's `.frame` sibling.
+        assert_eq!(
+            preview_frame_payload_path(&entry),
+            cache.join("0000000000000abc.frame")
+        );
+        assert_eq!(
+            preview_frame_payload_path(Path::new("frame.json")),
+            PathBuf::from("frame.frame")
+        );
+        // An extensionless entry gains (not replaces) `.frame`.
+        assert_eq!(
+            preview_frame_payload_path(Path::new("frame")),
+            PathBuf::from("frame.frame")
+        );
+    }
+
+    #[test]
+    fn preview_frame_store_load_roundtrip_exact_bytes() {
+        let base = temp_dir("frame-roundtrip");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        // The cache chain does not exist yet: the store creates the
+        // payload (and entry) parents via ensure_cache_dir_mode_0700.
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        let payload_path = preview_frame_payload_path(&entry_path);
+        assert_eq!(payload_path, cache.join("frame.frame"));
+        let effects = [preview_effect(25.0)];
+        let rgba: Vec<u8> = (0..16u8).collect(); // 2x2 RGBA, distinct bytes
+
+        store_preview_frame(&entry_path, &payload_path, &source, &effects, 2, 2, 1.5, &rgba)
+            .expect("store preview frame");
+
+        assert_eq!(
+            std::fs::read(&payload_path).expect("read payload file"),
+            rgba,
+            "the payload file holds the exact rgba bytes"
+        );
+        assert!(entry_path.exists(), "the keyed entry sidecar was stamped");
+        let entry = lookup_render_cache_entry_with_key(
+            &entry_path,
+            &source,
+            &effects,
+            2,
+            2,
+            1.5_f64.to_bits(),
+        )
+        .expect("stored entry is a keyed hit");
+        assert_eq!(entry.payload_path, payload_path, "payload_path stored in the entry");
+        assert_eq!(entry.width, Some(2));
+        assert_eq!(entry.height, Some(2));
+
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &effects, 2, 2, 1.5).as_deref(),
+            Some(rgba.as_slice()),
+            "store/load roundtrip returns the exact bytes"
+        );
+        // A different exact time is a different key: miss.
+        assert_eq!(load_preview_frame(&entry_path, &source, &effects, 2, 2, 2.5), None);
+
+        // A truncated payload fails the exact-length check: miss.
+        write_file(&payload_path, b"short");
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &effects, 2, 2, 1.5),
+            None,
+            "wrong-length payload is a miss, not partial bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_frame_load_stale_after_source_append_is_none() {
+        let base = temp_dir("frame-stale-source");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        let payload_path = preview_frame_payload_path(&entry_path);
+        let effects = [preview_effect(25.0)];
+        let rgba = [7_u8; 8]; // 2x1 RGBA
+
+        store_preview_frame(&entry_path, &payload_path, &source, &effects, 2, 1, 0.5, &rgba)
+            .expect("store preview frame");
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &effects, 2, 1, 0.5).as_deref(),
+            Some(rgba.as_slice())
+        );
+
+        // Append a byte: length (and usually mtime) changes the
+        // source fingerprint, so the stored key no longer matches.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&source)
+                .expect("open source for append");
+            file.write_all(b"x").expect("append byte to source");
+        }
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &effects, 2, 1, 0.5),
+            None,
+            "stale source -> miss"
+        );
+        assert!(entry_path.exists(), "a stale entry is evictable, not auto-deleted");
+        assert!(payload_path.exists(), "a stale load deletes nothing");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_frame_load_effects_change_is_none() {
+        let base = temp_dir("frame-effects-change");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        let payload_path = preview_frame_payload_path(&entry_path);
+        let rgba = [9_u8; 16]; // 2x2 RGBA
+
+        store_preview_frame(
+            &entry_path,
+            &payload_path,
+            &source,
+            &[preview_effect(25.0)],
+            2,
+            2,
+            1.5,
+            &rgba,
+        )
+        .expect("store preview frame");
+        assert!(load_preview_frame(&entry_path, &source, &[preview_effect(25.0)], 2, 2, 1.5)
+            .is_some());
+
+        assert_ne!(
+            crate::effects::effects_fingerprint(&[preview_effect(25.0)]),
+            crate::effects::effects_fingerprint(&[preview_effect(26.0)]),
+            "precondition: the parameter change flips the fingerprint"
+        );
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &[preview_effect(26.0)], 2, 2, 1.5),
+            None,
+            "effects change -> miss"
+        );
+        // The miss was the effects, not corruption: the original
+        // parameters still hit, and nothing was deleted.
+        assert!(load_preview_frame(&entry_path, &source, &[preview_effect(25.0)], 2, 2, 1.5)
+            .is_some());
+        assert!(entry_path.exists() && payload_path.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_frame_store_rejects_short_rgba_overflow_and_unkeyable_source_without_writing() {
+        let base = temp_dir("frame-store-rejects");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        let payload_path = preview_frame_payload_path(&entry_path);
+        let effects = [preview_effect(25.0)];
+
+        // Short rgba (3 of the required 2*2*4 = 16): Err naming the
+        // lengths/dimensions/payload, and validation precedes any
+        // write, so neither file appears.
+        let short = store_preview_frame(
+            &entry_path,
+            &payload_path,
+            &source,
+            &effects,
+            2,
+            2,
+            1.5,
+            &[1, 2, 3],
+        )
+        .expect_err("short rgba is rejected");
+        assert!(short.contains("rgba length 3"), "names the actual length: {short}");
+        assert!(short.contains("2 * 2 * 4 = 16"), "names the expected length: {short}");
+        assert!(
+            short.contains(&payload_path.display().to_string()),
+            "names the payload: {short}"
+        );
+        assert!(!payload_path.exists(), "rejected store writes no payload");
+        assert!(!entry_path.exists(), "rejected store writes no entry");
+
+        // Overflowing dimensions: checked multiplication, named Err.
+        let overflow = store_preview_frame(
+            &entry_path,
+            &payload_path,
+            &source,
+            &effects,
+            u32::MAX,
+            u32::MAX,
+            1.5,
+            &[],
+        )
+        .expect_err("overflowing dimensions are rejected");
+        assert!(overflow.contains("overflow"), "names the overflow: {overflow}");
+        assert!(!payload_path.exists() && !entry_path.exists());
+
+        // Unkeyable (missing) source with a correct-length frame:
+        // Err naming the source, and no orphan payload/entry.
+        let missing_source = base.join("nope.mp4");
+        let unkeyable = store_preview_frame(
+            &entry_path,
+            &payload_path,
+            &missing_source,
+            &effects,
+            2,
+            2,
+            1.5,
+            &[0_u8; 16],
+        )
+        .expect_err("a missing source cannot be stamped");
+        assert!(
+            unkeyable.contains(&missing_source.display().to_string()),
+            "names the source: {unkeyable}"
+        );
+        assert!(!payload_path.exists(), "unkeyable store writes no payload");
+        assert!(!entry_path.exists(), "unkeyable store writes no entry");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_frame_load_legacy_entry_is_none_even_with_correct_payload() {
+        let base = temp_dir("frame-legacy");
+        let source = base.join("clip.mp4");
+        write_file(&source, b"source-bytes");
+        let cache = base.join("cache");
+        let entry_path = cache.join("frame.json");
+        let payload_path = preview_frame_payload_path(&entry_path);
+        // A payload with exactly the right bytes exists at the spot
+        // the legacy entry points at — but the legacy entry carries
+        // no v2 key, so it can never be a hit.
+        write_file(&payload_path, &[5_u8; 16]);
+        let legacy = format!(
+            "{{\"payload_path\":{}}}\n",
+            serde_json::to_string(&payload_path).expect("serialize legacy payload path")
+        );
+        write_file(&entry_path, legacy.as_bytes());
+
+        assert_eq!(
+            load_preview_frame(&entry_path, &source, &[preview_effect(25.0)], 2, 2, 1.5),
+            None,
+            "legacy entry -> miss, never the payload bytes"
+        );
+        assert!(entry_path.exists(), "the legacy miss does not delete the entry");
+        assert!(payload_path.exists(), "the legacy miss does not delete the payload");
 
         let _ = std::fs::remove_dir_all(&base);
     }

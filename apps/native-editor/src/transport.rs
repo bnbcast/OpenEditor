@@ -78,13 +78,13 @@ pub const MAX_LADDER_SHUTTLE_RATE: f64 = 8.0;
 /// out point to at least `in + MIN_LOOP_SEC`, and the
 /// `set_loop_*_at_playhead` setters clamp the same way before
 /// delegating to [`TransportState::set_loop_in`] /
-/// [`TransportState::set_loop_out`]. Those plain setters are stricter
-/// in a different way — they *reject* a point that is not strictly
-/// inside the other endpoint, with no minimum gap — so a sub-minimum
-/// range (`out - in < MIN_LOOP_SEC`) is only reachable through them
-/// (or direct field writes), never through the trim helpers. The
-/// `>= 0.0` clamp still wins over the minimum for a pre-existing tiny
-/// range at the timeline start (see the nudge docs).
+/// [`TransportState::set_loop_out`]. Those plain setters *reject* a
+/// point that is not strictly inside the other endpoint instead of
+/// clamping it, with no minimum gap — so a sub-minimum range
+/// (`out - in < MIN_LOOP_SEC`) is reachable through them (or direct
+/// field writes), and the trim helpers preserve such a pre-existing
+/// range only where the `>= 0.0` clamp wins over the minimum at the
+/// timeline start (see the nudge docs).
 pub const MIN_LOOP_SEC: f64 = 0.1;
 
 /// Smallest zoom kept by [`TimelineViewState`], matching `timeline.rs`.
@@ -775,6 +775,176 @@ impl TransportState {
         true
     }
 
+    /// Move the stored loop in point by `delta_sec` (negative =
+    /// earlier), clamping instead of rejecting (T1688), and return
+    /// whether the stored value changed.
+    ///
+    /// * The endpoint must be set: with no in point marked this is a
+    ///   no-op (`false`); nudging alone never creates a point (use
+    ///   [`Self::set_loop_in`] / [`Self::set_loop_in_at_playhead`]).
+    /// * Sanitizing: a non-finite or zero `delta_sec` is a no-op
+    ///   (`false`, the stored endpoint preserved verbatim, like the
+    ///   `seek_by` delta rule). The stored in point is read sanitized
+    ///   (`sanitize_duration`: non-finite/negative counts as `0.0`,
+    ///   this module's boundary convention), so a directly-written
+    ///   invalid in point nudges from `0.0` and the clamped candidate
+    ///   overwrites it. A candidate that overflows to `+inf` with no
+    ///   finite upper bound to clamp to is likewise rejected
+    ///   unchanged.
+    /// * Clamps: the candidate `current + delta` is clamped into
+    ///   `[0.0, out - MIN_LOOP_SEC]` when a *valid* out point is
+    ///   stored (finite, `>= 0.0`; the ceiling is floored at `0.0` so
+    ///   a pre-existing sub-minimum out at the timeline start lands
+    ///   the in point on `0.0` rather than inverting the clamp), and
+    ///   into `[0.0, ∞)` when no valid out point bounds it — the
+    ///   duration is never consulted, mirroring [`Self::set_loop_in`]
+    ///   (see [`Self::effective_loop_range`] for the duration clamp at
+    ///   playback time). An invalid stored out point provides no
+    ///   bound and is itself left untouched. Because this clamps
+    ///   rather than rejecting (unlike `set_loop_in`), nudging a
+    ///   pre-existing sub-[`MIN_LOOP_SEC`] range (reachable via the
+    ///   plain setters) lands the in point exactly on
+    ///   `out - MIN_LOOP_SEC` — for a positive delta on such a range
+    ///   that is a step *backwards* onto the minimum boundary.
+    ///
+    /// Only `loop_in_sec` changes (normalized `-0.0` -> `0.0` like
+    /// the setters); `loop_enabled`, the out point, the playhead and
+    /// the duration are untouched, so this works whether or not
+    /// looping is currently enabled.
+    pub fn nudge_loop_in(&mut self, delta_sec: f64) -> bool {
+        if !delta_sec.is_finite() || delta_sec == 0.0 {
+            return false;
+        }
+        let Some(current) = self.loop_in_sec else {
+            return false;
+        };
+        let upper = match self.loop_out_sec.and_then(valid_loop_endpoint) {
+            Some(out) => (out - MIN_LOOP_SEC).max(0.0),
+            None => f64::INFINITY,
+        };
+        let candidate = (sanitize_duration(current) + delta_sec).clamp(0.0, upper);
+        if !candidate.is_finite() {
+            return false;
+        }
+        let candidate = if candidate == 0.0 { 0.0 } else { candidate };
+        if candidate == current {
+            return false;
+        }
+        self.loop_in_sec = Some(candidate);
+        true
+    }
+
+    /// Move the stored loop out point by `delta_sec` (negative =
+    /// earlier), clamping instead of rejecting (T1688), and return
+    /// whether the stored value changed. The mirror of
+    /// [`Self::nudge_loop_in`]:
+    ///
+    /// * The endpoint must be set: with no out point marked this is a
+    ///   no-op (`false`); nudging alone never creates a point (use
+    ///   [`Self::set_loop_out`] / [`Self::set_loop_out_at_playhead`]).
+    /// * Sanitizing: a non-finite or zero `delta_sec` is a no-op
+    ///   (`false`, stored endpoint preserved verbatim). The stored
+    ///   out point reads sanitized (`sanitize_duration`), and a
+    ///   candidate overflowing to `+inf` is rejected unchanged (there
+    ///   is no upper bound to clamp it to).
+    /// * Clamps: the candidate `current + delta` is clamped into
+    ///   `[in + MIN_LOOP_SEC, ∞)` when a *valid* in point is stored
+    ///   (finite, `>= 0.0`), and into `[0.0, ∞)` when no valid in
+    ///   point bounds it — the duration is never consulted, mirroring
+    ///   [`Self::set_loop_out`], so the out point can be nudged past
+    ///   a known duration exactly as it can be set there. An invalid
+    ///   stored in point provides no bound and is left untouched.
+    ///   Clamping (not rejecting) means nudging a pre-existing
+    ///   sub-[`MIN_LOOP_SEC`] range lands the out point exactly on
+    ///   `in + MIN_LOOP_SEC`.
+    ///
+    /// Only `loop_out_sec` changes; `loop_enabled`, the in point, the
+    /// playhead and the duration are untouched.
+    pub fn nudge_loop_out(&mut self, delta_sec: f64) -> bool {
+        if !delta_sec.is_finite() || delta_sec == 0.0 {
+            return false;
+        }
+        let Some(current) = self.loop_out_sec else {
+            return false;
+        };
+        let lower = match self.loop_in_sec.and_then(valid_loop_endpoint) {
+            Some(inn) => inn + MIN_LOOP_SEC,
+            None => 0.0,
+        };
+        let candidate = (sanitize_duration(current) + delta_sec).clamp(lower, f64::INFINITY);
+        if !candidate.is_finite() {
+            return false;
+        }
+        let candidate = if candidate == 0.0 { 0.0 } else { candidate };
+        if candidate == current {
+            return false;
+        }
+        self.loop_out_sec = Some(candidate);
+        true
+    }
+
+    /// Mark the loop in point at the playhead (T1688), returning
+    /// whether it was stored — the [`Self::set_loop_in`] result.
+    ///
+    /// The playhead is read sanitized (`sanitize_duration`:
+    /// non-finite/negative counts as `0.0`) and *not* clamped to the
+    /// duration, mirroring `set_loop_in` (the point may sit past a
+    /// later-shrunk duration; see [`Self::effective_loop_range`]). It
+    /// is then clamped to at most `out - MIN_LOOP_SEC` (floored at
+    /// `0.0`) when a valid out point is stored, and stored through
+    /// [`Self::set_loop_in`], so the edge cases fall out of that
+    /// setter's semantics:
+    ///
+    /// * playhead strictly inside the range (at least
+    ///   [`MIN_LOOP_SEC`] before the out point): `in = playhead`;
+    /// * playhead at or past the out point (or within
+    ///   `MIN_LOOP_SEC` of it): `in = out - MIN_LOOP_SEC` instead of
+    ///   the rejection a raw `set_loop_in(playhead)` would give;
+    /// * no out point stored: `in = playhead` (a partial range, like
+    ///   setting the in point alone);
+    /// * an invalid stored out point (non-finite/negative, direct
+    ///   field writes only): no clamp bound applies and
+    ///   `set_loop_in`'s own validation decides — against a NaN out
+    ///   point it rejects (`false`, state unchanged), against `+inf`
+    ///   it stores the playhead.
+    ///
+    /// `loop_enabled`, the out point, the playhead and the duration
+    /// are untouched. Clearing both endpoints remains
+    /// [`Self::clear_loop_range`].
+    pub fn set_loop_in_at_playhead(&mut self) -> bool {
+        let playhead = sanitize_duration(self.playhead_sec);
+        let candidate = match self.loop_out_sec.and_then(valid_loop_endpoint) {
+            Some(out) => playhead.min((out - MIN_LOOP_SEC).max(0.0)),
+            None => playhead,
+        };
+        self.set_loop_in(candidate)
+    }
+
+    /// Mark the loop out point at the playhead (T1688), returning
+    /// whether it was stored — the [`Self::set_loop_out`] result. The
+    /// mirror of [`Self::set_loop_in_at_playhead`]:
+    ///
+    /// * playhead strictly inside the range (at least
+    ///   [`MIN_LOOP_SEC`] past the in point): `out = playhead`;
+    /// * playhead at or before the in point (or within
+    ///   `MIN_LOOP_SEC` of it): `out = in + MIN_LOOP_SEC` instead of
+    ///   the rejection a raw `set_loop_out(playhead)` would give;
+    /// * no in point stored: `out = playhead` (a partial range);
+    /// * an invalid stored in point: no clamp bound applies and
+    ///   `set_loop_out`'s own validation decides.
+    ///
+    /// The playhead is sanitized and not duration-clamped, exactly as
+    /// in [`Self::set_loop_in_at_playhead`]; `loop_enabled`, the in
+    /// point, the playhead and the duration are untouched.
+    pub fn set_loop_out_at_playhead(&mut self) -> bool {
+        let playhead = sanitize_duration(self.playhead_sec);
+        let candidate = match self.loop_in_sec.and_then(valid_loop_endpoint) {
+            Some(inn) => playhead.max(inn + MIN_LOOP_SEC),
+            None => playhead,
+        };
+        self.set_loop_out(candidate)
+    }
+
     /// Clear both marked loop-range endpoints. `loop_enabled`, the
     /// playhead and the duration are untouched, so with looping on the
     /// next [`Self::tick`] wrap is full-timeline again.
@@ -1369,8 +1539,9 @@ pub fn canvas_id() -> Option<Id> {
 ///   *is* the timeline canvas. Any other focused widget keeps them:
 ///   `Space` activates a focused button and arrows adjust a focused
 ///   slider instead of toggling play / stepping the playhead.
-/// - Every other key (`J`/`K`/`L`, `=`/`-` zoom) is always consumed:
-///   egui widgets do not activate or adjust on those keys by default.
+/// - Every other key (`J`/`K`/`L`, `=`/`-` zoom, Alt+brackets) is
+///   always consumed: egui widgets do not activate or adjust on
+///   those keys by default.
 ///   (A focused *text* edit is handled separately, before this predicate
 ///   is consulted — see [`handle_shortcuts`].)
 ///
@@ -1476,6 +1647,44 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
     found
 }
 
+/// Consume Alt+bracket loop-trim presses from `input` and return the
+/// [`LoopNudge`] to apply (T1688), or `None` when no `Alt+[` /
+/// `Alt+]` press (with or without Shift) is present.
+///
+/// One scan via [`loop_nudge_key`] (Alt required, Ctrl/Cmd
+/// disqualify). Unlike the J/K/L shuttle scan, OS repeats *do* count:
+/// a held Alt+bracket keeps nudging by [`LOOP_NUDGE_STEP_SEC`] per
+/// repeat event, like the held frame-step and zoom keys. Every
+/// matching press is consumed even when several land in one frame;
+/// the first one in the frame wins (the `handle_shortcuts`
+/// one-action-per-call rule), the rest are dropped. Plain brackets
+/// never match here — they stay in the input for the timeline
+/// widget's selection cycling — and the text-edit gate in
+/// [`handle_shortcuts`] runs before this scan (unchanged).
+fn take_loop_nudge_press(input: &mut InputState) -> Option<LoopNudge> {
+    let mut found: Option<LoopNudge> = None;
+    input.events.retain(|event| {
+        let matched = match event {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => loop_nudge_key(*key, *modifiers),
+            _ => None,
+        };
+        if let Some(matched) = matched {
+            if found.is_none() {
+                found = Some(matched);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
 /// Apply the transport/timeline keyboard shortcuts for this frame.
 ///
 /// Call once per frame, before the widgets that should not see these keys:
@@ -1487,6 +1696,10 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
 /// | `K`               | shuttle pause at rate 0 ([`TransportState::apply_shuttle`] [`ShuttleKey::Pause`]) |
 /// | `L`               | shuttle forward one ladder rung ([`TransportState::apply_shuttle`] [`ShuttleKey::Forward`]) |
 /// | `Shift+L`         | toggle loop ([`TransportState::toggle_loop`]) |
+/// | `Alt+[`           | move loop in 0.1s earlier ([`TransportState::nudge_loop_in`]) |
+/// | `Alt+Shift+[`     | move loop in 1s earlier (Shift = x10 step) |
+/// | `Alt+]`           | move loop out 0.1s later ([`TransportState::nudge_loop_out`]) |
+/// | `Alt+Shift+]`     | move loop out 1s later (Shift = x10 step) |
 /// | `←` / `→`         | step one frame back/forward (repeats held) |
 /// | `Shift+←`/`Shift+→` | seek −1s/+1s and stop (repeats held)   |
 /// | `Home`/`End`      | seek to start/end and stop           |
@@ -1513,6 +1726,22 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
 /// shuttles (`shuttle_key_for(Key::L, shift)` is `None`). OS
 /// key-repeats never count as J/K/L presses.
 ///
+/// Loop trim (T1688): `Alt+[` / `Alt+]` (and their Shift x10 forms,
+/// below the toggle in priority) expand the marked range by moving
+/// the in point earlier / the out point later via
+/// [`TransportState::nudge_loop_in`] / [`TransportState::nudge_loop_out`]
+/// ([`loop_nudge_key`]), clamped to `>= 0` and a [`MIN_LOOP_SEC`]
+/// minimum range; held repeats keep nudging, like the zoom keys. Only
+/// the expanding direction is bound to a key — shrinking is the
+/// direct nudge/set-at-playhead API. Plain `[`/`]` are untouched
+/// (the timeline widget's selection cycling, exact plain modifiers
+/// only) and `Alt+arrows` stay with that widget's clip nudge; the
+/// bracket chords are free. The press is consumed (`true`) even when
+/// the nudge itself is a no-op (no such endpoint marked), and the
+/// endpoints move whether or not `loop_enabled` is set — both
+/// mirroring the plain loop setters. Timeline drag-trimming of the
+/// loop range is a follow-up, not done here.
+///
 /// Notes:
 /// - Returns `false` without consuming anything while a *text* edit has
 ///   focus (see `focused_is_text_edit`; egui 0.29's
@@ -1526,8 +1755,9 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
 ///   toggling play / stepping the playhead here. When nothing is focused,
 ///   or the registered timeline canvas itself is focused (see
 ///   [`register_canvas_id`]), those keys behave exactly as before. The
-///   J/K/L letters and `=`/`-` zoom keys are consumed regardless of
-///   non-text focus: no egui widget activates/adjusts on them by default.
+///   J/K/L letters, `=`/`-` zoom keys and Alt+bracket loop trim are
+///   consumed regardless of non-text focus: no egui widget
+///   activates/adjusts on them by default.
 /// - Otherwise matching presses are consumed from the input.
 /// - K behaviour delta (T1319): plain K now pauses at rate `0.0`
 ///   (`apply_shuttle(Pause)`: `rate == 0.0`, `playing == false`, and
@@ -1542,15 +1772,19 @@ fn take_shuttle_press(input: &mut InputState) -> Option<ShuttleKey> {
 ///   reverse playback is the integrator's work (T1268 spec), not
 ///   done here.
 /// - At most one action fires per call (priority in the order above):
-///   `Space` beats `K` beats `J`/`L` beat loop toggle, which beat
-///   stepping/±1s seeks, Home/End and zoom; held arrows/zoom keys
-///   simply fire again next frame.
-/// - `Alt`+anything, `Ctrl`/`Cmd`+anything, and the unbound Shift
-///   chords (`Shift+Space`, `Shift+J`, `Shift+K`) are no-ops here and
-///   are left unconsumed: Alt/Ctrl/Cmd combos belong to app-level
-///   handlers elsewhere (web's `Alt+J`/`Alt+L` cuts, `Alt+arrows`
-///   nudges and `Shift+K` add-edit have no native transport op yet,
-///   so they must not fall through to the plain shuttle/step actions).
+///   `Space` beats `K` beats `J`/`L` beat loop toggle, which beats
+///   Alt+bracket loop trim, which beats stepping/±1s seeks, Home/End
+///   and zoom; held arrows/zoom/Alt+bracket keys simply fire again
+///   next frame.
+/// - `Alt`+anything *except the brackets* (T1688), `Ctrl`/`Cmd`+
+///   anything, and the unbound Shift chords (`Shift+Space`,
+///   `Shift+J`, `Shift+K`) are no-ops here and are left unconsumed:
+///   Alt/Ctrl/Cmd combos belong to app-level handlers elsewhere
+///   (web's `Alt+J`/`Alt+L` cuts, `Alt+arrows` nudges and `Shift+K`
+///   add-edit have no native transport op yet, so they must not fall
+///   through to the plain shuttle/step actions). `Alt+[`/`Alt+]`
+///   (with or without Shift) are the one Alt exception: loop trim,
+///   above.
 pub fn handle_shortcuts(
     ctx: &Context,
     transport: &mut TransportState,
@@ -1574,13 +1808,16 @@ pub fn handle_shortcuts(
     }
 
     // Exact modifiers only (see `take_key_press`): plain = no
-    // Shift/Alt/Ctrl/Cmd, Shift chords = Shift alone. Chords queried
-    // nowhere below (`Shift+Space`/`Shift+J`/`Shift+K`, Alt+anything,
+    // Shift/Alt/Ctrl/Cmd, Shift chords = Shift alone; the one Alt
+    // exception is the bracket scan (`loop_nudge_key`: Alt required,
+    // Ctrl/Cmd disqualify, Shift = x10). Chords queried nowhere below
+    // (`Shift+Space`/`Shift+J`/`Shift+K`, other Alt+anything,
     // Ctrl/Cmd+anything) stay unconsumed and fire nothing here.
     let (
         space,
         shuttle_key,
         loop_toggle,
+        loop_nudge,
         left,
         right,
         second_back,
@@ -1598,6 +1835,11 @@ pub fn handle_shortcuts(
         // it cannot match (`Shift+L` is not a shuttle key), so the
         // loop toggle chord is unaffected.
         let shuttle_key = take_shuttle_press(input);
+        // T1688: Alt+bracket loop trim via one scan (`loop_nudge_key`,
+        // Alt required so no other take below can match these chords;
+        // repeats allowed, held-press nudging like zoom). Plain
+        // brackets never match and stay for the timeline widget.
+        let loop_nudge = take_loop_nudge_press(input);
         // Focus-sensitive keys (Space/arrows/Home/End, plain *and* Shift
         // chords) are only taken when `should_consume_for_focus` allows
         // it for the current focus — short-circuiting `&&` leaves the
@@ -1608,6 +1850,7 @@ pub fn handle_shortcuts(
                 && take_key_press(input, Key::Space, false, false),
             shuttle_key,
             take_key_press(input, Key::L, false, true),
+            loop_nudge,
             should_consume_for_focus(focused, registered_canvas, Key::ArrowLeft)
                 && take_key_press(input, Key::ArrowLeft, true, false),
             should_consume_for_focus(focused, registered_canvas, Key::ArrowRight)
@@ -1636,6 +1879,20 @@ pub fn handle_shortcuts(
         true
     } else if loop_toggle {
         transport.toggle_loop();
+        true
+    } else if let Some(loop_nudge) = loop_nudge {
+        // T1688: Alt+brackets expand the marked range (in earlier /
+        // out later; Shift x10 already folded into the delta by
+        // `loop_nudge_key`). Consumed even when the nudge is a no-op
+        // (endpoint unset / already clamped), like zoom at its clamp.
+        match loop_nudge {
+            LoopNudge::In(delta_sec) => {
+                transport.nudge_loop_in(delta_sec);
+            }
+            LoopNudge::Out(delta_sec) => {
+                transport.nudge_loop_out(delta_sec);
+            }
+        }
         true
     } else if left {
         transport.step_frame(-1);
@@ -2112,6 +2369,351 @@ mod tests {
         assert_eq!(t.loop_range(), Some((2.0, 5.0)));
         assert_eq!(t.loop_in_sec, Some(2.0));
         assert_eq!(t.loop_out_sec, Some(5.0));
+    }
+
+    // --- loop range trim (T1688) ----------------------------------------------
+
+    #[test]
+    fn nudge_loop_in_clamps_both_ends_and_sanitizes() {
+        assert_eq!(MIN_LOOP_SEC, 0.1);
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+
+        // Ordinary moves in both directions.
+        assert!(t.nudge_loop_in(-0.5));
+        assert_eq!(t.loop_in_sec, Some(1.5));
+        assert!(t.nudge_loop_in(0.25));
+        assert_eq!(t.loop_in_sec, Some(1.75));
+        assert_eq!(t.loop_out_sec, Some(5.0), "nudge_loop_in never moves out");
+
+        // Lower clamp at 0.0 (further nudges are no-ops), then the
+        // upper clamp at out - MIN_LOOP_SEC.
+        assert!(t.nudge_loop_in(-100.0));
+        assert_eq!(t.loop_in_sec, Some(0.0));
+        assert!(!t.nudge_loop_in(-0.1), "already at 0.0: unchanged");
+        assert_eq!(t.loop_in_sec, Some(0.0));
+        assert!(t.nudge_loop_in(100.0));
+        assert_eq!(t.loop_in_sec, Some(5.0 - MIN_LOOP_SEC));
+        assert!(!t.nudge_loop_in(0.1), "already at out - MIN: unchanged");
+        assert_eq!(t.loop_in_sec, Some(5.0 - MIN_LOOP_SEC));
+        assert_eq!(t.loop_range(), Some((5.0 - MIN_LOOP_SEC, 5.0)));
+
+        // Non-finite / zero deltas are no-ops preserving the endpoint.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0] {
+            assert!(!t.nudge_loop_in(bad), "delta {bad}");
+            assert_eq!(t.loop_in_sec, Some(5.0 - MIN_LOOP_SEC));
+        }
+
+        // No in point marked: nudging creates nothing.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(!t.nudge_loop_in(0.1));
+        assert_eq!(t.loop_in_sec, None);
+        // An out point alone does not bound an absent in point.
+        assert!(t.set_loop_out(5.0));
+        assert!(!t.nudge_loop_in(-0.1));
+        assert_eq!(t.loop_in_sec, None);
+
+        // In point alone: no upper bound (duration/out not consulted),
+        // lower clamp at 0 still applies.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.nudge_loop_in(100.0));
+        assert_eq!(t.loop_in_sec, Some(102.0), "past the duration, like set_loop_in");
+        assert!(t.nudge_loop_in(-200.0));
+        assert_eq!(t.loop_in_sec, Some(0.0));
+
+        // A directly-written invalid in point reads sanitized (0.0)
+        // and is overwritten by the clamped candidate.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.loop_in_sec = Some(f64::NAN);
+        assert!(t.nudge_loop_in(1.0), "NaN base sanitizes to 0.0, +1.0 lands at 1.0");
+        assert_eq!(t.loop_in_sec, Some(1.0));
+        t.loop_in_sec = Some(f64::INFINITY);
+        assert!(t.nudge_loop_in(1.0), "+inf base also sanitizes to 0.0");
+        assert_eq!(t.loop_in_sec, Some(1.0));
+
+        // Overflow to +inf with no finite bound rejects unchanged.
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.set_loop_in(1e308));
+        assert!(!t.nudge_loop_in(1e308), "candidate overflows to +inf");
+        assert_eq!(t.loop_in_sec, Some(1e308));
+
+        // A pre-existing sub-minimum range (plain setters allow it)
+        // clamps exactly onto out - MIN_LOOP_SEC.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(4.95));
+        assert!(t.set_loop_out(5.0));
+        assert!(t.nudge_loop_in(0.01));
+        assert_eq!(t.loop_in_sec, Some(5.0 - MIN_LOOP_SEC));
+    }
+
+    #[test]
+    fn nudge_loop_out_clamps_both_ends_and_sanitizes() {
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+
+        // Ordinary moves in both directions.
+        assert!(t.nudge_loop_out(0.5));
+        assert_eq!(t.loop_out_sec, Some(5.5));
+        assert!(t.nudge_loop_out(-0.25));
+        assert_eq!(t.loop_out_sec, Some(5.25));
+        assert_eq!(t.loop_in_sec, Some(2.0), "nudge_loop_out never moves in");
+
+        // Lower clamp at in + MIN_LOOP_SEC, then no upper clamp: the
+        // out point runs past the known duration, like set_loop_out.
+        assert!(t.nudge_loop_out(-100.0));
+        assert_eq!(t.loop_out_sec, Some(2.0 + MIN_LOOP_SEC));
+        assert!(!t.nudge_loop_out(-0.1), "already at in + MIN: unchanged");
+        assert_eq!(t.loop_out_sec, Some(2.0 + MIN_LOOP_SEC));
+        assert!(t.nudge_loop_out(100.0));
+        assert_eq!(t.loop_out_sec, Some(2.0 + MIN_LOOP_SEC + 100.0));
+        assert_eq!(
+            t.loop_range(),
+            Some((2.0, 2.0 + MIN_LOOP_SEC + 100.0)),
+            "raw range ignores duration (effective range clamps at playback)"
+        );
+
+        // Non-finite / zero deltas are no-ops, and an unset out point
+        // is never created by nudging.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            assert!(!t.nudge_loop_out(bad), "delta {bad}");
+        }
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(!t.nudge_loop_out(0.1));
+        assert_eq!(t.loop_out_sec, None);
+        assert!(t.set_loop_in(2.0));
+        assert!(!t.nudge_loop_out(0.1));
+        assert_eq!(t.loop_out_sec, None);
+
+        // Out point alone: lower clamp is 0.0 (no in point to keep a
+        // minimum gap from), no upper bound.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_out(5.0));
+        assert!(t.nudge_loop_out(-100.0));
+        assert_eq!(t.loop_out_sec, Some(0.0));
+        assert!(t.nudge_loop_out(100.0));
+        assert_eq!(t.loop_out_sec, Some(100.0));
+
+        // Directly-written invalid base sanitizes to 0.0; overflow
+        // to +inf rejects unchanged.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.loop_out_sec = Some(f64::NAN);
+        assert!(t.nudge_loop_out(1.0), "NaN base reads as 0.0; 0.0 + 1.0 clamps up to in + MIN");
+        assert_eq!(t.loop_out_sec, Some(2.0 + MIN_LOOP_SEC));
+
+        let mut t = TransportState::new(0.0, 30.0);
+        assert!(t.set_loop_out(1e308));
+        assert!(!t.nudge_loop_out(1e308));
+        assert_eq!(t.loop_out_sec, Some(1e308));
+
+        // Sub-minimum pre-existing range clamps onto in + MIN_LOOP_SEC.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(2.05));
+        assert!(t.nudge_loop_out(-0.01));
+        assert_eq!(t.loop_out_sec, Some(2.0 + MIN_LOOP_SEC));
+    }
+
+    #[test]
+    fn loop_set_at_playhead_edges() {
+        // In point, no out stored: playhead as-is (partial range).
+        let mut t = TransportState::new(10.0, 30.0);
+        t.seek_clamped(3.5);
+        assert!(t.set_loop_in_at_playhead());
+        assert_eq!(t.loop_in_sec, Some(3.5));
+        assert_eq!(t.loop_range(), None, "in point alone is not a range");
+
+        // In point against a stored out of 5.0: inside -> playhead,
+        // at/past out (or within MIN) -> out - MIN_LOOP_SEC.
+        assert!(t.set_loop_out(5.0));
+        let cases: [(f64, f64); 5] = [
+            (2.0, 2.0),
+            (5.0 - MIN_LOOP_SEC, 5.0 - MIN_LOOP_SEC), // exactly MIN before out
+            (4.95, 5.0 - MIN_LOOP_SEC),               // within MIN of out
+            (5.0, 5.0 - MIN_LOOP_SEC),                // at out
+            (9.0, 5.0 - MIN_LOOP_SEC),                // past out
+        ];
+        for (playhead, expected_in) in cases {
+            t.seek_clamped(playhead);
+            assert!(t.set_loop_in_at_playhead(), "playhead {playhead}");
+            assert_eq!(t.loop_in_sec, Some(expected_in), "playhead {playhead}");
+            let (inn, out) = t.loop_range().expect("range stays valid");
+            assert!(out - inn >= MIN_LOOP_SEC - 1e-12, "minimum gap kept");
+        }
+
+        // Out point mirror: in stored at 2.0.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        t.seek_clamped(4.0);
+        assert!(t.set_loop_out_at_playhead());
+        assert_eq!(t.loop_out_sec, Some(4.0));
+        let cases: [(f64, f64); 5] = [
+            (6.0, 6.0),
+            (2.0 + MIN_LOOP_SEC, 2.0 + MIN_LOOP_SEC), // exactly MIN past in
+            (2.05, 2.0 + MIN_LOOP_SEC),               // within MIN of in
+            (2.0, 2.0 + MIN_LOOP_SEC),                // at in
+            (0.0, 2.0 + MIN_LOOP_SEC),                // before in
+        ];
+        for (playhead, expected_out) in cases {
+            t.seek_clamped(playhead);
+            assert!(t.set_loop_out_at_playhead(), "playhead {playhead}");
+            assert_eq!(t.loop_out_sec, Some(expected_out), "playhead {playhead}");
+            let (inn, out) = t.loop_range().expect("range stays valid");
+            assert!(out - inn >= MIN_LOOP_SEC - 1e-12, "minimum gap kept");
+        }
+
+        // Out point with no in stored: playhead as-is, even 0.0
+        // (the plain setter's partial-range semantics).
+        let mut t = TransportState::new(10.0, 30.0);
+        t.seek_clamped(0.0);
+        assert!(t.set_loop_out_at_playhead());
+        assert_eq!(t.loop_out_sec, Some(0.0));
+
+        // Sanitized playhead: direct field writes of NaN/negative
+        // read as 0.0 (no duration clamp, like the plain setters).
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_out(5.0));
+        t.playhead_sec = f64::NAN;
+        assert!(t.set_loop_in_at_playhead());
+        assert_eq!(t.loop_in_sec, Some(0.0));
+        t.playhead_sec = -3.0;
+        // Playhead sanitizes to 0.0; against in = 0.0 the out point
+        // clamps to in + MIN_LOOP_SEC.
+        assert!(t.set_loop_out_at_playhead());
+        assert_eq!(t.loop_out_sec, Some(0.0 + MIN_LOOP_SEC));
+
+        // Invalid other endpoint: no clamp bound, and the delegated
+        // plain setter's validation decides (NaN rejects unchanged).
+        let mut t = TransportState::new(10.0, 30.0);
+        t.loop_out_sec = Some(f64::NAN);
+        t.seek_clamped(3.0);
+        assert!(!t.set_loop_in_at_playhead(), "set_loop_in rejects against NaN out");
+        assert_eq!(t.loop_in_sec, None);
+        let mut t = TransportState::new(10.0, 30.0);
+        t.loop_in_sec = Some(f64::NAN);
+        t.seek_clamped(3.0);
+        assert!(!t.set_loop_out_at_playhead(), "set_loop_out rejects against NaN in");
+        assert_eq!(t.loop_out_sec, None);
+
+        // The setters never touch loop_enabled or the playhead.
+        let mut t = TransportState::new(10.0, 30.0);
+        assert!(t.set_loop_in(2.0));
+        assert!(t.set_loop_out(5.0));
+        t.seek_clamped(3.0);
+        assert!(t.set_loop_in_at_playhead());
+        assert!(t.set_loop_out_at_playhead());
+        assert!(!t.loop_enabled);
+        assert_eq!(t.playhead_sec, 3.0);
+        assert_eq!(t.loop_range(), Some((3.0, 3.0 + MIN_LOOP_SEC)));
+    }
+
+    #[test]
+    fn loop_nudge_key_table() {
+        use egui::Modifiers;
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mac_cmd = Modifiers {
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+
+        assert_eq!(LOOP_NUDGE_STEP_SEC, 0.1);
+        assert_eq!(LOOP_NUDGE_SHIFT_MULTIPLIER, 10.0);
+
+        // Alt+brackets expand: in earlier, out later; Shift = x10 (1s).
+        let in_step = loop_nudge_key(Key::OpenBracket, alt)
+            .unwrap_or_else(|| panic!("Alt+[ must nudge"));
+        assert!(matches!(in_step, LoopNudge::In(d) if (d + LOOP_NUDGE_STEP_SEC).abs() < 1e-12));
+        let out_step = loop_nudge_key(Key::CloseBracket, alt).unwrap();
+        assert!(matches!(out_step, LoopNudge::Out(d) if (d - LOOP_NUDGE_STEP_SEC).abs() < 1e-12));
+        let in_big = loop_nudge_key(Key::OpenBracket, alt_shift).unwrap();
+        assert!(matches!(in_big, LoopNudge::In(d) if (d + 1.0).abs() < 1e-9), "{in_big:?}");
+        let out_big = loop_nudge_key(Key::CloseBracket, alt_shift).unwrap();
+        assert!(matches!(out_big, LoopNudge::Out(d) if (d - 1.0).abs() < 1e-9), "{out_big:?}");
+        assert_eq!(
+            loop_nudge_key(Key::OpenBracket, alt),
+            Some(LoopNudge::In(-LOOP_NUDGE_STEP_SEC))
+        );
+        assert_eq!(
+            loop_nudge_key(Key::CloseBracket, alt_shift),
+            Some(LoopNudge::Out(
+                LOOP_NUDGE_STEP_SEC * LOOP_NUDGE_SHIFT_MULTIPLIER
+            ))
+        );
+
+        // Plain brackets belong to timeline selection cycling; Shift
+        // alone and every Ctrl/Cmd chord are not loop trim.
+        for modifiers in [
+            Modifiers::NONE,
+            shift,
+            ctrl,
+            command,
+            mac_cmd,
+            Modifiers {
+                alt: true,
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                alt: true,
+                command: true,
+                ..Modifiers::NONE
+            },
+            Modifiers {
+                alt: true,
+                shift: true,
+                mac_cmd: true,
+                ..Modifiers::NONE
+            },
+        ] {
+            for key in [Key::OpenBracket, Key::CloseBracket] {
+                assert_eq!(loop_nudge_key(key, modifiers), None, "{key:?} + {modifiers:?}");
+            }
+        }
+
+        // Alt with any other key (incl. the timeline's Alt+arrows clip
+        // nudge and T1319's letters) is not loop trim.
+        for key in [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::Space,
+            Key::Equals,
+            Key::Minus,
+            Key::A,
+        ] {
+            assert_eq!(loop_nudge_key(key, alt), None, "{key:?}");
+            assert_eq!(loop_nudge_key(key, alt_shift), None, "{key:?} + Shift");
+            assert_eq!(loop_nudge_key(key, Modifiers::NONE), None, "{key:?} plain");
+        }
     }
 
     // --- loop progress helpers (T976) -----------------------------------------
@@ -3611,6 +4213,184 @@ mod tests {
             key_event(Key::Equals, false, alt)
         ));
         assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
+    }
+
+    #[test]
+    fn handle_shortcuts_alt_brackets_nudge_loop_range() {
+        use egui::{Event, Modifiers, RawInput};
+
+        fn key_event(key: Key, repeat: bool, modifiers: Modifiers) -> Event {
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            }
+        }
+
+        fn press(
+            ctx: &Context,
+            transport: &mut TransportState,
+            view: &mut TimelineViewState,
+            event: Event,
+        ) -> bool {
+            // Fresh non-repeat taps get a preceding release (egui
+            // rewrites a re-press of a still-down synthetic key to a
+            // repeat; see the exact-modifiers test). Repeat presses
+            // go as-is.
+            let mut events = Vec::new();
+            if let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = &event
+            {
+                events.push(Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: *modifiers,
+                });
+            }
+            events.push(event);
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            handle_shortcuts(ctx, transport, view)
+        }
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        let ctx = Context::default();
+        let mut transport = TransportState::new(10.0, 30.0);
+        let mut view = TimelineViewState::new();
+        assert!(transport.set_loop_in(2.0));
+        assert!(transport.set_loop_out(5.0));
+        transport.seek_clamped(3.0);
+        // Loop trim works on the stored endpoints whether or not
+        // looping is enabled (like the plain setters); toggle it on
+        // only at the end to re-check Shift+L below.
+
+        // Plain brackets are the timeline widget's selection cycling:
+        // transport neither handles nor consumes them.
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::OpenBracket, false, Modifiers::NONE)
+        ));
+        assert_eq!(transport.loop_in_sec, Some(2.0));
+
+        // Alt+[ moves the in point 0.1s earlier; nothing else moves.
+        let rate_before = transport.rate;
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::OpenBracket, false, alt)
+        ));
+        approx(transport.loop_in_sec.unwrap(), 1.9, 1e-9);
+        assert_eq!(transport.loop_out_sec, Some(5.0));
+        assert_eq!(transport.playhead_sec, 3.0);
+        assert_eq!(transport.rate, rate_before, "Alt+[ must not shuttle");
+        assert!(!transport.playing);
+
+        // Alt+] moves the out point 0.1s later, and a held repeat
+        // nudges again (repeats allowed, like zoom).
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::CloseBracket, false, alt)
+        ));
+        approx(transport.loop_out_sec.unwrap(), 5.1, 1e-9);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::CloseBracket, true, alt)
+        ));
+        approx(transport.loop_out_sec.unwrap(), 5.2, 1e-9);
+
+        // Shift multiplies the step by 10 (1s).
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::OpenBracket, false, alt_shift)
+        ));
+        approx(transport.loop_in_sec.unwrap(), 0.9, 1e-9);
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::CloseBracket, false, alt_shift)
+        ));
+        approx(transport.loop_out_sec.unwrap(), 6.2, 1e-9);
+
+        // Ctrl+[ is not loop trim (Alt required, Ctrl disqualifies)
+        // and is left unconsumed.
+        let ctrl_alt = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::OpenBracket, false, ctrl_alt)
+        ));
+        approx(transport.loop_in_sec.unwrap(), 0.9, 1e-9);
+
+        // T1319 region preserved: Shift+L still toggles loop (and
+        // never shuttles), Alt+J still does nothing here.
+        assert!(press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::L, false, shift)
+        ));
+        assert!(transport.loop_enabled, "Shift+L toggles loop after Alt nudges");
+        assert!(!transport.playing);
+        assert_eq!(transport.rate, 1.0);
+        assert!(!press(
+            &ctx,
+            &mut transport,
+            &mut view,
+            key_event(Key::J, false, alt)
+        ));
+        assert!(!transport.playing, "Alt+J must not shuttle");
+
+        // The chord is consumed even with no endpoint to move.
+        let mut bare = TransportState::new(10.0, 30.0);
+        assert!(press(
+            &ctx,
+            &mut bare,
+            &mut view,
+            key_event(Key::OpenBracket, false, alt)
+        ));
+        assert_eq!(bare.loop_in_sec, None);
     }
 
     // --- focus-aware consumption (T962, A11Y-AUDIT §1.4) ---------------------

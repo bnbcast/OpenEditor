@@ -126,6 +126,30 @@
 //! to the integrator using [`TranscriptPanelState::runs`] /
 //! [`run_index_for_cue`].
 //!
+//! Playhead sync (T1732, AUDIT-TRANSCRIPT-38 §3.8.1): the pure helpers
+//! [`cue_index_at_playhead`] / [`word_index_at_playhead`] locate the cue /
+//! word whose half-open `[start, end)` span contains a playhead time
+//! (sanitized cue/word times; non-finite playheads match nothing; the
+//! first match in slice order wins when spans overlap). The app calls
+//! [`render_transcript_panel_with_playhead`] with the transport playhead
+//! ([`render_transcript_panel`] is the `None` delegate, signature kept
+//! for older callers): the active cue's header and the active word render
+//! strong (words are individual `selectable_label`s in a wrapped row, so
+//! the current word gets strong text rather than a chip background), and
+//! the list scrolls the active cue's header to center only when the
+//! active cue changes (`last_sync_cue` on the state; no scroll while the
+//! active cue is filtered out by search).
+//!
+//! Measured word timings follow-up (T1732): the sidecar can return them
+//! (`whisper_sidecar::SegmentWithWords` via
+//! `WhisperSidecarBackend::transcribe_with_words`, T1229), but this
+//! module has no `SegmentWithWords -> SubtitleWord` mapping and the
+//! app-side worker currently calls the trait `transcribe()` (backend
+//! `word_timings` defaults to `false`), so generated cues carry the
+//! synthetic evenly-spaced words from [`segments_to_cues`]
+//! (`has_word_timing: false`). Threading real words through the worker
+//! channel is the documented follow-up; nothing here fabricates them.
+//!
 //! Wire-up (integrator owns transport/file IO): hold a
 //! [`TranscriptPanelState`] seeded via [`TranscriptPanelState::from_model`]
 //! and call [`render_transcript_panel`] each frame; it returns
@@ -407,6 +431,167 @@ fn synthetic_words(text: &str, start_sec: f64, end_sec: f64) -> Vec<TranscriptWo
 }
 
 // ---------------------------------------------------------------------------
+// Word editing (MIGRATION 3.8.1 PARTIAL): pure word-level edit operations
+// over a word vec. These mutate only the handed-in
+// `Vec<TranscriptWordView>` (the view projection of
+// `model::SubtitleWord` — `text` / `start_sec` / `end_sec`; see
+// [`TranscriptWordView::from_model`]); writing edits back to the model,
+// refreshing the parent cue's `text`, and panel UI wiring are the
+// caller's job (follow-up). The existing click-seek and selected-word
+// highlighting ([`word_seek_target`], `TranscriptPanelState::click_word`,
+// and the render's `selected_word` check) read the same fields, so they
+// keep working over an edited vec unchanged. Every op returns `false`
+// and leaves `words` untouched on out-of-bounds / invalid input.
+// ---------------------------------------------------------------------------
+
+/// Replace the text of `words[index]` with `new_text` trimmed (MIGRATION
+/// 3.8.1 PARTIAL): only the text changes — timings and every other word
+/// are untouched, and interior whitespace is preserved. Returns `false`
+/// (leaving `words` untouched) when `index` is out of bounds or
+/// `new_text` is empty after trimming. Pure state update.
+pub fn edit_word_text(
+    words: &mut Vec<TranscriptWordView>,
+    index: usize,
+    new_text: &str,
+) -> bool {
+    let trimmed = new_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(word) = words.get_mut(index) else {
+        return false;
+    };
+    word.text = trimmed.to_string();
+    true
+}
+
+/// Retime `words[index]` to `[new_start, new_end]` inside its neighbour
+/// window (MIGRATION 3.8.1 PARTIAL): the start is clamped to at least the
+/// previous word's end (`prev.end_sec`, sanitized via [`sanitize_sec`];
+/// `0.0` for the first word) and the end to at most the next word's start
+/// (`next.start_sec`, sanitized; unbounded for the last word). Neighbour
+/// words themselves are never moved. Input handling:
+///
+/// - non-finite `new_start`/`new_end` (`NaN`/±infinity) are rejected
+///   outright (`false`, untouched) — no time is invented for them;
+/// - finite negative inputs sanitize to `0.0` via [`sanitize_sec`]
+///   before clamping (the module convention);
+/// - the clamped span must still satisfy `end > start`: a request that
+///   lands entirely outside the neighbour window, touches a window edge
+///   with zero duration, is inverted, or faces overlapping neighbours
+///   (`prev.end >= next.start`, an empty window) is degenerate after
+///   clamping and returns `false` with `words` untouched.
+///
+/// An out-of-bounds `index` also returns `false`, untouched. On success
+/// only `words[index]`'s timing changes. Pure state update.
+pub fn retime_word(
+    words: &mut Vec<TranscriptWordView>,
+    index: usize,
+    new_start: f64,
+    new_end: f64,
+) -> bool {
+    if !new_start.is_finite() || !new_end.is_finite() {
+        return false;
+    }
+    if words.get(index).is_none() {
+        return false;
+    }
+    let lo_sec = if index == 0 {
+        0.0
+    } else {
+        sanitize_sec(words[index - 1].end_sec)
+    };
+    let hi_sec = if index + 1 >= words.len() {
+        f64::INFINITY
+    } else {
+        sanitize_sec(words[index + 1].start_sec)
+    };
+    let start_sec = sanitize_sec(new_start).max(lo_sec);
+    let end_sec = sanitize_sec(new_end).min(hi_sec);
+    if !(end_sec > start_sec) {
+        return false;
+    }
+    words[index].start_sec = start_sec;
+    words[index].end_sec = end_sec;
+    true
+}
+
+/// Split `words[index]` at `char_offset` **chars** into two adjacent words
+/// (MIGRATION 3.8.1 PARTIAL): the first keeps `[start, mid]` and the text
+/// before the cut, the second (inserted right after it) takes
+/// `[mid, end]` and the remaining text, where
+/// `mid = start + (end - start) * (char_offset / char_len)` over the
+/// word's stored times (taken as-is, no sanitizing — a degenerate span
+/// yields two zero-duration halves at the same instant). `char_offset`
+/// counts Unicode scalar values (`chars`), not bytes or grapheme
+/// clusters, so a cut can never land inside a multi-byte char. The two
+/// text halves are exact slices (not trimmed). Returns `false`
+/// (leaving `words` untouched) when `index` is out of bounds or
+/// `char_offset` is `0`, the char length, or beyond it — a split must
+/// leave both halves non-empty. Pure state update.
+pub fn split_word_at(
+    words: &mut Vec<TranscriptWordView>,
+    index: usize,
+    char_offset: usize,
+) -> bool {
+    let Some((start_sec, end_sec, text)) = words.get(index).map(|word| {
+        (word.start_sec, word.end_sec, word.text.clone())
+    }) else {
+        return false;
+    };
+    let char_len = text.chars().count();
+    if char_offset == 0 || char_offset >= char_len {
+        return false;
+    }
+    let Some((byte_offset, _)) = text.char_indices().nth(char_offset) else {
+        return false;
+    };
+    let mid_sec = start_sec + (end_sec - start_sec) * (char_offset as f64 / char_len as f64);
+    let second = TranscriptWordView {
+        text: text[byte_offset..].to_string(),
+        start_sec: mid_sec,
+        end_sec,
+    };
+    words[index].text = text[..byte_offset].to_string();
+    words[index].end_sec = mid_sec;
+    words.insert(index + 1, second);
+    true
+}
+
+/// Merge `words[index]` with the following word (MIGRATION 3.8.1
+/// PARTIAL): the texts are joined with a single space after trimming
+/// each side (a side that is blank after trimming contributes nothing,
+/// so merging `"hello"` with `"  "` yields `"hello"` and two blank words
+/// yield `""`), the merged span is the union of the two spans
+/// (`min` start, `max` end), and the next word is removed. Returns
+/// `false` (leaving `words` untouched) when `index` is out of bounds or
+/// there is no next word. Pure state update.
+pub fn merge_word_with_next(words: &mut Vec<TranscriptWordView>, index: usize) -> bool {
+    let Some(next_index) = index.checked_add(1) else {
+        return false;
+    };
+    if words.get(next_index).is_none() {
+        return false;
+    }
+    let first_text = words[index].text.trim().to_string();
+    let second_text = words[next_index].text.trim().to_string();
+    let mut joined = first_text;
+    if !second_text.is_empty() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&second_text);
+    }
+    let start_sec = words[index].start_sec.min(words[next_index].start_sec);
+    let end_sec = words[index].end_sec.max(words[next_index].end_sec);
+    words[index].text = joined;
+    words[index].start_sec = start_sec;
+    words[index].end_sec = end_sec;
+    words.remove(next_index);
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Cue view
 // ---------------------------------------------------------------------------
 
@@ -572,6 +757,51 @@ pub fn sort_cues(cues: &mut [TranscriptCueView]) {
             .partial_cmp(&b.start_sec)
             .unwrap_or(Ordering::Equal)
     });
+}
+
+// ---------------------------------------------------------------------------
+// Playhead sync (T1732): pure active cue/word lookup
+// ---------------------------------------------------------------------------
+
+/// Index of the word whose span contains `playhead_sec`, or `None`.
+///
+/// A word contains the playhead when
+/// `sanitize_sec(word.start_sec) <= playhead_sec < sanitize_sec(word.end_sec)`
+/// (half-open: a playhead exactly on a boundary belongs to the *next*
+/// word). The playhead itself is **not** sanitized — a negative playhead
+/// therefore matches nothing, and a non-finite playhead (`NaN`/±∞)
+/// always yields `None`. Degenerate words (`end <= start` after
+/// sanitizing, e.g. the zero-duration synthetic words of a degenerate
+/// cue) never contain a playhead. When words overlap, the first match
+/// in slice order wins (linear scan; the panel lists are small and the
+/// scan stays correct for unsorted slices too). Pure.
+pub fn word_index_at_playhead(words: &[TranscriptWordView], playhead_sec: f64) -> Option<usize> {
+    if !playhead_sec.is_finite() {
+        return None;
+    }
+    words.iter().position(|word| {
+        let start_sec = sanitize_sec(word.start_sec);
+        let end_sec = sanitize_sec(word.end_sec);
+        start_sec <= playhead_sec && playhead_sec < end_sec
+    })
+}
+
+/// Index of the cue whose span contains `playhead_sec`, or `None` when
+/// the playhead is before the first cue, in a gap between cues, at/after
+/// the last cue's end, or non-finite. Same half-open/sanitizing rules
+/// as [`word_index_at_playhead`] (cue times sanitized, playhead not);
+/// overlapping cues resolve to the first match in slice order —
+/// segments are kept overlapping as reported (see [`segments_to_cues`]),
+/// and the panel highlights the earliest such cue. Pure.
+pub fn cue_index_at_playhead(cues: &[TranscriptCueView], playhead_sec: f64) -> Option<usize> {
+    if !playhead_sec.is_finite() {
+        return None;
+    }
+    cues.iter().position(|cue| {
+        let start_sec = sanitize_sec(cue.start_sec);
+        let end_sec = sanitize_sec(cue.end_sec);
+        start_sec <= playhead_sec && playhead_sec < end_sec
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2460,7 +2690,9 @@ pub fn segments_to_cues(segments: &[TranscriptSegment]) -> Vec<TranscriptCueView
 /// Selection safety: appending + sorting shifts cue indices, so when
 /// at least one cue is added the word selection is cleared (a stale
 /// `(cue_index, word_index)` could otherwise point at a different
-/// word), the search-match cursor/cache are invalidated for the same
+/// word), the playhead-sync cue (`last_sync_cue`, T1732) is cleared for
+/// the same reason (the next playhead render recomputes it and scrolls
+/// once), the search-match cursor/cache are invalidated for the same
 /// reason, and any previous transcribe error is cleared while a
 /// `transcribe_message` records the added count. When nothing is
 /// added, state — including the selection and any status message — is
@@ -2489,6 +2721,7 @@ pub fn apply_transcription(
     state.cues.extend(mapped);
     sort_cues(&mut state.cues);
     state.selected_word = None;
+    state.last_sync_cue = None;
     state.invalidate_search_matches();
     state.transcribe_error = None;
     state.transcribe_message = Some(format!("Added {added} transcribed cue(s)."));
@@ -2903,6 +3136,17 @@ pub struct TranscriptPanelState {
     /// [`Self::is_transcribing`] over assigning it directly, so the
     /// latch semantics live in one place.
     pub transcribe_pending: bool,
+    /// Index into `cues` of the cue active at the last playhead render
+    /// (T1732 playhead sync; see [`cue_index_at_playhead`]), or `None`
+    /// when the last render had no playhead or no cue contained it.
+    /// `false`-equivalent default (`None`) in every constructor
+    /// (`new` / `from_model` / `Default`); ephemeral like the search
+    /// state, not persisted. Updated by
+    /// [`render_transcript_panel_with_playhead`] each frame so the list
+    /// auto-scrolls only when the active cue *changes*; cleared by
+    /// [`apply_transcription`] when cues are appended/re-sorted (index
+    /// safety, mirroring `selected_word`).
+    pub last_sync_cue: Option<usize>,
 }
 
 impl TranscriptPanelState {
@@ -2925,6 +3169,7 @@ impl TranscriptPanelState {
             transcribe_message: None,
             transcribe_error: None,
             transcribe_pending: false,
+            last_sync_cue: None,
         }
     }
 
@@ -2945,6 +3190,7 @@ impl TranscriptPanelState {
             transcribe_message: None,
             transcribe_error: None,
             transcribe_pending: false,
+            last_sync_cue: None,
         }
     }
 
@@ -3359,6 +3605,15 @@ impl TranscriptPanelState {
 // Panel rendering
 // ---------------------------------------------------------------------------
 
+/// Render the transcript panel without playhead sync (T1732): delegates
+/// to [`render_transcript_panel_with_playhead`] with `playhead_sec: None`,
+/// so no cue/word is playhead-highlighted and `last_sync_cue` is cleared.
+/// Signature retained for existing callers; the app passes its transport
+/// playhead via the `_with_playhead` form.
+pub fn render_transcript_panel(ui: &mut Ui, state: &mut TranscriptPanelState) -> Option<f64> {
+    render_transcript_panel_with_playhead(ui, state, None)
+}
+
 /// Render the transcript panel: a search field with a matching-cue count,
 /// then a scrollable list of cues (timecode range + speaker header, words
 /// below as clickable labels). The search field accepts a `speaker:`
@@ -3385,9 +3640,23 @@ impl TranscriptPanelState {
 /// disabled as "Transcribing…". Status/error text written into state
 /// by the app's poll is shown below the button; the render itself
 /// never runs a backend or fabricates cues.
-pub fn render_transcript_panel(
+///
+/// Playhead sync (T1732): when `playhead_sec` is `Some(t)`, the cue
+/// containing `t` ([`cue_index_at_playhead`]) renders its header strong
+/// and, within it, the active word ([`word_index_at_playhead`]) renders
+/// strong — words are individual `selectable_label`s in a wrapped row,
+/// not chips, so there is no chip background to tint; strong text is
+/// what the render structure supports. When the active cue changes
+/// (tracked in [`TranscriptPanelState::last_sync_cue`]) and that cue is
+/// currently visible, its header is scrolled to the center of the list
+/// (`scroll_to_me`, the same egui 0.29 call the match-jump uses below).
+/// `None`, a playhead in a gap between cues, or a non-finite playhead
+/// highlights nothing extra and clears `last_sync_cue`. Search/click
+/// highlighting is unchanged and composes with sync highlighting.
+pub fn render_transcript_panel_with_playhead(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
+    playhead_sec: Option<f64>,
 ) -> Option<f64> {
     let mut pending_click: Option<(usize, usize)> = None;
     let mut pending_header_click: Option<usize> = None;
@@ -3556,6 +3825,27 @@ pub fn render_transcript_panel(
         .match_cursor
         .and_then(|index| phrase_matches.get(index).cloned());
 
+    // Playhead sync (T1732): resolve the active cue/word once for this
+    // frame (absolute indices into `state.cues`), then record it in
+    // `last_sync_cue` so the scroll below fires only on a change of cue.
+    // A newly active cue filtered out by the current search updates the
+    // tracked index without scrolling (the row is not rendered, and
+    // clearing the search mid-cue should not yank the list).
+    let sync_cue_index = match playhead_sec {
+        Some(t) => cue_index_at_playhead(&state.cues, t),
+        None => None,
+    };
+    let sync_word_index = match (sync_cue_index, playhead_sec) {
+        (Some(cue_index), Some(t)) => state
+            .cues
+            .get(cue_index)
+            .and_then(|cue| word_index_at_playhead(&cue.words, t)),
+        _ => None,
+    };
+    let scroll_to_sync_cue = sync_cue_index
+        .is_some_and(|index| state.last_sync_cue != Some(index) && visible.contains(&index));
+    state.last_sync_cue = sync_cue_index;
+
     egui::ScrollArea::vertical()
         .max_height(220.0)
         .show(ui, |ui| {
@@ -3578,15 +3868,24 @@ pub fn render_transcript_panel(
                     None => cue.timecode_range(),
                 };
                 // Highlight the header on a text/speaker-name match, or
-                // whenever a speaker filter selected this cue.
+                // whenever a speaker filter selected this cue. Playhead
+                // sync (T1732) additionally strong-renders the active
+                // cue's header (composed with the search highlight).
+                let is_sync_cue = sync_cue_index == Some(*cue_index);
                 let header_highlighted = cue_is_highlighted(cue, &query)
                     || (speaker_filter.is_some()
-                        && cue_speaker_matches(cue, speaker_filter.as_deref()));
+                        && cue_speaker_matches(cue, speaker_filter.as_deref()))
+                    || is_sync_cue;
                 let header_response = if header_highlighted {
                     ui.selectable_label(false, egui::RichText::new(header).strong())
                 } else {
                     ui.selectable_label(false, header)
                 };
+                // Auto-scroll only on the frame the active cue changes
+                // to this one (see `scroll_to_sync_cue` above).
+                if scroll_to_sync_cue && is_sync_cue {
+                    header_response.scroll_to_me(Some(egui::Align::Center));
+                }
                 if header_response.clicked()
                     && pending_click.is_none()
                     && pending_header_click.is_none()
@@ -3608,8 +3907,21 @@ pub fn render_transcript_panel(
                         let highlighted = word.matches(&query)
                             || state.selected_word == Some((*cue_index, word_index))
                             || in_phrase_match;
-                        let word_response =
-                            ui.selectable_label(highlighted, word.text.as_str());
+                        // Playhead sync (T1732): the active word renders
+                        // strong. Words are plain `selectable_label`s
+                        // (no chip background in this structure), so
+                        // strong text is the granular highlight available;
+                        // it composes with the selected-label background
+                        // above when both apply.
+                        let is_sync_word = is_sync_cue && sync_word_index == Some(word_index);
+                        let word_response = if is_sync_word {
+                            ui.selectable_label(
+                                highlighted,
+                                egui::RichText::new(word.text.as_str()).strong(),
+                            )
+                        } else {
+                            ui.selectable_label(highlighted, word.text.as_str())
+                        };
                         // On a jump this frame, scroll the current
                         // match's first word to the center of the list.
                         if scroll_to_current_match {
@@ -3860,6 +4172,256 @@ mod tests {
         assert_eq!(word_seek_target(&view_word("x", -3.0, 1.0)), 0.0);
         assert_eq!(word_seek_target(&view_word("x", f64::NAN, 1.0)), 0.0);
         assert_eq!(word_seek_target(&view_word("x", f64::INFINITY, 1.0)), 0.0);
+    }
+
+    // -- word editing (MIGRATION 3.8.1 PARTIAL) -------------------------------
+
+    #[test]
+    fn edit_word_text_trims_replaces_text_only_and_guards() {
+        let mut words = vec![
+            view_word("hello", 0.0, 1.0),
+            view_word("world", 1.0, 2.0),
+        ];
+        assert!(edit_word_text(&mut words, 0, "  café☕  "));
+        assert_eq!(
+            words,
+            vec![
+                view_word("café☕", 0.0, 1.0),
+                view_word("world", 1.0, 2.0),
+            ]
+        );
+        // Only the ends are trimmed; interior whitespace is preserved.
+        assert!(edit_word_text(&mut words, 1, "  big   world "));
+        assert_eq!(words[1].text, "big   world");
+        assert_eq!((words[1].start_sec, words[1].end_sec), (1.0, 2.0));
+
+        // Blank replacements and out-of-bounds indices: false, untouched.
+        let before = words.clone();
+        for (index, text) in [(0usize, ""), (0, "   "), (1, "\t\n"), (2, "x"), (99, "x")] {
+            assert!(
+                !edit_word_text(&mut words, index, text),
+                "index={index} text={text:?}"
+            );
+            assert_eq!(words, before);
+        }
+        let mut empty: Vec<TranscriptWordView> = Vec::new();
+        assert!(!edit_word_text(&mut empty, 0, "x"));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn retime_word_clamps_to_neighbours_and_guards() {
+        let fixture = || {
+            vec![
+                view_word("a", 0.0, 1.0),
+                view_word("b", 1.0, 2.0),
+                view_word("c", 2.0, 3.0),
+            ]
+        };
+        // (new_start, new_end, expected_start, expected_end, expected_ok);
+        // the middle word's neighbour window is [1.0, 2.0].
+        let cases = [
+            (1.25, 1.75, 1.25, 1.75, true),
+            (0.0, 99.0, 1.0, 2.0, true),
+            (0.5, 1.5, 1.0, 1.5, true),
+            (1.5, 2.5, 1.5, 2.0, true),
+            (-1.0, 1.5, 1.0, 1.5, true),
+            (2.5, 2.75, 1.0, 2.0, false),
+            (1.0, 1.0, 1.0, 2.0, false),
+            (2.0, 2.0, 1.0, 2.0, false),
+            (1.75, 1.25, 1.0, 2.0, false),
+            (f64::NAN, 1.5, 1.0, 2.0, false),
+            (1.5, f64::INFINITY, 1.0, 2.0, false),
+            (1.5, f64::NAN, 1.0, 2.0, false),
+            (f64::NEG_INFINITY, 1.5, 1.0, 2.0, false),
+        ];
+        for (new_start, new_end, expected_start, expected_end, expected_ok) in cases {
+            let mut words = fixture();
+            let before = words.clone();
+            assert_eq!(
+                retime_word(&mut words, 1, new_start, new_end),
+                expected_ok,
+                "retime ({new_start}, {new_end})"
+            );
+            if expected_ok {
+                assert_eq!(words[1], view_word("b", expected_start, expected_end));
+                assert_eq!(words[0], before[0]);
+                assert_eq!(words[2], before[2]);
+            } else {
+                assert_eq!(words, before, "retime ({new_start}, {new_end})");
+            }
+        }
+
+        // Edge words have only one neighbour bound (the other side is the
+        // 0.0 floor / unbounded).
+        let mut words = fixture();
+        assert!(retime_word(&mut words, 0, 0.0, 99.0));
+        assert_eq!(words[0], view_word("a", 0.0, 1.0));
+        let mut words = fixture();
+        assert!(retime_word(&mut words, 2, 0.0, 99.0));
+        assert_eq!(words[2], view_word("c", 2.0, 99.0));
+
+        let mut single = vec![view_word("only", 5.0, 6.0)];
+        assert!(retime_word(&mut single, 0, -2.0, 0.5));
+        assert_eq!(single, vec![view_word("only", 0.0, 0.5)]);
+
+        // Overlapping neighbours (prev.end > next.start): the window is
+        // empty, so every retime is degenerate after clamping.
+        let mut overlapping = vec![
+            view_word("a", 0.0, 3.0),
+            view_word("b", 1.0, 2.0),
+            view_word("c", 2.0, 4.0),
+        ];
+        let before = overlapping.clone();
+        assert!(!retime_word(&mut overlapping, 1, 1.25, 1.75));
+        assert_eq!(overlapping, before);
+
+        // Out of bounds: false, untouched.
+        let mut words = fixture();
+        let before = words.clone();
+        for index in [3usize, 99] {
+            assert!(!retime_word(&mut words, index, 0.0, 1.0));
+            assert_eq!(words, before);
+        }
+        let mut empty: Vec<TranscriptWordView> = Vec::new();
+        assert!(!retime_word(&mut empty, 0, 0.0, 1.0));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn split_word_at_splits_on_char_boundaries_proportionally() {
+        // (offset, first_text, second_text, mid) over "abcd" in [0.0, 2.0].
+        let cases = [
+            (1usize, "a", "bcd", 0.5_f64),
+            (2, "ab", "cd", 1.0),
+            (3, "abc", "d", 1.5),
+        ];
+        for (offset, first, second, mid) in cases {
+            let mut words = vec![
+                view_word("abcd", 0.0, 2.0),
+                view_word("post", 2.0, 3.0),
+            ];
+            assert!(split_word_at(&mut words, 0, offset), "offset={offset}");
+            assert_eq!(
+                words,
+                vec![
+                    view_word(first, 0.0, mid),
+                    view_word(second, mid, 2.0),
+                    view_word("post", 2.0, 3.0),
+                ]
+            );
+        }
+
+        // Char (not byte) boundaries: "café" is 4 chars / 5 bytes and
+        // "éééé" is 4 chars / 8 bytes, so byte-based splitting would
+        // panic or mangle the text.
+        let mut words = vec![view_word("café", 0.0, 2.0)];
+        assert!(split_word_at(&mut words, 0, 3));
+        assert_eq!(
+            words,
+            vec![view_word("caf", 0.0, 1.5), view_word("é", 1.5, 2.0)]
+        );
+
+        let mut words = vec![view_word("éééé", 2.0, 4.0)];
+        assert!(split_word_at(&mut words, 0, 2));
+        assert_eq!(
+            words,
+            vec![view_word("éé", 2.0, 3.0), view_word("éé", 3.0, 4.0)]
+        );
+
+        let mut words = vec![view_word("a☕b☕", 0.0, 1.0)];
+        assert!(split_word_at(&mut words, 0, 2));
+        assert_eq!(
+            words,
+            vec![
+                view_word("a☕", 0.0, 0.5),
+                view_word("b☕", 0.5, 1.0),
+            ]
+        );
+
+        // offset 0 / len / past len, single-char words, and OOB indices:
+        // false, untouched.
+        let mut words = vec![view_word("abcd", 0.0, 2.0), view_word("x", 2.0, 3.0)];
+        let before = words.clone();
+        for (index, offset) in [
+            (0usize, 0usize),
+            (0, 4),
+            (0, 5),
+            (0, 99),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (99, 1),
+        ] {
+            assert!(
+                !split_word_at(&mut words, index, offset),
+                "index={index} offset={offset}"
+            );
+            assert_eq!(words, before);
+        }
+        let mut empty: Vec<TranscriptWordView> = Vec::new();
+        assert!(!split_word_at(&mut empty, 0, 1));
+        assert!(empty.is_empty());
+        let mut blank = vec![view_word("", 0.0, 1.0)];
+        assert!(!split_word_at(&mut blank, 0, 0));
+        assert!(!split_word_at(&mut blank, 0, 1));
+        assert_eq!(blank, vec![view_word("", 0.0, 1.0)]);
+    }
+
+    #[test]
+    fn merge_word_with_next_joins_trimmed_union_and_guards() {
+        let mut words = vec![
+            view_word("hello", 0.0, 1.0),
+            view_word("world", 1.0, 2.0),
+            view_word("again", 2.0, 3.0),
+        ];
+        assert!(merge_word_with_next(&mut words, 0));
+        assert_eq!(
+            words,
+            vec![
+                view_word("hello world", 0.0, 2.0),
+                view_word("again", 2.0, 3.0),
+            ]
+        );
+        // Merging the joined word with its new next word chains the union.
+        assert!(merge_word_with_next(&mut words, 0));
+        assert_eq!(words, vec![view_word("hello world again", 0.0, 3.0)]);
+
+        // Trimmed single-space join table.
+        for (first, second, joined) in [
+            ("  hello  ", "  world  ", "hello world"),
+            ("hello", "   ", "hello"),
+            ("   ", "world", "world"),
+            ("  ", " ", ""),
+            ("big   cat", "sat", "big   cat sat"),
+        ] {
+            let mut words = vec![view_word(first, 0.0, 1.0), view_word(second, 1.0, 2.0)];
+            assert!(
+                merge_word_with_next(&mut words, 0),
+                "{first:?} + {second:?}"
+            );
+            assert_eq!(words, vec![view_word(joined, 0.0, 2.0)]);
+        }
+
+        // Span union is min-start / max-end even when out of order.
+        let mut words = vec![view_word("a", 2.0, 3.0), view_word("b", 0.0, 1.0)];
+        assert!(merge_word_with_next(&mut words, 0));
+        assert_eq!(words, vec![view_word("a b", 0.0, 3.0)]);
+
+        // Last word, out-of-bounds, single word, empty vec: false, untouched.
+        let mut words = vec![view_word("hello", 0.0, 1.0), view_word("world", 1.0, 2.0)];
+        let before = words.clone();
+        for index in [1usize, 2, 99] {
+            assert!(!merge_word_with_next(&mut words, index));
+            assert_eq!(words, before);
+        }
+        let mut single = vec![view_word("only", 0.0, 1.0)];
+        assert!(!merge_word_with_next(&mut single, 0));
+        assert_eq!(single, vec![view_word("only", 0.0, 1.0)]);
+        let mut empty: Vec<TranscriptWordView> = Vec::new();
+        assert!(!merge_word_with_next(&mut empty, 0));
+        assert!(empty.is_empty());
     }
 
     // -- search filter / highlight counts -------------------------------------
@@ -5347,9 +5909,99 @@ mod tests {
     }
 
     #[test]
+    fn word_and_cue_index_at_playhead_table() {
+        // T1732 playhead-sync helpers: half-open [start, end) spans on
+        // sanitized times; boundaries belong to the next span; gaps,
+        // before-first/after-last, degenerate spans, and non-finite
+        // playheads match nothing; overlaps resolve to the first slice
+        // entry. Table rows: (playhead, expected cue, expected word
+        // within that cue).
+        let cues = vec![
+            TranscriptCueView::new(
+                "g1",
+                1.0,
+                3.0,
+                "one two",
+                None,
+                vec![view_word("one", 1.0, 2.0), view_word("two", 2.0, 3.0)],
+            ),
+            TranscriptCueView::new(
+                "g2",
+                5.0,
+                7.0,
+                "three",
+                None,
+                vec![view_word("three", 5.0, 7.0)],
+            ),
+            // Degenerate cue (end == start): never contains a playhead.
+            TranscriptCueView::new("g3", 9.0, 9.0, "flat", None, Vec::new()),
+        ];
+        let cases: [(f64, Option<usize>, Option<usize>); 12] = [
+            (-1.0, None, None),        // before first (playhead not sanitized)
+            (0.999, None, None),       // still before first cue
+            (1.0, Some(0), Some(0)),   // cue/word start is inclusive
+            (1.5, Some(0), Some(0)),   // first word interior
+            (2.0, Some(0), Some(1)),   // word boundary -> next word
+            (2.999, Some(0), Some(1)), // last word interior
+            (3.0, None, None),         // cue end is exclusive (gap)
+            (4.0, None, None),         // gap between cues
+            (5.0, Some(1), Some(0)),   // second cue start
+            (7.0, None, None),         // after last real cue's end
+            (9.0, None, None),         // degenerate cue never matches
+            (f64::NAN, None, None),    // non-finite playhead
+        ];
+        for (playhead, expected_cue, expected_word) in cases {
+            assert_eq!(
+                cue_index_at_playhead(&cues, playhead),
+                expected_cue,
+                "cue at playhead {playhead}"
+            );
+            let word = match expected_cue {
+                Some(cue_index) => {
+                    word_index_at_playhead(&cues[cue_index].words, playhead)
+                }
+                None => {
+                    // No active cue: no word of any cue is active either
+                    // (checked against the first cue / empty slice here).
+                    word_index_at_playhead(&cues[0].words, playhead)
+                }
+            };
+            assert_eq!(
+                word, expected_word,
+                "word at playhead {playhead}"
+            );
+        }
+        assert_eq!(word_index_at_playhead(&[], 1.0), None);
+        assert_eq!(cue_index_at_playhead(&[], 1.0), None);
+        assert_eq!(word_index_at_playhead(&cues[0].words, f64::INFINITY), None);
+        assert_eq!(cue_index_at_playhead(&cues, f64::NEG_INFINITY), None);
+        // Overlaps: first entry in slice order wins (segments are kept
+        // overlapping as reported; see segments_to_cues).
+        let overlapping = vec![
+            TranscriptCueView::new("o1", 0.0, 3.0, "wide", None, Vec::new()),
+            TranscriptCueView::new("o2", 1.0, 2.0, "narrow", None, Vec::new()),
+        ];
+        assert_eq!(cue_index_at_playhead(&overlapping, 1.5), Some(0));
+        assert_eq!(cue_index_at_playhead(&overlapping, 2.5), Some(0));
+        // Negative word/cue starts sanitize to 0.0, so t=0.0 is inside.
+        let negative = vec![TranscriptCueView::new(
+            "n1",
+            -5.0,
+            1.0,
+            "neg",
+            None,
+            vec![view_word("neg", -5.0, 1.0)],
+        )];
+        assert_eq!(cue_index_at_playhead(&negative, 0.0), Some(0));
+        assert_eq!(word_index_at_playhead(&negative[0].words, 0.0), Some(0));
+        assert_eq!(cue_index_at_playhead(&negative, -1.0), None);
+    }
+
+    #[test]
     fn apply_transcription_appends_sorts_and_resets_selection_safely() {
         let mut state = TranscriptPanelState::new(search_fixture());
         assert_eq!(state.click_word(0, 0), Some(0.0));
+        state.last_sync_cue = Some(2); // T1732: cleared on append+resort
         let added = apply_transcription(
             &mut state,
             &[
@@ -5364,6 +6016,7 @@ mod tests {
         assert_eq!(state.cues[1].text, "inserted");
         // Indices shifted under the sort, so selection must reset.
         assert_eq!(state.selected_word, None);
+        assert_eq!(state.last_sync_cue, None);
         assert_eq!(state.transcribe_error, None);
         assert_eq!(
             state.transcribe_message,
@@ -5736,6 +6389,53 @@ mod tests {
         assert!(state.begin_transcription());
         state.finish_transcription();
         assert!(!state.is_transcribing());
+    }
+
+    #[test]
+    fn render_transcript_panel_with_playhead_headless_tracks_sync_cue() {
+        // T1732 render smoke (logical): the headless harness cannot
+        // assert pixels/scroll offsets, so it pins the state contract
+        // the highlight/scroll logic keys off: `last_sync_cue` follows
+        // the cue containing the playhead (fixture cues are
+        // [0,2) [2,4) [4,6)), stays put on a repeat frame at the same
+        // playhead, clears in a gap/after the end, and is cleared by
+        // the `None`-delegate `render_transcript_panel`. No click is
+        // simulated, so every pass returns no seek and mutates no cues.
+        let ctx = egui::Context::default();
+        let mut state = TranscriptPanelState::new(search_fixture());
+        let cues_before = state.cues.clone();
+        assert_eq!(state.last_sync_cue, None);
+        let mut seek = Some(0.0);
+        let expectations: [(Option<f64>, Option<usize>); 4] = [
+            (Some(2.5), Some(1)),
+            (Some(2.5), Some(1)),
+            (Some(100.0), None),
+            (Some(0.5), Some(0)),
+        ];
+        for (playhead, expected_sync) in expectations {
+            seek = Some(0.0);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    seek = render_transcript_panel_with_playhead(ui, &mut state, playhead);
+                });
+            });
+            assert_eq!(seek, None, "no click in a headless pass");
+            assert_eq!(
+                state.last_sync_cue, expected_sync,
+                "sync cue at playhead {playhead:?}"
+            );
+            assert_eq!(state.cues, cues_before, "playhead render is read-only");
+        }
+        // The pre-T1732 delegate passes `None`: sync clears.
+        seek = Some(0.0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seek = render_transcript_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(seek, None, "no click in a headless pass");
+        assert_eq!(state.last_sync_cue, None);
+        assert_eq!(state.cues, cues_before);
     }
 
     #[test]

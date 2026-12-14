@@ -2050,6 +2050,107 @@ pub fn set_plain_text_preserving_first_run_style(clip: &mut TextClip, text: &str
     clip.style.text = text.to_string();
 }
 
+// ---------------------------------------------------------------------------
+// Rich-text run lookups (pure, T1762)
+// ---------------------------------------------------------------------------
+//
+// Additive over the T1670 run ops above: read-only index/range/style
+// lookups by *char* offset. Char counting is `chars().count()` (Unicode
+// scalar values) over [`plain_text`] — the same char semantics as
+// [`split_run_at`] / [`set_run_style`], never byte offsets and never
+// grapheme clusters. Ranges are half-open `[start, end)` char offsets
+// into the plain text.
+//
+// Implicit-run convention: a clip with empty `runs` has one virtual
+// implicit run at index `0` covering all of `style.text` (which is its
+// [`plain_text`]). The helpers below report that run without
+// materializing `runs` on the clip. This includes the empty-text case:
+// run 0 still exists virtually with range `(0, 0)`, even though no char
+// index maps to it (there are no chars). (This differs from the private
+// `effective_runs` materialization helper above, which yields no run
+// for empty text; the lookups here deliberately follow the
+// "`implicit = 1`, run 0 = `(0, char_count)`" rule.) Explicit empty
+// runs (possible via struct literals / JSON, though the T1670 ops
+// normalize them away) contain no chars: they never own a char index,
+// but `char_range_of_run` still reports their empty `[n, n)` range.
+
+/// Number of runs in `clip`: `clip.runs.len()` when runs are explicit,
+/// or `1` for the implicit single run when `runs` is empty (including
+/// an empty-text implicit clip; see the section docs). Pure.
+pub fn run_count(clip: &TextClip) -> usize {
+    if clip.runs.is_empty() {
+        1
+    } else {
+        clip.runs.len()
+    }
+}
+
+/// Index of the run containing the char at `char_index` (a Unicode
+/// scalar offset into [`plain_text`]). Valid char indices are
+/// `0..char_count`, where `char_count` is
+/// `plain_text(clip).chars().count()`; `char_index == char_count` (the
+/// end, one past the last char) and anything beyond it return `None`,
+/// as does every index on an empty-text clip. For an implicit-run clip
+/// (`runs` empty) every valid index returns `Some(0)`: the one implicit
+/// run covers all chars. Explicit empty runs contain no chars and are
+/// never returned. Pure; materializes nothing.
+pub fn run_index_at_char(clip: &TextClip, char_index: usize) -> Option<usize> {
+    if char_index >= plain_text(clip).chars().count() {
+        return None;
+    }
+    if clip.runs.is_empty() {
+        return Some(0);
+    }
+    let mut start = 0_usize;
+    for (index, run) in clip.runs.iter().enumerate() {
+        let end = start + run.text.chars().count();
+        if char_index < end {
+            return Some(index);
+        }
+        start = end;
+    }
+    None
+}
+
+/// Clone of the style of the run containing the char at `char_index`
+/// (see [`run_index_at_char`] for the valid index range). For an
+/// implicit-run clip this is `TextRunStyle::default()` (the
+/// all-inherit style — `TextRunStyle` derives `Default`, verified in
+/// the T1670 section above). Returns `None` exactly where
+/// [`run_index_at_char`] does: at/past the end of the plain text, or on
+/// an empty-text clip. Explicit empty runs own no chars, so their
+/// styles are unreachable here. Pure; materializes nothing.
+pub fn run_style_at_char(clip: &TextClip, char_index: usize) -> Option<TextRunStyle> {
+    let run_index = run_index_at_char(clip, char_index)?;
+    if clip.runs.is_empty() {
+        Some(TextRunStyle::default())
+    } else {
+        clip.runs.get(run_index).map(|run| run.style.clone())
+    }
+}
+
+/// Half-open char range `[start, end)` of run `run_index` in
+/// [`plain_text`] (char offsets, `chars().count()` per run, matching
+/// [`split_run_at`]). The implicit run 0 of an empty-`runs` clip spans
+/// the whole plain text, `(0, char_count)` — `(0, 0)` for empty text.
+/// An explicit empty run spans `[n, n)` at its concatenation point.
+/// Returns `None` when `run_index >= run_count(clip)`. Pure;
+/// materializes nothing.
+pub fn char_range_of_run(clip: &TextClip, run_index: usize) -> Option<(usize, usize)> {
+    if clip.runs.is_empty() {
+        return (run_index == 0).then_some((0, plain_text(clip).chars().count()));
+    }
+    let mut start = 0_usize;
+    for (index, run) in clip.runs.iter().enumerate() {
+        let end = start + run.text.chars().count();
+        if index == run_index {
+            return Some((start, end));
+        }
+        start = end;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4055,7 +4156,7 @@ mod tests {
 
     #[test]
     fn runs_serde_uses_web_camel_case_and_clip_roundtrips() {
-        let mut c = runs_clip(
+        let c = runs_clip(
             "Hello",
             vec![
                 styled_run(
@@ -4081,8 +4182,165 @@ mod tests {
         let plain = clip("p", 0.0, 5.0);
         let plain_json = serde_json::to_string(&plain).expect("serialize plain clip");
         assert!(!plain_json.contains("\"runs\""), "{plain_json}");
-        c.runs.clear();
         let back: TextClip = serde_json::from_str(&plain_json).expect("deserialize plain clip");
         assert_eq!(back, plain);
+    }
+
+    // -- rich-text run lookups (T1762) ---------------------------------------
+
+    #[test]
+    fn run_lookups_multi_run_boundaries_and_styles() {
+        // Char layout of "Hello World" (11 chars): red run [0, 5),
+        // default run [5, 11).
+        let c = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", red_run_style()),
+                styled_run(" World", TextRunStyle::default()),
+            ],
+        );
+        assert_eq!(run_count(&c), 2);
+
+        for (char_index, expected) in [
+            (0_usize, Some(0_usize)),
+            (4, Some(0)),  // last char of run 0
+            (5, Some(1)),  // first char of run 1 (boundary belongs to run 1)
+            (10, Some(1)), // last char overall (len - 1)
+            (11, None),    // len: one past the last char
+            (12, None),    // len + 1
+            (999, None),
+        ] {
+            assert_eq!(
+                run_index_at_char(&c, char_index),
+                expected,
+                "char {char_index}"
+            );
+        }
+
+        assert_eq!(run_style_at_char(&c, 0), Some(red_run_style()));
+        assert_eq!(run_style_at_char(&c, 4), Some(red_run_style()));
+        assert_eq!(run_style_at_char(&c, 5), Some(TextRunStyle::default()));
+        assert_eq!(run_style_at_char(&c, 10), Some(TextRunStyle::default()));
+        assert_eq!(run_style_at_char(&c, 11), None, "len is past the end");
+        assert_eq!(run_style_at_char(&c, 12), None, "len + 1 is past the end");
+
+        assert_eq!(char_range_of_run(&c, 0), Some((0, 5)));
+        assert_eq!(char_range_of_run(&c, 1), Some((5, 11)));
+        assert_eq!(char_range_of_run(&c, 2), None, "index == run_count");
+        assert_eq!(char_range_of_run(&c, 99), None);
+    }
+
+    #[test]
+    fn run_lookups_implicit_clip_is_single_virtual_run() {
+        let c = TextClip::new(
+            "imp",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Hello".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert!(c.runs.is_empty(), "precondition: implicit-run clip");
+
+        assert_eq!(run_count(&c), 1, "implicit counts as one run");
+
+        for char_index in 0_usize..5 {
+            assert_eq!(run_index_at_char(&c, char_index), Some(0), "char {char_index}");
+            assert_eq!(
+                run_style_at_char(&c, char_index),
+                Some(TextRunStyle::default()),
+                "char {char_index}"
+            );
+        }
+        // len == 5, len + 1 == 6.
+        assert_eq!(run_index_at_char(&c, 5), None);
+        assert_eq!(run_index_at_char(&c, 6), None);
+        assert_eq!(run_style_at_char(&c, 5), None);
+        assert_eq!(run_style_at_char(&c, 6), None);
+
+        assert_eq!(char_range_of_run(&c, 0), Some((0, 5)));
+        assert_eq!(char_range_of_run(&c, 1), None, "index == run_count");
+
+        assert!(c.runs.is_empty(), "lookups are pure: nothing materialized");
+    }
+
+    #[test]
+    fn run_lookups_empty_text_clip() {
+        // Implicit empty clip: the virtual run 0 exists with range
+        // (0, 0), but no char index (not even 0 == len) maps to it.
+        let c = TextClip::new(
+            "empty",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: String::new(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert_eq!(run_count(&c), 1, "implicit=1 even for empty text");
+        assert_eq!(run_index_at_char(&c, 0), None, "0 == len (no chars)");
+        assert_eq!(run_index_at_char(&c, 1), None, "len + 1");
+        assert_eq!(run_style_at_char(&c, 0), None);
+        assert_eq!(run_style_at_char(&c, 1), None);
+        assert_eq!(char_range_of_run(&c, 0), Some((0, 0)));
+        assert_eq!(char_range_of_run(&c, 1), None);
+
+        // Explicit single empty run: same ranges, count from `runs`.
+        let explicit = runs_clip("", vec![styled_run("", red_run_style())]);
+        assert_eq!(run_count(&explicit), 1);
+        assert_eq!(run_index_at_char(&explicit, 0), None);
+        assert_eq!(run_style_at_char(&explicit, 0), None);
+        assert_eq!(char_range_of_run(&explicit, 0), Some((0, 0)));
+        assert_eq!(char_range_of_run(&explicit, 1), None);
+    }
+
+    #[test]
+    fn run_lookups_use_unicode_scalar_chars_not_bytes() {
+        // "aé🚀b": 4 chars, 8 bytes. Run 0 = chars [0, 2), run 1 = [2, 4).
+        assert_eq!("aé🚀b".chars().count(), 4);
+        assert_eq!("aé🚀b".len(), 8);
+        let c = runs_clip(
+            "aé🚀b",
+            vec![
+                styled_run("aé", red_run_style()),
+                styled_run("🚀b", TextRunStyle::default()),
+            ],
+        );
+        assert_eq!(run_count(&c), 2);
+        assert_eq!(run_index_at_char(&c, 0), Some(0));
+        assert_eq!(run_index_at_char(&c, 1), Some(0), "é is char 1 (bytes 1..3)");
+        assert_eq!(run_index_at_char(&c, 2), Some(1), "rocket is char 2 (bytes 3..7)");
+        assert_eq!(run_index_at_char(&c, 3), Some(1));
+        assert_eq!(run_index_at_char(&c, 4), None, "len in chars");
+        assert_eq!(run_index_at_char(&c, 5), None, "len + 1 in chars");
+        assert_eq!(run_style_at_char(&c, 1), Some(red_run_style()));
+        assert_eq!(run_style_at_char(&c, 2), Some(TextRunStyle::default()));
+        assert_eq!(char_range_of_run(&c, 0), Some((0, 2)));
+        assert_eq!(char_range_of_run(&c, 1), Some((2, 4)));
+        assert_eq!(char_range_of_run(&c, 2), None);
+    }
+
+    #[test]
+    fn run_lookups_skip_explicit_empty_runs_for_chars() {
+        // Empty explicit runs own no chars: char 0 lives in run 1, and
+        // each empty run reports its empty [n, n) concatenation range.
+        let c = runs_clip(
+            "AB",
+            vec![
+                styled_run("", red_run_style()),
+                styled_run("AB", red_run_style()),
+                styled_run("", TextRunStyle::default()),
+            ],
+        );
+        assert_eq!(run_count(&c), 3);
+        assert_eq!(char_range_of_run(&c, 0), Some((0, 0)));
+        assert_eq!(char_range_of_run(&c, 1), Some((0, 2)));
+        assert_eq!(char_range_of_run(&c, 2), Some((2, 2)));
+        assert_eq!(char_range_of_run(&c, 3), None);
+        assert_eq!(run_index_at_char(&c, 0), Some(1));
+        assert_eq!(run_index_at_char(&c, 1), Some(1));
+        assert_eq!(run_index_at_char(&c, 2), None, "len");
+        assert_eq!(run_style_at_char(&c, 0), Some(red_run_style()));
     }
 }

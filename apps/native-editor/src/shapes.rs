@@ -75,6 +75,13 @@
 //! or appends it — never deleting model clips — preserving the
 //! model-only fields of a matched clip.
 //!
+//! Builtin shape presets (T1761): [`SHAPE_PRESETS`] holds one preset
+//! per [`ShapeKind`] (snake-case ids, [`shape_preset_by_id`] lookup);
+//! [`preset_clip`] builds a default [`ShapeOverlayClip`] from a
+//! preset, and [`render_shape_preset_row`] renders one button per
+//! preset, appending a preset clip with a fresh
+//! `crate::project_io::fresh_id` id on click.
+//!
 //! SVG path import (T1669, migration 3.5.15 partial): [`parse_svg_path`]
 //! parses the SVG `d` subset M/L/H/V/C/S/Q/T/A/Z (absolute and
 //! relative, implicit repeats, arcs converted to cubics) into
@@ -1002,6 +1009,174 @@ pub fn render_shapes_panel_with_zorder(
     ui.separator();
     render_shape_zorder_controls(ui, clips, selected);
     action
+}
+
+// ---------------------------------------------------------------------------
+// Builtin shape presets (T1761)
+// ---------------------------------------------------------------------------
+
+/// One builtin shape preset: a stable snake-case `id`, the button
+/// `label` (the kind's [`ShapeKind::label`]), and the [`ShapeKind`]
+/// a clip built from this preset inserts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapePreset {
+    /// Stable lookup id, snake_case (e.g. `"mesh_cube"` — not the
+    /// kebab-case wire spelling `"mesh-cube"`; see
+    /// [`shape_preset_by_id`]).
+    pub id: &'static str,
+    /// Button label, e.g. `"Rectangle"` or `"Cube"`.
+    pub label: &'static str,
+    /// The shape kind this preset inserts.
+    pub kind: ShapeKind,
+}
+
+/// Every builtin shape preset, in [`SHAPE_KINDS`] (core
+/// `SHAPE_TYPES`) order — exactly one preset per [`ShapeKind`]
+/// variant, with unique snake-case ids.
+pub const SHAPE_PRESETS: &[ShapePreset] = &[
+    ShapePreset {
+        id: "rectangle",
+        label: "Rectangle",
+        kind: ShapeKind::Rect,
+    },
+    ShapePreset {
+        id: "circle",
+        label: "Circle",
+        kind: ShapeKind::Circle,
+    },
+    ShapePreset {
+        id: "ellipse",
+        label: "Ellipse",
+        kind: ShapeKind::Ellipse,
+    },
+    ShapePreset {
+        id: "triangle",
+        label: "Triangle",
+        kind: ShapeKind::Triangle,
+    },
+    ShapePreset {
+        id: "arrow",
+        label: "Arrow",
+        kind: ShapeKind::Arrow,
+    },
+    ShapePreset {
+        id: "line",
+        label: "Line",
+        kind: ShapeKind::Line,
+    },
+    ShapePreset {
+        id: "polygon",
+        label: "Polygon",
+        kind: ShapeKind::Polygon,
+    },
+    ShapePreset {
+        id: "path",
+        label: "Path",
+        kind: ShapeKind::Path,
+    },
+    ShapePreset {
+        id: "star",
+        label: "Star",
+        kind: ShapeKind::Star,
+    },
+    ShapePreset {
+        id: "mesh_cube",
+        label: "Cube",
+        kind: ShapeKind::MeshCube,
+    },
+    ShapePreset {
+        id: "mesh_sphere",
+        label: "Sphere",
+        kind: ShapeKind::MeshSphere,
+    },
+    ShapePreset {
+        id: "mesh_torus",
+        label: "Torus",
+        kind: ShapeKind::MeshTorus,
+    },
+    ShapePreset {
+        id: "mesh_cone",
+        label: "Cone",
+        kind: ShapeKind::MeshCone,
+    },
+    ShapePreset {
+        id: "mesh_cylinder",
+        label: "Cylinder",
+        kind: ShapeKind::MeshCylinder,
+    },
+    ShapePreset {
+        id: "mesh_icosahedron",
+        label: "Icosahedron",
+        kind: ShapeKind::MeshIcosahedron,
+    },
+];
+
+/// Look up a builtin preset by id.
+///
+/// The lookup trims surrounding whitespace and is ASCII
+/// case-insensitive, so `"star"`, `" Star "` and `"STAR"` all find
+/// the star preset. `-` and `_` are interchangeable (the needle is
+/// normalised to snake_case), so the mesh wire spellings
+/// (`"mesh-cube"`, from [`ShapeKind::as_str`]) find their presets
+/// too. Unknown ids — including speculative spellings such as
+/// `"rect"` — are `None`.
+pub fn shape_preset_by_id(id: &str) -> Option<&'static ShapePreset> {
+    let needle: String = id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch == '-' { '_' } else { ch })
+        .collect();
+    SHAPE_PRESETS.iter().find(|preset| {
+        preset.id == needle.as_str()
+            || preset
+                .kind
+                .as_str()
+                .chars()
+                .map(|ch| if ch == '-' { '_' } else { ch })
+                .collect::<String>()
+                == needle.as_str()
+    })
+}
+
+/// Build a preview clip from `preset` under the caller-supplied
+/// clip `id`, with the default placement/timing/style: start
+/// `0.0`, [`DEFAULT_DURATION_SEC`] duration, the centred
+/// [`ShapeOverlayClip::default`] rect (`[0.25, 0.25, 0.5, 0.5]`),
+/// and the core default fill/stroke (see [`ShapeOverlayClip::new`],
+/// which sanitizes the times). The `id` is stored verbatim — mint
+/// one with [`next_shape_id`] or `crate::project_io::fresh_id`.
+pub fn preset_clip(preset: &ShapePreset, id: String) -> ShapeOverlayClip {
+    let defaults = ShapeOverlayClip::default();
+    ShapeOverlayClip::new(
+        id,
+        0.0,
+        DEFAULT_DURATION_SEC,
+        preset.kind,
+        defaults.rect_frac,
+        defaults.fill_rgba,
+        defaults.stroke_rgba,
+        defaults.stroke_width_px,
+    )
+}
+
+/// Render one button per builtin preset ([`SHAPE_PRESETS`]) in a
+/// wrapped horizontal row over the caller-owned `clips`. Clicking a
+/// preset's button appends [`preset_clip`] for that preset with a
+/// fresh `crate::project_io::fresh_id` id
+/// (`"preset-<preset id>-<pid>-<nanos>-<counter>"`, via the shared
+/// crate mint helper); rendering without a click appends nothing.
+/// The appended clip is the new last element (front-most, like
+/// [`add_shape_clip`]).
+pub fn render_shape_preset_row(ui: &mut Ui, clips: &mut Vec<ShapeOverlayClip>) {
+    ui.horizontal_wrapped(|ui| {
+        for preset in SHAPE_PRESETS {
+            if ui.button(preset.label).clicked() {
+                let fresh = crate::project_io::fresh_id(&format!("preset-{}", preset.id));
+                clips.push(preset_clip(preset, fresh));
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -4307,5 +4482,154 @@ mod tests {
             .unwrap_err()
             .contains("moveto"));
         assert!(shape_overlay_from_svg_path("", "x").is_err());
+    }
+
+    // --- builtin shape presets (T1761) ---------------------------------------
+
+    #[test]
+    fn shape_presets_cover_every_kind_once_with_unique_snake_case_ids() {
+        // One preset per ShapeKind variant: the count matches the
+        // kinds list (both `SHAPE_KINDS` and `ShapeKind::ALL`) and
+        // the pinned core count of fifteen.
+        assert_eq!(SHAPE_PRESETS.len(), SHAPE_KINDS.len());
+        assert_eq!(SHAPE_PRESETS.len(), ShapeKind::ALL.len());
+        assert_eq!(SHAPE_PRESETS.len(), 15);
+
+        // Same order, every kind exactly once.
+        let preset_kinds: Vec<ShapeKind> =
+            SHAPE_PRESETS.iter().map(|preset| preset.kind).collect();
+        assert_eq!(preset_kinds, SHAPE_KINDS.to_vec());
+        let unique_kinds: std::collections::HashSet<ShapeKind> =
+            preset_kinds.iter().copied().collect();
+        assert_eq!(unique_kinds.len(), SHAPE_KINDS.len());
+
+        // Ids are unique and snake_case; labels are the kind labels.
+        let mut ids: Vec<&str> = Vec::new();
+        for preset in SHAPE_PRESETS {
+            assert!(!preset.id.is_empty(), "{preset:?}");
+            assert!(
+                !preset.id.chars().any(|ch| ch.is_ascii_uppercase()),
+                "lowercase id: {}",
+                preset.id
+            );
+            assert!(
+                preset
+                    .id
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+                "snake_case id: {}",
+                preset.id
+            );
+            assert_eq!(preset.label, preset.kind.label(), "{preset:?}");
+            ids.push(preset.id);
+        }
+        let unique_ids: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique_ids.len(), ids.len(), "preset ids unique: {ids:?}");
+    }
+
+    #[test]
+    fn shape_preset_by_id_roundtrips_trimmed_and_case_insensitive() {
+        for preset in SHAPE_PRESETS {
+            assert_eq!(shape_preset_by_id(preset.id), Some(preset), "{}", preset.id);
+            // Trim + ASCII case-insensitive.
+            let shouted = format!("  {}  ", preset.id.to_uppercase());
+            assert_eq!(shape_preset_by_id(&shouted), Some(preset), "{shouted:?}");
+            // The kebab-case wire spelling finds mesh presets too.
+            let wire = preset.kind.as_str();
+            assert_eq!(shape_preset_by_id(wire), Some(preset), "{wire}");
+        }
+        assert_eq!(
+            shape_preset_by_id("mesh-cube").map(|p| p.kind),
+            Some(ShapeKind::MeshCube)
+        );
+        assert_eq!(
+            shape_preset_by_id(" MESH_CUBE ").map(|p| p.kind),
+            Some(ShapeKind::MeshCube)
+        );
+        assert_eq!(shape_preset_by_id("star").map(|p| p.kind), Some(ShapeKind::Star));
+
+        // Unknown / speculative spellings are None.
+        for unknown in ["", "  ", "nope", "rect", "meshcube", "cube"] {
+            assert_eq!(shape_preset_by_id(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn preset_clip_uses_sane_default_placement_timing_and_style() {
+        let defaults = ShapeOverlayClip::default();
+        for preset in SHAPE_PRESETS {
+            let id = format!("preset-test-{}", preset.id);
+            let clip = preset_clip(preset, id.clone());
+            assert_eq!(clip.id, id, "{preset:?}");
+            assert_eq!(clip.kind, preset.kind, "{preset:?}");
+            // Default timing via ShapeOverlayClip::new.
+            assert_eq!(clip.start_sec, 0.0, "{preset:?}");
+            assert_eq!(clip.duration_sec, DEFAULT_DURATION_SEC, "{preset:?}");
+            assert!(clip.is_visible_at(0.0), "{preset:?}");
+            assert!(!clip.is_visible_at(clip.duration_sec), "half-open: {preset:?}");
+            // Default placement: rect_frac inside the unit picture.
+            assert_eq!(clip.rect_frac, [0.25, 0.25, 0.5, 0.5], "{preset:?}");
+            assert_eq!(clip.rect_frac, defaults.rect_frac, "{preset:?}");
+            for component in clip.rect_frac {
+                assert!(
+                    (0.0..=1.0).contains(&component),
+                    "rect_frac in 0..=1: {preset:?} {component}"
+                );
+            }
+            assert!(clip.rect_frac[0] + clip.rect_frac[2] <= 1.0, "{preset:?}");
+            assert!(clip.rect_frac[1] + clip.rect_frac[3] <= 1.0, "{preset:?}");
+            // Default core style.
+            assert_eq!(clip.fill_rgba, defaults.fill_rgba, "{preset:?}");
+            assert_eq!(clip.stroke_rgba, defaults.stroke_rgba, "{preset:?}");
+            assert_eq!(clip.stroke_width_px, defaults.stroke_width_px, "{preset:?}");
+            assert_eq!(clip.stroke_width_px, DEFAULT_STROKE_WIDTH as f32, "{preset:?}");
+            // The clip survives the persistence bridge as its kind.
+            let model = clip.to_model("track-gfx");
+            assert_eq!(model.id, id, "{preset:?}");
+            assert_eq!(model.shape_type, preset.kind.as_str(), "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn shape_preset_row_render_smoke_and_append_path() {
+        // Headless smoke (same harness as
+        // `zorder_controls_render_without_click_leave_state_unchanged`):
+        // rendering the row with no pointer input appends nothing and
+        // leaves existing clips untouched.
+        let mut clips: Vec<ShapeOverlayClip> = Vec::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_preset_row(ui, &mut clips);
+            });
+        });
+        assert!(clips.is_empty(), "no click, no append");
+
+        let existing = preset_clip(&SHAPE_PRESETS[0], "existing-1".to_string());
+        let mut clips = vec![existing.clone()];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_preset_row(ui, &mut clips);
+            });
+        });
+        assert_eq!(clips, vec![existing], "render alone mutates nothing");
+
+        // The clicked-button append path the row performs
+        // (`clips.push(preset_clip(preset, fresh_id(..)))`): headless
+        // egui has no simulated click (see the z-order smoke test),
+        // so pin that exact expression here — fresh `fresh_id` ids
+        // are unique and the appended clips are sane preset clips.
+        let star = shape_preset_by_id("star").expect("star preset");
+        let first_id = crate::project_io::fresh_id(&format!("preset-{}", star.id));
+        let second_id = crate::project_io::fresh_id(&format!("preset-{}", star.id));
+        assert_ne!(first_id, second_id, "fresh ids differ");
+        assert!(first_id.starts_with("preset-star-"), "{first_id}");
+        clips.push(preset_clip(star, first_id.clone()));
+        clips.push(preset_clip(star, second_id));
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[1].kind, ShapeKind::Star);
+        assert_eq!(clips[1].id, first_id);
+        assert_eq!(clips[2].kind, ShapeKind::Star);
+        assert_ne!(clips[1].id, clips[2].id, "each append mints a fresh id");
     }
 }

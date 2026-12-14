@@ -103,6 +103,15 @@
 //! every playback frame. Exactly one frame is kept, at full size and
 //! as-is (no downscale): ~33MB at 4K, cleared on source load/clear.
 //!
+//! Colour scopes panel (T1738; MIGRATION 3.3.8 mount): [`paint_scopes`]
+//! (alias [`render_scopes_panel`]) builds the histogram, waveform, and
+//! vectorscope data from that retained frame via the landed builders in
+//! `crate::color` / `crate::waveform` and paints each enabled scope,
+//! gated by [`ScopesPanelState`]. [`PreviewPane::ui`] does not call it
+//! yet — the app mount (beside/below the pane, fed by
+//! [`PreviewPane::frame_rgba`]) is a documented follow-up on
+//! [`paint_scopes`], so the existing pane layout is unchanged.
+//!
 //! ffmpeg lookup: delegated to [`crate::export::ffmpeg_program`]
 //! (T1574, mirroring T1510) — `OPENREEL_FFMPEG`, then
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then a `PATH`
@@ -3443,6 +3452,229 @@ impl PreviewPane {
 }
 
 // ---------------------------------------------------------------------------
+// Colour scopes panel (T1738; MIGRATION 3.3.8 mount)
+//
+// Mounts the landed scope helpers on the preview pane's retained frame
+// ([`PreviewPane::frame_rgba`]): histogram and vectorscope from
+// `crate::color`, waveform scope from `crate::waveform`. Before T1738
+// this module painted no scopes at all — grepping `scope` here only
+// found the retained-RGBA docs (T1653) that anticipated them, plus the
+// builders' own painters, which had no preview-pane caller.
+// ---------------------------------------------------------------------------
+
+/// Horizontal (x) bin count of the waveform scope built by
+/// [`paint_scopes`]: frames wider than this fold several columns per
+/// bin in [`crate::waveform::waveform_scope_from_rgba`]. Fixed at
+/// panel-build time (not tied to the painted [`Ui`] size), so the data
+/// grid is stable across resizes; well under the builder's
+/// 512-per-axis cap.
+pub const SCOPES_WAVEFORM_BIN_WIDTH: u32 = 128;
+/// Vertical (luma) bin count of the waveform scope built by
+/// [`paint_scopes`] (see [`SCOPES_WAVEFORM_BIN_WIDTH`]).
+pub const SCOPES_WAVEFORM_BIN_HEIGHT: u32 = 96;
+/// Height (points) painted for the waveform scope by [`paint_scopes`]:
+/// the histogram paints at [`crate::color::HISTOGRAM_HEIGHT`] and the
+/// vectorscope at [`crate::color::VECTORSCOPE_HEIGHT`], so the waveform
+/// gets the same 96pt track as the histogram rather than the taller
+/// vectorscope's 160pt.
+pub const SCOPES_WAVEFORM_HEIGHT: f32 = 96.0;
+
+/// Which scopes [`paint_scopes`] paints, as plain opt-in flags the
+/// app owns (checkboxes bind the fields directly; the `toggle_*`
+/// methods are the pure, [`Ui`]-free flips for menus/keyboard/app
+/// logic).
+///
+/// [`Default`] is all-`false` — deliberately *not* "waveform on": the
+/// panel must allocate nothing for existing preview-pane hosts until
+/// the app follow-up mounts it, and a changed default layout would be
+/// a surprise. An app that wants a scope visible on open presets it
+/// explicitly, e.g. `ScopesPanelState { show_waveform: true,
+/// ..Default::default() }`. (The `crate::color` combined scopes
+/// section instead defaults its scopes on via collapsible headers;
+/// this panel's flags have no header, so all-off is its neutral
+/// state.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopesPanelState {
+    /// Paint the histogram scope (labelled exactly `"Histogram"`).
+    pub show_histogram: bool,
+    /// Paint the waveform scope (labelled exactly `"Waveform"`).
+    pub show_waveform: bool,
+    /// Paint the vectorscope (labelled exactly `"Vectorscope"`).
+    pub show_vectorscope: bool,
+}
+
+impl ScopesPanelState {
+    /// All scopes off (see the struct docs for why this is the
+    /// default).
+    pub fn new() -> Self {
+        Self {
+            show_histogram: false,
+            show_waveform: false,
+            show_vectorscope: false,
+        }
+    }
+
+    /// Flip [`show_histogram`](Self::show_histogram) only. Pure.
+    pub fn toggle_histogram(&mut self) {
+        self.show_histogram = !self.show_histogram;
+    }
+
+    /// Flip [`show_waveform`](Self::show_waveform) only. Pure.
+    pub fn toggle_waveform(&mut self) {
+        self.show_waveform = !self.show_waveform;
+    }
+
+    /// Flip [`show_vectorscope`](Self::show_vectorscope) only. Pure.
+    pub fn toggle_vectorscope(&mut self) {
+        self.show_vectorscope = !self.show_vectorscope;
+    }
+}
+
+impl Default for ScopesPanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether `rgba` holds a complete `width` x `height` packed frame
+/// for [`paint_scopes`]: both dimensions nonzero (and not overflowing
+/// `width * height * 4`) and at least that many bytes present (extra
+/// trailing bytes are fine — the builders ignore them). Pure; the
+/// single degenerate-input gate shared by the tests and the paint
+/// path, so the two can never drift apart.
+fn scopes_input_usable(rgba: &[u8], width: u32, height: u32) -> bool {
+    match expected_rgba_bytes(width, height) {
+        Some(expected) => rgba.len() >= expected,
+        None => false,
+    }
+}
+
+/// Paints each enabled scope of `state` from the `width` x `height`
+/// packed RGBA frame in `rgba` (stride 4, byte order R, G, B, A;
+/// alpha ignored), stacked vertically in histogram, waveform,
+/// vectorscope order, each under its exact small label (`"Histogram"`,
+/// `"Waveform"`, `"Vectorscope"` — plain labels, not the collapsible
+/// headers `crate::color`'s sections use). The data is built fresh on
+/// every call, only for the enabled scopes, via the landed builders:
+///
+/// - histogram: [`crate::color::histogram_from_rgba`], painted by
+///   [`crate::color::paint_histogram`] at
+///   [`crate::color::HISTOGRAM_HEIGHT`] points tall;
+/// - waveform: [`crate::waveform::waveform_scope_from_rgba`] at the
+///   fixed [`SCOPES_WAVEFORM_BIN_WIDTH`] x
+///   [`SCOPES_WAVEFORM_BIN_HEIGHT`] bin grid (128x96), painted by
+///   [`crate::waveform::paint_waveform_scope`] at
+///   [`SCOPES_WAVEFORM_HEIGHT`] points tall;
+/// - vectorscope: [`crate::color::vectorscope_from_rgba`] at
+///   [`crate::color::SCOPES_VECTORSCOPE_GRID`], painted by
+///   [`crate::color::paint_vectorscope`] at
+///   [`crate::color::VECTORSCOPE_HEIGHT`] points tall.
+///
+/// Every scope paints at the full available width (0 when the
+/// available width is non-finite/non-positive, which the paint
+/// helpers turn into a no-op for that scope). If a builder returns
+/// `None` for an enabled scope, that scope (label included) is
+/// skipped.
+///
+/// Degenerate input — zero dimensions, an empty/short buffer,
+/// `width * height * 4` overflowing, or no scope enabled in `state`
+/// — paints nothing, allocates zero space
+/// (`ui.allocate_exact_size(Vec2::ZERO, ..)`), and returns without
+/// building any scope data, so a missing/stale frame never shows as
+/// live scopes and the all-off default costs no layout. (Unlike
+/// `crate::color::render_scopes_section_with_dimensions`, which
+/// paints a placeholder label, this panel owns no placeholder text:
+/// the mounting app decides what an empty scopes area says.)
+///
+/// App mount follow-up (not wired here; [`PreviewPane::ui`] is
+/// unchanged): the app keeps a [`ScopesPanelState`] field, feeds it
+/// from its own toggles/checkboxes, and calls this beside or below
+/// the pane with the retained frame's bytes and dimensions:
+///
+/// ```text
+/// if let Some((rgba, width, height)) = pane.frame_rgba() {
+///     paint_scopes(ui, rgba, width, height, &scopes_state);
+/// }
+/// ```
+pub fn paint_scopes(
+    ui: &mut Ui,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    state: &ScopesPanelState,
+) {
+    let any_enabled = state.show_histogram || state.show_waveform || state.show_vectorscope;
+    if !any_enabled || !scopes_input_usable(rgba, width, height) {
+        let _ = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
+        return;
+    }
+    let width_points = {
+        let available = ui.available_width();
+        if available.is_finite() && available > 0.0 {
+            available
+        } else {
+            0.0
+        }
+    };
+    if state.show_histogram {
+        if let Some(hist) = crate::color::histogram_from_rgba(rgba, width, height) {
+            ui.label("Histogram");
+            crate::color::paint_histogram(
+                ui,
+                &hist,
+                Vec2::new(width_points, crate::color::HISTOGRAM_HEIGHT),
+            );
+        }
+    }
+    if state.show_waveform {
+        if let Some(data) = crate::waveform::waveform_scope_from_rgba(
+            rgba,
+            width,
+            height,
+            SCOPES_WAVEFORM_BIN_WIDTH,
+            SCOPES_WAVEFORM_BIN_HEIGHT,
+        ) {
+            ui.label("Waveform");
+            crate::waveform::paint_waveform_scope(
+                ui,
+                &data,
+                Vec2::new(width_points, SCOPES_WAVEFORM_HEIGHT),
+            );
+        }
+    }
+    if state.show_vectorscope {
+        if let Some(data) = crate::color::vectorscope_from_rgba(
+            rgba,
+            width,
+            height,
+            crate::color::SCOPES_VECTORSCOPE_GRID,
+        ) {
+            ui.label("Vectorscope");
+            crate::color::paint_vectorscope(
+                ui,
+                &data,
+                Vec2::new(width_points, crate::color::VECTORSCOPE_HEIGHT),
+            );
+        }
+    }
+}
+
+/// [`paint_scopes`] under the `render_*_panel` naming the other
+/// panels in this crate use (cf. `crate::color::render_color_panel`):
+/// the name an app mounting the preview scopes area reaches for. Pure
+/// delegation — same degenerate-input rule (paint nothing, allocate
+/// zero, return), same labels and order.
+pub fn render_scopes_panel(
+    ui: &mut Ui,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    state: &ScopesPanelState,
+) {
+    paint_scopes(ui, rgba, width, height, state);
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -3776,7 +4008,10 @@ mod tests {
     fn clamp_crop_to_aspect_adjusts_width_around_centre() {
         // Identity at aspect 1 is unchanged; at 0.5 the width halves
         // around centre 0.5.
-        assert_eq!(clamp_crop_to_aspect(CropRect::default(), 1.0), CropRect::default());
+        assert_eq!(
+            clamp_crop_to_aspect(CropRect::default(), 1.0),
+            CropRect::default()
+        );
         assert_eq!(
             clamp_crop_to_aspect(CropRect::default(), 0.5),
             CropRect {
@@ -3808,13 +4043,22 @@ mod tests {
     fn clamp_crop_to_aspect_clamps_and_ignores_invalid_aspect() {
         // Tiny aspect stops at the minimum visible width fraction.
         let tiny = clamp_crop_to_aspect(CropRect::default(), 0.001);
-        assert!((tiny.width_fraction() - crate::crop::MIN_VISIBLE_FRACTION).abs() < 1e-5, "{tiny:?}");
+        assert!(
+            (tiny.width_fraction() - crate::crop::MIN_VISIBLE_FRACTION).abs() < 1e-5,
+            "{tiny:?}"
+        );
         assert!((tiny.left - 0.495).abs() < 1e-5, "{tiny:?}");
         assert!((tiny.right - 0.495).abs() < 1e-5, "{tiny:?}");
         // An unattainable wide aspect clamps to the full frame around
         // the centre rather than overflowing the edges.
-        assert_eq!(clamp_crop_to_aspect(CropRect::default(), 2.0), CropRect::default());
-        assert_eq!(clamp_crop_to_aspect(CropRect::default(), f64::MAX), CropRect::default());
+        assert_eq!(
+            clamp_crop_to_aspect(CropRect::default(), 2.0),
+            CropRect::default()
+        );
+        assert_eq!(
+            clamp_crop_to_aspect(CropRect::default(), f64::MAX),
+            CropRect::default()
+        );
         // Invalid aspects are a no-op on the sanitised crop.
         let dirty = CropRect {
             left: -1.0,
@@ -3823,7 +4067,11 @@ mod tests {
             bottom: 0.0,
         };
         for aspect in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(clamp_crop_to_aspect(dirty, aspect), dirty.sanitized(), "{aspect}");
+            assert_eq!(
+                clamp_crop_to_aspect(dirty, aspect),
+                dirty.sanitized(),
+                "{aspect}"
+            );
         }
     }
 
@@ -6103,5 +6351,195 @@ mod tests {
         let mut bad = m;
         bad[0] = f64::INFINITY;
         assert_eq!(map_point_checked(&bad, (0.0, 0.0)), None);
+    }
+
+    // --- colour scopes panel (T1738; MIGRATION 3.3.8 mount) ------------------
+
+    #[test]
+    fn scopes_panel_state_defaults_all_false() {
+        // Documented choice: opt-in panel, so the default allocates
+        // nothing and changes no existing host's layout. An app may
+        // preset a scope (e.g. waveform) explicitly instead.
+        let state = ScopesPanelState::default();
+        assert!(!state.show_histogram);
+        assert!(!state.show_waveform);
+        assert!(!state.show_vectorscope);
+        assert_eq!(state, ScopesPanelState::new());
+        let preset = ScopesPanelState {
+            show_waveform: true,
+            ..Default::default()
+        };
+        assert!(preset.show_waveform && !preset.show_histogram && !preset.show_vectorscope);
+    }
+
+    #[test]
+    fn scopes_panel_state_toggles_flip_independently() {
+        let mut state = ScopesPanelState::default();
+        state.toggle_histogram();
+        assert_eq!(
+            state,
+            ScopesPanelState {
+                show_histogram: true,
+                show_waveform: false,
+                show_vectorscope: false,
+            }
+        );
+        state.toggle_waveform();
+        state.toggle_vectorscope();
+        assert_eq!(
+            state,
+            ScopesPanelState {
+                show_histogram: true,
+                show_waveform: true,
+                show_vectorscope: true,
+            }
+        );
+        // Each toggle flips only its own flag; a double toggle is a
+        // round-trip back to the pre-toggle state.
+        state.toggle_waveform();
+        assert!(state.show_histogram && !state.show_waveform && state.show_vectorscope);
+        state.toggle_waveform();
+        state.toggle_histogram();
+        state.toggle_histogram();
+        state.toggle_vectorscope();
+        state.toggle_vectorscope();
+        assert_eq!(
+            state,
+            ScopesPanelState {
+                show_histogram: true,
+                show_waveform: true,
+                show_vectorscope: true,
+            }
+        );
+        state.toggle_histogram();
+        state.toggle_waveform();
+        state.toggle_vectorscope();
+        assert_eq!(state, ScopesPanelState::default());
+    }
+
+    #[test]
+    fn scopes_panel_constants_pinned() {
+        // Waveform bin grid is the fixed 128x96 the panel builds at,
+        // inside the builder's 512-per-axis cap.
+        assert_eq!(SCOPES_WAVEFORM_BIN_WIDTH, 128);
+        assert_eq!(SCOPES_WAVEFORM_BIN_HEIGHT, 96);
+        assert!(SCOPES_WAVEFORM_BIN_WIDTH <= crate::waveform::WAVEFORM_SCOPE_MAX_DIM);
+        assert!(SCOPES_WAVEFORM_BIN_HEIGHT <= crate::waveform::WAVEFORM_SCOPE_MAX_DIM);
+        // The waveform builder really stores those clamped dims.
+        let data = crate::waveform::waveform_scope_from_rgba(
+            &[255, 255, 255, 255],
+            1,
+            1,
+            SCOPES_WAVEFORM_BIN_WIDTH,
+            SCOPES_WAVEFORM_BIN_HEIGHT,
+        )
+        .expect("1x1 frame builds at the panel bin grid");
+        assert_eq!(data.width, 128);
+        assert_eq!(data.height, 96);
+        // Painted heights are positive/finite; histogram and
+        // vectorscope reuse the color module's section heights, and
+        // the vectorscope grid is that module's pinned 64.
+        assert!(SCOPES_WAVEFORM_HEIGHT.is_finite() && SCOPES_WAVEFORM_HEIGHT > 0.0);
+        assert!(crate::color::HISTOGRAM_HEIGHT > 0.0);
+        assert!(crate::color::VECTORSCOPE_HEIGHT > 0.0);
+        assert_eq!(crate::color::SCOPES_VECTORSCOPE_GRID, 64);
+    }
+
+    #[test]
+    fn scopes_input_usable_degenerate_table() {
+        let frame_2x2 = [0u8; 16];
+        assert!(scopes_input_usable(&frame_2x2, 2, 2), "exact frame");
+        assert!(scopes_input_usable(&[0u8; 20], 2, 2), "trailing extra bytes");
+        assert!(!scopes_input_usable(&[], 2, 2), "empty buffer");
+        assert!(!scopes_input_usable(&frame_2x2, 0, 2), "zero width");
+        assert!(!scopes_input_usable(&frame_2x2, 2, 0), "zero height");
+        assert!(!scopes_input_usable(&frame_2x2, 0, 0), "zero both");
+        assert!(!scopes_input_usable(&[0u8; 15], 2, 2), "short buffer");
+        assert!(
+            !scopes_input_usable(&frame_2x2, u32::MAX, u32::MAX),
+            "overflowing dims"
+        );
+        assert!(!scopes_input_usable(&[], 0, 0), "empty and zero");
+    }
+
+    #[test]
+    fn paint_scopes_smoke_headless_tiny_frame() {
+        // 2x2 frame: red, green, blue, white (alpha opaque).
+        let rgba: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let all_on = ScopesPanelState {
+            show_histogram: true,
+            show_waveform: true,
+            show_vectorscope: true,
+        };
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // All scopes on, through both entry points, and each
+                // single-scope state: painting must never panic.
+                paint_scopes(ui, &rgba, 2, 2, &all_on);
+                render_scopes_panel(ui, &rgba, 2, 2, &all_on);
+                paint_scopes(
+                    ui,
+                    &rgba,
+                    2,
+                    2,
+                    &ScopesPanelState {
+                        show_histogram: true,
+                        ..Default::default()
+                    },
+                );
+                paint_scopes(
+                    ui,
+                    &rgba,
+                    2,
+                    2,
+                    &ScopesPanelState {
+                        show_waveform: true,
+                        ..Default::default()
+                    },
+                );
+                paint_scopes(
+                    ui,
+                    &rgba,
+                    2,
+                    2,
+                    &ScopesPanelState {
+                        show_vectorscope: true,
+                        ..Default::default()
+                    },
+                );
+                // All-off paints nothing (zero allocation) even with
+                // a usable frame, and a 1x1 frame builds every scope.
+                paint_scopes(ui, &rgba, 2, 2, &ScopesPanelState::default());
+                paint_scopes(ui, &rgba[..4], 1, 1, &all_on);
+            });
+        });
+    }
+
+    #[test]
+    fn paint_scopes_degenerate_inputs_no_panic_headless() {
+        let rgba: [u8; 16] = [128u8; 16];
+        let all_on = ScopesPanelState {
+            show_histogram: true,
+            show_waveform: true,
+            show_vectorscope: true,
+        };
+        let all_off = ScopesPanelState::default();
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for state in [&all_on, &all_off] {
+                    paint_scopes(ui, &[], 0, 0, state);
+                    paint_scopes(ui, &[], 2, 2, state);
+                    paint_scopes(ui, &rgba, 0, 2, state);
+                    paint_scopes(ui, &rgba, 2, 0, state);
+                    paint_scopes(ui, &rgba[..15], 2, 2, state);
+                    paint_scopes(ui, &rgba, u32::MAX, u32::MAX, state);
+                    render_scopes_panel(ui, &[], 0, 0, state);
+                }
+            });
+        });
     }
 }

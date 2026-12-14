@@ -496,7 +496,7 @@ impl SseProvider {
 ///   assumption is documented here rather than joining
 ///   multi-`data:` events.
 /// - OpenAI: `choices[0].delta.content` is extracted with the
-///   shared [`content_value_to_text`] helper (string as-is, array
+///   shared `content_value_to_text` helper (string as-is, array
 ///   parts joined, exactly like `message.content` in
 ///   [`parse_openai_response`]). Chunks with no content (role-only
 ///   first chunk, finish-reason chunk) and empty-string content
@@ -538,7 +538,7 @@ pub struct SseParser {
 }
 
 impl Default for SseParser {
-    /// Equivalent to `SseParser::new(SseProvider::OpenAi)`.
+    // Equivalent to `SseParser::new(SseProvider::OpenAi)`.
     fn default() -> Self {
         Self::new(SseProvider::OpenAi)
     }
@@ -1879,7 +1879,7 @@ data: {"type":"message_stop"}
         let long = "x".repeat(300);
         parser.feed(&format!(
             "data: {}\n",
-            json!({"error": {"message": long}})
+            json!({"error": {"message": long.clone()}})
         ));
         parser.feed("data: {\"error\":{\"message\":\"second\"}}\n");
         let recorded = parser.take_error().expect("error recorded");

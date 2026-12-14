@@ -1244,7 +1244,7 @@ fn bwf_copy_text_field(chunk: &mut [u8], offset: usize, width: usize, text: &str
 /// Text is sanitized per [`bwf_copy_text_field`]: truncated to the
 /// field width on a character boundary, stopped at an embedded NUL,
 /// and NUL-padded. Pure and total: never fails and always returns
-/// exactly [`BWF_BEXT_FIXED_SIZE`] bytes.
+/// exactly 602 bytes.
 pub fn bwf_bext_chunk(
     description: &str,
     originator: &str,
@@ -1279,8 +1279,9 @@ pub fn bwf_bext_chunk(
 /// - The header must be `RIFF`/`WAVE` (RF64 is rejected) and the
 ///   RIFF size must equal the file length minus 8, i.e. `wav_bytes`
 ///   must be one complete file, not a prefix or a stream placeholder.
-/// - Every chunk header and declared payload (plus its pad byte)
-///   must fit inside the file; a truncated final chunk is malformed.
+/// - Every chunk header and declared payload must fit inside the
+///   file; a truncated final chunk is malformed. Chunk payloads are
+///   walked with their even-alignment pad byte.
 /// - Exactly one `fmt ` chunk (payload at least 16 bytes) must
 ///   precede exactly one `data` chunk, and no `bext` chunk may
 ///   already be present (inserting a second one would leave readers
@@ -1378,12 +1379,9 @@ pub fn insert_bext_into_wav(wav_bytes: &[u8], bext: &[u8]) -> Result<Vec<u8>, St
         } else if chunk_id == *b"bext" {
             return Err("malformed WAV: already contains a bext chunk".to_string());
         }
-        // Advance past the payload and its pad byte. A final
-        // odd-sized chunk whose pad byte is the last RIFF byte is
-        // still well-formed: `offset` then lands one past the end
-        // and the loop simply ends. (The RIFF size check above has
-        // already pinned the file length, so a missing pad byte
-        // inside the file cannot occur here.)
+        // Advance past the payload and its pad byte. For a final
+        // odd-sized chunk `offset` may land one past the end (pad
+        // byte omitted at EOF) and the loop simply ends.
         offset = payload_end + (chunk_size_usize % 2);
     }
     if !fmt_seen {
@@ -2836,7 +2834,7 @@ mod tests {
         assert_eq!(short[320 + 10], 0);
 
         // An embedded NUL terminates the copied text.
-        let with_nul = format!("ab{}cd", 0u8 as char);
+        let with_nul = format!("ab{}cd", (0u8 as char));
         let bext = bwf_bext_chunk(&with_nul, "", "", 0);
         assert_eq!(&bext[0..2], b"ab");
         assert_eq!(bext[2], 0);
@@ -2855,7 +2853,7 @@ mod tests {
     }
 
     fn fx_wav(chunks: &[Vec<u8>]) -> Vec<u8> {
-        let body_len: usize = chunks.iter().map(Vec::len).sum();
+        let body_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
         let mut wav: Vec<u8> = Vec::new();
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&((body_len + 4) as u32).to_le_bytes());

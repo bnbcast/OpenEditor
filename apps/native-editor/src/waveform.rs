@@ -926,7 +926,7 @@ pub(crate) fn waveform_scope_intensity(count: u32, max: u32) -> f32 {
 ///   `0.2126*R + 0.7152*G + 0.0722*B` (unrounded float, `0.0..=255.0`);
 /// - each pixel adds one count to each of the bin's three channel
 ///   slots (`[red, green, blue]`, see [`WaveformScopeData`]) at
-///   `bin_index``(x_bucket, luma_row, scope_width)`, so every
+///   `bin_index(x_bucket, luma_row, scope_width)`, so every
 ///   channel's bins sum to `width * height`.
 ///
 /// Sanitizing: returns `None` when `width`, `height`, `scope_width`,

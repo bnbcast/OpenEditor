@@ -78,7 +78,11 @@
 //! the P0 cuts-only video-only concat shape on top of those.
 //! [`export_specs_from_project`] (Phase 0) snapshots a typed
 //! [`model::Project`] into those specs plus the audio mixdown's
-//! [`crate::audio_mixdown::MixdownClip`]s. [`run_concat_stage`]
+//! [`crate::audio_mixdown::MixdownClip`]s;
+//! [`export_specs_from_project_ranged`] (T1723) is its range-aware
+//! variant: `None` is byte-identical to the base extractor, and
+//! `Some((start, end))` trims/rebases the video and audio specs to
+//! the clamped range. [`run_concat_stage`]
 //! (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, stage `'video'`) is the
 //! spawning runner for [`build_concat_export_args`],
 //! [`run_final_mux_stage`] (stage `'mux'`) is the spawning runner for
@@ -523,10 +527,7 @@ pub fn smart_render_eligible(settings: &ExportSettings, sources: &[(u32, u32)]) 
 /// `resolution_hint_label((settings.width, settings.height),
 /// suggest_export_resolution(&source_dims))` and this hint
 /// side by side when each returns `Some`.
-pub fn smart_render_hint(
-    settings: &ExportSettings,
-    sources: &[(u32, u32)],
-) -> Option<String> {
+pub fn smart_render_hint(settings: &ExportSettings, sources: &[(u32, u32)]) -> Option<String> {
     if smart_render_eligible(settings, sources) {
         Some("Source-matched (no scaling)".to_string())
     } else {
@@ -3459,6 +3460,182 @@ fn extractor_audio_clip_capable(
     }
 }
 
+/// Trim extracted [`crate::audio_mixdown::MixdownClip`]s to the
+/// half-open timeline range `[range_start, range_end)` (range-aware
+/// extraction, T1723): the post-extraction counterpart of the video
+/// trimming in `export_specs_from_project_core`, applied only when a
+/// range was requested -- with no range the delegated extractor's
+/// output is returned untouched.
+///
+/// A clip's timeline span is
+/// `[timeline_start_sec, timeline_start_sec + effective_duration_sec())`
+/// (where the effective duration is `(source_out_sec -
+/// source_in_sec) / speed`, per
+/// [`crate::audio_mixdown::MixdownClip::effective_duration_sec`]).
+/// Clips whose span does not overlap the range (including boundary
+/// touches: the span ends exactly at `range_start`, or starts exactly
+/// at `range_end`) and clips with a non-finite/non-positive effective
+/// duration are dropped. Kept clips are trimmed with the speed-aware
+/// math mirroring the video side -- the source offset is the timeline
+/// offset times `speed` (`source delta = timeline delta * speed`) --
+/// and rebased so the range start is timeline `0`:
+/// `source_in_sec += (intersect_start - clip_start) * speed`,
+/// `source_out_sec = source_in_sec + intersect_duration * speed`,
+/// `timeline_start_sec = intersect_start - range_start`. Fades are
+/// timeline-domain (post-speed), so each fade is clipped to its
+/// overlap with the retained window: the fade-in interval
+/// `[0, fade_in_sec]` and the fade-out interval
+/// `[effective_duration - fade_out_sec, effective_duration]` are
+/// intersected with `[left_trim, left_trim + intersect_duration]`
+/// (relative clip offsets), keeping a trimmed clip's fades inside its
+/// new effective duration instead of leaving an over-long fade the
+/// mixdown builder would reject.
+fn trim_mixdown_clips_to_range(
+    clips: Vec<crate::audio_mixdown::MixdownClip>,
+    range_start: f64,
+    range_end: f64,
+) -> Vec<crate::audio_mixdown::MixdownClip> {
+    fn overlap_len(start: f64, end: f64, window_start: f64, window_end: f64) -> f64 {
+        (end.min(window_end) - start.max(window_start)).max(0.0)
+    }
+    let mut trimmed = Vec::with_capacity(clips.len());
+    for mut clip in clips {
+        let effective_duration_sec = clip.effective_duration_sec();
+        if !effective_duration_sec.is_finite() || effective_duration_sec <= 0.0 {
+            continue;
+        }
+        let clip_start = clip.timeline_start_sec;
+        let clip_end = clip_start + effective_duration_sec;
+        let intersect_start = clip_start.max(range_start);
+        let intersect_end = clip_end.min(range_end);
+        if intersect_end <= intersect_start {
+            continue;
+        }
+        // Source seconds advance at `speed` source seconds per
+        // timeline second (the inverse of the effective-duration
+        // division above), so a timeline trim of `left_trim_sec`
+        // removes `left_trim_sec * speed` of source.
+        let speed = clip.speed;
+        let left_trim_sec = intersect_start - clip_start;
+        let intersect_duration_sec = intersect_end - intersect_start;
+        let source_in_sec = clip.source_in_sec + left_trim_sec * speed;
+        clip.source_out_sec = source_in_sec + intersect_duration_sec * speed;
+        clip.source_in_sec = source_in_sec;
+        let window_start_sec = left_trim_sec;
+        let window_end_sec = left_trim_sec + intersect_duration_sec;
+        clip.fade_in_sec =
+            overlap_len(0.0, clip.fade_in_sec, window_start_sec, window_end_sec);
+        clip.fade_out_sec = overlap_len(
+            effective_duration_sec - clip.fade_out_sec,
+            effective_duration_sec,
+            window_start_sec,
+            window_end_sec,
+        );
+        clip.timeline_start_sec = intersect_start - range_start;
+        trimmed.push(clip);
+    }
+    trimmed
+}
+
+/// Range-aware snapshot of a typed project into the two P0 builder
+/// specs plus duration, completing the export-dialog range preference
+/// (T1723): identical to [`export_specs_from_project`] when `range`
+/// is `None`, and a trimmed slice of that snapshot when it is
+/// `Some((start, end))`. Pure, like the base extractor: no I/O, no
+/// spawn, never a partial spec; failures are `stage 'extract': ...`
+/// named `Err`s exactly once.
+///
+/// `range: None` delegates to the shared core with no range and is
+/// byte-identical to [`export_specs_from_project`]: same specs, same
+/// audio clips (the mixdown delegation untouched), same returned
+/// duration, and the same error strings in the same precedence -- the
+/// full-file mapping and validation the base extractor documents
+/// apply verbatim.
+///
+/// `range: Some((start, end))` is sanitized first: both bounds must
+/// be finite with `0 <= start < end`, otherwise a `stage 'extract'`
+/// `Err` naming the range. The end is then clamped to the timeline
+/// end, defined here as the sanitized
+/// [`model::Timeline::max_clip_end`] (finite and `> 0`, else `0`) --
+/// deliberately *not* the stored `timeline.duration`, which may run
+/// past the last clip: a range end beyond the last clip end clamps
+/// down to it, and a range start at or beyond it (empty clamped
+/// range) is an `Err` naming the range. The returned duration is the
+/// clamped length `clamped_end - start`.
+///
+/// Validation scope: the chosen visible video track is validated
+/// exactly as in the base extractor -- every clip on it, including
+/// clips the range will drop (speed `!= 1`, unsupported features,
+/// unresolvable media, the past-media-end guard on the *untrimmed*
+/// span, and the project-level rejects) -- and trimming happens on
+/// the validated specs afterwards. A range therefore never exempts
+/// an out-of-range clip from the track's own validation; it only
+/// slices the resulting specs.
+///
+/// Video trimming: clips whose timeline span `[start_time,
+/// start_time + (out_sec - in_sec) / speed_rate)` overlaps the
+/// half-open clamped range `[start, clamped_end)` are kept (boundary
+/// touches do not overlap), where `speed_rate` is the clip's `speed`
+/// (`None` = 1; kept clips already passed the `!= 1` reject, so this
+/// is 1 within tolerance -- the math is written generally, mirroring
+/// [`crate::audio_mixdown::MixdownClip::effective_duration_sec`]).
+/// Each kept spec is trimmed to the intersection:
+/// `in_sec += (intersect_start - clip_start) * speed_rate`,
+/// `out_sec = in_sec + intersect_duration * speed_rate`, and
+/// `timeline_start` is rebased by minus the range start
+/// (`intersect_start - start`), so the specs run back-to-back from
+/// `0` -- the concat builder concatenates in slice order and ignores
+/// absolute placement anyway, but the rebased values stay honest
+/// timeline positions within the ranged export. Contiguity is then
+/// judged on the rebased kept specs: the first kept clip must cover
+/// the range start (rebased start within `1e-3` of `0`; a range
+/// starting in a gap is a `gap` `Err` naming the clip and the range
+/// start), and a gap or overlap *between kept clips* is still an
+/// `Err` naming the kept indices and clip ids, exactly as the base
+/// extractor rejects internal gaps. A trailing portion of the range
+/// past the last kept clip is not an error (mirroring the base
+/// extractor returning a stored duration past the last clip end). If
+/// no video clip overlaps the range, extraction is an `Err` naming
+/// the range.
+///
+/// Audio trimming: the mixdown clips come from the same delegation
+/// as the base extractor and are then post-trimmed by
+/// `trim_mixdown_clips_to_range` (see its docs): intersected with the
+/// clamped range on their speed-adjusted timeline spans, source
+/// times shifted by `timeline delta * speed`, timeline starts
+/// rebased by minus the range start, fades clipped to the retained
+/// window, and clips outside the range dropped. An all-dropped audio
+/// result is simply empty (video-only ranged export), never an
+/// error. The `sample_rate != 48000` project reject applies as in
+/// the base extractor.
+pub fn export_specs_from_project_ranged(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    width: u32,
+    height: u32,
+    range: Option<(f64, f64)>,
+) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+    export_specs_from_project_core(project, media_paths, width, height, range)
+}
+
+/// Pure snapshot of a typed project into the two P0 builder specs,
+/// the audio mixdown clips, and the timeline duration (see
+/// [`export_specs_from_project_ranged`] for the range-aware variant).
+///
+/// Delegates to [`export_specs_from_project_ranged`] with
+/// `range: None`, so the specs, audio clips, returned duration, and
+/// every error string are exactly the full-file behaviour the shared
+/// core documents below -- this entry point's behaviour is unchanged
+/// by the range-aware refactor.
+pub fn export_specs_from_project(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+    export_specs_from_project_ranged(project, media_paths, width, height, None)
+}
+
 /// Pure snapshot of a typed project into the two P0 builder specs
 /// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 0, §4): the cuts-only video
 /// [`ExportClipSpec`]s, the audio [`crate::audio_mixdown::MixdownClip`]s,
@@ -3539,11 +3716,12 @@ fn extractor_audio_clip_capable(
 /// Duration (§4.1): `max(timeline.duration, timeline.max_clip_end())`
 /// with non-finite/non-positive fields sanitized to 0; the result
 /// must be finite and > 0.
-pub fn export_specs_from_project(
+fn export_specs_from_project_core(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
+    range: Option<(f64, f64)>,
 ) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
     // Contiguity tolerance (spec §4.2): first clip at 0, each next
     // clip within this of the previous clip's end.
@@ -3559,6 +3737,31 @@ pub fn export_specs_from_project(
             "stage 'extract': height must be positive and even (got {height})"
         ));
     }
+
+    // Range-aware extraction (T1723): sanitize the optional range up
+    // front (after the dimension checks, so a bad size still errors
+    // first exactly as before). Only the basic shape is judged here;
+    // clamping the end to the timeline end happens on the ranged
+    // branch below, where the sanitized timeline end is in hand.
+    // `None` skips this entirely and keeps the full-file behaviour
+    // byte-identical.
+    let sanitized_range: Option<(f64, f64)> = match range {
+        Some((range_start, range_end)) => {
+            if !range_start.is_finite()
+                || !range_end.is_finite()
+                || range_start < 0.0
+                || range_start >= range_end
+            {
+                return Err(format!(
+                    "stage 'extract': range ({range_start}, {range_end}) is \
+                     invalid: range must be finite with 0 <= start < end \
+                     (got start {range_start}, end {range_end})"
+                ));
+            }
+            Some((range_start, range_end))
+        }
+        None => None,
+    };
 
     // Exactly one visible visual track (with clips); hidden tracks
     // are skipped wholesale and audio tracks are not visual.
@@ -3887,78 +4090,210 @@ pub fn export_specs_from_project(
     // Timeline order: sort the chosen track's clips by start_time.
     mapped.sort_by(|a, b| a.0.start_time.total_cmp(&b.0.start_time));
 
-    // Contiguity (spec §4.2): the concat builder butt-joins in slice
-    // order, so a leading gap, an interior gap, or an overlap would
-    // be silently dropped/misrendered -- reject naming both indices.
-    for (index, (clip, spec)) in mapped.iter().enumerate() {
-        if index == 0 {
-            if clip.start_time < -TOL_SEC {
-                return Err(format!(
-                    "stage 'extract': clips[0] (clip {}): start_time {} must be 0 \
-                     (cuts-only P0)",
-                    clip.id, clip.start_time
-                ));
+    // Branch on the range (T1723): with no range, the contiguity and
+    // duration passes below are the original full-file ones verbatim
+    // (same specs, same errors, same duration); with a range, the
+    // validated specs are trimmed to the clamped range, rebased to
+    // 0, and contiguity/duration are judged in range coordinates.
+    let mut effective_range = sanitized_range;
+    let video_clips: Vec<ExportClipSpec>;
+    let duration_sec: f64;
+    if let Some((range_start, range_end_raw)) = sanitized_range {
+        // Clamp the end to the timeline end, defined as the sanitized
+        // `max_clip_end` (the same sanitization the full-file
+        // duration pass applies) -- deliberately not the stored
+        // `timeline.duration`, which may run past the last clip.
+        let timeline_end = {
+            let clip_end = project.timeline.max_clip_end();
+            if clip_end.is_finite() && clip_end > 0.0 {
+                clip_end
+            } else {
+                0.0
             }
-            if spec.timeline_start > TOL_SEC {
-                return Err(format!(
-                    "stage 'extract': gap before first clip clips[0] (clip {}): \
-                     start_time {} must be 0; gaps are not supported yet \
-                     (cuts-only P0)",
-                    clip.id, clip.start_time
-                ));
-            }
-            continue;
-        }
-        let (prev_clip, prev_spec) = &mapped[index - 1];
-        let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
-        let delta = spec.timeline_start - prev_end;
-        if delta > TOL_SEC {
+        };
+        let range_end = range_end_raw.min(timeline_end);
+        if range_end <= range_start {
             return Err(format!(
-                "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
-                 leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
-                 are not supported yet (cuts-only P0)",
-                clip.id, spec.timeline_start, index - 1, prev_clip.id
+                "stage 'extract': range ({range_start}, {range_end_raw}) is \
+                 invalid: range start {range_start} is at or beyond the \
+                 timeline end {timeline_end} (max clip end); the clamped \
+                 range ({range_start}, {range_end}) is empty"
             ));
         }
-        if delta < -TOL_SEC {
-            return Err(format!(
-                "stage 'extract': overlap at clips[{index}] (clip {}): start {} \
-                 overlaps clips[{}] (clip {}) ending at {prev_end}; overlaps are \
-                 not supported yet (cuts-only P0)",
-                clip.id, spec.timeline_start, index - 1, prev_clip.id
+        effective_range = Some((range_start, range_end));
+
+        // Trim each validated spec to its intersection with the
+        // half-open clamped range `[range_start, range_end)`. The
+        // clip's timeline span ends at
+        // `start_time + (out_sec - in_sec) / speed_rate` (the
+        // inverse of the source-span math, mirroring
+        // `MixdownClip::effective_duration_sec`); `speed_rate` is
+        // the clip's validated speed (`None` = 1, and anything else
+        // already passed the `!= 1` reject above, so this is 1
+        // within tolerance -- written generally regardless).
+        // Boundary touches (`clip_end == range_start` or
+        // `clip_start == range_end`) have an empty intersection and
+        // drop, as do clips wholly outside the range.
+        let mut kept: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
+        for (clip, spec) in &mapped {
+            let speed_rate = clip.speed.unwrap_or(1.0);
+            let clip_start = clip.start_time;
+            let clip_end = clip_start + (spec.out_sec - spec.in_sec) / speed_rate;
+            let intersect_start = clip_start.max(range_start);
+            let intersect_end = clip_end.min(range_end);
+            if intersect_end <= intersect_start {
+                continue;
+            }
+            let in_sec = spec.in_sec + (intersect_start - clip_start) * speed_rate;
+            let out_sec = in_sec + (intersect_end - intersect_start) * speed_rate;
+            kept.push((
+                *clip,
+                ExportClipSpec {
+                    source: spec.source.clone(),
+                    in_sec,
+                    out_sec,
+                    // Rebased by minus the range start, so the kept
+                    // specs run back-to-back from 0.
+                    timeline_start: intersect_start - range_start,
+                    width: spec.width,
+                    height: spec.height,
+                },
             ));
         }
-    }
+        if kept.is_empty() {
+            return Err(format!(
+                "stage 'extract': range ({range_start}, {range_end}) contains \
+                 no eligible video clips: no clip overlaps the range \
+                 (cuts-only P0)"
+            ));
+        }
 
-    let video_clips: Vec<ExportClipSpec> =
-        mapped.into_iter().map(|(_, spec)| spec).collect();
-    if video_clips.is_empty() {
-        return Err(
-            "stage 'extract': no eligible video clips: no visible video track with clips"
-                .to_string(),
-        );
-    }
+        // Contiguity on the rebased kept specs, mirroring the
+        // full-file pass: the first kept clip must cover the range
+        // start, and a gap or overlap between kept clips still
+        // errors (naming the kept indices and clip ids). Range
+        // portions before the first kept clip outside tolerance and
+        // interior gaps are the same builder-unrepresentable shapes
+        // as in the full-file pass; a trailing portion past the last
+        // kept clip is not judged (the returned duration is the
+        // clamped range length), mirroring a stored duration past
+        // the last clip end.
+        for (index, (clip, spec)) in kept.iter().enumerate() {
+            if index == 0 {
+                if clip.start_time < -TOL_SEC {
+                    return Err(format!(
+                        "stage 'extract': clips[0] (clip {}): start_time {} must be 0 \
+                         (cuts-only P0)",
+                        clip.id, clip.start_time
+                    ));
+                }
+                if spec.timeline_start > TOL_SEC {
+                    return Err(format!(
+                        "stage 'extract': gap before first kept clip clips[0] \
+                         (clip {}): start {} leaves a gap after range start \
+                         {range_start}; gaps are not supported yet (cuts-only P0)",
+                        clip.id,
+                        spec.timeline_start + range_start
+                    ));
+                }
+                continue;
+            }
+            let (prev_clip, prev_spec) = &kept[index - 1];
+            let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
+            let delta = spec.timeline_start - prev_end;
+            if delta > TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
+                     leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
+                     are not supported yet (cuts-only P0)",
+                    clip.id, spec.timeline_start, index - 1, prev_clip.id
+                ));
+            }
+            if delta < -TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': overlap at clips[{index}] (clip {}): start {} \
+                     overlaps clips[{}] (clip {}) ending at {prev_end}; overlaps are \
+                     not supported yet (cuts-only P0)",
+                    clip.id, spec.timeline_start, index - 1, prev_clip.id
+                ));
+            }
+        }
 
-    // Duration (spec §4.1): the stored timeline duration and the
-    // furthest clip end, sanitized, whichever is larger.
-    let stored_duration = project.timeline.duration;
-    let stored = if stored_duration.is_finite() && stored_duration > 0.0 {
-        stored_duration
+        video_clips = kept.into_iter().map(|(_, spec)| spec).collect();
+        duration_sec = range_end - range_start;
     } else {
-        0.0
-    };
-    let clip_end = project.timeline.max_clip_end();
-    let clip_end = if clip_end.is_finite() && clip_end > 0.0 {
-        clip_end
-    } else {
-        0.0
-    };
-    let duration_sec = stored.max(clip_end);
-    if !duration_sec.is_finite() || duration_sec <= 0.0 {
-        return Err(format!(
-            "stage 'extract': timeline duration must be finite and > 0 (got \
-             duration {stored_duration}, max clip end {clip_end})"
-        ));
+        // Contiguity (spec §4.2): the concat builder butt-joins in slice
+        // order, so a leading gap, an interior gap, or an overlap would
+        // be silently dropped/misrendered -- reject naming both indices.
+        for (index, (clip, spec)) in mapped.iter().enumerate() {
+            if index == 0 {
+                if clip.start_time < -TOL_SEC {
+                    return Err(format!(
+                        "stage 'extract': clips[0] (clip {}): start_time {} must be 0 \
+                         (cuts-only P0)",
+                        clip.id, clip.start_time
+                    ));
+                }
+                if spec.timeline_start > TOL_SEC {
+                    return Err(format!(
+                        "stage 'extract': gap before first clip clips[0] (clip {}): \
+                         start_time {} must be 0; gaps are not supported yet \
+                         (cuts-only P0)",
+                        clip.id, clip.start_time
+                    ));
+                }
+                continue;
+            }
+            let (prev_clip, prev_spec) = &mapped[index - 1];
+            let prev_end = prev_spec.timeline_start + (prev_spec.out_sec - prev_spec.in_sec);
+            let delta = spec.timeline_start - prev_end;
+            if delta > TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
+                     leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
+                     are not supported yet (cuts-only P0)",
+                    clip.id, spec.timeline_start, index - 1, prev_clip.id
+                ));
+            }
+            if delta < -TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': overlap at clips[{index}] (clip {}): start {} \
+                     overlaps clips[{}] (clip {}) ending at {prev_end}; overlaps are \
+                     not supported yet (cuts-only P0)",
+                    clip.id, spec.timeline_start, index - 1, prev_clip.id
+                ));
+            }
+        }
+
+        video_clips = mapped.into_iter().map(|(_, spec)| spec).collect();
+        if video_clips.is_empty() {
+            return Err(
+                "stage 'extract': no eligible video clips: no visible video track with clips"
+                    .to_string(),
+            );
+        }
+
+        // Duration (spec §4.1): the stored timeline duration and the
+        // furthest clip end, sanitized, whichever is larger.
+        let stored_duration = project.timeline.duration;
+        let stored = if stored_duration.is_finite() && stored_duration > 0.0 {
+            stored_duration
+        } else {
+            0.0
+        };
+        let clip_end = project.timeline.max_clip_end();
+        let clip_end = if clip_end.is_finite() && clip_end > 0.0 {
+            clip_end
+        } else {
+            0.0
+        };
+        duration_sec = stored.max(clip_end);
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return Err(format!(
+                "stage 'extract': timeline duration must be finite and > 0 (got \
+                 duration {stored_duration}, max clip end {clip_end})"
+            ));
+        }
     }
 
     // The one project-level §4.3 reject applied here: the mixdown
@@ -4011,6 +4346,17 @@ pub fn export_specs_from_project(
         crate::audio_mixdown::mixdown_clips_from_project(&filtered, media_paths)
     } else {
         crate::audio_mixdown::mixdown_clips_from_project(project, media_paths)
+    };
+
+    // Range-aware audio (T1723): with no range the delegation above
+    // is returned untouched; with a range, the extracted clips are
+    // post-trimmed to the same clamped, rebased range as the video
+    // specs (the delegated extractor itself takes no window).
+    let audio_clips = match effective_range {
+        Some((range_start, range_end)) => {
+            trim_mixdown_clips_to_range(audio_clips, range_start, range_end)
+        }
+        None => audio_clips,
     };
 
     Ok((video_clips, audio_clips, duration_sec))
@@ -6367,6 +6713,198 @@ mod tests {
     }
 
     #[test]
+    fn suggest_export_resolution_mode_ties_and_invalid() {
+        // Empty and all-invalid (either dimension 0) yield no suggestion.
+        assert_eq!(suggest_export_resolution(&[]), None);
+        assert_eq!(suggest_export_resolution(&[(0, 0)]), None);
+        assert_eq!(
+            suggest_export_resolution(&[(0, 1080), (1920, 0), (0, 0)]),
+            None
+        );
+
+        // A single valid pair suggests itself; invalid pairs are
+        // ignored rather than counted.
+        assert_eq!(suggest_export_resolution(&[(640, 360)]), Some((640, 360)));
+        assert_eq!(
+            suggest_export_resolution(&[(0, 0), (1280, 720), (1920, 0), (0, 720)]),
+            Some((1280, 720))
+        );
+
+        // Mode (highest count) wins, even over a larger-area pair
+        // that occurs fewer times.
+        assert_eq!(
+            suggest_export_resolution(&[(3840, 2160), (1280, 720), (1280, 720)]),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            suggest_export_resolution(&[
+                (0, 0),
+                (1920, 1080),
+                (0, 5),
+                (1920, 1080),
+                (1280, 720),
+            ]),
+            Some((1920, 1080))
+        );
+
+        // Count tie -> largest area wins, regardless of order.
+        assert_eq!(
+            suggest_export_resolution(&[
+                (1280, 720),
+                (1920, 1080),
+                (1280, 720),
+                (1920, 1080),
+            ]),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            suggest_export_resolution(&[
+                (1920, 1080),
+                (1280, 720),
+                (1920, 1080),
+                (1280, 720),
+            ]),
+            Some((1920, 1080))
+        );
+
+        // Count and area tie (transposed pairs, equal area) ->
+        // earliest first occurrence wins, in both orders.
+        assert_eq!(
+            suggest_export_resolution(&[(200, 100), (100, 200)]),
+            Some((200, 100))
+        );
+        assert_eq!(
+            suggest_export_resolution(&[(100, 200), (200, 100)]),
+            Some((100, 200))
+        );
+
+        // Area is computed in u64: (3 * u32::MAX) exceeds
+        // (u32::MAX * 2) (and would overflow a u32 product).
+        assert_eq!(
+            suggest_export_resolution(&[(u32::MAX, 2), (3, u32::MAX)]),
+            Some((3, u32::MAX))
+        );
+    }
+
+    #[test]
+    fn resolution_hint_label_existence_rule_exact_strings() {
+        // No suggestion -> no label (caller hides the row), for any
+        // current size.
+        assert_eq!(resolution_hint_label((1920, 1080), None), None);
+        assert_eq!(resolution_hint_label((0, 0), None), None);
+
+        // A valid suggestion -> the exact label, when it differs
+        // from current...
+        assert_eq!(
+            resolution_hint_label((1280, 720), Some((1920, 1080))).as_deref(),
+            Some("Source resolution: 1920x1080")
+        );
+        // ...and also when it equals current (existence rule: the
+        // label confirms the current size is the source size).
+        assert_eq!(
+            resolution_hint_label((1920, 1080), Some((1920, 1080))).as_deref(),
+            Some("Source resolution: 1920x1080")
+        );
+        // Zero-dimension suggestions are not usable suggestions.
+        assert_eq!(resolution_hint_label((640, 360), Some((0, 0))), None);
+        assert_eq!(resolution_hint_label((640, 360), Some((0, 1080))), None);
+        assert_eq!(resolution_hint_label((640, 360), Some((1920, 0))), None);
+
+        // Composes with suggest_export_resolution (mode + label).
+        let suggested =
+            suggest_export_resolution(&[(1280, 720), (1920, 1080), (1920, 1080)]);
+        assert_eq!(
+            resolution_hint_label((1280, 720), suggested).as_deref(),
+            Some("Source resolution: 1920x1080")
+        );
+        assert_eq!(
+            resolution_hint_label((1920, 1080), suggest_export_resolution(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn smart_render_eligible_matrix_and_hint() {
+        // `settings()` is 1920x1080; per-case mutations below are
+        // explicit (zero width/height, non-default size).
+        let hint = Some("Source-matched (no scaling)");
+
+        // Eligible: every source exactly matches the settings
+        // (single source, and multiple identical sources).
+        for sources in [
+            &[(1920, 1080)][..],
+            &[(1920, 1080), (1920, 1080)][..],
+            &[(1920, 1080), (1920, 1080), (1920, 1080)][..],
+        ] {
+            assert!(smart_render_eligible(&settings(), sources), "{sources:?}");
+            assert_eq!(smart_render_hint(&settings(), sources).as_deref(), hint);
+        }
+
+        // Not eligible: empty sources (never a vacuous match).
+        assert!(!smart_render_eligible(&settings(), &[]));
+        assert_eq!(smart_render_hint(&settings(), &[]), None);
+
+        // Not eligible: any source differs -- differing pair,
+        // transposed pair, one-dimension-off pairs.
+        for sources in [
+            &[(1280, 720)][..],
+            &[(1080, 1920)][..],
+            &[(1920, 720)][..],
+            &[(1280, 1080)][..],
+        ] {
+            assert!(!smart_render_eligible(&settings(), sources), "{sources:?}");
+            assert_eq!(smart_render_hint(&settings(), sources), None);
+        }
+
+        // Not eligible: dominant/mode source matches but another
+        // source differs (narrow all-sources rule, unlike the
+        // mode suggestion which would return 1920x1080 here).
+        let mixed = [(1920, 1080), (1920, 1080), (1280, 720)];
+        assert_eq!(suggest_export_resolution(&mixed), Some((1920, 1080)));
+        assert!(!smart_render_eligible(&settings(), &mixed));
+        assert_eq!(smart_render_hint(&settings(), &mixed), None);
+
+        // Not eligible: any invalid (zero-dimension) source, even
+        // alongside a matching one.
+        for sources in [&[(0, 0)][..], &[(0, 1080)][..], &[(1920, 0)][..]] {
+            assert!(!smart_render_eligible(&settings(), sources), "{sources:?}");
+            assert_eq!(smart_render_hint(&settings(), sources), None);
+        }
+        let with_invalid = [(1920, 1080), (0, 0)];
+        assert!(!smart_render_eligible(&settings(), &with_invalid));
+        assert_eq!(smart_render_hint(&settings(), &with_invalid), None);
+
+        // Not eligible: zero settings dimensions, even when a
+        // source pair equals them exactly (sanitize: 0 -> false).
+        let mut zero_width = settings();
+        zero_width.width = 0;
+        assert!(!smart_render_eligible(&zero_width, &[(0, 1080)]));
+        assert!(!smart_render_eligible(&zero_width, &[(1920, 1080)]));
+        assert_eq!(smart_render_hint(&zero_width, &[(0, 1080)]), None);
+
+        let mut zero_height = settings();
+        zero_height.height = 0;
+        assert!(!smart_render_eligible(&zero_height, &[(1920, 0)]));
+        assert!(!smart_render_eligible(&zero_height, &[(1920, 1080)]));
+        assert_eq!(smart_render_hint(&zero_height, &[(1920, 0)]), None);
+
+        let mut zero_both = settings();
+        zero_both.width = 0;
+        zero_both.height = 0;
+        assert!(!smart_render_eligible(&zero_both, &[(0, 0)]));
+        assert_eq!(smart_render_hint(&zero_both, &[(0, 0)]), None);
+
+        // Eligible at a non-default settings size too (rule is
+        // settings-vs-sources equality, not a hardcoded 1080p).
+        let mut small = settings();
+        small.width = 1280;
+        small.height = 720;
+        assert!(smart_render_eligible(&small, &[(1280, 720), (1280, 720)]));
+        assert_eq!(smart_render_hint(&small, &[(1280, 720)]).as_deref(), hint);
+        assert!(!smart_render_eligible(&small, &[(1920, 1080)]));
+    }
+
+    #[test]
     fn concat_filter_complex_exact_strings_and_edges() {
         // Fewer than two inputs cannot be concatenated.
         assert_eq!(concat_filter_complex(0), None);
@@ -8106,6 +8644,408 @@ mod tests {
         assert_eq!(video.len(), 2);
         assert_eq!(audio.len(), 1, "{audio:?}");
         assert_eq!(audio[0].source_out_sec, 4.0);
+    }
+
+    // --- ranged extraction: export_specs_from_project_ranged (T1723) --
+
+    #[test]
+    fn export_specs_ranged_none_identical_to_existing_fn() {
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let existing =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("base fixture extracts");
+        let ranged_none = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            None,
+        )
+        .expect("base fixture extracts ranged with None");
+        assert_eq!(ranged_none, existing);
+
+        // Error identity: an interior gap and a bad output width fail
+        // with exactly the existing fn's strings.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let existing_err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("gap must fail");
+        let ranged_err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            None,
+        )
+        .expect_err("gap must fail ranged with None");
+        assert_eq!(ranged_err, existing_err);
+
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let existing_err = export_specs_from_project(&project, &export_spec_fx_paths, 1281, 720)
+            .expect_err("odd width must fail");
+        let ranged_err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1281,
+            720,
+            None,
+        )
+        .expect_err("odd width must fail ranged with None");
+        assert_eq!(ranged_err, existing_err);
+    }
+
+    #[test]
+    fn export_specs_ranged_middle_slice_exact_specs_and_audio_rebase() {
+        // clip-a [0, 2.5) in 0.5..3.0, clip-b [2.5, 4.0) in 1.0..2.5,
+        // audio [0, 4.0) in 0.0..4.0. Range (1.0, 3.0) cuts clip-a's
+        // head/tail of the range mid-clip and clip-b at the range end.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("middle slice extracts");
+        assert_eq!(
+            video,
+            vec![
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-a.mp4"),
+                    in_sec: 1.5,
+                    out_sec: 3.0,
+                    timeline_start: 0.0,
+                    width: 1280,
+                    height: 720,
+                },
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-b.mp4"),
+                    in_sec: 1.0,
+                    out_sec: 1.5,
+                    timeline_start: 1.5,
+                    width: 1280,
+                    height: 720,
+                },
+            ]
+        );
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
+        assert_eq!(duration, 2.0);
+        // Audio trimmed to the same range and rebased to 0.
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source, PathBuf::from("media/m-au.mp4"));
+        assert_eq!(audio[0].source_in_sec, 1.0);
+        assert_eq!(audio[0].source_out_sec, 3.0);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+        assert_eq!(audio[0].speed, 1.0);
+        assert_eq!(audio[0].fade_in_sec, 0.0);
+        assert_eq!(audio[0].fade_out_sec, 0.0);
+        assert!((audio[0].gain - 0.2).abs() < 1e-6, "gain {}", audio[0].gain);
+    }
+
+    #[test]
+    fn export_specs_ranged_edge_partials_outside_dropped_and_end_clamped() {
+        let project = export_spec_fx_parse(export_spec_fx_base());
+
+        // Range ending exactly at clip-b's start: clip-b only touches
+        // the range and drops; clip-a keeps its tail partial.
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.0, 2.5)),
+        )
+        .expect("tail-of-clip-a slice extracts");
+        assert_eq!(
+            video,
+            vec![ExportClipSpec {
+                source: PathBuf::from("media/m-a.mp4"),
+                in_sec: 2.5,
+                out_sec: 3.0,
+                timeline_start: 0.0,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        assert_eq!(duration, 0.5);
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source_in_sec, 2.0);
+        assert_eq!(audio[0].source_out_sec, 2.5);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+
+        // Range starting exactly at clip-b's start: clip-a ends at
+        // the range start and drops; clip-b is kept whole, rebased.
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.5, 4.0)),
+        )
+        .expect("clip-b slice extracts");
+        assert_eq!(
+            video,
+            vec![ExportClipSpec {
+                source: PathBuf::from("media/m-b.mp4"),
+                in_sec: 1.0,
+                out_sec: 2.5,
+                timeline_start: 0.0,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        assert_eq!(duration, 1.5);
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source_in_sec, 2.5);
+        assert_eq!(audio[0].source_out_sec, 4.0);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+
+        // Range end past the timeline end clamps to the sanitized
+        // max clip end (4.0 here -- not the stored duration 6.0),
+        // so the returned duration is 1.0, not 97.0.
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((3.0, 100.0)),
+        )
+        .expect("past-end range clamps to the timeline end");
+        assert_eq!(
+            video,
+            vec![ExportClipSpec {
+                source: PathBuf::from("media/m-b.mp4"),
+                in_sec: 1.5,
+                out_sec: 2.5,
+                timeline_start: 0.0,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        assert_eq!(duration, 1.0);
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source_in_sec, 3.0);
+        assert_eq!(audio[0].source_out_sec, 4.0);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+    }
+
+    #[test]
+    fn export_specs_ranged_invalid_ranges_rejected() {
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        for (start, end) in [
+            (2.0, 2.0),
+            (3.0, 1.0),
+            (f64::NAN, 2.0),
+            (1.0, f64::INFINITY),
+            (-1.0, 2.0),
+        ] {
+            let err = export_specs_from_project_ranged(
+                &project,
+                &export_spec_fx_paths,
+                1280,
+                720,
+                Some((start, end)),
+            )
+            .expect_err("invalid range must fail");
+            assert!(err.starts_with("stage 'extract':"), "{err}");
+            assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+            assert!(err.contains("range"), "{err}");
+        }
+
+        // Start beyond the clamped timeline end (max clip end 4.0):
+        // the clamped range is empty, so this is a range Err too.
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((5.0, 10.0)),
+        )
+        .expect_err("range past the timeline end must fail");
+        assert!(err.contains("range") && err.contains("timeline end"), "{err}");
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+
+        // A range lying wholly in a gap overlaps no video clip.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.5, 3.0)),
+        )
+        .expect_err("range in a gap must fail");
+        assert!(
+            err.contains("range") && err.contains("no eligible video clips"),
+            "{err}"
+        );
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+    }
+
+    #[test]
+    fn export_specs_ranged_internal_gap_overlap_and_leading_gap_rejected() {
+        // Interior gap (clip-b starts at 3.0, not 2.5): a range
+        // covering both kept clips still errors on the internal gap.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 4.5)),
+        )
+        .expect_err("internal gap between kept clips must fail");
+        assert!(
+            err.contains("gap") && err.contains("clips[1]") && err.contains("clip-b"),
+            "{err}"
+        );
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+
+        // Range starting inside that gap: the first kept clip does
+        // not cover the range start, so the leading gap errors.
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.75, 4.5)),
+        )
+        .expect_err("range starting in a gap must fail");
+        assert!(
+            err.contains("gap") && err.contains("clip-b") && err.contains("range"),
+            "{err}"
+        );
+
+        // Overlap between kept clips still errors ranged.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 4.0)),
+        )
+        .expect_err("overlap between kept clips must fail");
+        assert!(
+            err.contains("overlap") && err.contains("clips[1]") && err.contains("clip-b"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_ranged_outside_clip_still_validated() {
+        // The chosen track is validated whole before trimming: a
+        // speed-2 clip before the range still rejects the ranged
+        // export (the range slices validated specs, it does not
+        // exempt out-of-range clips from validation).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.5, 4.0)),
+        )
+        .expect_err("out-of-range speed clip must still fail");
+        assert!(err.contains("clip-a") && err.contains("speed"), "{err}");
+    }
+
+    #[test]
+    fn export_specs_ranged_audio_speed_and_fade_trim() {
+        // Audio clip: timeline duration 2.0s (model duration) at
+        // speed 2 from source 1.0, i.e. source span 1.0..5.0 over
+        // timeline [0, 2), with 0.4s/0.6s timeline-domain fades.
+        // Range (0.5, 1.5) trims 0.5s of timeline off each side:
+        // source delta = timeline delta * speed = 1.0s in.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][1]["clips"][0]["duration"] = serde_json::json!(2.0);
+        value["timeline"]["tracks"][1]["clips"][0]["inPoint"] = serde_json::json!(1.0);
+        value["timeline"]["tracks"][1]["clips"][0]["outPoint"] = serde_json::json!(1.0);
+        value["timeline"]["tracks"][1]["clips"][0]["speed"] = serde_json::json!(2.0);
+        value["timeline"]["tracks"][1]["clips"][0]["fade"] =
+            serde_json::json!({"fadeIn": 0.4, "fadeOut": 0.6});
+        let project = export_spec_fx_parse(value);
+
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.5, 1.5)),
+        )
+        .expect("speed/fade audio slice extracts");
+        assert_eq!(duration, 1.0);
+        assert_eq!(
+            video,
+            vec![ExportClipSpec {
+                source: PathBuf::from("media/m-a.mp4"),
+                in_sec: 1.0,
+                out_sec: 2.0,
+                timeline_start: 0.0,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].source, PathBuf::from("media/m-au.mp4"));
+        assert_eq!(audio[0].source_in_sec, 2.0);
+        assert_eq!(audio[0].source_out_sec, 4.0);
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+        assert_eq!(audio[0].speed, 2.0);
+        assert_eq!(audio[0].effective_duration_sec(), 1.0);
+        // Fade-in [0, 0.4] is wholly trimmed away; fade-out
+        // [1.4, 2.0] keeps its overlap with the retained window.
+        assert_eq!(audio[0].fade_in_sec, 0.0);
+        assert!(
+            (audio[0].fade_out_sec - 0.1).abs() < 1e-9,
+            "fade_out {}",
+            audio[0].fade_out_sec
+        );
+        assert!((audio[0].gain - 0.2).abs() < 1e-6, "gain {}", audio[0].gain);
+    }
+
+    #[test]
+    fn export_specs_ranged_audio_outside_range_dropped() {
+        // Audio clip moved to timeline [3, 4): a range over [0, 2)
+        // drops it entirely (empty audio is video-only, not an Err).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][1]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        value["timeline"]["tracks"][1]["clips"][0]["duration"] = serde_json::json!(1.0);
+        value["timeline"]["tracks"][1]["clips"][0]["inPoint"] = serde_json::json!(0.0);
+        value["timeline"]["tracks"][1]["clips"][0]["outPoint"] = serde_json::json!(1.0);
+        let project = export_spec_fx_parse(value);
+
+        let (video, audio, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 2.0)),
+        )
+        .expect("video slice with dropped audio extracts");
+        assert_eq!(duration, 2.0);
+        assert_eq!(
+            video,
+            vec![ExportClipSpec {
+                source: PathBuf::from("media/m-a.mp4"),
+                in_sec: 0.5,
+                out_sec: 2.5,
+                timeline_start: 0.0,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        assert!(audio.is_empty(), "{audio:?}");
     }
 
     // --- temp lifecycle: TempExportDir (spec §5) -----------------------

@@ -1019,6 +1019,202 @@ impl RecordedTake {
 }
 
 // ---------------------------------------------------------------------------
+// Take -> timeline placement (pure helper; app clip creation follow-up)
+//
+// Geometry core for placing a finished [`RecordedTake`] on the timeline:
+// where the clip starts, how long it runs, and where it starts reading
+// the take file. [`RecordedTake`] carries `path`, `duration_sec`, and
+// `device` only (no sample-rate or timeline fields), so placement is
+// purely a function of the take duration in seconds; `path`/`device`
+// stay app concerns (media reference / attribution). The cpal backend
+// is wired, but nothing placed a take on the timeline yet -- this
+// helper is that missing pure core, and creating the actual clip is
+// the app follow-up documented on [`placement_for_take`].
+// ---------------------------------------------------------------------------
+
+/// Where a finished take lands on the timeline, in seconds: clip
+/// start, clip length, and the offset into the take source where the
+/// clip starts reading. Produced by [`placement_for_take`] /
+/// [`placement_for_take_with_settings`]; every field is finite and
+/// `>= 0.0`, with `duration_sec > 0.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TakePlacement {
+    /// Timeline time the clip starts at.
+    pub start_sec: f64,
+    /// Clip length on the timeline: the take duration truncated to
+    /// the punch length and/or the remaining timeline (see
+    /// [`placement_for_take`]).
+    pub duration_sec: f64,
+    /// Offset into the take source where the clip starts reading.
+    /// Always `0.0` for now: truncation cuts the take's tail, it
+    /// never skips the take's head.
+    pub source_in_sec: f64,
+}
+
+/// Pure take -> timeline placement: the geometry of the clip a
+/// finished take becomes, without creating any clip or track.
+///
+/// Rules, in order:
+///
+/// - The take must be usable: non-finite or `<= 0.0`
+///   `take_duration_sec` (NaN / +/-infinity / zero / negative) yields
+///   `None` -- there is nothing to place.
+/// - Punch: with `Some((punch_in, punch_out))` the clip starts at
+///   `punch_in` clamped to `>= 0.0` and runs at most the punch
+///   length (`punch_out` minus that clamped In); the playhead is not consulted
+///   (even a non-finite one). A punch with a non-finite mark, or
+///   with Out at/before the clamped In, is malformed and yields
+///   `None` rather than silently falling back.
+///
+///   Contrast [`placement_for_take_with_settings`], which collapses
+///   an invalid enabled [`PunchSettings`] range to `None` via
+///   [`PunchSettings::range`] and therefore falls back to the
+///   playhead: a direct `Some(..)` here is an explicit assertion
+///   that a punch range exists.
+/// - No punch (`None`): the clip starts at `playhead_sec` clamped to
+///   `>= 0.0`; a non-finite playhead yields `None`.
+/// - Timeline bound: a finite, positive `timeline_duration_sec`
+///   bounds the clip -- a start at/after it yields `None`, and the
+///   length is clamped to the remaining timeline. A
+///   non-finite or `<= 0.0` timeline duration means **unbounded**
+///   (no end clamp, no start check), the same sentinel
+///   [`punch_plan`] uses for an unknown duration.
+/// - Length is `min(take, punch_len?, remaining?)` and
+///   `source_in_sec` is always `0.0`. There is no
+///   [`MIN_PUNCH_SECONDS`] gate (this is post-recording geometry,
+///   not a record plan -- any positive punch length counts) and no
+///   latency compensation (see [`take_timeline_start`] if the app
+///   wants to shift the start); overlap/track choice is the app's
+///   via [`choose_take_track`].
+///
+/// App follow-up (not wired here): after `stop_recording` returns
+/// the [`RecordedTake`], create the clip at this placement on the
+/// selected/first audio track:
+///
+/// ```ignore
+/// // app.rs, after stop_recording(...) returns the RecordedTake:
+/// let timeline_len = self.transport.duration_sec;
+/// if let Some(placement) = voiceover::placement_for_take_with_settings(
+///     take.duration_sec,
+///     &self.voiceover.punch,
+///     self.transport.playhead_sec,
+///     timeline_len,
+/// ) {
+///     // Selected/first audio track: choose_take_track prefers the
+///     // selected track, then falls back to the last audio track;
+///     // None means create a new Voice Over track app-side first
+///     // (voiceover::VOICE_OVER_TRACK_NAME).
+///     if let Some(track_idx) = voiceover::choose_take_track(
+///         &track_is_audio, // app-owned per-track audio mask
+///         preferred_track, // selected track, if any
+///         None,
+///     ) {
+///         self.timeline_clips.push(timeline::TimelineClip::new(
+///             track_idx,
+///             placement.start_sec as f32,
+///             placement.duration_sec as f32,
+///             voiceover::take_file_name(
+///                 voiceover::next_take_number(&self.voiceover.takes),
+///                 "wav",
+///             ),
+///             color_for_kind(inspector::ClipKind::Audio),
+///         ));
+///         // Mirror into the project model + ClipMediaRef { path:
+///         // Some(take.path), .. } as add_pool_item does, honouring
+///         // placement.source_in_sec as the clip's source in-point;
+///         // grow the transport duration if the clip runs past it.
+///     }
+/// }
+/// // None: empty/invalid take, malformed punch, or start at/after
+/// // the timeline end -- surface it instead of creating a clip.
+/// ```
+pub fn placement_for_take(
+    take_duration_sec: f64,
+    punch: Option<(f64, f64)>,
+    playhead_sec: f64,
+    timeline_duration_sec: f64,
+) -> Option<TakePlacement> {
+    if !take_duration_sec.is_finite() || take_duration_sec <= 0.0 {
+        return None;
+    }
+    // Finite positive timeline = bounded end; anything else is the
+    // documented unbounded sentinel (no clamp, no start check).
+    let timeline_end = if timeline_duration_sec.is_finite() && timeline_duration_sec > 0.0 {
+        Some(timeline_duration_sec)
+    } else {
+        None
+    };
+
+    let (start_sec, punch_len_sec) = match punch {
+        Some((punch_in_sec, punch_out_sec)) => {
+            if !punch_in_sec.is_finite() || !punch_out_sec.is_finite() {
+                return None;
+            }
+            let start_sec = punch_in_sec.max(0.0);
+            if punch_out_sec <= start_sec {
+                return None;
+            }
+            (start_sec, Some(punch_out_sec - start_sec))
+        }
+        None => {
+            if !playhead_sec.is_finite() {
+                return None;
+            }
+            (playhead_sec.max(0.0), None)
+        }
+    };
+
+    if let Some(end_sec) = timeline_end {
+        if start_sec >= end_sec {
+            return None;
+        }
+    }
+
+    let mut duration_sec = take_duration_sec;
+    if let Some(punch_len_sec) = punch_len_sec {
+        duration_sec = duration_sec.min(punch_len_sec);
+    }
+    if let Some(end_sec) = timeline_end {
+        duration_sec = duration_sec.min(end_sec - start_sec);
+    }
+    // Unreachable given the guards above except for float
+    // underflow of a positive remaining/punch span to 0.0.
+    if !(duration_sec > 0.0) {
+        return None;
+    }
+
+    Some(TakePlacement {
+        start_sec,
+        duration_sec,
+        source_in_sec: 0.0,
+    })
+}
+
+/// [`placement_for_take`] driven by the panel's [`PunchSettings`]
+/// (T1671): an enabled settings range ([`PunchSettings::range`],
+/// which sanitizes the marks) places the take at punch-In; a
+/// disabled gate -- or an enabled-but-invalid range, which
+/// `range()` reports as `None` -- places it at the playhead.
+pub fn placement_for_take_with_settings(
+    take_duration_sec: f64,
+    settings: &PunchSettings,
+    playhead_sec: f64,
+    timeline_duration_sec: f64,
+) -> Option<TakePlacement> {
+    let punch = if settings.enabled {
+        settings.range()
+    } else {
+        None
+    };
+    placement_for_take(
+        take_duration_sec,
+        punch,
+        playhead_sec,
+        timeline_duration_sec,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Take naming / track choice / listing (T796)
 //
 // Deferred T657 transliterations of `takeName` / `nextTakeNumber` /
@@ -4867,6 +5063,161 @@ mod tests {
                 in_sec: 0.0,
                 out_sec: 0.0
             }
+        );
+    }
+
+    // --- Take placement (placement_for_take / _with_settings) ----------
+
+    #[test]
+    fn placement_for_take_table_punch_playhead_and_unbounded() {
+        let placed = |start_sec: f64, duration_sec: f64| {
+            Some(TakePlacement {
+                start_sec,
+                duration_sec,
+                source_in_sec: 0.0,
+            })
+        };
+        // (take, punch, playhead, timeline, expected)
+        let cases: [(f64, Option<(f64, f64)>, f64, f64, Option<TakePlacement>); _] = [
+            (10.0, Some((2.0, 5.0)), 0.0, 20.0, placed(2.0, 3.0)), // punch shorter than take
+            (2.0, Some((2.0, 5.0)), 0.0, 20.0, placed(2.0, 2.0)), // take shorter than punch
+            (10.0, Some((8.0, 12.0)), 0.0, 10.0, placed(8.0, 2.0)), // punch truncated by timeline end
+            (10.0, Some((2.0, 10.0)), 99.0, 10.0, placed(2.0, 8.0)), // punch exactly to end; playhead ignored
+            (4.0, Some((0.0, 4.0)), 9.0, 20.0, placed(0.0, 4.0)), // punch at 0
+            (4.0, Some((2.0, 2.5)), 0.0, 20.0, placed(2.0, 0.5)), // tiny punch: no minimum here
+            (4.0, None, 3.0, 20.0, placed(3.0, 4.0)),             // plain playhead
+            (10.0, None, 8.0, 10.0, placed(8.0, 2.0)),            // truncated by remaining timeline
+            (2.0, None, 8.0, 10.0, placed(8.0, 2.0)),             // exactly fills remaining timeline
+            (4.0, None, 20.0, 10.0, None),                        // playhead beyond end
+            (4.0, None, 10.0, 10.0, None),                        // playhead at end: start >= duration
+            (4.0, Some((15.0, 18.0)), 0.0, 10.0, None),           // punch start beyond end
+            (4.0, Some((10.0, 12.0)), 0.0, 10.0, None),           // punch start at end
+            (4.0, None, 3.0, 0.0, placed(3.0, 4.0)),              // unbounded: zero timeline
+            (4.0, None, 3.0, -5.0, placed(3.0, 4.0)),             // unbounded: negative timeline
+            (4.0, None, 3.0, f64::NAN, placed(3.0, 4.0)),         // unbounded: NaN timeline
+            (4.0, None, 3.0, f64::INFINITY, placed(3.0, 4.0)),    // unbounded: infinite timeline
+            (10.0, Some((2.0, 9.0)), 0.0, f64::NAN, placed(2.0, 7.0)), // punched + unbounded: punch caps
+            (4.0, None, -3.0, 20.0, placed(0.0, 4.0)),            // negative playhead clamps to 0
+            (10.0, Some((-2.0, 5.0)), 99.0, 20.0, placed(0.0, 5.0)), // negative punch-In clamps to 0
+            (10.0, Some((2.0, 5.0)), f64::NAN, 20.0, placed(2.0, 3.0)), // punched: playhead not consulted
+            (0.0, None, 3.0, 20.0, None),                         // empty take
+            (-2.0, None, 3.0, 20.0, None),                        // negative take
+            (f64::NAN, None, 3.0, 20.0, None),                    // NaN take
+            (f64::INFINITY, None, 3.0, 20.0, None),               // infinite take
+            (4.0, None, f64::NAN, 20.0, None),                    // NaN playhead, unpunched
+            (4.0, None, f64::INFINITY, 20.0, None),               // infinite playhead, unpunched
+            (4.0, None, f64::NEG_INFINITY, 20.0, None),           // -infinite playhead, unpunched
+            (4.0, Some((f64::NAN, 5.0)), 3.0, 20.0, None),        // NaN punch-In
+            (4.0, Some((2.0, f64::NAN)), 3.0, 20.0, None),        // NaN punch-Out
+            (4.0, Some((2.0, f64::INFINITY)), 3.0, 20.0, None),   // infinite punch-Out
+            (4.0, Some((5.0, 2.0)), 3.0, 20.0, None),             // inverted punch
+            (4.0, Some((3.0, 3.0)), 3.0, 20.0, None),             // empty punch
+            (4.0, Some((-1.0, 0.0)), 3.0, 20.0, None),            // Out <= clamped In (0)
+        ];
+        for (take, punch, playhead, timeline, expected) in cases {
+            assert_eq!(
+                placement_for_take(take, punch, playhead, timeline),
+                expected,
+                "take {take}, punch {punch:?}, playhead {playhead}, timeline {timeline}"
+            );
+        }
+    }
+
+    #[test]
+    fn placement_for_take_with_settings_delegates_punch_settings() {
+        let placed = |start_sec: f64, duration_sec: f64| {
+            Some(TakePlacement {
+                start_sec,
+                duration_sec,
+                source_in_sec: 0.0,
+            })
+        };
+        // Enabled + valid range: punch-In wins over the playhead,
+        // and a take shorter than the punch runs its full length.
+        assert_eq!(
+            placement_for_take_with_settings(
+                10.0,
+                &PunchSettings::new(true, 2.0, 5.0),
+                9.0,
+                20.0
+            ),
+            placed(2.0, 3.0)
+        );
+        assert_eq!(
+            placement_for_take_with_settings(
+                2.0,
+                &PunchSettings::new(true, 2.0, 5.0),
+                9.0,
+                20.0
+            ),
+            placed(2.0, 2.0)
+        );
+        // Disabled gate: marks are ignored (range() would report
+        // them, but placement gates on `enabled`) -- playhead wins.
+        assert_eq!(
+            placement_for_take_with_settings(
+                4.0,
+                &PunchSettings::new(false, 2.0, 5.0),
+                3.0,
+                20.0
+            ),
+            placed(3.0, 4.0)
+        );
+        assert_eq!(
+            placement_for_take_with_settings(
+                4.0,
+                &PunchSettings::default(),
+                3.0,
+                20.0
+            ),
+            placed(3.0, 4.0)
+        );
+        // Enabled but invalid range: range() is None, so the
+        // delegation falls back to the playhead (documented
+        // contrast with a direct malformed Some(..) punch above).
+        assert_eq!(
+            placement_for_take_with_settings(
+                4.0,
+                &PunchSettings::new(true, 5.0, 2.0),
+                3.0,
+                20.0
+            ),
+            placed(3.0, 4.0)
+        );
+        // Enabled range goes through T1671 sanitizing range():
+        // a NaN In mark sanitizes to 0 before placement.
+        assert_eq!(
+            placement_for_take_with_settings(
+                10.0,
+                &PunchSettings {
+                    enabled: true,
+                    in_sec: f64::NAN,
+                    out_sec: 5.0,
+                },
+                9.0,
+                20.0
+            ),
+            placed(0.0, 5.0)
+        );
+        // Enabled punch starting at/after a bounded timeline end,
+        // and punched placement under an unbounded timeline.
+        assert_eq!(
+            placement_for_take_with_settings(
+                4.0,
+                &PunchSettings::new(true, 15.0, 18.0),
+                0.0,
+                10.0
+            ),
+            None
+        );
+        assert_eq!(
+            placement_for_take_with_settings(
+                10.0,
+                &PunchSettings::new(true, 2.0, 5.0),
+                0.0,
+                f64::NAN
+            ),
+            placed(2.0, 3.0)
         );
     }
 

@@ -7,11 +7,19 @@
 //! "Open source" collapsing section listing the direct dependencies
 //! and their licenses ([`OPEN_SOURCE_CREDITS`] via [`credits_text`]),
 //! a "Copy diagnostics" button ([`diagnostics_text`], via
-//! `ui.ctx().copy_text`), and buttons to open the GitHub repository
-//! ([`REPO_URL`], via `Context::open_url`) or close the window. Follows the
-//! `shortcuts_help.rs` pattern: while `open` is `false` it is a no-op,
-//! and closing the window (close box or the Close button) sets it to
-//! `false`.
+//! `ui.ctx().copy_text`), buttons to open the GitHub repository
+//! ([`REPO_URL`]), the project documentation ([`DOCUMENTATION_URL`])
+//! and the issue tracker ([`ISSUES_URL`]) externally (via
+//! `Context::open_url`; T1757, AUDIT-COLLAB-312 §3.12.5 — fork URLs,
+//! not upstream), an "Export crash bundle" button calling
+//! `crate::crash::export_crash_bundle` into the crash-log directory
+//! (T1757, AUDIT-COLLAB-312 §3.2.3) whose outcome is kept in egui
+//! temp data so the status label survives past the click frame, and
+//! a Close button. Follows the `shortcuts_help.rs` pattern: while
+//! `open` is `false` it is a no-op, and closing the window (close box
+//! or the Close button) sets it to `false`.
+
+use std::path::{Path, PathBuf};
 
 use egui::{Context, RichText, Window};
 
@@ -19,7 +27,30 @@ use egui::{Context, RichText, Window};
 pub const APP_NAME: &str = "OpenEditor Native";
 
 /// GitHub repository opened by the GitHub button.
+///
+/// This is the fork (`bnbcast/OpenEditor`), deliberately not the
+/// upstream `Augani/openreel-video` project: per AUDIT-COLLAB-312
+/// §3.12.5 the native editor links the fork it is shipped from
+/// (T1757).
 pub const REPO_URL: &str = "https://github.com/bnbcast/OpenEditor";
+
+/// Documentation opened by the "Documentation" button (T1757):
+/// the repository's rendered README (the `#readme` anchor on the
+/// repo page), on the same fork as [`REPO_URL`].
+pub const DOCUMENTATION_URL: &str = "https://github.com/bnbcast/OpenEditor#readme";
+
+/// Issue tracker opened by the "Issues" button (T1757):
+/// [`REPO_URL`] with `/issues` appended, on the same fork.
+pub const ISSUES_URL: &str = "https://github.com/bnbcast/OpenEditor/issues";
+
+/// egui temp-data id under which the About window keeps the last
+/// crash-bundle export outcome ([`crash_bundle_status_text`]). Temp
+/// data is session-only (never persisted to disk), which is all a
+/// status line needs. The About render is stateless
+/// (`render_about_window(ctx, &mut bool)` has no state struct), so
+/// this is how the result survives past the click frame instead of
+/// being shown for a single frame only (T1757).
+const CRASH_BUNDLE_STATUS_ID: &str = "openeditor.about.crash_bundle_status";
 
 /// One-line description shown under the app name and version.
 pub const DESCRIPTION: &str =
@@ -134,6 +165,44 @@ pub fn crash_log_path_display() -> String {
         .to_string()
 }
 
+/// Directory a crash bundle exported from About is written into:
+/// the parent of `log_path` (the `crashes` directory itself, since
+/// the log lives at `.../crashes/crash.log`), falling back to `.`
+/// for a parentless path. Pure, so the destination choice is unit
+/// testable without touching the file system.
+pub fn crash_bundle_dest_dir(log_path: &Path) -> PathBuf {
+    log_path
+        .parent()
+        // A bare file name (`crash.log`) has parent `Some("")`;
+        // treat that like no parent.
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Export a crash support bundle from the About window (T1757,
+/// AUDIT-COLLAB-312 §3.2.3): resolves the crash log exactly as
+/// [`crash_log_path_display`] does and calls
+/// `crate::crash::export_crash_bundle` with the log's own directory
+/// ([`crash_bundle_dest_dir`]) as the destination — the bundle file
+/// lands next to `crash.log`, where a user reporting a bug already
+/// is. Returns the bundle path, or the exporter's `Err(String)`.
+pub fn export_crash_bundle_from_about() -> Result<PathBuf, String> {
+    let log_path = crate::crash::crash_log_path(|key| std::env::var(key).ok());
+    let dest_dir = crash_bundle_dest_dir(&log_path);
+    crate::crash::export_crash_bundle(&log_path, &dest_dir)
+}
+
+/// Status line shown under the "Export crash bundle" button for an
+/// export outcome: the bundle path on success, the error otherwise.
+/// Pure formatting so both branches are unit testable.
+pub fn crash_bundle_status_text(result: &Result<PathBuf, String>) -> String {
+    match result {
+        Ok(path) => format!("Crash bundle exported to {}", path.display()),
+        Err(error) => format!("Export crash bundle failed: {error}"),
+    }
+}
+
 /// Direct dependencies and their licenses, for the About panel's
 /// "Open source" section.
 ///
@@ -198,6 +267,17 @@ pub fn diagnostics_text() -> String {
 /// `open` is bound to the window's close box: while it is `false` this
 /// is a no-op, and closing the window (close box or the Close button)
 /// sets it to `false`.
+///
+/// The "Documentation" and "Issues" buttons sit next to the GitHub
+/// button and open [`DOCUMENTATION_URL`] / [`ISSUES_URL`] externally,
+/// exactly like the GitHub button opens [`REPO_URL`] (T1757). The
+/// "Export crash bundle" button under the crash-log path calls
+/// [`export_crash_bundle_from_about`] inline (the export is small,
+/// local file IO — same click-then-act shape as the other buttons);
+/// its outcome is stored in egui temp data under
+/// `CRASH_BUNDLE_STATUS_ID` and rendered as a status label on this
+/// and subsequent frames until the next export, since this render
+/// function is stateless.
 pub fn render_about_window(ctx: &Context, open: &mut bool) {
     if !*open {
         return;
@@ -220,6 +300,17 @@ pub fn render_about_window(ctx: &Context, open: &mut bool) {
             ui.separator();
             ui.label("Crash log path:");
             ui.label(RichText::new(crash_log_path_display()).small());
+            if ui.button("Export crash bundle").clicked() {
+                let status = crash_bundle_status_text(&export_crash_bundle_from_about());
+                ctx.data_mut(|data| {
+                    data.insert_temp(egui::Id::new(CRASH_BUNDLE_STATUS_ID), status);
+                });
+            }
+            if let Some(status) =
+                ctx.data(|data| data.get_temp::<String>(egui::Id::new(CRASH_BUNDLE_STATUS_ID)))
+            {
+                ui.label(RichText::new(status).small());
+            }
             let _ = egui::CollapsingHeader::new("Open source")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -228,9 +319,15 @@ pub fn render_about_window(ctx: &Context, open: &mut bool) {
             if ui.button("Copy diagnostics").clicked() {
                 ui.ctx().copy_text(diagnostics_text());
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("GitHub Repository").clicked() {
                     ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
+                }
+                if ui.button("Documentation").clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(DOCUMENTATION_URL));
+                }
+                if ui.button("Issues").clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(ISSUES_URL));
                 }
                 if ui.button("Close").clicked() {
                     close_requested = true;
@@ -259,6 +356,68 @@ mod tests {
             !env!("CARGO_PKG_VERSION").trim().is_empty(),
             "empty crate version"
         );
+    }
+
+    #[test]
+    fn documentation_and_issues_urls_pin_fork_repo_not_upstream() {
+        // T1757 / AUDIT-COLLAB-312 §3.12.5: native About links the
+        // fork (`bnbcast/OpenEditor`), never upstream Augani.
+        assert_eq!(REPO_URL, "https://github.com/bnbcast/OpenEditor");
+        assert_eq!(
+            DOCUMENTATION_URL,
+            "https://github.com/bnbcast/OpenEditor#readme"
+        );
+        assert_eq!(
+            ISSUES_URL,
+            "https://github.com/bnbcast/OpenEditor/issues"
+        );
+        // Relationship to the base const, so a future repo move
+        // cannot silently split the three URLs apart.
+        assert!(
+            DOCUMENTATION_URL.starts_with(REPO_URL),
+            "DOCUMENTATION_URL must extend REPO_URL: {DOCUMENTATION_URL:?}"
+        );
+        assert_eq!(ISSUES_URL, format!("{REPO_URL}/issues"));
+        for url in [REPO_URL, DOCUMENTATION_URL, ISSUES_URL] {
+            assert!(
+                !url.contains("Augani") && !url.contains("augani"),
+                "About URLs must not point at upstream Augani: {url:?}"
+            );
+            assert!(
+                !url.contains("openreel-video"),
+                "About URLs must not point at the upstream repo name: {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_bundle_dest_dir_is_log_parent_with_dot_fallback() {
+        let log = Path::new("/some/app/crashes").join("crash.log");
+        assert_eq!(
+            crash_bundle_dest_dir(&log),
+            Path::new("/some/app/crashes").to_path_buf()
+        );
+        // Real crash-log path: destination is its `crashes` directory.
+        let real_log = crate::crash::crash_log_path(|key| std::env::var(key).ok());
+        assert_eq!(
+            crash_bundle_dest_dir(&real_log),
+            real_log.parent().expect("crash log has a parent").to_path_buf()
+        );
+        assert_eq!(
+            crash_bundle_dest_dir(Path::new("crash.log")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn crash_bundle_status_text_reports_path_on_ok_and_error_on_err() {
+        // Single-component path: its display is separator-free on
+        // every OS, so the expected string is exact everywhere.
+        let ok = crash_bundle_status_text(&Ok(PathBuf::from("crash-bundle.txt")));
+        assert_eq!(ok, "Crash bundle exported to crash-bundle.txt");
+
+        let err = crash_bundle_status_text(&Err("disk full".to_string()));
+        assert_eq!(err, "Export crash bundle failed: disk full");
     }
 
     #[test]

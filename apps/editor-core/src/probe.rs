@@ -34,7 +34,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Per-stream tags from the indented `Metadata:` block following a
@@ -42,7 +42,7 @@ use serde_json::Value;
 /// value only; the `(eng)` in the stream header itself continues to
 /// populate `AudioStreamProbe::language`. Both fields stay `None` when
 /// the metadata block (or the key) is absent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamTags {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,7 +57,7 @@ impl StreamTags {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioStreamProbe {
     pub index: u64,
@@ -67,14 +67,15 @@ pub struct AudioStreamProbe {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// `language`/`title` keys from the stream's `Metadata:` block;
-    /// omitted from JSON when both are absent.
-    #[serde(skip_serializing_if = "StreamTags::is_empty")]
+    /// omitted from JSON when both are absent. `default` lets legacy
+    /// JSON serialized before `tags` existed deserialize to empty.
+    #[serde(default, skip_serializing_if = "StreamTags::is_empty")]
     pub tags: StreamTags,
 }
 
 /// Simplified port of Electron `MediaProbe` (`ingest/probe-media.ts` `parseFfmpegProbe`,
 /// merged with `sidecar/probe-streams.ts` audio-stream indexes/languages).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaProbe {
     /// Seconds; absent (`undefined` in JS) for stills / unreadable durations.
@@ -106,6 +107,33 @@ pub struct MediaProbe {
     /// Sample aspect ratio (e.g. `1.333`) only when not square.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pixel_aspect_ratio: Option<f64>,
+    /// Raw sample aspect ratio token (`"8:9"`) as reported by the
+    /// stream (T1731, MIGRATION 3.17.4 PARTIAL). Unlike
+    /// `pixel_aspect_ratio`, an explicit square `"1:1"` is kept;
+    /// absent / unparseable (`"0:1"`, `"N/A"`) stays `None`.
+    /// Omitted from JSON when `None`; legacy JSON without the key
+    /// deserializes to `None` via `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_aspect_ratio: Option<String>,
+    /// Colour primaries tag (e.g. `"bt709"`, `"bt2020"`), as printed
+    /// by ffmpeg (T1731); `"unknown"`/`"unspecified"` stay `None`.
+    /// Omitted from JSON when `None`; legacy JSON without the key
+    /// deserializes to `None` via `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_primaries: Option<String>,
+    /// Colour transfer tag (e.g. `"bt709"`, `"smpte2084"`,
+    /// `"arib-std-b67"`), as printed by ffmpeg (T1731);
+    /// `"unknown"`/`"unspecified"` stay `None`. Omitted from JSON
+    /// when `None`; legacy JSON without the key deserializes to
+    /// `None` via `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_transfer: Option<String>,
+    /// Colour space (matrix) tag (e.g. `"bt709"`, `"bt2020nc"`), as
+    /// printed by ffmpeg (T1731); `"unknown"`/`"unspecified"` stay
+    /// `None`. Omitted from JSON when `None`; legacy JSON without
+    /// the key deserializes to `None` via `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_timecode: Option<String>,
     /// Demuxer ffmpeg picked (`mov,mp4,m4a,3gp,3g2,mj2`, `mxf`, ...).
@@ -127,7 +155,8 @@ pub struct MediaProbe {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_loudness_option"
+        serialize_with = "serialize_loudness_option",
+        deserialize_with = "deserialize_loudness_option"
     )]
     pub loudness: Option<crate::audio_probe::LoudnormStats>,
 }
@@ -161,6 +190,42 @@ where
             state.end()
         }
     }
+}
+
+/// Wire shape of [`MediaProbe::loudness`] as emitted by
+/// `serialize_loudness_option` (its snake_case field names verbatim),
+/// for the deserializer below (T1731: `MediaProbe` gains
+/// `Deserialize` so its serde roundtrip -- including legacy JSON
+/// missing the T1731 colour/SAR keys -- is testable; the shim pair
+/// exists because `LoudnormStats` itself derives neither trait, see
+/// `serialize_loudness_option` above).
+#[derive(Deserialize)]
+struct LoudnessWire {
+    input_i: f64,
+    input_tp: f64,
+    input_lra: f64,
+    input_thresh: f64,
+    target_offset: f64,
+}
+
+/// `Deserialize` counterpart of `serialize_loudness_option`:
+/// `null`/absent (`default` handles a missing key) is `None`, an
+/// object with the five loudnorm fields maps back onto
+/// `LoudnormStats`.
+fn deserialize_loudness_option<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::audio_probe::LoudnormStats>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wire = Option::<LoudnessWire>::deserialize(deserializer)?;
+    Ok(wire.map(|wire| crate::audio_probe::LoudnormStats {
+        input_i: wire.input_i,
+        input_tp: wire.input_tp,
+        input_lra: wire.input_lra,
+        input_thresh: wire.input_thresh,
+        target_offset: wire.target_offset,
+    }))
 }
 
 fn parse_leading_u64(s: &str) -> Option<u64> {
@@ -560,6 +625,201 @@ fn capture_stream_tag(tags: &mut StreamTags, trimmed_entry: &str) {
     }
 }
 
+/// Colour tags carried on a video stream line (T1731), internal to
+/// `parse_ffmpeg_probe`'s first-video assignment.
+#[derive(Debug, Default)]
+struct StreamColorInfo {
+    primaries: Option<String>,
+    transfer: Option<String>,
+    space: Option<String>,
+}
+
+/// ffmpeg colour-primaries names (`avutil` `color_primaries` table)
+/// recognised by the single-token stderr form below.
+const COLOR_PRIMARIES_TOKENS: &[&str] = &[
+    "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020", "smpte428",
+    "smpte431", "smpte432", "jedec-p22",
+];
+/// ffmpeg colour-transfer (`color_trc`) names recognised by the
+/// single-token stderr form; both `-` and `_` spellings of the
+/// BT.2020 10/12-bit names are listed (ffprobe prints `-`, the
+/// `ffmpeg` CLI also accepts `_`).
+const COLOR_TRANSFER_TOKENS: &[&str] = &[
+    "bt709", "gamma", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "log100",
+    "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1", "bt2020-10", "bt2020_10",
+    "bt2020-12", "bt2020_12", "smpte2084", "smpte428", "arib-std-b67",
+];
+/// ffmpeg colour-space (matrix) names recognised by the
+/// single-token stderr form.
+const COLOR_SPACE_TOKENS: &[&str] = &[
+    "rgb", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc",
+    "bt2020c", "smpte2084", "chroma-derived-nc", "chroma-derived-c", "ictcp",
+];
+
+fn token_in_color_tokens(tokens: &[&str], token: &str) -> bool {
+    tokens.iter().any(|candidate| candidate.eq_ignore_ascii_case(token))
+}
+
+/// A single ffmpeg name token (`bt2020nc`, `arib-std-b67`, `tv`):
+/// non-empty, ASCII alphanumerics / `_` / `-` only (no spaces or
+/// parens, so field-order phrases never qualify).
+fn is_color_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Trimmed colour tag, or `None` for empty / `unknown` /
+/// `unspecified` (ffmpeg's untagged spellings, filtered exactly as
+/// the desktop `probe-source` colour parser filters them).
+fn known_color_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty()
+        || token.eq_ignore_ascii_case("unknown")
+        || token.eq_ignore_ascii_case("unspecified")
+    {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Content of the pixel-format parenthesis on a stream line:
+/// the parenthesised group in the *second* top-level
+/// (paren-depth 0) comma-separated field after `Video:` -- the
+/// pixel-format field (`yuv420p10le(tv, ...)`). Restricting to
+/// that field keeps codec profile / fourcc groups in the first
+/// field (`(Main 10)`, `(avc1 / 0x...)`) out of colour parsing.
+fn pix_fmt_paren_content(line: &str) -> Option<&str> {
+    let after_video = &line[line.find("Video:")? + "Video:".len()..];
+    let mut depth = 0usize;
+    let mut field_index = 0usize;
+    let mut field_start: Option<usize> = None;
+    let mut field_end = after_video.len();
+    for (idx, ch) in after_video.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if field_index == 1 {
+                    field_end = idx;
+                    break;
+                }
+                field_index += 1;
+                if field_index == 1 {
+                    field_start = Some(idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    let field = &after_video[field_start?..field_end];
+    let open = field.find('(')?;
+    let content_start = open + 1;
+    let mut depth = 1usize;
+    for (idx, ch) in field[content_start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&field[content_start..content_start + idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split on commas at paren depth 0 (a nested group such as
+/// `top coded first(progressive)` stays one component).
+fn split_top_level_commas(content: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (idx, ch) in content.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&content[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&content[start..]);
+    parts
+}
+
+/// Colour tags from a video stream line's pixel-format parenthesis
+/// (T1731). Documented token match -- two shapes ffmpeg prints:
+///
+/// - slash triple `space/primaries/transfer`, e.g.
+///   `yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67)` ->
+///   space `bt2020nc`, primaries `bt2020`, transfer
+///   `arib-std-b67`; `bt709/unknown/unknown` -> space `bt709`
+///   only (`unknown`/`unspecified` parts stay `None`). Positional:
+///   a part fills its slot even when its name also appears in
+///   another vocabulary (`bt709` in all three slots stays three
+///   `bt709`s).
+/// - single-token short form, e.g. `yuv420p(tv, bt709,
+///   progressive)`: the token is classified against the
+///   space / primaries / transfer vocabularies above, space
+///   first on ties (so a lone `bt709`/`smpte170m` is the colour
+///   *space* and does not imply primaries/transfer), then
+///   primaries (e.g. lone `bt2020`), then transfer (e.g. lone
+///   `arib-std-b67`).
+///
+/// Range (`tv`/`pc`) and field-order (`progressive`, `top coded
+/// first(progressive)`) components match no vocabulary and are
+/// ignored. First assignment per slot wins; no parenthesis (or
+/// no recognised token) yields all `None`.
+fn parse_stream_color_info(line: &str) -> StreamColorInfo {
+    let mut info = StreamColorInfo::default();
+    let Some(content) = pix_fmt_paren_content(line) else {
+        return info;
+    };
+    for component in split_top_level_commas(content) {
+        let component = component.trim();
+        if component.is_empty() {
+            continue;
+        }
+        if component.contains('/') {
+            let parts: Vec<&str> = component.split('/').map(|part| part.trim()).collect();
+            if parts.len() == 3 && parts.iter().all(|part| is_color_token(part)) {
+                if info.space.is_none() {
+                    info.space = known_color_token(parts[0]);
+                }
+                if info.primaries.is_none() {
+                    info.primaries = known_color_token(parts[1]);
+                }
+                if info.transfer.is_none() {
+                    info.transfer = known_color_token(parts[2]);
+                }
+            }
+            continue;
+        }
+        if !is_color_token(component) {
+            continue;
+        }
+        if info.space.is_none() && token_in_color_tokens(COLOR_SPACE_TOKENS, component) {
+            info.space = known_color_token(component);
+        } else if info.primaries.is_none()
+            && token_in_color_tokens(COLOR_PRIMARIES_TOKENS, component)
+        {
+            info.primaries = known_color_token(component);
+        } else if info.transfer.is_none()
+            && token_in_color_tokens(COLOR_TRANSFER_TOKENS, component)
+        {
+            info.transfer = known_color_token(component);
+        }
+    }
+    info
+}
+
 /// Parse the stream summary `ffmpeg -hide_banner -i <file>` prints to stderr.
 /// Pure function (no process), ported from `parseFfmpegProbe` + `parseAudioStreams`.
 pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
@@ -684,12 +944,23 @@ pub fn parse_ffmpeg_probe(stderr: &str) -> MediaProbe {
             let rest = &line[pos + 4..];
             if let Some((num, den)) = rest.split_once(':') {
                 if let (Some(n), Some(d)) = (parse_leading_u64(num), parse_leading_u64(den)) {
-                    if n > 0 && d > 0 && n != d {
-                        probe.pixel_aspect_ratio = Some(n as f64 / d as f64);
+                    if n > 0 && d > 0 {
+                        // Raw string keeps an explicit square `1:1`
+                        // (T1731); the `f64` stays omitted when square.
+                        probe.sample_aspect_ratio = Some(format!("{n}:{d}"));
+                        if n != d {
+                            probe.pixel_aspect_ratio = Some(n as f64 / d as f64);
+                        }
                     }
                 }
             }
         }
+        // Colour tags from the pixel-format parenthesis (T1731;
+        // token match documented on `parse_stream_color_info`).
+        let color = parse_stream_color_info(line);
+        probe.color_primaries = color.primaries;
+        probe.color_transfer = color.transfer;
+        probe.color_space = color.space;
         // `parse_dims` already sanitizes; re-apply `sanitized_dims` at
         // the assignment so this path can never store a zero or
         // `> u32::MAX` dimension in `MediaProbe` (T1013).
@@ -726,6 +997,17 @@ fn json_string_trimmed(value: Option<&Value>) -> Option<String> {
     } else {
         Some(text.to_string())
     }
+}
+
+/// ffprobe colour tag (`color_primaries` / `color_transfer` /
+/// `color_space`, T1731): the direct trimmed string, or `None`
+/// for absent / non-string / empty / `"unknown"` /
+/// `"unspecified"` (ffmpeg's untagged spellings, filtered exactly
+/// as `known_color_token` filters the stderr forms).
+fn json_color_tag(value: Option<&Value>) -> Option<String> {
+    json_string_trimmed(value).filter(|tag| {
+        !tag.eq_ignore_ascii_case("unknown") && !tag.eq_ignore_ascii_case("unspecified")
+    })
 }
 
 /// One `tags` entry by case-insensitive key (mirroring
@@ -934,7 +1216,11 @@ fn parse_json_rotation(stream: &Value) -> Option<i64> {
 ///   `frame_rate` from `avg_frame_rate` falling back to
 ///   `r_frame_rate` via `parse_frame_rate` (T1285), rotation,
 ///   `pixel_aspect_ratio` from a non-square `sample_aspect_ratio`
-///   `n:d`, `interlaced`/`field_order` from `field_order`
+///   `n:d` plus the raw `sample_aspect_ratio` string and the
+///   `color_primaries`/`color_transfer`/`color_space` direct
+///   string tags (T1731; explicit `"1:1"` kept in the raw string,
+///   `"0:1"`/junk -> `None`, `"unknown"`/`"unspecified"` colour
+///   tags -> `None`), `interlaced`/`field_order` from `field_order`
 ///   `tt`/`tb` -> `upper`, `bb`/`bt` -> `lower`, with
 ///   `interlaced_frame` setting `interlaced` alone when
 ///   `field_order` is progressive/unknown). Later video streams
@@ -1064,12 +1350,23 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaProbe, String> {
             if let Some(sar) = stream.get("sample_aspect_ratio").and_then(Value::as_str) {
                 if let Some((num, den)) = sar.split_once(':') {
                     if let (Some(n), Some(d)) = (parse_leading_u64(num), parse_leading_u64(den)) {
-                        if n > 0 && d > 0 && n != d {
-                            probe.pixel_aspect_ratio = Some(n as f64 / d as f64);
+                        if n > 0 && d > 0 {
+                            // Raw string keeps an explicit square
+                            // `1:1` (T1731); the `f64` stays omitted
+                            // when square, as in the stderr parser.
+                            probe.sample_aspect_ratio = Some(format!("{n}:{d}"));
+                            if n != d {
+                                probe.pixel_aspect_ratio = Some(n as f64 / d as f64);
+                            }
                         }
                     }
                 }
             }
+            // Colour tags are direct ffprobe strings (T1731);
+            // `unknown`/`unspecified`/absent/non-string -> `None`.
+            probe.color_primaries = json_color_tag(stream.get("color_primaries"));
+            probe.color_transfer = json_color_tag(stream.get("color_transfer"));
+            probe.color_space = json_color_tag(stream.get("color_space"));
             let field_order = stream
                 .get("field_order")
                 .and_then(Value::as_str)
@@ -1450,7 +1747,7 @@ fn run_ffmpeg_i_probe(ffmpeg: &Path, input: &Path) -> Result<MediaProbe, String>
 }
 
 /// Shared core of [`probe_with_loudness`] / [`probe_with_loudness_strict`]
-/// (T1695): run the probe leg ([`run_ffmpeg_i_probe`], whose errors
+/// (T1695): run the probe leg (`run_ffmpeg_i_probe`, whose errors
 /// propagate so both runners report probe-leg failure identically),
 /// then measure loudnorm over the same program/input with the timed
 /// runner. The loudnorm budget is computed only after the probe leg
@@ -1486,7 +1783,7 @@ fn probe_with_loudness_inner(
 /// Probe `input` with `ffmpeg -i` and attach its measured loudnorm
 /// loudness (T1695, MIGRATION 3.17.4 PARTIAL): the strict runner.
 ///
-/// Runs the probe leg ([`run_ffmpeg_i_probe`]), then measures loudnorm
+/// Runs the probe leg (`run_ffmpeg_i_probe`), then measures loudnorm
 /// with [`crate::audio_probe::measure_loudnorm_timed`] under a budget
 /// scaled from the probed duration (see `probe_with_loudness_inner`),
 /// and stores the result in [`MediaProbe::loudness`]. As there,
@@ -2704,6 +3001,283 @@ mod tests {
         .expect_err("directory ffprobe must fail to spawn");
         assert!(err.contains("failed to run ffprobe"), "error was: {err}");
         assert!(!err.contains("timed out"), "error was: {err}");
+    }
+
+    // --- probe_with_loudness / _strict + loudness field (T1695) ------------
+    // Error paths and struct defaults only: attaching real loudness
+    // needs a host ffmpeg (editor-core tests never spawn a real
+    // binary), so the attach itself is pinned at the field/serde level
+    // and the runners on their deterministic probe-leg failures --
+    // which fire (missing binary / unspawnable directory) before any
+    // loudnorm pass, identically for strict and plain.
+
+    #[test]
+    fn loudness_field_defaults_none_and_is_omitted_from_json() {
+        // Derived `Default` yields `None` (existing
+        // `..Default::default()` constructions unaffected).
+        assert_eq!(MediaProbe::default().loudness, None);
+        // The pure parsers never attach loudness.
+        assert_eq!(parse_ffmpeg_probe(SAMPLE).loudness, None);
+        let json_probe = parse_ffprobe_json(
+            r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480}]}"#,
+        )
+        .expect("json probe");
+        assert_eq!(json_probe.loudness, None);
+        // `skip_serializing_if = "Option::is_none"`: no key at all.
+        for probe in [MediaProbe::default(), parse_ffmpeg_probe(SAMPLE)] {
+            let json = serde_json::to_string(&probe).expect("probe serializes");
+            assert!(!json.contains("loudness"), "json was {json}");
+        }
+    }
+
+    #[test]
+    fn loudness_some_serializes_every_loudnorm_stat() {
+        let stats = crate::audio_probe::LoudnormStats {
+            input_i: -23.0,
+            input_tp: -1.5,
+            input_lra: 7.0,
+            input_thresh: -33.0,
+            target_offset: 0.5,
+        };
+        let mut probe = MediaProbe::default();
+        probe.loudness = Some(stats);
+        assert_eq!(probe.loudness, Some(stats));
+        let value = serde_json::to_value(&probe).expect("probe serializes");
+        // Verbatim snake_case loudnorm keys via the serialize shim.
+        assert_eq!(value["loudness"]["input_i"], serde_json::json!(-23.0));
+        assert_eq!(value["loudness"]["input_tp"], serde_json::json!(-1.5));
+        assert_eq!(value["loudness"]["input_lra"], serde_json::json!(7.0));
+        assert_eq!(
+            value["loudness"]["input_thresh"],
+            serde_json::json!(-33.0)
+        );
+        assert_eq!(
+            value["loudness"]["target_offset"],
+            serde_json::json!(0.5)
+        );
+    }
+
+    #[test]
+    fn probe_with_loudness_missing_ffmpeg_err_parity_strict_and_plain() {
+        // The probe leg's exists() pre-check fails first (before any
+        // spawn or loudnorm pass), deterministically, in both runners.
+        let missing = std::path::Path::new("definitely-missing-ffmpeg-t1695");
+        let input = std::path::Path::new("clip.mp4");
+        let strict_err = probe_with_loudness_strict(missing, input)
+            .expect_err("missing ffmpeg must fail (strict)");
+        let plain_err =
+            probe_with_loudness(missing, input).expect_err("missing ffmpeg must fail (plain)");
+        let expected = format!("ffmpeg not found: {}", missing.display());
+        assert_eq!(strict_err, expected);
+        assert_eq!(plain_err, expected);
+    }
+
+    #[test]
+    fn probe_with_loudness_directory_as_ffmpeg_is_spawn_error_parity() {
+        // "." exists, so it passes the exists() pre-check, but a
+        // directory cannot be spawned as a program on any platform:
+        // both runners surface the probe leg's spawn error, identically.
+        let not_a_binary = std::path::Path::new(".");
+        let input = std::path::Path::new("clip.mp4");
+        let strict_err = probe_with_loudness_strict(not_a_binary, input)
+            .expect_err("directory ffmpeg must fail to spawn (strict)");
+        let plain_err = probe_with_loudness(not_a_binary, input)
+            .expect_err("directory ffmpeg must fail to spawn (plain)");
+        assert!(
+            strict_err.contains("failed to run ffmpeg"),
+            "error was: {strict_err}"
+        );
+        assert_eq!(plain_err, strict_err);
+    }
+
+    // --- colour tags + raw SAR string (T1731, MIGRATION 3.17.4 PARTIAL) -----
+    // Stderr token match is documented on `parse_stream_color_info`:
+    // slash triple is positional space/primaries/transfer, a lone
+    // token is classified by vocabulary (space wins ties). The raw
+    // `sample_aspect_ratio` string keeps an explicit square `1:1`
+    // while the legacy `f64` field stays omitted when square.
+
+    #[test]
+    fn parse_ffmpeg_probe_reads_color_triple_and_raw_sar_string() {
+        // HDR10-style triple; the `(avc1 / ...)` fourcc group in the
+        // codec field must not be mistaken for colour info.
+        let stderr = "Input #0, mov, from 'clip.mkv':\n\
+              Duration: 00:00:10.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0(eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160 [SAR 1:1 DAR 16:9], 60 fps, 60 tbr, 90k tbn (default)\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+
+        // Triple with unknown primaries/transfer: space only, and a
+        // non-square SAR fills both SAR fields.
+        let stderr = "Input #0, mov, from 'clip.mp4':\n\
+              Duration: 00:00:10.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0: Video: h264 (High), yuv420p(tv, bt709/unknown/unknown, progressive), 720x480 [SAR 8:9 DAR 4:3], 25 fps, 25 tbr, 90k tbn\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("8:9"));
+        assert_eq!(probe.pixel_aspect_ratio, Some(8.0 / 9.0));
+
+        // Single-token short form: `bt709` is the colour space and
+        // does not imply primaries/transfer.
+        let stderr = "Input #0, mov, from 'clip.mov':\n\
+              Duration: 00:00:10.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0: Video: prores (Proxy), yuv422p10le(tv, bt709, progressive), 1920x1080 [SAR 4:3 DAR 16:9], 25 fps, 25 tbr, 90k tbn\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!(probe.pixel_aspect_ratio, Some(4.0 / 3.0));
+    }
+
+    #[test]
+    fn parse_ffmpeg_probe_without_color_info_leaves_new_fields_none() {
+        // SAMPLE: `(progressive)` only -- no colour token at all;
+        // its explicit SAR 1:1 still fills the raw string field.
+        let probe = parse_ffmpeg_probe(SAMPLE);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+
+        // No SAR bracket either: raw string stays `None`.
+        let stderr = "Input #0, mov, from 'clip.mp4':\n\
+              Duration: 00:00:01.00, start: 0, bitrate: 1 kb/s\n\
+              Stream #0:0: Video: h264 (High), yuv420p, 640x480, 25 fps, 25 tbr, 90k tbn\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert!(probe.has_video);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+        assert_eq!(probe.pixel_aspect_ratio, None);
+
+        // An attached picture's colour triple never populates the
+        // flat fields (the stream is skipped, as before T1731).
+        let stderr = "Input #0, mp3, from 'song.mp3':\n\
+              Duration: 00:03:00.00, start: 0.025056, bitrate: 128 kb/s\n\
+              Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s\n\
+              Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc, bt470bg/unknown/unknown), 500x500 [SAR 1:1 DAR 1:1], 90k tbn (attached pic)\n";
+        let probe = parse_ffmpeg_probe(stderr);
+        assert!(!probe.has_video);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_reads_color_tags_and_raw_sar_string() {
+        // First video stream wins for the flat fields, as for every
+        // other flat video field; the second stream is ignored.
+        let json = r#"{"streams":[{"index":0,"codec_name":"hevc","codec_type":"video","width":3840,"height":2160,"color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","sample_aspect_ratio":"8:9"},{"index":1,"codec_name":"h264","codec_type":"video","width":640,"height":480,"color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","sample_aspect_ratio":"4:3"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("HDR colour JSON");
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(probe.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(probe.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("8:9"));
+        assert_eq!(probe.pixel_aspect_ratio, Some(8.0 / 9.0));
+
+        // `"unknown"`/`"unspecified"` tags -> `None`; explicit
+        // square SAR kept raw, `f64` still omitted.
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"color_primaries":"unknown","color_transfer":"unspecified","color_space":"bt709","sample_aspect_ratio":"1:1"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("unknown colour JSON");
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(probe.pixel_aspect_ratio, None);
+
+        // Direct strings are trimmed; empty / non-string tags and
+        // the unknown SAR `"0:1"` stay `None` (never fatal).
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480,"color_primaries":" bt709 ","color_transfer":"","color_space":709,"sample_aspect_ratio":"0:1"}]}"#;
+        let probe = parse_ffprobe_json(json).expect("junk colour JSON");
+        assert_eq!(probe.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+        assert_eq!(probe.pixel_aspect_ratio, None);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_without_color_or_sar_fields_leaves_them_none() {
+        let json = r#"{"streams":[{"index":0,"codec_name":"h264","codec_type":"video","width":640,"height":480}]}"#;
+        let probe = parse_ffprobe_json(json).expect("bare video JSON");
+        assert!(probe.has_video);
+        assert_eq!(probe.color_primaries, None);
+        assert_eq!(probe.color_transfer, None);
+        assert_eq!(probe.color_space, None);
+        assert_eq!(probe.sample_aspect_ratio, None);
+        assert_eq!(probe.pixel_aspect_ratio, None);
+    }
+
+    #[test]
+    fn media_probe_serde_roundtrip_and_legacy_json_defaults_new_fields_none() {
+        // Present values serialize under camelCase keys and roundtrip.
+        let stats = crate::audio_probe::LoudnormStats {
+            input_i: -23.0,
+            input_tp: -1.5,
+            input_lra: 7.0,
+            input_thresh: -33.0,
+            target_offset: 0.5,
+        };
+        let mut probe = parse_ffprobe_json(
+            r#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","sample_aspect_ratio":"8:9"}]}"#,
+        )
+        .expect("colour JSON probe");
+        probe.loudness = Some(stats);
+        let value = serde_json::to_value(&probe).expect("probe serializes");
+        assert_eq!(value["colorPrimaries"], serde_json::json!("bt2020"));
+        assert_eq!(value["colorTransfer"], serde_json::json!("smpte2084"));
+        assert_eq!(value["colorSpace"], serde_json::json!("bt2020nc"));
+        assert_eq!(value["sampleAspectRatio"], serde_json::json!("8:9"));
+        let back: MediaProbe = serde_json::from_value(value).expect("probe roundtrips");
+        assert_eq!(back.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(back.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(back.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(back.sample_aspect_ratio.as_deref(), Some("8:9"));
+        assert_eq!(back.pixel_aspect_ratio, Some(8.0 / 9.0));
+        assert_eq!(back.loudness, Some(stats));
+
+        // `None` fields are omitted from JSON entirely, and the
+        // resulting shape deserializes back to `None`s.
+        let json = serde_json::to_string(&MediaProbe::default()).expect("default serializes");
+        for key in [
+            "colorPrimaries",
+            "colorTransfer",
+            "colorSpace",
+            "sampleAspectRatio",
+            "loudness",
+        ] {
+            assert!(!json.contains(key), "json was {json}");
+        }
+        let back: MediaProbe = serde_json::from_str(&json).expect("default roundtrips");
+        assert_eq!(back.color_primaries, None);
+        assert_eq!(back.color_transfer, None);
+        assert_eq!(back.color_space, None);
+        assert_eq!(back.sample_aspect_ratio, None);
+        assert_eq!(back.loudness, None);
+
+        // Legacy JSON in the pre-T1731 serialized shape (none of
+        // the new keys, no `loudness`, audio entry without
+        // `language`/`tags`) deserializes with `None` defaults.
+        let legacy = r#"{"duration":83.45,"width":1920,"height":1080,"frameRate":25.0,"videoCodec":"h264","hasVideo":true,"hasAudio":true,"audioStreams":[{"index":1,"codec":"aac","channels":2,"sampleRate":48000}]}"#;
+        let back: MediaProbe = serde_json::from_str(legacy).expect("legacy probe JSON");
+        assert_eq!(back.duration, Some(83.45));
+        assert_eq!(back.color_primaries, None);
+        assert_eq!(back.color_transfer, None);
+        assert_eq!(back.color_space, None);
+        assert_eq!(back.sample_aspect_ratio, None);
+        assert_eq!(back.pixel_aspect_ratio, None);
+        assert_eq!(back.loudness, None);
+        assert_eq!(back.audio_streams[0].language, None);
+        assert_eq!(back.audio_streams[0].tags, StreamTags::default());
     }
 
     #[test]

@@ -180,8 +180,22 @@
 //! change: an integrator appends `color_grade_filter_chain` output to
 //! the export `-vf` value (and may apply the same order for preview)
 //! in the documented wheels -> HSL -> curves order.
+//!
+//! LUT picker hosting (T1744, AUDIT-EFFECTS-36 §3.6.5): [`LutPickerState`]
+//! is the lib-side state that was missing in front of the complete
+//! (T1215/T1410) loader above — selected path, loaded [`Lut3d`],
+//! intensity in `0..=1` and the last load error — with
+//! [`render_lut_picker_section`] showing the current path, an
+//! intensity slider, a Clear button and any error. Choosing the path
+//! itself is app-side (an `rfd` dialog in the follow-up mount feeds
+//! [`set_selected_path`], which loads immediately); no file dialog is
+//! opened from this module. Note [`apply_color_grade`] has no
+//! intensity parameter (full-strength [`Lut3d::apply`] only), so
+//! intensity is applied per pixel by [`apply_lut_with_intensity`] or
+//! baked into a same-size lattice by
+//! [`LutPickerState::blended_lut`] for use as its `lut` argument.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::epaint::PathShape;
 use egui::{Color32, Grid, Pos2, Rect, Rounding, Shape, Stroke, Ui, Vec2};
@@ -2280,6 +2294,353 @@ pub fn grade_is_identity(kelvin: f64, tint: f32, lut: Option<&Lut3d>) -> bool {
     }
 }
 
+// --- LUT picker hosting (T1744) --------------------------------------------
+
+/// Smallest LUT picker intensity accepted by [`LutPickerState`]:
+/// `0.0` is a byte-exact pass-through (see [`apply_lut_with_intensity`]).
+pub const LUT_PICKER_MIN_INTENSITY: f32 = 0.0;
+/// Largest LUT picker intensity accepted by [`LutPickerState`]: `1.0`
+/// is the loaded LUT at full strength (plain [`Lut3d::apply`]).
+pub const LUT_PICKER_MAX_INTENSITY: f32 = 1.0;
+/// Intensity of a fresh or cleared [`LutPickerState`]: full strength,
+/// so a newly picked LUT takes effect immediately. Non-finite
+/// intensities sanitize back to this value (see
+/// [`LutPickerState::sanitize`]).
+pub const LUT_PICKER_DEFAULT_INTENSITY: f32 = 1.0;
+/// Label shown by [`render_lut_picker_section`] when no LUT file path
+/// has been selected yet.
+pub const LUT_PICKER_NO_SELECTION_LABEL: &str = "No LUT selected";
+
+/// Sanitized LUT intensity: finite values clamp to `0.0..=1.0`
+/// ([`LUT_PICKER_MIN_INTENSITY`]..=[`LUT_PICKER_MAX_INTENSITY`]),
+/// non-finite values fall back to [`LUT_PICKER_DEFAULT_INTENSITY`].
+fn sanitize_lut_intensity(intensity: f32) -> f32 {
+    if intensity.is_finite() {
+        intensity.clamp(LUT_PICKER_MIN_INTENSITY, LUT_PICKER_MAX_INTENSITY)
+    } else {
+        LUT_PICKER_DEFAULT_INTENSITY
+    }
+}
+
+/// Lib-side hosting state for a user-picked `.cube` 3D LUT (T1744,
+/// AUDIT-EFFECTS-36 §3.6.5): the selected file path, the [`Lut3d`]
+/// loaded from it, the blend intensity and the last load error, held
+/// between frames alongside (not instead of) [`EffectState`],
+/// [`ColorPanelState`] and [`ColorGradeState`].
+///
+/// This is the missing front end for the complete loader earlier in
+/// this file ([`load_lut_from_cube_file`] / [`Lut3d::from_cube_text`]), which
+/// previously had no callers: an integrator holds one of these,
+/// renders [`render_lut_picker_section`], opens the platform file
+/// dialog app-side (the follow-up mount; this module opens no dialog
+/// and takes no `rfd` dependency) and feeds the chosen path to
+/// `set_selected_path` (method
+/// [`LutPickerState::set_selected_path`] or the free function of the
+/// same name), which loads immediately. The loaded LUT then reaches
+/// preview/export pixels through [`apply_lut_with_intensity`] (any
+/// lattice size, per pixel) or through [`LutPickerState::blended_lut`]
+/// baked into a same-size lattice for [`apply_color_grade`] — that
+/// pipeline entry point has no intensity parameter, so it can only
+/// consume the blended lattice at full strength.
+///
+/// Failure semantics (defined here, relied on by the tests): a failed
+/// load **clears** any previously loaded LUT and records the loader's
+/// message in `error`, while keeping `selected_path` (the attempted
+/// path, so the UI can show what was picked) and `intensity`. There
+/// is no stale-LUT fallback: after a failure the picker is inactive
+/// and the frame grades exactly as if no LUT had been picked.
+///
+/// [`Self::default`] is empty and inactive: no path, no LUT, no
+/// error, and intensity [`LUT_PICKER_DEFAULT_INTENSITY`] (`1.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LutPickerState {
+    /// Path of the `.cube` file last handed to `set_selected_path`
+    /// (kept even when loading it failed; `None` until then and after
+    /// [`Self::clear`]).
+    pub selected_path: Option<PathBuf>,
+    /// LUT loaded from `selected_path`, when the last load succeeded
+    /// (`None` before any load, after a failed load — see the struct
+    /// docs — and after [`Self::clear`]).
+    pub lut: Option<Lut3d>,
+    /// Blend strength of the loaded LUT, `0.0..=1.0` (default
+    /// [`LUT_PICKER_DEFAULT_INTENSITY`], `1.0` full strength; `0.0`
+    /// is pass-through). Out-of-range or non-finite values are
+    /// clamped/fallen back by [`Self::sanitize`] and by every apply
+    /// path, which reads the sanitized value.
+    pub intensity: f32,
+    /// Message of the last failed load (the `Err` returned by
+    /// [`Self::load_selected`], loader wording unchanged), when the
+    /// last load attempt failed; `None` after a successful load,
+    /// before any load, and after [`Self::clear`].
+    pub error: Option<String>,
+}
+
+impl Default for LutPickerState {
+    fn default() -> Self {
+        Self {
+            selected_path: None,
+            lut: None,
+            intensity: LUT_PICKER_DEFAULT_INTENSITY,
+            error: None,
+        }
+    }
+}
+
+impl LutPickerState {
+    /// Create an empty picker state (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clamp `intensity` into `0.0..=1.0` in place (non-finite values
+    /// fall back to [`LUT_PICKER_DEFAULT_INTENSITY`]); see
+    /// `sanitize_lut_intensity`. The path, LUT and error are left
+    /// untouched.
+    pub fn sanitize(&mut self) {
+        self.intensity = sanitize_lut_intensity(self.intensity);
+    }
+
+    /// The `intensity` every apply path would use for this state:
+    /// `self.intensity` sanitized (see [`Self::sanitize`]), without
+    /// mutating the state.
+    pub fn sanitized_intensity(&self) -> f32 {
+        sanitize_lut_intensity(self.intensity)
+    }
+
+    /// Load the LUT at `selected_path` through
+    /// [`load_lut_from_cube_file`], storing the result in `lut`.
+    ///
+    /// On success `error` is cleared and `Ok(())` is returned. On
+    /// failure — including `selected_path == None`, reported as
+    /// `"no LUT file selected"` — the previously loaded LUT (if any)
+    /// is **cleared**, the error message is stored in `error` and
+    /// also returned as `Err` (loader wording unchanged), and the
+    /// picker is inactive afterwards; `selected_path` and
+    /// `intensity` (sanitized) are kept. See the struct docs for why
+    /// there is no keep-previous-LUT fallback.
+    pub fn load_selected(&mut self) -> Result<(), String> {
+        let Some(path) = self.selected_path.clone() else {
+            let message = "no LUT file selected".to_string();
+            self.lut = None;
+            self.error = Some(message.clone());
+            self.sanitize();
+            return Err(message);
+        };
+        match load_lut_from_cube_file(&path) {
+            Ok(lut) => {
+                self.lut = Some(lut);
+                self.error = None;
+                self.sanitize();
+                Ok(())
+            }
+            Err(message) => {
+                self.lut = None;
+                self.error = Some(message.clone());
+                self.sanitize();
+                Err(message)
+            }
+        }
+    }
+
+    /// Record `path` as the selected LUT file and load it
+    /// immediately (see [`Self::load_selected`] for the success and
+    /// failure semantics). This is the app-side seam for a file
+    /// dialog: the follow-up mount opens `rfd` (or any platform
+    /// picker), then calls this with the chosen path. Equivalent to
+    /// the free `set_selected_path(state, path)` function.
+    pub fn set_selected_path(&mut self, path: impl Into<PathBuf>) -> Result<(), String> {
+        set_selected_path(self, path)
+    }
+
+    /// Reset to [`Self::default`]: no selected path, no loaded LUT,
+    /// no error, and intensity back to
+    /// [`LUT_PICKER_DEFAULT_INTENSITY`].
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the picker currently grades frames: a LUT is loaded
+    /// and its sanitized intensity is above `0.0`. An identity LUT at
+    /// positive intensity still counts as active (this reports the
+    /// selection, not whether the effect happens to change bytes;
+    /// check [`Lut3d::is_identity`] for that).
+    pub fn is_active(&self) -> bool {
+        self.lut.is_some() && self.sanitized_intensity() > 0.0
+    }
+
+    /// The LUT lattice to hand [`apply_color_grade`] as its `lut`
+    /// argument so the picked LUT takes effect at this state's
+    /// intensity, blended entry-by-entry against `base` (same lattice
+    /// order/size): each output byte is
+    /// `round(base * (1 - t) + picked * t)` clamped to `0..=255` with
+    /// the sanitized intensity `t`.
+    ///
+    /// Endpoints short-circuit before any size check: with no LUT
+    /// loaded, or at sanitized intensity `0.0`, this returns
+    /// `Some(base.clone())`; at intensity `1.0` it returns the picked
+    /// LUT clone. Between the endpoints, a size mismatch between
+    /// `base` and the picked LUT, or a malformed lattice on either
+    /// side (see [`Lut3d::sample`]), yields `None` — there is no
+    /// resampling of one lattice onto another's grid; use
+    /// [`apply_lut_with_intensity`] per pixel for mismatched sizes
+    /// instead. The returned lattice always passes
+    /// [`Lut3d::new`]'s invariant at interior intensities.
+    pub fn blended_lut(&self, base: &Lut3d) -> Option<Lut3d> {
+        let Some(lut) = &self.lut else {
+            return Some(base.clone());
+        };
+        let t = self.sanitized_intensity();
+        if t <= 0.0 {
+            return Some(base.clone());
+        }
+        if t >= 1.0 {
+            return Some(lut.clone());
+        }
+        if lut.size != base.size
+            || lut3d_expected_len(lut.size) != Some(lut.data.len())
+            || lut3d_expected_len(base.size) != Some(base.data.len())
+        {
+            return None;
+        }
+        let data = base
+            .data
+            .iter()
+            .zip(lut.data.iter())
+            .map(|(&base_byte, &lut_byte)| {
+                let blended = f32::from(base_byte) * (1.0 - t) + f32::from(lut_byte) * t;
+                blended.round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        Lut3d::new(base.size, data).ok()
+    }
+
+    /// Alias for [`Self::blended_lut`]: the effective grade lattice
+    /// (`base` blended toward the picked LUT at this state's
+    /// intensity) for [`apply_color_grade`].
+    pub fn blended_grade(&self, base: &Lut3d) -> Option<Lut3d> {
+        self.blended_lut(base)
+    }
+
+    /// Apply the picked LUT to packed RGBA bytes in place at this
+    /// state's sanitized intensity (see
+    /// [`apply_lut_with_intensity`] for the exact blend); a no-op
+    /// when no LUT is loaded or the sanitized intensity is `0.0`.
+    pub fn apply_to_rgba(&self, rgba: &mut [u8]) {
+        if let Some(lut) = &self.lut {
+            apply_lut_blend_to_rgba(lut, self.sanitized_intensity(), rgba);
+        }
+    }
+
+    /// Method spelling of [`apply_lut_with_intensity`].
+    pub fn apply_lut_with_intensity(&self, rgba: &mut [u8]) {
+        self.apply_to_rgba(rgba);
+    }
+}
+
+/// Record `path` as `state`'s selected LUT file and load it
+/// immediately (see [`LutPickerState::load_selected`] for the success
+/// and failure semantics: a failed load clears any previously loaded
+/// LUT, stores the message in `state.error` and returns it as `Err`).
+/// This is the app-side seam for a file dialog — the follow-up mount
+/// opens `rfd` (or any platform picker) and calls this with the
+/// chosen path; this module itself opens no dialog. Equivalent to
+/// [`LutPickerState::set_selected_path`].
+pub fn set_selected_path(
+    state: &mut LutPickerState,
+    path: impl Into<PathBuf>,
+) -> Result<(), String> {
+    state.selected_path = Some(path.into());
+    state.load_selected()
+}
+
+/// Blend core shared by the [`LutPickerState`] apply methods and
+/// [`apply_lut_with_intensity`] (see there for the exact formula).
+fn apply_lut_blend_to_rgba(lut: &Lut3d, intensity: f32, rgba: &mut [u8]) {
+    let t = sanitize_lut_intensity(intensity);
+    if t <= 0.0 {
+        return;
+    }
+    if t >= 1.0 {
+        lut.apply(rgba);
+        return;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        let sampled = lut.sample(pixel[0], pixel[1], pixel[2]);
+        for channel in 0..3 {
+            let blended =
+                f32::from(pixel[channel]) * (1.0 - t) + f32::from(sampled[channel]) * t;
+            pixel[channel] = blended.round().clamp(0.0, 255.0) as u8;
+        }
+        // pixel[3] (alpha) is deliberately untouched.
+    }
+}
+
+/// Applies `state`'s picked LUT to packed RGBA bytes in place (stride
+/// 4, byte order R, G, B, A) at `state`'s sanitized intensity,
+/// blending per channel between the original byte and the
+/// [`Lut3d::sample`] output: `round(original * (1 - t) + sampled * t)`
+/// clamped to `0..=255`. Alpha is untouched and a trailing
+/// incomplete pixel (a final 1–3 bytes) is left untouched, as in
+/// [`Lut3d::apply`]; an empty slice is a no-op.
+///
+/// This exists because [`apply_color_grade`] — the combined
+/// white-balance + LUT pipeline — takes an optional LUT at full
+/// strength only and has no intensity parameter: at sanitized
+/// intensity `1.0` this function is exactly [`Lut3d::apply`] with the
+/// picked LUT, at `0.0` it is a byte-exact identity, and in between
+/// it interpolates per pixel (any lattice size; no same-size lattice
+/// is constructed — see [`LutPickerState::blended_lut`] for that
+/// form). With no LUT loaded it is a no-op at any intensity. The
+/// integrator composes it after white balance to keep the pipeline
+/// order documented on [`apply_color_grade`] (WB first, then LUT):
+/// `apply_white_balance` the frame, then call this.
+pub fn apply_lut_with_intensity(state: &LutPickerState, rgba: &mut [u8]) {
+    state.apply_to_rgba(rgba);
+}
+
+/// The LUT picker section for the color panel layout (T1744): a "3D
+/// LUT" heading, the currently selected path (or
+/// [`LUT_PICKER_NO_SELECTION_LABEL`]), an Intensity slider over
+/// `0.0..=1.0`, a "Clear LUT" button resetting the state via
+/// [`LutPickerState::clear`], and the stored load error when the last
+/// load failed. Choosing a new path is not done here — no file
+/// dialog is opened from this module; the app-side follow-up mount
+/// opens one (e.g. `rfd`) and calls `set_selected_path` with the
+/// result (see [`LutPickerState`]). Fields are sanitized after the
+/// controls, as in the white-balance section.
+pub fn render_lut_picker_section(ui: &mut Ui, state: &mut LutPickerState) {
+    ui.label("3D LUT");
+    match &state.selected_path {
+        Some(path) => {
+            ui.label(path.display().to_string());
+        }
+        None => {
+            ui.label(LUT_PICKER_NO_SELECTION_LABEL);
+        }
+    }
+    if let Some(lut) = &state.lut {
+        ui.label(format!(
+            "LUT size: {}x{}x{}",
+            lut.size, lut.size, lut.size
+        ));
+    }
+    ui.add(
+        egui::Slider::new(
+            &mut state.intensity,
+            LUT_PICKER_MIN_INTENSITY..=LUT_PICKER_MAX_INTENSITY,
+        )
+        .text("Intensity")
+        .clamping(egui::SliderClamping::Always),
+    );
+    if ui.button("Clear LUT").clicked() {
+        state.clear();
+    }
+    if let Some(error) = &state.error {
+        ui.label(format!("LUT error: {error}"));
+    }
+    state.sanitize();
+}
+
 // --- partial colour grade: wheels / HSL / curves (T1668) -------------------
 
 /// Smallest lift (shadow offset) accepted by [`ColorWheels`] /
@@ -4297,6 +4658,334 @@ LUT_3D_SIZE 2
         assert!(err.contains(&path.display().to_string()), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- LUT picker hosting (T1744) ------------------------------------------
+
+    #[test]
+    fn lut_picker_default_is_empty_inactive_at_full_intensity() {
+        assert_eq!(LUT_PICKER_MIN_INTENSITY, 0.0);
+        assert_eq!(LUT_PICKER_MAX_INTENSITY, 1.0);
+        assert_eq!(LUT_PICKER_DEFAULT_INTENSITY, 1.0);
+        assert_eq!(LUT_PICKER_NO_SELECTION_LABEL, "No LUT selected");
+
+        let state = LutPickerState::default();
+        assert_eq!(state.selected_path, None);
+        assert_eq!(state.lut, None);
+        assert_eq!(state.error, None);
+        assert_eq!(state.intensity, 1.0);
+        assert_eq!(state.sanitized_intensity(), 1.0);
+        assert!(!state.is_active());
+        assert_eq!(LutPickerState::new(), state);
+    }
+
+    #[test]
+    fn lut_picker_loads_temp_cube_fixture_via_set_selected_path() {
+        // Minimal valid .cube per Lut3d::from_cube_text: a size-2
+        // header plus exactly 8 triples in 0.0..=1.0 (default domain).
+        let dir = lut_file_temp_dir("picker-golden");
+        let path = dir.join("golden.cube");
+        let text = lut_file_golden_cube_text();
+        std::fs::write(&path, text).expect("write golden cube");
+
+        // Free-function form: records the path and loads immediately.
+        let mut state = LutPickerState::default();
+        set_selected_path(&mut state, path.clone()).expect("load golden cube");
+        assert_eq!(state.selected_path, Some(path.clone()));
+        assert_eq!(state.error, None);
+        assert_eq!(state.intensity, 1.0);
+        assert!(state.is_active());
+        let lut = state.lut.clone().expect("loaded LUT");
+        assert_eq!(lut, Lut3d::from_cube_text(text).expect("parse golden text"));
+        assert_eq!(lut.size, 2);
+        assert_eq!(lut.sample(255, 0, 0), [255, 128, 0]); // 0.5 green -> 128
+        assert_eq!(lut.sample(255, 255, 0), [255, 255, 64]); // 0.25 blue -> 64
+        assert_eq!(lut.sample(255, 255, 255), [255, 255, 255]);
+
+        // Method form, and load_selected alone on a hand-set path,
+        // land on the same loaded LUT.
+        let mut via_method = LutPickerState::default();
+        via_method
+            .set_selected_path(path.clone())
+            .expect("load via method");
+        assert_eq!(via_method, state);
+
+        let mut via_load = LutPickerState::default();
+        via_load.selected_path = Some(path);
+        via_load.load_selected().expect("load_selected");
+        assert_eq!(via_load.lut, Some(lut));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lut_picker_failed_load_clears_lut_sets_error_and_keeps_path() {
+        let dir = lut_file_temp_dir("picker-bad");
+        let good_path = dir.join("golden.cube");
+        std::fs::write(&good_path, lut_file_golden_cube_text()).expect("write golden cube");
+
+        let mut state = LutPickerState::default();
+        state
+            .set_selected_path(good_path)
+            .expect("load golden cube");
+        assert!(state.is_active());
+        state.intensity = 0.5;
+
+        // Bad (missing) path: Err returned, error stored identically,
+        // previous LUT cleared (no stale fallback), attempted path
+        // and intensity kept.
+        let bad_path = dir.join("no-such-look.cube");
+        assert!(!bad_path.exists());
+        let err = set_selected_path(&mut state, bad_path.clone()).unwrap_err();
+        assert!(err.contains("failed to read LUT file"), "{err}");
+        assert!(err.contains(&bad_path.display().to_string()), "{err}");
+        assert_eq!(state.error.as_deref(), Some(err.as_str()));
+        assert_eq!(state.lut, None);
+        assert_eq!(state.selected_path, Some(bad_path));
+        assert_eq!(state.intensity, 0.5);
+        assert!(!state.is_active());
+
+        // Parse failure (valid file, wrong triple count) takes the
+        // same path, with the parser's wording propagated unchanged.
+        let short_path = dir.join("short.cube");
+        std::fs::write(&short_path, "LUT_3D_SIZE 2\n0.0 0.0 0.0\n").expect("write short cube");
+        let err = state.set_selected_path(short_path).unwrap_err();
+        assert!(err.contains("expected 8 triples"), "{err}");
+        assert_eq!(state.error.as_deref(), Some(err.as_str()));
+        assert_eq!(state.lut, None);
+        assert!(!state.is_active());
+
+        // No path selected at all.
+        let mut empty = LutPickerState::default();
+        let err = empty.load_selected().unwrap_err();
+        assert!(err.contains("no LUT file selected"), "{err}");
+        assert_eq!(empty.error.as_deref(), Some(err.as_str()));
+        assert_eq!(empty.lut, None);
+        assert!(!empty.is_active());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lut_picker_clear_resets_to_default() {
+        let mut state = LutPickerState {
+            selected_path: Some(std::path::PathBuf::from("look.cube")),
+            lut: Some(lut3d_pink()),
+            intensity: 0.25,
+            error: Some("boom".to_string()),
+        };
+        assert!(state.is_active());
+        state.clear();
+        assert_eq!(state, LutPickerState::default());
+        assert!(!state.is_active());
+
+        // Clearing an already-default state is a no-op.
+        state.clear();
+        assert_eq!(state, LutPickerState::default());
+    }
+
+    #[test]
+    fn lut_picker_intensity_sanitizes_clamp_and_non_finite() {
+        for (input, expected) in [
+            (-0.5_f32, 0.0_f32),
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+        ] {
+            let mut state = LutPickerState::default();
+            state.intensity = input;
+            // The sanitized read never mutates...
+            assert_eq!(state.sanitized_intensity(), expected, "input {input}");
+            assert_eq!(
+                state.intensity.to_bits(),
+                input.to_bits(),
+                "input {input}"
+            );
+            // ...while sanitize() rewrites the field.
+            state.sanitize();
+            assert_eq!(state.intensity, expected, "input {input}");
+        }
+
+        // is_active reads the sanitized intensity.
+        let mut state = LutPickerState {
+            lut: Some(lut3d_pink()),
+            ..LutPickerState::default()
+        };
+        for (intensity, expected) in [
+            (0.0_f32, false),
+            (-1.0, false),
+            (0.25, true),
+            (1.0, true),
+            (2.0, true),
+            (f32::NAN, true), // sanitizes to the 1.0 default
+        ] {
+            state.intensity = intensity;
+            assert_eq!(state.is_active(), expected, "intensity {intensity}");
+        }
+        // A loaded LUT is required however high the intensity.
+        state.lut = None;
+        state.intensity = 1.0;
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn lut_picker_apply_intensity_zero_is_identity_and_endpoints_blend() {
+        let source: Vec<u8> = vec![
+            0, 0, 0, 255, // black -> pink (32, 0, 32)
+            255, 255, 0, 200, // yellow -> pink (255, 128, 32)
+            10, 20, 30, // trailing incomplete pixel
+        ];
+        let pink = lut3d_pink();
+        let mut full = source.clone();
+        pink.apply(&mut full);
+        assert_eq!(
+            full,
+            vec![32, 0, 32, 255, 255, 128, 32, 200, 10, 20, 30]
+        );
+        // Midpoint: round((original + sampled) / 2) per channel:
+        // black -> (16, 0, 16); yellow green (255 + 128)/2 = 191.5 -> 192.
+        let half: Vec<u8> = vec![16, 0, 16, 255, 255, 192, 16, 200, 10, 20, 30];
+
+        for (intensity, expected) in [
+            (-1.0_f32, &source),
+            (0.0, &source),
+            (0.5, &half),
+            (1.0, &full),
+            (2.0, &full),
+            (f32::NAN, &full), // sanitizes to the 1.0 default
+        ] {
+            let state = LutPickerState {
+                lut: Some(pink.clone()),
+                intensity,
+                ..LutPickerState::default()
+            };
+            let mut frame = source.clone();
+            apply_lut_with_intensity(&state, &mut frame);
+            assert_eq!(&frame, expected, "intensity {intensity}");
+            // The method spellings agree byte-for-byte.
+            let mut via_method = source.clone();
+            state.apply_to_rgba(&mut via_method);
+            assert_eq!(&via_method, expected, "method, intensity {intensity}");
+            let mut via_alias = source.clone();
+            state.apply_lut_with_intensity(&mut via_alias);
+            assert_eq!(&via_alias, expected, "alias, intensity {intensity}");
+        }
+
+        // No LUT loaded: a no-op at any intensity; empty is a no-op.
+        let state = LutPickerState {
+            intensity: 1.0,
+            ..LutPickerState::default()
+        };
+        let mut frame = source.clone();
+        apply_lut_with_intensity(&state, &mut frame);
+        assert_eq!(frame, source);
+        let mut empty: Vec<u8> = Vec::new();
+        apply_lut_with_intensity(&state, &mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn lut_picker_blended_lut_endpoints_midpoint_and_size_mismatch() {
+        let base = Lut3d::identity(2);
+        let pink = lut3d_pink();
+
+        // No LUT picked: the base lattice, unchanged (either spelling).
+        let empty = LutPickerState::default();
+        assert_eq!(empty.blended_lut(&base), Some(base.clone()));
+        assert_eq!(empty.blended_grade(&base), Some(base.clone()));
+
+        for (intensity, expected) in [(0.0_f32, base.clone()), (1.0, pink.clone())] {
+            let state = LutPickerState {
+                lut: Some(pink.clone()),
+                intensity,
+                ..LutPickerState::default()
+            };
+            assert_eq!(
+                state.blended_lut(&base),
+                Some(expected),
+                "intensity {intensity}"
+            );
+            assert_eq!(state.blended_grade(&base), state.blended_lut(&base));
+        }
+
+        // Midpoint, entry by entry: round((identity + pink) / 2).
+        let state = LutPickerState {
+            lut: Some(pink.clone()),
+            intensity: 0.5,
+            ..LutPickerState::default()
+        };
+        let blended = state.blended_lut(&base).expect("same-size blend");
+        assert_eq!(blended.size, 2);
+        assert_eq!(
+            blended.data,
+            vec![
+                16, 0, 16, // (0,0,0)
+                255, 0, 16, // (1,0,0)
+                16, 192, 16, // (0,1,0): (255 + 128) / 2 = 191.5 -> 192
+                255, 192, 16, // (1,1,0)
+                16, 0, 255, // (0,0,1)
+                255, 0, 255, // (1,0,1)
+                16, 192, 255, // (0,1,1)
+                255, 192, 255, // (1,1,1)
+            ]
+        );
+        assert_eq!(state.blended_grade(&base), Some(blended));
+
+        // Interior intensity against a different-size base: no
+        // resampling is invented, so None...
+        let base3 = Lut3d::identity(3);
+        assert_eq!(state.blended_lut(&base3), None);
+        assert_eq!(state.blended_grade(&base3), None);
+        // ...while the endpoints still short-circuit to their lattice.
+        let at_zero = LutPickerState {
+            intensity: 0.0,
+            ..state.clone()
+        };
+        assert_eq!(at_zero.blended_lut(&base3), Some(base3.clone()));
+        let at_one = LutPickerState {
+            intensity: 1.0,
+            ..state
+        };
+        assert_eq!(at_one.blended_lut(&base3), Some(pink));
+    }
+
+    #[test]
+    fn lut_picker_section_render_smoke_sanitizes_and_preserves_state() {
+        let ctx = egui::Context::default();
+        let mut state = LutPickerState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_lut_picker_section(ui, &mut state);
+            });
+        });
+        assert_eq!(state, LutPickerState::default());
+
+        // Loaded LUT + out-of-range intensity + stored error: with no
+        // input events the Clear button is not clicked, the error and
+        // selection survive rendering, and intensity sanitizes to 1.0.
+        let mut loaded = LutPickerState {
+            selected_path: Some(std::path::PathBuf::from("look.cube")),
+            lut: Some(lut3d_pink()),
+            intensity: 2.0,
+            error: Some("boom".to_string()),
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_lut_picker_section(ui, &mut loaded);
+            });
+        });
+        assert_eq!(loaded.intensity, 1.0);
+        assert_eq!(loaded.error.as_deref(), Some("boom"));
+        assert_eq!(
+            loaded.selected_path,
+            Some(std::path::PathBuf::from("look.cube"))
+        );
+        assert_eq!(loaded.lut, Some(lut3d_pink()));
+        assert!(loaded.is_active());
     }
 
     // --- combined color-grade pipeline (T1337) -----------------------------

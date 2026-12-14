@@ -64,6 +64,26 @@
 //! [`AiSettings::test_connection`] still performs no I/O and never
 //! claims a provider was reached — the panel button does not use it.
 //!
+//! Pure follow-up seam (MIGRATION 3.11.4 B-item):
+//! [`build_test_connection_request`] builds the one-token `ping`
+//! request (url/headers/body) from [`AiSettings`] plus an explicitly
+//! fetched key via the existing `crate::ai_http` builders (their
+//! hard-coded token field is rewritten to
+//! [`TEST_CONNECTION_MAX_TOKENS`] for the probe only), and
+//! [`interpret_test_response`] interprets a raw
+//! `(status, body, provider)` reply reusing
+//! `crate::ai_http::parse_openai_response` /
+//! `parse_anthropic_response` and mirroring `ai_http`'s non-2xx
+//! `HTTP {status}: {detail}` formatting (detail truncated to
+//! `ERROR_MESSAGE_MAX_CHARS`). `ai_http` has no 401 → "Invalid API
+//! key" mapping, so none is invented here. Requesting a test sets
+//! [`AiSettingsPanelState::test_connection_requested`] (cleared when
+//! the result is applied, or when an app drains it); an app owning a
+//! raw HTTP transport may drain that flag after render, build/send/
+//! interpret with the helpers above on a worker, and apply the
+//! outcome with [`apply_test_result`] — the wired worker above
+//! remains the default send path and needs no draining.
+//!
 //! Wire-up (integrator owns [`AiSettingsPanelState`] next to the
 //! settings it edits):
 //!
@@ -73,6 +93,11 @@
 //! ai_settings::show_ai_settings_panel(ctx, &mut self.ai_settings, &mut self.ai_panel);
 //! // or, inside an existing panel/container:
 //! ai_settings::show_ai_settings(ui, &mut self.ai_settings, &mut self.ai_panel);
+//! // optional raw-transport follow-up: drain the click flag after
+//! // render, then build/send/interpret on a worker (never egui):
+//! // if self.ai_panel.test_connection_requested {
+//! //     self.ai_panel.test_connection_requested = false;
+//! // }
 //! // at startup, sync the flag from the keychain (T1300/T1362):
 //! crate::ai_keychain::refresh_api_key_set(
 //!     &mut self.ai_settings,
@@ -90,7 +115,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use egui::{Context, RichText, Ui};
 
 use crate::ai_chat::{AiBackend, AiChunk, ChatMsg};
-use crate::ai_http::HttpAiBackend;
+use crate::ai_http::{
+    build_anthropic_request, build_openai_request, parse_anthropic_response,
+    parse_openai_response, AiProviderKind, HttpAiBackend, ERROR_MESSAGE_MAX_CHARS,
+    MAX_TOKENS,
+};
 use crate::ai_keychain::{KeychainStore, OsAiKeychain};
 
 /// Default provider id, mirroring the web AI connection store
@@ -145,6 +174,20 @@ pub const TEST_RESULT_MAX_CHARS: usize = 120;
 /// [`AiSettingsPanelState::poll_connection_test`].
 pub const TEST_WORKER_DISCONNECTED_MESSAGE: &str =
     "Connection test worker exited without reporting a result";
+
+/// User message sent by [`build_test_connection_request`]: a single
+/// `ping`, so the probe asks the provider for the cheapest reply.
+pub const TEST_CONNECTION_PING_MESSAGE: &str = "ping";
+
+/// Output-token cap sent by [`build_test_connection_request`]. The
+/// shared `crate::ai_http` builders hard-code their `MAX_TOKENS`
+/// field; the test-request helper rewrites that one field to this
+/// value for the probe body only (see `with_test_token_cap`).
+pub const TEST_CONNECTION_MAX_TOKENS: u32 = 1;
+
+/// [`interpret_test_response`] success fallback when the provider
+/// answered 2xx with neither a `model` echo nor reply text.
+pub const TEST_CONNECTION_CONNECTED_MESSAGE: &str = "Connected";
 
 // ---------------------------------------------------------------------------
 // Settings (no raw key, by design)
@@ -735,6 +778,7 @@ pub fn apply_test_result(
     result: Result<String, String>,
 ) {
     state.test_rx = None;
+    state.test_connection_requested = false;
     state.test_result = Some(match result {
         Ok(short) => truncate_chars(
             &format!("Connected: {short}"),
@@ -747,6 +791,181 @@ pub fn apply_test_result(
 /// Truncate `text` to at most `max_chars` chars (char-boundary safe).
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Connection-test request/response helpers (pure; MIGRATION 3.11.4 B-item)
+// ---------------------------------------------------------------------------
+
+/// Build the raw test-connection request for `settings` plus a key the
+/// caller fetched (e.g. from the OS keychain — [`AiSettings`] itself
+/// holds no raw key, so `api_key` is an explicit parameter), returning
+/// `(url, headers, body)` ready for a raw HTTP transport.
+///
+/// The request is a single [`TEST_CONNECTION_PING_MESSAGE`] user turn
+/// routed by [`AiProviderKind::from_provider_str`]: Anthropic via
+/// `crate::ai_http::build_anthropic_request`
+/// (`POST {base}/messages`, `x-api-key` + `anthropic-version`), every
+/// other provider (OpenAI and all `compatible` preset ids) via
+/// `crate::ai_http::build_openai_request`
+/// (`POST {base}/chat/completions`, `Authorization: Bearer …` iff a
+/// usable key is present). The builders emit no `stream`/`tools`
+/// fields; their hard-coded `MAX_TOKENS` cap is rewritten to
+/// [`TEST_CONNECTION_MAX_TOKENS`] for this probe body only (see
+/// `with_test_token_cap`) — the shared builders are unchanged.
+///
+/// Errors are the stable [`validate_settings`] messages (joined with
+/// `"; "`) plus [`MODEL_REQUIRED_WARNING`] for a blank model; they are
+/// fixed strings, never derived from the input, so an error can never
+/// echo a URL or key. The returned headers carry the key (that is
+/// their purpose on the wire) — never log them.
+pub fn build_test_connection_request(
+    settings: &AiSettings,
+    api_key: Option<&str>,
+) -> Result<(String, Vec<(String, String)>, String), String> {
+    let errors = validate_settings(settings);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    if settings.model.trim().is_empty() {
+        return Err(MODEL_REQUIRED_WARNING.to_string());
+    }
+    let base_url = validate_base_url(&settings.base_url)?;
+    let ping = [ChatMsg::user(TEST_CONNECTION_PING_MESSAGE)];
+    let kind = AiProviderKind::from_provider_str(&settings.provider);
+    let parts = match kind {
+        AiProviderKind::Anthropic => {
+            build_anthropic_request(&base_url, settings.model.trim(), &ping, api_key)
+        }
+        AiProviderKind::OpenAi | AiProviderKind::Compatible => {
+            build_openai_request(&base_url, settings.model.trim(), &ping, api_key)
+        }
+    };
+    let body = with_test_token_cap(parts.body, kind);
+    Ok((parts.url, parts.headers, body))
+}
+
+/// Rewrite the builders' `MAX_TOKENS` field in `body` to
+/// [`TEST_CONNECTION_MAX_TOKENS`]. The builders have no token-cap
+/// parameter (and `ai_http.rs` is out of scope here), so this is a
+/// targeted rewrite of the exact `"field":MAX_TOKENS` fragment they
+/// emit — once, leaving every other byte untouched. A body without
+/// the fragment is returned unchanged.
+fn with_test_token_cap(body: String, kind: AiProviderKind) -> String {
+    let field = match kind {
+        AiProviderKind::Anthropic => "max_tokens",
+        AiProviderKind::OpenAi | AiProviderKind::Compatible => "max_completion_tokens",
+    };
+    let needle = format!("\"{field}\":{MAX_TOKENS}");
+    body.replacen(
+        &needle,
+        &format!("\"{field}\":{TEST_CONNECTION_MAX_TOKENS}"),
+        1,
+    )
+}
+
+/// Interpret one raw test-connection reply `(http_status, body,
+/// provider)` for display, reusing the `crate::ai_http` response
+/// parsers. `provider` is an [`AiSettings::provider`] string (preset
+/// ids route too, via [`AiProviderKind::from_provider_str`]).
+///
+/// - **2xx**: `Ok` carries the response's `model` echo when present
+///   and non-blank, else the parsed reply text (trimmed), else
+///   [`TEST_CONNECTION_CONNECTED_MESSAGE`] — truncated to
+///   `ERROR_MESSAGE_MAX_CHARS` like `ai_http`'s error text. A 2xx
+///   body the parser rejects (malformed JSON, missing content shape)
+///   is `Err` with the parser's (truncated) message.
+/// - **non-2xx**: `Err` mirrors `ai_http`'s backend formatting
+///   exactly — `HTTP {status}: {detail}`, or bare `HTTP {status}`
+///   when there is no detail — where the detail is the provider's
+///   `{error:{message}}` when present, else the trimmed body, always
+///   truncated to `ERROR_MESSAGE_MAX_CHARS`. `ai_http` defines no
+///   401 → "Invalid API key" mapping, so none is invented: a 401
+///   surfaces as e.g. `HTTP 401: Incorrect API key provided …`.
+pub fn interpret_test_response(
+    http_status: u16,
+    body: &str,
+    provider: &str,
+) -> Result<String, String> {
+    let kind = AiProviderKind::from_provider_str(provider);
+    if (200..300).contains(&http_status) {
+        let text = match kind {
+            AiProviderKind::Anthropic => parse_anthropic_response(body),
+            AiProviderKind::OpenAi | AiProviderKind::Compatible => {
+                parse_openai_response(body)
+            }
+        }
+        .map_err(|error| truncate_chars(error.message(), ERROR_MESSAGE_MAX_CHARS))?;
+        if let Some(model) = test_response_model_echo(body) {
+            return Ok(truncate_chars(model.trim(), ERROR_MESSAGE_MAX_CHARS));
+        }
+        let trimmed = text.trim();
+        Ok(if trimmed.is_empty() {
+            TEST_CONNECTION_CONNECTED_MESSAGE.to_string()
+        } else {
+            truncate_chars(trimmed, ERROR_MESSAGE_MAX_CHARS)
+        })
+    } else {
+        Err(http_status_error_message(http_status, body, kind))
+    }
+}
+
+/// Alias of [`interpret_test_response`] (same signature/semantics).
+pub fn parse_test_connection_response(
+    http_status: u16,
+    body: &str,
+    provider: &str,
+) -> Result<String, String> {
+    interpret_test_response(http_status, body, provider)
+}
+
+/// The response body's top-level `model` string (trimmed), when it
+/// is present and non-blank. The `ai_http` parsers discard it, so it
+/// is read here directly; unparsable bodies yield `None`.
+fn test_response_model_echo(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let model = value.get("model")?.as_str()?.trim();
+    if model.is_empty() {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
+/// Format a non-2xx test reply as `ai_http`'s backend does
+/// (`HTTP {status}: {detail}` / bare `HTTP {status}`, detail from
+/// the provider error shape or the trimmed body, truncated to
+/// `ERROR_MESSAGE_MAX_CHARS`). The parser runs first so a provider
+/// `{error:{message}}` detail comes from the same code path as the
+/// backend; its framing errors (invalid JSON / unsupported shape)
+/// fall back to the trimmed body, mirroring `ai_http`'s private
+/// `extract_body_error`.
+fn http_status_error_message(status: u16, body: &str, kind: AiProviderKind) -> String {
+    let mut detail: Option<String> = None;
+    let parsed = match kind {
+        AiProviderKind::Anthropic => parse_anthropic_response(body),
+        AiProviderKind::OpenAi | AiProviderKind::Compatible => {
+            parse_openai_response(body)
+        }
+    };
+    if let Err(error) = parsed {
+        let message = error.message().trim();
+        let is_parser_framing = message.starts_with("invalid JSON response:")
+            || message.starts_with("unsupported response:");
+        if !message.is_empty() && !is_parser_framing {
+            detail = Some(truncate_chars(message, ERROR_MESSAGE_MAX_CHARS));
+        }
+    }
+    if detail.is_none() {
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            detail = Some(truncate_chars(trimmed, ERROR_MESSAGE_MAX_CHARS));
+        }
+    }
+    match detail {
+        Some(detail) => format!("HTTP {status}: {detail}"),
+        None => format!("HTTP {status}"),
+    }
 }
 
 /// Send one `ping` probe through a freshly built
@@ -825,9 +1044,13 @@ where
 /// `test_result`/`test_rx` carry the wired connection test (T1674):
 /// starting a test installs `test_rx` and clears `test_result`;
 /// [`Self::poll_connection_test`] drains the receiver into
-/// `test_result` via [`apply_test_result`]. Because an mpsc
-/// `Receiver` is neither `Clone` nor `PartialEq`, those impls are
-/// manual (the `share.rs` T1130 pattern): a clone starts idle
+/// `test_result` via [`apply_test_result`].
+/// `test_connection_requested` (3.11.4 B-item) is set when a test is
+/// requested and cleared when its result is applied (or when an app
+/// drains it to drive a raw transport — see the module docs); it is
+/// a logical field, so `Clone`/`PartialEq` include it. Because an
+/// mpsc `Receiver` is neither `Clone` nor `PartialEq`, those impls
+/// are manual (the `share.rs` T1130 pattern): a clone starts idle
 /// (`test_rx: None`, so it can never steal the original's pending
 /// result) and equality compares only the logical fields.
 #[derive(Debug, Default)]
@@ -847,6 +1070,13 @@ pub struct AiSettingsPanelState {
     /// Excluded from `Clone` (a clone starts idle) and from
     /// `PartialEq` (see the type docs).
     pub test_rx: Option<Receiver<Result<String, String>>>,
+    /// `true` from the moment a connection test is requested (panel
+    /// button / [`Self::start_connection_test`]) until its result is
+    /// applied by [`apply_test_result`] — or until the app drains it
+    /// (sets it `false` after render) to drive a raw transport via
+    /// [`build_test_connection_request`] /
+    /// [`interpret_test_response`]. Forgetting the key clears it too.
+    pub test_connection_requested: bool,
 }
 
 impl Clone for AiSettingsPanelState {
@@ -859,6 +1089,7 @@ impl Clone for AiSettingsPanelState {
             keychain_error: self.keychain_error.clone(),
             test_result: self.test_result.clone(),
             test_rx: None,
+            test_connection_requested: self.test_connection_requested,
         }
     }
 }
@@ -870,6 +1101,7 @@ impl PartialEq for AiSettingsPanelState {
         self.api_key_buffer == other.api_key_buffer
             && self.keychain_error == other.keychain_error
             && self.test_result == other.test_result
+            && self.test_connection_requested == other.test_connection_requested
     }
 }
 
@@ -917,9 +1149,9 @@ impl AiSettingsPanelState {
     }
 
     /// Forget the saved key (T1362): any typed-but-unsubmitted
-    /// buffer and any stale connection-test result (including an
-    /// in-flight test, whose receiver is dropped so its late result
-    /// can never resurrect) are cleared,
+    /// buffer, any stale connection-test result and pending-test
+    /// flag (including an in-flight test, whose receiver is dropped
+    /// so its late result can never resurrect) are cleared,
     /// then `crate::ai_keychain::clear_ai_key(store)` runs. On `Ok`
     /// [`apply_clear_key_result`] refreshes `settings.api_key_set`
     /// from the store (now `false`) and `keychain_error` is cleared.
@@ -935,6 +1167,7 @@ impl AiSettingsPanelState {
         self.api_key_buffer.clear();
         self.test_result = None;
         self.test_rx = None;
+        self.test_connection_requested = false;
         let res = crate::ai_keychain::clear_ai_key(store);
         self.keychain_error = apply_clear_key_result(settings, res, store);
         self.keychain_error.is_none()
@@ -961,7 +1194,7 @@ impl AiSettingsPanelState {
             None => {
                 apply_test_result(
                     self,
-                    Err("Failed to start connection test".to_string()),
+                    Err("could not start connection test thread".to_string()),
                 );
                 false
             }
@@ -972,8 +1205,10 @@ impl AiSettingsPanelState {
     /// (T1674): spawns the `openreel-ai-test` thread, which loads the
     /// key via `crate::ai_keychain::load_ai_key` on an
     /// [`OsAiKeychain`] and probes the provider with
-    /// [`probe_connection`]. The egui thread never blocks on the
-    /// network or the keychain. Clears any previous `test_result`.
+    /// `probe_connection`. The egui thread never blocks on the
+    /// network or the keychain. Clears any previous `test_result`
+    /// and sets [`Self::test_connection_requested`] until the result
+    /// is applied.
     /// Returns `false` without spawning when a test is already
     /// pending, and `false` (with a `Failed: …` result) when the
     /// thread spawn itself fails.
@@ -982,6 +1217,7 @@ impl AiSettingsPanelState {
             return false;
         }
         self.test_result = None;
+        self.test_connection_requested = true;
         let snapshot = settings.clone();
         let rx = spawn_connection_test_worker(move || {
             let store = OsAiKeychain::default();
@@ -1011,6 +1247,7 @@ impl AiSettingsPanelState {
             return false;
         }
         self.test_result = None;
+        self.test_connection_requested = true;
         let snapshot = settings.clone();
         let rx =
             spawn_connection_test_worker(move || probe_connection(&snapshot, api_key));
@@ -1198,9 +1435,12 @@ pub fn show_ai_settings(
     // `openreel-ai-test` thread (see `start_connection_test`), never
     // on this thread. While a test is pending the button is disabled
     // with a `Testing…` label and frames keep being requested so
-    // `poll_connection_test` drains the result promptly. Any
-    // blocking problems with the fields above are already shown by
-    // the validation labels under the connection fields.
+    // `poll_connection_test` drains the result promptly. Clicking
+    // (via `start_connection_test` below) also sets
+    // `state.test_connection_requested` until the result is applied,
+    // so an app owning a raw transport can drain it after render.
+    // Any blocking problems with the fields above are already shown
+    // by the validation labels under the connection fields.
     let test_pending = state.is_connection_test_pending();
     if test_pending {
         ui.ctx().request_repaint();
@@ -1351,6 +1591,9 @@ mod tests {
         assert_eq!(state.api_key_buffer, "");
         assert_eq!(state.keychain_error, None);
         assert_eq!(state.test_result, None);
+        assert!(!state.test_connection_requested);
+        assert!(state.test_rx.is_none());
+        assert!(!state.is_connection_test_pending());
         assert!(!state.has_typed_key());
     }
 
@@ -1628,49 +1871,534 @@ mod tests {
         );
     }
 
-    // -- connection test stub ------------------------------------------------
+    // -- connection test: pure offline helper (retained) ----------------------
 
     #[test]
-    fn connection_test_without_key_is_honest_and_sends_nothing() {
+    fn pure_test_connection_helper_without_key_is_honest_and_sends_nothing() {
         let settings = AiSettings::default();
         let message = settings.test_connection();
         assert_eq!(message, NO_API_KEY_MESSAGE);
         assert!(message.contains("No API key"), "message: {message}");
-        assert!(message.contains("not wired"), "message: {message}");
-        assert!(message.contains("nothing was sent"), "message: {message}");
+        assert!(message.contains("sent nothing"), "message: {message}");
         // The free function agrees.
         assert_eq!(test_connection(&settings), message);
     }
 
     #[test]
-    fn connection_test_with_key_still_reports_not_wired() {
+    fn pure_test_connection_helper_with_key_never_claims_reachability() {
         let settings = AiSettings {
             api_key_set: true,
             ..Default::default()
         };
         let message = settings.test_connection();
         assert_eq!(message, NOT_WIRED_MESSAGE);
-        assert!(message.contains("not wired"), "message: {message}");
-        assert!(message.contains("nothing was sent"), "message: {message}");
+        assert!(message.contains("sent nothing"), "message: {message}");
         assert_eq!(test_connection(&settings), message);
-        // Never a fake success.
+        // Never a fake success: only the wired worker may say so.
+        assert!(!message.contains("Connected"), "message: {message}");
         assert!(!message.contains("connected"), "message: {message}");
-        assert!(!message.contains("OK"), "message: {message}");
+    }
+
+    // -- connection test: result mapping (T1674) -------------------------------
+
+    #[test]
+    fn apply_test_result_ok_formats_connected_truncates_and_clears_pending() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let mut state = AiSettingsPanelState::new();
+        state.test_rx = Some(rx);
+        state.test_result = Some("stale".to_string());
+
+        apply_test_result(&mut state, Ok("pong".to_string()));
+
+        assert_eq!(state.test_result.as_deref(), Some("Connected: pong"));
+        assert!(state.test_rx.is_none(), "applying clears the receiver");
+        assert!(!state.is_connection_test_pending());
+
+        // A long reply is truncated to TEST_RESULT_MAX_CHARS chars.
+        apply_test_result(&mut state, Ok("x".repeat(500)));
+        let result = state.test_result.expect("result stored");
+        assert!(result.starts_with("Connected: "), "result: {result}");
+        assert_eq!(result.chars().count(), TEST_RESULT_MAX_CHARS);
+        assert_eq!(TEST_RESULT_MAX_CHARS, 120);
     }
 
     #[test]
-    fn run_connection_test_stores_the_stub_message() {
-        let mut settings = AiSettings::default();
+    fn apply_test_result_err_formats_failed_and_clears_pending() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
         let mut state = AiSettingsPanelState::new();
+        state.test_rx = Some(rx);
 
-        let shown = state.run_connection_test(&settings).to_string();
-        assert_eq!(shown, NO_API_KEY_MESSAGE);
-        assert_eq!(state.test_result.as_deref(), Some(NO_API_KEY_MESSAGE));
+        apply_test_result(
+            &mut state,
+            Err("AI HTTP connect failed: refused".to_string()),
+        );
 
-        settings.api_key_set = true;
-        let shown = state.run_connection_test(&settings).to_string();
-        assert_eq!(shown, NOT_WIRED_MESSAGE);
-        assert_eq!(state.test_result.as_deref(), Some(NOT_WIRED_MESSAGE));
+        assert_eq!(
+            state.test_result.as_deref(),
+            Some("Failed: AI HTTP connect failed: refused")
+        );
+        assert!(state.test_rx.is_none());
+        assert!(!state.is_connection_test_pending());
+    }
+
+    #[test]
+    fn poll_connection_test_without_worker_is_a_no_op() {
+        let mut state = AiSettingsPanelState::new();
+        state.test_result = Some("keep me".to_string());
+        assert!(!state.poll_connection_test());
+        assert_eq!(state.test_result.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn poll_connection_test_disconnected_worker_applies_failed_result() {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        drop(tx); // worker vanished without sending
+        let mut state = AiSettingsPanelState::new();
+        state.test_rx = Some(rx);
+
+        assert!(state.poll_connection_test(), "disconnect is applied");
+
+        let expected = format!("Failed: {TEST_WORKER_DISCONNECTED_MESSAGE}");
+        assert_eq!(state.test_result.as_deref(), Some(expected.as_str()));
+        assert!(state.test_rx.is_none());
+    }
+
+    #[test]
+    fn clone_and_equality_exclude_the_in_flight_test_receiver() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let mut state = AiSettingsPanelState::new();
+        state.api_key_buffer = "typed".to_string();
+        state.test_connection_requested = true;
+        state.test_rx = Some(rx);
+
+        let cloned = state.clone();
+        assert!(cloned.test_rx.is_none(), "a clone starts idle");
+        assert!(cloned.test_connection_requested, "the flag is logical state");
+        assert_eq!(cloned.api_key_buffer, "typed");
+        assert_eq!(
+            state, cloned,
+            "logical equality ignores the receiver (T1130 pattern)"
+        );
+    }
+
+    // -- connection test: pure request/response helpers (3.11.4 B-item) --
+
+    #[test]
+    fn build_test_connection_request_openai_exactish() {
+        let settings = AiSettings::default(); // openai / gpt-4o / https://api.openai.com/v1
+        let (url, headers, body) =
+            build_test_connection_request(&settings, Some(SECRET)).expect("builds");
+
+        assert_eq!(url, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(
+            headers,
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {SECRET}")
+                ),
+            ]
+        );
+        assert!(!url.contains(SECRET), "key must ride only in the auth header");
+        assert!(!body.contains(SECRET), "key must not be in the body: {body}");
+
+        let value: serde_json::Value = serde_json::from_str(&body).expect("body json");
+        assert_eq!(value["model"], "gpt-4o");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"], TEST_CONNECTION_PING_MESSAGE);
+        assert_eq!(value["messages"][0]["content"], "ping");
+        assert_eq!(value["max_completion_tokens"].as_u64(), Some(1));
+        assert_eq!(
+            value["max_completion_tokens"].as_u64(),
+            Some(u64::from(TEST_CONNECTION_MAX_TOKENS))
+        );
+        assert!(value.get("stream").is_none(), "probe must not stream: {value}");
+        assert!(value.get("tools").is_none(), "probe sends no tools: {value}");
+    }
+
+    #[test]
+    fn build_test_connection_request_anthropic_exactish() {
+        let settings = AiSettings {
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            api_key_set: true,
+            ..Default::default()
+        };
+        let (url, headers, body) =
+            build_test_connection_request(&settings, Some(SECRET)).expect("builds");
+
+        assert_eq!(url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            headers,
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("x-api-key".to_string(), SECRET.to_string()),
+                (
+                    "anthropic-version".to_string(),
+                    "2023-06-01".to_string()
+                ),
+            ]
+        );
+        assert!(!body.contains(SECRET), "key must not be in the body: {body}");
+
+        let value: serde_json::Value = serde_json::from_str(&body).expect("body json");
+        assert_eq!(value["model"], "claude-sonnet-5-5");
+        assert_eq!(value["max_tokens"].as_u64(), Some(1));
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(value["messages"][0]["content"][0]["text"], "ping");
+        assert!(value.get("stream").is_none(), "probe must not stream: {value}");
+        assert!(value.get("system").is_none(), "no system source: {value}");
+    }
+
+    #[test]
+    fn build_test_connection_request_compatible_and_keyless_has_no_auth() {
+        // Every `compatible`-kind preset id (and the literal kind)
+        // routes to the OpenAI wire shape; with no usable key there
+        // is no auth header at all (keyless local endpoints work).
+        for provider in ["compatible", "ollama", "google", "openrouter", "custom"] {
+            let settings = AiSettings {
+                provider: provider.to_string(),
+                model: "some-model".to_string(),
+                base_url: "http://localhost:11434/v1".to_string(),
+                ..Default::default()
+            };
+            for key in [None, Some(""), Some("   ")] {
+                let (url, headers, body) =
+                    build_test_connection_request(&settings, key).expect("builds");
+                assert_eq!(
+                    url, "http://localhost:11434/v1/chat/completions",
+                    "provider {provider}"
+                );
+                assert_eq!(
+                    headers,
+                    vec![(
+                        "Content-Type".to_string(),
+                        "application/json".to_string()
+                    )],
+                    "provider {provider} key {key:?} must send no auth header"
+                );
+                let value: serde_json::Value =
+                    serde_json::from_str(&body).expect("body json");
+                assert_eq!(value["messages"][0]["content"], "ping");
+                assert_eq!(value["max_completion_tokens"].as_u64(), Some(1));
+                assert!(value.get("stream").is_none(), "provider {provider}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_test_connection_request_rejects_invalid_settings_without_echoing() {
+        let cases: [(AiSettings, &str); 3] = [
+            (
+                AiSettings {
+                    provider: "  ".to_string(),
+                    ..Default::default()
+                },
+                PROVIDER_REQUIRED_ERROR,
+            ),
+            (
+                AiSettings {
+                    base_url: "example.com/v1".to_string(),
+                    ..Default::default()
+                },
+                BASE_URL_INVALID_SCHEME_ERROR,
+            ),
+            (
+                AiSettings {
+                    model: "  ".to_string(),
+                    ..Default::default()
+                },
+                MODEL_REQUIRED_WARNING,
+            ),
+        ];
+        for (settings, expected) in cases {
+            let error = build_test_connection_request(&settings, Some(SECRET))
+                .expect_err("invalid settings must not build a request");
+            assert_eq!(error, expected, "settings {settings:?}");
+            assert!(!error.contains(SECRET), "error must never echo the key");
+            assert!(!error.contains("example.com"), "error {error}");
+        }
+    }
+
+    #[test]
+    fn interpret_test_response_success_model_echo_text_then_connected() {
+        // Model echo wins over reply text (OpenAI shape).
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"model":"gpt-4o-2024-08-06","choices":[{"message":{"content":"pong"}}]}"#,
+                "openai",
+            ),
+            Ok("gpt-4o-2024-08-06".to_string())
+        );
+        // No model field: the parsed reply text.
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
+                "openai",
+            ),
+            Ok("pong".to_string())
+        );
+        // Empty reply text and no model: the Connected fallback.
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"choices":[{"message":{"content":""}}]}"#,
+                "openai",
+            ),
+            Ok(TEST_CONNECTION_CONNECTED_MESSAGE.to_string())
+        );
+        assert_eq!(TEST_CONNECTION_CONNECTED_MESSAGE, "Connected");
+        // Anthropic shape: model echo, then text blocks.
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"model":"claude-x","content":[{"type":"text","text":"pong"}]}"#,
+                "anthropic",
+            ),
+            Ok("claude-x".to_string())
+        );
+        assert_eq!(
+            interpret_test_response(
+                201,
+                r#"{"content":[{"type":"text","text":"pong"}]}"#,
+                "anthropic",
+            ),
+            Ok("pong".to_string())
+        );
+        assert_eq!(
+            interpret_test_response(204, r#"{"content":[]}"#, "anthropic"),
+            Ok("Connected".to_string())
+        );
+        // Compatible preset ids speak the OpenAI shape.
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
+                "ollama",
+            ),
+            Ok("pong".to_string())
+        );
+        // The alias agrees.
+        assert_eq!(
+            parse_test_connection_response(
+                200,
+                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
+                "compatible",
+            ),
+            interpret_test_response(
+                200,
+                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
+                "compatible",
+            )
+        );
+    }
+
+    #[test]
+    fn interpret_test_response_errors_mirror_ai_http_status_format() {
+        // 401: ai_http has no "Invalid API key" mapping, so the
+        // provider detail is surfaced after the status, verbatim.
+        let unauthorized = interpret_test_response(
+            401,
+            r#"{"error":{"message":"Incorrect API key provided"}}"#,
+            "openai",
+        )
+        .expect_err("401 must fail");
+        assert_eq!(unauthorized, "HTTP 401: Incorrect API key provided");
+        assert!(
+            !unauthorized.starts_with("Invalid API key"),
+            "no invented 401 mapping: {unauthorized}"
+        );
+        assert!(!unauthorized.contains(SECRET));
+
+        // 404 Anthropic error shape ({error:{message}} / type).
+        assert_eq!(
+            interpret_test_response(
+                404,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model not found"}}"#,
+                "anthropic",
+            ),
+            Err("HTTP 404: model not found".to_string())
+        );
+
+        // 500 plain-text body (local servers): trimmed body detail.
+        assert_eq!(
+            interpret_test_response(500, "  upstream exploded  ", "compatible"),
+            Err("HTTP 500: upstream exploded".to_string())
+        );
+
+        // No detail at all: bare status, exactly like ai_http.
+        assert_eq!(
+            interpret_test_response(500, "", "openai"),
+            Err("HTTP 500".to_string())
+        );
+        assert_eq!(
+            interpret_test_response(404, "   ", "anthropic"),
+            Err("HTTP 404".to_string())
+        );
+
+        // Provider detail is truncated to ERROR_MESSAGE_MAX_CHARS.
+        let long = "x".repeat(300);
+        let raw = format!(r#"{{"error":{{"message":"{long}"}}}}"#);
+        let error =
+            interpret_test_response(500, &raw, "openai").expect_err("500 must fail");
+        let prefix = "HTTP 500: ";
+        assert!(error.starts_with(prefix), "error: {error}");
+        let detail = &error[prefix.len()..];
+        assert_eq!(detail.chars().count(), ERROR_MESSAGE_MAX_CHARS);
+        assert_eq!(ERROR_MESSAGE_MAX_CHARS, 200);
+        assert!(detail.chars().all(|c| c == 'x'));
+    }
+
+    #[test]
+    fn interpret_test_response_malformed_2xx_is_an_error_not_connected() {
+        let invalid = interpret_test_response(200, "{not json", "openai")
+            .expect_err("malformed JSON must fail");
+        assert!(
+            invalid.starts_with("invalid JSON response:"),
+            "error: {invalid}"
+        );
+        assert_eq!(
+            interpret_test_response(200, r#"{"nope":1}"#, "openai"),
+            Err("unsupported response: missing choices[0].message.content".to_string())
+        );
+        assert_eq!(
+            interpret_test_response(200, r#"{"content":42}"#, "anthropic"),
+            Err("unsupported response: missing content".to_string())
+        );
+        // A provider error shape on a 2xx is still an error.
+        assert_eq!(
+            interpret_test_response(
+                200,
+                r#"{"error":{"message":"Model is unavailable"}}"#,
+                "openai",
+            ),
+            Err("Model is unavailable".to_string())
+        );
+    }
+
+    #[test]
+    fn test_connection_requested_flag_clears_on_apply_and_forget() {
+        let mut state = AiSettingsPanelState::new();
+        assert!(!state.test_connection_requested);
+
+        state.test_connection_requested = true;
+        apply_test_result(&mut state, Ok("pong".to_string()));
+        assert!(!state.test_connection_requested, "applying clears the flag");
+        assert_eq!(state.test_result.as_deref(), Some("Connected: pong"));
+
+        state.test_connection_requested = true;
+        apply_test_result(&mut state, Err("boom".to_string()));
+        assert!(!state.test_connection_requested, "errors clear it too");
+
+        // The flag is logical state: differing only in it is unequal.
+        let mut other = state.clone();
+        other.test_connection_requested = true;
+        assert_ne!(state, other);
+        other.test_connection_requested = false;
+        assert_eq!(state, other);
+
+        // Forgetting the key clears a pending request as well.
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
+        state.test_connection_requested = true;
+        assert!(state.clear_api_key(&mut settings, &fake));
+        assert!(!state.test_connection_requested);
+        assert_eq!(state.test_result, None);
+    }
+
+    #[test]
+    fn rendering_with_test_result_and_requested_flag_smoke() {
+        // Display-only smoke: a stored result and a pending-request
+        // flag render without changing settings or state (no click),
+        // and the flag is not cleared by rendering alone.
+        let ctx = Context::default();
+        let mut settings = AiSettings {
+            api_key_set: true,
+            ..Default::default()
+        };
+        let mut state = AiSettingsPanelState::new();
+        state.test_result = Some("Connected: pong".to_string());
+        state.test_connection_requested = true;
+        let settings_before = settings.clone();
+        let state_before = state.clone();
+
+        let mut changed = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                changed = show_ai_settings(ui, &mut settings, &mut state);
+            });
+        });
+
+        assert!(!changed, "rendering alone must not change settings");
+        assert_eq!(settings, settings_before);
+        assert_eq!(state, state_before);
+        assert!(state.test_connection_requested);
+        assert_eq!(state.test_result.as_deref(), Some("Connected: pong"));
+    }
+
+    #[test]
+    fn connection_test_thread_to_closed_port_polls_failed_connect() {
+        // Fake-store hand-off (T1674 seam): the key is loaded from
+        // the fake keychain and handed to the worker, exactly like
+        // production's OS-keychain load inside the thread.
+        let fake = FakeKeychainStore::new();
+        crate::ai_keychain::store_ai_key(&fake, SECRET).expect("preload the fake");
+        let api_key = crate::ai_keychain::load_ai_key(&fake).expect("load fake key");
+        assert_eq!(api_key.as_deref(), Some(SECRET));
+
+        // Bind then drop to get a (very likely) closed port.
+        let port = {
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let settings = AiSettings {
+            provider: "compatible".to_string(),
+            model: "test-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key_set: true,
+            ..Default::default()
+        };
+        let mut state = AiSettingsPanelState::new();
+        state.test_result = Some("stale".to_string());
+
+        assert!(state.start_connection_test_with_key(&settings, api_key));
+        assert!(state.is_connection_test_pending());
+        assert_eq!(state.test_result, None, "starting clears the old result");
+        // A second start while pending is rejected without spawning.
+        assert!(!state.start_connection_test_with_key(&settings, None));
+
+        // Poll (non-blocking) until applied, bounded at 5 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if state.poll_connection_test() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "connection test must apply within 5 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(!state.is_connection_test_pending());
+        let result = state.test_result.expect("failed result stored");
+        assert!(result.starts_with("Failed: "), "result: {result}");
+        let lower = result.to_lowercase();
+        assert!(
+            lower.contains("connect") || lower.contains("transport"),
+            "result must name the connect/transport failure: {result}"
+        );
+        assert!(!result.contains(SECRET), "result must never echo key material");
     }
 
     // -- panel rendering -------------------------------------------------------

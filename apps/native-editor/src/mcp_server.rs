@@ -100,6 +100,17 @@
 //! JSON-RPC errors, matching the desktop bridge's `thrownToToolResult`
 //! convention).
 //!
+//! Stdio transport core (MIGRATION 3.13.1): [`run_stdio_reader`] is the
+//! pure-ish, testable counterpart to the HTTP loop — one JSON-RPC
+//! message per line (MCP stdio framing) from any `BufRead`, dispatched
+//! through the same `dispatch_payload` / `handle_rpc_message` /
+//! `call_tool` logic the HTTP handler uses, with one compact JSON
+//! response line (flushed) per request. It takes a borrowed
+//! `&NativeMcpState` snapshot (whose `path_guard` carries the T1663
+//! policy unchanged), so snapshot-only `seek` / `select_clip` calls
+//! report `queued: false` honestly. No real stdin thread is spawned in
+//! the app yet (follow-up wiring note on [`run_stdio_reader`]).
+//!
 //! Token entropy caveat (audit F1): the bearer token is 32 bytes
 //! hex-encoded (64 lowercase hex chars, same shape as before). On Unix
 //! the bytes are read directly from `/dev/urandom`. Where that is
@@ -173,7 +184,7 @@ use std::collections::{hash_map::RandomState, HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process;
@@ -1681,6 +1692,94 @@ fn handle_rpc_message(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stdio transport core (MIGRATION 3.13.1)
+// ---------------------------------------------------------------------------
+
+/// Run the MCP stdio transport core: read newline-delimited JSON-RPC
+/// messages (MCP stdio framing — one message per line) from `reader`
+/// until EOF, dispatch each through the same `dispatch_payload` logic
+/// `handle_connection` uses for HTTP (so `tools/list`, `tools/call` via
+/// `call_tool`, `ping`, `initialize`, resources/prompts and the rest
+/// share one implementation — no tool logic is duplicated here), and
+/// write one compact JSON response line per request to `writer`,
+/// flushing after every line so a live client is never left waiting on
+/// a buffered reply.
+///
+/// `state` is a borrowed snapshot, so dispatch is snapshot-only
+/// (`pending_sink: None`): `seek` / `select_clip` validate and clamp
+/// exactly as over HTTP but report `queued: false` / `applied: false`
+/// honestly, since there is no live `Mutex` here to queue into. The
+/// snapshot's `path_guard` (T1663) rides along unchanged for any future
+/// path-taking tool.
+///
+/// Framing / counting rules:
+/// - blank or whitespace-only lines are skipped (not counted);
+/// - every other line counts as processed, including notifications and
+///   malformed lines;
+/// - a parsed non-object / batch array goes through `dispatch_payload`
+///   as-is (a batch whose responses are non-empty is written back as
+///   one JSON array line);
+/// - a single JSON-RPC object with no `id` member is a notification:
+///   it is dispatched (the shared dispatcher already answers
+///   `notifications/*` and unknown notifications with `None`) but
+///   never written back;
+/// - a malformed JSON line is answered with the same parse-error shape
+///   the HTTP handler uses (see `handle_connection`): `id: null`,
+///   code `-32700`, message from the serde error — and processing
+///   continues with the next line.
+///
+/// Reader/writer/flush I/O errors are propagated. This function does
+/// not spawn a thread or touch the process's real stdin/stdout;
+/// follow-up app wiring (not part of this change) is expected to spawn
+/// a thread feeding it `io::stdin().lock()` / `io::stdout().lock()`,
+/// and will likely want per-request `Arc<Mutex<NativeMcpState>>`
+/// snapshots plus a live pending sink (as `handle_connection` does) if
+/// stdio `seek` / `select_clip` are to queue rather than only report.
+///
+/// Returns the number of non-empty lines processed.
+pub fn run_stdio_reader<R: BufRead, W: Write>(
+    reader: R,
+    writer: &mut W,
+    state: &NativeMcpState,
+) -> std::io::Result<usize> {
+    let mut processed: usize = 0;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        processed += 1;
+
+        let parsed: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(error) => {
+                let response = rpc_error(&Value::Null, -32700, &error.to_string());
+                writeln!(writer, "{response}")?;
+                writer.flush()?;
+                continue;
+            }
+        };
+
+        // A single object without an `id` member is a JSON-RPC
+        // notification: it is still dispatched (the shared dispatcher
+        // returns `None` for `notifications/*` and unknown
+        // notifications), but never written back. Batch /
+        // non-object payloads keep `dispatch_payload`'s own filtering.
+        let is_notification =
+            matches!(&parsed, Value::Object(map) if !map.contains_key("id"));
+        let response = dispatch_payload(&parsed, state, None);
+        if is_notification {
+            continue;
+        }
+        if let Some(response) = response {
+            writeln!(writer, "{response}")?;
+            writer.flush()?;
+        }
+    }
+    Ok(processed)
 }
 
 /// `tools/list` registry serialization: one `{name, description,
@@ -3879,6 +3978,175 @@ mod tests {
         state.path_guard.allowed_roots = vec![PathBuf::from("/tmp/baz")];
         assert!(state.guard_path(Path::new("/tmp/baz/clip.mp4")).is_ok());
         assert!(state.guard_path(Path::new("/tmp/bar/clip.mp4")).is_err());
+    }
+
+    /// State for stdio tests: the sample snapshot (playhead 12.5 of
+    /// 30.0) carrying the real default tool registry, so `tools/list`
+    /// and `tools/call seek` exercise the production tool set.
+    fn stdio_state() -> NativeMcpState {
+        NativeMcpState {
+            tools: default_tools(),
+            ..sample_state()
+        }
+    }
+
+    /// Drive `run_stdio_reader` over an in-memory `Cursor` (no real
+    /// stdin/stdout): returns the processed count plus each output
+    /// line parsed back into a `Value` (one value per response line).
+    fn run_stdio(input: &str, state: &NativeMcpState) -> (usize, Vec<Value>) {
+        let reader = std::io::Cursor::new(input.as_bytes());
+        let mut writer: Vec<u8> = Vec::new();
+        let processed = run_stdio_reader(reader, &mut writer, state).expect("stdio reader runs");
+        let text = String::from_utf8(writer).expect("stdio output is UTF-8");
+        let responses = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).expect("each stdio output line is one JSON value")
+            })
+            .collect();
+        (processed, responses)
+    }
+
+    #[test]
+    fn stdio_tools_list_line_echoes_id_and_lists_default_tools() {
+        let state = stdio_state();
+        let input = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        );
+        let (processed, responses) = run_stdio(&input, &state);
+        assert_eq!(processed, 1);
+        assert_eq!(responses.len(), 1);
+        let reply = &responses[0];
+        assert_eq!(reply["jsonrpc"], json!("2.0"));
+        assert_eq!(reply["id"], json!(1));
+        assert!(reply.get("error").is_none(), "reply: {reply}");
+        let tools = reply["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_app_state",
+                "get_timeline_state",
+                "get_selected_clip",
+                "seek",
+                "get_project_info",
+                "get_playback_state",
+                "list_pending_actions",
+                "select_clip",
+                "list_clips",
+                "get_clip"
+            ]
+        );
+        // The shared per-tool schema rides along over stdio too.
+        let seek = tools
+            .iter()
+            .find(|tool| tool["name"] == json!("seek"))
+            .expect("seek listed");
+        assert_eq!(seek["inputSchema"]["required"], json!(["time_sec"]));
+    }
+
+    #[test]
+    fn stdio_ping_line_replies_empty_result_without_trailing_newline() {
+        // No trailing newline on the final line: `BufRead::lines`
+        // still yields it, and a string id is echoed verbatim.
+        let state = stdio_state();
+        let input = json!({"jsonrpc": "2.0", "id": "p-1", "method": "ping"}).to_string();
+        let (processed, responses) = run_stdio(&input, &state);
+        assert_eq!(processed, 1);
+        assert_eq!(responses, vec![json!({"jsonrpc": "2.0", "id": "p-1", "result": {}})]);
+    }
+
+    #[test]
+    fn stdio_tools_call_seek_clamps_and_reports_snapshot_only_queueing() {
+        // `run_stdio_reader` takes a borrowed snapshot with no live
+        // pending sink, so seek dispatches through the shared
+        // `call_tool` logic but honestly reports queued:false.
+        let state = stdio_state(); // playhead 12.5, duration 30.0
+        let seek_line = |id: u32, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "seek", "arguments": arguments},
+            })
+            .to_string()
+        };
+        let input = format!(
+            "{}\n{}\n",
+            seek_line(2, json!({"time_sec": 999.0})),
+            seek_line(3, json!({"time_sec": 20.0})),
+        );
+        let (processed, responses) = run_stdio(&input, &state);
+        assert_eq!(processed, 2);
+        assert_eq!(responses.len(), 2);
+
+        assert_eq!(responses[0]["id"], json!(2));
+        let clamped = &responses[0]["result"];
+        assert_eq!(clamped["isError"], json!(false));
+        let structured = &clamped["structuredContent"];
+        assert_eq!(structured["requestedSec"], json!(999.0));
+        assert_eq!(structured["targetSec"], json!(30.0));
+        assert_eq!(structured["clamped"], json!(true));
+        assert_eq!(structured["applied"], json!(false));
+        assert_eq!(structured["queued"], json!(false));
+        assert_eq!(structured["pendingActions"], json!(0));
+
+        assert_eq!(responses[1]["id"], json!(3));
+        let in_range = &responses[1]["result"]["structuredContent"];
+        assert_eq!(in_range["targetSec"], json!(20.0));
+        assert_eq!(in_range["clamped"], json!(false));
+        assert_eq!(in_range["queued"], json!(false));
+
+        // Snapshot-only: nothing was (or could be) queued.
+        assert!(state.pending.is_empty());
+        assert_eq!(state.playhead_sec, 12.5);
+    }
+
+    #[test]
+    fn stdio_malformed_line_is_parse_error_with_null_id_and_processing_continues() {
+        let state = stdio_state();
+        let ping = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+        let input = format!("{}\n{{not json\n{}\n", ping(1), ping(3));
+        let (processed, responses) = run_stdio(&input, &state);
+        assert_eq!(processed, 3);
+        assert_eq!(responses.len(), 3);
+
+        assert_eq!(responses[0], json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        // Same parse-error shape as the HTTP handler: id null, -32700.
+        let error_reply = &responses[1];
+        assert_eq!(error_reply["jsonrpc"], json!("2.0"));
+        assert_eq!(error_reply["id"], Value::Null);
+        assert_eq!(error_reply["error"]["code"], json!(-32700));
+        let message = error_reply["error"]["message"]
+            .as_str()
+            .expect("parse error message");
+        assert!(!message.is_empty(), "parse error message: {message}");
+        assert!(error_reply.get("result").is_none(), "reply: {error_reply}");
+        // The malformed line does not poison the stream.
+        assert_eq!(responses[2], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+    }
+
+    #[test]
+    fn stdio_blank_lines_skipped_and_notifications_produce_no_output() {
+        let state = stdio_state();
+        let notification =
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
+        let ping_no_id = json!({"jsonrpc": "2.0", "method": "ping"}).to_string();
+        let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
+        let input = format!("\n   \n{notification}\n{ping_no_id}\n\n{ping}\n");
+        let (processed, responses) = run_stdio(&input, &state);
+        // Non-empty lines only: notification + id-less ping + ping.
+        assert_eq!(processed, 3);
+        // Notifications (no id) write nothing; only the ping replies.
+        assert_eq!(responses, vec![json!({"jsonrpc": "2.0", "id": 7, "result": {}})]);
+
+        // A notification on its own: counted as processed, no output.
+        let (processed, responses) = run_stdio(&format!("{notification}\n"), &state);
+        assert_eq!(processed, 1);
+        assert!(responses.is_empty());
     }
 
     #[test]

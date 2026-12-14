@@ -6,7 +6,13 @@
 //! holding a local path, classified [`MediaKind`], probed
 //! duration/dimensions/stream flags, and a thumbnail handle that stays
 //! `None` (no producer wires a thumbnail sidecar into it yet; see
-//! [`thumbnail_cache_path_for_media`]).
+//! [`thumbnail_cache_path_for_media`]). The MIGRATION 3.7.2 thumbnail
+//! cache backend (see [`thumbnail_cache_path`],
+//! [`MediaPool::thumbnail_path_for`] and
+//! [`MediaPool::pool_thumbnail_requests`]) is path/freshness logic
+//! only: which cache directory to use, generating a thumbnail into
+//! it, and uploading it as an egui texture are follow-ups for the
+//! app shell.
 //! [`media_item_to_timeline_clip`] converts an item to a
 //! [`timeline::TimelineClip`] and [`add_media_to_timeline`] appends it
 //! at the end of a track, for the integrator to call on
@@ -866,6 +872,182 @@ pub fn generate_thumbnail_sidecar_with_generation(
         ));
     }
     generate_thumbnail_sidecar(media_path, at_sec, max_w)
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnail cache backend (MIGRATION 3.7.2, pure backend)
+// ---------------------------------------------------------------------------
+//
+// Audit (T1741, read-only survey of the pre-existing support):
+// - This file already had the T903 sibling sidecar convention above
+//   (`thumbnail_cache_path_for_media`, `<media>.thumb.png` next to the
+//   media, headerless raw RGBA8 despite the suffix) and its generator
+//   (`generate_thumbnail_sidecar`, via `crate::preview`'s frame grab).
+//   `MediaItem::thumb` is an `egui::TextureHandle` slot that stays
+//   `None`: the panel only prints a `"[thumb]"` label when it is
+//   `Some`, and no producer fills it.
+// - `crate::preview` *does* have egui-texture-from-RGBA machinery --
+//   `rgba_to_color_image` (-> `egui::ColorImage::from_rgba_unmultiplied`),
+//   `grab_frame`/`grab_frame_rgba_with`, and `PreviewPane`'s upload
+//   (`Context::load_texture` / `TextureHandle::set`) -- but it is wired
+//   to the preview pane's own frame pump only. There is no frame grab
+//   for pool items and nothing uploads a pool thumbnail into
+//   `MediaItem::thumb`; that texture upload is an app-shell follow-up
+//   and deliberately NOT done here (this section is pure backend:
+//   paths, presets, and freshness only, no egui texture upload, no
+//   spawn, no async).
+// - `editor-core`'s `decode_args` has no thumbnail-specific builder;
+//   the closest frame-extract builder is the one-shot raw-frame
+//   `editor_core::decode_args::build_decode_args` (see the follow-up
+//   spawn snippet on [`thumbnail_cache_path`]). It emits raw RGBA to
+//   stdout, not a PNG file, and this crate still has no direct PNG
+//   encoder dependency (the T903 verdict above), so generation into
+//   the `.png` cache path remains a follow-up that must encode first.
+//
+// The cache below is a *separate* convention from the T903 sibling
+// sidecar: a caller-supplied cache directory holding one file per
+// (media, width), named by [`MediaId`] rather than by media file
+// name, so renamed/moved sources keep a stable cache identity and
+// several widths can coexist without collisions. Choosing/creating
+// `cache_dir` is the caller's (app follow-up); nothing here creates
+// directories or files.
+
+/// Thumbnail widths (pixels) the cache is generated at, ascending:
+/// a small list-row size, the default/welcome size, and a larger
+/// preview size. Callers snap a display target to one of these with
+/// [`nearest_thumbnail_width`] instead of generating arbitrary
+/// widths, so the cache stays bounded to three files per medium.
+pub const THUMBNAIL_WIDTHS: [u32; 3] = [160, 320, 640];
+
+/// Width [`MediaPool::pool_thumbnail_requests`] asks for: the middle
+/// preset (320), matching `crate::welcome::THUMB_WIDTH` and the
+/// 320x180 size [`thumbnail_height_for_width`]/the sidecar generator
+/// document. Kept as a named constant so the request width is
+/// discoverable (and changeable in one place) rather than a literal
+/// buried in the pool method.
+pub const DEFAULT_THUMBNAIL_WIDTH: u32 = 320;
+
+/// Snap a target display width to a [`THUMBNAIL_WIDTHS`] preset: the
+/// smallest preset that is `>= target` (so a 200px slot never gets
+/// the undersized 160px preset and upscales it), clamped to the
+/// largest preset above the top end -- and to the smallest preset
+/// for `target == 0` (there is no 0-width thumbnail). Pure and
+/// total: every `u32` target maps to a preset, e.g. `0..=160 -> 160`,
+/// `161..=320 -> 320`, `321.. -> 640`.
+pub fn nearest_thumbnail_width(target: u32) -> u32 {
+    THUMBNAIL_WIDTHS
+        .iter()
+        .copied()
+        .find(|preset| *preset >= target)
+        .unwrap_or(THUMBNAIL_WIDTHS[THUMBNAIL_WIDTHS.len() - 1])
+}
+
+/// Deterministic cache path of `media_id`'s thumbnail at `width`:
+/// `cache_dir/thumb-{media_id:016x}-{width}.png` -- the id as 16
+/// lowercase zero-padded hex digits (the same rendering as
+/// [`MediaId`]'s `Display`), then the width as given. Pure: joins
+/// the caller-supplied `cache_dir` (which this fn neither creates
+/// nor checks) with that file name; the same inputs always produce
+/// the same path on every platform.
+///
+/// `width` is recorded *verbatim*, not snapped: pass a
+/// [`THUMBNAIL_WIDTHS`] preset (usually via
+/// [`nearest_thumbnail_width`], as [`MediaPool::thumbnail_path_for`]
+/// does), or the path faithfully names a non-preset width such as
+/// `0`. Distinct `(media_id, width)` pairs never collide, and the
+/// same media at several presets coexists in one cache directory.
+///
+/// Format note: the `.png` suffix is the intended on-disk format of
+/// the follow-up generator, but no file is written by this backend.
+/// Generation is a follow-up (worker-thread ffmpeg spawn, then a
+/// PNG encode -- this crate has no PNG encoder dependency yet, see
+/// the T903 verdict above); do NOT write the headerless raw RGBA
+/// the frame grab produces straight into this `.png` path without
+/// updating this note and the eventual loader together (the same
+/// warning as [`thumbnail_cache_path_for_media`]'s sidecar).
+/// Exact follow-up spawn shape, using the frame-extract builder
+/// that exists in `editor-core` (`decode_args::build_decode_args`,
+/// one-shot raw frame; there is no thumbnail-specific builder):
+///
+/// ```ignore
+/// // Worker thread only (blocking spawn) -- follow-up, not done here:
+/// let width = nearest_thumbnail_width(target_width);
+/// let src = source.to_string_lossy(); // builder takes `src_path: &str`
+/// let ffmpeg = crate::preview::ffmpeg_path();
+/// let spec = editor_core::decode_args::DecodeSpec {
+///     src_path: &src,
+///     start_frame: 0,          // first frame; no -ss seek emitted
+///     frame_rate: 1.0,         // unused while start_frame == 0
+///     width: u64::from(width),
+///     height: u64::from(thumbnail_height_for_width(width)),
+///     rotation: 0,
+///     quality: "preview",      // != "full": fast_bilinear scale
+///     bit_depth: 8,            // -> `-pix_fmt rgba`
+///     matrix: "bt709",
+/// };
+/// let argv = editor_core::decode_args::build_decode_args(&spec);
+/// let output = std::process::Command::new(ffmpeg)
+///     .args(&argv)
+///     .stdin(std::process::Stdio::null())
+///     .output()?; // .stdout: exactly width * height * 4 raw RGBA8
+/// // Follow-up: PNG-encode `output.stdout`, write it to
+/// // thumbnail_cache_path(cache_dir, &media_id, width) (create
+/// // cache_dir first), gated on [`needs_thumbnail`] and, in the
+/// // app shell, on the pool generation still being current.
+/// ```
+pub fn thumbnail_cache_path(cache_dir: &Path, media_id: &MediaId, width: u32) -> PathBuf {
+    cache_dir.join(format!("thumb-{:016x}-{width}.png", media_id.0))
+}
+
+/// Whether the thumbnail candidate at `path` is fresh relative to
+/// its source media at `source`: `path` exists as a regular file
+/// and its modification time is `>=` the source's (an equal mtime
+/// counts as fresh -- a thumbnail generated in the same coarse
+/// timestamp tick as the source it was grabbed from is not stale).
+/// Synchronous metadata checks only (`std::fs::metadata` +
+/// `Metadata::modified` on both files); the contents are never
+/// read, so a fresh-but-corrupt or wrong-size file still counts as
+/// fresh here -- validating contents is the loader's job, as with
+/// [`has_thumbnail_sidecar`].
+///
+/// Every failure is `false` (not fresh), in particular: a missing
+/// thumbnail; a non-file (e.g. a directory) at `path`; a *missing
+/// source* (freshness is meaningless without a source to compare
+/// against, and a caller asking "can this be shown/regenerated?"
+/// must not treat an orphan thumbnail as usable); and a metadata
+/// error or an unavailable mtime on either side. Pure apart from
+/// those two `stat`-equivalent lookups.
+pub fn thumbnail_is_fresh(path: &Path, source: &Path) -> bool {
+    let Ok(thumbnail_metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !thumbnail_metadata.is_file() {
+        return false;
+    }
+    let Ok(source_metadata) = std::fs::metadata(source) else {
+        return false;
+    };
+    match (thumbnail_metadata.modified(), source_metadata.modified()) {
+        (Ok(thumbnail_modified), Ok(source_modified)) => {
+            thumbnail_modified >= source_modified
+        }
+        _ => false,
+    }
+}
+
+/// Whether the thumbnail at `path` needs (re)generation from
+/// `source`: the exact negation of [`thumbnail_is_fresh`] -- the
+/// thumbnail is missing, is a non-file, is older than the source,
+/// or freshness cannot be established (missing source, metadata
+/// error, unavailable mtime). Alias semantics are deliberate: this
+/// is the name for the generation call site
+/// (`if needs_thumbnail(&thumb, &source) { /* generate */ }`),
+/// while `thumbnail_is_fresh` is the name for the display call site
+/// (`if thumbnail_is_fresh(&thumb, &source) { /* show */ }`); the
+/// two can never drift apart because one is defined as `!` the
+/// other. Synchronous; see [`thumbnail_is_fresh`] for the rules.
+pub fn needs_thumbnail(path: &Path, source: &Path) -> bool {
+    !thumbnail_is_fresh(path, source)
 }
 
 // ---------------------------------------------------------------------------
@@ -2732,6 +2914,72 @@ impl MediaPool {
             }
         });
         actions
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MediaPool thumbnail cache integration (MIGRATION 3.7.2, pure backend)
+// ---------------------------------------------------------------------------
+//
+// A second `impl MediaPool` block, deliberately separate from the
+// main one above (and from the bins region inside it): the cache
+// lookups below are stateless path/freshness derivations over the
+// pooled items, with no probe, panel, or bin state involved.
+
+impl MediaPool {
+    /// Cache path of pooled item `id`'s thumbnail for a display slot
+    /// `target_width` pixels wide: [`thumbnail_cache_path`] of
+    /// `cache_dir` (caller-supplied; choosing/creating it is the app
+    /// follow-up) with `target_width` snapped by
+    /// [`nearest_thumbnail_width`] to a [`THUMBNAIL_WIDTHS`] preset.
+    /// `None` when `id` is not currently pooled (unknown or removed
+    /// media) -- never a path for a non-pool id, so a stale caller
+    /// cannot resurrect a removed item's thumbnail through here.
+    /// Pure: whether the returned file exists or is fresh is a
+    /// separate question (see [`thumbnail_is_fresh`] /
+    /// [`needs_thumbnail`], against the item's `path`).
+    pub fn thumbnail_path_for(
+        &self,
+        id: &MediaId,
+        cache_dir: &Path,
+        target_width: u32,
+    ) -> Option<PathBuf> {
+        self.get(*id)?;
+        Some(thumbnail_cache_path(
+            cache_dir,
+            id,
+            nearest_thumbnail_width(target_width),
+        ))
+    }
+
+    /// Thumbnail generation requests for the whole pool at
+    /// [`DEFAULT_THUMBNAIL_WIDTH`]: one `(id, path)` per pooled item
+    /// whose cache thumbnail at that width is missing or stale
+    /// ([`needs_thumbnail`] against the item's original `path` --
+    /// not its proxy), in pool insertion order. Fresh thumbnails
+    /// are excluded; an empty pool (or an all-fresh pool) yields an
+    /// empty vec. Synchronous metadata checks only -- nothing is
+    /// generated, spawned, or uploaded here: the app follow-up
+    /// walks this list on a worker thread (see the spawn snippet on
+    /// [`thumbnail_cache_path`]), gated on the pool generation
+    /// still being current ([`Self::is_generation_current`]).
+    ///
+    /// Every pooled item is considered regardless of kind or probe
+    /// state (a not-yet-probed or audio item with no fresh thumbnail
+    /// is listed; the generation follow-up decides capturability --
+    /// e.g. an audio-only file has no video frame to grab). An item
+    /// whose source file is currently missing is listed too,
+    /// because [`thumbnail_is_fresh`] is `false` without a source
+    /// to compare against; generation for it will simply fail or
+    /// be skipped by the caller.
+    pub fn pool_thumbnail_requests(&self, cache_dir: &Path) -> Vec<(MediaId, PathBuf)> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                let path = thumbnail_cache_path(cache_dir, &item.id, DEFAULT_THUMBNAIL_WIDTH);
+                needs_thumbnail(&path, &item.path).then_some((item.id, path))
+            })
+            .collect()
     }
 }
 
@@ -5060,6 +5308,246 @@ mod tests {
 
         let err = generate_thumbnail_sidecar(clip, 0.0, 0).expect_err("zero width");
         assert!(err.contains("> 0"), "unexpected error: {err}");
+    }
+
+    // -- thumbnail cache backend (MIGRATION 3.7.2) ---------------------
+
+    /// Set a fixture file's mtime to `UNIX_EPOCH + secs` via the
+    /// stable `File::set_modified`, so freshness cases are exact
+    /// (older / equal / newer) and never depend on write order or
+    /// on the filesystem's timestamp tick.
+    fn set_fixture_mtime(path: &Path, secs: u64) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open fixture to set mtime");
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .expect("set fixture mtime");
+    }
+
+    #[test]
+    fn thumbnail_cache_path_is_deterministic_and_formatted() {
+        let cache = PathBuf::from("cache").join("thumbs");
+        // Exact format: `thumb-{media_id:016x}-{width}.png`, id as
+        // 16 lowercase zero-padded hex digits.
+        for (id, width, file_name) in [
+            (MediaId(0xabc), 160, "thumb-0000000000000abc-160.png"),
+            (MediaId(0), 320, "thumb-0000000000000000-320.png"),
+            (MediaId(u64::MAX), 640, "thumb-ffffffffffffffff-640.png"),
+        ] {
+            assert_eq!(
+                thumbnail_cache_path(&cache, &id, width),
+                cache.join(file_name),
+                "{id}@{width}"
+            );
+            // The `{media_id:016x}` rendering agrees with `MediaId`'s
+            // `Display` (also 16 zero-padded lowercase hex digits).
+            assert_eq!(
+                thumbnail_cache_path(&cache, &id, width),
+                cache.join(format!("thumb-{id}-{width}.png")),
+                "{id}@{width}"
+            );
+        }
+        // Deterministic: same inputs, same path, every call.
+        let id = MediaId(42);
+        assert_eq!(
+            thumbnail_cache_path(&cache, &id, 320),
+            thumbnail_cache_path(&cache, &id, 320)
+        );
+        // Width is recorded verbatim (snapping is the caller's job,
+        // via `nearest_thumbnail_width`/`thumbnail_path_for`).
+        assert_eq!(
+            thumbnail_cache_path(&cache, &id, 200),
+            cache.join("thumb-000000000000002a-200.png")
+        );
+        assert_eq!(
+            thumbnail_cache_path(&cache, &id, 0),
+            cache.join("thumb-000000000000002a-0.png")
+        );
+        // Distinct ids, widths, and cache dirs never collide.
+        assert_ne!(
+            thumbnail_cache_path(&cache, &id, 320),
+            thumbnail_cache_path(&cache, &MediaId(43), 320)
+        );
+        assert_ne!(
+            thumbnail_cache_path(&cache, &id, 320),
+            thumbnail_cache_path(&cache, &id, 640)
+        );
+        assert_ne!(
+            thumbnail_cache_path(&cache, &id, 320),
+            thumbnail_cache_path(Path::new("elsewhere"), &id, 320)
+        );
+    }
+
+    #[test]
+    fn thumbnail_widths_table_and_nearest_snap() {
+        assert_eq!(THUMBNAIL_WIDTHS, [160, 320, 640]);
+        assert_eq!(DEFAULT_THUMBNAIL_WIDTH, 320);
+        assert!(
+            THUMBNAIL_WIDTHS.contains(&DEFAULT_THUMBNAIL_WIDTH),
+            "pool requests must use a preset width"
+        );
+        // Smallest preset >= target, clamped at both ends above 0.
+        for (target, expected) in [
+            (0, 160),
+            (1, 160),
+            (159, 160),
+            (160, 160),
+            (161, 320),
+            (200, 320),
+            (319, 320),
+            (320, 320),
+            (321, 640),
+            (639, 640),
+            (640, 640),
+            (641, 640),
+            (100_000, 640),
+            (u32::MAX, 640),
+        ] {
+            assert_eq!(nearest_thumbnail_width(target), expected, "{target}");
+        }
+        // Every preset snaps to itself.
+        for preset in THUMBNAIL_WIDTHS {
+            assert_eq!(nearest_thumbnail_width(preset), preset);
+        }
+    }
+
+    #[test]
+    fn thumbnail_is_fresh_and_needs_thumbnail_with_fixture_mtimes() {
+        let dir = thumb_temp_dir("cache-freshness");
+        let source = dir.join("clip.mp4");
+        let thumb = dir.join("thumb-000000000000002a-320.png");
+        std::fs::write(&source, b"media").expect("write source fixture");
+        set_fixture_mtime(&source, 1000);
+
+        // Missing thumbnail: not fresh, needs one.
+        assert!(!thumbnail_is_fresh(&thumb, &source));
+        assert!(needs_thumbnail(&thumb, &source));
+
+        // Older than the source: stale.
+        std::fs::write(&thumb, b"thumb").expect("write thumb fixture");
+        set_fixture_mtime(&thumb, 999);
+        assert!(!thumbnail_is_fresh(&thumb, &source));
+        assert!(needs_thumbnail(&thumb, &source));
+
+        // Equal mtime: fresh (`>=` semantics).
+        set_fixture_mtime(&thumb, 1000);
+        assert!(thumbnail_is_fresh(&thumb, &source));
+        assert!(!needs_thumbnail(&thumb, &source));
+
+        // Newer than the source: fresh.
+        set_fixture_mtime(&thumb, 2000);
+        assert!(thumbnail_is_fresh(&thumb, &source));
+        assert!(!needs_thumbnail(&thumb, &source));
+
+        // Missing source: never fresh, even with an existing,
+        // newer thumbnail (documented in `thumbnail_is_fresh`).
+        let missing_source = dir.join("gone.mp4");
+        assert!(!thumbnail_is_fresh(&thumb, &missing_source));
+        assert!(needs_thumbnail(&thumb, &missing_source));
+
+        // Missing both, and a directory at the thumbnail path: not fresh.
+        assert!(!thumbnail_is_fresh(&missing_source, &source));
+        std::fs::remove_file(&thumb).expect("remove thumb fixture");
+        std::fs::create_dir(&thumb).expect("create thumb-named dir");
+        assert!(!thumbnail_is_fresh(&thumb, &source));
+        assert!(needs_thumbnail(&thumb, &source));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_path_for_known_unknown_and_snapping() {
+        let dir = thumb_temp_dir("cache-path-for");
+        let cache = dir.join("cache");
+        let source = dir.join("clip.mp4");
+        std::fs::write(&source, b"media").expect("write source fixture");
+
+        let mut pool = MediaPool::new();
+        // Empty pool: every id is unknown.
+        assert_eq!(pool.thumbnail_path_for(&MediaId(999), &cache, 160), None);
+
+        let id = pool.add_path(&source);
+        let ghost = MediaId(999);
+        assert_eq!(pool.thumbnail_path_for(&ghost, &cache, 160), None);
+        assert_eq!(
+            pool.thumbnail_path_for(
+                &media_id_for_path(Path::new("/media/ghost.mp4")),
+                &cache,
+                320,
+            ),
+            None
+        );
+
+        // Known id: `target_width` snaps up to the next preset.
+        for (target, preset) in [
+            (0, 160),
+            (100, 160),
+            (160, 160),
+            (161, 320),
+            (320, 320),
+            (321, 640),
+            (9999, 640),
+        ] {
+            assert_eq!(
+                pool.thumbnail_path_for(&id, &cache, target),
+                Some(thumbnail_cache_path(&cache, &id, preset)),
+                "target {target}"
+            );
+        }
+
+        // Removed media is unknown again.
+        assert!(pool.remove(id));
+        assert_eq!(pool.thumbnail_path_for(&id, &cache, 160), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_thumbnail_requests_lists_missing_and_stale_only() {
+        let dir = thumb_temp_dir("cache-requests");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).expect("create cache fixture dir");
+        let a_source = dir.join("a.mp4");
+        let b_source = dir.join("b.mp4");
+        std::fs::write(&a_source, b"a").expect("write a fixture");
+        std::fs::write(&b_source, b"b").expect("write b fixture");
+        set_fixture_mtime(&a_source, 2000);
+        set_fixture_mtime(&b_source, 2000);
+
+        // Empty pool: no requests.
+        assert!(MediaPool::new().pool_thumbnail_requests(&cache).is_empty());
+
+        let mut pool = MediaPool::new();
+        let a = pool.add_path(&a_source);
+        let b = pool.add_path(&b_source);
+        let a_thumb = thumbnail_cache_path(&cache, &a, DEFAULT_THUMBNAIL_WIDTH);
+        let b_thumb = thumbnail_cache_path(&cache, &b, DEFAULT_THUMBNAIL_WIDTH);
+        assert_eq!(DEFAULT_THUMBNAIL_WIDTH, 320, "request width is the 320 preset");
+        assert_eq!(a_thumb, cache.join(format!("thumb-{a}-320.png")));
+
+        // Both missing: both requested, in pool insertion order, at
+        // the default width.
+        assert_eq!(
+            pool.pool_thumbnail_requests(&cache),
+            vec![(a, a_thumb.clone()), (b, b_thumb.clone())]
+        );
+
+        // `b` fresh (equal mtime): only `a` remains.
+        std::fs::write(&b_thumb, b"thumb").expect("write b thumb fixture");
+        set_fixture_mtime(&b_thumb, 2000);
+        assert_eq!(pool.pool_thumbnail_requests(&cache), vec![(a, a_thumb.clone())]);
+
+        // `a` present but stale (older than its source): still requested.
+        std::fs::write(&a_thumb, b"thumb").expect("write a thumb fixture");
+        set_fixture_mtime(&a_thumb, 1999);
+        assert_eq!(pool.pool_thumbnail_requests(&cache), vec![(a, a_thumb.clone())]);
+
+        // `a` fresh (newer): nothing left to generate.
+        set_fixture_mtime(&a_thumb, 3000);
+        assert!(pool.pool_thumbnail_requests(&cache).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- media list organization (sort/filter) -------------------------

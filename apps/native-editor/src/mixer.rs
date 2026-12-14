@@ -89,8 +89,13 @@
 //! sample, clamped to `-60..=12` via [`clamp_gain_db`]).
 //! [`add_automation_point`] / [`remove_automation_point`] maintain
 //! the sorted lane (points within [`AUTOMATION_POINT_EPS_SEC`]
-//! replace / match), and [`render_automation_lane`] is the list
-//! editor for one lane.
+//! replace / match), [`render_automation_lane`] is the list
+//! editor for one lane, and [`render_mixer_panel`] wires it in
+//! per track behind the row's small "Automation" toggle (expanded
+//! state in [`MixerState::automation_expanded`], playhead read
+//! from [`MixerState::playhead_sec`] — the app sets that field per
+//! frame; opening a lane for the first time creates its entry via
+//! [`MixerState::ensure_automation_for`]).
 //!
 //! Model mapping gap (verified against `model.rs` and web
 //! `types/timeline.ts` / `audio/track-automation.ts`): the project
@@ -119,6 +124,12 @@
 //!     mixer::render_mixer_panel(ui, &mut self.mixer);
 //! });
 //! ```
+//!
+//! Follow-up for the app shell: set the playhead before rendering
+//! (`self.mixer.set_playhead_sec(playhead_sec)` or assign
+//! `self.mixer.playhead_sec` directly) every frame, so the
+//! expanded automation lanes sample / add points at the current
+//! timeline position.
 
 use std::collections::BTreeMap;
 
@@ -217,6 +228,19 @@ fn clamp_meter_level(level: f32) -> f32 {
         } else {
             clamped
         }
+    }
+}
+
+/// Sanitized stored playhead for [`MixerState::playhead_sec`]: a
+/// finite positive time is kept as-is; everything else (negative,
+/// `-0.0`, `NaN`, `±inf`) reads as the timeline start (`0.0`, sign
+/// positive). Mirrors the query-time sanitizing in
+/// [`sample_automation`] / [`render_automation_lane`].
+fn sanitize_playhead_sec(playhead_sec: f64) -> f64 {
+    if playhead_sec.is_finite() && playhead_sec > 0.0 {
+        playhead_sec
+    } else {
+        0.0
     }
 }
 
@@ -838,6 +862,31 @@ pub struct MixerState {
     /// model volume lanes are absolute linear gains replacing the
     /// fader, these are dB offsets added to it).
     pub automation: Vec<TrackAutomation>,
+    /// Current timeline playhead in seconds, for the automation
+    /// lane editors in [`render_mixer_panel`] (T1735): the panel
+    /// passes this verbatim to [`render_automation_lane`] for each
+    /// expanded row. Starts at `0.0` in every constructor.
+    ///
+    /// App follow-up: the app shell sets this every frame before
+    /// calling [`render_mixer_panel`] — directly
+    /// (`mixer.playhead_sec = seconds`) or via
+    /// [`MixerState::set_playhead_sec`]; nothing in this module
+    /// advances it on its own. [`MixerState::sanitize`] normalizes
+    /// it (finite positive kept; negative / `-0.0` / non-finite ->
+    /// `0.0`, see `sanitize_playhead_sec`); [`MixerState::reset`]
+    /// restores `0.0`.
+    pub playhead_sec: f64,
+    /// Whether each track row's automation lane editor is expanded
+    /// in the panel (T1735), parallel in intent to `tracks`
+    /// (`automation_expanded[i]` = row `i` open). Starts empty in
+    /// every constructor — a missing/short entry reads as collapsed
+    /// via [`MixerState::automation_expanded_for`], and
+    /// [`MixerState::toggle_automation_expanded`] /
+    /// [`MixerState::set_automation_expanded`] grow the vec with
+    /// `false` padding on first toggle. [`MixerState::sanitize`]
+    /// preserves it verbatim (bools need no clamping, length is not
+    /// rewritten); [`MixerState::reset`] clears it.
+    pub automation_expanded: Vec<bool>,
 }
 
 impl Default for MixerState {
@@ -852,6 +901,8 @@ impl Default for MixerState {
             master_gain_db: 0.0,
             master_limiter_enabled: true,
             automation: Vec::new(),
+            playhead_sec: 0.0,
+            automation_expanded: Vec::new(),
         }
     }
 }
@@ -872,6 +923,8 @@ impl MixerState {
             master_gain_db: 0.0,
             master_limiter_enabled: true,
             automation: Vec::new(),
+            playhead_sec: 0.0,
+            automation_expanded: Vec::new(),
         };
         state.sanitize();
         state
@@ -884,7 +937,10 @@ impl MixerState {
     /// lanes are likewise sanitized in place (see
     /// [`TrackAutomation::sanitize`]): invalid points dropped,
     /// values clamped, times sorted — lane entries themselves
-    /// (including empty lanes) are preserved.
+    /// (including empty lanes) are preserved. `playhead_sec` is
+    /// normalized (finite positive kept; negative / `-0.0` /
+    /// non-finite -> `0.0`) and `automation_expanded` is preserved
+    /// verbatim (length included).
     pub fn sanitize(&mut self) {
         for track in &mut self.tracks {
             track.sanitize();
@@ -893,12 +949,23 @@ impl MixerState {
             lane.sanitize();
         }
         self.master_gain_db = clamp_gain_db(self.master_gain_db);
+        self.playhead_sec = sanitize_playhead_sec(self.playhead_sec);
     }
 
     /// Restore [`Default`]: no tracks/names, unity master gain, and
     /// the master limiter enabled.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Set the stored playhead (see the [`MixerState::playhead_sec`]
+    /// field docs): sanitized via `sanitize_playhead_sec` (finite
+    /// positive kept; negative / `-0.0` / non-finite -> `0.0`). The
+    /// app shell calls this (or assigns the field directly) per
+    /// frame before [`render_mixer_panel`]; nothing here advances
+    /// the playhead on its own. Only `playhead_sec` changes.
+    pub fn set_playhead_sec(&mut self, playhead_sec: f64) {
+        self.playhead_sec = sanitize_playhead_sec(playhead_sec);
     }
 
     /// Sanitized display label for row `index` (see
@@ -957,6 +1024,109 @@ impl MixerState {
     pub fn effective_linear_gain(&self, index: usize) -> Option<f32> {
         self.effective_gain_db(index)
             .map(gain_db_to_linear)
+    }
+
+    /// Automation lane points for mixer row `track` (see the
+    /// [`MixerState::automation`] field docs): the first entry
+    /// whose [`TrackAutomation::track_index`] is `track`, or an
+    /// empty slice when there is none — a missing lane therefore
+    /// samples as the `0` dB rest offset everywhere. Pure: never
+    /// mutates (use [`Self::automation_for_mut`] to create/edit
+    /// an entry).
+    pub fn automation_for(&self, track: usize) -> &[AutomationPoint] {
+        self.automation
+            .iter()
+            .find(|lane| lane.track_index == track)
+            .map(|lane| lane.points.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Mutable automation lane points for mixer row `track`:
+    /// like [`Self::automation_for`], but creates an empty
+    /// [`TrackAutomation`] entry for `track` (appended to
+    /// `automation`) when none exists yet, so the returned
+    /// slice can be edited / passed to [`render_automation_lane`].
+    /// Repeated calls for the same row return the same entry —
+    /// no duplicates are created (hand-built duplicates still
+    /// resolve first-entry-wins, see [`Self::automation_for`]).
+    pub fn automation_for_mut(&mut self, track: usize) -> &mut Vec<AutomationPoint> {
+        if let Some(position) = self
+            .automation
+            .iter()
+            .position(|lane| lane.track_index == track)
+        {
+            return &mut self.automation[position].points;
+        }
+        let position = self.automation.len();
+        self.automation.push(TrackAutomation::new(track));
+        &mut self.automation[position].points
+    }
+
+    /// Ensure mixer row `track` has an automation lane entry and
+    /// return its mutable points (T1735): the panel-facing name for
+    /// [`Self::automation_for_mut`]'s create-on-first-use behaviour.
+    /// When no entry exists yet a default empty
+    /// [`TrackAutomation`] (`track_index == track`, no points) is
+    /// pushed onto [`MixerState::automation`]; repeated calls for
+    /// the same row reuse the first matching entry (no duplicates;
+    /// hand-built duplicates still resolve first-entry-wins, see
+    /// [`Self::automation_for`]). Factored out of the egui panel so
+    /// the ensure-on-open rule is testable headlessly; the panel
+    /// calls this the first frame a row's lane is expanded.
+    pub fn ensure_automation_for(&mut self, track: usize) -> &mut Vec<AutomationPoint> {
+        self.automation_for_mut(track)
+    }
+
+    /// Whether mixer row `track`'s automation lane editor is
+    /// expanded in the panel (see the
+    /// [`MixerState::automation_expanded`] field docs): the stored
+    /// flag, or `false` (collapsed) for a missing/short entry.
+    /// Pure: never mutates and never grows the vec.
+    pub fn automation_expanded_for(&self, track: usize) -> bool {
+        self.automation_expanded.get(track).copied().unwrap_or(false)
+    }
+
+    /// Set whether mixer row `track`'s automation lane editor is
+    /// expanded (see [`Self::automation_expanded_for`]): grows
+    /// `automation_expanded` with `false` padding up to `track`
+    /// when it is shorter, then stores `expanded` at `track`.
+    /// Setting `false` for a row past the current end still grows
+    /// the vec (padding + the stored `false`). Only the expanded
+    /// flags change.
+    pub fn set_automation_expanded(&mut self, track: usize, expanded: bool) {
+        if track >= self.automation_expanded.len() {
+            self.automation_expanded.resize(track + 1, false);
+        }
+        self.automation_expanded[track] = expanded;
+    }
+
+    /// Flip row `track`'s automation-lane expanded flag (see
+    /// [`Self::set_automation_expanded`] for the grow rule) and
+    /// return the new value — the panel's per-row toggle handler.
+    pub fn toggle_automation_expanded(&mut self, track: usize) -> bool {
+        let expanded = !self.automation_expanded_for(track);
+        self.set_automation_expanded(track, expanded);
+        expanded
+    }
+
+    /// Effective gain in dB of mixer row `index` at `time_sec`:
+    /// the row's fader gain plus its automation lane's sampled
+    /// offset (see [`effective_gain_db_at`] and
+    /// [`Self::automation_for`]), under the global mute/solo rule
+    /// — a muted or solo-suppressed row reports [`SILENCE_DB`]
+    /// (automation never un-silences a row), and an out-of-bounds
+    /// `index` reports `None`. A row with no lane entry uses its
+    /// clamped fader gain alone. Pure: nothing is mutated.
+    pub fn effective_gain_db_at(&self, index: usize, time_sec: f64) -> Option<f32> {
+        let track = self.tracks.get(index)?;
+        if !track.is_audible(self.any_soloed()) {
+            return Some(SILENCE_DB);
+        }
+        Some(effective_gain_db_at(
+            track.gain_db,
+            self.automation_for(index),
+            time_sec,
+        ))
     }
 
     /// Effective gain in dB for every track, in order (see
@@ -1383,7 +1553,11 @@ pub fn mixer_state_from_tracks(tracks: &[model::Track]) -> MixerState {
 /// [`apply_mixer_state_to_tracks`]. The state's `track_names` come
 /// from [`track_names_from_tracks`] over the same slice, so
 /// `mixer.track_names[i] == tracks[bindings[i].track_index].name`
-/// and all three vecs have the same (audio-only) length.
+/// and all three vecs have the same (audio-only) length. The
+/// mixer's `automation` lanes start empty: the model's
+/// `Track.automation` lanes are *not* read here (absolute-linear
+/// lanes replacing the fader vs the mixer's dB-offset lanes —
+/// see the module docs for the mapping gap).
 pub fn mixer_state_and_bindings_from_tracks(
     tracks: &[model::Track],
 ) -> (MixerState, Vec<TrackMixerBinding>) {
@@ -1393,6 +1567,9 @@ pub fn mixer_state_and_bindings_from_tracks(
         track_names: track_names_from_tracks(tracks),
         master_gain_db: 0.0,
         master_limiter_enabled: true,
+        automation: Vec::new(),
+        playhead_sec: 0.0,
+        automation_expanded: Vec::new(),
     };
     (mixer, bindings)
 }
@@ -1574,7 +1751,16 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// stored names themselves are never rewritten. A row that is
 /// inaudible under the panel mute/solo rule (muted, or silenced by
 /// another row's solo — see [`TrackMixerState::is_audible`]) gets a
-/// ` (muted)` suffix on its label. An empty mixer shows a
+/// ` (muted)` suffix on its label. Beneath each row's pan slider
+/// sits a small "Automation" toggle (T1735, bound to
+/// [`MixerState::automation_expanded`]): while a row is expanded
+/// the panel calls [`render_automation_lane`] for that row with
+/// [`MixerState::playhead_sec`] as the playhead, first ensuring
+/// the row's lane entry exists via
+/// [`MixerState::ensure_automation_for`] — so a lane entry is
+/// created only when its toggle is first opened, never for a
+/// collapsed row. The app sets `playhead_sec` per frame (see
+/// [`MixerState::set_playhead_sec`]). An empty mixer shows a
 /// `No audio tracks` placeholder row but still renders the master
 /// slider and limiter checkbox.
 ///
@@ -1592,11 +1778,45 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
         // Labels are resolved up front (owned strings) so the
         // immutable `track_names` borrow does not overlap the
         // mutable per-track borrow below.
+        let any_solo = state.any_soloed();
         let labels: Vec<String> = (0..state.tracks.len())
-            .map(|index| state.track_display_name(index))
+            .map(|index| {
+                let label = state.track_display_name(index);
+                // Panel-rule audibility: TrackMixerState carries no
+                // hidden/solo_safe (see track_audible_metadata for
+                // the model-track rule), so this is muted or
+                // solo-suppressed under the panel rule.
+                if state.tracks[index].is_audible(any_solo) {
+                    label
+                } else {
+                    format!("{label} (muted)")
+                }
+            })
             .collect();
-        for (track, label) in state.tracks.iter_mut().zip(labels.iter()) {
-            render_track_mixer_row(ui, label, track);
+        // Borrow-safe per-row loop (T1735): iterate indices and
+        // re-borrow `state` field-by-field each row, since the
+        // track row needs `tracks[index]`, the toggle needs the
+        // expanded flags, and the lane editor needs that row's
+        // automation points plus the playhead — overlapping
+        // `iter_mut()` borrows of `tracks` cannot serve all three.
+        let track_count = state.tracks.len();
+        for index in 0..track_count {
+            render_track_mixer_row(ui, &labels[index], &mut state.tracks[index]);
+            let mut expanded = state.automation_expanded_for(index);
+            if ui
+                .selectable_label(expanded, "Automation")
+                .on_hover_text("Toggle gain automation lane")
+                .clicked()
+            {
+                expanded = state.toggle_automation_expanded(index);
+            }
+            if expanded {
+                // First open creates the default empty lane entry;
+                // later opens reuse it (see ensure_automation_for).
+                let playhead_sec = state.playhead_sec;
+                let points = state.ensure_automation_for(index);
+                render_automation_lane(ui, points, playhead_sec);
+            }
         }
     }
 
@@ -1615,6 +1835,109 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     });
 
     state.sanitize();
+}
+
+/// Render one track's gain automation lane editor (MIGRATION
+/// 3.4.12 PARTIAL): a header line showing the lane's sampled
+/// offset at the playhead and an "Add point at playhead" button,
+/// then one row per point — a time `DragValue` (seconds, clamped
+/// to `>= 0`), a value `DragValue` (dB, clamped to `-60..=12`),
+/// and a "Remove" button.
+///
+/// The lane is sanitized before the widgets run and again after
+/// (see [`sanitize_automation_points`]), so time edits re-sort
+/// the lane and invalid/out-of-range entries cannot survive a
+/// render. "Add point at playhead" seeds the new point with the
+/// lane's current sampled value at the playhead, so adding a
+/// point does not change playback until its value is dragged;
+/// through [`add_automation_point`] it replaces any point within
+/// [`AUTOMATION_POINT_EPS_SEC`] of the playhead instead of
+/// duplicating it, and it is disabled for a non-finite
+/// `playhead_sec` (a finite negative playhead clamps to `0` s,
+/// matching [`sample_automation`]). Removing a row deletes
+/// exactly that point (applied after the rows render, so the
+/// remaining rows do not shift mid-frame). Mutates `points` in
+/// place only (no side effects); no per-point labels beyond the
+/// row number — the `DragValue`s show the values themselves.
+///
+/// Panel integration (T1735): [`render_mixer_panel`] calls this
+/// per track while that row's "Automation" toggle is expanded,
+/// passing the row's lane points (ensured via
+/// [`MixerState::ensure_automation_for`] on first open) and
+/// [`MixerState::playhead_sec`] as `playhead_sec` — the app sets
+/// that field per frame (see [`MixerState::set_playhead_sec`]).
+/// The panel loop iterates row indices and re-borrows per row, so
+/// no split-borrow pre-pass is needed.
+///
+/// App-level alternative when a single track lane is edited
+/// outside the panel:
+///
+/// ```ignore
+/// render_automation_lane(ui, self.mixer.automation_for_mut(row), playhead_sec);
+/// ```
+pub fn render_automation_lane(ui: &mut Ui, points: &mut Vec<AutomationPoint>, playhead_sec: f64) {
+    sanitize_automation_points(points);
+
+    let playhead = if playhead_sec.is_finite() {
+        playhead_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let current_db = sample_automation(points, playhead_sec);
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "Automation @ {playhead:.2}s: {current_db:+.1} dB"
+        ));
+        if ui
+            .add_enabled(
+                playhead_sec.is_finite(),
+                egui::Button::new("Add point at playhead"),
+            )
+            .clicked()
+        {
+            add_automation_point(
+                points,
+                AutomationPoint {
+                    time_sec: playhead,
+                    value_db: current_db,
+                },
+            );
+        }
+    });
+
+    if points.is_empty() {
+        ui.label("No automation points");
+    }
+    let mut remove_index: Option<usize> = None;
+    for index in 0..points.len() {
+        ui.horizontal(|ui| {
+            ui.label(format!("#{}", index + 1));
+            ui.add(
+                DragValue::new(&mut points[index].time_sec)
+                    .speed(0.1)
+                    .suffix("s")
+                    .range(0.0..=f64::MAX)
+                    .clamping(egui::SliderClamping::Always),
+            );
+            ui.add(
+                DragValue::new(&mut points[index].value_db)
+                    .speed(0.1)
+                    .suffix(" dB")
+                    .range(MIN_GAIN_DB..=MAX_GAIN_DB)
+                    .clamping(egui::SliderClamping::Always),
+            );
+            if ui.button("Remove").clicked() {
+                remove_index = Some(index);
+            }
+        });
+    }
+    if let Some(index) = remove_index {
+        if index < points.len() {
+            points.remove(index);
+        }
+    }
+
+    sanitize_automation_points(points);
 }
 
 #[cfg(test)]
@@ -1658,6 +1981,10 @@ mod tests {
             (actual - expected).abs() < 1e-4,
             "expected {expected}, got {actual}"
         );
+    }
+
+    fn auto_point(time_sec: f64, value_db: f32) -> AutomationPoint {
+        AutomationPoint { time_sec, value_db }
     }
 
     // --- state: defaults / sanitize / reset ----------------------------
@@ -2648,6 +2975,92 @@ mod tests {
     }
 
     #[test]
+    fn track_audible_metadata_rule_table() {
+        // Local builder over `model_track` (hidden=false,
+        // solo_safe=None defaults), overriding the fields under
+        // test. Clips stay empty on purpose: the metadata rule does
+        // not consult clip capability (that is the documented
+        // divergence from the audio_mixdown extractor).
+        fn mt(muted: bool, solo: bool, solo_safe: Option<bool>, hidden: bool) -> model::Track {
+            let mut t = model_track("t", model::TrackType::Audio, muted, solo, None);
+            t.solo_safe = solo_safe;
+            t.hidden = hidden;
+            t
+        }
+
+        // No solo anywhere: plain unmuted/visible plays; muted or
+        // hidden never does, solo_safe notwithstanding.
+        assert!(track_audible_metadata(&[mt(false, false, None, false)], 0));
+        assert!(track_audible(&[mt(false, false, None, false)], 0), "alias");
+        assert!(!track_audible_metadata(&[mt(true, false, None, false)], 0), "muted");
+        assert!(!track_audible_metadata(&[mt(false, false, None, true)], 0), "hidden");
+        assert!(
+            !track_audible_metadata(&[mt(false, false, Some(true), true)], 0),
+            "hidden solo-safe"
+        );
+
+        // solo_safe alone does not create a solo.
+        let safe_only = vec![
+            mt(false, false, Some(true), false),
+            mt(false, false, None, false),
+        ];
+        assert!(!any_solo_active(&safe_only));
+        assert!(track_audible_metadata(&safe_only, 0));
+        assert!(track_audible_metadata(&safe_only, 1));
+
+        // Another track's solo suppresses plain and Some(false)
+        // tracks, spares the solo track and Some(true) solo-safe
+        // tracks; mute and hidden always win.
+        let tracks = vec![
+            mt(false, true, None, false),        // 0 solo -> audible
+            mt(false, false, None, false),       // 1 suppressed
+            mt(false, false, Some(true), false), // 2 solo-safe -> audible
+            mt(false, false, Some(false), false), // 3 suppressed
+            mt(true, false, Some(true), false),  // 4 muted solo-safe -> silent
+            mt(true, true, None, false),         // 5 muted solo -> silent
+            mt(false, false, Some(true), true),  // 6 hidden solo-safe -> silent
+        ];
+        assert!(any_solo_active(&tracks));
+        let expected = [true, false, true, false, false, false, false];
+        for (index, want) in expected.iter().enumerate() {
+            assert_eq!(track_audible_metadata(&tracks, index), *want, "index {index}");
+            assert_eq!(track_audible(&tracks, index), *want, "index {index} (alias)");
+        }
+
+        // A muted solo still counts toward any_solo.
+        let muted_solo = vec![
+            mt(true, true, None, false),
+            mt(false, false, None, false),
+        ];
+        assert!(any_solo_active(&muted_solo));
+        assert!(!track_audible_metadata(&muted_solo, 0), "muted solo");
+        assert!(
+            !track_audible_metadata(&muted_solo, 1),
+            "suppressed by muted solo"
+        );
+
+        // A hidden solo neither plays nor suppresses others.
+        let hidden_solo = vec![
+            mt(false, true, None, true),
+            mt(false, false, None, false),
+        ];
+        assert!(!any_solo_active(&hidden_solo));
+        assert!(!track_audible_metadata(&hidden_solo, 0), "hidden solo");
+        assert!(track_audible_metadata(&hidden_solo, 1), "not suppressed");
+
+        // Self-solo in a lone track is audible when unmuted/visible.
+        assert!(track_audible_metadata(&[mt(false, true, None, false)], 0));
+        assert!(!track_audible_metadata(&[mt(true, true, None, false)], 0));
+
+        // Out-of-bounds indexes are inaudible, never a panic.
+        assert!(!track_audible_metadata(&tracks, tracks.len()));
+        assert!(!track_audible_metadata(&tracks, 999));
+        assert!(!track_audible(&tracks, 999));
+        assert!(!track_audible_metadata(&[], 0));
+        assert!(!any_solo_active(&[]));
+    }
+
+    #[test]
     fn mixer_from_tracks_audio_only_sanitized_with_original_indices() {
         let tracks = vec![
             // 0: video — skipped even though the model has muted/solo.
@@ -3150,6 +3563,9 @@ mod tests {
             track_names: vec!["Lead".to_string()],
             master_gain_db: 9.0,
             master_limiter_enabled: false,
+            automation: Vec::new(),
+            playhead_sec: 0.0,
+            automation_expanded: Vec::new(),
         };
 
         // Sync from an absent rack resets a dirty master to unity.
@@ -3235,6 +3651,9 @@ mod tests {
                 track_names: vec![String::new()],
                 master_gain_db: f32::NAN,
                 master_limiter_enabled: enabled,
+                automation: Vec::new(),
+                playhead_sec: 0.0,
+                automation_expanded: Vec::new(),
             };
             mixer.sanitize();
             assert_eq!(
@@ -3307,6 +3726,554 @@ mod tests {
         }
     }
 
+    // --- track gain automation lanes (MIGRATION 3.4.12 PARTIAL) -----------
+
+    #[test]
+    fn sample_automation_linear_interpolation_and_held_ends() {
+        // Empty lane reads the rest offset (0 dB) at every time,
+        // including invalid queries.
+        for time in [0.0, 1.5, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(sample_automation(&[], time), 0.0, "time {time}");
+        }
+        // A single point is held at every time.
+        let single = [auto_point(1.0, -6.0)];
+        for time in [0.0, 0.5, 1.0, 2.0, 99.0] {
+            assert_eq!(sample_automation(&single, time), -6.0, "time {time}");
+        }
+        // Two-point ramp -6 -> +6 over [0, 2]: linear between,
+        // first/last held outside (negative queries clamp to 0 s).
+        let ramp = [auto_point(0.0, -6.0), auto_point(2.0, 6.0)];
+        let cases = [
+            (-1.0, -6.0),
+            (0.0, -6.0),
+            (0.5, -3.0),
+            (1.0, 0.0),
+            (1.5, 3.0),
+            (2.0, 6.0),
+            (99.0, 6.0),
+        ];
+        for (time, expected) in cases {
+            approx(sample_automation(&ramp, time), expected);
+        }
+        // Multi-segment lane: 0 -> -12 over [0, 1], -12 -> 0 over [1, 3].
+        let lane = [
+            auto_point(0.0, 0.0),
+            auto_point(1.0, -12.0),
+            auto_point(3.0, 0.0),
+        ];
+        approx(sample_automation(&lane, 0.5), -6.0);
+        approx(sample_automation(&lane, 1.0), -12.0);
+        approx(sample_automation(&lane, 2.0), -6.0);
+        approx(sample_automation(&lane, 2.5), -3.0);
+        approx(sample_automation(&lane, 3.0), 0.0);
+    }
+
+    #[test]
+    fn sample_automation_sanitizes_dirty_points_without_mutating() {
+        // Non-finite/negative times and non-finite values are
+        // dropped from the copy: the lane samples as [(0, -6), (2, +6)]
+        // and the NaN-valued point at 3 s does not replace the held end.
+        let dirty = [
+            auto_point(f64::NAN, 99.0),
+            auto_point(2.0, 6.0),
+            auto_point(-1.0, 3.0),
+            auto_point(0.0, -6.0),
+            auto_point(3.0, f32::NAN),
+            auto_point(4.0, f32::INFINITY),
+        ];
+        approx(sample_automation(&dirty, 0.0), -6.0);
+        approx(sample_automation(&dirty, 1.0), 0.0);
+        approx(sample_automation(&dirty, 5.0), 6.0);
+        // Non-finite queries read the rest offset even for a
+        // non-empty lane.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sample_automation(&dirty, bad), 0.0, "time {bad}");
+        }
+
+        // Unsorted (but valid) input samples as sorted input and
+        // the caller's slice is untouched, order included.
+        let unsorted = vec![auto_point(2.0, 6.0), auto_point(0.0, -6.0)];
+        let before = unsorted.clone();
+        approx(sample_automation(&unsorted, 1.0), 0.0);
+        assert_eq!(unsorted, before, "sampler must not mutate its input");
+
+        // Finite out-of-range values clamp like fader gains, and
+        // interpolation runs between the clamped endpoints.
+        let hot = [auto_point(0.0, 999.0), auto_point(1.0, -999.0)];
+        assert_eq!(sample_automation(&hot, 0.0), MAX_GAIN_DB);
+        assert_eq!(sample_automation(&hot, 1.0), MIN_GAIN_DB);
+        approx(sample_automation(&hot, 0.5), -24.0);
+    }
+
+    #[test]
+    fn add_automation_point_inserts_sorted_and_replaces_within_eps() {
+        assert_eq!(AUTOMATION_POINT_EPS_SEC, 1e-3);
+        let mut points = Vec::new();
+        assert!(add_automation_point(&mut points, auto_point(2.0, 6.0)));
+        assert!(add_automation_point(&mut points, auto_point(0.0, -6.0)));
+        assert!(add_automation_point(&mut points, auto_point(1.0, 0.0)));
+        assert_eq!(
+            points,
+            vec![
+                auto_point(0.0, -6.0),
+                auto_point(1.0, 0.0),
+                auto_point(2.0, 6.0)
+            ],
+            "insertions land in time order"
+        );
+
+        // Within EPS of an existing point: replaced (new time
+        // and value), not duplicated.
+        assert!(add_automation_point(&mut points, auto_point(1.0005, 3.0)));
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1], auto_point(1.0005, 3.0));
+
+        // Exactly EPS away still replaces (<=): 0.001 - 0.0 == EPS.
+        let mut edge = vec![auto_point(0.0, -6.0)];
+        assert!(add_automation_point(&mut edge, auto_point(0.001, 6.0)));
+        assert_eq!(edge, vec![auto_point(0.001, 6.0)]);
+
+        // Just outside EPS inserts as its own point.
+        let mut outside = vec![auto_point(0.0, -6.0)];
+        assert!(add_automation_point(&mut outside, auto_point(0.0011, 6.0)));
+        assert_eq!(
+            outside,
+            vec![auto_point(0.0, -6.0), auto_point(0.0011, 6.0)]
+        );
+    }
+
+    #[test]
+    fn add_automation_point_rejects_invalid_and_clamps_value() {
+        let mut points = vec![auto_point(1.0, 0.0)];
+        let before = points.clone();
+        let rejected = [
+            auto_point(f64::NAN, 0.0),
+            auto_point(f64::INFINITY, 0.0),
+            auto_point(f64::NEG_INFINITY, 0.0),
+            auto_point(-1.0, 0.0),
+            auto_point(0.0, f32::NAN),
+            auto_point(0.0, f32::INFINITY),
+            auto_point(0.0, f32::NEG_INFINITY),
+        ];
+        for bad in rejected {
+            assert!(!add_automation_point(&mut points, bad), "point {bad:?}");
+            assert_eq!(points, before, "rejected point leaves lane untouched");
+        }
+
+        // Finite out-of-range values saturate at the fader bounds,
+        // and a -0.0 time is stored as +0.0.
+        assert!(add_automation_point(&mut points, auto_point(2.0, 999.0)));
+        assert!(add_automation_point(&mut points, auto_point(3.0, -999.0)));
+        assert!(add_automation_point(&mut points, auto_point(-0.0, 1.5)));
+        assert_eq!(points[0], auto_point(0.0, 1.5));
+        assert!(points[0].time_sec.is_sign_positive());
+        assert_eq!(points[2].value_db, MAX_GAIN_DB);
+        assert_eq!(points[3].value_db, MIN_GAIN_DB);
+    }
+
+    #[test]
+    fn remove_automation_point_removes_nearest_within_eps_only() {
+        // Dirty (unsorted) lane: the sanitize-first pass sorts it,
+        // then the nearest point to 1.0005 (within EPS) is removed.
+        let mut points = vec![
+            auto_point(2.0, 6.0),
+            auto_point(0.0, -6.0),
+            auto_point(1.0, 0.0),
+        ];
+        assert!(remove_automation_point(&mut points, 1.0005));
+        assert_eq!(points, vec![auto_point(0.0, -6.0), auto_point(2.0, 6.0)]);
+
+        // Misses remove nothing: nearest point is 0.6 s away.
+        assert!(!remove_automation_point(&mut points, 1.4));
+        assert_eq!(points, vec![auto_point(0.0, -6.0), auto_point(2.0, 6.0)]);
+
+        // Non-finite queries are rejected without touching the lane.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!remove_automation_point(&mut points, bad), "time {bad}");
+        }
+        assert_eq!(points, vec![auto_point(0.0, -6.0), auto_point(2.0, 6.0)]);
+
+        // Exact hit, then empty-lane behaviour.
+        assert!(remove_automation_point(&mut points, 0.0));
+        assert_eq!(points, vec![auto_point(2.0, 6.0)]);
+        assert!(remove_automation_point(&mut points, 2.0));
+        assert!(points.is_empty());
+        assert!(!remove_automation_point(&mut points, 0.0));
+
+        // A finite negative query clamps to 0 s and matches there.
+        let mut at_start = vec![auto_point(0.0, 1.0), auto_point(5.0, 2.0)];
+        assert!(remove_automation_point(&mut at_start, -3.0));
+        assert_eq!(at_start, vec![auto_point(5.0, 2.0)]);
+    }
+
+    #[test]
+    fn effective_gain_db_at_adds_sample_and_clamps() {
+        let lane = [auto_point(0.0, -6.0), auto_point(2.0, 6.0)];
+        approx(effective_gain_db_at(-3.0, &lane, 0.0), -9.0);
+        approx(effective_gain_db_at(-3.0, &lane, 1.0), -3.0);
+        approx(effective_gain_db_at(-3.0, &lane, 2.0), 3.0);
+        approx(effective_gain_db_at(-3.0, &lane, 99.0), 3.0);
+
+        // Empty lane / non-finite query: clamped base gain alone.
+        assert_eq!(effective_gain_db_at(-3.0, &[], 1.0), -3.0);
+        assert_eq!(effective_gain_db_at(-3.0, &lane, f64::NAN), -3.0);
+
+        // The sum saturates at the fader bounds, never beyond.
+        assert_eq!(
+            effective_gain_db_at(MAX_GAIN_DB, &[auto_point(0.0, 12.0)], 0.0),
+            MAX_GAIN_DB
+        );
+        assert_eq!(
+            effective_gain_db_at(MIN_GAIN_DB, &[auto_point(0.0, -12.0)], 0.0),
+            MIN_GAIN_DB
+        );
+        // Dirty base values sanitize like the fader (NaN -> unity).
+        approx(effective_gain_db_at(f32::NAN, &lane, 0.0), -6.0);
+        assert_eq!(effective_gain_db_at(-999.0, &[], 0.0), MIN_GAIN_DB);
+        assert_eq!(effective_gain_db_at(999.0, &[], 0.0), MAX_GAIN_DB);
+    }
+
+    #[test]
+    fn mixer_state_automation_defaults_accessors_and_sanitize() {
+        // Every constructor starts with no lanes.
+        assert!(MixerState::default().automation.is_empty());
+        assert!(MixerState::new(Vec::new()).automation.is_empty());
+        assert!(
+            MixerState::new(vec![track(0.0, false, false)])
+                .automation
+                .is_empty()
+        );
+
+        let mut mixer = MixerState::default();
+        // Missing entries read as the empty (rest) lane.
+        assert!(mixer.automation_for(0).is_empty());
+        assert!(mixer.automation_for(99).is_empty());
+
+        // The mutable accessor creates the entry once and reuses it.
+        mixer.automation_for_mut(1).push(auto_point(1.0, -3.0));
+        assert_eq!(mixer.automation.len(), 1);
+        assert_eq!(mixer.automation[0].track_index, 1);
+        assert_eq!(
+            mixer.automation_for(1),
+            vec![auto_point(1.0, -3.0)].as_slice()
+        );
+        mixer.automation_for_mut(1).push(auto_point(2.0, 3.0));
+        assert_eq!(mixer.automation.len(), 1, "same row reuses its entry");
+        mixer.automation_for_mut(0).push(auto_point(0.0, 6.0));
+        assert_eq!(mixer.automation.len(), 2);
+        assert_eq!(mixer.automation_for(0), vec![auto_point(0.0, 6.0)].as_slice());
+        assert!(mixer.automation_for(2).is_empty());
+
+        // Sanitize cleans lane points in place (drops invalid,
+        // clamps hot, sorts) without dropping entries.
+        mixer.automation_for_mut(1).extend([
+            auto_point(0.5, 999.0),
+            auto_point(f64::NAN, 0.0),
+            auto_point(-2.0, 0.0),
+        ]);
+        mixer.sanitize();
+        assert_eq!(mixer.automation.len(), 2);
+        assert_eq!(
+            mixer.automation_for(1),
+            vec![auto_point(0.5, MAX_GAIN_DB), auto_point(1.0, -3.0), auto_point(2.0, 3.0)]
+                .as_slice()
+        );
+
+        // Points within EPS collapse keeping the last.
+        let mut collapsed = TrackAutomation::with_points(
+            0,
+            vec![
+                auto_point(0.0, 0.0),
+                auto_point(0.0005, 5.0),
+                auto_point(2.0, 1.0),
+            ],
+        );
+        assert_eq!(
+            collapsed.points,
+            vec![auto_point(0.0005, 5.0), auto_point(2.0, 1.0)]
+        );
+        collapsed.sanitize();
+        assert_eq!(
+            collapsed.points,
+            vec![auto_point(0.0005, 5.0), auto_point(2.0, 1.0)],
+            "sanitize is idempotent on a clean lane"
+        );
+
+        // Reset (via Default) clears the lanes too.
+        mixer.reset();
+        assert_eq!(mixer, MixerState::default());
+        assert!(mixer.automation.is_empty());
+    }
+
+    #[test]
+    fn mixer_state_effective_gain_db_at_respects_mute_solo_and_bounds() {
+        let mut mixer = MixerState::new(vec![
+            track(-3.0, false, false),
+            track(-3.0, false, false),
+            track(-3.0, true, false),
+        ]);
+        mixer.automation_for_mut(0).push(auto_point(0.0, -6.0));
+
+        // Audible row with a lane: base + sample. Row without a
+        // lane entry: clamped base alone. Muted row: silence.
+        approx(mixer.effective_gain_db_at(0, 0.0).expect("in bounds"), -9.0);
+        assert_eq!(mixer.effective_gain_db_at(1, 0.0), Some(-3.0));
+        assert_eq!(mixer.effective_gain_db_at(2, 0.0), Some(SILENCE_DB));
+        assert_eq!(mixer.effective_gain_db_at(99, 0.0), None);
+
+        // Soloing row 0 silences row 1 (automation cannot unsilence
+        // it) while row 0 keeps base + sample.
+        mixer.tracks[0].soloed = true;
+        assert_eq!(mixer.effective_gain_db_at(1, 0.0), Some(SILENCE_DB));
+        approx(mixer.effective_gain_db_at(0, 0.0).expect("in bounds"), -9.0);
+    }
+
+    // --- panel playhead + automation toggle (T1735) ----------------------
+    //
+    // The ensure/toggle helpers are exercised here without egui so
+    // the panel wiring rule (create a lane only on first open) can
+    // be checked purely; the headless smoke below then proves the
+    // panel calls them in that order.
+
+    #[test]
+    fn mixer_state_playhead_defaults_setter_sanitize_and_reset() {
+        // Every constructor starts at the timeline start, no lanes.
+        assert_eq!(MixerState::default().playhead_sec, 0.0);
+        assert!(MixerState::default().playhead_sec.is_sign_positive());
+        assert_eq!(MixerState::new(Vec::new()).playhead_sec, 0.0);
+        assert_eq!(
+            MixerState::new(vec![track(0.0, false, false)]).playhead_sec,
+            0.0
+        );
+        assert_eq!(mixer_state_from_tracks(&[]).playhead_sec, 0.0);
+        assert!(MixerState::default().automation.is_empty());
+        assert!(MixerState::default().automation_expanded.is_empty());
+
+        let mut mixer = MixerState::default();
+        mixer.set_playhead_sec(2.5);
+        assert_eq!(mixer.playhead_sec, 2.5);
+        // Finite positive is kept; everything else reads as start.
+        for bad in [-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            mixer.set_playhead_sec(bad);
+            assert_eq!(mixer.playhead_sec, 0.0, "playhead {bad}");
+            assert!(
+                mixer.playhead_sec.is_sign_positive(),
+                "playhead {bad} normalizes -0.0"
+            );
+        }
+
+        // Direct dirty writes are normalized by sanitize; an
+        // in-range playhead survives it.
+        mixer.playhead_sec = f64::NAN;
+        mixer.sanitize();
+        assert_eq!(mixer.playhead_sec, 0.0);
+        mixer.playhead_sec = -3.0;
+        mixer.sanitize();
+        assert_eq!(mixer.playhead_sec, 0.0);
+        mixer.playhead_sec = 1.25;
+        mixer.sanitize();
+        assert_eq!(mixer.playhead_sec, 1.25);
+
+        mixer.reset();
+        assert_eq!(mixer, MixerState::default());
+    }
+
+    #[test]
+    fn ensure_automation_for_creates_default_lane_once_and_reuses_it() {
+        let mut mixer = MixerState::new(vec![
+            track(0.0, false, false),
+            track(0.0, false, false),
+            track(0.0, false, false),
+        ]);
+        // Reading a missing lane creates nothing.
+        assert!(mixer.automation_for(1).is_empty());
+        assert!(mixer.automation.is_empty());
+
+        // First ensure pushes a default empty lane for that row only.
+        assert!(mixer.ensure_automation_for(1).is_empty());
+        assert_eq!(mixer.automation.len(), 1);
+        assert_eq!(mixer.automation[0].track_index, 1);
+        assert!(mixer.automation[0].points.is_empty());
+
+        // Repeated ensures reuse the same entry (points kept).
+        mixer.ensure_automation_for(1).push(auto_point(1.0, -3.0));
+        mixer.ensure_automation_for(1).push(auto_point(2.0, 3.0));
+        assert_eq!(mixer.automation.len(), 1, "same row reuses its entry");
+        assert_eq!(
+            mixer.automation_for(1),
+            vec![auto_point(1.0, -3.0), auto_point(2.0, 3.0)].as_slice()
+        );
+
+        mixer.ensure_automation_for(0);
+        assert_eq!(mixer.automation.len(), 2);
+        assert_eq!(mixer.automation[1].track_index, 0, "new lanes append");
+        assert!(mixer.automation_for(2).is_empty());
+        assert_eq!(mixer.automation.len(), 2, "reading creates nothing");
+
+        // Hand-built duplicates: the first entry wins and no third
+        // entry is created (same rule as automation_for_mut).
+        let mut dup = MixerState {
+            automation: vec![
+                TrackAutomation::with_points(0, vec![auto_point(0.0, 1.0)]),
+                TrackAutomation::new(0),
+            ],
+            ..Default::default()
+        };
+        dup.ensure_automation_for(0).push(auto_point(5.0, 2.0));
+        assert_eq!(dup.automation.len(), 2);
+        assert_eq!(
+            dup.automation[0].points,
+            vec![auto_point(0.0, 1.0), auto_point(5.0, 2.0)]
+        );
+        assert!(dup.automation[1].points.is_empty());
+    }
+
+    #[test]
+    fn automation_expanded_helpers_default_collapsed_grow_and_toggle() {
+        let mut mixer = MixerState::default();
+        // Missing/short entries read collapsed; reading grows nothing.
+        assert!(!mixer.automation_expanded_for(0));
+        assert!(!mixer.automation_expanded_for(99));
+        assert!(mixer.automation_expanded.is_empty());
+
+        mixer.set_automation_expanded(2, true);
+        assert_eq!(mixer.automation_expanded, vec![false, false, true]);
+        assert!(!mixer.automation_expanded_for(1));
+        assert!(mixer.automation_expanded_for(2));
+
+        assert!(!mixer.toggle_automation_expanded(2));
+        assert_eq!(mixer.automation_expanded, vec![false, false, false]);
+        assert!(mixer.toggle_automation_expanded(0));
+        assert!(mixer.toggle_automation_expanded(5));
+        assert_eq!(
+            mixer.automation_expanded,
+            vec![true, false, false, false, false, true]
+        );
+
+        // Setting false past the end still grows (with padding).
+        mixer.set_automation_expanded(7, false);
+        assert_eq!(mixer.automation_expanded.len(), 8);
+        assert!(!mixer.automation_expanded_for(6));
+        assert!(!mixer.automation_expanded_for(7));
+        assert!(mixer.automation_expanded_for(0));
+
+        // Sanitize preserves the expanded vec verbatim (length
+        // included) while normalizing the playhead; reset clears both.
+        mixer.playhead_sec = f64::INFINITY;
+        mixer.sanitize();
+        assert_eq!(mixer.playhead_sec, 0.0);
+        assert_eq!(mixer.automation_expanded.len(), 8);
+        assert!(mixer.automation_expanded_for(5));
+
+        mixer.reset();
+        assert!(mixer.automation_expanded.is_empty());
+        assert!(!mixer.automation_expanded_for(0));
+    }
+
+    #[test]
+    fn render_panel_automation_toggle_smoke_expanded_creates_lane_collapsed_does_not() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+
+        // Collapsed (default): rendering creates no lane entries.
+        let mut collapsed = MixerState::new(vec![track(0.0, false, false)]);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut collapsed);
+            });
+        });
+        assert!(
+            collapsed.automation.is_empty(),
+            "collapsed row ensures no lane"
+        );
+        assert!(!collapsed.automation_expanded_for(0));
+
+        // Expanded row 0 with no lane yet: the first render ensures
+        // a default empty lane for row 0 only; row 1 stays lane-free.
+        let mut mixer = MixerState::new(vec![
+            track(0.0, false, false),
+            track(-3.0, false, false),
+        ]);
+        mixer.set_playhead_sec(1.5);
+        mixer.set_automation_expanded(0, true);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut mixer);
+            });
+        });
+        assert_eq!(mixer.automation.len(), 1, "only the expanded row got a lane");
+        assert_eq!(mixer.automation[0].track_index, 0);
+        assert!(mixer.automation[0].points.is_empty());
+        assert!(mixer.automation_for(1).is_empty());
+        assert!(mixer.automation_expanded_for(0));
+        assert!(!mixer.automation_expanded_for(1));
+        assert_eq!(mixer.playhead_sec, 1.5);
+
+        // Re-rendering reuses the ensured lane (no duplicates).
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut mixer);
+            });
+        });
+        assert_eq!(mixer.automation.len(), 1);
+
+        // An expanded row with a dirty pre-seeded lane renders it
+        // through render_automation_lane, which sanitizes in place.
+        let mut seeded = MixerState::new(vec![track(0.0, false, false)]);
+        seeded.set_automation_expanded(0, true);
+        seeded.automation_for_mut(0).extend([
+            auto_point(2.0, 999.0),
+            auto_point(f64::NAN, 0.0),
+            auto_point(0.0, -999.0),
+        ]);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_mixer_panel(ui, &mut seeded);
+            });
+        });
+        assert_eq!(seeded.automation.len(), 1);
+        assert_eq!(
+            seeded.automation_for(0),
+            vec![auto_point(0.0, MIN_GAIN_DB), auto_point(2.0, MAX_GAIN_DB)].as_slice()
+        );
+    }
+
+    #[test]
+    fn render_automation_lane_smoke_sanitizes_dirty_points() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // Dirty lane: unsorted, hot values, invalid points. A
+        // headless render (no input events) must sanitize it in
+        // place without panicking.
+        let mut points = vec![
+            auto_point(2.0, 999.0),
+            auto_point(f64::NAN, 0.0),
+            auto_point(0.0, -999.0),
+            auto_point(-1.0, 0.0),
+        ];
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_automation_lane(ui, &mut points, 1.0);
+            });
+        });
+        assert_eq!(
+            points,
+            vec![auto_point(0.0, MIN_GAIN_DB), auto_point(2.0, MAX_GAIN_DB)]
+        );
+
+        // An empty lane with an invalid playhead renders fine and
+        // stays empty (the add button is disabled, nothing added).
+        let mut empty: Vec<AutomationPoint> = Vec::new();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_automation_lane(ui, &mut empty, f64::NAN);
+            });
+        });
+        assert!(empty.is_empty());
+    }
+
     // --- panel smoke (headless egui) -------------------------------------
     //
     // No input events are fed, so the sliders must not move values on
@@ -3329,6 +4296,9 @@ mod tests {
             track_names: vec!["  Vox  ".to_string(), "   ".to_string()],
             master_gain_db: 999.0,
             master_limiter_enabled: false,
+            automation: Vec::new(),
+            playhead_sec: 0.0,
+            automation_expanded: Vec::new(),
         };
         // Logical (non-egui-text) label checks for the rows below.
         assert_eq!(mixer.track_display_name(0), "Vox");
@@ -3367,6 +4337,9 @@ mod tests {
             track_names: Vec::new(),
             master_gain_db: f32::INFINITY,
             master_limiter_enabled: true,
+            automation: Vec::new(),
+            playhead_sec: 0.0,
+            automation_expanded: Vec::new(),
         };
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

@@ -31,6 +31,16 @@
 //! the per-kind clamp/defaults, which supersede the global range
 //! wherever they are narrower.
 //!
+//! Global presets + per-kind panel clamp (T1743): the panel's
+//! duration controls are now bounded by the SELECTED kind's own
+//! range via [`clamp_transition_duration`] (the audit found the
+//! slider/setters using only the global range), and
+//! [`TransitionPreset`] + [`apply_preset_to_state`] / [`save_presets`]
+//! / [`load_presets`] give named, persistable kind+duration
+//! presets (per-user config JSON, atomic temp+rename saves,
+//! missing file loads as empty), sanitised per-kind on save/load
+//! and on apply.
+//!
 //! Kind-picker search (T1074): [`filter_transition_kinds`] filters
 //! [`TRANSITION_KIND_INFOS`] by trimmed, case-insensitive substring
 //! against each kind's display name ([`TransitionKind::label`]) and
@@ -114,6 +124,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use egui::{Button, Grid, Slider, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
@@ -842,6 +853,34 @@ pub fn clamp_duration_for(kind: TransitionKind, duration_sec: f64) -> f64 {
     }
 }
 
+/// Clamp `duration_sec` into `kind`'s own `[min, max]` range (T1743):
+/// the per-kind entry point the panel duration controls and preset
+/// apply/sanitise use, so a kind such as `Flash` (`0.1..=1.0`s) or
+/// `FilmBurn` (`0.25..=2.0`s) never carries a duration outside its
+/// own range from [`TRANSITION_KIND_INFOS`] even though the global
+/// range is `0.1..=2.0`s. Finite input clamps into the range;
+/// non-finite input falls back to the kind's own default (e.g.
+/// `Flash` -> 0.3s). Equivalent to [`clamp_duration_for`], kept as
+/// the named operation for call sites that read as "clamp a
+/// transition duration for this kind".
+pub fn clamp_transition_duration(kind: TransitionKind, duration_sec: f64) -> f64 {
+    clamp_duration_for(kind, duration_sec)
+}
+
+/// Wire-string form of [`clamp_transition_duration`] (T1743) for
+/// callers holding a kind as its core wire string (e.g. a
+/// [`TransitionPreset`] before parsing): a known wire string
+/// clamps into that kind's own range exactly like the typed form;
+/// an unknown/blank wire string falls back to the global
+/// [`clamp_duration_sec`] (`0.1..=2.0`s, non-finite -> 1s), since
+/// there is no per-kind range to apply.
+pub fn clamp_transition_duration_for_wire_str(kind_wire: &str, duration_sec: f64) -> f64 {
+    match TransitionKind::from_wire_str(kind_wire.trim()) {
+        Some(kind) => clamp_transition_duration(kind, duration_sec),
+        None => clamp_duration_sec(duration_sec),
+    }
+}
+
 /// Kind-picker search (T1074): the [`TRANSITION_KIND_INFOS`] entries
 /// matching `query`, in table order.
 ///
@@ -932,6 +971,15 @@ impl CutTransition {
     /// Clamp the duration into `0.1..=2.0` in place.
     pub fn sanitize(&mut self) {
         self.duration_sec = clamp_duration_sec(self.duration_sec);
+    }
+
+    /// Clamp the duration into this cut's OWN kind range in place
+    /// (T1743, via [`clamp_transition_duration`]): unlike
+    /// [`Self::sanitize`] (global range, kept for compatibility),
+    /// a `Flash` cut at 2s becomes 1s and a `FilmBurn` cut at 0.1s
+    /// becomes 0.25s. Non-finite falls back to the kind's default.
+    pub fn sanitize_per_kind(&mut self) {
+        self.duration_sec = clamp_transition_duration(self.kind, self.duration_sec);
     }
 
     /// Convert to a project-file [`model::Transition`]. Pure: takes the
@@ -1708,14 +1756,24 @@ impl TransitionsState {
         cut
     }
 
-    /// Set the selected cut's kind.
+    /// Set the selected cut's kind, re-clamping the stored duration
+    /// into the NEW kind's own range (T1743): switching a 2s
+    /// `Crossfade` cut to `Flash` (max 1s) lands on 1s rather than
+    /// carrying an out-of-range duration.
     pub fn set_selected_kind(&mut self, kind: TransitionKind) {
-        self.selected_mut().kind = kind;
+        let cut = self.selected_mut();
+        cut.kind = kind;
+        cut.duration_sec = clamp_transition_duration(kind, cut.duration_sec);
     }
 
-    /// Set the selected cut's duration (clamped to `0.1..=2.0`).
+    /// Set the selected cut's duration, clamped into the selected
+    /// kind's own range (T1743, via [`clamp_transition_duration`];
+    /// previously the global `0.1..=2.0` only, which let e.g. a
+    /// `Glitch` cut sit at 2s despite its 1s cap).
     pub fn set_selected_duration(&mut self, duration_sec: f64) {
-        self.selected_mut().duration_sec = clamp_duration_sec(duration_sec);
+        let kind = self.selected().kind;
+        let cut = self.selected_mut();
+        cut.duration_sec = clamp_transition_duration(kind, duration_sec);
     }
 
     /// Set the kind-picker search text, stored verbatim (the filter
@@ -1807,6 +1865,14 @@ impl TransitionsState {
         for index in 0..cut_count {
             self.cuts.insert(index, current);
         }
+    }
+
+    /// Apply a global [`TransitionPreset`] to the selected cut
+    /// (T1743): method form of [`apply_preset_to_state`] — sets the
+    /// selected kind and its per-kind-clamped duration (inserting
+    /// the selected cut first when absent).
+    pub fn apply_transition_preset(&mut self, preset: &TransitionPreset) {
+        apply_preset_to_state(self, preset);
     }
 
     /// Convert the stored transition at `cut_index` to a
@@ -2131,6 +2197,293 @@ pub fn transition_cuts_from_timeline(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Global transition presets (T1743)
+// ---------------------------------------------------------------------------
+//
+// Range-data evidence (AUDIT-EFFECTS-36): per-kind duration ranges
+// already exist natively in this file — `TRANSITION_KIND_INFOS`
+// (T872) carries a `[min, max]` + default for all 46 kinds — while
+// web core has NO per-kind duration table to port (only the
+// `crossfade` 1s fallback in `transition-presets.ts`; the T872
+// table docs note the same). So presets clamp against the
+// existing native ranges via `clamp_transition_duration` rather
+// than against any invented web table.
+
+/// File name of the global transition-presets JSON inside the
+/// per-user config directory (see [`transition_presets_path`]).
+pub const TRANSITION_PRESETS_FILE_NAME: &str = "transition-presets.json";
+
+/// One named global transition preset (T1743): a display `name`,
+/// a transition `kind` as its core wire string (e.g. `"flash"`,
+/// `"crossfade"` — the `String` form, adapted from the typed
+/// [`TransitionKind`] so the struct round-trips plain JSON and
+/// hand-written preset files need no Rust enum knowledge), and a
+/// `duration_sec`. Sanitise with [`sanitize_preset`] /
+/// [`TransitionPreset::sanitize`] before use: durations clamp into
+/// the kind's own range (see [`clamp_transition_duration`]).
+///
+/// JSON spelling (camelCase): `{"name": "...", "kind": "flash",
+/// "durationSec": 0.3}`. The aliases `"type"` (for `kind`) and
+/// `"duration"` (for `duration_sec`) are also accepted on load,
+/// and missing fields default (`""` / `0.0`) then sanitise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionPreset {
+    /// Display name; trimmed on sanitise, blank -> the kind's label.
+    #[serde(default)]
+    pub name: String,
+    /// Core wire string of the kind (see [`TransitionKind::as_str`]);
+    /// trimmed on sanitise, unknown -> `"crossfade"` (the web
+    /// fallback default kind).
+    #[serde(default, alias = "type")]
+    pub kind: String,
+    /// Duration in seconds; clamped into the kind's range on
+    /// sanitise (non-finite -> the kind's default).
+    #[serde(default, alias = "duration")]
+    pub duration_sec: f64,
+}
+
+impl TransitionPreset {
+    /// A sanitised preset for `kind` at `duration_sec` under `name`
+    /// (trimmed; blank falls back to the kind's label; the duration
+    /// is clamped into the kind's own range).
+    pub fn new(name: impl Into<String>, kind: TransitionKind, duration_sec: f64) -> Self {
+        let mut preset = Self {
+            name: name.into(),
+            kind: kind.as_str().to_string(),
+            duration_sec,
+        };
+        preset.sanitize();
+        preset
+    }
+
+    /// A sanitised preset capturing `cut`'s kind + (per-kind
+    /// clamped) duration under `name`.
+    pub fn from_cut(name: impl Into<String>, cut: &CutTransition) -> Self {
+        Self::new(name, cut.kind, cut.duration_sec)
+    }
+
+    /// The parsed kind, if `kind` (trimmed) is a known core wire
+    /// string. Pure read.
+    pub fn parsed_kind(&self) -> Option<TransitionKind> {
+        TransitionKind::from_wire_str(self.kind.trim())
+    }
+
+    /// The parsed kind, or the default (`Crossfade`, the web
+    /// fallback kind) when `kind` is unknown/blank. Pure read.
+    pub fn kind_or_default(&self) -> TransitionKind {
+        self.parsed_kind().unwrap_or_default()
+    }
+
+    /// Sanitise in place: trim `name` (blank -> the kind's display
+    /// label), canonicalise `kind` to a known core wire string
+    /// (trimmed; unknown/blank -> `"crossfade"`), and clamp
+    /// `duration_sec` into that kind's own range via
+    /// [`clamp_transition_duration`] (non-finite -> its default).
+    /// After sanitising, the preset always applies cleanly.
+    pub fn sanitize(&mut self) {
+        let kind = self.kind_or_default();
+        self.kind = kind.as_str().to_string();
+        self.duration_sec = clamp_transition_duration(kind, self.duration_sec);
+        let trimmed = self.name.trim();
+        self.name = if trimmed.is_empty() {
+            kind.label().to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+
+    /// A sanitised copy (see [`Self::sanitize`]).
+    pub fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+
+    /// The cut transition this preset applies: its (sanitised)
+    /// kind + per-kind-clamped duration. Pure.
+    pub fn to_cut_transition(&self) -> CutTransition {
+        let clean = self.clone().sanitized();
+        CutTransition {
+            kind: clean.kind_or_default(),
+            duration_sec: clean.duration_sec,
+        }
+    }
+}
+
+/// Sanitise one preset in place (see [`TransitionPreset::sanitize`]).
+pub fn sanitize_preset(preset: &mut TransitionPreset) {
+    preset.sanitize();
+}
+
+/// Sanitise every preset in `presets` in place, preserving order
+/// (see [`TransitionPreset::sanitize`]).
+pub fn sanitize_presets(presets: &mut [TransitionPreset]) {
+    for preset in presets {
+        preset.sanitize();
+    }
+}
+
+/// Apply `preset` to the SELECTED cut of `state` (T1743): sets the
+/// selected cut's kind to the preset's kind and its duration to
+/// the preset duration clamped into that kind's own range via
+/// [`clamp_transition_duration`], inserting the selected cut when
+/// absent (via [`TransitionsState::selected_mut`]). The preset is
+/// sanitised on a copy first, so an unknown kind lands on the
+/// `crossfade` fallback and an out-of-range/non-finite duration
+/// lands in range; `preset` itself is not mutated and no other
+/// cut is touched.
+pub fn apply_preset_to_state(state: &mut TransitionsState, preset: &TransitionPreset) {
+    let cut_transition = preset.to_cut_transition();
+    let cut = state.selected_mut();
+    cut.kind = cut_transition.kind;
+    cut.duration_sec =
+        clamp_transition_duration(cut_transition.kind, cut_transition.duration_sec);
+}
+
+/// Default location of the global transition-presets file:
+/// `crate::settings::config_dir()/transition-presets.json` — the
+/// per-user config dir (`$OPENREEL_CONFIG_DIR`, else
+/// `%APPDATA%/OpenEditor`, else `$XDG_CONFIG_HOME/OpenEditor`,
+/// else `$HOME/.config/OpenEditor`), so presets are global to the
+/// user, not stored per project.
+pub fn transition_presets_path() -> PathBuf {
+    crate::settings::config_dir().join(TRANSITION_PRESETS_FILE_NAME)
+}
+
+/// Alias for [`transition_presets_path`].
+pub fn presets_path() -> PathBuf {
+    transition_presets_path()
+}
+
+/// Atomically write `text` to `path`: create the parent dir if
+/// needed, write + sync a uniquely named temp sibling in the same
+/// directory, then rename it over `path` (on Windows, where
+/// `rename` will not replace an existing file, remove the target
+/// and rename once more). A failed save removes the temp file and
+/// leaves any previous file at `path` in place (the settings
+/// `save_to_path` shape, with a per-process counter making temp
+/// names unique within a run).
+fn write_transition_presets_json_atomically(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)
+        .map_err(|err| format!("failed to create preset dir {}: {err}", parent.display()))?;
+
+    let counter = WRITE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut temp_os = path.as_os_str().to_owned();
+    temp_os.push(format!(".tmp-{}-{counter}", std::process::id()));
+    let temp_path = PathBuf::from(temp_os);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to write transition presets to {}: {err}",
+            path.display()
+        ));
+    }
+
+    match std::fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows `rename` refuses to replace an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&temp_path, path) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    Err(format!(
+                        "failed to save transition presets to {}: {first_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Save `presets` to `path` as a pretty JSON array, atomically
+/// (temp sibling + rename, see the private writer above; parent
+/// dirs are created). Sanitised copies are written — names
+/// trimmed, kinds canonicalised (unknown -> `crossfade`),
+/// durations per-kind clamped — so the file always loads back
+/// cleanly, and a preset with a non-finite duration is written
+/// with its kind's default rather than JSON `null`. `Err(String)`
+/// on serialisation/IO failure; a failed save leaves any previous
+/// file at `path` intact.
+pub fn save_presets(path: impl AsRef<Path>, presets: &[TransitionPreset]) -> Result<(), String> {
+    let path = path.as_ref();
+    let mut clean: Vec<TransitionPreset> = presets.to_vec();
+    sanitize_presets(&mut clean);
+    let mut json =
+        serde_json::to_string_pretty(&clean).map_err(|err| err.to_string())?;
+    json.push('\n');
+    write_transition_presets_json_atomically(path, &json)
+}
+
+/// Long-name alias for [`save_presets`].
+pub fn save_transition_presets(
+    path: impl AsRef<Path>,
+    presets: &[TransitionPreset],
+) -> Result<(), String> {
+    save_presets(path, presets)
+}
+
+/// Load the global transition presets from `path` (exactly what
+/// [`save_presets`] writes: a JSON array of [`TransitionPreset`] objects,
+/// missing fields defaulted). A MISSING file is `Ok(vec![])` — no
+/// presets yet is a normal first-run state — and so is an
+/// empty/whitespace-only file. Loaded presets are sanitised
+/// (per-kind clamped durations, canonical kinds, trimmed names;
+/// see [`TransitionPreset::sanitize`]) in file order. Invalid JSON
+/// (or a non-array top level) and other IO errors are
+/// `Err(String)`s naming `path`; the corrupt file is left in place
+/// for the caller to inspect or overwrite.
+pub fn load_presets(path: impl AsRef<Path>) -> Result<Vec<TransitionPreset>, String> {
+    let path = path.as_ref();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to read transition presets from {}: {err}",
+                path.display()
+            ))
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut presets: Vec<TransitionPreset> = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "invalid transition presets in {}: {err}",
+            path.display()
+        )
+    })?;
+    sanitize_presets(&mut presets);
+    Ok(presets)
+}
+
+/// Long-name alias for [`load_presets`].
+pub fn load_transition_presets(path: impl AsRef<Path>) -> Result<Vec<TransitionPreset>, String> {
+    load_presets(path)
+}
+
 /// The panel-top track label for `state` (T1371, T1248 interim
 /// honesty): `"Track: {name}"` when
 /// [`TransitionsState::track_name`] is a non-blank `Some(name)` (the
@@ -2162,8 +2515,10 @@ pub fn track_label(state: &TransitionsState) -> String {
 /// renders no label), then the cut selector (prev/next buttons plus
 /// an index slider), a kind-search box (T1074, bound to
 /// [`TransitionsState::query`]) filtering a grid of kind buttons, a
-/// duration slider (`0.1..=2.0`s), and an "Apply to all cuts" button
-/// copying the selected cut's kind+duration everywhere.
+/// duration slider + drag value bounded by the SELECTED kind's own
+/// `[min, max]` range (T1743, via [`clamp_transition_duration`]),
+/// and an "Apply to all cuts" button copying the selected cut's
+/// kind+duration everywhere.
 ///
 /// `cut_count` is the number of cuts on the edited track
 /// (`clips.len().saturating_sub(1)`); the state is synced to it first
@@ -2257,19 +2612,34 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
         state.set_selected_kind(kind);
     }
 
-    // Duration slider.
+    // Duration controls (T1743): the existing slider site, now
+    // bounded by the SELECTED kind's own `[min, max]` range
+    // instead of the global range, plus a DragValue on the same
+    // field/range for precise entry; the result is clamped via
+    // `clamp_transition_duration` so a stored out-of-range value
+    // (e.g. left over from a kind switch) is pulled in this frame.
     {
         let cut = state.selected_mut();
-        ui.add(
-            Slider::new(
-                &mut cut.duration_sec,
-                MIN_DURATION_SEC..=MAX_DURATION_SEC,
-            )
-            .text("Duration")
-            .clamping(egui::SliderClamping::Always)
-            .show_value(true)
-            .custom_formatter(|v, _| format!("{v:.2} s")),
-        );
+        let info = kind_info(cut.kind);
+        ui.horizontal(|ui| {
+            ui.add(
+                Slider::new(
+                    &mut cut.duration_sec,
+                    info.min_duration_sec..=info.max_duration_sec,
+                )
+                    .text("Duration")
+                    .clamping(egui::SliderClamping::Always)
+                    .show_value(true)
+                    .custom_formatter(|v, _| format!("{v:.2} s")),
+            );
+            ui.add(
+                egui::DragValue::new(&mut cut.duration_sec)
+                    .range(info.min_duration_sec..=info.max_duration_sec)
+                    .speed(0.01)
+                    .suffix(" s"),
+            );
+        });
+        cut.duration_sec = clamp_transition_duration(cut.kind, cut.duration_sec);
     }
     ui.label(format!("Type: {}", state.selected().kind.as_str()));
 
@@ -4441,5 +4811,200 @@ mod tests {
             transition_cuts_from_timeline(&timeline),
             vec![(0, TransitionKind::Wipe, 0.75)]
         );
+    }
+
+    // --- per-kind clamp + global presets (T1743) ---------------------------
+
+    #[test]
+    fn clamp_transition_duration_uses_each_kinds_own_range() {
+        // (kind, input, expected): ranges from TRANSITION_KIND_INFOS.
+        // Full global range: Crossfade 0.1..=2.0, default 1.0.
+        assert_eq!(clamp_transition_duration(TransitionKind::Crossfade, 99.0), 2.0);
+        assert_eq!(clamp_transition_duration(TransitionKind::Crossfade, -1.0), 0.1);
+        assert_eq!(clamp_transition_duration(TransitionKind::Crossfade, f64::NAN), 1.0);
+        assert_eq!(clamp_transition_duration(TransitionKind::Crossfade, 0.75), 0.75);
+        // Narrow caps: Flash/Glitch 0.1..=1.0 (defaults 0.3/0.5).
+        assert_eq!(clamp_transition_duration(TransitionKind::Flash, 99.0), 1.0);
+        assert_eq!(clamp_transition_duration(TransitionKind::Flash, 0.0), 0.1);
+        assert_eq!(clamp_transition_duration(TransitionKind::Flash, f64::NAN), 0.3);
+        assert_eq!(clamp_transition_duration(TransitionKind::Glitch, 99.0), 1.0);
+        assert_eq!(clamp_transition_duration(TransitionKind::Glitch, f64::INFINITY), 0.5);
+        // 1.5s caps: DipToWhite / WhipPan / Pixelate.
+        assert_eq!(clamp_transition_duration(TransitionKind::DipToWhite, 99.0), 1.5);
+        assert_eq!(clamp_transition_duration(TransitionKind::WhipPan, 99.0), 1.5);
+        assert_eq!(clamp_transition_duration(TransitionKind::Pixelate, 2.0), 1.5);
+        // Raised floors: FilmBurn / MorphCut 0.25..=2.0 (default 1.5).
+        assert_eq!(clamp_transition_duration(TransitionKind::FilmBurn, 0.0), 0.25);
+        assert_eq!(clamp_transition_duration(TransitionKind::FilmBurn, 99.0), 2.0);
+        assert_eq!(clamp_transition_duration(TransitionKind::FilmBurn, f64::NAN), 1.5);
+        assert_eq!(clamp_transition_duration(TransitionKind::MorphCut, 0.1), 0.25);
+        assert_eq!(clamp_transition_duration(TransitionKind::MorphCut, f64::NAN), 1.5);
+
+        // Wire-string form: known kinds clamp per-kind; unknown
+        // ("dissolve" is not a core type) falls back to the global
+        // range/default.
+        assert_eq!(clamp_transition_duration_for_wire_str("flash", 99.0), 1.0);
+        assert_eq!(clamp_transition_duration_for_wire_str(" filmBurn ", 0.0), 0.25);
+        assert_eq!(clamp_transition_duration_for_wire_str("dissolve", 99.0), 2.0);
+        assert_eq!(clamp_transition_duration_for_wire_str("dissolve", f64::NAN), 1.0);
+        assert_eq!(clamp_transition_duration_for_wire_str("", 0.0), 0.1);
+    }
+
+    #[test]
+    fn sanitize_preset_trims_clamps_and_falls_back() {
+        let mut preset = TransitionPreset {
+            name: "  Punch  ".to_string(),
+            kind: " flash ".to_string(),
+            duration_sec: 99.0,
+        };
+        sanitize_preset(&mut preset);
+        assert_eq!(preset.name, "Punch");
+        assert_eq!(preset.kind, "flash");
+        assert_eq!(preset.duration_sec, 1.0, "clamped to Flash max");
+
+        // Unknown kind -> crossfade fallback; blank name -> its label;
+        // non-finite duration -> that kind's default.
+        let mut fallback = TransitionPreset {
+            name: "   ".to_string(),
+            kind: "dissolve".to_string(),
+            duration_sec: f64::NAN,
+        };
+        fallback.sanitize();
+        assert_eq!(fallback.kind, "crossfade");
+        assert_eq!(fallback.name, "Crossfade");
+        assert_eq!(fallback.duration_sec, 1.0);
+        assert_eq!(fallback.parsed_kind(), Some(TransitionKind::Crossfade));
+
+        // Raised floor applies through the preset too.
+        let film = TransitionPreset::new("Slow burn", TransitionKind::FilmBurn, 0.0);
+        assert_eq!(film.kind, "filmBurn");
+        assert_eq!(film.duration_sec, 0.25);
+        assert_eq!(
+            film.to_cut_transition(),
+            CutTransition {
+                kind: TransitionKind::FilmBurn,
+                duration_sec: 0.25,
+            }
+        );
+    }
+
+    #[test]
+    fn apply_preset_to_state_sets_kind_and_per_kind_clamped_duration() {
+        let preset = TransitionPreset {
+            name: "Punch".to_string(),
+            kind: "flash".to_string(),
+            duration_sec: 99.0,
+        };
+        let mut state = TransitionsState::new();
+        apply_preset_to_state(&mut state, &preset);
+        assert_eq!(state.len(), 1, "selected cut inserted");
+        assert_eq!(state.selected().kind, TransitionKind::Flash);
+        assert_eq!(state.selected().duration_sec, 1.0, "Flash max, not global 2s");
+        // The preset itself is not mutated by applying.
+        assert_eq!(preset.duration_sec, 99.0);
+
+        // Only the selected cut changes.
+        let mut state = TransitionsState::new();
+        state.sync_cut_count(2);
+        state.set_cut(1, CutTransition::new(TransitionKind::Wipe, 0.5));
+        state.selected_cut = 0;
+        state.apply_transition_preset(&TransitionPreset::new(
+            "Burn",
+            TransitionKind::FilmBurn,
+            f64::NAN,
+        ));
+        assert_eq!(state.selected().kind, TransitionKind::FilmBurn);
+        assert_eq!(state.selected().duration_sec, 1.5, "FilmBurn default");
+        assert_eq!(
+            state.get(1),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.5)),
+            "other cuts untouched"
+        );
+    }
+
+    #[test]
+    fn selected_kind_and_duration_setters_clamp_per_kind() {
+        let mut state = TransitionsState::new();
+        state.set_cut(0, CutTransition::default()); // crossfade 1s
+        state.set_selected_duration(2.0);
+        assert_eq!(state.selected().duration_sec, 2.0);
+        // Switching kind re-clamps into the new kind's range.
+        state.set_selected_kind(TransitionKind::Flash);
+        assert_eq!(state.selected().kind, TransitionKind::Flash);
+        assert_eq!(state.selected().duration_sec, 1.0, "re-clamped to Flash max");
+        // Duration edits clamp against the selected kind, not global.
+        state.set_selected_duration(99.0);
+        assert_eq!(state.selected().duration_sec, 1.0);
+        state.set_selected_kind(TransitionKind::FilmBurn);
+        state.set_selected_duration(0.0);
+        assert_eq!(state.selected().duration_sec, 0.25, "FilmBurn floor");
+    }
+
+    /// Unique-ish preset file path in a not-yet-created temp subdir
+    /// (settings-test pattern): save must create the parent.
+    fn transition_preset_temp_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!(
+                "openreel-transitions-presets-test-{tag}-{}-{nanos}",
+                std::process::id()
+            ))
+            .join(TRANSITION_PRESETS_FILE_NAME)
+    }
+
+    #[test]
+    fn transition_presets_persistence_roundtrip_and_missing_file() {
+        // Missing file (and missing parent): Ok(empty), no error.
+        let missing = transition_preset_temp_path("missing");
+        assert_eq!(load_presets(&missing), Ok(Vec::new()));
+        assert_eq!(load_transition_presets(&missing), Ok(Vec::new()));
+
+        let path = transition_preset_temp_path("roundtrip");
+        let presets = vec![
+            TransitionPreset::new("Soft fade", TransitionKind::Crossfade, 0.75),
+            TransitionPreset::new("Punch", TransitionKind::Flash, 0.3),
+            // Unsanitised on purpose: save sanitises its copies.
+            TransitionPreset {
+                name: "  Slow burn ".to_string(),
+                kind: "filmBurn".to_string(),
+                duration_sec: 99.0,
+            },
+        ];
+        save_presets(&path, &presets).expect("presets save");
+        save_transition_presets(&path, &presets).expect("alias save");
+
+        let raw = std::fs::read_to_string(&path).expect("file written");
+        assert!(raw.contains("\"filmBurn\""), "wire kind in JSON: {raw}");
+
+        let loaded = load_presets(&path).expect("presets load");
+        assert_eq!(
+            loaded,
+            vec![
+                TransitionPreset::new("Soft fade", TransitionKind::Crossfade, 0.75),
+                TransitionPreset::new("Punch", TransitionKind::Flash, 0.3),
+                TransitionPreset::new("Slow burn", TransitionKind::FilmBurn, 2.0),
+            ]
+        );
+
+        // Empty file also loads as empty.
+        std::fs::write(&path, "  \n").expect("blank file");
+        assert_eq!(load_presets(&path), Ok(Vec::new()));
+
+        // Corrupt JSON is an Err, not a silent empty.
+        std::fs::write(&path, "{not json").expect("corrupt file");
+        assert!(load_presets(&path).is_err());
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn transition_presets_path_uses_config_file_name() {
+        assert!(transition_presets_path().ends_with(TRANSITION_PRESETS_FILE_NAME));
+        assert_eq!(presets_path(), transition_presets_path());
     }
 }

@@ -75,6 +75,13 @@
 //!   themselves via their shared handle, so no clips argument exists;
 //!   see their docs). The egui list rendering it is
 //!   `timeline_ops::render_history_panel`; mounting it is a follow-up.
+//! - Named versions (MIGRATION 3.4.15 remainder): [`HistoryVersion`]
+//!   snapshots taken by [`CommandStack::take_version`] and restored by
+//!   [`CommandStack::restore_version`] as a [`SnapshotCommand`] through
+//!   [`CommandStack::execute`], so undoing a restore returns to the
+//!   pre-restore list. The stack stores no versions — callers keep a
+//!   `Vec<HistoryVersion<_>>` app-side (see the storage/restore snippet
+//!   in `restore_version`'s docs).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -202,6 +209,35 @@ pub struct HistoryEntry {
     pub is_current: bool,
     /// 0-based position in the combined `history_entries` list.
     pub index: usize,
+}
+
+/// A named, timestamped snapshot of a whole clip list (MIGRATION 3.4.15
+/// remainder), taken with [`CommandStack::take_version`] and restored
+/// with [`CommandStack::restore_version`].
+///
+/// The version owns a clone of the clips at take time, so later edits
+/// to the live list never leak into it (and restoring never aliases
+/// it). `created_unix_secs` is stored verbatim from the caller's
+/// `now_unix` argument — no validation or conversion happens here, so
+/// callers own clock semantics (and tests can pin exact values).
+///
+/// Versions are deliberately NOT stored on [`CommandStack`]: the stack
+/// neither retains nor lists them. The caller keeps them app-side,
+/// typically a `Vec<HistoryVersion<…>>` in editor state alongside the
+/// stack, and lists/renders that vec directly (see the app-side
+/// snippet in [`CommandStack::restore_version`]'s docs). Generic over
+/// the clip type `C` like [`SnapshotCommand`], with no trait bound on
+/// the struct itself beyond what cloning/comparing needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryVersion<C> {
+    /// Caller-supplied name. [`CommandStack::take_version`] stores it
+    /// trimmed of surrounding whitespace and rejects empty-after-trim
+    /// names; direct/manual construction stores it verbatim.
+    pub name: String,
+    /// Creation time in Unix seconds, stored verbatim (see type docs).
+    pub created_unix_secs: i64,
+    /// Whole clip list cloned at take time.
+    pub clips: Vec<C>,
 }
 
 /// Undo/redo history. `undo` holds applied commands (most recent last);
@@ -475,6 +511,118 @@ impl CommandStack {
                 }
             }
         }
+        true
+    }
+
+    /// Take a named version of `clips` at `now_unix` (Unix seconds):
+    /// clone the whole list into a [`HistoryVersion`] carrying `name`
+    /// and the timestamp verbatim, and return it for the caller to
+    /// store app-side (the stack keeps no versions — see
+    /// [`HistoryVersion`]).
+    ///
+    /// Pure: neither stack nor `clips` is mutated, and no history entry
+    /// is recorded, so taking a version never disturbs undo/redo (a
+    /// pending redo branch survives a take). The clips are cloned
+    /// (`to_vec`), so later mutation of the source slice cannot leak
+    /// into the version. An empty clip list is a valid version. This
+    /// is a method on the stack for namespacing (the stack itself
+    /// currently needs nothing from `self`); storage is the caller's:
+    ///
+    /// ```text
+    /// // App-side follow-up sketch (e.g. `versions: Vec<HistoryVersion<_>>`
+    /// // next to this stack in editor state):
+    /// let version = stack.take_version("Rough cut", &clips, now_unix)?;
+    /// versions.push(version);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `name` trimmed of surrounding whitespace must be non-empty; the
+    /// stored name is the trimmed form. An empty or whitespace-only
+    /// name returns `Err("version name must not be empty")` (the
+    /// `Result<_, String>` convention of [`Undoable::redo_checked`])
+    /// rather than silently inventing a fallback name — callers that
+    /// want an automatic name can supply one themselves (e.g.
+    /// `format!("Version {}", n)`). A failed take mutates nothing.
+    pub fn take_version<C: Clone>(
+        &self,
+        name: &str,
+        clips: &[C],
+        now_unix: i64,
+    ) -> Result<HistoryVersion<C>, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("version name must not be empty".to_string());
+        }
+        Ok(HistoryVersion {
+            name: name.to_owned(),
+            created_unix_secs: now_unix,
+            clips: clips.to_vec(),
+        })
+    }
+
+    /// Restore `version` into the shared clip list `clips`, recording
+    /// the restore on the undo stack so it can itself be undone.
+    ///
+    /// The restore is executed as a [`SnapshotCommand`] through
+    /// [`execute`](Self::execute), with `before` = a clone of the
+    /// current shared contents and `after` = `version.clips`:
+    /// executing applies `after` immediately (wholesale replacement
+    /// via [`replace_all`], including length changes), pushes one undo
+    /// entry labelled `Restore version {name}`, clears the redo stack,
+    /// and applies the history cap — exactly like any other executed
+    /// command. [`undo`](Self::undo) therefore returns to the exact
+    /// pre-restore list and [`redo`](Self::redo) re-applies the
+    /// version. `version` itself is never mutated. Restoring a version
+    /// equal to the current list still records the (no-op) entry,
+    /// matching [`SnapshotCommand`] semantics for an unchanged
+    /// snapshot.
+    ///
+    /// Always returns `true`: wholesale replacement cannot fail, so
+    /// there is no failure case to report (the `bool` mirrors
+    /// `undo`/`redo` and leaves room for future fallibility without a
+    /// signature change).
+    ///
+    /// # Why `clips` is a [`SharedClips`] (not `&mut Vec<C>`)
+    ///
+    /// Commands on this stack take no state argument (see the module
+    /// docs): a stored [`SnapshotCommand`] mutates the shared handle
+    /// it owns, and later `undo`/`redo` calls receive no clip list —
+    /// they can only reach that shared handle. A `&mut Vec<C>`
+    /// parameter could apply the restore once, but the recorded
+    /// command would act on a detached mirror and undo would never
+    /// reach the caller's vector. So, like every other command
+    /// constructor in this module, restore targets a `SharedClips<C>`.
+    /// Callers whose live list is a plain `Vec` follow the existing
+    /// mirror pattern: restore into the undo mirror, then copy the
+    /// mirror back — the same copy the app already makes after
+    /// undo/redo. Versions are stored and listed app-side (the stack
+    /// holds none), e.g.:
+    ///
+    /// ```text
+    /// // App-side follow-up (storage lives in app state, not this wave):
+    /// //   versions: Vec<HistoryVersion<TimelineClip>>
+    /// // Take + store:
+    /// //   versions.push(stack.take_version("Rough cut", &mirror.borrow(), now_unix)?);
+    /// // List (the stack holds no versions for a `list_versions` to read):
+    /// //   versions.iter().map(|v| (v.name.as_str(), v.created_unix_secs))
+    /// // Restore into the mirror, then mirror -> live list:
+    /// //   stack.restore_version(&versions[i], &mirror);
+    /// //   timeline_clips = mirror.borrow().clone();
+    /// ```
+    pub fn restore_version<C: Clone>(
+        &mut self,
+        version: &HistoryVersion<C>,
+        clips: &SharedClips<C>,
+    ) -> bool {
+        let before = clips.borrow().clone();
+        let cmd = SnapshotCommand::with_replace(
+            clips.clone(),
+            format!("Restore version {}", version.name),
+            &before,
+            &version.clips,
+        );
+        self.execute(Box::new(cmd));
         true
     }
 
@@ -2371,5 +2519,178 @@ mod tests {
         assert!(stack.jump_to(3));
         assert_eq!(start_of(&clips, "c1"), 30.0);
         assert!(!stack.can_redo());
+    }
+
+    // --- Named versions: HistoryVersion / take_version / restore_version --
+
+    #[test]
+    fn take_version_trims_name_stores_timestamp_verbatim_and_clones() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        let live_at_take = clips.borrow().clone();
+
+        let version = stack
+            .take_version("  Rough cut  ", &live_at_take, 1_700_000_123)
+            .unwrap();
+        assert_eq!(
+            version.name, "Rough cut",
+            "surrounding whitespace is trimmed"
+        );
+        assert_eq!(
+            version.created_unix_secs, 1_700_000_123,
+            "timestamp stored verbatim"
+        );
+        assert_eq!(
+            version.clips,
+            vec![Clip::new("c1", 0.0), Clip::new("c2", 100.0)],
+            "whole list cloned at take time"
+        );
+        // Pure: taking recorded nothing.
+        assert_eq!(stack.undo_len(), 0);
+        assert!(!stack.can_undo() && !stack.can_redo());
+
+        // Verbatim also means no validation: negative timestamps pass through.
+        let epoch = stack.take_version("epoch", &live_at_take, -42).unwrap();
+        assert_eq!(epoch.created_unix_secs, -42);
+
+        // Later mutation of the source cannot leak into the taken version.
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!(
+            version.clips[0].start, 0.0,
+            "version is a clone, not a view of the live list"
+        );
+
+        // Taking is pure even with a pending redo branch: it neither
+        // records nor clears anything.
+        assert!(stack.undo());
+        assert_eq!(stack.redo_len(), 1);
+        let live_undone = clips.borrow().clone();
+        let while_undone = stack.take_version("while undone", &live_undone, 5).unwrap();
+        assert_eq!(while_undone.created_unix_secs, 5);
+        assert_eq!(stack.redo_len(), 1, "a take must not clear the redo branch");
+        assert!(stack.redo());
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+    }
+
+    #[test]
+    fn take_version_empty_name_is_err_and_empty_list_is_ok() {
+        let stack = CommandStack::new();
+        assert_eq!(
+            stack.take_version::<Clip>("", &[], 100),
+            Err("version name must not be empty".to_string())
+        );
+        assert_eq!(
+            stack.take_version::<Clip>("  \t\n ", &[], 100),
+            Err("version name must not be empty".to_string())
+        );
+        assert_eq!(stack.undo_len(), 0, "failed takes record nothing");
+
+        // An empty clip list under a valid name is a valid version.
+        let empty = stack.take_version::<Clip>("blank", &[], 100).unwrap();
+        assert_eq!(empty.name, "blank");
+        assert_eq!(empty.created_unix_secs, 100);
+        assert!(empty.clips.is_empty());
+    }
+
+    #[test]
+    fn restore_version_roundtrip_undo_returns_pre_restore_and_clears_redo() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+
+        let live_at_take = clips.borrow().clone();
+        let version = stack
+            .take_version("Rough cut", &live_at_take, 1_700_000_000)
+            .unwrap();
+        assert_eq!(version.created_unix_secs, 1_700_000_000);
+
+        // Diverge from the version, then open a redo branch.
+        stack.execute(move_c1(&clips, 10.0, 20.0));
+        stack.execute(move_c1(&clips, 20.0, 30.0));
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 20.0);
+        assert_eq!(stack.redo_len(), 1);
+        let pre_restore = clips.borrow().clone();
+        let undo_len_before = stack.undo_len();
+
+        assert!(stack.restore_version(&version, &clips));
+        assert_eq!(
+            *clips.borrow(),
+            version.clips,
+            "restore applies the version whole"
+        );
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+        assert_eq!(
+            stack.undo_len(),
+            undo_len_before + 1,
+            "restore is one history entry"
+        );
+        assert_eq!(stack.peek_undo_label(), Some("Restore version Rough cut"));
+        assert!(
+            !stack.can_redo(),
+            "restore goes through execute: redo branch cleared"
+        );
+        assert_eq!(stack.redo_len(), 0);
+
+        // Undoing the restore returns to the exact pre-restore list...
+        assert!(stack.undo());
+        assert_eq!(*clips.borrow(), pre_restore);
+        assert_eq!(stack.peek_redo_label(), Some("Restore version Rough cut"));
+
+        // ...and redoing it re-applies the version; the stored version
+        // itself is never mutated by restore/undo/redo.
+        assert!(stack.redo());
+        assert_eq!(*clips.borrow(), version.clips);
+        assert_eq!(version.clips, live_at_take);
+    }
+
+    #[test]
+    fn restore_version_replaces_length_wholesale_and_undo_restores() {
+        let target: SharedClips<i32> = Rc::new(RefCell::new(vec![1, 2, 3]));
+        let mut stack = CommandStack::new();
+        let version = stack.take_version("short", &[1], 99).unwrap();
+        assert_eq!(version.created_unix_secs, 99);
+
+        assert!(stack.restore_version(&version, &target));
+        assert_eq!(*target.borrow(), [1], "length shrinks wholesale");
+        assert_eq!(stack.peek_undo_label(), Some("Restore version short"));
+
+        assert!(stack.undo());
+        assert_eq!(
+            *target.borrow(),
+            [1, 2, 3],
+            "undo of restore brings the dropped clips back"
+        );
+        assert!(stack.redo());
+        assert_eq!(*target.borrow(), [1]);
+    }
+
+    #[test]
+    fn restore_version_layers_over_recording_and_move_history() {
+        let clips = demo_clips();
+        let log = new_log();
+        let mut stack = CommandStack::new();
+
+        stack.execute(recording("before-version", &log));
+        let live_at_take = clips.borrow().clone();
+        let version = stack.take_version("V1", &live_at_take, 7).unwrap();
+
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        assert!(stack.restore_version(&version, &clips));
+        assert_eq!(start_of(&clips, "c1"), 0.0, "restored to the version");
+
+        // Undo walks back layer by layer: restore, then the move, then
+        // the recording command below the version.
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 10.0, "undo of restore = pre-restore");
+        assert!(stack.undo());
+        assert_eq!(start_of(&clips, "c1"), 0.0, "undo of the move");
+        assert!(stack.undo());
+        assert_eq!(
+            entries(&log),
+            ["redo:before-version", "undo:before-version"]
+        );
+        assert!(!stack.can_undo());
     }
 }

@@ -1042,7 +1042,7 @@ pub struct FramePump {
     frames_dropped_stale: Arc<AtomicU64>,
     bytes_emitted: Arc<AtomicU64>,
     /// Shared last-emitted-frame stamp (see
-    /// [`PumpCounters::last_frame_at`]): the reader thread sets it
+    /// `PumpCounters::last_frame_at`): the reader thread sets it
     /// on every successful send, this pump reads it for
     /// [`is_stalled`](FramePump::is_stalled) /
     /// [`stall_duration`](FramePump::stall_duration). Kept
@@ -1197,7 +1197,16 @@ impl FramePump {
     /// emitted yet (updated by the reader thread on every
     /// successful send — see `PumpCounters::record_emitted`).
     fn last_frame_snapshot(&self) -> Option<Instant> {
-        self.last_frame_stamp.lock().ok().and_then(|slot| *slot)
+        // Reuse the counters' getter (the temporary owns clones
+        // of the same `Arc`s the reader thread stamps), exactly
+        // as `stats()` reuses its snapshot.
+        PumpCounters {
+            frames_emitted: Arc::clone(&self.frames_emitted),
+            frames_dropped_stale: Arc::clone(&self.frames_dropped_stale),
+            bytes_emitted: Arc::clone(&self.bytes_emitted),
+            last_frame_stamp: Arc::clone(&self.last_frame_stamp),
+        }
+        .last_frame_at()
     }
 
     /// When the reader last successfully emitted a frame, or
@@ -1210,8 +1219,8 @@ impl FramePump {
 
     /// How long it has been since the last emitted frame, as of
     /// `now`: `Some(now - last_frame_at)` whenever a frame has
-    /// been emitted (hit or healthy — the value is the silence
-    /// duration, compare it against a threshold such as
+    /// been emitted — the value is the silence duration whether
+    /// or not it is a stall, so compare it against a threshold such as
     /// [`PUMP_STALL_THRESHOLD`] yourself, or use
     /// [`is_stalled`](FramePump::is_stalled)), and `None` before
     /// the first emit or when `now` precedes the last emit
@@ -1255,12 +1264,12 @@ impl FramePump {
     /// start time. See [`PumpStats`] for the exact counting rules.
     pub fn stats(&self) -> PumpStats {
         // Reuse the counters' snapshot (the temporary owns clones of
-        // the same three `Arc`s the reader thread increments).
+        // the same `Arc`s the reader thread increments).
         PumpCounters {
             frames_emitted: Arc::clone(&self.frames_emitted),
             frames_dropped_stale: Arc::clone(&self.frames_dropped_stale),
             bytes_emitted: Arc::clone(&self.bytes_emitted),
-            last_frame_at: Arc::clone(&self.last_frame_at),
+            last_frame_stamp: Arc::clone(&self.last_frame_stamp),
         }
         .snapshot(self.started_at_unix_ms)
     }
@@ -1450,7 +1459,7 @@ mod tests {
             frames_emitted: Arc::new(AtomicU64::new(0)),
             frames_dropped_stale: Arc::new(AtomicU64::new(0)),
             bytes_emitted: Arc::new(AtomicU64::new(0)),
-            last_frame_at: Arc::new(Mutex::new(None)),
+            last_frame_stamp: Arc::new(Mutex::new(None)),
             started_at_unix_ms: 0,
         }
     }
@@ -2425,7 +2434,7 @@ mod tests {
         // Fake a live supervisor (the `is_alive` proxy for "child
         // not exited"): a thread parked on recv, released by
         // dropping `done_tx` before `stop()` joins it below.
-        let (done_tx, done_rx) = channel();
+        let (done_tx, done_rx) = channel::<()>();
         pump.handle = Some(std::thread::spawn(move || {
             let _ = done_rx.recv();
         }));

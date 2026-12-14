@@ -72,6 +72,13 @@
 //! [`KeyframesPanelState::chosen_curve`] but collapses to `"linear"`
 //! when written through [`KeyframesPanelState::to_models`].
 //!
+//! Easing-curve preview (T1709, migration 3.4.11 partial):
+//! [`easing_curve_points`] samples a curve's graph in `0..=1` and
+//! [`paint_easing_curve`] paints it; see those fns for the
+//! per-variant cubic-bezier control-point mapping. Preview only —
+//! evaluation ([`ease`] / [`lane_value_at`]) and the model
+//! conversion above are unchanged.
+//!
 //! State only: the panel mutates a [`KeyframesPanelState`] in place — it
 //! does not touch the project or the selected clip's `keyframes`. Seed it
 //! with [`KeyframesPanelState::from_clip`] (re-seed with
@@ -483,6 +490,204 @@ pub fn interpolate_value(curve: EasingCurve, from: f32, to: f32, t: f32) -> f32 
             f64::from(from) + (f64::from(to) - f64::from(from)) * f64::from(eased);
         sanitize_f32_value(value as f32)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Easing curve editor preview (T1709; migration 3.4.11 partial)
+// ---------------------------------------------------------------------------
+//
+// [`EasingCurve`] is a unit-variant enum — it stores no bezier handles
+// (model `bezier_handles` live on `model::Keyframe` and are untouched
+// here) — so the cubic-bezier control points below are derived per
+// variant, with shared endpoints `(0, 0)` / `(1, 1)`:
+//
+// - `Linear` — `((1/3, 1/3), (2/3, 2/3))`: the diagonal `y = x`.
+// - `SmoothStep` (`3t² − 2t³`) — `((1/3, 0), (2/3, 1))`.
+// - `EaseInQuad` (`t²`) — `((1/3, 0), (2/3, 1/3))`.
+// - `EaseOutQuad` (`1 − (1−t)²`) — `((1/3, 2/3), (2/3, 1))`.
+// - `EaseInOutCubic` — **no single cubic bezier**: [`ease`] defines it
+//   piecewise (`4t³` below `0.5`, mirrored above), so its points are
+//   sampled straight from [`ease`].
+// - `Hold` — **no cubic bezier**: it is the discontinuous step
+//   (`0` for `t < 1`, `1` at `t = 1`); its points are likewise sampled
+//   straight from [`ease`], so the painted polyline runs flat along
+//   `y = 0` and jumps at the final point.
+//
+// For the four bezier variants the control-point x coordinates are
+// thirds, so `Bx(u) = u` and `By(u)` is algebraically the [`ease`]
+// polynomial — the sampled points therefore agree with the values
+// [`lane_value_at`] evaluates (T1204) instead of drifting like a
+// CSS-style approximation would. This section is preview only.
+
+/// Samples per curve painted by [`paint_easing_curve`].
+pub const EASING_CURVE_PAINT_SAMPLES: usize = 64;
+
+/// Stroke color of the curve drawn by [`paint_easing_curve`]: the
+/// timeline clip blue (`80, 140, 220`, as in `timeline.rs`). This file
+/// painted no shapes before T1709, so the neighboring timeline /
+/// speed-curve palette is followed.
+pub const EASING_CURVE_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 140, 220);
+
+/// Color of the faint `0.25` / `0.5` / `0.75` grid lines drawn by
+/// [`paint_easing_curve`]: the timeline track gray (`52, 52, 60`).
+pub const EASING_CURVE_GRID_COLOR: egui::Color32 = egui::Color32::from_rgb(52, 52, 60);
+
+/// Cubic-bezier control points `(P1, P2)` for `curve` between the
+/// shared endpoints `(0, 0)` / `(1, 1)` — see the section docs for the
+/// per-variant mapping. `None` for [`EasingCurve::EaseInOutCubic`]
+/// (piecewise) and [`EasingCurve::Hold`] (discontinuous step), which
+/// have no single-cubic-bezier graph and are sampled from [`ease`]
+/// instead by [`easing_curve_points`]. Pure.
+fn easing_curve_control_points(curve: EasingCurve) -> Option<((f32, f32), (f32, f32))> {
+    match curve {
+        EasingCurve::Linear => Some(((1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0))),
+        EasingCurve::SmoothStep => Some(((1.0 / 3.0, 0.0), (2.0 / 3.0, 1.0))),
+        EasingCurve::EaseInQuad => Some(((1.0 / 3.0, 0.0), (2.0 / 3.0, 1.0 / 3.0))),
+        EasingCurve::EaseOutQuad => Some(((1.0 / 3.0, 2.0 / 3.0), (2.0 / 3.0, 1.0))),
+        EasingCurve::EaseInOutCubic | EasingCurve::Hold => None,
+    }
+}
+
+/// One axis of the cubic bezier with endpoints `p0` / `p3` at parameter
+/// `u` (`3(1−u)²u·p1 + 3(1−u)u²·p2` between `(1−u)³·p0` and `u³·p3`).
+/// `u` is sanitized like [`ease`]'s `t` (non-finite → `0`, otherwise
+/// clamped to `0..=1`) and the result is sanitized to a finite `f32`.
+/// Pure.
+fn cubic_bezier_axis(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let u = sanitize_ease_t(u);
+    let v = 1.0 - u;
+    sanitize_f32_value(
+        v * v * v * p0 + 3.0 * v * v * u * p1 + 3.0 * v * u * u * p2 + u * u * u * p3,
+    )
+}
+
+/// Sampled graph of `curve` in the unit square: `samples` points
+/// `(x, y)` at parameters `t = i / (samples − 1)` for `i` in
+/// `0..samples` (the `SPEED_CURVE_SAMPLES` convention in `speed.rs`:
+/// `samples` is a point count, endpoints included) —
+/// migration 3.4.11 partial easing-curve editor (T1709).
+///
+/// Sampling follows the bezier mapping documented on the section
+/// above: the four variants with [`easing_curve_control_points`]
+/// evaluate the cubic bezier with endpoints `(0, 0)` / `(1, 1)` at
+/// `t`; [`EasingCurve::EaseInOutCubic`] and [`EasingCurve::Hold`]
+/// sample `(t, ease(curve, t))` as straight polyline points, which
+/// is the graph [`lane_value_at`] evaluates either way. Endpoints
+/// are exact for every variant — the first point is `(0, 0)` and,
+/// when `samples >= 2`, the last is `(1, 1)` (including `Hold`,
+/// flat at `y = 0` until that final point).
+///
+/// Edge cases: `samples == 0` yields an empty vec; `samples == 1`
+/// yields just `[(0, 0)]`. Every coordinate is sanitized to a finite
+/// value in `0..=1`. Pure.
+pub fn easing_curve_points(curve: &EasingCurve, samples: usize) -> Vec<(f32, f32)> {
+    if samples == 0 {
+        return Vec::new();
+    }
+    let curve = *curve;
+    let control_points = easing_curve_control_points(curve);
+    let last_index = samples - 1;
+    let mut points = Vec::with_capacity(samples);
+    for index in 0..samples {
+        if index == 0 {
+            points.push((0.0, 0.0));
+            continue;
+        }
+        // `index > 0` implies `samples >= 2`, so `last_index >= 1`.
+        if index == last_index {
+            points.push((1.0, 1.0));
+            continue;
+        }
+        let t = index as f32 / last_index as f32;
+        let point = match control_points {
+            Some((c1, c2)) => (
+                cubic_bezier_axis(0.0, c1.0, c2.0, 1.0, t),
+                cubic_bezier_axis(0.0, c1.1, c2.1, 1.0, t),
+            ),
+            None => (t, ease(curve, t)),
+        };
+        points.push((
+            sanitize_f32_value(point.0).clamp(0.0, 1.0),
+            sanitize_f32_value(point.1).clamp(0.0, 1.0),
+        ));
+    }
+    points
+}
+
+/// Paint the easing curve `curve` into the next `size` points of `ui`
+/// (T1709; migration 3.4.11 partial): faint grid lines at
+/// `0.25` / `0.5` / `0.75` on both axes, then the
+/// [`easing_curve_points`] polyline through
+/// [`EASING_CURVE_PAINT_SAMPLES`] points scaled into the allocated
+/// rect with `y` flipped (so `(0, 0)` sits at the rect's bottom-left
+/// and `(1, 1)` at its top-right).
+///
+/// Layout follows the speed-curve painter in `speed.rs`: the exact
+/// `size` is allocated up front with
+/// `ui.allocate_exact_size(size, egui::Sense::hover())` — degenerate
+/// sizes (a non-finite or non-positive component sanitized to `0`)
+/// still allocate (at zero size) and then paint nothing, so the
+/// surrounding layout does not collapse or panic. Painting is
+/// clipped to the allocated rect. Colors are
+/// [`EASING_CURVE_COLOR`] (curve, `2.0` stroke) and
+/// [`EASING_CURVE_GRID_COLOR`] (grid, `1.0` stroke) — this file
+/// painted no shapes before T1709, so the neighboring timeline
+/// palette is followed.
+///
+/// Call-site with the chosen panel curve:
+///
+/// ```ignore
+/// keyframes::paint_easing_curve(
+///     ui,
+///     &state.chosen_curve,
+///     egui::vec2(ui.available_width(), 64.0),
+/// );
+/// ```
+pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Vec2) {
+    let width = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let height = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    let (rect, _response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    // Faint grid at quarters on both axes, painted under the curve.
+    for fraction in [0.25, 0.5, 0.75] {
+        let x = rect.left() + fraction * rect.width();
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(1.0, EASING_CURVE_GRID_COLOR),
+        );
+        let y = rect.bottom() - fraction * rect.height();
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, EASING_CURVE_GRID_COLOR),
+        );
+    }
+
+    let points: Vec<egui::Pos2> = easing_curve_points(curve, EASING_CURVE_PAINT_SAMPLES)
+        .iter()
+        .map(|&(point_x, point_y)| {
+            egui::pos2(
+                rect.left() + sanitize_f32_value(point_x) * rect.width(),
+                rect.bottom() - sanitize_f32_value(point_y) * rect.height(),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::Path(egui::PathShape::line(
+        points,
+        egui::Stroke::new(2.0, EASING_CURVE_COLOR),
+    )));
 }
 
 // ---------------------------------------------------------------------------
@@ -4831,5 +5036,176 @@ mod tests {
         // historical empty placeholder.
         assert_eq!(identified.to_model().id, "k1");
         assert_eq!(view(1.0, "opacity", 0.5).to_model().id, "");
+    }
+
+    // -- easing curve editor preview (T1709; migration 3.4.11 partial) ------
+
+    #[test]
+    fn easing_curve_control_points_mapping_matches_section_docs() {
+        // Exact single-cubic-bezier variants (endpoints (0,0)/(1,1) are
+        // shared; x controls are thirds so Bx(u) = u).
+        assert_eq!(
+            easing_curve_control_points(EasingCurve::Linear),
+            Some(((1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0)))
+        );
+        assert_eq!(
+            easing_curve_control_points(EasingCurve::SmoothStep),
+            Some(((1.0 / 3.0, 0.0), (2.0 / 3.0, 1.0)))
+        );
+        assert_eq!(
+            easing_curve_control_points(EasingCurve::EaseInQuad),
+            Some(((1.0 / 3.0, 0.0), (2.0 / 3.0, 1.0 / 3.0)))
+        );
+        assert_eq!(
+            easing_curve_control_points(EasingCurve::EaseOutQuad),
+            Some(((1.0 / 3.0, 2.0 / 3.0), (2.0 / 3.0, 1.0)))
+        );
+        // Piecewise / discontinuous: sampled from `ease` instead.
+        assert_eq!(easing_curve_control_points(EasingCurve::EaseInOutCubic), None);
+        assert_eq!(easing_curve_control_points(EasingCurve::Hold), None);
+    }
+
+    #[test]
+    fn easing_curve_points_endpoints_and_bounds_all_variants() {
+        for curve in EasingCurve::ALL {
+            for samples in [2usize, 3, 5, 17, 64] {
+                let points = easing_curve_points(&curve, samples);
+                assert_eq!(points.len(), samples, "{curve:?} samples={samples}");
+                assert_eq!(points[0], (0.0, 0.0), "{curve:?} first point");
+                assert_eq!(
+                    points[points.len() - 1],
+                    (1.0, 1.0),
+                    "{curve:?} last point"
+                );
+                for &(x, y) in &points {
+                    assert!(x.is_finite() && y.is_finite(), "{curve:?} finite point");
+                    assert!(
+                        (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
+                        "{curve:?} point ({x}, {y}) inside the unit square"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn easing_curve_points_linear_is_the_diagonal() {
+        let points = easing_curve_points(&EasingCurve::Linear, 5);
+        let expected = [(0.0, 0.0), (0.25, 0.25), (0.5, 0.5), (0.75, 0.75), (1.0, 1.0)];
+        assert_eq!(points.len(), expected.len());
+        for (&(x, y), &(expected_x, expected_y)) in points.iter().zip(expected.iter()) {
+            assert!(
+                (x - expected_x).abs() < 1e-5 && (y - expected_y).abs() < 1e-5,
+                "linear point ({x}, {y}) != ({expected_x}, {expected_y})"
+            );
+            assert!((x - y).abs() < 1e-5, "linear point ({x}, {y}) off-diagonal");
+        }
+    }
+
+    #[test]
+    fn easing_curve_points_match_ease_for_all_curves() {
+        // The preview must trace the graph `lane_value_at` evaluates:
+        // every sampled y equals `ease(curve, x)` (bezier variants are
+        // algebraically the same polynomial, the rest sample `ease`).
+        for curve in EasingCurve::ALL {
+            let points = easing_curve_points(&curve, 17);
+            assert_eq!(points.len(), 17, "{curve:?}");
+            for &(x, y) in &points {
+                let expected = ease(curve, x);
+                assert!(
+                    (y - expected).abs() < 1e-5,
+                    "{curve:?} at x={x}: y={y}, ease={expected}"
+                );
+            }
+        }
+        // Known midpoints (samples = 5 puts index 2 at x = 0.5).
+        let midpoint_y = |curve: EasingCurve| easing_curve_points(&curve, 5)[2].1;
+        assert!((midpoint_y(EasingCurve::SmoothStep) - 0.5).abs() < 1e-5);
+        assert!((midpoint_y(EasingCurve::EaseInQuad) - 0.25).abs() < 1e-5);
+        assert!((midpoint_y(EasingCurve::EaseOutQuad) - 0.75).abs() < 1e-5);
+        assert!((midpoint_y(EasingCurve::EaseInOutCubic) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn easing_curve_points_ease_in_out_cubic_x_is_monotonic() {
+        // Piecewise-cubic variant: x follows the bezier-style parameter
+        // t = i / (samples - 1) exactly, so x strictly increases and
+        // y never decreases; the centre passes through (0.5, 0.5).
+        let points = easing_curve_points(&EasingCurve::EaseInOutCubic, 33);
+        assert_eq!(points.len(), 33);
+        for pair in points.windows(2) {
+            assert!(
+                pair[1].0 > pair[0].0,
+                "x must strictly increase: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                pair[1].1 >= pair[0].1,
+                "y must not decrease: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let centre = points[16];
+        assert!((centre.0 - 0.5).abs() < 1e-6, "centre x {}", centre.0);
+        assert!((centre.1 - 0.5).abs() < 1e-6, "centre y {}", centre.1);
+    }
+
+    #[test]
+    fn easing_curve_points_hold_is_flat_until_the_final_point() {
+        let points = easing_curve_points(&EasingCurve::Hold, 5);
+        assert_eq!(
+            points,
+            vec![(0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (0.75, 0.0), (1.0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn easing_curve_points_samples_edge_cases() {
+        for curve in EasingCurve::ALL {
+            assert!(
+                easing_curve_points(&curve, 0).is_empty(),
+                "{curve:?} samples=0 is empty"
+            );
+            assert_eq!(
+                easing_curve_points(&curve, 1),
+                vec![(0.0, 0.0)],
+                "{curve:?} samples=1 is just the start point"
+            );
+            assert_eq!(
+                easing_curve_points(&curve, 2),
+                vec![(0.0, 0.0), (1.0, 1.0)],
+                "{curve:?} samples=2 is just the endpoints"
+            );
+        }
+    }
+
+    #[test]
+    fn paint_easing_curve_smoke_headless_all_curves_and_sizes() {
+        // Headless egui harness (same pattern as the markers/waveform
+        // smoke tests): painting every curve at a normal size and at
+        // degenerate sizes (zero / negative / non-finite components,
+        // which allocate zero and paint nothing) must not panic.
+        let ctx = egui::Context::default();
+        for curve in EasingCurve::ALL {
+            for size in [
+                egui::vec2(120.0, 64.0),
+                egui::vec2(0.0, 0.0),
+                egui::vec2(0.0, 64.0),
+                egui::vec2(120.0, 0.0),
+                egui::vec2(-8.0, 64.0),
+                egui::vec2(120.0, -8.0),
+                egui::vec2(f32::NAN, 64.0),
+                egui::vec2(120.0, f32::INFINITY),
+                egui::vec2(f32::NEG_INFINITY, f32::NAN),
+            ] {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_easing_curve(ui, &curve, size);
+                    });
+                });
+            }
+        }
     }
 }

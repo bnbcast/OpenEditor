@@ -33,8 +33,11 @@
 //! [`autosave_path_for_project`]) via `project_io`'s atomic save, so
 //! writers and recovery can never disagree on where an autosave lives.
 //!
-//! On top of that core, [`spawn_autosave_worker`] is an opt-in seam for
-//! apps that would rather not poll `due` themselves: it spawns a named
+//! On top of that core, [`spawn_autosave_worker`] (legacy millisecond
+//! pacing) and [`spawn_autosave_worker_with_interval`] (settings-driven
+//! [`Duration`], clamped to 60..=1800s by
+//! [`clamp_autosave_interval_sec`]) are opt-in seams for
+//! apps that would rather not poll `due` themselves: they spawn a named
 //! background thread owning a private [`AutosaveState`], driven only
 //! through [`AutosaveWorkerHandle`] (`mark_dirty` on edits,
 //! `mark_saved`/`clear_pending` after a manual save or when abandoning
@@ -54,6 +57,27 @@ use crate::project_io;
 
 /// Default autosave interval in seconds (5 minutes).
 pub const DEFAULT_INTERVAL_SEC: u64 = 300;
+
+/// Minimum user-configurable autosave interval in seconds (1 minute).
+///
+/// Web parity: the web settings store clamps its interval (in minutes)
+/// with `Math.max(1, Math.min(30, minutes))`
+/// (`apps/web/src/stores/settings-store.ts`, `setAutoSaveInterval`), so
+/// the native settings range is 60..=1800 seconds.
+pub const AUTOSAVE_INTERVAL_MIN_SEC: i64 = 60;
+
+/// Maximum user-configurable autosave interval in seconds (30 minutes).
+/// See [`AUTOSAVE_INTERVAL_MIN_SEC`] for the web-parity source.
+pub const AUTOSAVE_INTERVAL_MAX_SEC: i64 = 1800;
+
+/// Clamp a user-supplied autosave interval in seconds to
+/// [`AUTOSAVE_INTERVAL_MIN_SEC`]..=[`AUTOSAVE_INTERVAL_MAX_SEC`]
+/// (60..=1800, i.e. the web store's 1..=30 minutes): values below the
+/// minimum (including `0` and negatives) become the minimum, values
+/// above the maximum become the maximum, in-range values pass through.
+pub fn clamp_autosave_interval_sec(secs: i64) -> i64 {
+    secs.clamp(AUTOSAVE_INTERVAL_MIN_SEC, AUTOSAVE_INTERVAL_MAX_SEC)
+}
 
 const MS_PER_SEC: u64 = 1000;
 
@@ -345,6 +369,43 @@ fn worker_interval_sec(interval_ms: u64) -> u64 {
     (interval_ms.saturating_add(MS_PER_SEC - 1) / MS_PER_SEC).max(1)
 }
 
+/// Sanitize a settings-driven interval [`Duration`] for
+/// [`spawn_autosave_worker_with_interval`]: whole seconds via
+/// [`clamp_autosave_interval_sec`] (60..=1800). Zero/tiny durations
+/// (even sub-second) become the 60s minimum and huge ones the 1800s
+/// maximum, so a bad settings value can neither hot-spin the worker
+/// nor stall autosaves indefinitely. Sub-second remainders are
+/// truncated, matching the worker's whole-second due granularity (see
+/// [`worker_interval_sec`]); the legacy millisecond spawn path does
+/// not go through here and keeps its exact historical pacing.
+fn sanitize_autosave_interval(interval: Duration) -> Duration {
+    let secs = i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
+    Duration::from_secs(
+        u64::try_from(clamp_autosave_interval_sec(secs))
+            .unwrap_or(AUTOSAVE_INTERVAL_MIN_SEC as u64),
+    )
+}
+
+/// Pure loop-sleep slice before the worker's next poll for a pacing
+/// `interval`: at most one `WORKER_POLL_MS` chunk (so `shutdown` and
+/// dirty/enabled detection stay within roughly one chunk however long
+/// the pacing interval is), reduced to the interval itself when it is
+/// sub-chunk, and exactly one chunk for a zero interval (never a
+/// zero-length busy loop). The worker does not sleep for the whole
+/// pacing interval — it polls in these slices and gates writes by
+/// elapsed time — which is what keeps a clamped 60s+ interval's
+/// shutdown responsive instead of waiting out the interval. Factored
+/// pure so the slicing/clamp behavior is testable without timing a
+/// real (>= 60s) clamped interval.
+fn next_tick_delay(interval: Duration) -> Duration {
+    let poll = Duration::from_millis(WORKER_POLL_MS);
+    if interval.is_zero() {
+        poll
+    } else {
+        interval.min(poll)
+    }
+}
+
 /// Lock the shared snapshot slot, recovering the inner state if a holder
 /// panicked while holding it (a poisoned snapshot must not wedge the
 /// worker or `state_snapshot` callers).
@@ -555,6 +616,41 @@ impl Drop for AutosaveWorkerHandle {
     }
 }
 
+/// Spawn the background autosave worker with its historical
+/// millisecond pacing parameter, delegating to the shared worker core
+/// with `Duration::from_millis(interval_ms)` — byte-identical timing
+/// for existing callers (the app passes
+/// `DEFAULT_INTERVAL_SEC * 1000`, i.e. exactly
+/// `Duration::from_secs(DEFAULT_INTERVAL_SEC)`). Sub-second budgets
+/// keep their documented `worker_interval_sec` 1-second floor for
+/// repeat-save pacing; see the shared core docs below.
+pub fn spawn_autosave_worker<F>(write_fn: F, interval_ms: u64) -> AutosaveWorkerHandle
+where
+    F: FnMut() -> Result<(), String> + Send + 'static,
+{
+    spawn_autosave_worker_inner(write_fn, Duration::from_millis(interval_ms))
+}
+
+/// Spawn the background autosave worker with a settings-driven pacing
+/// `interval`, delegating to the shared worker core after sanitizing
+/// it to whole seconds clamped to
+/// [`AUTOSAVE_INTERVAL_MIN_SEC`]..=[`AUTOSAVE_INTERVAL_MAX_SEC`]
+/// (web-parity 1..=30 minutes, see [`clamp_autosave_interval_sec`]),
+/// so zero/tiny intervals become 60s instead of busy-looping and huge
+/// ones become 1800s. The loop still polls in `WORKER_POLL_MS` slices
+/// (see `next_tick_delay`), so `shutdown` stays prompt however long
+/// the clamped interval is; the first dirty save is still immediate
+/// via the never-saved sentinel (see the shared core docs below).
+pub fn spawn_autosave_worker_with_interval<F>(
+    write_fn: F,
+    interval: Duration,
+) -> AutosaveWorkerHandle
+where
+    F: FnMut() -> Result<(), String> + Send + 'static,
+{
+    spawn_autosave_worker_inner(write_fn, sanitize_autosave_interval(interval))
+}
+
 /// Spawn the background autosave worker (thread `"openreel-autosave"`)
 /// and return its handle.
 ///
@@ -599,13 +695,17 @@ impl Drop for AutosaveWorkerHandle {
 /// thread the same way `Drop` without `shutdown` detaches it; the app's
 /// remedy is [`AutosaveWorkerHandle::shutdown`] (join error swallowed)
 /// and, if desired, spawning a fresh worker.
-pub fn spawn_autosave_worker<F>(
+fn spawn_autosave_worker_inner<F>(
     mut write_fn: F,
-    interval_ms: u64,
+    interval: Duration,
 ) -> AutosaveWorkerHandle
 where
     F: FnMut() -> Result<(), String> + Send + 'static,
 {
+    // Whole-millisecond pacing budget for due/retry computations,
+    // saturating (never wrapping) for absurd durations. For the
+    // legacy spawn path this is exactly the caller's `interval_ms`.
+    let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
     let stop = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(false));
     let enabled = Arc::new(AtomicBool::new(true));
@@ -697,7 +797,7 @@ where
                     publish_state(&thread_shared, state);
                 }
 
-                thread::sleep(Duration::from_millis(WORKER_POLL_MS));
+                thread::sleep(next_tick_delay(interval));
             }
             publish_state(&thread_shared, state);
         })
@@ -1718,6 +1818,122 @@ mod tests {
     }
 
     #[test]
+    fn clamp_autosave_interval_sec_table() {
+        assert_eq!(AUTOSAVE_INTERVAL_MIN_SEC, 60);
+        assert_eq!(AUTOSAVE_INTERVAL_MAX_SEC, 1800);
+        assert!(
+            (AUTOSAVE_INTERVAL_MIN_SEC..=AUTOSAVE_INTERVAL_MAX_SEC)
+                .contains(&(DEFAULT_INTERVAL_SEC as i64)),
+            "the 300s default stays inside the configurable range"
+        );
+
+        // (input, clamped): below/at/above both bounds, negatives,
+        // zero, and values far past either end (i64 extremes included
+        // so no arithmetic on the input can overflow).
+        let cases: &[(i64, i64)] = &[
+            (i64::MIN, 60),
+            (-3_600, 60),
+            (-1, 60),
+            (0, 60),
+            (1, 60),
+            (59, 60),
+            (60, 60),
+            (61, 61),
+            (300, 300),
+            (1_799, 1_799),
+            (1800, 1800),
+            (1801, 1800),
+            (86_400, 1800),
+            (i64::MAX, 1800),
+        ];
+        for &(secs, expected) in cases {
+            assert_eq!(
+                clamp_autosave_interval_sec(secs),
+                expected,
+                "clamp_autosave_interval_sec({secs})"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_and_next_tick_delay_are_pure_and_bounded() {
+        // Sanitization (settings path): zero/tiny -> 60s minimum,
+        // huge -> 1800s maximum, in-range whole seconds unchanged.
+        let sanitize_cases: &[(Duration, Duration)] = &[
+            (Duration::ZERO, Duration::from_secs(60)),
+            (Duration::from_millis(100), Duration::from_secs(60)),
+            (Duration::from_secs(59), Duration::from_secs(60)),
+            (Duration::from_secs(60), Duration::from_secs(60)),
+            (
+                Duration::from_secs(DEFAULT_INTERVAL_SEC),
+                Duration::from_secs(300),
+            ),
+            (Duration::from_secs(1800), Duration::from_secs(1800)),
+            (Duration::from_secs(1801), Duration::from_secs(1800)),
+            (Duration::from_secs(u64::MAX), Duration::from_secs(1800)),
+        ];
+        for &(interval, expected) in sanitize_cases {
+            assert_eq!(
+                sanitize_autosave_interval(interval),
+                expected,
+                "sanitize_autosave_interval({interval:?})"
+            );
+        }
+
+        // Loop slice (poll delay): never zero (no busy loop), never
+        // more than one WORKER_POLL_MS chunk (shutdown stays prompt),
+        // and a sub-chunk pacing interval ticks at its own length.
+        // This pure table replaces a timing test, which would have to
+        // wait out a real clamped (>= 60s) interval.
+        let poll = Duration::from_millis(WORKER_POLL_MS);
+        let tick_cases: &[(Duration, Duration)] = &[
+            (Duration::ZERO, poll),
+            (Duration::from_millis(50), Duration::from_millis(50)),
+            (Duration::from_millis(100), poll),
+            (Duration::from_secs(60), poll),
+            (Duration::from_secs(DEFAULT_INTERVAL_SEC), poll),
+            (Duration::from_secs(u64::MAX), poll),
+        ];
+        for &(interval, expected) in tick_cases {
+            let delay = next_tick_delay(interval);
+            assert_eq!(delay, expected, "next_tick_delay({interval:?})");
+            assert!(!delay.is_zero(), "never a busy loop: {interval:?}");
+            assert!(delay <= poll, "never past one poll chunk: {interval:?}");
+        }
+    }
+
+    #[test]
+    fn worker_with_interval_sanitizes_snapshot_and_shuts_down_promptly() {
+        // The pre-seeded shared snapshot carries the sanitized
+        // pacing interval, so these assertions need no due-timing
+        // wait (a clamped interval is >= 60s by design); shutdown
+        // promptness is the one timing property exercised, proving
+        // the loop slices polls instead of sleeping out the interval.
+        for (interval, expected_sec) in [
+            (Duration::ZERO, 60),
+            (Duration::from_millis(100), 60),
+            (Duration::from_secs(DEFAULT_INTERVAL_SEC), 300),
+            (Duration::from_secs(999_999), 1800),
+        ] {
+            let handle = spawn_autosave_worker_with_interval(
+                || -> Result<(), String> { Ok(()) },
+                interval,
+            );
+            assert_eq!(
+                handle.state_snapshot().interval_sec,
+                expected_sec,
+                "sanitized interval for {interval:?}"
+            );
+            let started = std::time::Instant::now();
+            handle.shutdown();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "shutdown must slice polls, not wait out {interval:?}"
+            );
+        }
+    }
+
+    #[test]
     fn worker_saves_after_mark_dirty_within_timeout() {
         use std::sync::atomic::AtomicUsize;
 
@@ -1949,5 +2165,8 @@ mod tests {
         );
 
         handle.shutdown();
+    }
+}
+   handle.shutdown();
     }
 }
