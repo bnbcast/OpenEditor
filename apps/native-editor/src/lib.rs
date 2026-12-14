@@ -64,6 +64,119 @@ pub use project_io::{
     ProjectModel,
 };
 
+// --- OS dark-mode probe (T2197, for T1707 `theme_auto`) ---
+
+/// Whether the OS is currently in dark mode. Purely a probe: feeds
+/// `settings::effective_dark(&settings, system_dark)` for callers
+/// whose `theme_auto` preference is on (T1707).
+///
+/// Per platform:
+/// - Windows: `reg query
+///   HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+///   /v AppsUseLightTheme` (no shell, fixed args, output captured);
+///   `AppsUseLightTheme` DWORD `0` -> dark, `1` -> light.
+/// - macOS: `defaults read -g AppleInterfaceStyle`; `Dark` -> dark
+///   (in light mode the key is absent and the command fails).
+/// - Other Unix: heuristic only — `GTK_THEME` containing `dark`
+///   (case-insensitive) -> dark; many Unix desktops set no such
+///   variable, so absence means light here, not a proven preference.
+/// - Anything else: `false`.
+///
+/// Every failure (spawn error, non-zero exit, unparsable or missing
+/// value, unset env var) yields the documented light default
+/// `false` — the non-dark branch of `settings::apply_theme`.
+///
+/// Blocking/timeout: `Command::output` blocks with no timeout
+/// wrapper. `reg query` / `defaults read` are fast local queries, so
+/// this is acceptable as a *startup-only* probe; do not call it per
+/// frame. App wiring (follow-up, not done here): cache one result at
+/// startup and pass it to `effective_dark` at the apply site in
+/// `app.rs:9376` (`settings::apply_theme(ctx, self.settings.theme_dark)`
+/// in `NativeEditorApp::update`), instead of
+/// `settings::apply_theme(ctx, self.settings.theme_dark)` today.
+pub fn system_dark_mode() -> bool {
+    system_dark_mode_impl()
+}
+
+#[cfg(windows)]
+fn system_dark_mode_impl() -> bool {
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            parse_reg_dark_value(&String::from_utf8_lossy(&output.stdout)).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn system_dark_mode_impl() -> bool {
+    let output = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            parse_macos_dark_value(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_dark_mode_impl() -> bool {
+    std::env::var("GTK_THEME")
+        .map(|value| value.to_ascii_lowercase().contains("dark"))
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "macos", unix)))]
+fn system_dark_mode_impl() -> bool {
+    false
+}
+
+/// Parse `reg query ... /v AppsUseLightTheme` output: find the
+/// `AppsUseLightTheme` line, parse the hex DWORD after `REG_DWORD`,
+/// map `0` -> `Some(true)` (dark), `1` -> `Some(false)` (light).
+/// Anything else (no such line, no `REG_DWORD`, unparsable or other
+/// value) -> `None`; callers fall back to the light default.
+pub fn parse_reg_dark_value(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        if !line.contains("AppsUseLightTheme") {
+            continue;
+        }
+        let Some(after) = line.split("REG_DWORD").nth(1) else {
+            continue;
+        };
+        let Some(token) = after.split_whitespace().next() else {
+            return None;
+        };
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        return match u32::from_str_radix(hex, 16) {
+            Ok(0) => Some(true),
+            Ok(1) => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parse `defaults read -g AppleInterfaceStyle` output: trimmed
+/// exactly `"Dark"` -> `true`; anything else (`Light`, empty,
+/// garbage) -> `false`.
+pub fn parse_macos_dark_value(output: &str) -> bool {
+    output.trim() == "Dark"
+}
+
 /// Android entrypoint (PR-A): the cdylib's `android_main` symbol. This
 /// must live in the library crate root — the spike workflow builds
 /// `--lib` only (`cargo ndk build --lib`, `cargo check --lib`), so an
@@ -88,5 +201,52 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     match result {
         Ok(()) => {}
         Err(e) => eprintln!("openeditor: run_native_android failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_macos_dark_value, parse_reg_dark_value};
+
+    #[test]
+    fn parse_reg_dark_value_zero_is_dark_spaces() {
+        let output = "\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\n    AppsUseLightTheme    REG_DWORD    0x0\n";
+        assert_eq!(parse_reg_dark_value(output), Some(true));
+    }
+
+    #[test]
+    fn parse_reg_dark_value_one_is_light_tabs() {
+        let output = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\r\n\tAppsUseLightTheme\tREG_DWORD\t0x1\r\n";
+        assert_eq!(parse_reg_dark_value(output), Some(false));
+    }
+
+    #[test]
+    fn parse_reg_dark_value_missing_or_other_is_none() {
+        assert_eq!(parse_reg_dark_value(""), None);
+        assert_eq!(parse_reg_dark_value("garbage\n"), None);
+        assert_eq!(
+            parse_reg_dark_value("    AppsUseLightTheme    REG_DWORD    0x2\n"),
+            None
+        );
+        assert_eq!(
+            parse_reg_dark_value("    AppsUseLightTheme    REG_DWORD    0xzz\n"),
+            None
+        );
+        assert_eq!(parse_reg_dark_value("    AppsUseLightTheme\n"), None);
+        assert_eq!(
+            parse_reg_dark_value("    OtherValue    REG_DWORD    0x0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_macos_dark_value_dark_light_garbage() {
+        assert!(parse_macos_dark_value("Dark"));
+        assert!(parse_macos_dark_value("Dark\n"));
+        assert!(parse_macos_dark_value("  Dark  "));
+        assert!(!parse_macos_dark_value("Light"));
+        assert!(!parse_macos_dark_value(""));
+        assert!(!parse_macos_dark_value("garbage"));
+        assert!(!parse_macos_dark_value("DarkMode"));
     }
 }
