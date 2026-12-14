@@ -45,7 +45,11 @@
 //! channel as atomic stores so they change glitch-free mid-block.
 //! `seek`/`stop` carry a reply so the caller's `position_sec()` is
 //! already authoritative when they return; `play` replies with the
-//! typed result. `load_source`/`load_wav` are fire-and-forget: the
+//! typed result. Those waits are bounded by [`REPLY_TIMEOUT`] (audit
+//! F-03): on timeout `play` returns a typed error and `seek`/`stop`
+//! record an `EngineError` event instead of freezing the UI thread
+//! behind queued engine work (the queued command still applies when
+//! the engine reaches it). `load_source`/`load_wav` are fire-and-forget: the
 //! outcome arrives as a [`PreviewAudioEvent`] (`Loaded` /
 //! `EngineError` / `StreamError`), and commands queued after them on
 //! the engine channel still run in order -- so `play()` right after
@@ -89,10 +93,33 @@ pub const MAX_PREVIEW_RATE: f64 = 4.0;
 /// the ring refuses pushes beyond its capacity, never overwrites).
 const READER_BLOCK_FRAMES: usize = 1_024;
 
+/// Bound on UI-thread waits for an engine reply (`play`/`seek`/`stop`/
+/// `Drop`, audit F-03). The engine is a single FIFO thread, so an
+/// unbounded `recv()` could freeze the UI frame behind a queued load
+/// or device probe; on timeout `play` returns a typed error naming
+/// the timeout, `seek`/`stop` record an `EngineError` event, and
+/// `Drop` detaches the engine thread instead of joining forever.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Lock a mutex, recovering the inner value if a previous holder
 /// panicked (poison must never panic the audio paths; voiceover idiom).
 fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Map a failed bounded engine-reply wait (audit F-03) to its message:
+/// timeouts name the timeout and bound, disconnects keep the
+/// pre-existing "stopped unexpectedly" wording.
+fn engine_reply_failure(op: &str, err: &mpsc::RecvTimeoutError) -> String {
+    match err {
+        mpsc::RecvTimeoutError::Timeout => format!(
+            "preview audio engine timed out waiting for {op} reply after {}s",
+            REPLY_TIMEOUT.as_secs()
+        ),
+        mpsc::RecvTimeoutError::Disconnected => format!(
+            "preview audio engine stopped unexpectedly while waiting for {op} reply"
+        ),
+    }
 }
 
 /// Clamp `sec` into `[0.0, duration]` (upper bound only when
@@ -955,6 +982,31 @@ impl RingShared {
             space_available: Condvar::new(),
         }
     }
+
+    /// Flush the ring and reposition the shared transport atomics
+    /// under ONE lock acquisition (audit F-02). The data callback
+    /// holds the same lock for its whole block and stores position
+    /// inside it, so either the callback ran first (the flush then
+    /// overwrites its store) or it runs after (it reads the new
+    /// position) -- a callback queued on the lock can never store a
+    /// stale-derived position/`ended` over this update after the
+    /// engine has replied. Only the flush + atomic stores run under
+    /// the lock; the reader wakeup is issued after dropping it.
+    fn flush_and_reposition(
+        &self,
+        at_frame: u64,
+        generation: u64,
+        position_frames: f64,
+        shared: &SharedState,
+    ) {
+        {
+            let mut guard = lock_mutex(&self.inner);
+            guard.flush(at_frame, generation);
+            shared.set_position_frames(position_frames);
+            shared.ended.store(false, Ordering::SeqCst);
+        }
+        self.space_available.notify_all();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,6 +1456,16 @@ fn render_output_block<T>(
 
     {
         let mut guard = lock_mutex(&ring.inner);
+        // F-02 gate re-check: the gate was only sampled before the
+        // lock, so a block queued here while stop/load closed it
+        // (`playing` off / `ended` latched) must bail to silence
+        // instead of advancing from a stale position. Drop the
+        // guard before filling to keep the hold short.
+        if !shared.playing.load(Ordering::SeqCst) || shared.ended.load(Ordering::SeqCst) {
+            drop(guard);
+            fill_silence(data);
+            return;
+        }
         let mut pos = shared.position_frames();
         if total > 0 && pos >= total as f64 {
             shared.set_position_frames(total as f64);
@@ -1734,11 +1796,6 @@ impl EngineState {
         self.generation = next_generation(self.generation);
     }
 
-    fn flush_ring(&self, at_frame: u64, generation: u64) {
-        lock_mutex(&self.ring.inner).flush(at_frame, generation);
-        self.ring.space_available.notify_all();
-    }
-
     /// Validate `path` (before any cpal work, so a missing/corrupt
     /// file is a deterministic `EngineError` on device-less runners),
     /// swap it in, spawn its reader, emit `Loaded`, then build the
@@ -1749,9 +1806,8 @@ impl EngineState {
         self.clear_source_state(false);
         self.bump_generation();
         let generation = self.generation;
-        self.flush_ring(0, generation);
-        self.shared.set_position_frames(0.0);
-        self.shared.ended.store(false, Ordering::SeqCst);
+        self.ring
+            .flush_and_reposition(0, generation, 0.0, &self.shared);
 
         let source = match validate_wav_source(&path) {
             Ok(source) => source,
@@ -1899,12 +1955,16 @@ impl EngineState {
         let frame = frame_raw.min(total);
         self.bump_generation();
         let generation = self.generation;
-        // Flush + position under the ring lock ordering: the callback
-        // holds the same lock for its whole block, so its position
-        // store can never overwrite this seek.
-        self.flush_ring(frame, generation);
-        self.shared.set_position_frames(frame as f64);
-        self.shared.ended.store(false, Ordering::SeqCst);
+        // F-02: flush + position + ended under ONE ring-lock
+        // acquisition (see `RingShared::flush_and_reposition`); a
+        // callback queued on the lock cannot overwrite this seek
+        // with a stale-derived position after the reply is sent.
+        self.ring.flush_and_reposition(
+            frame,
+            generation,
+            frame as f64,
+            &self.shared,
+        );
         self.finished_emitted = false;
         if let Some(tx) = self.reader_cmd_tx.as_ref() {
             let _ = tx.send(ReaderCmd::Seek {
@@ -1918,9 +1978,8 @@ impl EngineState {
         self.shared.playing.store(false, Ordering::SeqCst);
         self.bump_generation();
         let generation = self.generation;
-        self.flush_ring(0, generation);
-        self.shared.set_position_frames(0.0);
-        self.shared.ended.store(false, Ordering::SeqCst);
+        self.ring
+            .flush_and_reposition(0, generation, 0.0, &self.shared);
         self.finished_emitted = false;
         if let Some(tx) = self.reader_cmd_tx.as_ref() {
             let _ = tx.send(ReaderCmd::Seek {
@@ -1936,8 +1995,8 @@ impl EngineState {
         self.clear_source_state(true);
         self.bump_generation();
         let generation = self.generation;
-        self.flush_ring(0, generation);
-        self.shared.set_position_frames(0.0);
+        self.ring
+            .flush_and_reposition(0, generation, 0.0, &self.shared);
     }
 
     fn handle_decode_and_load(&mut self, ffmpeg: PathBuf, source: PathBuf) {
@@ -2107,15 +2166,22 @@ impl AudioPreviewHandle {
         }
     }
 
+    /// Record an engine failure for the `()`-returning surfaces
+    /// (`seek`/`stop`, audit F-03): latch it in the status error slot
+    /// and queue an `EngineError` event for [`Self::drain_events`].
+    /// (Spawn refusals on the async load paths use the same shape.)
+    fn note_engine_error(&self, message: String) {
+        self.shared.set_last_error(Some(message.clone()));
+        let _ = self.events_tx.send(PreviewAudioEvent::EngineError(message));
+    }
+
     /// Ensure the engine exists, reporting a spawn refusal as an
     /// `EngineError` event + latched status (load paths are async).
     fn ensure_engine_or_event(&mut self) -> bool {
         match self.ensure_engine() {
             Ok(()) => true,
             Err(error) => {
-                let message = error.to_string();
-                self.shared.set_last_error(Some(message.clone()));
-                let _ = self.events_tx.send(PreviewAudioEvent::EngineError(message));
+                self.note_engine_error(error.to_string());
                 false
             }
         }
@@ -2195,13 +2261,17 @@ impl AudioPreviewHandle {
                         "preview audio engine is unavailable".to_string(),
                     )
                 })?;
-            match reply_rx.recv() {
+            // F-03: bounded wait -- a reply queued behind a slow
+            // load/device probe must not freeze the UI thread
+            // forever. Timeout/disconnect surface as the typed
+            // `Stream` error (timeout named via `engine_reply_failure`).
+            match reply_rx.recv_timeout(REPLY_TIMEOUT) {
                 Ok(result) => return result,
-                Err(_) => {
+                Err(err) => {
                     self.shared.playing.store(false, Ordering::SeqCst);
-                    return Err(AudioPreviewError::Stream(
-                        "preview audio engine stopped unexpectedly".to_string(),
-                    ));
+                    return Err(AudioPreviewError::Stream(engine_reply_failure(
+                        "play", &err,
+                    )));
                 }
             }
         }
@@ -2230,8 +2300,10 @@ impl AudioPreviewHandle {
     /// Seek to `sec`, clamped into the loaded source; preserves the
     /// playing gate (while paused the position moves silently, while
     /// playing the ring flushes and refills). With no source the
-    /// position stays 0. Waits for the engine to apply the flush so
-    /// [`Self::position_sec`] is current on return.
+    /// position stays 0. Waits (bounded by [`REPLY_TIMEOUT`], audit
+    /// F-03) for the engine to apply the flush so
+    /// [`Self::position_sec`] is current on return; a timeout is
+    /// recorded as an `EngineError` event (see [`Self::drain_events`]).
     pub fn seek(&mut self, sec: f64) {
         if !self.shared.loaded.load(Ordering::SeqCst) {
             self.shared.set_position_frames(0.0);
@@ -2251,7 +2323,13 @@ impl AudioPreviewHandle {
         if let Some(tx) = self.cmd_tx.clone() {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx.send(Cmd::Seek { frame, reply: reply_tx }).is_ok() {
-                let _ = reply_rx.recv();
+                // F-03: bounded wait; `seek` returns `()`, so a
+                // timeout/disconnect is recorded as an `EngineError`
+                // event (+ latched status) for `drain_events`. The
+                // queued seek still applies on the engine when it runs.
+                if let Err(err) = reply_rx.recv_timeout(REPLY_TIMEOUT) {
+                    self.note_engine_error(engine_reply_failure("seek", &err));
+                }
             }
         }
     }
@@ -2294,7 +2372,10 @@ impl AudioPreviewHandle {
         if let Some(tx) = self.cmd_tx.clone() {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx.send(Cmd::Stop { reply: reply_tx }).is_ok() {
-                let _ = reply_rx.recv();
+                // F-03: bounded wait, recorded like `seek` on failure.
+                if let Err(err) = reply_rx.recv_timeout(REPLY_TIMEOUT) {
+                    self.note_engine_error(engine_reply_failure("stop", &err));
+                }
             }
         }
         self.shared.set_position_frames(0.0);
@@ -2375,17 +2456,36 @@ impl AudioPreviewHandle {
 impl Drop for AudioPreviewHandle {
     /// Shut the engine down (dropping the stream, joining the
     /// reader, deleting the owned temp) and join the thread. Never
-    /// panics; a no-op for a never-started handle.
+    /// panics; a no-op for a never-started handle. The reply wait is
+    /// bounded (audit F-03): on timeout the thread handle is dropped
+    /// (detached) instead of joining forever behind a stuck engine,
+    /// and its cleanup then completes asynchronously.
     fn drop(&mut self) {
         self.shared.playing.store(false, Ordering::SeqCst);
         if let Some(handle) = self.engine_handle.take() {
-            if let Some(tx) = self.cmd_tx.take() {
-                let (reply_tx, reply_rx) = mpsc::channel();
-                if tx.send(Cmd::Shutdown { reply: reply_tx }).is_ok() {
-                    let _ = reply_rx.recv();
+            let mut timed_out = false;
+            match self.cmd_tx.take() {
+                Some(tx) => {
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    if tx.send(Cmd::Shutdown { reply: reply_tx }).is_ok() {
+                        if let Err(mpsc::RecvTimeoutError::Timeout) =
+                            reply_rx.recv_timeout(REPLY_TIMEOUT)
+                        {
+                            timed_out = true;
+                        }
+                        // `Disconnected` (engine already gone/exiting):
+                        // the join below returns promptly, no detach.
+                    }
                 }
+                // No sender to request shutdown with: never block in
+                // `join()` on an engine that cannot be told to exit.
+                None => timed_out = true,
             }
-            let _ = handle.join();
+            if !timed_out {
+                let _ = handle.join();
+            }
+            // On timeout `handle` drops at scope end, detaching the
+            // thread rather than hanging process/handle teardown.
         }
     }
 }

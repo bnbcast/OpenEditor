@@ -144,7 +144,7 @@ dependencies {
 //     // where AGP packages it (see the abiFilters note above).
 //     commandLine 'cargo', 'ndk', '-t', 'arm64-v8a', '-t', 'x86_64',
 //         '-o', 'app/src/main/jniLibs',
-//         'build', '--release',
+//         'build', '--release', '--locked', '--lib',
 //         '--manifest-path', '../Cargo.toml', '-p', 'openreel-native-editor'
 // }
 // tasks.named('preBuild').configure { dependsOn 'buildCargoNdk' }

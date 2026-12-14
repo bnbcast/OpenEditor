@@ -54,20 +54,23 @@
 //! through the probe channel ([`ProbeResult::probe`]), then mapped
 //! onto the item by [`apply_media_probe`] (duration, dimensions, and
 //! stream flags). editor-core owns the JSON spawn runner (T1448)
-//! and both parsers; spawning the stderr-leg program stays here in
-//! [`probe_with_program`], and the pre-wiring local parser
+//! and both parsers; spawning the stderr-leg program stays here
+//! ([`probe_with_program`] / [`probe_with_program_timed`]), and the
+//! pre-wiring local parser
 //! ([`parse_duration_secs`]) remains as the fallback when the
 //! stderr parser yields no duration. The synchronous blocking
 //! helpers ([`probe_with_program`], [`probe_blocking`]) remain
-//! stderr-only; only the background thread is ffprobe-JSON-first.
-//! The ffprobe JSON leg is bounded by [`FFPROBE_TIMEOUT`] (the
-//! timed runner kills the child on expiry; its timeout error
-//! classifies as `NoSignal` -- the program ran -- see
-//! `classify_ffprobe_json_error`); the stderr leg remains
-//! unbounded per MEDIAPOOL-FFPROBE-SPEC §3/§7 parity (no timed
-//! stderr runner exists, and `-i` header reads are short-lived),
-//! so a hung stderr-leg program can still block its worker
-//! thread. A failed probe leaves the probed fields at `None` and
+//! stderr-only and unbounded; only the background thread is
+//! ffprobe-JSON-first.
+//! Both production background legs are bounded: the ffprobe JSON
+//! leg by [`FFPROBE_TIMEOUT`] (the timed runner kills the child on
+//! expiry; its timeout error classifies as `NoSignal` -- the
+//! program ran -- see `classify_ffprobe_json_error`), and the
+//! stderr leg by [`STDERR_PROBE_TIMEOUT`] via
+//! [`probe_with_program_timed`] (parity with [`FFPROBE_TIMEOUT`];
+//! a timed-out stderr program yields `NoSignal` carrying
+//! `"probe timed out after …: …"` directly, with no classify
+//! step). A failed probe leaves the probed fields at `None` and
 //! records why in [`MediaItem::probe_error`]
 //! (never panics, never blocks the UI; see [`probe_status_label`]).
 //!
@@ -92,8 +95,9 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Media kind classification (pure)
@@ -1002,7 +1006,7 @@ pub fn duration_probe_programs() -> Vec<String> {
 /// network URL from a crafted project path. Shared by
 /// [`probe_with_program`] (and therefore [`probe_duration_with_program`]
 /// and the [`spawn_probe_thread`] background probes, which both go
-/// through it).
+/// through it) and directly by [`probe_with_program_timed`].
 fn build_probe_args(path: &Path) -> Vec<OsString> {
     vec![
         OsString::from("-hide_banner"),
@@ -1019,7 +1023,11 @@ fn build_probe_args(path: &Path) -> Vec<OsString> {
 /// program could not be spawned at all (`"could not run {program}: …"`),
 /// or it ran but its output carried no usable signal (`"no probe data
 /// from {program}"`; the exit status is ignored, as `ffmpeg -i` with
-/// no output file means an error exit by design). `SkipLeg` is the
+/// no output file means an error exit by design). A timed-out stderr
+/// attempt ([`probe_with_program_timed`]) is likewise `NoSignal`
+/// (`"probe timed out after …: {path}"`, naming the input path: the
+/// program spawned and ran, so a timeout is never `SpawnFailed`).
+/// `SkipLeg` is the
 /// ffprobe-JSON-leg equivalent of "not attempted": the JSON runner
 /// refuses a non-UTF-8 input before spawning (the stderr leg handles
 /// such paths natively via `OsString`), so the leg is skipped
@@ -1047,6 +1055,12 @@ fn probe_is_usable(probe: &MediaProbe) -> bool {
 
 /// One [`probe_with_program`] attempt, retaining the failure reason
 /// (see [`ProbeAttemptFailure`]) instead of collapsing it to `None`.
+/// Unbounded (`Command::output`) and retained for the synchronous
+/// blocking helpers ([`probe_with_program`], and through it
+/// [`probe_blocking`]); the production background thread instead
+/// uses the timed [`probe_with_program_timed`] (via
+/// `probe_with_program_timed_production`) with
+/// [`STDERR_PROBE_TIMEOUT`].
 fn probe_with_program_attempt(
     program: &str,
     path: &Path,
@@ -1070,6 +1084,203 @@ fn probe_with_program_attempt(
     }
 }
 
+/// Timeout enforced on the production stderr leg (background probe
+/// thread) by [`probe_with_program_timed`] via the production
+/// adapter: on expiry the runner kills the child and returns
+/// `NoSignal` carrying `"probe timed out after …: {path}"` (the
+/// program ran), so `probe_one_with` records it like any other
+/// no-signal stderr failure and falls through to the next program.
+///
+/// Naming/value provenance: parity with [`FFPROBE_TIMEOUT`] -- the
+/// same documented 30-second choice (T1536 for the JSON leg; this
+/// stderr-leg constant is T1544). 30 s is generous for a `-i`
+/// header probe while still bounding a hung/pathological
+/// ffmpeg/ffprobe child on the worker thread. Only the production
+/// background thread leg is bounded: the synchronous blocking
+/// helpers (through `probe_with_program_attempt` /
+/// [`probe_with_program`]) remain unbounded and stderr-only.
+pub const STDERR_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run one probe program against `path` with a timeout (T1544):
+/// the timed counterpart of `probe_with_program_attempt` for the
+/// production background thread. Same argv (`build_probe_args`),
+/// same success gate (`probe_is_usable` over
+/// [`probe_from_stderr`] -- `editor_core::probe::parse_ffmpeg_probe`
+/// plus its local duration fallback, exactly as the unbounded
+/// attempt parses), and same failure strings: a spawn failure is
+/// `SpawnFailed("could not run {program}: {error}")` and a
+/// ran-but-unusable probe is
+/// `NoSignal("no probe data from {program}")` (exit status ignored,
+/// as in the attempt). A timeout is
+/// `NoSignal("probe timed out after {timeout:?}: {path}")` naming
+/// the input -- the program spawned and ran, so never
+/// `SpawnFailed` (mirroring the JSON leg's timeout classification,
+/// but produced directly as an enum here; no classify step applies
+/// to this leg). The program is named via `to_string_lossy()` so
+/// those strings match the attempt's verbatim spelling exactly
+/// (the attempt formatted its `&str` program directly; `display()`
+/// would rewrite separators, e.g. forward slashes, on Windows).
+///
+/// Validation/spawn order (deliberately unlike editor-core's JSON
+/// timed runner, following the existing attempt here): there is
+/// NO `exists()` pre-check. The attempt had none -- existence is
+/// determined by the spawn itself -- and bare program names
+/// (`"ffmpeg"`/`"ffprobe"` from [`duration_probe_programs`]) must
+/// resolve via `PATH`, which an `exists()` check on the bare path
+/// (relative to the cwd) would wrongly reject. So:
+///
+/// 1. zero `timeout` -- immediate `NoSignal` before any spawn (and
+///    before the temp file is created), rendering as
+///    `"probe timed out after 0ns: {path}"`; this therefore takes
+///    precedence over a spawn failure (missing program + zero
+///    timeout is the timeout, not `SpawnFailed`);
+/// 2. spawn -- stdin/stdout nulled (stdout unused: `ffmpeg -i`
+///    writes probe info to stderr), stderr redirected to a
+///    temporary file (below); a spawn/`try_wait` failure is
+///    `SpawnFailed` with the attempt's `"could not run …"` shape.
+///
+/// The parent polls `try_wait` every 10 ms until
+/// `Instant::now() + timeout` (`checked_add`, so a huge timeout
+/// that would overflow `Instant` simply never expires). On expiry
+/// the child is killed (plus a best-effort `wait`) and the
+/// `NoSignal` timeout above is returned.
+///
+/// Pipe-deadlock mitigation: polling `try_wait` without draining
+/// a piped stderr deadlocks once the child fills the OS pipe
+/// buffer, and here stderr is the data channel (unlike the JSON
+/// leg, where stdout is redirected). Stderr is therefore
+/// redirected to a temporary file (`std::env::temp_dir()` joined
+/// with `probe-stderr-t1544-{pid}-{counter}.txt`, counter from a
+/// process-wide atomic inside this fn), which the child can fill
+/// while the parent polls; stdout stays null. The temporary file
+/// is deleted on every path after its creation (spawn failure,
+/// `try_wait` failure, timeout kill, read failure, and success --
+/// it is removed before parsing, so a no-signal parse leaves
+/// nothing behind). Temporary-file create/read failures
+/// (runner-local, before/without a usable signal) map to
+/// `SpawnFailed` with the `"could not run {program}: …"` prefix.
+/// Blocking; call only from a worker thread. No path panics.
+pub fn probe_with_program_timed(
+    program: &Path,
+    path: &Path,
+    timeout: Duration,
+) -> Result<MediaProbe, ProbeAttemptFailure> {
+    if timeout.is_zero() {
+        return Err(ProbeAttemptFailure::NoSignal(format!(
+            "probe timed out after {timeout:?}: {}",
+            path.display()
+        )));
+    }
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "probe-stderr-t1544-{}-{}.txt",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp_path)
+        .map_err(|error| {
+            ProbeAttemptFailure::SpawnFailed(format!(
+                "could not run {}: failed to create temporary probe stderr file {}: {error}",
+                program.to_string_lossy(),
+                temp_path.display()
+            ))
+        })?;
+
+    let mut child = match Command::new(program)
+        .args(build_probe_args(path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(ProbeAttemptFailure::SpawnFailed(format!(
+                "could not run {}: {error}",
+                program.to_string_lossy()
+            )));
+        }
+    };
+
+    let deadline = Instant::now().checked_add(timeout);
+    let _status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                match deadline {
+                    Some(deadline) if now >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(ProbeAttemptFailure::NoSignal(format!(
+                            "probe timed out after {timeout:?}: {}",
+                            path.display()
+                        )));
+                    }
+                    Some(deadline) => {
+                        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+                    }
+                    None => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(ProbeAttemptFailure::SpawnFailed(format!(
+                    "could not run {}: {error}",
+                    program.to_string_lossy()
+                )));
+            }
+        }
+    };
+
+    let stderr_bytes = match std::fs::read(&temp_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(ProbeAttemptFailure::SpawnFailed(format!(
+                "could not run {}: failed to read temporary probe stderr file {}: {error}",
+                program.to_string_lossy(),
+                temp_path.display()
+            )));
+        }
+    };
+    let _ = std::fs::remove_file(&temp_path);
+    let probe = probe_from_stderr(&String::from_utf8_lossy(&stderr_bytes));
+    if probe_is_usable(&probe) {
+        Ok(probe)
+    } else {
+        Err(ProbeAttemptFailure::NoSignal(format!(
+            "no probe data from {}",
+            program.to_string_lossy()
+        )))
+    }
+}
+
+/// Production stderr-leg adapter for `probe_one_with`'s `ffmpeg_try`
+/// seam ([`spawn_probe_thread`]): [`probe_with_program_timed`] with
+/// [`STDERR_PROBE_TIMEOUT`], adapting the seam's `&str` program to
+/// the timed runner's `&Path` (bare names resolve via `PATH` at
+/// spawn, exactly as `probe_with_program_attempt` did). The
+/// blocking helpers keep the unbounded attempt (see
+/// [`probe_with_program`]).
+fn probe_with_program_timed_production(
+    program: &str,
+    path: &Path,
+) -> Result<MediaProbe, ProbeAttemptFailure> {
+    probe_with_program_timed(Path::new(program), path, STDERR_PROBE_TIMEOUT)
+}
+
 /// Run one probe program against `path` (when `path` is a local file),
 /// parse its stderr via `editor-core` (see [`probe_from_stderr`];
 /// spawning the stderr leg stays here), and retain the whole
@@ -1081,10 +1292,13 @@ fn probe_with_program_attempt(
 /// trying several programs in order move on to the next candidate
 /// instead of settling for a garbage parse -- the same fallback role
 /// the duration-only probe's `None` played. This blocking helper is
-/// deliberately stderr-only (MEDIAPOOL-FFPROBE-SPEC §6.4): the
-/// background thread instead goes through `probe_one_with`, which
-/// tries the ffprobe JSON leg first and this attempt as its
-/// fallback leg, retaining *why* each attempt failed.
+/// deliberately stderr-only (MEDIAPOOL-FFPROBE-SPEC §6.4) and
+/// unbounded: the background thread instead goes through
+/// `probe_one_with`, which tries the ffprobe JSON leg first and
+/// the timed stderr attempt ([`probe_with_program_timed`] with
+/// [`STDERR_PROBE_TIMEOUT`]) as its fallback leg, retaining *why*
+/// each attempt failed. This helper (and the blocking helpers
+/// through it) keeps the unbounded attempt above.
 pub fn probe_with_program(program: &str, path: &Path) -> Option<MediaProbe> {
     probe_with_program_attempt(program, path).ok()
 }
@@ -1153,8 +1367,8 @@ fn classify_ffprobe_json_error(ffprobe: &Path, error: &str) -> ProbeAttemptFailu
 /// non-empty directory component: a bare `"ffmpeg"`/`"ffprobe"`
 /// would resolve the sibling relative to the current directory
 /// rather than via `PATH`, which `run_ffprobe_json_with_timeout`'s
-/// existence check cannot honor (spec §6.1), so bare names nominate nothing
-/// and keep today's PATH-only stderr leg. Any other program name
+/// existence check cannot honor (spec §6.1), so bare names nominate
+/// nothing and keep today's PATH-only stderr leg. Any other program name
 /// nominates nothing. Pure path arithmetic; the candidate's
 /// existence as a file is gated by the JSON runner attempt itself
 /// (see `probe_ffprobe_json_real`). Matching on the file stem is
@@ -1181,7 +1395,7 @@ fn ffprobe_candidate_for_program(program: &str) -> Option<PathBuf> {
 
 /// Timeout enforced on the production ffprobe JSON leg by
 /// `editor_core::probe::run_ffprobe_json_with_timeout` (T1514),
-/// via [`probe_ffprobe_json_real`]: on expiry the runner kills the
+/// via `probe_ffprobe_json_real`: on expiry the runner kills the
 /// child and returns `"ffprobe timed out after …: …"`, which
 /// `classify_ffprobe_json_error` maps to `NoSignal` (the program
 /// ran), so `probe_one_with` falls through to the stderr leg.
@@ -1190,10 +1404,11 @@ fn ffprobe_candidate_for_program(program: &str) -> Option<PathBuf> {
 /// timeout follow-up names no constant or value, so this pool-side
 /// name (`FFPROBE_TIMEOUT`) and 30-second value are the documented
 /// choice here (T1536). 30 s is generous for a `-i` header probe
-/// while still bounding a hung/pathological ffprobe child. Only
-/// the JSON leg is bounded: the stderr leg
-/// (`probe_with_program_attempt`, `Command::output`) remains
-/// unbounded per the same spec parity -- see the module doc.
+/// while still bounding a hung/pathological ffprobe child. The
+/// production stderr leg is bounded separately by
+/// [`STDERR_PROBE_TIMEOUT`] (same value, T1544); only the
+/// synchronous blocking helpers remain unbounded -- see the module
+/// doc.
 pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Production ffprobe JSON attempt: gate on `ffprobe` being a file
@@ -1202,7 +1417,9 @@ pub const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// then delegate to editor-core's timed
 /// `run_ffprobe_json_with_timeout(ffprobe, path, FFPROBE_TIMEOUT)`
 /// (T1514 runner; the spec §3/§7 timeout follow-up). The stderr
-/// fallback leg stays unbounded (see [`FFPROBE_TIMEOUT`]).
+/// fallback leg is bounded by [`STDERR_PROBE_TIMEOUT`] via
+/// `probe_with_program_timed_production` (see [`FFPROBE_TIMEOUT`]);
+/// only the blocking helpers stay unbounded.
 fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, String> {
     if !ffprobe.is_file() {
         return Err(format!("ffprobe not found: {}", ffprobe.display()));
@@ -1215,7 +1432,8 @@ fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, St
 /// `ffprobe_candidate_for_program` nominates a candidate (via
 /// `ffprobe_try`), then -- on any JSON-leg failure -- the existing
 /// stderr leg with the same program (`ffmpeg_try`, in production
-/// `probe_with_program_attempt`). A usable JSON probe (see
+/// `probe_with_program_timed_production` -- the timed attempt with
+/// [`STDERR_PROBE_TIMEOUT`]). A usable JSON probe (see
 /// `probe_is_usable`) short-circuits: `ffmpeg_try` is not called for
 /// that program or any later one. A JSON `Ok` failing the usable
 /// gate, and every JSON `Err` (classified by
@@ -1224,7 +1442,7 @@ fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, St
 ///
 /// The two `Fn` seams are the production runners by default
 /// (`spawn_probe_thread` passes `probe_ffprobe_json_real` and
-/// `probe_with_program_attempt`); tests inject fakes, which replace
+/// `probe_with_program_timed_production`); tests inject fakes, which replace
 /// the real attempt wholesale -- including its `is_file` gate -- so
 /// ordering/gating/fallback are pinned without a host ffprobe.
 ///
@@ -1234,7 +1452,11 @@ fn probe_ffprobe_json_real(ffprobe: &Path, path: &Path) -> Result<MediaProbe, St
 /// failure, else `"no probe programs configured"`), because a
 /// stderr attempt ran for every program whenever `programs` is
 /// non-empty. Classified JSON-leg strings are recorded the same way
-/// and surface only if no stderr failure was recorded at all.
+/// and surface only if no stderr failure was recorded at all. A
+/// timed-out production stderr attempt arrives already as
+/// `NoSignal` with its `"probe timed out after …: …"` string (no
+/// classify step on this leg) and is recorded/preferred the same
+/// way, so the timeout text can be the final error.
 fn probe_one_with<Ffprobe, Ffmpeg>(
     programs: &[String],
     path: &Path,
@@ -1349,9 +1571,10 @@ struct ProbeEnvelope {
 /// program it tries the ffprobe JSON leg first when a candidate
 /// exists (ffprobe-named program directly, or the sibling ffprobe
 /// beside an ffmpeg-like program, file-gated inside
-/// `probe_ffprobe_json_real`; the JSON leg is bounded by
-/// [`FFPROBE_TIMEOUT`] while the stderr leg remains unbounded --
-/// see the module doc), falling
+/// `probe_ffprobe_json_real`; both production legs are bounded --
+/// JSON by [`FFPROBE_TIMEOUT`], stderr by [`STDERR_PROBE_TIMEOUT`]
+/// via `probe_with_program_timed_production` -- see the module
+/// doc), falling
 /// through to the existing stderr leg with the same program on any
 /// JSON-leg failure. On failure the result carries a reason in
 /// [`ProbeResult::error`] instead of a bare `probe: None`: a program
@@ -1361,7 +1584,10 @@ struct ProbeEnvelope {
 /// reason (the program exists; the file yielded nothing) -- and only
 /// when no program ran at all does the spawn failure surface; these
 /// stderr-leg strings remain the total-failure text exactly as
-/// before the JSON leg existed. Success reports `error: None`. A
+/// before the JSON leg existed, save that a timed-out stderr
+/// attempt now surfaces its `"probe timed out after …: …"`
+/// `NoSignal` string instead of blocking the worker. Success
+/// reports `error: None`. A
 /// thread-spawn failure reports `probe: None` with a
 /// `"could not start probe thread: …"` reason instead (a send on a
 /// disconnected channel is simply dropped, as before). Every report
@@ -1386,7 +1612,7 @@ fn spawn_probe_thread(
                 &programs,
                 &thread_path,
                 probe_ffprobe_json_real,
-                probe_with_program_attempt,
+                probe_with_program_timed_production,
             );
             let _ = thread_tx.send(ProbeEnvelope {
                 generation,
@@ -3312,12 +3538,176 @@ mod tests {
             classify_ffprobe_json_error(ffprobe, "no streams in ffprobe output"),
             ProbeAttemptFailure::NoSignal(_)
         ));
+        // Timeout (T1514 `run_ffprobe_json_with_timeout` expiry shape;
+        // `FFPROBE_TIMEOUT` renders as `30s` under `Duration` Debug):
+        // the program spawned and ran, so this is `NoSignal` carrying
+        // the runner string -- never `SpawnFailed`.
+        match classify_ffprobe_json_error(
+            ffprobe,
+            "ffprobe timed out after 30s: /media/clip.mp4",
+        ) {
+            ProbeAttemptFailure::NoSignal(msg) => {
+                assert_eq!(msg, "ffprobe timed out after 30s: /media/clip.mp4");
+            }
+            other => panic!("expected NoSignal timeout, got {other:?}"),
+        }
         // Non-UTF-8 input (the runner's pre-spawn guard string, pinned
         // in editor-core) skips the leg instead of failing it.
         assert!(matches!(
             classify_ffprobe_json_error(ffprobe, "input path is not valid UTF-8: /media/clip"),
             ProbeAttemptFailure::SkipLeg
         ));
+    }
+
+    #[test]
+    fn ffprobe_timeout_const_is_thirty_seconds() {
+        // Wiring pin without timing/sleep (T1536):
+        // `probe_ffprobe_json_real` passes this const to
+        // `run_ffprobe_json_with_timeout`; actual expiry/kill
+        // behaviour is pinned in editor-core (T1514), and the
+        // timeout-error classification is pinned above.
+        assert_eq!(FFPROBE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(FFPROBE_TIMEOUT.as_secs(), 30);
+        assert!(!FFPROBE_TIMEOUT.is_zero());
+    }
+
+    #[test]
+    fn stderr_probe_timeout_const_is_thirty_seconds_parity_with_ffprobe_timeout() {
+        // Wiring pin without timing/sleep (T1544):
+        // `probe_with_program_timed_production` passes this const
+        // to `probe_with_program_timed`; parity with the JSON leg's
+        // `FFPROBE_TIMEOUT` is deliberate (same 30 s value).
+        assert_eq!(STDERR_PROBE_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(STDERR_PROBE_TIMEOUT, FFPROBE_TIMEOUT);
+        assert!(!STDERR_PROBE_TIMEOUT.is_zero());
+    }
+
+    #[test]
+    fn probe_with_program_timed_zero_timeout_is_no_signal_before_spawn() {
+        // "." exists (as a directory) but cannot be spawned as a
+        // program on any platform -- so a timeout `NoSignal` (not
+        // `SpawnFailed`) proves the zero timeout returned before
+        // any spawn attempt (mirrors the editor-core T1514
+        // zero-timeout test with "." as the ffprobe program).
+        let input = Path::new("clip.mp4");
+        match probe_with_program_timed(Path::new("."), input, Duration::ZERO) {
+            Err(ProbeAttemptFailure::NoSignal(msg)) => {
+                assert_eq!(
+                    msg,
+                    format!(
+                        "probe timed out after {:?}: {}",
+                        Duration::ZERO,
+                        input.display()
+                    )
+                );
+                assert_eq!(msg, "probe timed out after 0ns: clip.mp4");
+            }
+            other => panic!("expected NoSignal zero timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_with_program_timed_zero_timeout_precedes_missing_program_spawn() {
+        // Discrimination vs the JSON runner (T1514), by design:
+        // this leg has no `exists()` pre-check (bare names must
+        // resolve via PATH; see the fn doc), so zero-before-spawn
+        // takes precedence over the spawn failure a missing
+        // program would otherwise produce. The same missing
+        // program with a nonzero timeout is `SpawnFailed` (next
+        // test).
+        let missing = Path::new("definitely-missing-probe-t1544");
+        let input = Path::new("clip.mp4");
+        match probe_with_program_timed(missing, input, Duration::ZERO) {
+            Err(ProbeAttemptFailure::NoSignal(msg)) => {
+                assert_eq!(
+                    msg,
+                    format!(
+                        "probe timed out after {:?}: {}",
+                        Duration::ZERO,
+                        input.display()
+                    )
+                );
+            }
+            other => panic!("expected NoSignal zero-timeout precedence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_with_program_timed_missing_program_spawn_failed_parity_with_attempt() {
+        // Exact string parity with the unbounded attempt for the
+        // same missing program/input: both map the OS spawn error
+        // to `SpawnFailed("could not run {program}: {error}")`.
+        let missing = "definitely-missing-probe-t1544";
+        let input = Path::new("clip.mp4");
+        let timed =
+            probe_with_program_timed(Path::new(missing), input, Duration::from_secs(5));
+        let attempt = probe_with_program_attempt(missing, input);
+        match (timed, attempt) {
+            (
+                Err(ProbeAttemptFailure::SpawnFailed(timed_msg)),
+                Err(ProbeAttemptFailure::SpawnFailed(attempt_msg)),
+            ) => {
+                assert_eq!(timed_msg, attempt_msg);
+                assert!(
+                    timed_msg.starts_with(&format!("could not run {missing}: ")),
+                    "unexpected: {timed_msg}"
+                );
+                assert!(!timed_msg.contains("timed out"), "unexpected: {timed_msg}");
+            }
+            (timed, attempt) => {
+                panic!("expected SpawnFailed from both, timed={timed:?} attempt={attempt:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn probe_with_program_timed_directory_program_is_spawn_failed_not_timeout() {
+        // Same "." program as the zero-timeout test, nonzero
+        // timeout: now the spawn is attempted and fails, proving
+        // the zero case above discriminates before-spawn timeout
+        // from spawn failure (mirrors editor-core T1514).
+        match probe_with_program_timed(
+            Path::new("."),
+            Path::new("clip.mp4"),
+            Duration::from_secs(5),
+        ) {
+            Err(ProbeAttemptFailure::SpawnFailed(msg)) => {
+                assert!(msg.starts_with("could not run .: "), "unexpected: {msg}");
+                assert!(!msg.contains("timed out"), "unexpected: {msg}");
+            }
+            other => panic!("expected SpawnFailed for directory program, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_one_stderr_timeout_no_signal_surfaces_as_final_error() {
+        // Caller level (T1544): the timed stderr fn returns its
+        // timeout directly as `NoSignal` (no classify step applies
+        // to this leg), and `probe_one_with`'s existing `NoSignal`
+        // arm records it as the preferred final error verbatim.
+        // Bare "ffmpeg" nominates no JSON candidate, isolating
+        // the stderr leg; the fake stands in for the concrete
+        // timed fn's zero-timeout string (pinned directly above).
+        let input = Path::new("clip.mp4");
+        let timeout_msg = format!(
+            "probe timed out after {:?}: {}",
+            Duration::ZERO,
+            input.display()
+        );
+        let expected = timeout_msg.clone();
+        let (probe, error) = probe_one_with(
+            &["ffmpeg".to_string()],
+            input,
+            |_candidate: &Path, _input: &Path| -> Result<MediaProbe, String> {
+                panic!("JSON leg must not run without a candidate")
+            },
+            move |_program: &str, _input: &Path| -> Result<MediaProbe, ProbeAttemptFailure> {
+                Err(ProbeAttemptFailure::NoSignal(timeout_msg.clone()))
+            },
+        );
+        assert!(probe.is_none());
+        assert_eq!(error.as_deref(), Some(expected.as_str()));
+        assert_eq!(expected, "probe timed out after 0ns: clip.mp4");
     }
 
     #[test]

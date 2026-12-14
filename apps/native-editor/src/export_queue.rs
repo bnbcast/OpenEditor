@@ -56,6 +56,14 @@
 //!   failure, or a missing/empty output file all land in `Failed` with a
 //!   named message; `Done` is written only after
 //!   `crate::export::check_output_file` passes.
+//! - [`run_next_in_background_native`] + [`NativeExportPlan`]: the
+//!   native-direct (cuts-only timeline) runner
+//!   (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1, §3): steps the
+//!   `crate::export` stage runners (mixdown, optional loudness, video,
+//!   mux, finish) for one extracted plan under one temp dir, maps stage
+//!   endpoints onto `Running{progress01}` with the spec weights
+//!   ([`stage_progress01`]), polls the runner cancel flag between
+//!   stages, and records loudness fallbacks as the job `warning`.
 //!
 //! A queue job carries [`ExportSettings`] only -- no frame source -- so
 //! the real runner needs the caller's frame provider, supplied at start
@@ -499,8 +507,9 @@ impl ExportQueue {
     /// concurrent claims serialize on the lock and the second necessarily
     /// observes the first's `Running` state. This shared helper is the
     /// one guard point for the injected-closure runner, the
-    /// [`ExportRunner`] runner, and (via the closure runner) the
-    /// no-provider default runner alike.
+    /// [`ExportRunner`] runner, the native runner
+    /// ([`run_next_in_background_native`]), and (via the closure runner)
+    /// the no-provider default runner alike.
     fn claim_next_single_flight(&mut self) -> Option<(ExportJobId, ExportSettings)> {
         if self.has_running_job() {
             return None;
@@ -2190,6 +2199,275 @@ impl ExportRunner {
         self.execute(settings, Some(provider), &mut on_progress)
     }
 
+    /// Run one native-direct export synchronously (T1535,
+    /// EXPORT-RUNNER-INTEGRATION-SPEC Phase 1 §3/§6/§7): step the
+    /// `crate::export` stage runners for `plan` -- stage `'mixdown'`
+    /// (only for a non-empty `plan.audio_clips`), optional stage
+    /// `'loudness'` (only when the runner's loudnorm toggle is on and
+    /// a mixdown WAV was produced), stage `'video'`, stage `'mux'`, then
+    /// stage `'finish'` -- under one job-unique
+    /// [`crate::export::TempExportDir`] whose `Drop` removes the
+    /// scratch tree on every terminal path (spec §5), and return
+    /// `settings.output_path`. `settings` is the claimed job's own:
+    /// its `output_path` is the finish destination (callers pass the
+    /// job settings, as on the legacy path), its `format` names the
+    /// video intermediate and its `audio_bitrate_kbps` feeds the mux.
+    ///
+    /// The `crate::export::run_native_export_stages` orchestrator runs
+    /// the same §3 sequence, but its stage runners are blocking
+    /// `Command::output` spawns with no progress callback and no
+    /// cancel token -- its docs assign progress, cancellation and the
+    /// loudness-fallback warning slot to the queue integrator wrapping
+    /// it. This method is that integrator at stage granularity: it
+    /// calls the same public stage runners one at a time so it can
+    /// (a) report each stage endpoint through `on_progress` mapped by
+    /// [`stage_progress01`] (spec §6 weights, renormalised over the
+    /// stages that run; endpoints only, because the blocking stage
+    /// runners expose no intra-stage fraction -- the LOUDNORM-RUNNER
+    /// §6.4 endpoints-only precedent), monotonically non-decreasing;
+    /// (b) poll the cancel flag before every stage, after the
+    /// loudness pass, and before `'finish'` (spec §7 in the form the
+    /// blocking stage runners allow: a cancel landing mid-stage takes
+    /// effect when that stage returns, never starting the next one --
+    /// the ≤50 ms child-kill of the legacy pipe runner is not
+    /// available here, as `crate::export`'s stage docs note); and
+    /// (c) degrade a failed loudness stage to the unnormalized
+    /// mixdown with the stage-named fallback notice in the runner
+    /// warning slot (see [`ExportRunner::take_warning`]), which
+    /// [`run_next_in_background_native`] copies onto the job -- the
+    /// native mux builder emits no single-pass `-af`, so the raw
+    /// mixdown, not a single-pass normalization, is the honest
+    /// fallback on this path. Loudnorm on with no mixdown WAV records
+    /// the spec's no-audio warning and exports video-only.
+    ///
+    /// ffmpeg is `config.ffmpeg_program` and must be an existing path
+    /// (the stage runners `exists()`-check it before spawning, so a
+    /// bare `PATH` name fails named at the first stage that needs it).
+    /// The legacy-only runner inputs (`config.wav_path`,
+    /// `config.total_frames`, `config.duration_sec`, effects,
+    /// burn-in) are ignored here: `total_frames == 0` is the expected
+    /// native config and must not trip the legacy pipe gate (spec §6).
+    /// Errors are stage-named exactly once (spec §8; the mixdown
+    /// runner's bare errors are wrapped unless already prefixed);
+    /// cancel is the bare [`EXPORT_CANCELLED_ERROR`]. Blocking: call
+    /// on a worker thread. `on_progress` runs on the calling thread
+    /// and must not panic.
+    pub fn run_native<P>(
+        &self,
+        settings: &ExportSettings,
+        plan: &NativeExportPlan,
+        on_progress: P,
+    ) -> Result<PathBuf, String>
+    where
+        P: FnMut(f32) + Send,
+    {
+        let mut on_progress = on_progress;
+        self.execute_native(settings, plan, &mut on_progress)
+    }
+
+    fn execute_native<P>(
+        &self,
+        settings: &ExportSettings,
+        plan: &NativeExportPlan,
+        on_progress: &mut P,
+    ) -> Result<PathBuf, String>
+    where
+        P: FnMut(f32),
+    {
+        // Reused-runner slot discipline, as in `execute`: clear on entry.
+        self.set_runner_warning(None);
+        if self.is_cancelled() {
+            return Err(EXPORT_CANCELLED_ERROR.to_string());
+        }
+        // Pre-validation before any stage/spawn (spec §8), mirroring
+        // `run_native_export_stages`' up-front destination check.
+        if settings.output_path.as_os_str().is_empty() {
+            return Err("stage 'finish': output path must not be empty".to_string());
+        }
+        let ffmpeg = PathBuf::from(self.config.ffmpeg_program.clone());
+        // Held across every `?` below: drop removes the scratch tree
+        // on success, stage error, cancel and unwind alike (spec §5).
+        let temp = crate::export::TempExportDir::create("native-export")?;
+        let stages_run = plan.stages_run(self.loudnorm);
+        let mixdown_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Mixdown);
+        let loudness_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Loudness);
+        // `plan.stages_run` always appends Video then Mux.
+        let video_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Video)
+            .expect("video stage always runs (plan::stages_run)");
+        let mux_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Mux)
+            .expect("mux stage always runs (plan::stages_run)");
+        let mut last_progress = 0.0_f32;
+
+        // Stage 'mixdown' -- skipped entirely when the plan carries
+        // no audio clips (spec §3). Its runner's errors arrive
+        // unprefixed upstream, so wrap exactly once (the same guard
+        // `run_native_export_stages` applies).
+        let mut mixdown_produced = false;
+        if !plan.audio_clips.is_empty() {
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            if let Some(index) = mixdown_index {
+                forward_native_progress(
+                    &mut last_progress,
+                    &stages_run,
+                    index,
+                    0.0,
+                    &mut *on_progress,
+                );
+            }
+            crate::audio_mixdown::run_mixdown_stage(
+                &ffmpeg,
+                &plan.audio_clips,
+                &temp.wav_path(),
+            )
+            .map_err(|error| {
+                if error.starts_with("stage 'mixdown':") {
+                    error
+                } else {
+                    format!("stage 'mixdown': {error}")
+                }
+            })?;
+            mixdown_produced = true;
+            if let Some(index) = mixdown_index {
+                forward_native_progress(
+                    &mut last_progress,
+                    &stages_run,
+                    index,
+                    1.0,
+                    &mut *on_progress,
+                );
+            }
+        }
+
+        // Stage 'loudness' -- measured two-pass over the mixdown WAV
+        // when requested; failure degrades to the unnormalized
+        // mixdown plus the warning slot (spec §8.1 fallback matrix as
+        // reachable on the native path; see `run_native` docs),
+        // never to a failed job by itself.
+        let mut loudnorm_produced = false;
+        if self.loudnorm && mixdown_produced {
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            if let Some(index) = loudness_index {
+                forward_native_progress(
+                    &mut last_progress,
+                    &stages_run,
+                    index,
+                    0.0,
+                    &mut *on_progress,
+                );
+            }
+            match crate::export::run_loudnorm_two_pass_stage(
+                &ffmpeg,
+                &temp.wav_path(),
+                &temp.loudnorm_wav_path(),
+            ) {
+                Ok(()) => loudnorm_produced = true,
+                Err(error) => {
+                    // Cancel during the blocking pass: no fallback
+                    // encode starts (LOUDNORM spec §8.1 cancel row).
+                    if self.is_cancelled() {
+                        return Err(EXPORT_CANCELLED_ERROR.to_string());
+                    }
+                    self.set_runner_warning(Some(native_loudness_fallback_warning(
+                        &error,
+                    )));
+                }
+            }
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            if let Some(index) = loudness_index {
+                forward_native_progress(
+                    &mut last_progress,
+                    &stages_run,
+                    index,
+                    1.0,
+                    &mut *on_progress,
+                );
+            }
+        } else if self.loudnorm {
+            // Requested but nothing to measure: no mixdown WAV exists
+            // (the only way to reach here without one -- a failed
+            // mixdown already returned above).
+            self.set_runner_warning(Some(LOUDNORM_NO_AUDIO_WARNING.to_string()));
+        }
+
+        // Stage 'video'.
+        if self.is_cancelled() {
+            return Err(EXPORT_CANCELLED_ERROR.to_string());
+        }
+        forward_native_progress(
+            &mut last_progress,
+            &stages_run,
+            video_index,
+            0.0,
+            &mut *on_progress,
+        );
+        let video_path = temp.video_path_for_format(settings.format);
+        crate::export::run_concat_stage(&ffmpeg, &plan.video_clips, &video_path)?;
+        forward_native_progress(
+            &mut last_progress,
+            &stages_run,
+            video_index,
+            1.0,
+            &mut *on_progress,
+        );
+
+        // Stage 'mux' -- loudness WAV if the two-pass ran, else the
+        // raw mixdown WAV if produced, else video-only.
+        if self.is_cancelled() {
+            return Err(EXPORT_CANCELLED_ERROR.to_string());
+        }
+        forward_native_progress(
+            &mut last_progress,
+            &stages_run,
+            mux_index,
+            0.0,
+            &mut *on_progress,
+        );
+        let wav_opt = if loudnorm_produced {
+            Some(temp.loudnorm_wav_path())
+        } else if mixdown_produced {
+            Some(temp.wav_path())
+        } else {
+            None
+        };
+        let partial = temp.partial_output_path(&settings.output_path);
+        crate::export::run_final_mux_stage(
+            &ffmpeg,
+            &video_path,
+            wav_opt.as_deref(),
+            &partial,
+            settings,
+        )?;
+        forward_native_progress(
+            &mut last_progress,
+            &stages_run,
+            mux_index,
+            1.0,
+            &mut *on_progress,
+        );
+
+        // Stage 'finish' -- promote the partial; the user's previous
+        // output stayed untouched until this rename/copy.
+        if self.is_cancelled() {
+            return Err(EXPORT_CANCELLED_ERROR.to_string());
+        }
+        crate::export::TempExportDir::finish(&partial, &settings.output_path)?;
+        Ok(settings.output_path.clone())
+    }
+
     fn execute<P>(
         &self,
         settings: &ExportSettings,
@@ -2614,6 +2892,275 @@ where
                     }
                     // A job the user cancelled (state) while this ran
                     // keeps `Cancelled`: finish_claimed no-ops on it.
+                    queue.finish_claimed(id, result);
+                }
+            }
+            id
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            let mut queue = lock_queue(&queue);
+            queue.restore_queued(id);
+            None
+        }
+    }
+}
+
+/// One stage of the native-direct export pipeline
+/// (EXPORT-RUNNER-INTEGRATION-SPEC §3), in execution order. `'finish'`
+/// (the temp-to-output promotion) carries no progress weight of its
+/// own -- `'mux'` completing already reports the full fraction -- so
+/// it is not a variant here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeExportStage {
+    /// Stage `'mixdown'`: timeline audio rendered to one WAV
+    /// (`crate::audio_mixdown::run_mixdown_stage`); skipped entirely
+    /// for a video-only plan.
+    Mixdown,
+    /// Stage `'loudness'`: measured two-pass loudnorm over the
+    /// mixdown WAV (`crate::export::run_loudnorm_two_pass_stage`,
+    /// measure+apply combined -- the blocking runner reports no
+    /// intra-pass fraction, so the LOUDNORM table's measure 3% +
+    /// apply 2% arrive as this stage's single 5% endpoint step).
+    /// Runs only when loudnorm was requested and a WAV was produced.
+    Loudness,
+    /// Stage `'video'`: cuts-only concat of the video clips
+    /// (`crate::export::run_concat_stage`).
+    Video,
+    /// Stage `'mux'`: video intermediate (+ optional WAV) muxed to
+    /// the scratch partial (`crate::export::run_final_mux_stage`).
+    Mux,
+}
+
+/// Spec progress weight of one native stage (EXPORT §6, with the
+/// LOUDNORM §6.4 native row): mixdown 10%, loudness 5% (measure 3% +
+/// apply 2%), video 80%, and mux 10% -- except 5% when loudness runs,
+/// keeping the loudness row at exactly 100% (10+3+2+80+5) before
+/// renormalisation over the stages that actually run.
+fn native_stage_weight(stage: NativeExportStage, loudness_runs: bool) -> f32 {
+    match stage {
+        NativeExportStage::Mixdown => 0.10,
+        NativeExportStage::Loudness => 0.05,
+        NativeExportStage::Video => 0.80,
+        NativeExportStage::Mux => {
+            if loudness_runs {
+                0.05
+            } else {
+                0.10
+            }
+        }
+    }
+}
+
+/// Map a stage-local fraction onto the job's overall `progress01`
+/// (EXPORT-RUNNER-INTEGRATION-SPEC §6): stages before `stage_index`
+/// contribute their full spec weight, the indexed stage contributes
+/// `stage_fraction` of its weight, and the sum is renormalised over
+/// `stages_run` (so a skipped mixdown stage hands its share to the
+/// stages that do run) and clamped to `0.0..=1.0` (a fraction above
+/// 1, a negative fraction, or a non-finite fraction follows
+/// [`clamp_progress01`]: >1 clamps, non-finite reads as 0).
+///
+/// `stage_index` is the position of the reporting stage within
+/// `stages_run`. An index past the end of `stages_run` reads as
+/// "past the last stage" (`1.0`); an empty run list is degenerate
+/// and reads as `0.0`. Pure and monotonic in `stage_fraction` for a
+/// fixed stage, and non-decreasing across stage boundaries in run
+/// order; callers forwarding out-of-order reports additionally keep
+/// a running maximum (see `forward_native_progress`), so the job
+/// percent never regresses (spec §6/§13.10).
+pub fn stage_progress01(
+    stage_index: usize,
+    stages_run: &[NativeExportStage],
+    stage_fraction: f32,
+) -> f32 {
+    if stages_run.is_empty() {
+        return 0.0;
+    }
+    if stage_index >= stages_run.len() {
+        return 1.0;
+    }
+    let loudness_runs = stages_run.contains(&NativeExportStage::Loudness);
+    let total: f32 = stages_run
+        .iter()
+        .map(|stage| native_stage_weight(*stage, loudness_runs))
+        .sum();
+    if !(total > 0.0) {
+        return 0.0;
+    }
+    let mut completed: f32 = stages_run[..stage_index]
+        .iter()
+        .map(|stage| native_stage_weight(*stage, loudness_runs))
+        .sum();
+    completed += clamp_progress01(stage_fraction)
+        * native_stage_weight(stages_run[stage_index], loudness_runs);
+    clamp_progress01(completed / total)
+}
+
+/// Forward one [`stage_progress01`] update through `on_progress`,
+/// keeping the reported fraction monotonic non-decreasing per job:
+/// `last` only ever moves forward (spec §6's guard against jittery
+/// or out-of-order stage reports), and the forwarded value is the
+/// guarded one.
+fn forward_native_progress<P>(
+    last: &mut f32,
+    stages_run: &[NativeExportStage],
+    stage_index: usize,
+    stage_fraction: f32,
+    on_progress: &mut P,
+) where
+    P: FnMut(f32),
+{
+    let next = stage_progress01(stage_index, stages_run, stage_fraction);
+    *last = (*last).max(next);
+    on_progress(*last);
+}
+
+/// Stage-named fallback notice for a failed native loudness stage
+/// (LOUDNORM-RUNNER-SPEC §8.2 slot): `stage_error` already carries
+/// the single `stage 'loudness': ` prefix from
+/// `crate::export::run_loudnorm_two_pass_stage`, so the notice keeps
+/// exactly one prefix and says plainly what shipped instead -- the
+/// unnormalized mixdown, because the native mux builder emits no
+/// single-pass loudnorm `-af` (the legacy ctx path's single-pass
+/// fallback wording would be false here).
+fn native_loudness_fallback_warning(stage_error: &str) -> String {
+    format!("{stage_error}; exporting the unnormalized mixdown instead")
+}
+
+/// The extracted native-export plan a queue job runs (T1535,
+/// EXPORT-RUNNER-INTEGRATION-SPEC §12 Phase 1/2): exactly the
+/// extractor's output -- the cuts-only video specs, the mixdown
+/// clips, and the timeline duration -- produced synchronously
+/// app-side before enqueueing (spec §12 Phase 2 routing; extractor
+/// errors are named `stage 'extract':` failures before any job is
+/// started, never a queue concern). [`run_next_in_background_native`]
+/// carries it onto the worker thread; the job itself still supplies
+/// the [`ExportSettings`] (output path/format/audio bitrate) at
+/// claim time, exactly like the legacy runners.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeExportPlan {
+    /// Video clips for stage `'video'`, in concat (slice) order.
+    pub video_clips: Vec<crate::export::ExportClipSpec>,
+    /// Audio clips for stage `'mixdown'`; empty means video-only
+    /// (the mixdown and loudness stages are skipped entirely).
+    pub audio_clips: Vec<crate::audio_mixdown::MixdownClip>,
+    /// Timeline duration in seconds (the extractor's
+    /// `max(max_clip_end, duration)`): the spec §6 progress
+    /// denominator. The built stage runners derive their own ends
+    /// and report no intra-stage fraction through the queue, so the
+    /// progress mapping currently consumes stage endpoints only;
+    /// the field rides along so a future intra-stage source (e.g.
+    /// `-progress` parsing) needs no plan-shape change.
+    pub duration_sec: f64,
+}
+
+impl NativeExportPlan {
+    /// A plan from the extractor's three outputs, verbatim (no
+    /// validation here: the stage builders name invalid clips
+    /// pre-spawn under their own stage prefixes).
+    pub fn new(
+        video_clips: Vec<crate::export::ExportClipSpec>,
+        audio_clips: Vec<crate::audio_mixdown::MixdownClip>,
+        duration_sec: f64,
+    ) -> Self {
+        Self {
+            video_clips,
+            audio_clips,
+            duration_sec,
+        }
+    }
+
+    /// The stages this plan runs, in order, for a loudnorm toggle:
+    /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
+    /// toggle is on *and* there are audio clips to measure,
+    /// `'video'` and `'mux'` always.
+    fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
+        let mut stages = Vec::with_capacity(4);
+        if !self.audio_clips.is_empty() {
+            stages.push(NativeExportStage::Mixdown);
+            if loudness {
+                stages.push(NativeExportStage::Loudness);
+            }
+        }
+        stages.push(NativeExportStage::Video);
+        stages.push(NativeExportStage::Mux);
+        stages
+    }
+}
+
+impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64)>
+    for NativeExportPlan
+{
+    /// The extractor's `(video, audio, duration_sec)` tuple, verbatim.
+    fn from(
+        (video_clips, audio_clips, duration_sec): (
+            Vec<crate::export::ExportClipSpec>,
+            Vec<crate::audio_mixdown::MixdownClip>,
+            f64,
+        ),
+    ) -> Self {
+        Self::new(video_clips, audio_clips, duration_sec)
+    }
+}
+
+/// Claim the next queued job and run it on a background thread with
+/// the native-direct pipeline for `plan`
+/// (EXPORT-RUNNER-INTEGRATION-SPEC Phase 1 §12 sibling
+/// `run_next_in_background_native(queue, runner, plan, settings)`):
+/// the claim is synchronous (the job reads `Running{progress01: 0.0}`
+/// before this returns, single-flight exactly like
+/// [`run_next_in_background_with_runner`]), the worker steps the
+/// §3 stages via [`ExportRunner::run_native`] with the claimed job's
+/// own settings as the `settings` (output path, format and mux
+/// bitrate -- the spec sketch's fourth parameter, supplied by the
+/// claim as on every other runner here), stage endpoints update
+/// `Running{progress01}` through [`stage_progress01`], and the
+/// outcome writes back as `Done` / `Failed` (stage-named) /
+/// `Cancelled` when the runner's cancel flag stopped the run
+/// ([`EXPORT_CANCELLED_ERROR`] is never recorded as `Failed`). A
+/// loudness degradation recorded in the runner's warning slot is
+/// copied onto the job via [`ExportQueue::set_warning`] (T1451)
+/// before that write-back, so it survives on the terminal job. The
+/// returned handle yields the claimed job's id; `None` (a job
+/// already running, an empty queue, or a thread-spawn failure with
+/// the claim restored to `Queued`) drops `plan` uncalled and spawns
+/// no ffmpeg.
+pub fn run_next_in_background_native(
+    queue: Arc<Mutex<ExportQueue>>,
+    runner: Arc<ExportRunner>,
+    plan: NativeExportPlan,
+) -> Option<JoinHandle<ExportJobId>> {
+    let claimed = {
+        let mut queue = lock_queue(&queue);
+        queue.claim_next_single_flight()
+    };
+    let (id, settings) = claimed?;
+
+    let worker_queue = Arc::clone(&queue);
+    let progress_queue = Arc::clone(&queue);
+    let spawned = thread::Builder::new()
+        .name("export-queue-runner".to_string())
+        .spawn(move || {
+            let result = runner.run_native(&settings, &plan, move |progress01: f32| {
+                let mut queue = lock_queue(&progress_queue);
+                let _ = queue.set_progress(id, progress01);
+            });
+            let warning = runner.take_warning();
+            {
+                let mut queue = lock_queue(&worker_queue);
+                if runner.is_cancelled() {
+                    queue.finish_as_cancelled(id);
+                } else {
+                    // Surface the runner's recorded warning (e.g.
+                    // the loudness fallback / no-audio notice) on
+                    // the job before the terminal write-back; a
+                    // user-cancelled job keeps `Cancelled` through
+                    // finish_claimed below (T1451 slot).
+                    if let Some(warning) = warning {
+                        queue.set_warning(id, Some(warning));
+                    }
                     queue.finish_claimed(id, result);
                 }
             }
@@ -5369,5 +5916,349 @@ mod tests {
         assert_eq!(restored.get(running).unwrap().state, JobState::Cancelled);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- native-direct queue runner (T1535, spec Phase 1) ----------
+    // Deterministic error paths only (like the ExportRunner tests
+    // above and export.rs's stage tests): a bogus ffmpeg program
+    // fails named at the first stage that needs the binary, so no
+    // real ffmpeg is ever executed. Adapted from
+    // `runner_missing_ffmpeg_fails_job_with_spawn_message_...` and
+    // the loudness fallback harness (`..._falls_back_single_pass_
+    // and_warns_job`): same shared-queue / handle-join / state_of
+    // shape, with bogus-ffmpeg `OsString` in the runner config.
+
+    fn native_missing_ffmpeg_program() -> OsString {
+        OsString::from("openreel-t1535-no-such-ffmpeg-program")
+    }
+
+    fn native_video_clip() -> crate::export::ExportClipSpec {
+        crate::export::ExportClipSpec {
+            source: PathBuf::from("a.mp4"),
+            in_sec: 0.0,
+            out_sec: 2.0,
+            timeline_start: 0.0,
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    fn native_audio_clip() -> crate::audio_mixdown::MixdownClip {
+        crate::audio_mixdown::MixdownClip::new(PathBuf::from("a.wav"), 0.0, 2.0, 0.0)
+    }
+
+    fn native_plan(with_audio: bool) -> NativeExportPlan {
+        NativeExportPlan::new(
+            vec![native_video_clip()],
+            if with_audio {
+                vec![native_audio_clip()]
+            } else {
+                Vec::new()
+            },
+            2.0,
+        )
+    }
+
+    fn native_runner() -> ExportRunner {
+        ExportRunner::new(ExportRunnerConfig {
+            ffmpeg_program: native_missing_ffmpeg_program(),
+            wav_path: None,
+            duration_sec: 2.0,
+            // Native jobs carry no frame count: `total_frames == 0`
+            // must never trip the legacy pipe gate on this path.
+            total_frames: 0,
+        })
+    }
+
+    /// A pre-existing output file with sentinel bytes, unique per
+    /// test tag + process: failed/cancelled native runs must leave
+    /// it byte-identical (spec §5/§13.11).
+    fn native_sentinel_output(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-t1535-{tag}-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"previous good export").expect("sentinel output writes");
+        path
+    }
+
+    #[test]
+    fn native_missing_ffmpeg_with_audio_fails_job_at_mixdown_stage_and_preserves_output() {
+        let output = native_sentinel_output("mixdown");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            native_plan(true),
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert_eq!(
+                    error,
+                    format!(
+                        "stage 'mixdown': ffmpeg not found: {}",
+                        native_missing_ffmpeg_program().to_string_lossy()
+                    )
+                );
+                assert_eq!(error.matches("stage 'mixdown':").count(), 1, "{error}");
+                assert!(!error.contains("total_frames"), "{error}");
+                assert!(!error.contains(FRAME_PROVIDER_NOT_WIRED_ERROR), "{error}");
+            }
+            other => panic!("expected Failed at stage 'mixdown', got {other:?}"),
+        }
+        assert_eq!(runner.take_warning(), None, "no fallback warning on this path");
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_missing_ffmpeg_video_only_fails_at_video_stage() {
+        // Empty audio plan: stage 'mixdown' is skipped entirely, so
+        // the missing binary first surfaces at stage 'video'.
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let queue = shared(queue);
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            native_plan(false),
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert_eq!(
+                    error,
+                    format!(
+                        "stage 'video': ffmpeg not found: {}",
+                        native_missing_ffmpeg_program().to_string_lossy()
+                    )
+                );
+                assert!(!error.contains("mixdown"), "{error}");
+            }
+            other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_loudnorm_without_audio_warns_no_audio_and_fails_at_video_stage() {
+        // Loudnorm requested but the plan has no audio clips: the
+        // loudness stage is skipped, the spec's no-audio warning
+        // lands on the job (T1451 slot, via the runner slot), and
+        // the bogus ffmpeg then fails the job at stage 'video' --
+        // mirroring the legacy no-WAV loudnorm harness above.
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner().with_loudnorm(true));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            native_plan(false),
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert!(
+                    error.starts_with("stage 'video': ffmpeg not found:"),
+                    "{error}"
+                );
+            }
+            other => panic!("expected Failed at stage 'video', got {other:?}"),
+        }
+        let locked = lock(&queue);
+        assert_eq!(
+            job_warning(&locked, id),
+            Some("loudness normalize ignored: no audio track in this export")
+        );
+        drop(locked);
+        assert_eq!(runner.take_warning(), None, "wrapper consumed the slot");
+    }
+
+    #[test]
+    fn native_pre_cancelled_runner_lands_cancelled_not_failed_and_preserves_output() {
+        // Cancel token handling (spec §7 as the blocking stage
+        // runners allow): a flag set before the run stops it at the
+        // first pre-stage check -- `Cancelled`, never `Failed` --
+        // and the sentinel output is untouched (no stage ran).
+        let output = native_sentinel_output("cancelled");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        runner.cancel();
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            native_plan(true),
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+        assert_eq!(
+            state_of(&queue, id),
+            JobState::Cancelled,
+            "cancelled is never recorded as Failed"
+        );
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_empty_output_fails_at_finish_stage_before_any_spawn() {
+        let runner = native_runner();
+        let mut reported: Vec<f32> = Vec::new();
+        let err = runner
+            .run_native(&settings(""), &native_plan(true), |progress01: f32| {
+                reported.push(progress01);
+            })
+            .expect_err("an empty output must be rejected before any stage runs");
+        assert_eq!(err, "stage 'finish': output path must not be empty");
+        assert!(reported.is_empty(), "no stage ran, so no progress: {reported:?}");
+    }
+
+    #[test]
+    fn native_runner_refuses_on_empty_queue_and_single_flight() {
+        // Empty queue: `None`, plan dropped uncalled.
+        let queue = shared(ExportQueue::new());
+        let refused = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            native_plan(true),
+        );
+        assert!(refused.is_none(), "no queued job to claim");
+
+        // A job already Running holds the single flight: the native
+        // entry point refuses without touching the queued job.
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("render/running.mp4"), "Running");
+        let queued = queue.enqueue(settings("render/queued.mp4"), "Queued");
+        queue.jobs[0].state = JobState::Running { progress01: 0.5 };
+        let queue = shared(queue);
+
+        let refused = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::new(native_runner()),
+            native_plan(true),
+        );
+        assert!(refused.is_none(), "single-flight refusal while running");
+        assert_eq!(
+            state_of(&queue, running),
+            JobState::Running { progress01: 0.5 }
+        );
+        assert_eq!(state_of(&queue, queued), JobState::Queued);
+    }
+
+    #[test]
+    fn stage_progress01_weights_renormalise_skip_and_clamp() {
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // No loudness: mixdown .10 / video .80 / mux .10 (spec §6).
+        let run = [Mixdown, Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 0.0), 0.0));
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.10));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.10));
+        assert!(approx(stage_progress01(1, &run, 0.5), 0.50));
+        assert!(approx(stage_progress01(1, &run, 1.0), 0.90));
+        assert!(approx(stage_progress01(2, &run, 0.0), 0.90));
+        assert!(approx(stage_progress01(2, &run, 1.0), 1.0));
+        // Fractions above 1 clamp (spec §13.10).
+        assert!(approx(stage_progress01(0, &run, 2.0), 0.10));
+        assert!(approx(stage_progress01(2, &run, 5.0), 1.0));
+        // Monotonic across stage boundaries in run order.
+        let endpoints: Vec<f32> = (0..run.len())
+            .map(|index| stage_progress01(index, &run, 1.0))
+            .collect();
+        assert!(
+            endpoints.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{endpoints:?}"
+        );
+
+        // Mixdown skipped: renormalised over video/mux (.80/.90).
+        let run = [Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 1.0), 1.0));
+
+        // Loudness row (LOUDNORM §6.4 native): 10 / (3+2) / 80 / 5.
+        let run = [Mixdown, Loudness, Video, Mux];
+        assert!(approx(stage_progress01(1, &run, 1.0), 0.15));
+        assert!(approx(stage_progress01(2, &run, 1.0), 0.95));
+        assert!(approx(stage_progress01(3, &run, 0.0), 0.95));
+        assert!(approx(stage_progress01(3, &run, 1.0), 1.0));
+
+        // Forwarding keeps the job percent monotonic even when a
+        // late, out-of-order report arrives (spec §6 guard).
+        let run = [Mixdown, Video, Mux];
+        let mut last = 0.0_f32;
+        let mut seen: Vec<f32> = Vec::new();
+        forward_native_progress(&mut last, &run, 2, 1.0, &mut |value: f32| {
+            seen.push(value);
+        });
+        forward_native_progress(&mut last, &run, 0, 0.0, &mut |value: f32| {
+            seen.push(value);
+        });
+        assert_eq!(seen, vec![1.0, 1.0], "reverse-order reports never regress");
+    }
+
+    #[test]
+    fn native_plan_from_extractor_tuple_and_stage_selection() {
+        // The app-side extractor tuple converts verbatim (spec §4).
+        let plan: NativeExportPlan = (
+            vec![native_video_clip()],
+            vec![native_audio_clip()],
+            2.0,
+        )
+            .into();
+        assert_eq!(plan.video_clips, vec![native_video_clip()]);
+        assert_eq!(plan.audio_clips, vec![native_audio_clip()]);
+        assert_eq!(plan.duration_sec, 2.0);
+
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+        assert_eq!(
+            native_plan(true).stages_run(true),
+            vec![Mixdown, Loudness, Video, Mux]
+        );
+        assert_eq!(native_plan(true).stages_run(false), vec![Mixdown, Video, Mux]);
+        // No audio: mixdown skipped, and loudness has nothing to measure.
+        assert_eq!(native_plan(false).stages_run(true), vec![Video, Mux]);
+        assert_eq!(native_plan(false).stages_run(false), vec![Video, Mux]);
+    }
+
+    #[test]
+    fn native_loudness_fallback_warning_names_stage_once_and_raw_mixdown() {
+        let warning = native_loudness_fallback_warning(
+            "stage 'loudness': measure failed: ffmpeg not found: /nope/ffmpeg",
+        );
+        assert_eq!(
+            warning,
+            "stage 'loudness': measure failed: ffmpeg not found: /nope/ffmpeg; \
+             exporting the unnormalized mixdown instead"
+        );
+        assert_eq!(warning.matches("stage 'loudness':").count(), 1, "{warning}");
+        assert!(
+            !warning.contains("falling back to single-pass"),
+            "the native mux has no single-pass loudnorm fallback: {warning}"
+        );
     }
 }

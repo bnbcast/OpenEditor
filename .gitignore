@@ -139,6 +139,7 @@ key.properties
 credentials.json
 google-services.json
 apps/mobile/android/keystore.properties
+apps/native-editor/android/keystore.properties
 
 # Installer/archive artifacts
 *.dmg

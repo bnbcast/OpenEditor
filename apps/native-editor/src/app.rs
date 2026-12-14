@@ -4681,7 +4681,8 @@ impl NativeEditorApp {
                         self.audio_preview.load_source(&ffmpeg, path);
                     } else if path
                         .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
                     {
                         // No real ffmpeg path but the source is
                         // already WAV: stream it directly.
@@ -7000,6 +7001,186 @@ mod tests {
             (app.export_dialog.settings.width, app.export_dialog.settings.height),
             (1080, 1920)
         );
+    }
+
+    #[test]
+    fn blank_bundle3b_fields_start_idle() {
+        // T1528 bundle-3B fields: AI worker routing armed, WB neutral,
+        // audio sink lazy (nothing loaded/probed in `blank`).
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.ai_chat_state.send_mode,
+            crate::ai_chat::ChatSendMode::Worker
+        );
+        assert!(!app.ai_worker.is_pending());
+        assert!(!app.ai_settings.api_key_set);
+        assert_eq!(
+            app.color_wb,
+            crate::color::ColorPanelState::default(),
+            "WB adoption must be behaviour-neutral at startup"
+        );
+        assert!(!app.audio_preview.is_loaded());
+        assert_eq!(app.audio_source_key, None);
+    }
+
+    #[test]
+    fn update_mcp_mirrors_timeline_clips_before_lock() {
+        // T1348: `update_mcp` projects mirror clips into the shared
+        // snapshot (index/label/start/duration).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        app.mcp_state = Some(Arc::clone(&state));
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            1.5,
+            2.25,
+            "first",
+            egui::Color32::RED,
+        ));
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            4.0,
+            0.5,
+            "second",
+            egui::Color32::BLUE,
+        ));
+        app.update_mcp();
+        let guard = state.lock().expect("mcp state lock");
+        assert_eq!(guard.clips.len(), 2);
+        assert_eq!(guard.clips[0].index, 0);
+        assert_eq!(guard.clips[0].label, "first");
+        assert!((guard.clips[0].start_sec - 1.5).abs() < 1e-6);
+        assert!((guard.clips[0].duration_sec - 2.25).abs() < 1e-6);
+        assert_eq!(guard.clips[1].index, 1);
+        assert_eq!(guard.clips[1].label, "second");
+    }
+
+    #[test]
+    fn open_export_dialog_seeds_format_and_dir_from_settings() {
+        // §S3: supported stored format seeds the dialog; the output
+        // directory seeds a parent-less dialog path.
+        let mut settings = settings::Settings::default();
+        settings.export_format = "mkv".to_string();
+        settings.last_export_dir = Some("/tmp/exports".to_string());
+        let mut app = NativeEditorApp::blank(settings);
+        app.open_export_dialog();
+        assert_eq!(
+            app.export_dialog.settings.format,
+            crate::export::ExportFormat::Mkv
+        );
+        assert_eq!(
+            app.export_dialog.settings.output_path.parent(),
+            Some(std::path::Path::new("/tmp/exports"))
+        );
+
+        // §S3.1 trap: stored mov/webm must not be silently coerced —
+        // dialog format unchanged, status names the stored value.
+        let mut settings = settings::Settings::default();
+        settings.export_format = "webm".to_string();
+        let mut app = NativeEditorApp::blank(settings);
+        app.export_dialog.settings.format = crate::export::ExportFormat::Mkv;
+        app.open_export_dialog();
+        assert_eq!(
+            app.export_dialog.settings.format,
+            crate::export::ExportFormat::Mkv,
+            "unsupported stored format must keep the dialog format"
+        );
+        assert!(
+            app.status_line.contains("webm") && app.status_line.contains("not supported"),
+            "{}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn apply_template_by_id_flushes_mirror_edits_first() {
+        // T1396 residual 1: an unsynced mirror drag must survive the
+        // template apply's rebuild (flush before apply).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips.push(model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "clip one".to_string(),
+            0.0,
+            4.0,
+        ));
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.timeline_clips.len(), 1);
+        app.timeline_clips[0].start_sec = 5.0;
+        app.apply_template_by_id("builtin-slideshow");
+        let model_clip = app
+            .project_file
+            .as_ref()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == "clip-1")
+            .expect("seeded clip survives template apply");
+        assert!(
+            (model_clip.start_time - 5.0).abs() < 1e-6,
+            "mirror drag flushed before apply, got {}",
+            model_clip.start_time
+        );
+    }
+
+    #[test]
+    fn start_export_typed_project_extract_err_is_named_no_spawn() {
+        // T1318 demux gate: a typed but ineligible project (empty
+        // timeline) fails by name with nothing spawned/enqueued.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.start_export();
+        let message = match &app.export_dialog.result {
+            Some(Err(message)) => message.clone(),
+            other => panic!("expected named extract failure, got {other:?}"),
+        };
+        assert!(
+            message.contains("stage 'extract':"),
+            "extractor error carries its stage prefix once: {message}"
+        );
+        assert_eq!(app.export_job_id, None);
+        assert!(app.export_runner.is_none());
+        assert!(app.export_handle.is_none());
+
+        // §10.5 burn-in reject on the native path (typed project).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.project_file = Some(minimal_project_file(&state));
+        app.export_dialog.burn_in_captions = true;
+        app.start_export();
+        match &app.export_dialog.result {
+            Some(Err(message)) => assert!(
+                message.contains("caption burn-in is not supported"),
+                "{message}"
+            ),
+            other => panic!("expected burn-in reject, got {other:?}"),
+        }
+        assert_eq!(app.export_job_id, None);
+    }
+
+    #[test]
+    fn sync_preview_audio_idle_without_source_is_noop() {
+        // T1435: with nothing selected/loaded the sync must not
+        // spawn, load, or panic — and it records the diff baseline.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.sync_preview_audio();
+        assert!(!app.audio_preview.is_loaded());
+        assert_eq!(app.audio_source_key, None);
+        assert!(app.audio_snapshot.is_some());
+        // Playing with no source: still no load/play attempt.
+        app.transport.play();
+        app.sync_preview_audio();
+        assert!(!app.audio_preview.is_loaded());
+        assert!(!app.audio_preview.is_playing());
     }
 
     #[test]

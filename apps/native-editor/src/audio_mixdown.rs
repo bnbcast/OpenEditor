@@ -14,7 +14,10 @@
 //! Integrator note: the builder and extractor in this module are pure
 //! (no filesystem, process, or environment access);
 //! [`run_mixdown_stage`] is the spawning counterpart for callers that
-//! already hold an explicit ffmpeg path. Wiring that goes through the
+//! already hold an explicit ffmpeg path; its additive observed sibling
+//! [`run_mixdown_stage_observed`] adds per-stage progress + cancellation
+//! (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7) via the shared
+//! `crate::export::spawn_with_progress` mechanics. Wiring that goes through the
 //! export queue can instead spawn the argv via
 //! [`crate::export::ffmpeg_program`] + [`crate::export::assembled_command`],
 //! verify the result with [`crate::export::check_output_file`], then feed
@@ -554,6 +557,61 @@ pub fn run_mixdown_stage(
             output_wav.display()
         )),
     }
+}
+
+/// Observed variant of [`run_mixdown_stage`] (stage `'mixdown'`,
+/// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same builder-first, then
+/// exists-check order as the plain runner, but the spawn goes through
+/// the shared `crate::export::spawn_with_progress` mechanics, so
+/// `observer` receives stage-local progress fractions and setting
+/// `observer.cancelled` kills and reaps the child at the next poll.
+/// The progress denominator is computed here from `clips` -- the
+/// furthest timeline end ([`MixdownClip::timeline_end_sec`]) -- since
+/// this signature takes no `duration_sec`.
+///
+/// Error naming differs from the plain runner's deliberately: every
+/// failure here is `stage 'mixdown': `-prefixed exactly once (§8),
+/// including the not-found, spawn, nonzero-exit (500-byte stderr tail),
+/// and output-verify errors -- the verify step is the shared
+/// [`crate::export::check_output_file`] wording, not
+/// [`run_mixdown_stage`]'s mixdown-specific empty/non-file messages.
+/// Cancellation is the one exception: a pre-set `observer.cancelled`
+/// (checked before the builder, so also before any spawn) or a flag
+/// raised mid-run yields the bare `export cancelled`
+/// (`crate::export::STAGE_CANCELLED_ERROR`, §8 "[no prefix; §7]") and,
+/// for a pre-set flag, no output file. The plain runner is unchanged
+/// (golden-pinned errors), so this variant duplicates its
+/// builder/exists prefix rather than delegating through a noop
+/// observer (accepted tradeoff).
+pub fn run_mixdown_stage_observed(
+    ffmpeg: &Path,
+    clips: &[MixdownClip],
+    output_wav: &Path,
+    observer: &crate::export::StageObserver,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(crate::export::STAGE_CANCELLED_ERROR.to_string());
+    }
+    let args = build_timeline_mixdown_args(clips, output_wav)
+        .map_err(|e| format!("stage 'mixdown': {e}"))?;
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'mixdown': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let duration_sec = clips
+        .iter()
+        .map(|clip| clip.timeline_end_sec())
+        .fold(0.0f64, f64::max);
+    crate::export::spawn_with_progress(
+        ffmpeg,
+        &args,
+        output_wav,
+        observer,
+        duration_sec,
+        "mixdown",
+    )
 }
 
 // --- Typed-model extraction (Phase 1b extractor) -----------------------------

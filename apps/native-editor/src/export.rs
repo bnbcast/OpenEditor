@@ -97,7 +97,16 @@
 //! [`TempExportDir`] (mixdown, optional loudness, video, mux, finish).
 //! [`run_native_export`] is the top-level entry point over it: it
 //! extracts the specs from a [`model::Project`], owns the temp dir,
-//! and delegates to [`run_native_export_stages`].
+//! and delegates to [`run_native_export_stages`]. The additive
+//! `*_observed` stage variants ([`run_concat_stage_observed`],
+//! [`run_final_mux_stage_observed`],
+//! [`run_loudnorm_two_pass_stage_observed`], and
+//! `crate::audio_mixdown::run_mixdown_stage_observed`) add per-stage
+//! progress + cancellation (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7) on
+//! top of the same builders; the plain `run_*_stage` functions are
+//! unchanged (their error strings are golden-pinned), so the spawn
+//! logic is deliberately duplicated rather than refactored through
+//! the observed path.
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -126,7 +135,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use crate::effects::EffectState;
 use crate::model;
@@ -2086,6 +2097,461 @@ pub fn run_loudnorm_two_pass_stage(
         .map_err(|e| format!("stage 'loudness': measure failed: {e}"))?;
     editor_core::audio_probe::apply_loudnorm_to_wav(ffmpeg, wav_in, wav_out, &measured)
         .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
+}
+
+/// Cancellation error returned by every observed stage runner, bare and
+/// deliberately *not* stage-prefixed: EXPORT-RUNNER-INTEGRATION-SPEC §8
+/// lists `export cancelled` with "[no prefix; §7]", and §7 names
+/// `Err(EXPORT_CANCELLED_ERROR)` -- the queue layer's constant
+/// (`crate::export_queue::EXPORT_CANCELLED_ERROR`, the same string).
+/// Every other observed-stage error carries the `stage '{name}': `
+/// prefix exactly once (§8); cancellation is the one exception.
+pub(crate) const STAGE_CANCELLED_ERROR: &str = "export cancelled";
+
+/// Per-stage progress + cancellation observer for the observed stage
+/// runners (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7).
+///
+/// `progress` receives *stage-local* fractions in `0.0..=1.0`,
+/// monotonically non-decreasing within one stage call: mapping a
+/// stage-local fraction onto the whole-job percent (stage weighting /
+/// renormalisation, spec §6) is the queue layer's job, not the stage
+/// runner's. `cancelled` is the job's shared flag: a stage checks it
+/// before spawning, between passes (loudness), and at every ≤50 ms
+/// poll while ffmpeg runs; the dialog/queue sets it, the stage only
+/// reads it.
+#[derive(Clone)]
+pub struct StageObserver {
+    /// Stage-local progress callback (`0.0..=1.0`).
+    pub progress: Arc<dyn Fn(f32) + Send + Sync>,
+    /// Shared cancellation flag (`true` = cancel at the next check).
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl StageObserver {
+    /// Observer from an explicit progress callback and cancellation flag
+    /// (typically the queue runner's shared `Arc<AtomicBool>`).
+    pub fn new(
+        progress: Arc<dyn Fn(f32) + Send + Sync>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            progress,
+            cancelled,
+        }
+    }
+
+    /// Observer that reports nothing and is never cancelled: the
+    /// "no progress possible" stand-in for callers holding
+    /// `&StageObserver` slots they do not want to drive.
+    pub fn noop() -> Self {
+        Self {
+            progress: Arc::new(|_fraction: f32| {}),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether cancellation has been requested on this observer.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Parse the media time out of one ffmpeg `-progress` `key=value` line,
+/// in microseconds: `out_time_us=<N>` verbatim, or
+/// `out_time=HH:MM:SS.ffffff` converted (fraction padded/truncated to
+/// six digits -- ffmpeg emits six).
+///
+/// Pure. Keys must sit at a token boundary (start of line or after
+/// whitespace), as in [`parse_progress_line`], so `xout_time_us=` and
+/// the distinct `out_time_ms=` key never match. Junk (`out_time_us=N/A`,
+/// non-numeric text), malformed times (missing fields, minutes/seconds
+/// `>= 60`), overflow, and *negative* values (`out_time_us=-5`,
+/// `out_time=-00:00:01.000000`) all yield `None` -- a negative media
+/// time is not a progress sample, unlike the stats-line parser's
+/// clamp-to-zero in [`parse_ffmpeg_time_token`].
+pub fn parse_progress_time_us(line: &str) -> Option<u64> {
+    if let Some(number) = extract_number_after_key(line, "out_time_us=") {
+        if let Ok(value) = number.parse::<u64>() {
+            return Some(value);
+        }
+        // Present but unparseable (negative, decimal, overflow): fall
+        // through to the `out_time=` spelling, which cannot match an
+        // `out_time_us=` line, so this still yields `None`.
+    }
+    let token = extract_token_after_key(line, "out_time=")?;
+    parse_progress_hms_to_us(token)
+}
+
+/// `HH:MM:SS[.fraction]` -> microseconds for [`parse_progress_time_us`]:
+/// checked arithmetic throughout, any `-`, missing field, non-digit, or
+/// `>= 60` minutes/seconds is `None`.
+fn parse_progress_hms_to_us(token: &str) -> Option<u64> {
+    if token.starts_with('-') {
+        return None;
+    }
+    let mut fields = token.split(':');
+    let hours: u64 = fields.next()?.parse().ok()?;
+    let minutes: u64 = fields.next()?.parse().ok()?;
+    let sec_field = fields.next()?;
+    if fields.next().is_some() || minutes >= 60 {
+        return None;
+    }
+    let (sec_int, fraction) = match sec_field.split_once('.') {
+        Some((int, frac)) => (int, frac),
+        None => (sec_field, ""),
+    };
+    if sec_int.is_empty()
+        || !sec_int.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seconds: u64 = sec_int.parse().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    let fraction_us: u64 = if fraction.is_empty() {
+        0
+    } else {
+        let mut padded = fraction.to_string();
+        while padded.len() < 6 {
+            padded.push('0');
+        }
+        padded.truncate(6);
+        padded.parse().ok()?
+    };
+    hours
+        .checked_mul(3_600_000_000)?
+        .checked_add(minutes.checked_mul(60_000_000)?)?
+        .checked_add(seconds.checked_mul(1_000_000)?)?
+        .checked_add(fraction_us)
+}
+
+/// Stage-local progress fraction for a media time (spec §6): clamped to
+/// `0.0..=1.0`, and `0.0` when `duration_sec` is non-positive or
+/// non-finite (no usable denominator -- notably, never a jump to 1).
+pub(crate) fn progress_fraction(time_us: u64, duration_sec: f64) -> f32 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return 0.0;
+    }
+    ((time_us as f64 / (duration_sec * 1_000_000.0)).clamp(0.0, 1.0)) as f32
+}
+
+/// Insert `-progress pipe:2 -nostats` immediately before the last argv
+/// element (the output) unless a `-progress` element is already
+/// present, in which case `args` is returned unchanged (spec §6/§13.9:
+/// builders put the output last as a single element; their own goldens
+/// stay untouched because this helper runs only on the spawn path).
+/// Pure; `output` is the expected last element, used to give an empty
+/// `args` a well-formed shape. A `-progress` sitting in the last slot
+/// itself (an output literally named `-progress`) does not count as
+/// already-present.
+pub(crate) fn insert_progress_args(args: &[OsString], output: &OsStr) -> Vec<OsString> {
+    let mut out = args.to_vec();
+    let scan_len = out.len().saturating_sub(1);
+    if out[..scan_len]
+        .iter()
+        .any(|arg| arg.as_os_str() == OsStr::new("-progress"))
+    {
+        return out;
+    }
+    let pair = [
+        OsString::from("-progress"),
+        OsString::from("pipe:2"),
+        OsString::from("-nostats"),
+    ];
+    if out.is_empty() {
+        out.extend(pair);
+        out.push(output.to_os_string());
+        return out;
+    }
+    // Precondition (documented on the builders and checked by
+    // `spawn_with_progress`): the last element is the output, so the
+    // pair goes immediately before it and the output stays last.
+    let insert_at = out.len() - 1;
+    for (offset, arg) in pair.into_iter().enumerate() {
+        out.insert(insert_at + offset, arg);
+    }
+    out
+}
+
+/// Report `line`'s progress sample (if any) to `observer`, only when it
+/// increases on the last fraction sent for this stage (spec §6
+/// monotonic guard against out-of-order `out_time=` jitter).
+fn emit_stage_progress(
+    line: &str,
+    observer: &StageObserver,
+    duration_sec: f64,
+    last_sent: &mut f32,
+) {
+    if let Some(time_us) = parse_progress_time_us(line) {
+        let fraction = progress_fraction(time_us, duration_sec);
+        if fraction > *last_sent {
+            *last_sent = fraction;
+            (observer.progress)(fraction);
+        }
+    }
+}
+
+/// Spawn `ffmpeg` with `args_without_progress` (plus the `-progress`
+/// pair from [`insert_progress_args`]) and poll it to completion,
+/// reporting stage-local progress and honouring cancellation
+/// (EXPORT-RUNNER-INTEGRATION-SPEC §6/§7). Shared spawn mechanics for
+/// the observed concat/mux/mixdown stages.
+///
+/// Contract (checked, never panics):
+/// - cancellation is checked before the argv shape check and before
+///   spawning, then at every ≤50 ms poll: kill + reap + join the
+///   stderr reader, then [`STAGE_CANCELLED_ERROR`] (bare, §8). There
+///   is no deadline/timeout -- cancellation is the only stop.
+/// - `output_hint` must be the last argv element (every builder here
+///   guarantees output-last); a mismatch is a stage-named internal
+///   `Err`, not a guessed splice.
+/// - stdin/stdout are nulled, stderr is piped to a reader thread that
+///   forwards each line over a channel (progress) and retains the
+///   lines for the error tail, so a full pipe cannot deadlock the
+///   child. Polling drains the channel non-blockingly; a progress
+///   sample is reported only when it increases (see
+///   [`emit_stage_progress`]).
+/// - spawn failure maps to the sibling runners' wording,
+///   `stage '{stage_name}': failed to spawn ffmpeg program '{path}': {e}`;
+///   a nonzero exit maps to `stage '{stage_name}': ffmpeg exited with
+///   {status}...` carrying the last 500 bytes of stderr via
+///   `editor_core::ffmpeg::stderr_tail` on the joined reader lines
+///   (`(no stderr output)` when empty); a `try_wait` failure maps to a
+///   stage-named failed-to-wait error after a best-effort kill/reap.
+/// - success still verifies `output_hint` with [`check_output_file`],
+///   wrapped in the stage prefix: a zero exit that wrote nothing is a
+///   failure, not a completed stage.
+pub(crate) fn spawn_with_progress(
+    ffmpeg: &Path,
+    args_without_progress: &[OsString],
+    output_hint: &Path,
+    observer: &StageObserver,
+    duration_sec: f64,
+    stage_name: &str,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !args_without_progress
+        .last()
+        .is_some_and(|last| last.as_os_str() == output_hint.as_os_str())
+    {
+        return Err(format!(
+            "stage '{stage_name}': internal error: ffmpeg output '{}' is not the \
+             last argv element (builders guarantee output last)",
+            output_hint.display()
+        ));
+    }
+    let args = insert_progress_args(args_without_progress, output_hint.as_os_str());
+    let mut command = assembled_command(ffmpeg.as_os_str(), &args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like `audio_mixdown::run_mixdown_stage`:
+        // a console-less GUI process must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        format!(
+            "stage '{stage_name}': failed to spawn ffmpeg program '{}': {e}",
+            ffmpeg.display()
+        )
+    })?;
+    let stderr: Box<dyn Read + Send> = match child.stderr.take() {
+        Some(stderr) => Box::new(stderr),
+        None => Box::new(std::io::empty()),
+    };
+    let (tx, rx) = mpsc::channel::<String>();
+    let mut reader_handle = Some(std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut lines: Vec<String> = Vec::new();
+        loop {
+            let mut raw = String::new();
+            match reader.read_line(&mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let owned = raw.trim_end_matches(&['\n', '\r'][..]);
+                    // Mirror `drain_stderr`: one `\n` line can carry
+                    // several `\r`-separated updates.
+                    for segment in owned.split('\r').filter(|segment| !segment.is_empty()) {
+                        let segment = segment.to_string();
+                        let _ = tx.send(segment.clone());
+                        lines.push(segment);
+                    }
+                }
+            }
+        }
+        lines
+    }));
+    let mut last_sent = -1.0f32;
+    loop {
+        if observer.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = reader_handle.take() {
+                let _ = handle.join();
+            }
+            return Err(STAGE_CANCELLED_ERROR.to_string());
+        }
+        while let Ok(line) = rx.try_recv() {
+            emit_stage_progress(&line, observer, duration_sec, &mut last_sent);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let lines = reader_handle
+                    .take()
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                while let Ok(line) = rx.try_recv() {
+                    emit_stage_progress(&line, observer, duration_sec, &mut last_sent);
+                }
+                if observer.is_cancelled() {
+                    return Err(STAGE_CANCELLED_ERROR.to_string());
+                }
+                if status.success() {
+                    return check_output_file(output_hint)
+                        .map_err(|e| format!("stage '{stage_name}': {e}"));
+                }
+                let tail = editor_core::ffmpeg::stderr_tail(&lines.join("\n"), 500);
+                return Err(if tail.is_empty() {
+                    format!(
+                        "stage '{stage_name}': ffmpeg exited with {status} (no stderr output)"
+                    )
+                } else {
+                    format!("stage '{stage_name}': ffmpeg exited with {status}: {tail}")
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = reader_handle.take() {
+                    let _ = handle.join();
+                }
+                return Err(format!(
+                    "stage '{stage_name}': failed to wait for ffmpeg program '{}': {e}",
+                    ffmpeg.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Observed variant of [`run_concat_stage`] (stage `'video'`,
+/// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
+/// and stage-named errors as the plain runner, but ffmpeg is spawned
+/// through [`spawn_with_progress`], so `observer` receives stage-local
+/// progress fractions (`out_time` over `duration_sec`) and setting
+/// `observer.cancelled` kills and reaps the child at the next poll.
+///
+/// Cancellation is checked first: a pre-set flag yields the bare
+/// [`STAGE_CANCELLED_ERROR`] with no spawn and no output file (spec §7:
+/// before spawn / between stages). The plain [`run_concat_stage`] is
+/// deliberately unchanged -- its error strings are golden-pinned -- so
+/// this variant duplicates its exists/builder prefix rather than
+/// delegating through a noop observer (accepted tradeoff).
+pub fn run_concat_stage_observed(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_concat_export_args(clips, output).map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
+/// Observed variant of [`run_final_mux_stage`] (stage `'mux'`,
+/// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
+/// and stage-named errors as the plain runner, but spawned through
+/// [`spawn_with_progress`] for `observer` progress (stage-local
+/// fraction of `duration_sec`) and cancellation. The mux stage
+/// stream-copies video, so its parent process is near-instant and
+/// mostly reports endpoints/cancellation (spec §6).
+///
+/// Cancellation is checked first (bare [`STAGE_CANCELLED_ERROR`], no
+/// spawn, no output); the plain [`run_final_mux_stage`] is deliberately
+/// unchanged (golden-pinned errors), so the prefix logic is duplicated
+/// here rather than delegated through a noop observer.
+pub fn run_final_mux_stage_observed(
+    ffmpeg: &Path,
+    video: &Path,
+    wav: Option<&Path>,
+    output: &Path,
+    settings: &ExportSettings,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'mux': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_final_mux_args(video, wav, output, settings);
+    if args.is_empty() {
+        return Err(
+            "stage 'mux': video, wav (when present), and output must not be empty".to_string(),
+        );
+    }
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "mux")
+}
+
+/// Observed variant of [`run_loudnorm_two_pass_stage`] (stage
+/// `'loudness'`, EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): the editor-core
+/// measure/apply runners take no observer, so both passes remain
+/// blocking calls and cancellation can only land *between* them --
+/// checked before measure, between passes, and after apply (a cancel
+/// after apply still reports cancellation even though `wav_out` was
+/// written; the caller's temp-dir cleanup owns the file). There is no
+/// within-pass progress: this function reports coarse stage-local
+/// fractions -- `0.0` on entry, `0.5` after measure, `1.0` after apply
+/// -- and the queue layer maps that slice onto the whole-job percent
+/// (spec §6). A pre-set cancel flag yields the bare
+/// [`STAGE_CANCELLED_ERROR`] before any progress or spawn. Error
+/// wrapping is otherwise exactly the plain runner's.
+pub fn run_loudnorm_two_pass_stage_observed(
+    ffmpeg: &Path,
+    wav_in: &Path,
+    wav_out: &Path,
+    observer: &StageObserver,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    (observer.progress)(0.0);
+    let measured = editor_core::audio_probe::measure_loudnorm(ffmpeg, wav_in)
+        .map_err(|e| format!("stage 'loudness': measure failed: {e}"))?;
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    (observer.progress)(0.5);
+    editor_core::audio_probe::apply_loudnorm_to_wav(ffmpeg, wav_in, wav_out, &measured)
+        .map_err(|e| format!("stage 'loudness': apply failed: {e}"))?;
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    (observer.progress)(1.0);
+    Ok(())
 }
 
 /// Per-process counter making temp export directory names unique within

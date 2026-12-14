@@ -24,7 +24,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # CI-ECONOMICS-SPEC.md Phase 1 (Proposal B1, §4.2-4.3): push-only path filter.
@@ -80,8 +80,13 @@ jobs:
           else
             relevant=true; reason="schedule/dispatch always full"
           fi
+          if [ "$EVENT" = "push" ]; then
+            e2e_shards='[1,2,3]'
+          fi
           echo "ci_relevant=$relevant" >> "$GITHUB_OUTPUT"
+          echo "e2e_shards=$e2e_shards" >> "$GITHUB_OUTPUT"
           echo "ci_relevant=$relevant ($reason)"
+          echo "e2e_shards=$e2e_shards (EVENT=$EVENT)"
 
   test:
     name: Test & Lint
@@ -209,7 +214,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        # Phase 2 (§6): push = k=3 subset [1,2,3]; PR/schedule/dispatch =
+        # full [1..10] (changes job emits e2e_shards). Total stays 10 in
+        # the shard-plan call below, so per-shard wall is unchanged.
+        shard: ${{ fromJSON(needs.changes.outputs.e2e_shards) }}
     env:
       # Google Chrome, as used locally: Playwright's bundled Chromium on Linux
       # has no proprietary codecs (H.264/AAC), which the export, multicam,

@@ -86,7 +86,7 @@ filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
 | `gradle.properties` | AndroidX/JVM flags mirroring mobile. |
 | `gradlew` / `gradlew.bat` | Gradle wrapper scripts, copied verbatim from `apps/mobile/android/` (T1534). `gradlew` is recorded executable (`100755`, via `git update-index --add --chmod=+x`). |
 | `gradle/wrapper/gradle-wrapper.jar` + `gradle-wrapper.properties` | Wrapper pinned to Gradle **8.14.3** (`distributionUrl` = `gradle-8.14.3-all.zip`), copied verbatim from mobile (T1534); the jar is byte-identical to the mobile source. |
-| `app/build.gradle` | `namespace "video.openeditor.android"` with alpha `applicationId "video.openeditor.android.alpha"` (T1312 — see identity warning above), `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **commented-out `ndkVersion` placeholder**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
+| `app/build.gradle` | `namespace "video.openeditor.android"` with alpha `applicationId "video.openeditor.android.alpha"` (T1312 — see identity warning above), `abiFilters 'arm64-v8a', 'x86_64'` (32-bit dropped, T736 §4.2), guarded signing mirror, **pinned `ndkVersion` (T1459)**, **commented-out cargo-ndk hook stub** (`buildCargoNdk` task sketch at the bottom). |
 | `app/src/main/AndroidManifest.xml` | `NativeActivity` path (see Activities), `.MainActivity` `exported=true`, label `OpenEditor`, `android.app.lib_name=main`, LAUNCHER filter only. |
 | `…/video/openeditor/android/MainActivity.kt` | Empty `NativeActivity` subclass stub (zero-Java P0 path). |
 | `…/video/openeditor/android/IntakeBridge.kt` | **Sketch only** (T937 B4): signatures + porting notes from `IntakePlugin.java`; every method throws `NotImplementedError`. |
@@ -94,9 +94,10 @@ filters/FileProvider (P1, T937 B4/B6/B10 — noted as TODOs in the manifest).
 | `README.md` | This file. |
 
 Intentionally absent: `res/` (icons/themes/strings — the manifest uses a
-literal label and no custom theme), `proguard-rules.pro` (referenced by the
-release block as in mobile; create at P0), `jniLibs/` (cargo-ndk output lands
-here at P0), tests, and any in-skeleton CI workflow. The Gradle wrapper is no
+literal label and no custom theme), `jniLibs/` (cargo-ndk output lands
+here at P0), tests, and any in-skeleton CI workflow. `app/proguard-rules.pro`
+is present as a comment-only P0 placeholder (PR-B; release minification is
+`minifyEnabled false`, so no keeps are required yet). The Gradle wrapper is no
 longer absent: `gradlew`/`gradlew.bat` and `gradle/wrapper/*` were copied
 verbatim from `apps/mobile/android/` pinned to Gradle 8.14.3 (T1534, above).
 A literal `android:label="OpenEditor"` replaces mobile's
