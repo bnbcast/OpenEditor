@@ -133,6 +133,14 @@
 //! the app shell seeds `pinned` from settings at construction and
 //! writes it back (and saves) on a PinToggle action.
 //!
+//! Browse-for-project (T2196, audit 1.9): the actions area next to
+//! the bottom Open button carries a [`BROWSE_PROJECT_TEXT`] button
+//! emitting the unit [`WelcomeAction::BrowseProject`]. This module
+//! shows no dialog: the app shell intercepts that action, picks a
+//! file via `project_io::pick_open_project_with_dir` seeded from
+//! `settings.last_open_dir`, and opens the result (see the variant
+//! docs for the follow-up snippet).
+//!
 //! Recents filtering (T875) is view-only state on [`WelcomeState`]:
 //! the search field bound to [`WelcomeState::recents_query`] renders
 //! only the rows from [`filtered_recent_indices`], so selection and
@@ -265,6 +273,11 @@ pub const RECOVERY_RECOVER_TEXT: &str = "Recover";
 /// Label of the recovery banner's dismiss button (see
 /// [`WelcomeState::dismiss_recovery`]).
 pub const RECOVERY_DISMISS_TEXT: &str = "Dismiss";
+
+/// Label of the browse-for-project button in the welcome actions
+/// area (T2196): clicking it emits [`WelcomeAction::BrowseProject`];
+/// this module opens no file dialog itself (see that variant).
+pub const BROWSE_PROJECT_TEXT: &str = "Browse for project…";
 
 /// Exact fallback returned by [`recovery_summary`] (T1845) for a
 /// recovered project whose timeline holds no clips in total.
@@ -851,6 +864,36 @@ pub enum WelcomeAction {
     /// editor and leaves the screen/project slots untouched (see
     /// [`apply_welcome_action`]).
     PinToggle(PathBuf),
+    /// The "Browse for project…" button was clicked (T2196, audit
+    /// 1.9): ask the app shell to open a project chosen through the
+    /// native file dialog. Unit variant — this module shows no
+    /// dialog and carries no path; picking/opening is the app
+    /// shell's job. It never enters the editor and leaves the
+    /// screen/project slots untouched (see [`apply_welcome_action`]).
+    ///
+    /// App-shell follow-up (in `handle_welcome_action`, before the
+    /// `apply_welcome_action` delegation, mirroring the `PinToggle`
+    /// intercept there):
+    ///
+    /// ```ignore
+    /// if matches!(action, welcome::WelcomeAction::BrowseProject) {
+    ///     let initial = self.settings.last_open_dir.as_deref().map(Path::new);
+    ///     if let Some(path) = crate::project_io::pick_open_project_with_dir(
+    ///         "Open OpenReel Project", initial,
+    ///     ) {
+    ///         if !self.open_project_path(path) {
+    ///             self.screen = welcome::AppScreen::Welcome;
+    ///             self.welcome.refresh();
+    ///         }
+    ///     }
+    ///     return;
+    /// }
+    /// ```
+    ///
+    /// (`last_open_dir` is `Option<String>` in settings, hence the
+    /// `Path::new` conversion for `pick_open_project_with_dir`'s
+    /// `Option<&Path>`; a cancelled dialog is a no-op stay.)
+    BrowseProject,
     /// Nothing was chosen; stay on the welcome screen.
     #[default]
     None,
@@ -862,8 +905,10 @@ impl WelcomeAction {
     }
 
     /// Whether this action should move the app to the editor.
-    /// [`Self::PinToggle`] is a within-welcome state change, so —
-    /// like [`Self::None`] — it stays on the welcome screen.
+    /// [`Self::PinToggle`] is a within-welcome state change and
+    /// [`Self::BrowseProject`] is a request for the app shell to
+    /// show a file dialog, so — like [`Self::None`] — they stay on
+    /// the welcome screen.
     pub fn enters_editor(&self) -> bool {
         matches!(
             self,
@@ -939,6 +984,11 @@ pub fn new_project_spec_for_template_id(id: &str) -> Option<NewProjectSpec> {
 ///   `WelcomeState` slot to toggle). The screen stays on welcome
 ///   and `project` is untouched; persisting the pin is the app
 ///   shell's job on receipt (see [`WelcomeAction::PinToggle`]).
+/// * `BrowseProject` changes nothing here and returns `None`:
+///   a request for the app shell to show its native open dialog
+///   (see [`WelcomeAction::BrowseProject`] for the follow-up
+///   snippet); the screen stays on welcome and `project` is
+///   untouched until the shell opens the picked path.
 /// * `None` changes nothing and returns `None`.
 pub fn apply_welcome_action(
     screen: &mut AppScreen,
@@ -963,6 +1013,7 @@ pub fn apply_welcome_action(
             None
         }
         WelcomeAction::PinToggle(_) => None,
+        WelcomeAction::BrowseProject => None,
         WelcomeAction::None => None,
     }
 }
@@ -2696,7 +2747,12 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// [`ThumbTextureLoader`]). Below the format cards, the templates
 /// gallery ([`templates::show_templates_gallery`], driven by
 /// [`WelcomeState::templates_state`]) returns
-/// [`WelcomeAction::UseTemplate`] when a template is picked. Each
+/// [`WelcomeAction::UseTemplate`] when a template is picked; the
+/// gallery renders in its own both-axis `ScrollArea` viewport
+/// (T2202, height-capped to leave room for the recents section),
+/// so cards past the window's edges stay scrollable-reachable
+/// instead of clipped with no affordance — the gallery grid's
+/// single-row layout itself is `templates.rs`-side state. Each
 /// recent row also has a small Remove button: clicking it removes
 /// that row from `state.recent` for this session (via
 /// [`WelcomeState::remove_recent_project`], applied after the
@@ -2736,7 +2792,11 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// after any refresh / remove / row-click selection), and
 /// `Enter` opens the then-selected project through the same
 /// deferred `open_path` flag as the Open buttons
-/// ([`WelcomeAction::OpenProject`]). The asynchronous recents
+/// ([`WelcomeAction::OpenProject`]). The actions area beside the
+/// bottom Open button also carries the [`BROWSE_PROJECT_TEXT`]
+/// button (T2196): clicking it emits [`WelcomeAction::BrowseProject`]
+/// and this module opens no dialog (the app shell picks/opens; see
+/// that variant). The asynchronous recents
 /// scan is polled at the top of every call
 /// ([`WelcomeState::poll_scan`], T1132) before the thumbnail loop
 /// reads the list, and while the first scan is pending with
@@ -2783,6 +2843,7 @@ pub fn show_welcome_with_thumb_loader(
     let mut pin_toggle_path: Option<PathBuf> = None;
     let mut recovery_accept_requested = false;
     let mut recovery_dismiss_requested = false;
+    let mut browse_requested = false;
     let mut keyboard_nav_delta: i32 = 0;
     let mut keyboard_enter_requested = false;
 
@@ -2880,8 +2941,31 @@ pub fn show_welcome_with_thumb_loader(
         // Templates gallery (T631), below the format cards. It
         // renders its own heading/pills/grid; a picked template maps
         // to `WelcomeAction::UseTemplate` (see the `From` impl).
+        //
+        // T2202 scroll viewport: this call used to be bare in the
+        // panel (no `ScrollArea` anywhere on the welcome path), and
+        // live GUI checks (`gui-check-3.png` / `gui-check-7.png`)
+        // showed the card row running past the window's bottom and
+        // right edges with no scroll affordance — later cards were
+        // clipped unreachable. The gallery grid itself lays its
+        // cards out in one endless row (its `egui::Grid` never calls
+        // `end_row()` — see the `templates.rs` gallery; the proper
+        // wrap-to-column-count fix belongs there), so the welcome
+        // side scrolls both axes: cards past the right edge stay
+        // reachable, and the height cap (remaining height minus a
+        // reserve for the recents section below, floored so the
+        // gallery keeps a usable viewport at small heights) keeps
+        // the gallery from painting over the fold.
         ui.add_space(24.0);
-        let templates_action = templates::show_templates_gallery(ui, &mut templates_state);
+        const GALLERY_RECENTS_RESERVE_HEIGHT: f32 = 200.0;
+        const GALLERY_MIN_HEIGHT: f32 = 240.0;
+        let gallery_max_height =
+            (ui.available_height() - GALLERY_RECENTS_RESERVE_HEIGHT).max(GALLERY_MIN_HEIGHT);
+        let templates_action = egui::ScrollArea::both()
+            .auto_shrink([false, true])
+            .max_height(gallery_max_height)
+            .show(ui, |ui| templates::show_templates_gallery(ui, &mut templates_state))
+            .inner;
         let mapped_action = WelcomeAction::from(templates_action);
         if !mapped_action.is_none() {
             action = mapped_action;
@@ -2971,15 +3055,25 @@ pub fn show_welcome_with_thumb_loader(
         }
 
         ui.add_space(16.0);
-        let can_open = state.selected_project().is_some();
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open"))
-            .clicked()
-        {
-            if let Some(project) = state.selected_project() {
-                open_path = Some(project.path.clone());
+        // Welcome actions (T2196): Open (selection-gated, as before)
+        // beside Browse (always enabled — it is the way to open a
+        // project outside the scanned recents list). Browse only
+        // records the deferred flag; the action is resolved after
+        // the closure like the Open path below.
+        ui.horizontal(|ui| {
+            let can_open = state.selected_project().is_some();
+            if ui
+                .add_enabled(can_open, egui::Button::new("Open"))
+                .clicked()
+            {
+                if let Some(project) = state.selected_project() {
+                    open_path = Some(project.path.clone());
+                }
             }
-        }
+            if ui.button(BROWSE_PROJECT_TEXT).clicked() {
+                browse_requested = true;
+            }
+        });
     });
 
     // Persist the gallery's pill selection (see the copy note above).
@@ -3007,6 +3101,14 @@ pub fn show_welcome_with_thumb_loader(
     // even when a refresh above rebuilt the list in the same frame.
     if let Some(path) = &remove_path {
         state.remove_recent_project(path);
+    }
+    // Browse-for-project (T2196), deferred like the clicks above:
+    // the flag becomes the unit `BrowseProject` action (no dialog
+    // here — the app shell picks/opens; see the variant docs). A
+    // `PinToggle`/`OpenProject` resolved below still takes
+    // precedence over this request.
+    if browse_requested {
+        action = WelcomeAction::BrowseProject;
     }
     // Pin/Unpin toggle (T1652), deferred exactly like removal
     // above: path-based, so a refresh/remove in the same frame does
@@ -4270,6 +4372,88 @@ mod tests {
         assert_eq!(hook, None);
         assert!(screen.is_welcome());
         assert_eq!(project, before, "PinToggle leaves the project slot alone");
+    }
+
+    #[test]
+    fn browse_project_action_is_unit_and_stays_on_welcome() {
+        // T2196: the unit variant is constructible, is not `None`,
+        // and — like PinToggle — never enters the editor nor touches
+        // the project slot (the app shell owns the dialog/open).
+        let action = WelcomeAction::BrowseProject;
+        assert!(!action.is_none());
+        assert!(
+            !action.enters_editor(),
+            "BrowseProject waits for the app-shell dialog"
+        );
+
+        let mut screen = AppScreen::Welcome;
+        assert!(!screen.apply_action(&action));
+        assert!(screen.is_welcome());
+
+        let mut project = Some(DefaultProjectState::new(NewProjectSpec::vertical()));
+        let before = project.clone();
+        let hook = apply_welcome_action(&mut screen, &mut project, action);
+        assert_eq!(hook, None);
+        assert!(screen.is_welcome());
+        assert_eq!(
+            project, before,
+            "BrowseProject leaves the project slot alone"
+        );
+    }
+
+    #[test]
+    fn render_smoke_browse_button_renders_without_clicks() {
+        // T2196 render smoke (mirrors the pinned/filter smokes):
+        // with no recents at all — the case Browse exists for — a
+        // no-input frame renders the actions area, emits no action,
+        // and leaves state unchanged.
+        assert_eq!(BROWSE_PROJECT_TEXT, "Browse for project…");
+        let dir = temp_fixture_dir("browse-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        assert!(state.recent.is_empty());
+
+        let ctx = egui::Context::default();
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
+        assert!(state.recent.is_empty());
+        assert_eq!(state.selected, None);
+        assert!(state.pinned.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_templates_gallery_scroll_viewport_without_clicks() {
+        // T2202 render smoke (mirrors the browse/pinned smokes):
+        // the templates gallery now renders inside its own
+        // both-axis `ScrollArea` viewport (height-capped, floored
+        // at small heights). A no-input frame — the headless
+        // harness has a zero-size viewport, exercising the floor —
+        // renders without panicking, emits no action, and leaves
+        // state (including the gallery pill filter written back
+        // after the layout closure) unchanged.
+        let dir = temp_fixture_dir("templates-scroll-render");
+        let mut state = WelcomeState::with_dir(&dir);
+        poll_until_scanned(&mut state);
+        assert!(state.recent.is_empty());
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                action = show_welcome_panel(ctx, &mut state);
+            });
+            assert_eq!(action, WelcomeAction::None);
+            assert!(state.recent.is_empty());
+            assert_eq!(state.selected, None);
+            assert_eq!(state.templates_state, TemplatesState::default());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

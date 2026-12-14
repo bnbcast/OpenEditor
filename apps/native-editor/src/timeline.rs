@@ -257,6 +257,11 @@
 //!   (linked-aware) and opens its context menu (T617,
 //!   [`ClipContextAction::ALL`]); a chosen item sets the matching
 //!   outcome request flag via [`apply_clip_context_action`].
+//! - An empty timeline (no clips, T2222) paints a centred muted
+//!   hint in the track-row area ([`empty_timeline_hint`]) instead of
+//!   a blank void under the ruler; the track-header mini buttons
+//!   also carry full-word hover tooltips
+//!   ([`TrackHeaderButton::tooltip`]).
 //! - A clip with `peaks: Some(..)` (see `TimelineClip::peaks`) also
 //!   paints a waveform strip: dark mini-bars of the precomputed peaks
 //!   stretched across the clip rect, on top of the clip fill and under
@@ -757,13 +762,19 @@ impl TrackHeaderButton {
         }
     }
 
-    /// Hover tooltip explaining this button.
+    /// Hover tooltip explaining this button, in full words (the
+    /// painted labels are the terse `M`/`S`/`Lock`/`Eye`): Mute
+    /// toggles `TrackMixerState::muted`, Solo toggles
+    /// `TrackMixerState::soloed`, Lock toggles `track_locked`
+    /// (while locked, [`can_edit_track`] is false so edits to that
+    /// track's clips are blocked), and Eye toggles
+    /// `track_hidden` (on = visible).
     pub fn tooltip(self) -> &'static str {
         match self {
             TrackHeaderButton::Mute => "Mute track",
             TrackHeaderButton::Solo => "Solo track",
-            TrackHeaderButton::Lock => "Lock track",
-            TrackHeaderButton::Eye => "Show/hide track (eye)",
+            TrackHeaderButton::Lock => "Lock track (edits blocked)",
+            TrackHeaderButton::Eye => "Show/hide track",
         }
     }
 }
@@ -5430,6 +5441,20 @@ pub fn track_count(clips: &[TimelineClip]) -> usize {
     clips.iter().map(|clip| clip.track + 1).max().unwrap_or(1)
 }
 
+/// Hint painted in the track-row area of an empty timeline (T2222):
+/// `Some` (the exact ≤ 60-char wording painted by
+/// `timeline_ui_readonly`) only when `clip_count` is zero, else
+/// `None` (a non-empty timeline paints its clips instead). The
+/// wording mirrors the media pool's actual buttons ("Import media"
+/// / "Add to timeline" in `crate::media_pool`). Pure.
+pub fn empty_timeline_hint(clip_count: usize) -> Option<&'static str> {
+    if clip_count == 0 {
+        Some("No clips yet — import media, then Add to timeline")
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Waveform strips (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
@@ -6798,6 +6823,28 @@ pub fn timeline_ui_readonly(
                 if response.hovered() {
                     response.on_hover_text(marker_hover_text(marker));
                 }
+            }
+
+            // Empty timeline (T2222): with no clips to paint, centre a
+            // muted hint in the track-row area (right of the header
+            // gutter, below the ruler) instead of leaving a blank void
+            // under the ruler for new users. Painted here — before the
+            // clip loop below (empty in this branch) and before the
+            // playhead, which still paints on top afterwards — so
+            // playhead logic is untouched. Style follows the ruler
+            // labels above (`FontId` + muted grey), one size up.
+            if let Some(hint) = empty_timeline_hint(clips.len()) {
+                let hint_rect = Rect::from_min_max(
+                    Pos2::new(origin_x, ruler_rect.max.y),
+                    Pos2::new(canvas.max.x, canvas.max.y),
+                );
+                painter.text(
+                    hint_rect.center(),
+                    Align2::CENTER_CENTER,
+                    hint,
+                    FontId::proportional(12.0),
+                    Color32::from_rgb(150, 150, 162),
+                );
             }
 
             // Clips. Linked selection (T615): every clip in the linked
@@ -11473,6 +11520,69 @@ mod tests {
         assert_eq!(press.track, 2);
         assert_eq!(press.button, TrackHeaderButton::Eye);
         assert_eq!(TimelineOutcome::default().header_toggled, None);
+    }
+
+    #[test]
+    fn track_header_button_tooltips_are_full_words() {
+        // T2222: full-word tooltips (painted labels stay M/S/Lock/Eye).
+        // Semantics verified against the toggle handlers: Mute ->
+        // `track_mixer[].muted`, Solo -> `track_mixer[].soloed`,
+        // Lock -> `track_locked` (edits blocked via
+        // `can_edit_track`), Eye -> `track_hidden` (on = visible).
+        assert_eq!(TrackHeaderButton::Mute.tooltip(), "Mute track");
+        assert_eq!(TrackHeaderButton::Solo.tooltip(), "Solo track");
+        assert_eq!(
+            TrackHeaderButton::Lock.tooltip(),
+            "Lock track (edits blocked)"
+        );
+        assert_eq!(TrackHeaderButton::Eye.tooltip(), "Show/hide track");
+        for button in TrackHeaderButton::ALL {
+            assert!(!button.tooltip().is_empty());
+            assert_ne!(button.tooltip(), button.label());
+        }
+    }
+
+    #[test]
+    fn empty_timeline_hint_only_when_zero_clips() {
+        // T2222 table: the hint exists exactly for the empty timeline
+        // and stays within the documented 60-char budget.
+        let hint = empty_timeline_hint(0);
+        assert_eq!(
+            hint,
+            Some("No clips yet — import media, then Add to timeline")
+        );
+        assert!(hint.unwrap().chars().count() <= 60);
+        for count in [1usize, 2, 42, usize::MAX] {
+            assert_eq!(empty_timeline_hint(count), None, "clip count {count}");
+        }
+    }
+
+    #[test]
+    fn timeline_widget_paints_empty_timeline_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let clips: Vec<TimelineClip> = Vec::new();
+        let mut state = TimelineState::default();
+        // Headless render-smoke (mirrors
+        // `timeline_widget_consumes_pending_scroll_x_and_captures_offset`):
+        // the zero-clip paint path (empty-state hint in the track-row
+        // area) must not panic.
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        assert!(empty_timeline_hint(clips.len()).is_some());
     }
 
     // -- clip context menu (T617 pure mapping) --------------------------------

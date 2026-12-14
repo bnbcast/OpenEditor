@@ -2115,20 +2115,11 @@ fn show_settings_window(
                     egui::Checkbox::new(&mut settings.theme_dark, translate("Dark")),
                 );
             });
-            // Honest-scope note (T2209): the app shell does not yet
-            // pass a system value to `effective_dark` (it applies
-            // `theme_dark` directly), so checking Auto alone must not
-            // promise OS tracking here — flag that Dark still applies,
-            // mirroring the export-format unsupported note below.
-            if settings.theme_auto {
-                ui.label(
-                    egui::RichText::new(
-                        translate("Auto theme is not yet applied by the app; Dark still applies"),
-                    )
-                    .small()
-                    .weak(),
-                );
-            }
+            // Auto theme (T2223): the app shell resolves the effective
+            // value via `effective_dark(settings, system_dark_cached)`
+            // (system value probed once at startup), so no honesty note
+            // is needed here — Auto tracks the OS appearance, Dark is
+            // the manual override when Auto is off.
 
             ui.separator();
             ui.checkbox(
