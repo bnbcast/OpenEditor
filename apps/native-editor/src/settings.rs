@@ -2071,7 +2071,7 @@ fn show_settings_window(
         // Render cache plus Window.
         ui.horizontal(|ui| {
             for (i, name) in SETTINGS_TABS.iter().copied().enumerate() {
-                if ui.selectable_label(settings_current_tab(ctx) == i, name).clicked() {
+                if ui.selectable_label(settings_current_tab(ctx) == i, translate(name)).clicked() {
                     set_settings_current_tab(ctx, i);
                 }
             }
@@ -2115,6 +2115,20 @@ fn show_settings_window(
                     egui::Checkbox::new(&mut settings.theme_dark, translate("Dark")),
                 );
             });
+            // Honest-scope note (T2209): the app shell does not yet
+            // pass a system value to `effective_dark` (it applies
+            // `theme_dark` directly), so checking Auto alone must not
+            // promise OS tracking here — flag that Dark still applies,
+            // mirroring the export-format unsupported note below.
+            if settings.theme_auto {
+                ui.label(
+                    egui::RichText::new(
+                        translate("Auto theme is not yet applied by the app; Dark still applies"),
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
 
             ui.separator();
             ui.checkbox(
@@ -2204,13 +2218,21 @@ fn show_settings_window(
             ui.label(format!(
                 "{}: {}",
                 translate("Last export folder"),
-                settings.last_export_dir.as_deref().unwrap_or("None")
-            ));
+                match settings.last_export_dir.as_deref() {
+                    Some(dir) => dir.to_string(),
+                    None => translate("None"),
+                }
+            ))
+            .on_hover_text(translate("Chosen in the export dialog"));
             ui.label(format!(
                 "{}: {}",
                 translate("Last open folder"),
-                settings.last_open_dir.as_deref().unwrap_or("None")
-            ));
+                match settings.last_open_dir.as_deref() {
+                    Some(dir) => dir.to_string(),
+                    None => translate("None"),
+                }
+            ))
+            .on_hover_text(translate("Chosen in the open dialog"));
         }
 
         // Tab 1 Audio: the Voiceover heading block.
@@ -2226,11 +2248,12 @@ fn show_settings_window(
             ui.label(format!(
                 "{}: {}",
                 translate("Voiceover device"),
-                settings
-                    .voiceover_device
-                    .as_deref()
-                    .unwrap_or("System default")
-            ));
+                match settings.voiceover_device.as_deref() {
+                    Some(device) => device.to_string(),
+                    None => translate("System default"),
+                }
+            ))
+            .on_hover_text(translate("Chosen in the Voiceover panel"));
 
             // Audio output (T1755): display-only, mirroring the
             // voiceover device label above — the playback device is
@@ -2245,11 +2268,12 @@ fn show_settings_window(
             ui.label(format!(
                 "{}: {}",
                 translate("Audio output device"),
-                settings
-                    .audio_output_device
-                    .as_deref()
-                    .unwrap_or("System default")
-            ));
+                match settings.audio_output_device.as_deref() {
+                    Some(device) => device.to_string(),
+                    None => translate("System default"),
+                }
+            ))
+            .on_hover_text(translate("Chosen in the preview/audio panel"));
             ui.label(crate::audio_preview::output_device_summary(
                 &crate::audio_preview::enumerate_output_devices(),
             ));
@@ -2360,7 +2384,8 @@ fn show_settings_window(
             ui.horizontal(|ui| {
                 ui.label(translate("Whisper language"));
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut whisper_language_text).hint_text("auto"),
+                    egui::TextEdit::singleline(&mut whisper_language_text)
+                        .hint_text("blank = auto-detect (optional)"),
                 );
                 if response.changed() {
                     settings.set_whisper_language(Some(whisper_language_text.clone()));
@@ -2514,12 +2539,23 @@ fn show_settings_window(
                 "{}: {}",
                 translate("Window maximized"),
                 if settings.window_maximized {
-                    "Yes"
+                    translate("Yes")
                 } else {
-                    "No"
+                    translate("No")
                 }
             ));
         }
+
+        // No Save/Apply/Cancel buttons (T2209): controls mutate
+        // `settings` directly and the app shell persists on every
+        // changed frame (`changed -> save()`), so closing the
+        // window never discards edits. Say so in the window.
+        ui.separator();
+        ui.label(
+            egui::RichText::new(translate("Changes are saved automatically"))
+                .small()
+                .weak(),
+        );
 
         // `onboarding_state` intentionally has no control here: it
         // is first-run progress state, not a user preference (T1102).

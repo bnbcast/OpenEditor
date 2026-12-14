@@ -33,8 +33,15 @@
 //!   (classified by `app::app_shortcut_for`; ignored while a text field
 //!   wants keyboard input): `Ctrl`/`Cmd+O` open, `Ctrl`/`Cmd+S` save,
 //!   `Ctrl`/`Cmd+Shift+S` save-as, `Ctrl`/`Cmd+E` export, `Ctrl`/`Cmd+Z`
-//!   undo, and `Ctrl`/`Cmd+Shift+Z` / `Ctrl`/`Cmd+Y` redo. `Alt` never
-//!   matches there either.
+//!   undo, `Ctrl`/`Cmd+Shift+Z` / `Ctrl`/`Cmd+Y` redo, and (T2190)
+//!   `Ctrl`/`Cmd+N` new (go to the Welcome screen, same as File > New
+//!   Project), `Ctrl`/`Cmd+A` select all clips, and `Ctrl`/`Cmd+J`
+//!   toggle the Collaboration window. A command modifier (`Ctrl`, `Cmd`
+//!   or `mac_cmd`) is required and `Alt` never matches; Shift is
+//!   required for save-as / Shift+Z redo and rejected for the plain
+//!   Open/Export/Y/New/SelectAll/ToggleCollab chords, so e.g.
+//!   `Ctrl+Shift+N` does nothing. Cut/Copy/Paste (`Ctrl`/`Cmd+X`/`C`/`V`)
+//!   are deliberately unclassified — no clip clipboard backs them yet.
 //! - This help window itself (T793, D7): plain `?` opens it and plain
 //!   `Escape` closes it, via the pure classifiers
 //!   [`help_open_key_pressed`] / [`help_close_key_pressed`] polled by
@@ -171,6 +178,9 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+Z", "Undo"),
     ("Ctrl/Cmd+Shift+Z", "Redo"),
     ("Ctrl/Cmd+Y", "Redo"),
+    ("Ctrl/Cmd+N", "New project (go to Welcome)"),
+    ("Ctrl/Cmd+A", "Select all clips"),
+    ("Ctrl/Cmd+J", "Toggle Collaboration window"),
     ("?", "Open shortcuts help"),
     (
         "Escape",
@@ -869,10 +879,11 @@ mod tests {
         assert!(!SHORTCUTS.is_empty());
         // 13 transport (incl. Shift+L / Shift+arrows) + 11 timeline
         // (4 editing + 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap,
-        // T1240 audit) + 8 app-level (7 file/edit chords incl. both Redo
-        // chords, + the T793 `?` help opener) + 3 scoped (Escape, Enter
-        // incl. the transcript next-match, Shift+Enter transcript prev).
-        assert_eq!(SHORTCUTS.len(), 35);
+        // T1240 audit) + 11 app-level (7 pre-existing file/edit chords
+        // incl. both Redo chords + the 3 T2190 chords N/A/J, + the T793
+        // `?` help opener) + 3 scoped (Escape, Enter incl. the transcript
+        // next-match, Shift+Enter transcript prev).
+        assert_eq!(SHORTCUTS.len(), 38);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -942,9 +953,12 @@ mod tests {
         }
         // app.rs app-level chords (T750): Open/Save/SaveAs/Export and
         // Undo/Redo (both Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y forms), plus
-        // the T793 `?` help opener (polled in `app::update` via
-        // `help_open_key_pressed`; its plain-Escape close has no row of
-        // its own — see `help_key_classifiers_truth_table`).
+        // the T2190 chords (app.rs `app_shortcut_for`): Ctrl/Cmd+N new
+        // (Welcome switch), Ctrl/Cmd+A select all clips, Ctrl/Cmd+J
+        // toggle Collaboration — and the T793 `?` help opener (polled
+        // in `app::update` via `help_open_key_pressed`; its
+        // plain-Escape close has no row of its own — see
+        // `help_key_classifiers_truth_table`).
         for key in [
             "Ctrl/Cmd+O",
             "Ctrl/Cmd+S",
@@ -953,6 +967,9 @@ mod tests {
             "Ctrl/Cmd+Z",
             "Ctrl/Cmd+Shift+Z",
             "Ctrl/Cmd+Y",
+            "Ctrl/Cmd+N",
+            "Ctrl/Cmd+A",
+            "Ctrl/Cmd+J",
             "?",
         ] {
             assert!(has_key(key), "missing app shortcut {key:?}");
@@ -993,6 +1010,57 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_mirror_t2190_app_chords_exactly() {
+        // T2190 follow-up to `app::app_shortcut_for` (app.rs:1023-1041)
+        // and its dispatch in `handle_app_shortcuts` (app.rs:8938-8951):
+        // the full app chord table, pinned label-for-label.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing app shortcut {key:?}"))
+        };
+        // Pre-existing chords (unchanged by T2190).
+        assert_eq!(action_for("Ctrl/Cmd+O"), "Open project");
+        assert_eq!(action_for("Ctrl/Cmd+S"), "Save project");
+        assert_eq!(action_for("Ctrl/Cmd+Shift+S"), "Save project as...");
+        assert_eq!(action_for("Ctrl/Cmd+E"), "Export MP4");
+        assert_eq!(action_for("Ctrl/Cmd+Z"), "Undo");
+        assert_eq!(action_for("Ctrl/Cmd+Shift+Z"), "Redo");
+        assert_eq!(action_for("Ctrl/Cmd+Y"), "Redo");
+        // T2190: N is the File > New Project Welcome switch (it does
+        // not itself create a project), A is `select_all_clips`, J
+        // toggles `collab_open`.
+        assert_eq!(action_for("Ctrl/Cmd+N"), "New project (go to Welcome)");
+        assert_eq!(action_for("Ctrl/Cmd+A"), "Select all clips");
+        assert_eq!(action_for("Ctrl/Cmd+J"), "Toggle Collaboration window");
+        // The lookup helper resolves the new chords too.
+        assert_eq!(
+            shortcut_for_chord(SHORTCUTS, "ctrl/cmd+a"),
+            Some("Select all clips")
+        );
+        // Deliberately unclassified in app.rs: Cut/Copy/Paste have no
+        // clip clipboard backing, so no X/C/V rows may be advertised.
+        for key in ["Ctrl/Cmd+X", "Ctrl/Cmd+C", "Ctrl/Cmd+V"] {
+            assert!(!has_key(key), "unclassified chord {key:?} must have no row");
+        }
+        // Exact-modifier rule: Shift is rejected for the plain
+        // N/A/J (and O/E/Y) chords, so their Shift forms (which do
+        // nothing) must not be advertised either.
+        for key in [
+            "Ctrl/Cmd+Shift+N",
+            "Ctrl/Cmd+Shift+A",
+            "Ctrl/Cmd+Shift+J",
+            "Ctrl/Cmd+Shift+O",
+            "Ctrl/Cmd+Shift+E",
+            "Ctrl/Cmd+Shift+Y",
+        ] {
+            assert!(!has_key(key), "Shift-rejected chord {key:?} must have no row");
+        }
+    }
+
+    #[test]
     fn shortcuts_entries_sorted_or_grouped() {
         // Display order is grouped by scope (transport, then timeline,
         // then app-level chords, then scoped handlers); the T1240
@@ -1020,7 +1088,19 @@ mod tests {
             "timeline block before app chords"
         );
         assert!(
-            index_of("Ctrl/Cmd+Y") < index_of("?"),
+            index_of("Ctrl/Cmd+Y") < index_of("Ctrl/Cmd+N"),
+            "pre-existing app chords before T2190 N"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+N") < index_of("Ctrl/Cmd+A"),
+            "T2190 N before A"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+A") < index_of("Ctrl/Cmd+J"),
+            "T2190 A before J"
+        );
+        assert!(
+            index_of("Ctrl/Cmd+J") < index_of("?"),
             "app chords before `?` opener"
         );
         assert!(index_of("?") < index_of("Escape"), "opener before scoped rows");
@@ -1037,8 +1117,9 @@ mod tests {
             SHORTCUTS.len() - 1,
             "transcript prev-match is the last scoped row"
         );
-        // Count grew from the pre-audit 27 by exactly the 8 added rows
-        // (also pinned by the exact-length assert above).
+        // Count grew from the pre-audit 27 by the 8 T1240 rows plus
+        // the 3 T2190 app chords (also pinned by the exact-length
+        // assert above).
         assert!(SHORTCUTS.len() > 27, "T1240 additions must grow the list");
     }
 
@@ -1145,7 +1226,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 35 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 38 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -1168,6 +1249,9 @@ mod tests {
             "Ctrl/Cmd+Z",
             "Ctrl/Cmd+Shift+Z",
             "Ctrl/Cmd+Y",
+            "Ctrl/Cmd+N",
+            "Ctrl/Cmd+A",
+            "Ctrl/Cmd+J",
         ];
         for query in ["ctrl", "CTRL", "Ctrl"] {
             let filtered = filter_shortcuts(query);
@@ -1576,11 +1660,12 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 35 SHORTCUTS chord labels by hand
+        // T1800: inspected all 38 SHORTCUTS chord labels by hand
         // (Space, J/K/L, Shift+L, the arrow/Home/End/zoom rows, Delete
         // vs Shift+Delete, every Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs
-        // Ctrl/Cmd+Shift+Z vs Ctrl/Cmd+Y, Alt(+Shift)+arrows, `[`/`]`,
-        // N, `?`, Escape, Enter, Shift+Enter): every label is
+        // Ctrl/Cmd+Shift+Z vs Ctrl/Cmd+Y and the T2190 Ctrl/Cmd+N/A/J,
+        // Alt(+Shift)+arrows, `[`/`]`, N, `?`, Escape, Enter,
+        // Shift+Enter): every label is
         // distinct even after trimming/lowercasing — near-misses such
         // as `L`/`Shift+L` and `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ
         // in the chord itself — so the pinned conflict count is 0.

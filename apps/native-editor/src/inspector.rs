@@ -3268,10 +3268,15 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         .show(ui, |ui| {
                             ui.label("Start (s)");
                             let mut start_sec = clip.start_sec;
-                            if ui
-                                .add(DragValue::new(&mut start_sec).speed(0.1))
-                                .changed()
-                            {
+                            let start_response =
+                                ui.add(DragValue::new(&mut start_sec).speed(0.1));
+                            let start_changed = start_response.changed();
+                            start_response.on_hover_text(if clip.preserve_end {
+                                "Preserves the end time — the duration is recomputed to match"
+                            } else {
+                                "Plain trim — moving the start also moves the end"
+                            });
+                            if start_changed {
                                 // Routes by `preserve_end`: on ->
                                 // `set_start_preserving_end`, off ->
                                 // plain-trim `set_start_sec`.
@@ -3294,7 +3299,10 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             }
                             ui.end_row();
                         });
-                    ui.checkbox(&mut clip.preserve_end, "Preserve end time");
+                    ui.checkbox(&mut clip.preserve_end, "Preserve end time")
+                        .on_hover_text(
+                            "When on, Start edits keep the clip's end time fixed and resize the duration instead",
+                        );
                     ui.label(TIMING_PLAIN_TRIM_NOTE);
                 });
             ui.add_space(8.0);
@@ -3309,18 +3317,24 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             .spacing([8.0, 4.0])
                             .show(ui, |ui| {
                                 ui.label("Position X");
-                                ui.add(
+                                let position_x_response = ui.add(
                                     DragValue::new(&mut clip.position_x)
                                         .speed(1.0)
                                         .prefix("X "),
                                 );
+                                position_x_response.on_hover_text(
+                                    "Raw canvas x (no range clamp); the alignment row below snaps x to 0.0 / 0.5 / 1.0",
+                                );
                                 ui.end_row();
 
                                 ui.label("Position Y");
-                                ui.add(
+                                let position_y_response = ui.add(
                                     DragValue::new(&mut clip.position_y)
                                         .speed(1.0)
                                         .prefix("Y "),
+                                );
+                                position_y_response.on_hover_text(
+                                    "Raw canvas y (no range clamp); the alignment row below snaps y to 0.0 / 0.5 / 1.0",
                                 );
                                 ui.end_row();
 
@@ -3366,6 +3380,9 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                     .selectable_label(
                                         clip.lock_aspect,
                                         if clip.lock_aspect { "Unlock" } else { "Lock" },
+                                    )
+                                    .on_hover_text(
+                                        "Links Scale X/Y at the ratio captured when locked (the lock itself is view-only — not saved)",
                                     )
                                     .clicked()
                                 {
@@ -3450,7 +3467,8 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 let _ = egui::CollapsingHeader::new("Audio")
                     .default_open(true)
                     .show(ui, |ui| {
-                        ui.checkbox(&mut clip.muted, "Mute");
+                        ui.checkbox(&mut clip.muted, "Mute")
+                            .on_hover_text(PAN_MUTE_VIEW_ONLY_NOTE);
                         // While muted the volume slider is disabled (but
                         // its stored value is preserved, never zeroed).
                         ui.add_enabled(
@@ -3463,11 +3481,14 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         if clip.muted {
                             ui.label("Volume disabled while muted");
                         }
-                        ui.add(
+                        let pan_response = ui.add(
                             Slider::new(&mut clip.pan, MIN_PAN..=MAX_PAN)
                                 .text("Pan")
                                 .clamping(egui::SliderClamping::Always)
                                 .custom_formatter(|v, _| pan_label(v as f32)),
+                        );
+                        pan_response.on_hover_text(
+                            "L100 = hard left, Center, R100 = hard right — view-only, not saved to the clip model yet",
                         );
                         ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
@@ -3522,7 +3543,8 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                             }
                         });
 
-                        ui.checkbox(&mut clip.show_background, "Background");
+                        ui.checkbox(&mut clip.show_background, "Background")
+                            .on_hover_text("Show a background box behind the text");
                         if clip.show_background {
                             ui.horizontal(|ui| {
                                 ui.label("Background color");
