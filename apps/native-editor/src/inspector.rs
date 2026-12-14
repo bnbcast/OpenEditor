@@ -86,6 +86,24 @@
 //! the field with `AudioRackPanelState::from_model(track_or_master_rack)`
 //! and persist with `apply_to_model` where that wiring lands.
 //!
+//! Text font-family picker (T2304): [`ClipPropsView::font_family`]
+//! mirrors `font_size` — default `"Inter"` (the `model::TextStyle`
+//! default), seeded to that default by `from_model_clip*` because
+//! `model::Clip` carries no text style (it lives on
+//! [`model::TextClip`]; callers with a resolved text clip overwrite
+//! the field, as `app.rs` does for `font_size` — app follow-up), and
+//! deliberately not written back by
+//! [`ClipPropsView::apply_to_model_clip`] nor reported by
+//! [`changed_fields`] (no model-clip counterpart — see the field
+//! docs). It *is* reported by the baseline-view comparison
+//! (`changed_fields_between_views`), so a font-family-only edit
+//! counts against a seeded baseline view. The Text section renders
+//! a combo box over [`crate::fonts::enumerate_fonts`] families
+//! (see [`font_family_options`]); the catalog is cached lazily in
+//! [`ClipPropsView::font_entries`] on first Text render —
+//! `render_inspector` receives `&mut Option<ClipProps>`, so the view
+//! cache works and no egui temp-data cache is needed.
+//!
 //! Section panic isolation (T1819, AUDIT-INSPECTOR-35):
 //! [`render_inspector_section_isolated`] heads a section exactly as
 //! every section in this file is headed (`CollapsingHeader`,
@@ -186,6 +204,13 @@ pub const MAX_FONT_SIZE: f32 = 500.0;
 pub const DEFAULT_FONT_SIZE: f32 = 48.0;
 /// Default text alignment (web `DEFAULT_TEXT_STYLE.textAlign`).
 pub const DEFAULT_ALIGN: &str = "center";
+/// Default text font family: the model `TextStyle` default
+/// (`default_text_font_family` in `model.rs` / web
+/// `DEFAULT_TEXT_STYLE.fontFamily`, `"Inter"`).
+pub const DEFAULT_FONT_FAMILY: &str = "Inter";
+/// Diagnostics label shown in the Text section when the system font
+/// catalog is empty (see `show_font_family_picker`).
+pub const NO_SYSTEM_FONTS_LABEL: &str = "No system fonts found";
 /// Minimum stabilization smoothness.
 pub const MIN_SMOOTHNESS: f32 = 0.0;
 /// Maximum stabilization smoothness.
@@ -597,6 +622,59 @@ pub fn sanitize_align(align: &str) -> String {
         "right" => "right".to_string(),
         _ => DEFAULT_ALIGN.to_string(),
     }
+}
+
+/// Sanitize a text font-family string (T2304): surrounding whitespace
+/// is trimmed and case is preserved (catalog families keep their
+/// file-name casing); an empty/whitespace-only value falls back to
+/// [`DEFAULT_FONT_FAMILY`] (`"Inter"`, the model `TextStyle` default).
+pub fn sanitize_font_family(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_FONT_FAMILY.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Font-family picker options for `current` over a font catalog
+/// (T2304): the deduped families of `entries`, sorted ascending, with
+/// the sanitized current family guaranteed present.
+///
+/// - Pure: reads `entries` and `current` only, never touches the
+///   filesystem ([`crate::fonts::FontEntry`] values are supplied by
+///   the caller — see `ClipPropsView::font_entries`).
+/// - Dedupe is by exact (trimmed) family string: a catalog lists one
+///   entry per font file, so one family repeats across styles
+///   (Regular/Bold/...), but the text model stores a plain family
+///   string, so the picker offers each family once. Blank families
+///   are skipped (the catalog never emits one; defensive only).
+/// - Sort is ascending case-sensitive `String` order, matching
+///   [`crate::fonts::enumerate_fonts_in`]'s family ordering.
+/// - `current` is sanitized first (see [`sanitize_font_family`], so
+///   blank reads as [`DEFAULT_FONT_FAMILY`]); when it is missing from
+///   the deduped catalog (e.g. a user font since deleted) it is
+///   pinned as the first option, ahead of the sorted families, so
+///   the selection is always represented and never silently changes.
+///   When it is present the list is purely sorted. An empty catalog
+///   therefore yields exactly the sanitized current family.
+pub fn font_family_options(
+    current: &str,
+    entries: &[crate::fonts::FontEntry],
+) -> Vec<String> {
+    let current = sanitize_font_family(current);
+    let mut families: Vec<String> = Vec::new();
+    for entry in entries {
+        let family = entry.family.trim();
+        if !family.is_empty() && !families.iter().any(|known| known == family) {
+            families.push(family.to_string());
+        }
+    }
+    families.sort();
+    if !families.iter().any(|known| known == &current) {
+        families.insert(0, current);
+    }
+    families
 }
 
 /// Clamp one RGBA channel into `0..=1`; non-finite input falls back to
@@ -1344,6 +1422,31 @@ pub struct ClipPropsView {
     /// text clips. Maps to `model::TextStyle::font_size` /
     /// `text_clip::TextClipStyle::font_size_px` at the app boundary.
     pub font_size: f32,
+    /// Text font family; only meaningful for text clips. Maps to
+    /// `model::TextStyle::font_family` at the app boundary
+    /// (`model::Clip` has no text style — see
+    /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)),
+    /// so like [`font_size`](Self::font_size) it is seeded to
+    /// [`DEFAULT_FONT_FAMILY`] by `from_model_clip*` (callers with a
+    /// resolved text clip overwrite it, as `app.rs` does for
+    /// `font_size`), is trimmed with blank falling back to the default
+    /// by [`sanitize`](Self::sanitize) (see [`sanitize_font_family`]),
+    /// is not written back by
+    /// [`apply_to_model_clip`](Self::apply_to_model_clip), is never
+    /// reported by [`changed_fields`], and is reported by
+    /// `changed_fields_between_views` against a baseline view (T2304).
+    pub font_family: String,
+    /// Lazily loaded system-font catalog for the font-family picker
+    /// (T2304): empty until the first Text-section render fills it
+    /// with `crate::fonts::enumerate_fonts()` (the render holds
+    /// `&mut ClipPropsView`, so the cache lives here rather than in
+    /// egui temp data). An empty catalog re-enumerates on the next
+    /// render (the diagnostics-label state), so newly installed fonts
+    /// are picked up without reseeding. View/cache state only: never
+    /// seeded from the model clip, never written back, never reported
+    /// by the changed-fields lists, and untouched by
+    /// [`sanitize`](Self::sanitize).
+    pub font_entries: Vec<crate::fonts::FontEntry>,
     /// Horizontal text alignment: `"left" | "center" | "right"`, sanitized
     /// by [`sanitize_align`] (anything else falls back to `"center"`); only
     /// meaningful for text clips. Maps to `model::TextStyle::text_align`.
@@ -1435,6 +1538,8 @@ impl ClipPropsView {
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_entries: Vec::new(),
             align: DEFAULT_ALIGN.to_string(),
             show_background: false,
             background_color: [0.0, 0.0, 0.0, 1.0],
@@ -1474,6 +1579,9 @@ impl ClipPropsView {
         self.speed_keyframes = crate::speed::sanitize_speed_keys(&self.speed_keyframes);
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
+        // Font family (T2304): trimmed, blank -> model default. The
+        // catalog cache (`font_entries`) is deliberately untouched.
+        self.font_family = sanitize_font_family(&self.font_family);
         let align = sanitize_align(&self.align);
         self.align = align;
         self.background_color = clamp_rgba(self.background_color);
@@ -1739,8 +1847,11 @@ impl ClipPropsView {
     /// `name` should be the referenced media item's name when the caller
     /// has resolved `clip.media_id`; `text_content` is left empty because
     /// [`model::Clip`] carries no text (see [`model::TextClip`]), and the
-    /// remaining text fields (`font_size`, `align`, `show_background`,
-    /// `background_color`) likewise start from their neutral defaults.
+    /// remaining text fields (`font_size`, `font_family`, `align`,
+    /// `show_background`, `background_color`) likewise start from their
+    /// neutral defaults (`font_family` to [`DEFAULT_FONT_FAMILY`]); the
+    /// font catalog cache (`font_entries`) likewise starts empty and is
+    /// loaded lazily on first Text render (T2304).
     pub fn from_model_clip_with_context(
         clip: &model::Clip,
         kind: ClipKind,
@@ -1810,6 +1921,8 @@ impl ClipPropsView {
             // background) — callers with a resolved text clip overwrite
             // them, as `app.rs` does for `text_content`.
             font_size: DEFAULT_FONT_SIZE,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_entries: Vec::new(),
             align: DEFAULT_ALIGN.to_string(),
             show_background: false,
             background_color: [0.0, 0.0, 0.0, 1.0],
@@ -1882,7 +1995,8 @@ impl ClipPropsView {
     /// view resets it to off) — only the start/duration pair it
     /// produced is written, like any other timing edit. `name`,
     /// `kind`, and the text fields (`text_content`, `font_size`,
-    /// `align`, `show_background`, `background_color`) have no
+    /// `font_family`, `align`, `show_background`, `background_color`)
+    /// have no
     /// [`model::Clip`] field to write to (name/kind come from the
     /// media/track context, text style lives on [`model::TextClip`] /
     /// its `TextStyle`), so they are view-only here.
@@ -1983,6 +2097,10 @@ impl ClipPropsView {
         // (T2285 seam, see the doc comment): the inspector Speed
         // section is a view-only preview/preset row, and the model
         // clip's speed fields are preserved untouched here.
+        // The text fields (`text_content`, `font_size`, `font_family`,
+        // ...) are likewise deliberately not written: `model::Clip`
+        // has no text style (it lives on `model::TextClip`), so — like
+        // `font_size` — `font_family` syncs at the app boundary only.
         // Stabilization write-back (T2057): delegate to the T2020
         // view-level bridge, which merges the legacy
         // `{enabled, strength}` subset over the clip's existing opaque
@@ -2048,7 +2166,8 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// Speed section's seeded view-only snapshot, T2285 — not written
 /// back by [`ClipPropsView::apply_to_model_clip`], so they have no
 /// model-backed entry here), and `text_content` / `font_size` /
-/// `align` / `show_background` / `background_color`.
+/// `font_family` / `align` / `show_background` / `background_color`
+/// (plus the `font_entries` picker cache, which is not clip state).
 ///
 /// Both sides are sanitized with the same clamp helpers used by
 /// [`ClipPropsView::sanitize`], `from_model_clip*`, and
@@ -2085,6 +2204,12 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// the opaque model value (`cropMode`, `warp`, ...) have no view
 /// counterparts and are never compared — they are preserved by the
 /// write-back merge, not reported here.
+///
+/// Font family (T2304): `model::Clip` has no text style to compare
+/// against (see [`ClipPropsView::font_family`]), so `font_family` is
+/// never reported here — exactly like `font_size`. It *is* reported
+/// by [`changed_fields_between_views`], where the baseline is another
+/// view carrying the family.
 pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static str> {
     let mut changed = Vec::new();
     if clamp_start_sec(view.start_sec) != clamp_start_sec(clip.start_time) {
@@ -2170,10 +2295,15 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// (T2233), `stabilization_enabled`, `stabilization_smoothness`
 /// (T2057) —
 /// with `baseline` in place of the model clip (its stabilization
-/// fields in place of the model-derived state). View-only fields
-/// (see [`changed_fields`], including `name`) are never reported;
-/// a stabilization-only difference between views counts as a change
-/// (one entry per differing stabilization field).
+/// fields in place of the model-derived state), plus one addition:
+/// `font_family` (T2304), reported here (both sides sanitized via
+/// [`sanitize_font_family`]) because a baseline *view* carries the
+/// family even though `model::Clip` has no counterpart for
+/// [`changed_fields`] to compare — so a font-family-only edit counts
+/// as a modification against a seeded baseline view. Other view-only
+/// fields (see [`changed_fields`], including `name`) are never
+/// reported; a stabilization-only difference between views counts
+/// as a change (one entry per differing stabilization field).
 fn changed_fields_between_views(
     current: &ClipPropsView,
     baseline: &ClipPropsView,
@@ -2230,15 +2360,24 @@ fn changed_fields_between_views(
     {
         changed.push("stabilization_smoothness");
     }
+    // Font family (T2304): no `model::Clip` counterpart (see
+    // `changed_fields`), but a baseline view carries it, so compare
+    // sanitized families here — a picker-only edit then counts as a
+    // modification against that baseline.
+    if sanitize_font_family(&current.font_family)
+        != sanitize_font_family(&baseline.font_family)
+    {
+        changed.push("font_family");
+    }
     changed
 }
 
 /// Whether `current` differs from `baseline` in any model-backed
 /// field — i.e. [`count_changed_fields`] is non-zero (T1923).
 ///
-/// Scope is exactly the [`changed_fields`] field list (see
-/// `changed_fields_between_views`): view-only edits such as a
-/// `name`-only change do not count, and both sides are sanitized
+/// Scope is the [`changed_fields`] field list plus `font_family`
+/// (T2304; see `changed_fields_between_views`): view-only edits such
+/// as a `name`-only change do not count, and both sides are sanitized
 /// and compared with exact `==`, so values that sanitize to the
 /// same thing are not a modification. Identical views are never
 /// modified.
@@ -2249,8 +2388,8 @@ pub fn inspector_view_is_modified(current: &ClipPropsView, baseline: &ClipPropsV
 /// Number of model-backed fields whose sanitized value differs
 /// between `current` and `baseline` (T1923): the length of the
 /// `changed_fields_between_views` list shared with
-/// [`inspector_view_is_modified`], covering exactly the
-/// [`changed_fields`] fields. View-only edits such as a
+/// [`inspector_view_is_modified`], covering the [`changed_fields`]
+/// fields plus `font_family` (T2304). View-only edits such as a
 /// `name`-only change contribute `0`.
 pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -> usize {
     changed_fields_between_views(current, baseline).len()
@@ -3404,6 +3543,43 @@ pub fn render_audio_effects_section(
         });
 }
 
+/// Render the font-family picker (T2304): an egui combo box over the
+/// deduped families of `font_entries` (see [`font_family_options`]),
+/// labelled with the offered-family count (`"Fonts (N)"`).
+///
+/// Selection assigns the family string only — the text model stores
+/// a plain family string, so style variants of one family
+/// (Regular/Bold/...) collapse into a single picker entry. The
+/// current value is always among the options (pinned first when it
+/// is missing from the catalog — e.g. a user font since deleted), so
+/// rendering never silently changes a family the catalog does not
+/// know.
+///
+/// Diagnostics: with an empty catalog there is nothing to offer, so
+/// a weak [`NO_SYSTEM_FONTS_LABEL`] label is shown instead of an
+/// empty combo box. This fn performs no filesystem access — loading
+/// the catalog (`crate::fonts::enumerate_fonts`) is the caller's job
+/// (see the Text section in [`render_inspector`]); `font_entries` is
+/// the view's cache slice.
+fn show_font_family_picker(
+    ui: &mut egui::Ui,
+    font_family: &mut String,
+    font_entries: &[crate::fonts::FontEntry],
+) {
+    if font_entries.is_empty() {
+        ui.label(egui::RichText::new(NO_SYSTEM_FONTS_LABEL).small().weak());
+        return;
+    }
+    let options = font_family_options(font_family, font_entries);
+    egui::ComboBox::from_label(format!("Fonts ({})", options.len()))
+        .selected_text(font_family.clone())
+        .show_ui(ui, |ui| {
+            for family in &options {
+                ui.selectable_value(&mut *font_family, family.clone(), family.as_str());
+            }
+        });
+}
+
 /// Render the inspector contents into an existing `ui`.
 ///
 /// Intended to be called from a right-hand side panel, e.g.
@@ -3736,6 +3912,21 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         );
                         ui.add_space(4.0);
 
+                        // Font family (T2304): lazy-load the system
+                        // font catalog into the view cache on first
+                        // Text render (`render_inspector` holds `&mut`
+                        // clip state, so no egui temp-data cache is
+                        // needed — see `ClipPropsView::font_entries`),
+                        // then offer its families in a combo box.
+                        if clip.font_entries.is_empty() {
+                            clip.font_entries = crate::fonts::enumerate_fonts();
+                        }
+                        show_font_family_picker(
+                            ui,
+                            &mut clip.font_family,
+                            &clip.font_entries,
+                        );
+
                         ui.add(
                             Slider::new(
                                 &mut clip.font_size,
@@ -3987,6 +4178,8 @@ mod tests {
     fn text_defaults_are_neutral() {
         let clip = ClipPropsView::default();
         assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(clip.font_family, DEFAULT_FONT_FAMILY);
+        assert!(clip.font_entries.is_empty());
         assert_eq!(clip.align, DEFAULT_ALIGN);
         assert!(!clip.show_background);
         assert_eq!(clip.background_color, [0.0, 0.0, 0.0, 1.0]);
@@ -4035,6 +4228,256 @@ mod tests {
             clip.sanitize();
             assert_eq!(clip.align, value);
         }
+    }
+
+    /// Synthetic catalog entry for font-picker tests (no filesystem):
+    /// only `family`/`style` matter to [`font_family_options`].
+    fn sample_font_entry(family: &str, style: &str) -> crate::fonts::FontEntry {
+        crate::fonts::FontEntry {
+            family: family.to_string(),
+            path: std::path::PathBuf::from(format!("{family}-{style}.ttf")),
+            style: style.to_string(),
+        }
+    }
+
+    #[test]
+    fn font_family_sanitize_trims_and_defaults_blank() {
+        let cases = [
+            ("Inter", "Inter"),
+            (" Lora ", "Lora"),
+            ("Arial", "Arial"),
+            ("", DEFAULT_FONT_FAMILY),
+            ("   ", DEFAULT_FONT_FAMILY),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_font_family(input), expected, "input = {input:?}");
+        }
+        // The default mirrors the model text-style default exactly
+        // (`model::TextStyle::font_family` is `"Inter"`).
+        assert_eq!(DEFAULT_FONT_FAMILY, "Inter");
+        assert_eq!(
+            DEFAULT_FONT_FAMILY,
+            crate::model::TextStyle::default().font_family
+        );
+    }
+
+    #[test]
+    fn font_family_options_dedupe_sort_and_pin_current() {
+        // (current, catalog `(family, style)` entries, expected options):
+        // deduped by family across styles, sorted ascending, current
+        // pinned first only when missing from the catalog.
+        let cases: [(&str, &[(&str, &str)], &[&str]); 8] = [
+            // Present current: sorted, deduped across styles.
+            (
+                "Arial",
+                &[
+                    ("Roboto", "Regular"),
+                    ("Arial", "Regular"),
+                    ("Arial", "Bold"),
+                ],
+                &["Arial", "Roboto"],
+            ),
+            // Missing current: pinned first, rest sorted.
+            (
+                "Lora",
+                &[("Roboto", "Regular"), ("Arial", "Regular")],
+                &["Lora", "Arial", "Roboto"],
+            ),
+            // Present current is not moved to the front.
+            (
+                "Roboto",
+                &[("Roboto", "Regular"), ("Arial", "Regular")],
+                &["Arial", "Roboto"],
+            ),
+            // Blank current sanitizes to the default, pinned if absent.
+            ("  ", &[("Arial", "Regular")], &["Inter", "Arial"]),
+            // Empty catalog: only the (sanitized) current family.
+            ("Lora", &[], &["Lora"]),
+            ("", &[], &["Inter"]),
+            // Families are trimmed; blank families skipped; trimmed dupes collapse.
+            (
+                "Arial",
+                &[(" Arial ", "Regular"), ("Arial", "Bold"), ("", "Regular")],
+                &["Arial"],
+            ),
+            // Dedupe/sort are exact and case-sensitive (catalog order).
+            (
+                "arial",
+                &[("arial", "Regular"), ("Arial", "Regular")],
+                &["Arial", "arial"],
+            ),
+        ];
+        for (current, catalog, expected) in cases {
+            let entries: Vec<_> = catalog
+                .iter()
+                .map(|(family, style)| sample_font_entry(family, style))
+                .collect();
+            let expected: Vec<String> =
+                expected.iter().map(|family| family.to_string()).collect();
+            assert_eq!(
+                font_family_options(current, &entries),
+                expected,
+                "current = {current:?}, catalog = {catalog:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_family_defaults_and_seeding_match_model_default() {
+        // `new`/`default` (no clip to read): the model default family.
+        assert_eq!(ClipPropsView::default().font_family, DEFAULT_FONT_FAMILY);
+        let text = ClipPropsView::new(ClipKind::Text, "title");
+        assert_eq!(text.font_family, "Inter");
+        assert!(text.font_entries.is_empty());
+
+        // `from_model_clip*`: `model::Clip` carries no text style (see
+        // the seeding comment), so the family starts at the same
+        // default a resolved text clip would carry — and seeding
+        // never scans the filesystem (the catalog cache stays empty
+        // until the first Text render).
+        let clip = sample_model_clip();
+        let view =
+            ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Text, "title");
+        assert_eq!(view.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(
+            view.font_family,
+            crate::model::TextStyle::default().font_family
+        );
+        assert!(view.font_entries.is_empty());
+    }
+
+    #[test]
+    fn font_family_sanitize_via_view_preserves_catalog_cache() {
+        let mut clip = ClipPropsView::new(ClipKind::Text, "title");
+        clip.font_family = "  Lora ".to_string();
+        clip.font_entries = vec![sample_font_entry("Arial", "Regular")];
+        clip.sanitize();
+        assert_eq!(clip.font_family, "Lora");
+        // The catalog cache is render-owned, not model state:
+        // sanitize leaves it untouched.
+        assert_eq!(
+            clip.font_entries,
+            vec![sample_font_entry("Arial", "Regular")]
+        );
+
+        clip.font_family = "   ".to_string();
+        clip.sanitize();
+        assert_eq!(clip.font_family, DEFAULT_FONT_FAMILY);
+    }
+
+    #[test]
+    fn font_family_is_not_written_to_model_clip() {
+        // Mirrors `font_size`: `model::Clip` has no text style, so
+        // `apply_to_model_clip` writes no font family anywhere — a
+        // Lora view and a default view produce identical model clips.
+        let model_clip = sample_model_clip();
+
+        let mut view = ClipPropsView::from_model_clip(&model_clip);
+        view.font_family = "Lora".to_string();
+        let mut edited = model_clip.clone();
+        view.apply_to_model_clip(&mut edited);
+
+        let baseline_view = ClipPropsView::from_model_clip(&model_clip);
+        let mut baseline = model_clip;
+        baseline_view.apply_to_model_clip(&mut baseline);
+
+        assert_eq!(edited, baseline);
+    }
+
+    #[test]
+    fn font_family_reported_between_views_but_not_against_model_clip() {
+        let clip = sample_model_clip();
+        let baseline = ClipPropsView::from_model_clip(&clip);
+
+        let mut current = baseline.clone();
+        current.font_family = "Lora".to_string();
+        // Model-clip list mirrors `font_size`: no `model::Clip`
+        // counterpart, so a font-only edit is not an unsynced change.
+        assert_eq!(changed_fields(&current, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&current, &clip));
+        // Baseline-view list reports it (the app gate can compare
+        // against a seeded baseline view).
+        assert_eq!(
+            changed_fields_between_views(&current, &baseline),
+            vec!["font_family"]
+        );
+        assert!(inspector_view_is_modified(&current, &baseline));
+        assert_eq!(count_changed_fields(&current, &baseline), 1);
+
+        // Deterministic order: `font_family` sorts after the
+        // model-backed fields in the between-views list.
+        current.start_sec = 2.0;
+        assert_eq!(
+            changed_fields_between_views(&current, &baseline),
+            vec!["start_sec", "font_family"]
+        );
+
+        // Sanitized-equal families are not a modification: blank and
+        // padded spellings of the baseline default sanitize onto it.
+        let mut blank = baseline.clone();
+        blank.font_family = "  ".to_string();
+        assert_eq!(count_changed_fields(&blank, &baseline), 0);
+        let mut padded = baseline.clone();
+        padded.font_family = " Inter ".to_string();
+        assert_eq!(count_changed_fields(&padded, &baseline), 0);
+    }
+
+    #[test]
+    fn font_family_picker_renders_combo_and_empty_catalog_without_changing_value() {
+        // Non-empty synthetic catalog (current family missing from it,
+        // so it is the pinned option): a headless render with no
+        // interaction mutates nothing.
+        let entries = vec![
+            sample_font_entry("Arial", "Regular"),
+            sample_font_entry("Arial", "Bold"),
+        ];
+        let mut family = "Lora".to_string();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_font_family_picker(ui, &mut family, &entries);
+            });
+        });
+        assert_eq!(family, "Lora");
+
+        // Empty catalog: the diagnostics-label branch renders and the
+        // value is kept (no filesystem access in the picker itself).
+        let mut family = "Inter".to_string();
+        let empty: &[crate::fonts::FontEntry] = &[];
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_font_family_picker(ui, &mut family, empty);
+            });
+        });
+        assert_eq!(family, "Inter");
+        assert_eq!(NO_SYSTEM_FONTS_LABEL, "No system fonts found");
+    }
+
+    #[test]
+    fn text_section_render_preserves_font_family_and_preloaded_catalog() {
+        // Full-inspector smoke with a preloaded catalog: the lazy
+        // load must not rescan/overwrite a non-empty cache, and the
+        // (catalog-missing) current family survives rendering.
+        let mut view = ClipPropsView::new(ClipKind::Text, "title");
+        view.font_family = "Lora".to_string();
+        view.font_entries = vec![sample_font_entry("Arial", "Regular")];
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.font_family, "Lora");
+        assert_eq!(view.font_entries, vec![sample_font_entry("Arial", "Regular")]);
+
+        // The lazy catalog load is wired into the Text section
+        // (pin the call sites, as the section-title test pins headings).
+        let source = include_str!("inspector.rs");
+        assert!(source.contains("crate::fonts::enumerate_fonts()"));
+        assert!(source.contains("show_font_family_picker("));
     }
 
     #[test]
@@ -5358,6 +5801,8 @@ mod tests {
         assert_eq!(clip.pan, 0.0);
         assert!(!clip.muted);
         assert_eq!(clip.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(clip.font_family, DEFAULT_FONT_FAMILY);
+        assert!(clip.font_entries.is_empty());
         assert_eq!(clip.align, DEFAULT_ALIGN);
         assert!(!clip.show_background);
         assert_eq!(clip.background_color, [0.0, 0.0, 0.0, 1.0]);
@@ -6621,6 +7066,7 @@ mod tests {
         view.muted = true;
         view.text_content = "hello".to_string();
         view.font_size = 99.0;
+        view.font_family = "Lora".to_string();
         view.align = "left".to_string();
         view.show_background = true;
         view.background_color = [1.0, 0.0, 0.0, 1.0];

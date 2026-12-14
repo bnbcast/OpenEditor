@@ -2768,7 +2768,10 @@ impl ExportRunner {
 
     /// Run one native-direct export synchronously (T1535,
     /// EXPORT-RUNNER-INTEGRATION-SPEC Phase 1 §3/§6/§7): step the
-    /// `crate::export` stage runners for `plan` -- stage `'mixdown'`
+    /// `crate::export` stage runners for `plan` -- optional stage
+    /// `'stabilize'` (only when some plan clip requests
+    /// stabilization; its prepared specs feed `'video'`), stage
+    /// `'mixdown'`
     /// (only for a non-empty `plan.audio_clips`), optional stage
     /// `'loudness'` (only when the runner's loudnorm toggle is on and
     /// a mixdown WAV was produced), stage `'video'`, stage `'mux'`, then
@@ -2872,6 +2875,9 @@ impl ExportRunner {
         // on success, stage error, cancel and unwind alike (spec §5).
         let temp = crate::export::TempExportDir::create("native-export")?;
         let stages_run = plan.stages_run(self.loudnorm);
+        let stabilize_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Stabilize);
         let mixdown_index = stages_run
             .iter()
             .position(|stage| *stage == NativeExportStage::Mixdown);
@@ -2897,6 +2903,40 @@ impl ExportRunner {
             last: 0.0_f32,
             on_progress,
         }));
+
+        // Stage 'stabilize' -- first, so a missing vidstab filter
+        // (probe gate inside the prepare runner) or a missing
+        // binary fails before the mixdown encode is spent; its
+        // prepared specs (effected sources rewritten at temp
+        // intermediates) are what stage 'video' consumes below.
+        // Skipped entirely (no probe, plan specs verbatim) when no
+        // clip requests stabilization. The observed runner
+        // reports coarse 0.0/0.5/1.0 like loudness and honours
+        // cancel between its blocking passes (see its docs).
+        let mut video_clips = plan.video_clips.clone();
+        if let Some(index) = stabilize_index {
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            forward_sink_progress(&progress_sink, &stages_run, index, 0.0);
+            let observer = native_stage_observer(
+                self.cancel_flag(),
+                &stages_run,
+                index,
+                Arc::clone(&progress_sink),
+            );
+            video_clips = crate::export::run_stabilization_prepare_stage_observed(
+                &ffmpeg,
+                &plan.video_clips,
+                &temp,
+                &observer,
+            )
+            .map_err(stage_error_or_cancelled)?;
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            forward_sink_progress(&progress_sink, &stages_run, index, 1.0);
+        }
 
         // Stage 'mixdown' -- skipped entirely when the plan carries
         // no audio clips (spec §3). The observed runner names every
@@ -2997,7 +3037,7 @@ impl ExportRunner {
         );
         crate::export::run_concat_stage_observed(
             &ffmpeg,
-            &plan.video_clips,
+            &video_clips,
             &video_path,
             &observer,
             plan.duration_sec,
@@ -3524,6 +3564,13 @@ where
 /// it is not a variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeExportStage {
+    /// Stage `'stabilize'`: per-clip two-pass vidstab prepare
+    /// (`crate::export::run_stabilization_prepare_stage_observed`:
+    /// probe-gated detect + transform into temp intermediates,
+    /// coarse `0.0`/`0.5`/`1.0` fractions like loudness). Runs
+    /// only when some plan clip requests stabilization; skipped
+    /// entirely otherwise (no probe spawn).
+    Stabilize,
     /// Stage `'mixdown'`: timeline audio rendered to one WAV
     /// (`crate::audio_mixdown::run_mixdown_stage_observed`); skipped
     /// entirely for a video-only plan.
@@ -3548,12 +3595,27 @@ pub enum NativeExportStage {
 /// LOUDNORM §6.4 native row): mixdown 10%, loudness 5% (measure 3% +
 /// apply 2%), video 80%, and mux 10% -- except 5% when loudness runs,
 /// keeping the loudness row at exactly 100% (10+3+2+80+5) before
-/// renormalisation over the stages that actually run.
-fn native_stage_weight(stage: NativeExportStage, loudness_runs: bool) -> f32 {
+/// renormalisation over the stages that actually run. When the
+/// `'stabilize'` stage runs it takes 10% from `'video'` (70% + 10%
+/// stabilize), so every pre-existing row is byte-identical:
+/// stabilization is the only conditional slice that renormalises
+/// the already-pinned weights.
+fn native_stage_weight(
+    stage: NativeExportStage,
+    loudness_runs: bool,
+    stabilization_runs: bool,
+) -> f32 {
     match stage {
+        NativeExportStage::Stabilize => 0.10,
         NativeExportStage::Mixdown => 0.10,
         NativeExportStage::Loudness => 0.05,
-        NativeExportStage::Video => 0.80,
+        NativeExportStage::Video => {
+            if stabilization_runs {
+                0.70
+            } else {
+                0.80
+            }
+        }
         NativeExportStage::Mux => {
             if loudness_runs {
                 0.05
@@ -3593,19 +3655,20 @@ pub fn stage_progress01(
         return 1.0;
     }
     let loudness_runs = stages_run.contains(&NativeExportStage::Loudness);
+    let stabilization_runs = stages_run.contains(&NativeExportStage::Stabilize);
     let total: f32 = stages_run
         .iter()
-        .map(|stage| native_stage_weight(*stage, loudness_runs))
+        .map(|stage| native_stage_weight(*stage, loudness_runs, stabilization_runs))
         .sum();
     if !(total > 0.0) {
         return 0.0;
     }
     let mut completed: f32 = stages_run[..stage_index]
         .iter()
-        .map(|stage| native_stage_weight(*stage, loudness_runs))
+        .map(|stage| native_stage_weight(*stage, loudness_runs, stabilization_runs))
         .sum();
     completed += clamp_progress01(stage_fraction)
-        * native_stage_weight(stages_run[stage_index], loudness_runs);
+        * native_stage_weight(stages_run[stage_index], loudness_runs, stabilization_runs);
     clamp_progress01(completed / total)
 }
 
@@ -3786,11 +3849,19 @@ impl NativeExportPlan {
     }
 
     /// The stages this plan runs, in order, for a loudnorm toggle:
+    /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
     /// toggle is on *and* there are audio clips to measure,
     /// `'video'` and `'mux'` always.
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
-        let mut stages = Vec::with_capacity(4);
+        let mut stages = Vec::with_capacity(5);
+        if self
+            .video_clips
+            .iter()
+            .any(|clip| clip.stabilization.is_some())
+        {
+            stages.push(NativeExportStage::Stabilize);
+        }
         if !self.audio_clips.is_empty() {
             stages.push(NativeExportStage::Mixdown);
             if loudness {
@@ -7041,7 +7112,14 @@ mod tests {
             timeline_start: 0.0,
             width: 1280,
             height: 720,
+            stabilization: None,
         }
+    }
+
+    fn native_stabilized_clip() -> crate::export::ExportClipSpec {
+        let mut clip = native_video_clip();
+        clip.stabilization = Some(crate::export::VidstabSettings::new(0.5));
+        clip
     }
 
     fn native_audio_clip() -> crate::audio_mixdown::MixdownClip {
@@ -7152,6 +7230,112 @@ mod tests {
             }
             other => panic!("expected Failed at stage 'video', got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_stabilized_plan_fails_at_stabilize_stage_and_preserves_output() {
+        // A stabilized clip schedules stage 'stabilize' FIRST:
+        // against the bogus ffmpeg the probe gate fails it named
+        // (no silent unstabilized export), before mixdown/video,
+        // and the sentinel output stays byte-identical.
+        let output = native_sentinel_output("stabilize");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let plan = NativeExportPlan::new(
+            vec![native_stabilized_clip()],
+            vec![native_audio_clip()],
+            2.0,
+        );
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => {
+                assert_eq!(
+                    error,
+                    "stage 'stabilize': stabilization unavailable (ffmpeg has no \
+                     'vidstabdetect'/'vidstabtransform' filter)"
+                );
+                assert_eq!(error.matches("stage 'stabilize':").count(), 1, "{error}");
+                assert!(!error.contains("stage 'video'"), "{error}");
+            }
+            other => panic!("expected Failed at stage 'stabilize', got {other:?}"),
+        }
+        assert_eq!(runner.take_warning(), None, "no fallback warning on this path");
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_stabilize_stage_selection_and_weights() {
+        use NativeExportStage::{Loudness, Mixdown, Mux, Stabilize, Video};
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // Plan selection (the loudnorm-plan mirror): 'stabilize'
+        // runs first iff some clip requests it, independently of
+        // audio/loudness; unstabilized plans are unchanged.
+        let stabilized = |with_audio: bool| {
+            NativeExportPlan::new(
+                vec![native_stabilized_clip()],
+                if with_audio {
+                    vec![native_audio_clip()]
+                } else {
+                    Vec::new()
+                },
+                2.0,
+            )
+        };
+        assert_eq!(
+            stabilized(true).stages_run(true),
+            vec![Stabilize, Mixdown, Loudness, Video, Mux]
+        );
+        assert_eq!(
+            stabilized(true).stages_run(false),
+            vec![Stabilize, Mixdown, Video, Mux]
+        );
+        assert_eq!(
+            stabilized(false).stages_run(true),
+            vec![Stabilize, Video, Mux]
+        );
+
+        // Weights: stabilize takes 10% from video (70%), every
+        // other row unchanged. Video-only stabilized run:
+        // .10/.70/.10 renormalised over .90.
+        let run = [Stabilize, Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 0.0), 0.0));
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.10 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.10 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 1.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(2, &run, 1.0), 1.0));
+        // Full row sums to exactly 100 before renormalisation:
+        // stabilize .10 / mixdown .10 / loudness .05 / video .70 /
+        // mux .05.
+        let run = [Stabilize, Mixdown, Loudness, Video, Mux];
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.10));
+        assert!(approx(stage_progress01(1, &run, 1.0), 0.20));
+        assert!(approx(stage_progress01(2, &run, 1.0), 0.25));
+        assert!(approx(stage_progress01(3, &run, 1.0), 0.95));
+        assert!(approx(stage_progress01(4, &run, 1.0), 1.0));
+        // Monotonic across the stabilize -> video boundary.
+        let endpoints: Vec<f32> = (0..run.len())
+            .map(|index| stage_progress01(index, &run, 1.0))
+            .collect();
+        assert!(
+            endpoints.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{endpoints:?}"
+        );
     }
 
     #[test]

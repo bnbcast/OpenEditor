@@ -69,17 +69,26 @@
 //! path only when the probe passes (editor-core T1264), degrading to
 //! the existing mux/omission behaviour otherwise.
 //!
-//! Phase-1 stabilization pure builders (STABILIZATION-AUDIT §6; no
-//! runner in this change): [`VidstabSettings`] carries the inspector
-//! `smoothness` (`0..=1`) and derives the vidstabdetect/transform
-//! parameters by the audit §5 web-gen-2 mapping;
-//! [`build_vidstabdetect_args`] builds pass 1 (detect into a `.trf`
-//! file), [`vidstabtransform_filter`] is the reusable pass-2 filter
-//! fragment, [`build_vidstabtransform_args`] builds the standalone
-//! transform pre-pass encode to an intermediate file, and
-//! [`filters_offer_vidstab`] is the pure `-filters` probe a future
-//! runner gates both passes on. Nothing spawns them yet (the
-//! two-pass runner is Phase-1b follow-up work).
+//! Phase-1 stabilization two-pass builders and runner
+//! (STABILIZATION-AUDIT §6 option A seam (a), MIGRATION 3.5.5):
+//! [`VidstabSettings`] carries the inspector `smoothness` (`0..=1`)
+//! and derives the vidstabdetect/transform parameters by the audit
+//! §5 web-gen-2 mapping; [`build_vidstabdetect_args`] builds pass 1
+//! (detect into a `.trf` file), [`vidstabtransform_filter`] is the
+//! reusable pass-2 filter fragment, [`build_vidstabtransform_args`]
+//! builds the standalone transform pre-pass encode to an
+//! intermediate file, and [`filters_offer_vidstab`] is the pure
+//! `-filters` probe. The runner half is stage `'stabilize'`:
+//! [`run_stabilization_prepare_stage`] (and its observed sibling)
+//! probe-gates both filters, then per clip whose
+//! [`ExportClipSpec::stabilization`] is `Some` runs detect +
+//! transform over the whole source into temp intermediates and
+//! rewrites that spec's `source` at the intermediate, so the
+//! unchanged stage `'video'` concat trims/encodes stabilized
+//! pictures. [`run_native_export_stages`] runs it before stage
+//! `'mixdown'` (the queue's observed native runner mirrors it as
+//! `NativeExportStage::Stabilize`); clips with stabilization
+//! disabled/absent take no stage and spawn no probe.
 //!
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
@@ -2250,6 +2259,19 @@ pub struct ExportClipSpec {
     pub width: u32,
     /// Clip frame height in pixels (must be positive).
     pub height: u32,
+    /// Two-pass vidstab settings when this clip requests
+    /// stabilization, else `None` (the unstabilized majority; the
+    /// concat builders ignore this field entirely). Populated by
+    /// the extractor from the inspector bridge's enabled subset
+    /// (see
+    /// `crate::inspector::stabilization_state_from_model_clip`):
+    /// a disabled or absent `Clip.stabilization` value maps to
+    /// `None`, never a reject. The stage `'stabilize'` runner
+    /// consumes it: whole-source detect + transform into a temp
+    /// intermediate, with this spec's `source` rewritten at the
+    /// intermediate and `in_sec`/`out_sec`/`timeline_start`
+    /// unchanged (frame alignment preserved).
+    pub stabilization: Option<VidstabSettings>,
 }
 
 /// Build the exact video-only `-filter_complex` graph that concatenates
@@ -3049,6 +3071,299 @@ pub fn run_loudnorm_two_pass_stage(
         .map_err(|e| format!("stage 'loudness': apply failed: {e}"))
 }
 
+/// Probe-failure error for stage `'stabilize'` when the ffmpeg
+/// build lacks either vidstab filter (mirrors the stage-'extract'
+/// burn-in gate wording in [`run_native_export_with_options`], but
+/// stage-named for the stage that actually needs the filters):
+/// a stabilization request is never silently dropped.
+const STABILIZE_UNAVAILABLE_ERROR: &str = "stage 'stabilize': stabilization unavailable \
+     (ffmpeg has no 'vidstabdetect'/'vidstabtransform' filter)";
+
+/// Whether the ffmpeg at `ffmpeg` lists BOTH vidstab filters:
+/// the runtime form of [`filters_offer_vidstab`] over
+/// `editor_core::ffmpeg::probe_filter_names` + `has_filter` (the
+/// same names-based shape as the `subtitles` gate in
+/// [`run_native_export_with_options`]). Any probe failure (missing
+/// or unspawnable program, nonzero `-filters` exit) reads as
+/// unavailable -- the callers turn that into
+/// [`STABILIZE_UNAVAILABLE_ERROR`], never a silent skip.
+fn stabilization_filters_available(ffmpeg: &Path) -> bool {
+    editor_core::ffmpeg::probe_filter_names(ffmpeg).is_ok_and(|names| {
+        editor_core::ffmpeg::has_filter(&names, "vidstabdetect")
+            && editor_core::ffmpeg::has_filter(&names, "vidstabtransform")
+    })
+}
+
+/// Absolutize `path` against the process current directory (used
+/// before a spawn changes `current_dir`): absolute paths pass
+/// through verbatim, and when the current directory cannot be
+/// read the relative path is returned unchanged (the spawn then
+/// resolves it exactly as it would have without the absolutize).
+fn absolutize_against_current_dir(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Run vidstab pass 1 (stage `'stabilize'`, detect): spawn `ffmpeg`
+/// with the exact [`build_vidstabdetect_args`] argv for `input`
+/// into the transforms file `trf`, discarding decoded frames, and
+/// verify `trf` exists as a non-empty file.
+///
+/// Error naming mirrors [`run_concat_stage`] under the stage
+/// `'stabilize'` prefix: the `ffmpeg.exists()` check runs first
+/// (`stage 'stabilize': ffmpeg not found: {path}` wins over the
+/// builder), the builder's empty "nothing to run" sentinel
+/// becomes a named `Err`, a spawn failure and a nonzero exit
+/// (last 500 bytes of stderr) are wrapped, and a zero exit still
+/// verifies [`check_output_file`] on `trf`.
+///
+/// Path arrangement (per [`build_vidstabdetect_args`]'s docs):
+/// when `trf` has both a parent directory and a file name, the
+/// spawn runs with `current_dir` set to that parent and only the
+/// bare file name inside the unquoted `result=` filter argument,
+/// so a temp path containing spaces can never corrupt the
+/// filtergraph; `input` is absolutized first so a relative input
+/// keeps resolving against the caller's directory. A `trf`
+/// without a parent/file-name pair is passed through verbatim
+/// with no directory change.
+pub fn run_vidstab_detect_stage(
+    ffmpeg: &Path,
+    input: &Path,
+    trf: &Path,
+    settings: &VidstabSettings,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'stabilize': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let parent = trf.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let bare_name = trf.file_name().filter(|name| !name.is_empty());
+    let (input_arg, trf_arg, work_dir) = match (parent, bare_name) {
+        (Some(parent), Some(bare_name)) => (
+            absolutize_against_current_dir(input),
+            PathBuf::from(bare_name),
+            Some(parent.to_path_buf()),
+        ),
+        _ => (input.to_path_buf(), trf.to_path_buf(), None),
+    };
+    let args = build_vidstabdetect_args(&input_arg, &trf_arg, settings);
+    if args.is_empty() {
+        return Err(
+            "stage 'stabilize': vidstabdetect input and transforms paths must not be \
+             empty and must be representable in a filter argument"
+                .to_string(),
+        );
+    }
+    let mut command = assembled_command(ffmpeg.as_os_str(), &args);
+    command.stdin(Stdio::null());
+    if let Some(work_dir) = &work_dir {
+        command.current_dir(work_dir);
+    }
+    let spawned = command.output().map_err(|e| {
+        format!(
+            "stage 'stabilize': failed to spawn ffmpeg program '{}': {e}",
+            ffmpeg.display()
+        )
+    })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'stabilize': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'stabilize': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(trf).map_err(|e| format!("stage 'stabilize': {e}"))
+}
+
+/// Run vidstab pass 2 as a standalone encode (stage `'stabilize'`,
+/// transform): spawn `ffmpeg` with the exact
+/// [`build_vidstabtransform_args`] argv -- decode `input`, apply
+/// [`vidstabtransform_filter`] for the pass-1 `trf`, encode the
+/// stabilized intermediate `output` -- and verify `output`.
+///
+/// Error naming and order mirror [`run_vidstab_detect_stage`]
+/// under the same stage `'stabilize'` prefix (exists-check first,
+/// then the builder's empty sentinel as a named `Err`, then spawn
+/// / nonzero-exit wrapping, then [`check_output_file`]).
+pub fn run_vidstab_transform_stage(
+    ffmpeg: &Path,
+    input: &Path,
+    trf: &Path,
+    output: &Path,
+    settings: &VidstabSettings,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'stabilize': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_vidstabtransform_args(input, trf, output, settings);
+    if args.is_empty() {
+        return Err(
+            "stage 'stabilize': vidstabtransform input, transforms, and output paths \
+             must not be empty and must be representable in a filter argument"
+                .to_string(),
+        );
+    }
+    let spawned = assembled_command(ffmpeg.as_os_str(), &args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "stage 'stabilize': failed to spawn ffmpeg program '{}': {e}",
+                ffmpeg.display()
+            )
+        })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'stabilize': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'stabilize': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(output).map_err(|e| format!("stage 'stabilize': {e}"))
+}
+
+/// Shared core of [`run_stabilization_prepare_stage`] and its
+/// observed sibling: probe-gate, then per effected clip
+/// (stabilization `Some`) run detect + transform into the temp
+/// intermediates named by `temp`, returning the specs with each
+/// effected clip's `source` rewritten at its intermediate
+/// (`stabilized-{index}.mp4`); every other field is unchanged, so
+/// the concat stage's `trim=start=in:end=out` still selects the
+/// same frames (the transform preserves frame count/order).
+/// Both passes run over the WHOLE source file (the pinned
+/// builders take no trim): alignment is exact, at the cost of
+/// decoding/encoding frames outside the clip's trim -- the
+/// documented P0 shape; a trimmed detect/transform is a builder
+/// change, not a runner change. With no effected clips this is a
+/// pure clone `Ok` -- no probe spawn, no ffmpeg spawn -- exactly
+/// the unstabilized fast path. `observer` (observed sibling only)
+/// receives coarse `0.0` / `0.5` (after the detect loop) / `1.0`
+/// fractions and is cancel-polled before the probe, between
+/// clips, between the loops, and before return; a cancel landing
+/// inside a blocking pass takes effect only after it returns
+/// (the loudness-observed precedent).
+fn run_stabilization_prepare_core(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    temp: &TempExportDir,
+    observer: Option<&StageObserver>,
+) -> Result<Vec<ExportClipSpec>, String> {
+    let is_cancelled = |observer: &Option<&StageObserver>| {
+        observer.is_some_and(|observer| observer.is_cancelled())
+    };
+    if is_cancelled(&observer) {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if let Some(observer) = observer {
+        (observer.progress)(0.0);
+    }
+    let effected: Vec<usize> = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| clip.stabilization.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if effected.is_empty() {
+        if let Some(observer) = observer {
+            (observer.progress)(1.0);
+        }
+        return Ok(clips.to_vec());
+    }
+    if !stabilization_filters_available(ffmpeg) {
+        return Err(STABILIZE_UNAVAILABLE_ERROR.to_string());
+    }
+    let mut prepared = clips.to_vec();
+    // Pass 1 (detect) for every effected clip, then pass 2
+    // (transform) for every effected clip: each `.trf` is complete
+    // on disk before any transform reads it, and a failure stops
+    // the job before any half-stabilized spec set reaches stage
+    // 'video' (the temp tree is dropped by the caller).
+    for &index in &effected {
+        if is_cancelled(&observer) {
+            return Err(STAGE_CANCELLED_ERROR.to_string());
+        }
+        let Some(settings) = prepared[index].stabilization else {
+            continue;
+        };
+        run_vidstab_detect_stage(
+            ffmpeg,
+            &prepared[index].source,
+            &temp.stabilization_trf_path(index),
+            &settings,
+        )?;
+    }
+    if let Some(observer) = observer {
+        (observer.progress)(0.5);
+    }
+    for &index in &effected {
+        if is_cancelled(&observer) {
+            return Err(STAGE_CANCELLED_ERROR.to_string());
+        }
+        let Some(settings) = prepared[index].stabilization else {
+            continue;
+        };
+        let intermediate = temp.stabilized_clip_path(index);
+        run_vidstab_transform_stage(
+            ffmpeg,
+            &prepared[index].source,
+            &temp.stabilization_trf_path(index),
+            &intermediate,
+            &settings,
+        )?;
+        prepared[index].source = intermediate;
+    }
+    if is_cancelled(&observer) {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if let Some(observer) = observer {
+        (observer.progress)(1.0);
+    }
+    Ok(prepared)
+}
+
+/// Run stage `'stabilize'` of the native export pipeline
+/// (MIGRATION 3.5.5): prepare stabilized intermediates for every
+/// clip whose [`ExportClipSpec::stabilization`] is `Some` and
+/// return the spec slice stage `'video'` should consume (see the
+/// shared core's docs for the probe gate, the whole-source shape,
+/// and the no-effected-clips no-op). Every failure is already
+/// stage `'stabilize'`-prefixed exactly once (probe failure is
+/// the stabilization-unavailable error; the pass runners prefix
+/// theirs).
+pub fn run_stabilization_prepare_stage(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    temp: &TempExportDir,
+) -> Result<Vec<ExportClipSpec>, String> {
+    run_stabilization_prepare_core(ffmpeg, clips, temp, None)
+}
+
 /// Cancellation error returned by every observed stage runner, bare and
 /// deliberately *not* stage-prefixed: EXPORT-RUNNER-INTEGRATION-SPEC §8
 /// lists `export cancelled` with "[no prefix; §7]", and §7 names
@@ -3536,6 +3851,30 @@ pub fn run_loudnorm_two_pass_stage_observed(
     Ok(())
 }
 
+/// Observed variant of [`run_stabilization_prepare_stage`] (stage
+/// `'stabilize'`, EXPORT-RUNNER-INTEGRATION-SPEC §6/§7 shape): the
+/// detect/transform pass runners are blocking `Command::output`
+/// spawns with no observer, so -- exactly like the loudness
+/// observed runner -- cancellation lands only at the core's
+/// checks (before the probe, between clips, between the detect
+/// and transform loops; a cancel after the last transform still
+/// reports cancellation even though intermediates were written;
+/// the caller's temp-dir cleanup owns them). A pre-set cancel
+/// flag yields the bare [`STAGE_CANCELLED_ERROR`] before any
+/// probe or spawn. Progress is the core's coarse `0.0` / `0.5` /
+/// `1.0`; with no effected clips the stage reports `0.0` then
+/// `1.0` and spawns nothing (the queue only schedules this stage
+/// when a clip is effected, but direct callers get the same
+/// no-op).
+pub fn run_stabilization_prepare_stage_observed(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    temp: &TempExportDir,
+    observer: &StageObserver,
+) -> Result<Vec<ExportClipSpec>, String> {
+    run_stabilization_prepare_core(ffmpeg, clips, temp, Some(observer))
+}
+
 /// Per-process counter making temp export directory names unique within
 /// a run (combined with the pid and the sanitized job label; mirrors the
 /// `TEMP_OUTPUT_COUNTER` pattern in `whisper_sidecar.rs`).
@@ -3654,6 +3993,25 @@ impl TempExportDir {
     /// The guard only names the path.
     pub fn captions_ass_path(&self) -> PathBuf {
         self.path.join("captions.ass")
+    }
+
+    /// Stage `'stabilize'` pass-1 scratch for clip `clip_index`
+    /// (`stabilized-{index}.trf`, the vidstabdetect transforms
+    /// file the pass-2 transform consumes). The index keeps
+    /// clips sharing one source file from overwriting each
+    /// other's transforms. Dies with the directory.
+    pub fn stabilization_trf_path(&self, clip_index: usize) -> PathBuf {
+        self.path.join(format!("stabilized-{clip_index}.trf"))
+    }
+
+    /// Stage `'stabilize'` pass-2 output for clip `clip_index`
+    /// (`stabilized-{index}.mp4`, the whole-source stabilized
+    /// intermediate stage `'video'` then trims/scales). Always
+    /// `.mp4`: the transform builder's inferred-MP4 case, kept
+    /// internal regardless of the export format. Dies with the
+    /// directory.
+    pub fn stabilized_clip_path(&self, clip_index: usize) -> PathBuf {
+        self.path.join(format!("stabilized-{clip_index}.mp4"))
     }
 
     /// Stage `'mux'` scratch output: always `final.partial` *inside*
@@ -3786,13 +4144,17 @@ pub struct NativeExportStages {
 /// inserted between `'mixdown'` and `'video'`):
 ///
 /// ```text
+/// stage 'stabilize' (only when some spec requests stabilization)
+///                   run_stabilization_prepare_stage(specs, temp)
+///                     -> specs with effected sources rewritten at
+///                        temp stabilized intermediates
 /// stage 'mixdown'   (only when `mixdown` is non-empty)
 ///                   crate::audio_mixdown::run_mixdown_stage
 ///                     -> temp.wav_path()
 /// stage 'loudness'  (only when `stages.loudness_two_pass` and a WAV
 ///                   was produced)
 ///                   run_loudnorm_two_pass_stage(wav, loudnorm_wav_path)
-/// stage 'video'     run_concat_stage_with_burnin(specs,
+/// stage 'video'     run_concat_stage_with_burnin(prepared specs,
 ///                     temp.video_path_for_format(settings.format),
 ///                     stages.burn_in_ass)
 /// stage 'mux'       run_final_mux_stage(video, wav_opt, partial)
@@ -3863,6 +4225,13 @@ pub fn run_native_export_stages(
     let mixdown_wav = temp.wav_path();
     let loudnorm_wav = temp.loudnorm_wav_path();
 
+    // Stage 'stabilize' -- first, so a missing vidstab filter (or
+    // a missing binary) fails before the mixdown encode is spent.
+    // A no-op clone when no spec requests stabilization (no probe,
+    // no spawn: see `run_stabilization_prepare_core`). Errors are
+    // already stage-prefixed by the prepare/pass runners.
+    let prepared_specs = run_stabilization_prepare_stage(ffmpeg, specs, temp)?;
+
     // Stage 'mixdown' -- skipped entirely for a video-only export
     // (empty `mixdown`, spec §3). `run_mixdown_stage`'s errors carry
     // no stage prefix upstream, so wrap them here exactly once.
@@ -3892,7 +4261,7 @@ pub fn run_native_export_stages(
     let video_path = temp.video_path_for_format(settings.format);
     run_concat_stage_with_burnin(
         ffmpeg,
-        specs,
+        &prepared_specs,
         &video_path,
         stages.burn_in_ass.as_deref(),
     )?;
@@ -4362,9 +4731,13 @@ pub fn export_specs_from_project(
 /// keyframes / speed keyframes / freeze frames, enabled effects
 /// whose kind the export filter chain cannot render (supported
 /// enabled effects pass -- the runner threads them globally, see
-/// [`extractor_effect_is_supported`]),
+/// [`extractor_effect_is_supported`]), enabled stabilization
+/// (passes -- carried on the spec's `stabilization` field for the
+/// stage `'stabilize'` runner, which probe-gates the ffmpeg
+/// build; disabled/absent stabilization maps to `None` and never
+/// rejects, mirroring disabled effects),
 /// non-identity transform or a crop, non-`normal` blend mode,
-/// color grading / chroma key / stabilization / time interpolation /
+/// color grading / chroma key / time interpolation /
 /// object removal, image media, track transitions, visible
 /// text/shape/svg/sticker clip collections, an `out_point` diverging
 /// from `in_point + duration` by > 1e-3 (when `out_point > in_point`),
@@ -4663,12 +5036,26 @@ fn export_specs_from_project_core(
                  (cuts-only P0)"
             ));
         }
-        if clip.stabilization.is_some() {
-            return Err(format!(
-                "stage 'extract': clip {clip_id}: stabilization is not supported yet \
-                 (cuts-only P0)"
-            ));
-        }
+        // Stabilization: accepted when ENABLED (the inspector
+        // bridge's legacy `{enabled, strength}` subset is the one
+        // source of truth -- disabled effects precedent: a
+        // disabled value, including the `{"enabled": false, ...}`
+        // object the inspector write-back leaves behind on
+        // disable, and any absent/non-object value, maps to `None`
+        // and never rejects). The derived `VidstabSettings` rides
+        // on the spec; whether the ffmpeg build can actually run
+        // the two passes is probe-gated at stage 'stabilize' time
+        // (`stabilization_filters_available`), NOT here -- this
+        // extractor stays pure (no ffmpeg path, no spawn), exactly
+        // as the supported-effects gate stays capability-static.
+        let stabilization = {
+            let state = crate::inspector::stabilization_state_from_model_clip(clip);
+            if state.enabled {
+                Some(VidstabSettings::new(f64::from(state.smoothness)))
+            } else {
+                None
+            }
+        };
         if clip.time_interpolation.is_some() {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: time_interpolation is not supported \
@@ -4783,6 +5170,7 @@ fn export_specs_from_project_core(
                 timeline_start: clip.start_time.max(0.0),
                 width,
                 height,
+                stabilization,
             },
         ));
     }
@@ -4857,6 +5245,7 @@ fn export_specs_from_project_core(
                     timeline_start: intersect_start - range_start,
                     width: spec.width,
                     height: spec.height,
+                    stabilization: spec.stabilization,
                 },
             ));
         }
@@ -7513,6 +7902,142 @@ mod tests {
         }
     }
 
+    // --- stage 'stabilize' runners (MIGRATION 3.5.5) -----------------
+    //
+    // Deterministic error paths only (like the stage tests below): a
+    // missing ffmpeg fails named before anything spawns, so no real
+    // ffmpeg is ever executed here.
+
+    #[test]
+    fn run_vidstab_detect_stage_missing_ffmpeg_is_stabilize_named() {
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        // Exists-check first: the not-found error wins even over
+        // unusable (empty) paths the builder would reject.
+        let err = run_vidstab_detect_stage(
+            &ffmpeg,
+            Path::new("input.mp4"),
+            Path::new("transforms.trf"),
+            &vidstab_test_settings(),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'stabilize': ffmpeg not found: {}", ffmpeg.display())
+        );
+
+        let err = run_vidstab_detect_stage(
+            &ffmpeg,
+            Path::new(""),
+            Path::new(""),
+            &vidstab_test_settings(),
+        )
+        .expect_err("missing ffmpeg must win over empty paths");
+        assert!(
+            err.starts_with("stage 'stabilize': ffmpeg not found:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_vidstab_transform_stage_missing_ffmpeg_is_stabilize_named() {
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let err = run_vidstab_transform_stage(
+            &ffmpeg,
+            Path::new("input.mp4"),
+            Path::new("transforms.trf"),
+            Path::new("stabilized.mp4"),
+            &vidstab_test_settings(),
+        )
+        .expect_err("missing ffmpeg must be rejected");
+        assert_eq!(
+            err,
+            format!("stage 'stabilize': ffmpeg not found: {}", ffmpeg.display())
+        );
+        // Exists-check also wins over the builder's empty sentinel.
+        let err = run_vidstab_transform_stage(
+            &ffmpeg,
+            Path::new(""),
+            Path::new("transforms.trf"),
+            Path::new(""),
+            &vidstab_test_settings(),
+        )
+        .expect_err("missing ffmpeg must win over empty paths");
+        assert!(
+            err.starts_with("stage 'stabilize': ffmpeg not found:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_stabilization_prepare_stage_no_stabilized_clips_is_noop_clone() {
+        // Nothing effected: no probe and no spawn, so even a
+        // missing ffmpeg is `Ok` with the specs unchanged (the
+        // unstabilized exports keep their exact prior behaviour).
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("stabilize-noop").expect("temp dir");
+        let clips = vec![
+            concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 3.0, 2.0, 1280, 720),
+        ];
+        let prepared =
+            run_stabilization_prepare_stage(&ffmpeg, &clips, &temp).expect("no-op prepare");
+        assert_eq!(prepared, clips);
+        assert!(
+            !temp.stabilization_trf_path(0).exists(),
+            "no detect pass may run"
+        );
+        assert!(
+            !temp.stabilized_clip_path(0).exists(),
+            "no transform pass may run"
+        );
+    }
+
+    #[test]
+    fn run_stabilization_prepare_stage_stabilized_clip_probe_gate_named() {
+        // A stabilized clip against a missing ffmpeg: the probe
+        // cannot list the vidstab filters, so the stage fails with
+        // the unavailable error (never a silent unstabilized
+        // export) and no pass runs.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("stabilize-gate").expect("temp dir");
+        let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        clip.stabilization = Some(VidstabSettings::new(0.5));
+        let [clip] = [clip];
+        let err = run_stabilization_prepare_stage(&ffmpeg, &[clip], &temp)
+            .expect_err("missing vidstab filters must fail the stage");
+        assert_eq!(
+            err,
+            "stage 'stabilize': stabilization unavailable (ffmpeg has no \
+             'vidstabdetect'/'vidstabtransform' filter)"
+        );
+        assert!(!temp.stabilization_trf_path(0).exists());
+    }
+
+    #[test]
+    fn run_stabilization_prepare_stage_observed_cancel_before_start() {
+        // A pre-set cancel flag yields the bare cancel string
+        // before the probe (which would otherwise fail named
+        // against the missing ffmpeg), exactly like the loudness
+        // observed precedent.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("stabilize-cancel").expect("temp dir");
+        let mut clip = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        clip.stabilization = Some(VidstabSettings::new(0.5));
+        let observer = StageObserver::new(
+            Arc::new(|_fraction: f32| {}),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let err = run_stabilization_prepare_stage_observed(&ffmpeg, &[clip], &temp, &observer)
+            .expect_err("pre-set cancel must fail before any probe/spawn");
+        assert_eq!(err, STAGE_CANCELLED_ERROR);
+        assert!(!temp.stabilized_clip_path(0).exists());
+    }
+
     #[test]
     fn ffmpeg_progress_parser_extracts_time_and_percent() {
         // Stats line carrying every field at once (duration 10s).
@@ -8587,6 +9112,7 @@ mod tests {
             timeline_start,
             width,
             height,
+            stabilization: None,
         }
     }
 
@@ -9826,6 +10352,7 @@ mod tests {
                     timeline_start: 0.0,
                     width: 1280,
                     height: 720,
+                    stabilization: None,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -9834,6 +10361,7 @@ mod tests {
                     timeline_start: 2.5,
                     width: 1280,
                     height: 720,
+                    stabilization: None,
                 },
             ]
         );
@@ -9856,6 +10384,83 @@ mod tests {
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("extract with derived duration");
         assert_eq!(duration, 4.0);
+    }
+
+    #[test]
+    fn export_specs_enabled_stabilization_carries_settings_disabled_passes() {
+        // Enabled (stored second in the fixture = clip-a, timeline
+        // first): extraction succeeds and carries the bridge's
+        // derived settings (strength 80 -> smoothness 0.8 ->
+        // shakiness 8 / smoothing 24); the other clip stays None.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
+            serde_json::json!({"enabled": true, "strength": 80});
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("enabled stabilization extracts");
+        let settings = video[0]
+            .stabilization
+            .expect("enabled clip-a carries stabilization settings");
+        assert_eq!(settings.shakiness(), 8);
+        assert_eq!(settings.smoothing(), 24);
+        assert_eq!(video[1].stabilization, None);
+
+        // Disabled object -- including the {"enabled": false, ...}
+        // shape the inspector write-back leaves on disable -- is
+        // accepted as unstabilized, never rejected (previously
+        // any `Some(stabilization)` value failed extraction).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
+            serde_json::json!({"enabled": false, "strength": 80});
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("disabled stabilization extracts unstabilized");
+        assert_eq!(video[0].stabilization, None);
+
+        // Enabled with no strength: the bridge default smoothness
+        // 0.5 applies (shakiness 5 / smoothing 15).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
+            serde_json::json!({"enabled": true});
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("strength-less enabled stabilization extracts");
+        let settings = video[0]
+            .stabilization
+            .expect("enabled clip-a carries default-strength settings");
+        assert_eq!(settings.shakiness(), 5);
+        assert_eq!(settings.smoothing(), 15);
+    }
+
+    #[test]
+    fn export_specs_ranged_stabilization_survives_trim() {
+        // clip-a (timeline [0, 2.5)) enabled; a range cutting
+        // mid-clip keeps the settings on the rebased kept spec,
+        // with the trim unchanged.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
+            serde_json::json!({"enabled": true, "strength": 50});
+        let project = export_spec_fx_parse(value);
+        let (video, _, duration) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 2.0)),
+        )
+        .expect("ranged slice of a stabilized clip extracts");
+        assert_eq!(duration, 1.0);
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].in_sec, 1.5);
+        assert_eq!(video[0].out_sec, 2.5);
+        let settings = video[0]
+            .stabilization
+            .expect("kept ranged spec carries stabilization settings");
+        assert_eq!(settings.shakiness(), 5);
+        assert_eq!(settings.smoothing(), 15);
     }
 
     #[test]
@@ -10317,6 +10922,7 @@ mod tests {
                     timeline_start: 0.0,
                     width: 1280,
                     height: 720,
+                    stabilization: None,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -10325,6 +10931,7 @@ mod tests {
                     timeline_start: 1.5,
                     width: 1280,
                     height: 720,
+                    stabilization: None,
                 },
             ]
         );
@@ -10365,6 +10972,7 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                stabilization: None,
             }]
         );
         assert_eq!(duration, 0.5);
@@ -10392,6 +11000,7 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                stabilization: None,
             }]
         );
         assert_eq!(duration, 1.5);
@@ -10420,6 +11029,7 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                stabilization: None,
             }]
         );
         assert_eq!(duration, 1.0);
@@ -10592,6 +11202,7 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                stabilization: None,
             }]
         );
         assert_eq!(audio.len(), 1, "{audio:?}");
@@ -10641,6 +11252,7 @@ mod tests {
                 timeline_start: 0.0,
                 width: 1280,
                 height: 720,
+                stabilization: None,
             }]
         );
         assert!(audio.is_empty(), "{audio:?}");
@@ -10874,6 +11486,43 @@ mod tests {
         );
         assert!(!NativeExportStages::default().loudness_two_pass);
         assert!(NativeExportStages::default().burn_in_ass.is_none());
+    }
+
+    #[test]
+    fn run_native_export_stages_stabilized_spec_fails_at_stabilize_stage() {
+        // A stabilized spec runs stage 'stabilize' FIRST (before
+        // mixdown/video): against a missing ffmpeg the probe gate
+        // fails it named, and no mixdown/video intermediate is
+        // produced. The unstabilized twin above still fails at
+        // stage 'video', pinning that 'stabilize' spawns nothing
+        // when no spec requests it.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("native-stages-stabilize").expect("temp dir");
+        let mut spec = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080);
+        spec.stabilization = Some(VidstabSettings::new(0.5));
+        let specs = [spec];
+        let err = run_native_export_stages(
+            &ffmpeg,
+            &specs,
+            &[],
+            &settings(),
+            &temp.path().join("delivered.mp4"),
+            &temp,
+            &NativeExportStages::default(),
+        )
+        .expect_err("stabilized spec must fail at the stabilize stage");
+        assert_eq!(
+            err,
+            "stage 'stabilize': stabilization unavailable (ffmpeg has no \
+             'vidstabdetect'/'vidstabtransform' filter)"
+        );
+        assert!(!temp.wav_path().exists(), "mixdown stage must be skipped");
+        assert!(
+            !temp.video_path_for_format(ExportFormat::Mp4).exists(),
+            "no video intermediate may be produced"
+        );
+        assert!(!temp.stabilized_clip_path(0).exists());
     }
 
     #[test]
