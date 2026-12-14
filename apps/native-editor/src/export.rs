@@ -5764,8 +5764,8 @@ fn export_speed_elastic_in_out(t: f64) -> f64 {
     }
 }
 
-/// Easing application ported from web `AnimationEngine.applyEasing`
-/// + `EASING_FUNCTIONS` (`animation-engine.ts` /
+/// Easing application ported from web `AnimationEngine.applyEasing` and
+/// `EASING_FUNCTIONS` (`animation-engine.ts` /
 /// `animation/easing-functions.ts`), for every `EasingType` name the
 /// model can carry. `SpeedEngine.getSpeedAtSourceTime` shapes each
 /// key interval with its START key's easing, which is how the

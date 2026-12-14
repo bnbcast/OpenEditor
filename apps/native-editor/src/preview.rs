@@ -171,6 +171,14 @@
 //! dropdown is a follow-up feeding
 //! [`PreviewPane::set_zoom_percent`].
 //!
+//! Pane loop range (T2441): [`TransportState`] carries `loop_enabled` /
+//! `loop_in_sec` / `loop_out_sec` (defaults off/unset, cleared on
+//! source load/clear), mirroring canonical `transport::TransportState`
+//! loop semantics in miniature; [`TransportState::tick`] wraps via
+//! [`advance_playhead_with_loop`], and the transport bar paints
+//! In/Out/Loop buttons plus a loop indicator. This module handles no
+//! keyboard shortcuts, so those buttons carry no key claims.
+//!
 //! ffmpeg lookup: delegated to [`crate::export::ffmpeg_program`]
 //! (T1574, mirroring T1510) — `OPENREEL_FFMPEG`, then
 //! `OPENREEL_FFMPEG_PATH` / `OPENEDITOR_FFMPEG_PATH`, then a `PATH`
@@ -210,6 +218,22 @@ pub struct TransportState {
     /// Used by frame stepping; defaults to 30 fps until a probe provides
     /// the real rate.
     pub frame_rate: f64,
+    /// Marked-range wrap master switch (T2441), mirroring canonical
+    /// `transport::TransportState::loop_enabled`: while true a valid
+    /// marked range bounds [`Self::tick`] wrapping, and with no valid
+    /// range a known duration wraps full-timeline instead of stopping.
+    /// Defaults to `false`; cleared on source load/clear (the transport
+    /// is rebuilt there).
+    pub loop_enabled: bool,
+    /// Marked loop-range start in seconds (`>= 0.0` when set via
+    /// [`Self::set_loop_in`]); `None` when unset (the default, and after
+    /// a source load/clear).
+    pub loop_in_sec: Option<f64>,
+    /// Marked loop-range end in seconds (`> loop_in_sec` when both are
+    /// set via the setters); `None` when unset. Only bounds tick
+    /// wrapping while [`Self::loop_enabled`] is true and the range is
+    /// valid for the current duration (see [`Self::effective_loop_range`]).
+    pub loop_out_sec: Option<f64>,
 }
 
 fn sanitize_sec(sec: f64) -> f64 {
@@ -239,6 +263,9 @@ impl TransportState {
             playing: false,
             duration_sec: sanitize_sec(duration_sec),
             frame_rate: 30.0,
+            loop_enabled: false,
+            loop_in_sec: None,
+            loop_out_sec: None,
         }
     }
 
@@ -289,21 +316,147 @@ impl TransportState {
         self.step_frame(-1);
     }
 
-    /// Advance the playhead by `dt_sec` when playing. Stops (and pauses) at
-    /// the end of a known duration. If the playhead is *already* at/past the
-    /// end when a tick arrives (e.g. `playing` was set directly, or a seek
-    /// landed on the end while playing), playback restarts from `0.0` and
-    /// then advances by `dt_sec` — the same restart [`Self::play`] applies.
+    /// Toggle looping (`loop_enabled`, the master switch) and return the
+    /// new value (T2441), mirroring canonical
+    /// `transport::TransportState::toggle_loop`. The marked range (if
+    /// any) is left untouched.
+    pub fn toggle_loop(&mut self) -> bool {
+        self.loop_enabled = !self.loop_enabled;
+        self.loop_enabled
+    }
+
+    /// Mark the loop-range start at `sec`, returning whether it was
+    /// stored (T2441). `sec` must be finite and `>= 0.0`; when an out
+    /// point is already stored, `sec` must also be `< loop_out_sec`.
+    /// Any rejection leaves the state unchanged. Mirrors canonical
+    /// `transport::TransportState::set_loop_in`.
+    pub fn set_loop_in(&mut self, sec: f64) -> bool {
+        if !sec.is_finite() || sec < 0.0 {
+            return false;
+        }
+        if let Some(out) = self.loop_out_sec {
+            if !(sec < out) {
+                return false;
+            }
+        }
+        // Normalize `-0.0` to `0.0`.
+        self.loop_in_sec = Some(if sec == 0.0 { 0.0 } else { sec });
+        true
+    }
+
+    /// Mark the loop-range end at `sec`, returning whether it was
+    /// stored (T2441). Mirror of [`Self::set_loop_in`]: `sec` must be
+    /// finite and `>= 0.0` and, when an in point is already stored,
+    /// `> loop_in_sec`; any rejection leaves the state unchanged.
+    pub fn set_loop_out(&mut self, sec: f64) -> bool {
+        if !sec.is_finite() || sec < 0.0 {
+            return false;
+        }
+        if let Some(inn) = self.loop_in_sec {
+            if !(sec > inn) {
+                return false;
+            }
+        }
+        self.loop_out_sec = Some(if sec == 0.0 { 0.0 } else { sec });
+        true
+    }
+
+    /// Mark the loop in point at the (sanitised, not duration-clamped)
+    /// playhead, returning whether it was stored (T2441). When a valid
+    /// out point is stored the candidate is clamped to at most
+    /// `out - MIN_LOOP_SEC` (floored at `0.0`) instead of rejecting a
+    /// playhead at/past the out point; an invalid stored out point
+    /// provides no clamp bound. Durations/points are otherwise as in
+    /// [`Self::set_loop_in`]. `loop_enabled` is untouched.
+    pub fn set_loop_in_at_playhead(&mut self) -> bool {
+        let playhead = sanitize_sec(self.playhead_sec);
+        let candidate = match self.loop_out_sec.and_then(valid_loop_endpoint) {
+            Some(out) => playhead.min((out - crate::transport::MIN_LOOP_SEC).max(0.0)),
+            None => playhead,
+        };
+        self.set_loop_in(candidate)
+    }
+
+    /// Mark the loop out point at the playhead (T2441), the mirror of
+    /// [`Self::set_loop_in_at_playhead`]: the candidate is clamped to
+    /// at least `in + MIN_LOOP_SEC` when a valid in point is stored.
+    pub fn set_loop_out_at_playhead(&mut self) -> bool {
+        let playhead = sanitize_sec(self.playhead_sec);
+        let candidate = match self.loop_in_sec.and_then(valid_loop_endpoint) {
+            Some(inn) => playhead.max(inn + crate::transport::MIN_LOOP_SEC),
+            None => playhead,
+        };
+        self.set_loop_out(candidate)
+    }
+
+    /// Clear both marked loop-range endpoints (T2441). `loop_enabled`
+    /// and the playhead are untouched, so with looping on the next
+    /// [`Self::tick`] wrap is full-timeline again.
+    pub fn clear_loop_range(&mut self) {
+        self.loop_in_sec = None;
+        self.loop_out_sec = None;
+    }
+
+    /// The marked `(in, out)` range, iff both endpoints are set and
+    /// valid (finite, `>= 0.0`, `in < out`) (T2441). Ignores the
+    /// duration and `loop_enabled`; use [`Self::effective_loop_range`]
+    /// for the range that bounds [`Self::tick`] wrapping.
+    pub fn loop_range(&self) -> Option<(f64, f64)> {
+        let inn = self.loop_in_sec?;
+        let out = self.loop_out_sec?;
+        if inn.is_finite() && out.is_finite() && inn >= 0.0 && out > inn {
+            Some((inn, out))
+        } else {
+            None
+        }
+    }
+
+    /// The loop range that bounds [`Self::tick`] wrapping at the
+    /// stored duration (T2441), purely. Unknown duration yields the
+    /// raw [`Self::loop_range`]; for a known duration the out point is
+    /// clamped to it, and a range wholly at/past the end yields `None`.
+    /// `loop_enabled` is not consulted.
+    pub fn effective_loop_range(&self) -> Option<(f64, f64)> {
+        let (inn, out) = self.loop_range()?;
+        let duration = sanitize_sec(self.duration_sec);
+        if duration <= 0.0 {
+            return Some((inn, out));
+        }
+        let effective_out = out.min(duration);
+        if inn < effective_out {
+            Some((inn, effective_out))
+        } else {
+            None
+        }
+    }
+
+    /// Advance the playhead by `dt_sec` when playing (T2441: loop wrap
+    /// via [`advance_playhead_with_loop`]). Without looping it stops
+    /// (and pauses) at the end of a known duration, and a playhead
+    /// *already* at/past the end when a tick arrives (e.g. `playing`
+    /// was set directly, or a seek landed on the end while playing)
+    /// restarts from `0.0` and then advances by `dt_sec` — the same
+    /// restart [`Self::play`] applies. With looping on, an effective
+    /// marked range wraps within the range (overflow preserved), and
+    /// with no valid range a known duration wraps full-timeline.
     pub fn tick(&mut self, dt_sec: f64) {
         if !self.playing || !dt_sec.is_finite() || dt_sec <= 0.0 {
             return;
         }
-        self.playhead_sec = sanitize_sec(self.playhead_sec);
-        self.restart_playhead_if_at_end();
-        self.playhead_sec += dt_sec;
-        let duration = sanitize_sec(self.duration_sec);
-        if duration > 0.0 && self.playhead_sec >= duration {
-            self.playhead_sec = duration;
+        let loop_range = if self.loop_enabled {
+            self.effective_loop_range()
+        } else {
+            None
+        };
+        let (next, ended) = advance_playhead_with_loop(
+            self.playhead_sec,
+            dt_sec,
+            self.loop_enabled,
+            loop_range,
+            self.duration_sec,
+        );
+        self.playhead_sec = next;
+        if ended {
             self.playing = false;
         }
     }
@@ -321,6 +474,73 @@ impl Default for TransportState {
     fn default() -> Self {
         Self::new(0.0)
     }
+}
+
+/// A stored loop endpoint usable as itself (T2441): finite and
+/// `>= 0.0`, with `-0.0` normalized to `0.0`. `None` for a
+/// non-finite/negative endpoint (only reachable by direct field
+/// writes); used for the *other* endpoint's at-playhead clamp bound,
+/// mirroring canonical `transport::valid_loop_endpoint`.
+fn valid_loop_endpoint(sec: f64) -> Option<f64> {
+    if sec.is_finite() && sec >= 0.0 {
+        Some(if sec == 0.0 { 0.0 } else { sec })
+    } else {
+        None
+    }
+}
+
+/// One forward tick of the pane playhead (T2441), factored out of
+/// [`TransportState::tick`] so the wrap table is unit-testable purely.
+/// Returns `(new_playhead_sec, ended)`: `ended` is true only when
+/// looping is off and the advance reaches/passes the end of a known
+/// duration (the playhead then sits exactly at the duration and the
+/// caller pauses). Playhead/duration are sanitised like the rest of
+/// this module (`0.0` duration = unknown); a non-finite or
+/// non-positive `dt_sec` is a no-op returning the sanitised playhead.
+///
+/// With `loop_enabled`, a valid `loop_range` (callers pass
+/// [`TransportState::effective_loop_range`], so its out point is
+/// already clamped to a known duration) wraps modulo its length with
+/// the overflow past the out point preserved; with no valid range a
+/// known duration wraps full-timeline instead of ending. Looping off
+/// preserves the historic restart-at-end: a playhead already at/past
+/// a known duration restarts from `0.0` before advancing. Pure.
+pub fn advance_playhead_with_loop(
+    playhead_sec: f64,
+    dt_sec: f64,
+    loop_enabled: bool,
+    loop_range: Option<(f64, f64)>,
+    duration_sec: f64,
+) -> (f64, bool) {
+    let duration = sanitize_sec(duration_sec);
+    let mut playhead = sanitize_sec(playhead_sec);
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return (playhead, false);
+    }
+    let loop_range = if loop_enabled {
+        loop_range.filter(|&(inn, out)| {
+            inn.is_finite() && out.is_finite() && inn >= 0.0 && out > inn
+        })
+    } else {
+        None
+    };
+    if !loop_enabled && duration > 0.0 && playhead >= duration {
+        playhead = 0.0;
+    }
+    let next = playhead + dt_sec;
+    if let Some((inn, out)) = loop_range {
+        if next >= out {
+            return (inn + (next - inn).rem_euclid(out - inn), false);
+        }
+        return (next, false);
+    }
+    if duration > 0.0 && next >= duration {
+        if loop_enabled {
+            return (next.rem_euclid(duration), false);
+        }
+        return (duration, true);
+    }
+    (next, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -2839,14 +3059,18 @@ impl PreviewPane {
         self.load_source(source);
     }
 
-    /// Load a fully probed [`PreviewSource`]: resets the playhead and
-    /// playback, drops any in-flight grab and the current texture.
+    /// Load a fully probed [`PreviewSource`]: resets the playhead,
+    /// playback, and any loop range (T2441), drops any in-flight grab
+    /// and the current texture.
     pub fn load_source(&mut self, source: PreviewSource) {
         self.transport = TransportState {
             playhead_sec: 0.0,
             playing: false,
             duration_sec: sanitize_sec(source.duration_sec),
             frame_rate: effective_fps(source.frame_rate),
+            loop_enabled: false,
+            loop_in_sec: None,
+            loop_out_sec: None,
         };
         self.source = Some(source);
         self.texture = None;
@@ -4021,7 +4245,8 @@ impl PreviewPane {
     }
 
     /// Draw the pane (letterboxed frame or placeholder) plus the transport
-    /// bar (play/pause, step-back, step-forward, seek slider, timecode).
+    /// bar (play/pause, step-back, step-forward, loop In/Out/toggle,
+    /// seek slider, timecode, loop indicator).
     /// Advances playback, polls the frame/pump channels, synchronises
     /// the decode pump with any transport-bar changes, and requests a
     /// grab still if the pump is not supplying the frame. Call once
@@ -4243,6 +4468,32 @@ impl PreviewPane {
                 {
                     self.transport.step_frame(1);
                 }
+                if ui
+                    .add_enabled(has_source, Button::new("In"))
+                    .on_hover_text("Set loop in at playhead")
+                    .clicked()
+                {
+                    self.transport.set_loop_in_at_playhead();
+                }
+                if ui
+                    .add_enabled(has_source, Button::new("Out"))
+                    .on_hover_text("Set loop out at playhead")
+                    .clicked()
+                {
+                    self.transport.set_loop_out_at_playhead();
+                }
+                let loop_label = if self.transport.loop_enabled {
+                    "Loop on"
+                } else {
+                    "Loop"
+                };
+                if ui
+                    .add_enabled(has_source, Button::new(loop_label))
+                    .on_hover_text("Toggle loop playback")
+                    .clicked()
+                {
+                    self.transport.toggle_loop();
+                }
                 if has_source && duration > 0.0 {
                     let mut playhead = sanitize_sec(self.transport.playhead_sec);
                     let response = ui.add_enabled(
@@ -4258,6 +4509,29 @@ impl PreviewPane {
                     format_timecode(self.transport.playhead_sec),
                     format_timecode(self.transport.duration_sec)
                 ));
+                match (
+                    self.transport
+                        .loop_in_sec
+                        .filter(|v| v.is_finite() && *v >= 0.0),
+                    self.transport
+                        .loop_out_sec
+                        .filter(|v| v.is_finite() && *v >= 0.0),
+                ) {
+                    (Some(inn), Some(out)) if inn < out => {
+                        ui.label(format!(
+                            "Loop {} / {}",
+                            format_timecode(inn),
+                            format_timecode(out)
+                        ));
+                    }
+                    (Some(inn), None) => {
+                        ui.label(format!("In {}", format_timecode(inn)));
+                    }
+                    (None, Some(out)) => {
+                        ui.label(format!("Out {}", format_timecode(out)));
+                    }
+                    _ => {}
+                }
                 if self.last_error.is_some() && ui.button("Retry").clicked() {
                     self.last_attempted_key = None;
                     self.last_grabbed_frame = None;
@@ -6232,6 +6506,155 @@ mod tests {
         t.tick(1.0);
         assert_eq!(t.playhead_sec, 2.0);
         assert!(!t.playing);
+    }
+
+    #[test]
+    fn advance_playhead_with_loop_table() {
+        // No loop: plain advance; crossing the end stops at the end.
+        assert_eq!(
+            advance_playhead_with_loop(0.5, 0.25, false, None, 2.0),
+            (0.75, false)
+        );
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 1.0, false, None, 2.0),
+            (2.0, true)
+        );
+        // No loop, at end: restart from 0 then advance (existing rule).
+        assert_eq!(
+            advance_playhead_with_loop(2.0, 0.25, false, None, 2.0),
+            (0.25, false)
+        );
+        // Loop range: advance inside it, wrap at out keeping the overflow.
+        let range = Some((1.0, 2.0));
+        assert_eq!(
+            advance_playhead_with_loop(1.5, 0.25, true, range, 10.0),
+            (1.75, false)
+        );
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 0.5, true, range, 10.0),
+            (1.25, false)
+        );
+        // A huge dt wraps modulo the range length.
+        assert_eq!(
+            advance_playhead_with_loop(1.0, 5.5, true, range, 10.0),
+            (1.5, false)
+        );
+        // Before the range: plain advance, no wrap until out is passed.
+        assert_eq!(
+            advance_playhead_with_loop(0.0, 0.5, true, range, 10.0),
+            (0.5, false)
+        );
+        // Loop on, no valid range: full-timeline wrap at the duration.
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 0.5, true, None, 2.0),
+            (0.25, false)
+        );
+        // An invalid range is ignored: full-timeline wrap when looping
+        // on, end-stop when looping off (a stored range alone is inert).
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 0.5, true, Some((2.0, 1.0)), 2.0),
+            (0.25, false)
+        );
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 0.5, false, range, 2.0),
+            (2.0, true)
+        );
+        // Unknown duration: a marked range still wraps; no range never ends.
+        assert_eq!(
+            advance_playhead_with_loop(1.75, 0.5, true, range, 0.0),
+            (1.25, false)
+        );
+        assert_eq!(
+            advance_playhead_with_loop(9.0, 5.0, true, None, 0.0),
+            (14.0, false)
+        );
+        // Invalid dt is a no-op returning the sanitised playhead.
+        assert_eq!(
+            advance_playhead_with_loop(1.0, 0.0, true, range, 10.0),
+            (1.0, false)
+        );
+        assert_eq!(
+            advance_playhead_with_loop(-3.0, f64::NAN, false, None, 2.0),
+            (0.0, false)
+        );
+    }
+
+    #[test]
+    fn transport_loop_setters_at_playhead_and_tick_wrap() {
+        let mut t = TransportState::new(10.0);
+        assert!(!t.loop_enabled);
+        assert_eq!(t.loop_in_sec, None);
+        assert_eq!(t.loop_out_sec, None);
+        assert_eq!(t.loop_range(), None);
+        // Mark in/out at the playheads.
+        t.seek(1.0);
+        assert!(t.set_loop_in_at_playhead());
+        t.seek(3.0);
+        assert!(t.set_loop_out_at_playhead());
+        assert_eq!(t.loop_range(), Some((1.0, 3.0)));
+        assert_eq!(t.effective_loop_range(), Some((1.0, 3.0)));
+        // Plain setters reject out-of-order/non-finite points, unchanged.
+        assert!(!t.set_loop_in(3.0));
+        assert!(!t.set_loop_out(1.0));
+        assert!(!t.set_loop_in(f64::NAN));
+        assert_eq!(t.loop_range(), Some((1.0, 3.0)));
+        // Disabled: ticking past out does not wrap.
+        t.seek(2.75);
+        t.play();
+        t.tick(0.5);
+        assert_eq!(t.playhead_sec, 3.25);
+        assert!(t.playing);
+        // Enabled: crossing out wraps to in, preserving the overflow.
+        assert!(t.toggle_loop());
+        t.seek(2.75);
+        t.tick(0.5);
+        assert_eq!(t.playhead_sec, 1.25);
+        assert!(t.playing);
+        // At-playhead setters clamp instead of rejecting past the other end.
+        t.seek(9.0);
+        assert!(t.set_loop_in_at_playhead());
+        let clamped_in = 3.0 - crate::transport::MIN_LOOP_SEC;
+        assert!(
+            (t.loop_in_sec.unwrap() - clamped_in).abs() < 1e-9,
+            "in clamped to out - MIN_LOOP_SEC: {:?}",
+            t.loop_in_sec
+        );
+        t.seek(0.0);
+        assert!(t.set_loop_out_at_playhead());
+        assert!(
+            (t.loop_out_sec.unwrap() - (clamped_in + crate::transport::MIN_LOOP_SEC)).abs()
+                < 1e-9,
+            "out clamped to in + MIN_LOOP_SEC: {:?}",
+            t.loop_out_sec
+        );
+        // Clear, then a duration shrink clamps/drops the effective range.
+        t.clear_loop_range();
+        assert_eq!(t.loop_range(), None);
+        assert!(t.set_loop_in(8.0));
+        assert!(t.set_loop_out(12.0));
+        assert_eq!(t.effective_loop_range(), Some((8.0, 10.0)));
+        t.duration_sec = 5.0;
+        assert_eq!(t.effective_loop_range(), None);
+    }
+
+    #[test]
+    fn load_and_clear_source_clear_loop_range() {
+        let mut pane = PreviewPane::default();
+        pane.transport.seek(1.0);
+        assert!(pane.transport.set_loop_in_at_playhead());
+        pane.transport.seek(2.0);
+        assert!(pane.transport.set_loop_out_at_playhead());
+        assert!(pane.transport.toggle_loop());
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert!(!pane.transport.loop_enabled, "load_source clears loop");
+        assert_eq!(pane.transport.loop_in_sec, None);
+        assert_eq!(pane.transport.loop_out_sec, None);
+        assert!(pane.transport.set_loop_in(1.0));
+        assert!(pane.transport.set_loop_out(2.0));
+        assert!(pane.transport.toggle_loop());
+        pane.clear_source();
+        assert!(!pane.transport.loop_enabled, "clear_source clears loop");
+        assert_eq!(pane.transport.loop_range(), None);
     }
 
     #[test]
