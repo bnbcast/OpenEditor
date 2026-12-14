@@ -248,6 +248,65 @@ pub fn export_duration_label(total_frames: u64, fps: f64) -> String {
     crate::preview::format_timecode(export_duration_sec(total_frames, fps))
 }
 
+/// `"Est. duration {mm:ss.s} at {fps} fps"` label for `total_frames`
+/// frames at `fps` (T2447, T2208 (d)), or `None` when the duration is
+/// not known: zero frames, or a duration that is non-finite or
+/// `<= 0.0` via [`export_duration_sec`] (which already yields `0.0`
+/// for a non-finite or non-positive frame rate).
+///
+/// This performs no new arithmetic: the seconds are
+/// [`export_duration_sec`] (`frames / fps`), the time text is
+/// [`export_duration_label`] (`mm:ss.s` via
+/// `crate::preview::format_timecode`), and the rate text is
+/// [`format_summary_frame_rate`] (whole rates bare, fractional rates
+/// in shortest form) -- only computations already in this file,
+/// factored so the estimate row can be
+/// gated on `total_frames > 0` alone (see
+/// [`ExportDialogState::ui`]) instead of only appearing inside the
+/// export-range block. Pure display helper: it mutates nothing.
+pub fn export_estimated_duration_label(total_frames: u64, fps: f64) -> Option<String> {
+    let duration_sec = export_duration_sec(total_frames, fps);
+    if total_frames == 0 || !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return None;
+    }
+    Some(format!(
+        "Est. duration {} at {} fps",
+        export_duration_label(total_frames, fps),
+        format_summary_frame_rate(fps)
+    ))
+}
+
+/// `"Estimated size: ~{human}"` label for `total_frames` frames at
+/// `fps` under `settings`, or `None` under exactly the conditions
+/// [`export_estimated_duration_label`] returns `None`: zero frames,
+/// or a duration that is non-finite or `<= 0.0` via
+/// [`export_duration_sec`] (`frames / fps`). Gating the two estimate
+/// rows on the same predicate keeps them appearing together in
+/// [`ExportDialogState::ui`].
+///
+/// This performs no new arithmetic: the duration is
+/// [`export_duration_sec`], the byte count is
+/// [`estimate_output_bytes`] at that duration (full `total_frames`,
+/// not any selected export sub-range), and the text is
+/// [`format_bytes_human`] -- factored out of the dialog's render
+/// site so the composed label is table-testable like
+/// [`export_estimated_duration_label`]. Pure display helper: it
+/// reads `settings` and mutates nothing.
+pub fn export_estimated_size_label(
+    settings: &ExportSettings,
+    total_frames: u64,
+    fps: f64,
+) -> Option<String> {
+    let duration_sec = export_duration_sec(total_frames, fps);
+    if total_frames == 0 || !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return None;
+    }
+    Some(format!(
+        "Estimated size: ~{}",
+        format_bytes_human(estimate_output_bytes(settings, duration_sec))
+    ))
+}
+
 /// One bound of [`export_range_label`]: `value` seconds with one
 /// decimal (`"{value:.1}"`), a trailing `.0` trimmed, and an `s`
 /// suffix -- `2.0` -> `"2s"`, `2.5` -> `"2.5s"`, `0.0` -> `"0s"`.
@@ -2457,14 +2516,21 @@ impl ExportDialogState {
                 ui.end_row();
             });
 
-        // Estimated output size (T1295) and the export-range row
-        // (MIGRATION 3.10.1, partial): `ExportDialogState` holds no
+        // Estimated duration/size (T1295, T2447) and the export-range
+        // row (MIGRATION 3.10.1, partial): `ExportDialogState` holds no
         // duration/timeline-length field, so derive the duration from
         // the `total_frames` the caller already passes for progress
         // (`total_frames / fps`); with the frame count unknown (0) both
         // are omitted. Integrators that know the timeline duration
         // directly can call `estimate_output_bytes` /
-        // `effective_range` instead.
+        // `effective_range` instead. The range row below keeps its
+        // `known_duration_sec` gate (its drags clamp to that duration);
+        // the estimates after it are gated only on
+        // `export_estimated_duration_label` returning `Some` -- i.e.
+        // `total_frames > 0` with a finite, positive derived duration
+        // at the (already clamped, above) settings fps -- so they show
+        // whenever the caller supplied a frame count, whether or not
+        // a sub-range is selected.
         let known_duration_sec =
             if total_frames > 0 && self.settings.fps.is_finite() && self.settings.fps > 0.0 {
                 let duration_sec = total_frames as f64 / self.settings.fps;
@@ -2532,12 +2598,23 @@ impl ExportDialogState {
                 .small()
                 .weak(),
             );
+        }
 
-            let estimated_bytes = estimate_output_bytes(&self.settings, duration_sec);
-            ui.label(format!(
-                "Estimated size: ~{}",
-                format_bytes_human(estimated_bytes)
-            ));
+        // Estimates (T2447, T2208 (d)): outside the range block above,
+        // so they always show when `total_frames > 0` yields a known
+        // duration (see the gate comment above), not only alongside
+        // the range row. Both labels reuse the existing computations:
+        // `frames / fps` via `export_duration_sec` /
+        // `export_duration_label`, and the size via
+        // `export_estimated_size_label` (`estimate_output_bytes` at
+        // that same duration, humanized).
+        if let Some(label) = export_estimated_duration_label(total_frames, self.settings.fps) {
+            ui.label(label);
+            if let Some(label) =
+                export_estimated_size_label(&self.settings, total_frames, self.settings.fps)
+            {
+                ui.label(label);
+            }
         }
 
         let validation_error = settings_error(&self.settings);
@@ -3087,6 +3164,68 @@ mod tests {
         for fps in [0.0, -25.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(export_duration_sec(2250, fps), 0.0, "fps={fps}");
             assert_eq!(export_duration_label(2250, fps), "00:00.0", "fps={fps}");
+        }
+    }
+
+    #[test]
+    fn export_estimated_duration_label_shows_when_frames_known() {
+        // T2447 (T2208 (d)): `frames / fps` formatted via the existing
+        // `export_duration_label`, with the rate trimmed the
+        // `export_settings_summary` way (whole rates bare).
+        assert_eq!(
+            export_estimated_duration_label(25 * 90, 25.0).as_deref(),
+            Some("Est. duration 01:30.0 at 25 fps")
+        );
+        assert_eq!(
+            export_estimated_duration_label(90, 30.0).as_deref(),
+            Some("Est. duration 00:03.0 at 30 fps")
+        );
+        // Fractional rates keep their shortest form, as in the summary.
+        assert_eq!(
+            export_estimated_duration_label(300, 29.97).as_deref(),
+            Some("Est. duration 00:10.0 at 29.97 fps")
+        );
+        // Unknown duration: no frames, or a rate `export_duration_sec`
+        // rejects -- the dialog omits the estimate row entirely.
+        assert_eq!(export_estimated_duration_label(0, 25.0), None);
+        for fps in [0.0, -25.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(export_estimated_duration_label(2250, fps), None, "fps={fps}");
+        }
+    }
+
+    #[test]
+    fn export_estimated_size_label_shows_when_frames_known() {
+        // T2453: the composed size label factored out of the render
+        // site, mirroring `export_estimated_duration_label` above.
+        // Default settings (5000 kbps video + 192 kbps audio):
+        // 300 frames @ 30 fps = 10 s -> 6_490_000 B -> "6.2 MB"
+        // (the byte count is pinned in
+        // `estimate_output_bytes_hand_values`).
+        let settings = ExportSettings::default();
+        assert_eq!(
+            export_estimated_size_label(&settings, 300, 30.0).as_deref(),
+            Some("Estimated size: ~6.2 MB")
+        );
+        // 30 frames @ 30 fps = 1 s -> 649_000 B -> "633.8 KB".
+        assert_eq!(
+            export_estimated_size_label(&settings, 30, 30.0).as_deref(),
+            Some("Estimated size: ~633.8 KB")
+        );
+        // Audio field 0 estimates at the same 192 kbps stand-in.
+        let settings = ExportSettings {
+            audio_bitrate_kbps: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_estimated_size_label(&settings, 300, 30.0).as_deref(),
+            Some("Estimated size: ~6.2 MB")
+        );
+        // Unknown duration: no frames, or a rate
+        // `export_duration_sec` rejects -- same gate as the duration
+        // label, so the dialog omits both estimate rows together.
+        assert_eq!(export_estimated_size_label(&settings, 0, 25.0), None);
+        for fps in [0.0, -25.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(export_estimated_size_label(&settings, 2250, fps), None, "fps={fps}");
         }
     }
 
@@ -4196,6 +4335,37 @@ mod tests {
 
         // With the duration unknown the row is omitted entirely and
         // the stored range is likewise untouched.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 0);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn dialog_ui_headless_render_with_total_frames_for_estimate_leaves_state_unchanged() {
+        // T2447 (T2208 (d)): with a caller-supplied frame count the
+        // estimate rows (`Est. duration ...` + `Estimated size: ...`,
+        // gated on `total_frames > 0` outside the range block) render,
+        // but a no-click headless pass mutates nothing -- the same
+        // pattern as the partial-range smoke above. `2250` frames at
+        // the default 30 fps is 75 s, inside the range row's duration.
+        let ctx = Context::default();
+        let mut state = ExportDialogState::default();
+        let before = state.clone();
+        let mut clicked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = state.ui(ui, 2250);
+            });
+        });
+        assert!(!clicked, "no click in a headless pass");
+        assert_eq!(state, before);
+
+        // Frame count unknown (0): the estimate rows are omitted and
+        // the state is likewise untouched.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 clicked = state.ui(ui, 0);
