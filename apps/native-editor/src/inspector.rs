@@ -206,11 +206,13 @@ pub const STABILIZATION_UNAVAILABLE_NOTE: &str = "Analysis not available in nati
 pub const STABILIZATION_STUB_NOTICE: &str =
     "Preview only — stabilization is not applied or saved yet";
 /// Honest availability note shown in the audio section: `model::Clip` has
-/// no scalar pan or muted field (see [`ClipPropsView::pan`]), so editing
-/// pan/mute below stores view state only — it is not saved to the clip
-/// model. Clip `volume`, by contrast, is model-backed.
+/// no per-clip muted field (see [`ClipPropsView::muted`]), so editing
+/// mute below stores view state only — it is not saved to the clip
+/// model. Clip `volume` (scalar) and `pan` (the `"pan"` audio effect,
+/// T2233), by contrast, are model-backed. The const name is retained
+/// from when pan was also view-only; the text now covers mute only.
 pub const PAN_MUTE_VIEW_ONLY_NOTE: &str =
-    "Pan/Mute are view-only — not saved to the clip model yet";
+    "Mute is view-only — not saved to the clip model yet";
 /// Honest availability note shown in the transform section while the
 /// aspect lock is on: `model::Transform` has no lock field (see
 /// [`ClipPropsView::lock_aspect`]), so the lock (and its captured ratio)
@@ -405,6 +407,93 @@ pub fn pan_label(pan: f32) -> String {
     } else {
         format!("R{percent}")
     }
+}
+
+/// Read a clip's stereo pan from its `"pan"` audio effect (T2233).
+///
+/// The canonical per-clip pan form is an enabled clip audio effect
+/// `{type: "pan", params: {value: -1..=1}}` — no scalar `pan` field
+/// exists on [`model::Clip`]. The searched list mirrors the native
+/// mixdown extractor (`extractor_clip_pan` in `audio_mixdown.rs`) and
+/// the web engine: `audio_effects` when non-empty, else the legacy
+/// `effects` list. The first `"pan"` effect decides, with web
+/// inspector display semantics (`PrimaryAudioProperties.tsx`): a
+/// disabled pan effect reads as center ([`DEFAULT_PAN`]); otherwise a
+/// numeric `params["value"]` clamped via [`clamp_pan`] is returned,
+/// and an absent/non-numeric/non-finite value reads as center.
+pub fn clip_pan_from_model(clip: &model::Clip) -> f32 {
+    let effects: &[model::Effect] = if clip.audio_effects.is_empty() {
+        &clip.effects
+    } else {
+        &clip.audio_effects
+    };
+    for effect in effects {
+        if effect.effect_type != "pan" {
+            continue;
+        }
+        if !effect.enabled {
+            return DEFAULT_PAN;
+        }
+        return match effect.params.get("value") {
+            Some(serde_json::Value::Number(number)) => number
+                .as_f64()
+                .map_or(DEFAULT_PAN, |value| clamp_pan(value as f32)),
+            _ => DEFAULT_PAN,
+        };
+    }
+    DEFAULT_PAN
+}
+
+/// Upsert a clip's `"pan"` audio effect from a stereo pan (T2233).
+///
+/// The target list is the same choice as [`clip_pan_from_model`]
+/// (`audio_effects` if non-empty, else legacy `effects`), except that
+/// when both lists are empty the effect is created in
+/// `audio_effects`. An existing `"pan"` effect in the target list
+/// (any enabled state) is re-enabled with only `params["value"]` set
+/// to the [`clamp_pan`]-sanitized pan — its `id`, other params,
+/// `metadata`, and `extra` are preserved, mirroring the web
+/// inspector's upsert-and-reenable
+/// (`PrimaryAudioProperties.tsx` `effect()`); in particular a reset
+/// to center keeps the effect at `value: 0` rather than removing it
+/// (web never removes the pan effect on slider movement). When no
+/// `"pan"` effect exists, one is appended with a fresh
+/// `crate::project_io::fresh_id("effect")` id (the crate's canonical
+/// effect-id mint, as used at the app effects write-back) — but only
+/// for a non-center pan: a center pan with no existing effect stays
+/// effect-free so an untouched clip gains no churn on save. The
+/// other effects list, `surround_pan`, and `automation` are never
+/// touched.
+pub fn set_clip_pan(clip: &mut model::Clip, pan: f32) {
+    let clamped = clamp_pan(pan);
+    // Normalize -0.0 to 0.0 so a reset-to-center writes a plain `0`.
+    let value = if clamped == 0.0 { 0.0 } else { clamped };
+    let effects: &mut Vec<model::Effect> =
+        if clip.audio_effects.is_empty() && !clip.effects.is_empty() {
+            &mut clip.effects
+        } else {
+            &mut clip.audio_effects
+        };
+    if let Some(effect) = effects.iter_mut().find(|e| e.effect_type == "pan") {
+        effect.enabled = true;
+        effect
+            .params
+            .insert("value".to_string(), serde_json::json!(value as f64));
+        return;
+    }
+    if value == DEFAULT_PAN {
+        return;
+    }
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("value".to_string(), serde_json::json!(value as f64));
+    effects.push(model::Effect {
+        id: crate::project_io::fresh_id("effect"),
+        effect_type: "pan".to_string(),
+        params,
+        enabled: true,
+        metadata: None,
+        extra: std::collections::BTreeMap::new(),
+    });
 }
 
 /// Clamp stabilization smoothness into `0..=1`.
@@ -1117,7 +1206,7 @@ pub struct ClipPropsView {
     /// [`set_start_preserving_end`](Self::set_start_preserving_end)):
     /// `model::Clip` has no such field, so it is neither read from nor
     /// written to the model clip and resets to `false` when the view is
-    /// rebuilt (like [`pan`](Self::pan)). The start/duration pair it
+    /// rebuilt (like [`muted`](Self::muted)). The start/duration pair it
     /// produces *is* model-backed via
     /// [`apply_to_model_clip`](Self::apply_to_model_clip). The Duration
     /// row needs no counterpart flag:
@@ -1157,7 +1246,7 @@ pub struct ClipPropsView {
     /// lock, and the flattened `extra` map is preserved untouched
     /// rather than guessed at), so this is neither read from nor
     /// written to the model clip — it resets to unlocked when the view
-    /// is rebuilt, exactly like [`pan`](Self::pan). The per-axis
+    /// is rebuilt. The per-axis
     /// scales it produces are model-backed and do persist.
     pub lock_aspect: bool,
     /// Captured aspect-lock ratio `scale_x / scale_y`, set by
@@ -1182,22 +1271,25 @@ pub struct ClipPropsView {
     /// Clip stereo pan, clamped to `-1..=1` (see [`clamp_pan`]); only
     /// meaningful for kinds that carry audio.
     ///
-    /// View-only: `model::Clip` has no scalar pan field — its
-    /// `surround_pan` is an untyped, not-yet-ported `Option<Value>` and
-    /// `automation.pan` is a time-varying lane, not a scalar position —
-    /// so this is neither read from nor written to the model clip (see
+    /// Model-backed as the clip's `"pan"` audio effect
+    /// `{params: {value}}` (T2233; `model::Clip` has no scalar pan
+    /// field — `surround_pan` is an untyped, not-yet-ported
+    /// `Option<Value>` and `automation.pan` is a time-varying lane):
+    /// seeded from the model by
     /// [`from_model_clip_with_context`](Self::from_model_clip_with_context)
-    /// and [`apply_to_model_clip`](Self::apply_to_model_clip)): it resets
-    /// to center when the view is rebuilt and is lost on save.
+    /// via [`clip_pan_from_model`] (absent/disabled -> center) and
+    /// written back by [`apply_to_model_clip`](Self::apply_to_model_clip)
+    /// via [`set_clip_pan`], reported by both `changed_fields` lists
+    /// as `"pan"` when it differs.
     pub pan: f32,
     /// Whether the clip is muted in the inspector; only meaningful for
     /// kinds that carry audio.
     ///
     /// View-only: `model::Clip` has no muted field (`Track::muted` is
     /// track-level, not per-clip), so this is neither read from nor
-    /// written to the model clip and is lost on save, exactly like
-    /// [`pan`](Self::pan). While set, the volume slider is disabled but
-    /// the stored `volume` is preserved untouched.
+    /// written to the model clip and is lost on save. While set, the
+    /// volume slider is disabled but the stored `volume` is preserved
+    /// untouched.
     pub muted: bool,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
@@ -1266,8 +1358,7 @@ pub struct ClipPropsView {
     /// `model::Clip` has no rack field — the model rack lives on
     /// `model::Track::audio_rack` / `model::Timeline::master_audio_rack`
     /// — so this is neither read from nor written to the model clip:
-    /// `from_model_clip*` starts it from the empty default (exactly
-    /// like [`pan`](Self::pan))
+    /// `from_model_clip*` starts it from the empty default
     /// and [`apply_to_model_clip`](Self::apply_to_model_clip) leaves it
     /// unwritten, so rebuilding the view resets it. Callers holding a
     /// track/master rack seed it explicitly via
@@ -1569,11 +1660,12 @@ impl ClipPropsView {
     /// [`DEFAULT_LOCK_RATIO`] because `model::Transform` has no lock
     /// field to read (see [`lock_aspect`](Self::lock_aspect)), and
     /// [`preserve_end`](Self::preserve_end) likewise starts off because
-    /// `model::Clip` has no such routing flag to read. `pan`/`muted`
-    /// start from their neutral defaults
-    /// (center, unmuted) because `model::Clip` has no scalar pan or
-    /// muted field to read (see [`pan`](Self::pan) /
-    /// [`muted`](Self::muted)). `stabilization` is seeded from
+    /// `model::Clip` has no such routing flag to read. `pan` is seeded
+    /// from the clip's `"pan"` audio effect via [`clip_pan_from_model`]
+    /// (absent/disabled -> center; see [`pan`](Self::pan)), while
+    /// `muted` starts unmuted because `model::Clip` has no per-clip
+    /// muted field to read (see [`muted`](Self::muted)).
+    /// `stabilization` is seeded from
     /// `model::Clip::stabilization` via [`stabilization_from_model`]
     /// (T2048; legacy `{enabled, strength}` subset, absent/non-object
     /// -> `StabilizationState::default`) and written back by
@@ -1641,19 +1733,22 @@ impl ClipPropsView {
             // `model::Transform` has no lock/aspect field to read
             // (`fit_mode` is a contain/cover/stretch enum; `extra` is
             // preserved untouched, never guessed at), so the lock
-            // starts unlocked with the neutral ratio — like `pan`.
+            // starts unlocked with the neutral ratio.
             lock_aspect: false,
             lock_ratio: DEFAULT_LOCK_RATIO,
             rotation_degrees: clip.transform.rotation as f32,
             opacity: opacity as f32,
             volume: clip.volume as f32,
-            // `model::Clip` has no scalar `pan`/`muted` to read:
-            // `surround_pan` is an untyped, not-yet-ported
-            // `Option<Value>` (preserved untouched on write-back, never
-            // guessed at), `automation.pan` is a time-varying lane, and
-            // `muted` exists only track-level (`Track::muted`). Both
-            // view fields therefore start neutral (center, unmuted).
-            pan: DEFAULT_PAN,
+            // `pan` (T2233): seeded from the clip's `"pan"` audio
+            // effect (`params.value`, clamped `-1..=1`; absent or
+            // disabled -> center) via `clip_pan_from_model` — the
+            // canonical per-clip pan form, mirroring the web
+            // inspector and the native mixdown extractor. `muted`
+            // has no per-clip model field (it exists only
+            // track-level, `Track::muted`), so it starts unmuted.
+            // `surround_pan`/`automation.pan` are preserved untouched
+            // on write-back, never guessed at.
+            pan: clip_pan_from_model(clip),
             muted: false,
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
@@ -1719,16 +1814,21 @@ impl ClipPropsView {
     /// view resets the lock to unlocked. The per-axis scales the lock
     /// produces are written like any other scale edit (above).
     ///
-    /// Pan/mute similarly have no model-clip field to write to:
-    /// `model::Clip` has no scalar pan (`surround_pan` is an untyped,
-    /// not-yet-ported `Option<Value>`; `automation.pan` is a lane) and
-    /// no per-clip `muted` (`Track::muted` is track-level), so `pan` and
-    /// `muted` are view-only here — they are not written anywhere, the
-    /// model's `surround_pan`/`automation` are preserved untouched, and
-    /// rebuilding the view from a model clip resets them (they are lost
-    /// on save). Muting never zeroes `clip.volume`: the edited volume
-    /// is written as-is (the UI merely disables the volume slider while
-    /// muted).
+    /// Pan is written as the clip's `"pan"` audio effect via
+    /// [`set_clip_pan`] (T2233): an existing `"pan"` effect in the
+    /// target list (`audio_effects` if non-empty, else legacy
+    /// `effects`) is re-enabled with `params.value` set to the clamped
+    /// view pan — kept (at `0`) even when reset to center, following
+    /// the web inspector's unconditional upsert
+    /// (`PrimaryAudioProperties.tsx:334`); a center pan with no
+    /// existing effect creates none. `model::Clip` has no scalar pan
+    /// (`surround_pan` is an untyped, not-yet-ported `Option<Value>`;
+    /// `automation.pan` is a lane), and both are preserved untouched.
+    /// `muted`, by contrast, still has no per-clip model field
+    /// (`Track::muted` is track-level), so it is view-only here — not
+    /// written anywhere and lost on save. Muting never zeroes
+    /// `clip.volume`: the edited volume is written as-is (the UI
+    /// merely disables the volume slider while muted).
     ///
     /// `preserve_end` is likewise view-only: `model::Clip` has no such
     /// Start-row routing flag, so it is written nowhere (rebuilding the
@@ -1765,7 +1865,7 @@ impl ClipPropsView {
     /// timeline master — so persistence goes through
     /// `crate::audio_rack::AudioRackPanelState::apply_to_model` at the
     /// app boundary, not through this adapter. All other model fields
-    /// (identity, in/out points, effects, anchor, ...) are left
+    /// (identity, in/out points, anchor, other effects, ...) are left
     /// untouched.
     ///
     /// Timing is plain-trim semantics: writing `start_time`/`duration`
@@ -1797,6 +1897,12 @@ impl ClipPropsView {
         // Written even while `muted`: mute is view-only state and must
         // not destroy the stored volume (the slider is only disabled).
         clip.volume = clamp_volume(self.volume) as f64;
+        // Pan write-back (T2233): upsert the `"pan"` audio effect
+        // (see `set_clip_pan`): created only for a non-center pan,
+        // updated/re-enabled whenever a `"pan"` effect already exists
+        // in the target list — including a reset to center, which
+        // keeps the effect at `value: 0` (web upsert semantics).
+        set_clip_pan(clip, self.pan);
         // Timing: plain trim of this clip only — neighbouring clips
         // (and this clip's in/out points) are never moved here.
         clip.start_time = clamp_start_sec(self.start_sec);
@@ -1873,16 +1979,16 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// Scope is exactly the fields [`ClipPropsView::apply_to_model_clip`]
 /// writes, in this deterministic order: `start_sec`, `duration_sec`,
 /// `position_x`, `position_y`, `scale_x_percent`, `scale_y_percent`,
-/// `rotation_degrees`, `opacity`, `volume`, `stabilization_enabled`,
-/// `stabilization_smoothness`. View-only fields have no
-/// model value to compare against and are never reported: `name` /
-/// `kind` (media/track context), the legacy `scale_percent` mirror
-/// (ignored on write-back, derived from `scale_x_percent` by
-/// [`ClipPropsView::sanitize`]), `lock_aspect` / `lock_ratio`,
-/// `preserve_end` (the Timing Start-row routing flag; only the
-/// start/duration pair it produces is model-backed), `pan` /
-/// `muted`, and `text_content` / `font_size` / `align` / `show_background`
-/// / `background_color`.
+/// `rotation_degrees`, `opacity`, `volume`, `pan`,
+/// `stabilization_enabled`, `stabilization_smoothness`. View-only
+/// fields have no model value to compare against and are never
+/// reported: `name` / `kind` (media/track context), the legacy
+/// `scale_percent` mirror (ignored on write-back, derived from
+/// `scale_x_percent` by [`ClipPropsView::sanitize`]),
+/// `lock_aspect` / `lock_ratio`, `preserve_end` (the Timing Start-row
+/// routing flag; only the start/duration pair it produces is
+/// model-backed), `muted`, and `text_content` / `font_size` / `align` /
+/// `show_background` / `background_color`.
 ///
 /// Both sides are sanitized with the same clamp helpers used by
 /// [`ClipPropsView::sanitize`], `from_model_clip*`, and
@@ -1899,6 +2005,13 @@ fn sanitize_position_value(value: f32) -> f32 {
 /// (`transform.opacity * blend_opacity_factor(clip.blend_opacity)`),
 /// with `clip.blend_opacity` itself left out of the comparison just
 /// as `apply_to_model_clip` preserves it untouched.
+///
+/// Pan (T2233): `pan` compares the clamped view pan against
+/// [`clip_pan_from_model`] (the same derivation `from_model_clip*`
+/// seeds from), so a pan-only edit dirties the view
+/// ([`has_unsynced_changes`] is `true`) until `apply_to_model_clip`
+/// upserts the `"pan"` effect, and a freshly seeded view reports no
+/// `pan` entry (absent/disabled effect == center).
 ///
 /// Stabilization (T2057): `stabilization_enabled` compares
 /// `view.stabilization.enabled` verbatim against the model-derived
@@ -1955,6 +2068,12 @@ pub fn changed_fields(view: &ClipPropsView, clip: &model::Clip) -> Vec<&'static 
     if clamp_volume(view.volume) != clamp_volume(clip.volume as f32) {
         changed.push("volume");
     }
+    // Pan (T2233): compare the clamped view pan against the pan
+    // effect derivation `from_model_clip*` seeds from, so a pan-only
+    // edit passes the app write-back gate (`has_unsynced_changes`).
+    if clamp_pan(view.pan) != clip_pan_from_model(clip) {
+        changed.push("pan");
+    }
     // Stabilization (T2057): compare the view's sanitized state against
     // the model-derived state (`stabilization_from_model`, the same
     // derivation `from_model_clip*` seeds from), so a freshly seeded
@@ -1987,8 +2106,9 @@ pub fn has_unsynced_changes(view: &ClipPropsView, clip: &model::Clip) -> bool {
 /// (T1923): it reuses exactly the field list, clamp helpers, and
 /// exact-`==` comparison of [`changed_fields`] — `start_sec`,
 /// `duration_sec`, `position_x`, `position_y`, `scale_x_percent`,
-/// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume`,
-/// `stabilization_enabled`, `stabilization_smoothness` (T2057) —
+/// `scale_y_percent`, `rotation_degrees`, `opacity`, `volume`, `pan`
+/// (T2233), `stabilization_enabled`, `stabilization_smoothness`
+/// (T2057) —
 /// with `baseline` in place of the model clip (its stabilization
 /// fields in place of the model-derived state). View-only fields
 /// (see [`changed_fields`], including `name`) are never reported;
@@ -2035,6 +2155,9 @@ fn changed_fields_between_views(
     }
     if clamp_volume(current.volume) != clamp_volume(baseline.volume) {
         changed.push("volume");
+    }
+    if clamp_pan(current.pan) != clamp_pan(baseline.pan) {
+        changed.push("pan");
     }
     // Stabilization (T2057): same two entries as `changed_fields`, with
     // the baseline view's stabilization in place of the model-derived
@@ -2093,12 +2216,12 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// external model changes would need baseline-snapshot tracking by
 /// the caller, beyond this helper. Context and view-only
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
-/// `preserve_end`, `pan` /
-/// `muted`, text fields) is preserved — a wholesale
-/// rebuild would silently lose it. Stabilization is model-backed
-/// since T2057, so it is canonicalized with the other model-backed
-/// fields above (a differing stabilization edit makes the view dirty
-/// and blocks the refresh). This fn is model-to-view only:
+/// `preserve_end`, `muted`, text fields) is preserved — a wholesale
+/// rebuild would silently lose it. Pan (T2233, seeded from the
+/// `"pan"` effect) and stabilization (T2057) are model-backed, so
+/// they are canonicalized with the other model-backed fields above
+/// (a differing pan/stabilization edit makes the view dirty and
+/// blocks the refresh). This fn is model-to-view only:
 /// `clip` is never written; writing view edits back still goes
 /// through [`ClipPropsView::apply_to_model_clip`].
 pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> bool {
@@ -2117,6 +2240,10 @@ pub fn refreshed_from_model(view: &mut ClipPropsView, clip: &model::Clip) -> boo
     view.rotation_degrees = fresh.rotation_degrees;
     view.opacity = fresh.opacity;
     view.volume = fresh.volume;
+    // Pan is model-backed since T2233 (in the `changed_fields` set,
+    // seeded from the `"pan"` effect), so a clean refresh
+    // canonicalizes it like the other fields above.
+    view.pan = fresh.pan;
     // Stabilization is model-backed since T2057 (in the
     // `changed_fields` set), so a clean refresh canonicalizes it like
     // the other fields above instead of preserving the raw value.
@@ -3488,7 +3615,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 .custom_formatter(|v, _| pan_label(v as f32)),
                         );
                         pan_response.on_hover_text(
-                            "L100 = hard left, Center, R100 = hard right — view-only, not saved to the clip model yet",
+                            "L100 = hard left, Center, R100 = hard right — saved to the clip as a pan effect",
                         );
                         ui.label(PAN_MUTE_VIEW_ONLY_NOTE);
                     });
@@ -3712,11 +3839,12 @@ mod tests {
 
     #[test]
     fn pan_mute_view_only_note_is_honest() {
-        // Exact wording shown by the audio section: pan/mute are not
-        // claimed to persist when the model clip has no field for them.
+        // Exact wording shown by the audio section: mute is not
+        // claimed to persist when the model clip has no field for it.
+        // (Pan is model-backed since T2233 and no longer uses this note.)
         assert_eq!(
             PAN_MUTE_VIEW_ONLY_NOTE,
-            "Pan/Mute are view-only — not saved to the clip model yet"
+            "Mute is view-only — not saved to the clip model yet"
         );
     }
 
@@ -4686,39 +4814,195 @@ mod tests {
         );
     }
 
+    /// One `"pan"` audio effect for the pan write-back tests (T2233):
+    /// `{type: "pan", params: {value}, enabled}` (web/extractor shape).
+    fn sample_pan_effect(
+        id: &str,
+        value: serde_json::Value,
+        enabled: bool,
+    ) -> crate::model::Effect {
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("value".to_string(), value);
+        crate::model::Effect {
+            id: id.to_string(),
+            effect_type: "pan".to_string(),
+            params,
+            enabled,
+            metadata: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
     #[test]
-    fn pan_and_mute_are_view_only_and_leave_model_untouched() {
+    fn pan_seeds_from_effect_and_upserts_on_edit() {
         let mut clip = sample_model_clip();
-        // An existing (unported) model value must survive a round trip
-        // through the view untouched: the view does not guess a mapping
-        // from it (in particular not into the scalar `pan`).
+        // An existing (unported) surround value must survive untouched:
+        // it is never guessed into the stereo `pan`.
+        clip.surround_pan =
+            Some(serde_json::json!({"x": 0.25, "y": 1.0, "divergence": 0.0, "lfeSend": 0.0}));
+        let surround_before = clip.surround_pan.clone();
+        // Existing pan effect, with an unrelated param that must survive
+        // the upsert (only `value` is rewritten).
+        let mut pan_effect = sample_pan_effect("fx-pan", serde_json::json!(-0.5), true);
+        pan_effect
+            .params
+            .insert("keep".to_string(), serde_json::json!(1));
+        clip.audio_effects = vec![pan_effect];
+
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        // Seeded from the pan effect, not from `surround_pan.x` (0.25).
+        assert_eq!(view.pan, -0.5);
+        assert!(!view.muted);
+        // A freshly seeded view is clean (no pan dirty entry).
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+
+        view.pan = 0.25;
+        view.muted = true;
+        view.volume = 0.75;
+        // Pan-only reporting: pan now dirties alongside volume.
+        assert_eq!(changed_fields(&view, &clip), vec!["volume", "pan"]);
+        assert!(has_unsynced_changes(&view, &clip));
+        view.apply_to_model_clip(&mut clip);
+
+        // Volume is model-backed and written even while muted.
+        assert_eq!(clip.volume, 0.75);
+        assert_eq!(clip.surround_pan, surround_before);
+        // Existing pan effect updated in place: same id, re-enabled,
+        // only `value` rewritten, no duplicate appended.
+        assert_eq!(clip.audio_effects.len(), 1);
+        let written = &clip.audio_effects[0];
+        assert_eq!(written.id, "fx-pan");
+        assert_eq!(written.effect_type, "pan");
+        assert!(written.enabled);
+        assert_eq!(written.params["value"], serde_json::json!(0.25));
+        assert_eq!(written.params["keep"], serde_json::json!(1));
+        assert!(clip.effects.is_empty());
+
+        // Model -> view again: pan persists, mute does not.
+        let view2 = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        assert_eq!(view2.pan, 0.25);
+        assert!(!view2.muted);
+        assert_eq!(view2.volume, 0.75);
+    }
+
+    #[test]
+    fn pan_edit_creates_effect_reset_keeps_it_and_neutral_creates_none() {
+        // Pan-only edit on an effect-less clip creates exactly one
+        // enabled `"pan"` effect in `audio_effects` (fresh id minted).
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        assert_eq!(view.pan, DEFAULT_PAN);
+        view.pan = -0.5;
+        assert_eq!(changed_fields(&view, &clip), vec!["pan"]);
+        assert!(has_unsynced_changes(&view, &clip));
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_effects.len(), 1);
+        assert!(clip.effects.is_empty());
+        let created = &clip.audio_effects[0];
+        assert_eq!(created.effect_type, "pan");
+        assert!(created.enabled);
+        assert!(!created.id.is_empty());
+        assert_eq!(created.params["value"], serde_json::json!(-0.5));
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio).pan,
+            -0.5
+        );
+
+        // Reset to center: the effect is kept at `value: 0` (web upsert
+        // semantics — never removed on slider movement), same id.
+        let created_id = created.id.clone();
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        view.pan = 0.0;
+        assert_eq!(changed_fields(&view, &clip), vec!["pan"]);
+        view.apply_to_model_clip(&mut clip);
+        assert_eq!(clip.audio_effects.len(), 1);
+        assert_eq!(clip.audio_effects[0].id, created_id);
+        assert!(clip.audio_effects[0].enabled);
+        assert_eq!(clip.audio_effects[0].params["value"], serde_json::json!(0.0));
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio).pan,
+            0.0
+        );
+
+        // Neutral pan with no existing effect stays effect-free: an
+        // untouched clip gains no pan effect on apply (no file churn).
+        let mut bare = sample_model_clip();
+        let view = ClipPropsView::from_model_clip_with_kind(&bare, ClipKind::Audio);
+        assert_eq!(view.pan, DEFAULT_PAN);
+        view.apply_to_model_clip(&mut bare);
+        assert!(bare.audio_effects.is_empty());
+        assert!(bare.effects.is_empty());
+    }
+
+    #[test]
+    fn mute_stays_view_only_and_leaves_model_untouched() {
+        let mut clip = sample_model_clip();
         clip.surround_pan =
             Some(serde_json::json!({"x": 0.25, "y": 1.0, "divergence": 0.0, "lfeSend": 0.0}));
         let surround_before = clip.surround_pan.clone();
 
         let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
-        // Neutral defaults, not read from `surround_pan.x` (0.25).
         assert_eq!(view.pan, DEFAULT_PAN);
         assert!(!view.muted);
 
-        view.pan = -0.5;
         view.muted = true;
         view.volume = 0.75;
+        // Mute alone never dirties; only the volume edit is reported.
+        assert_eq!(changed_fields(&view, &clip), vec!["volume"]);
         view.apply_to_model_clip(&mut clip);
 
-        // Volume is model-backed and written as edited: muting disables
-        // its slider in the UI but never zeroes the stored value.
+        // Volume written as edited (muting never zeroes it); no muted
+        // or pan key/effect is invented on the model clip.
         assert_eq!(clip.volume, 0.75);
-        // No scalar pan/muted field exists on the model clip to write:
-        // the unported `surround_pan` is preserved untouched.
         assert_eq!(clip.surround_pan, surround_before);
+        assert!(clip.audio_effects.is_empty());
+        assert!(clip.effects.is_empty());
+        assert!(!clip.extra.contains_key("muted"));
+        assert!(!clip.extra.contains_key("pan"));
 
-        // Model -> view again loses pan/mute (honest non-persistence:
-        // they are native view state only, lost on save/rebuild).
+        // Model -> view again loses mute (still honest non-persistence).
         let view2 = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
         assert_eq!(view2.pan, DEFAULT_PAN);
         assert!(!view2.muted);
         assert_eq!(view2.volume, 0.75);
+    }
+
+    #[test]
+    fn pan_seed_handles_disabled_legacy_and_bad_values() {
+        // Absent -> center.
+        assert_eq!(clip_pan_from_model(&sample_model_clip()), DEFAULT_PAN);
+
+        // Disabled pan effect reads as center (web inspector semantics).
+        let mut clip = sample_model_clip();
+        clip.audio_effects = vec![sample_pan_effect("fx-off", serde_json::json!(-0.5), false)];
+        assert_eq!(clip_pan_from_model(&clip), DEFAULT_PAN);
+        let view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        assert_eq!(view.pan, DEFAULT_PAN);
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+
+        // Legacy `effects` list is read when `audio_effects` is empty,
+        // and write-back updates it there (id preserved).
+        let mut clip = sample_model_clip();
+        clip.effects = vec![sample_pan_effect("fx-legacy", serde_json::json!(0.4), true)];
+        assert_eq!(clip_pan_from_model(&clip), 0.4);
+        let mut view = ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Audio);
+        assert_eq!(view.pan, 0.4);
+        view.pan = -0.25;
+        view.apply_to_model_clip(&mut clip);
+        assert!(clip.audio_effects.is_empty());
+        assert_eq!(clip.effects.len(), 1);
+        assert_eq!(clip.effects[0].id, "fx-legacy");
+        assert_eq!(clip.effects[0].params["value"], serde_json::json!(-0.25));
+
+        // Out-of-range values clamp; non-numeric values read as center.
+        let mut clip = sample_model_clip();
+        clip.audio_effects = vec![sample_pan_effect("fx-hot", serde_json::json!(2.0), true)];
+        assert_eq!(clip_pan_from_model(&clip), MAX_PAN);
+        let mut clip = sample_model_clip();
+        clip.audio_effects =
+            vec![sample_pan_effect("fx-bad", serde_json::json!("left"), true)];
+        assert_eq!(clip_pan_from_model(&clip), DEFAULT_PAN);
     }
 
     #[test]
@@ -4896,7 +5180,7 @@ mod tests {
 
         let mut view = ClipPropsView::from_model_clip(&clip);
         // Per-axis scales read from the model; the lock is not read
-        // from `extra` — it starts neutral like `pan`.
+        // from `extra` — it starts neutral (unlocked).
         assert_eq!(view.scale_x_percent, 150.0);
         assert_eq!(view.scale_y_percent, 75.0);
         assert!(!view.lock_aspect);
@@ -5380,7 +5664,7 @@ mod tests {
         assert_eq!(clip.duration, 2.5);
 
         // Rebuilding from the model resets the flag to off (honest
-        // non-persistence, like `pan`/`lock_aspect`).
+        // non-persistence, like `lock_aspect`).
         let view2 = ClipPropsView::from_model_clip(&clip);
         assert!(!view2.preserve_end);
         assert_eq!(view2.start_sec, 2.5);
@@ -5783,7 +6067,7 @@ mod tests {
         // Effective opacity: transform.opacity 0.8 * (blend_opacity 50 / 100).
         assert!((view.opacity - 0.4).abs() < 1e-6, "opacity = {}", view.opacity);
         assert_eq!(view.volume, 0.6);
-        // No scalar pan/muted on model::Clip: neutral view defaults.
+        // No pan effect / muted field on the sample clip: neutral defaults.
         assert_eq!(view.pan, DEFAULT_PAN);
         assert!(!view.muted);
         assert_eq!(view.text_content, "");
@@ -6177,6 +6461,13 @@ mod tests {
         view.volume = 0.7;
         assert_eq!(changed_fields(&view, &clip), vec!["volume"]);
 
+        // Pan (T2233): absent pan effect derives center, so a pan
+        // flip reports only `pan`.
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.pan = -0.5;
+        assert_eq!(changed_fields(&view, &clip), vec!["pan"]);
+        assert!(has_unsynced_changes(&view, &clip));
+
         // Stabilization (T2057): absent model value derives the
         // default (disabled, 0.5), so each field reports only when it
         // itself differs.
@@ -6208,9 +6499,10 @@ mod tests {
         view.volume = 0.7;
         view.opacity = 0.5;
         view.start_sec = 2.0;
+        view.pan = 0.5;
         assert_eq!(
             changed_fields(&view, &clip),
-            vec!["start_sec", "opacity", "volume"]
+            vec!["start_sec", "opacity", "volume", "pan"]
         );
 
         // The comparison is symmetric: a model-side change (here the
@@ -6233,15 +6525,15 @@ mod tests {
         view.lock_aspect = true;
         view.lock_ratio = 2.0;
         view.preserve_end = true;
-        view.pan = -0.5;
         view.muted = true;
         view.text_content = "hello".to_string();
         view.font_size = 99.0;
         view.align = "left".to_string();
         view.show_background = true;
         view.background_color = [1.0, 0.0, 0.0, 1.0];
-        // `stabilization` is model-backed since T2057 and is covered
-        // by its own tests; it is deliberately not flipped here.
+        // `pan` (model-backed since T2233) and `stabilization`
+        // (model-backed since T2057) are covered by their own tests;
+        // they are deliberately not flipped here.
         // The legacy mirror is derived from scale_x_percent and
         // ignored on write-back, so a stale direct write is not dirty.
         view.scale_percent = 42.0;
@@ -6342,7 +6634,8 @@ mod tests {
         let clip = sample_model_clip();
         let mut view =
             ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
-        // View-only edits that a wholesale rebuild would clobber.
+        // Mute/text are view-only edits a wholesale rebuild would
+        // clobber; pan is model-backed since T2233 and also blocks.
         view.pan = -0.5;
         view.muted = true;
         view.text_content = "hello".to_string();
@@ -6376,7 +6669,6 @@ mod tests {
 
         let mut view =
             ClipPropsView::from_model_clip_with_context(&clip, ClipKind::Audio, "take.wav");
-        view.pan = -0.5;
         view.muted = true;
         view.text_content = "hello".to_string();
         view.lock_aspect = true;
@@ -6394,6 +6686,10 @@ mod tests {
         // Absent model stabilization derives the default smoothness,
         // so a NaN write sanitizes clean (T2057).
         view.stabilization.smoothness = f32::NAN;
+        // Pan is model-backed since T2233: the model has no pan
+        // effect (center), so a NaN write sanitizes clean too, and a
+        // clean refresh canonicalizes it below.
+        view.pan = f32::NAN;
         assert!(!has_unsynced_changes(&view, &clip));
 
         assert!(refreshed_from_model(&mut view, &clip));
@@ -6407,13 +6703,13 @@ mod tests {
         assert_eq!(view.rotation_degrees, 0.0);
         assert_eq!(view.opacity, 1.0);
         assert_eq!(view.volume, 1.0);
+        assert_eq!(view.pan, DEFAULT_PAN);
         assert_eq!(view.stabilization, StabilizationState::default());
         assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
 
         // Context / view-only state preserved, not rebuilt away.
         assert_eq!(view.name, "take.wav");
         assert_eq!(view.kind, ClipKind::Audio);
-        assert_eq!(view.pan, -0.5);
         assert!(view.muted);
         assert_eq!(view.text_content, "hello");
         assert!(view.lock_aspect);
