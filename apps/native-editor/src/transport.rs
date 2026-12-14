@@ -22,6 +22,7 @@
 //! `seek_clamped`).
 
 use egui::{Context, Event, Id, InputState, Key, Modifiers};
+use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1639,25 +1640,58 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The timeline canvas widget's egui id (T962, A11Y-AUDIT §1.4), recorded
 /// every frame by `timeline::timeline_ui_readonly` via
 /// [`register_canvas_id`] right after it allocates the canvas. A plain
-/// process-wide slot instead of threading the id through every caller of
+/// slot instead of threading the id through every caller of
 /// [`handle_shortcuts`]: the canvas id is stable while the layout is, and
 /// [`handle_shortcuts`] runs before the timeline panel each frame, so it
 /// reads the previous frame's registration — fine, because the id does not
 /// change frame-to-frame and the canvas cannot hold focus on the very
 /// first frame, before any registration.
+///
+/// T2176: egui [`Id`]s are structural hashes (parent `Ui` id plus the
+/// auto-id salt), independent of which [`Context`] instance produced
+/// them, so two different widgets in two different contexts can carry
+/// the *same* numeric id when they sit at the same structural position
+/// — e.g. the timeline test's canvas (first allocation in the first
+/// child `Ui` of a `CentralPanel`) and a slider in another test's
+/// context (first allocation in `Slider`'s horizontal child `Ui` of a
+/// `CentralPanel`). A purely process-wide slot therefore aliased a
+/// focused slider *as* the canvas for [`handle_shortcuts`] running in
+/// another context on another thread, and the arrows were consumed
+/// here as well as adjusting the slider. [`register_canvas_id`] hence
+/// also records the id in a driving-thread slot
+/// (`THREAD_TIMELINE_CANVAS_ID`), and [`canvas_id`] prefers the calling
+/// thread's registration: an egui frame is driven on one thread (the
+/// app calls [`handle_shortcuts`] and renders the timeline panel in
+/// the same `editor_ui` pass), so the thread-scoped value is the
+/// registration belonging to the caller's own context, while the
+/// process-wide slot remains as the fallback for a calling thread
+/// that has never registered (previous behaviour).
 static TIMELINE_CANVAS_ID: OnceLock<Mutex<Option<Id>>> = OnceLock::new();
+
+thread_local! {
+    /// Canvas id most recently registered on the calling thread
+    /// (T2176, see `TIMELINE_CANVAS_ID`).
+    static THREAD_TIMELINE_CANVAS_ID: RefCell<Option<Id>> = RefCell::new(None);
+}
 
 /// Record the timeline canvas widget's egui id (see `TIMELINE_CANVAS_ID`).
 /// Called every frame by the timeline widget after allocating its canvas;
-/// overwrites with the same value while the layout is stable.
+/// overwrites with the same value while the layout is stable. Recorded
+/// for the calling thread and process-wide (T2176).
 pub fn register_canvas_id(id: Id) {
+    THREAD_TIMELINE_CANVAS_ID.with(|slot| *slot.borrow_mut() = Some(id));
     let slot = TIMELINE_CANVAS_ID.get_or_init(|| Mutex::new(None));
     *lock(slot) = Some(id);
 }
 
-/// The most recently registered timeline canvas id, if any (see
-/// [`register_canvas_id`]).
+/// The registered timeline canvas id, if any (see
+/// [`register_canvas_id`]): the calling thread's registration when it
+/// has one, else the most recent process-wide registration (T2176).
 pub fn canvas_id() -> Option<Id> {
+    let local = THREAD_TIMELINE_CANVAS_ID.with(|slot| *slot.borrow());
+    if local.is_some() {
+        return local;
+    }
     let slot = TIMELINE_CANVAS_ID.get_or_init(|| Mutex::new(None));
     *lock(slot)
 }
@@ -4848,7 +4882,13 @@ mod tests {
     /// frame it renders, in parallel test threads of the same binary,
     /// so an earlier frame's registration cannot be asserted later:
     /// the canvas stage below re-registers its id immediately before
-    /// `handle_shortcuts` reads it.
+    /// `handle_shortcuts` reads it. T2176: the registry is now
+    /// driving-thread scoped first (see `THREAD_TIMELINE_CANVAS_ID`),
+    /// and the non-canvas stages likewise re-register a sentinel
+    /// canvas id — distinct from the focused widget, as this app's
+    /// canvas would be in its own context — immediately before
+    /// `handle_shortcuts`, so a parallel timeline test's structurally
+    /// identical canvas id cannot alias the focused slider.
     #[test]
     fn handle_shortcuts_yields_to_focused_widgets_but_not_canvas() {
         use egui::{CentralPanel, Event, Modifiers, RawInput, Sense, Slider, Vec2};
@@ -4880,6 +4920,10 @@ mod tests {
         let mut view = TimelineViewState::new();
         let mut handled = false;
         let mut focused_at_handle: Option<Id> = None;
+        // This context's stand-in canvas registration for the
+        // non-canvas stages (T2176, see the harness doc above):
+        // distinct from every focused widget below.
+        let canvas_sentinel = Id::new("transport-test-canvas-sentinel");
 
         // -- Focused button: Space activates it, transport stays out. --
         let mut button_id: Option<Id> = None;
@@ -4898,6 +4942,9 @@ mod tests {
             },
             |ctx| {
                 focused_at_handle = ctx.memory(|m| m.focused());
+                // T2176: this context's canvas registration, adjacent
+                // to the read (as in the canvas stage below).
+                register_canvas_id(canvas_sentinel);
                 handled = handle_shortcuts(ctx, &mut transport, &mut view);
                 CentralPanel::default().show(ctx, |ui| {
                     clicked = ui.button("Activate").clicked();
@@ -4966,6 +5013,14 @@ mod tests {
             },
             |ctx| {
                 focused_at_handle = ctx.memory(|m| m.focused());
+                // T2176: this context's canvas registration, adjacent
+                // to the read. Without it the process-wide fallback
+                // can hold a parallel timeline test's canvas id,
+                // which structurally equals this slider's id (both
+                // are the first allocation in the first child `Ui`
+                // of a `CentralPanel` in their own context), aliasing
+                // the slider as the canvas.
+                register_canvas_id(canvas_sentinel);
                 handled = handle_shortcuts(ctx, &mut transport, &mut view);
                 CentralPanel::default().show(ctx, |ui| {
                     let _ = ui.add(Slider::new(&mut slider_value, 0.0..=10.0).step_by(1.0));
@@ -4997,6 +5052,9 @@ mod tests {
             },
             |ctx| {
                 focused_at_handle = ctx.memory(|m| m.focused());
+                // T2176: this context's canvas registration, adjacent
+                // to the read (as in the canvas stage below).
+                register_canvas_id(canvas_sentinel);
                 handled = handle_shortcuts(ctx, &mut transport, &mut view);
                 CentralPanel::default().show(ctx, |ui| {
                     let _ = ui.add(egui::TextEdit::singleline(&mut text));
