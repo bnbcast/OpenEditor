@@ -142,8 +142,16 @@
 //! [`translated_cues_with_fallback`]) replaces cue texts positionally
 //! with caller-supplied translations, preserving times and speaker (and,
 //! in the fallback variant, an original text wherever a translation is
-//! missing or blank). Producing the translations — the translation
-//! engine — is the caller's follow-up; these helpers only apply them.
+//! missing or blank). The prompt/parser pair ([`build_translation_prompt`] /
+//! [`parse_translation_reply`], over [`TRANSLATION_LANGUAGES`] and
+//! [`DEFAULT_TRANSLATION_LANGUAGE`]) mirrors web
+//! `packages/core/src/captions/caption-translate.ts:151-186`: cues travel
+//! as a JSON array of strings and must return as one of the same length.
+//! Parsing is strict (a length mismatch is an `Err`, never padded or
+//! truncated — T2324), so [`translated_cues_with_fallback`] after a
+//! successful parse only guards blank entries. Sending the prompt to a
+//! provider — the translation engine transport — is the caller's
+//! follow-up; batching stays caller-side too.
 //!
 //! Pure caption find & replace ([`CaptionSearchOptions`] /
 //! [`count_caption_matches`] / [`replace_caption_matches`]) mirrors the
@@ -1193,6 +1201,194 @@ pub fn translated_cues_with_fallback(
             _ => cue.clone(),
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: translation prompt / reply parsing (web parity)
+// ---------------------------------------------------------------------------
+
+/// Target languages offered for caption translation, as `(code, label)`
+/// pairs in web order: the 22 codes of `TRANSLATION_LANGUAGES` in
+/// `apps/web/src/components/editor/CaptionTranslateSection.tsx:10-12`
+/// (`en es fr de it pt nl sv pl tr ru uk ar hi bn id vi th ja ko zh
+/// zh-Hant` — count and codes verified against that line), paired with
+/// the English label web shows for each code, `languageName(code)`
+/// (`CaptionTranslateSection.tsx:108-111` renders
+/// `{languageName(code)} ({code})`). Web's `languageName`
+/// (`apps/web/src/services/caption-translator.ts:44-50`) is
+/// `Intl.DisplayNames(["en"], { type: "language" }).of(code) ?? code`
+/// (falling back to the raw code on error); Rust has no `Intl`, so the
+/// labels here are a static snapshot of that English `DisplayNames`
+/// output (e.g. `bn` -> `"Bangla"`, `zh-Hant` -> `"Traditional
+/// Chinese"`), verified against Node's ICU. Order is the web list
+/// order, unchanged.
+pub const TRANSLATION_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("sv", "Swedish"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("ru", "Russian"),
+    ("uk", "Ukrainian"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("bn", "Bangla"),
+    ("id", "Indonesian"),
+    ("vi", "Vietnamese"),
+    ("th", "Thai"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+    ("zh-Hant", "Traditional Chinese"),
+];
+
+/// Default target language for caption translation: `"es"`, the web
+/// panel's initial state (`useState("es")`,
+/// `CaptionTranslateSection.tsx:25`). A member of
+/// [`TRANSLATION_LANGUAGES`].
+pub const DEFAULT_TRANSLATION_LANGUAGE: &str = "es";
+
+/// Build the `(system, user)` prompt for an LLM-backed caption
+/// translator over one batch of cue `texts`, porting web
+/// `buildTranslationPrompt` (`caption-translate.ts:151-164`) string for
+/// string. Pure; batching stays caller-side (web batches in
+/// `translateCaptionTrack`, `caption-translate.ts:97-114`; here the
+/// caller slices `texts`).
+///
+/// * `system` is web's concatenated instruction verbatim
+///   (`caption-translate.ts:157-159`): translate faithfully/concisely,
+///   keep line breaks, speaker names, music notes and bracketed sound
+///   cues, and reply with ONLY a JSON array of strings, one per input
+///   caption, in the same order and at exactly the same length — no
+///   commentary, no code fences. No per-cue numbering is added: the
+///   ordering/length contract is that sentence plus the JSON array.
+/// * `user` is web's layout (`caption-translate.ts:160-162`):
+///   `Source language: …\nTarget language: …\n\n` followed by
+///   `JSON.stringify(texts)` — here `serde_json::to_string(texts)`,
+///   the same compact JSON array of strings (embedded line breaks etc.
+///   stay inside their JSON string, so cues survive the round trip).
+///
+/// Signature adaptation: web takes an options object
+/// `{ sourceLanguage?, targetLanguage, targetName? }`
+/// (`caption-translate.ts:153-155`, formatting the target as
+/// `` `${targetName} (${targetLanguage})` `` when a name is given, else
+/// the bare code); this port takes the single already-formatted
+/// `target` string verbatim, so pass `"Spanish (es)"` to reproduce
+/// web's named-target line (its test at `caption-translate.test.ts:121`
+/// uses `targetName: "Spanish"`) or a bare code such as `"es"` /
+/// [`DEFAULT_TRANSLATION_LANGUAGE`] for the code-only line. The source
+/// line is therefore always web's no-source default `"auto-detect"`
+/// (`caption-translate.ts:161`, the `?? "auto-detect"` branch), even
+/// though web's AI translator passes `languageName(sourceLanguage)`
+/// when a source is known (`caption-translator.ts:90-91`) — this
+/// two-argument helper has no source parameter, so a caller needing
+/// that named-source line must build it outside this helper.
+pub fn build_translation_prompt(texts: &[String], target: &str) -> (String, String) {
+    let system = "You translate video captions. Translate each caption faithfully and concisely into the target language, keeping line breaks, speaker names, music notes and sound cues in brackets. Reply with ONLY a JSON array of strings, one per input caption, in the same order and with exactly the same length. No commentary, no code fences.".to_string();
+    // `JSON.stringify(texts)` (web line 162): compact array, no spaces.
+    // Serializing a `Vec<String>` slice cannot fail, but stay total.
+    let texts_json = serde_json::to_string(texts).unwrap_or_else(|_| "[]".to_string());
+    let user = format!("Source language: auto-detect\nTarget language: {target}\n\n{texts_json}");
+    (system, user)
+}
+
+/// Strip one surrounding Markdown code fence from a trimmed model
+/// reply, mirroring web's anchored fence regex at
+/// `caption-translate.ts:168-169` (three opening backticks, an
+/// optional case-insensitive `json` tag, lazily everything, then the
+/// closing fence at the very end). No fence (or an unterminated one)
+/// leaves `body` untouched — the bracket slicing in
+/// [`parse_translation_reply`] then applies to the whole reply, exactly
+/// as web falls through with `body` unchanged. The surrounding
+/// `\s*` needs no handling here: anything outside the first `[`…last
+/// `]` is sliced away next either way.
+fn strip_translation_code_fence(body: &str) -> &str {
+    // At least opening + closing fences (6 ASCII bytes, char-safe cuts).
+    if body.len() < 6 || !body.starts_with("```") || !body.ends_with("```") {
+        return body;
+    }
+    let mut inner = &body[3..body.len() - 3];
+    // Optional `json` tag, case-insensitive (web's `i` flag). `get`
+    // (not indexing) so a multi-byte char straddling byte 4 is a miss,
+    // not a panic.
+    if let Some(tag) = inner.get(..4) {
+        if tag.eq_ignore_ascii_case("json") {
+            inner = &inner[4..];
+        }
+    }
+    inner
+}
+
+/// Parse a model reply into one translation per expected caption,
+/// porting web `parseTranslationReply` (`caption-translate.ts:166-186`).
+/// Pure. **Strict** (T2324 decision, matching web): the reply must
+/// yield exactly `expected` strings or this is an `Err` — never padded,
+/// truncated, or silently kept. Feed an `Ok` result to
+/// [`translated_cues_with_fallback`], which then only has to guard
+/// blank entries (a blank string parses fine here; web likewise keeps
+/// the source text for a blank translation,
+/// `caption-translate.ts:130`).
+///
+/// Steps, mirroring web line by line:
+///
+/// 1. Trim the reply, then unwrap one fenced block if present
+///    (lines 167-169; see `strip_translation_code_fence`).
+/// 2. Slice from the first `[` to the last `]` inclusive (lines
+///    170-171), so a preamble (`"Sure: […]"`) or trailing prose is
+///    tolerated. No `[`, no `]`, or `]` before `[` ->
+///    `Err("The model did not return a translation.")` (line 172).
+/// 3. JSON-parse that slice (lines 174-178); malformed JSON ->
+///    `Err("The model's translation could not be read.")`.
+/// 4. Require an array of *only strings* (lines 179-181); a non-array
+///    or any non-string entry (e.g. `[1]`) -> the same
+///    `"The model's translation could not be read."` error. This check
+///    runs **before** the length check, as on web.
+/// 5. Require `len == expected` (lines 182-184); otherwise
+///    `Err("The model returned {len} lines for {expected} captions.")`
+///    (web wording verbatim, including `"1 lines"`).
+///
+/// `expected == 0` mirrors web: `"[]"` parses to `Ok(vec![])`, while
+/// `"nope"` is still the no-translation error (step 2 has no brackets
+/// to slice). Returned strings are verbatim from the JSON (JSON
+/// escapes such as `\n` are decoded by the parser, as web's
+/// `JSON.parse` does; the parser here is `serde_json`, so a lone
+/// surrogate `\uXXXX` escape — accepted by JS but unrepresentable in a
+/// Rust `String` — is a could-not-be-read error instead).
+pub fn parse_translation_reply(reply: &str, expected: usize) -> Result<Vec<String>, String> {
+    let body = strip_translation_code_fence(reply.trim());
+    let (Some(start), Some(end)) = (body.find('['), body.rfind(']')) else {
+        return Err("The model did not return a translation.".to_string());
+    };
+    if end < start {
+        return Err("The model did not return a translation.".to_string());
+    }
+    // `[`/`]` are ASCII, so `start`/`end + 1` are char boundaries.
+    let slice = &body[start..end + 1];
+    let parsed: serde_json::Value = serde_json::from_str(slice)
+        .map_err(|_| "The model's translation could not be read.".to_string())?;
+    let serde_json::Value::Array(items) = parsed else {
+        return Err("The model's translation could not be read.".to_string());
+    };
+    let mut translations = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            serde_json::Value::String(text) => translations.push(text),
+            _ => return Err("The model's translation could not be read.".to_string()),
+        }
+    }
+    if translations.len() != expected {
+        return Err(format!(
+            "The model returned {} lines for {} captions.",
+            translations.len(),
+            expected
+        ));
+    }
+    Ok(translations)
 }
 
 // ---------------------------------------------------------------------------
@@ -8910,5 +9106,166 @@ mod tests {
         // No translations at all is a plain clone; input untouched.
         assert_eq!(translated_cues_with_fallback(&cues, &[]), cues);
         assert_eq!(cues[1].text, "two");
+    }
+
+    #[test]
+    fn translation_languages_match_web_list_and_default() {
+        // Web `TRANSLATION_LANGUAGES` (`CaptionTranslateSection.tsx:10-12`):
+        // exactly these 22 codes, in this order.
+        assert_eq!(TRANSLATION_LANGUAGES.len(), 22);
+        let codes: Vec<&str> = TRANSLATION_LANGUAGES.iter().map(|(code, _)| *code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "en", "es", "fr", "de", "it", "pt", "nl", "sv", "pl", "tr", "ru", "uk", "ar",
+                "hi", "bn", "id", "vi", "th", "ja", "ko", "zh", "zh-Hant",
+            ]
+        );
+        // Labels are web `languageName(code)` (English `Intl.DisplayNames`).
+        assert_eq!(TRANSLATION_LANGUAGES[0], ("en", "English"));
+        assert_eq!(TRANSLATION_LANGUAGES[1], ("es", "Spanish"));
+        assert!(TRANSLATION_LANGUAGES.contains(&("bn", "Bangla")));
+        assert!(TRANSLATION_LANGUAGES.contains(&("zh", "Chinese")));
+        assert_eq!(
+            *TRANSLATION_LANGUAGES.last().expect("22 languages"),
+            ("zh-Hant", "Traditional Chinese")
+        );
+        // Web panel default target (`CaptionTranslateSection.tsx:25`).
+        assert_eq!(DEFAULT_TRANSLATION_LANGUAGE, "es");
+        assert!(TRANSLATION_LANGUAGES
+            .iter()
+            .any(|(code, _)| *code == DEFAULT_TRANSLATION_LANGUAGE));
+    }
+
+    #[test]
+    fn build_translation_prompt_mirrors_web_wording_and_json() {
+        // Web test (`caption-translate.test.ts:120-124`): the cues are in
+        // the user message as a JSON array, next to the target language.
+        // Web formats a named target as "Spanish (es)" (line 155); this
+        // port takes that formatted string as `target` verbatim.
+        let (system, user) = build_translation_prompt(&["Hi".to_string()], "Spanish (es)");
+        assert_eq!(
+            system,
+            "You translate video captions. Translate each caption faithfully and concisely into the target language, keeping line breaks, speaker names, music notes and sound cues in brackets. Reply with ONLY a JSON array of strings, one per input caption, in the same order and with exactly the same length. No commentary, no code fences."
+        );
+        assert_eq!(
+            user,
+            "Source language: auto-detect\nTarget language: Spanish (es)\n\n[\"Hi\"]"
+        );
+        assert!(user.contains("Spanish (es)"));
+        assert!(user.contains("[\"Hi\"]"));
+        // Bare-code target (web's code-only branch) and JSON escaping of
+        // an embedded line break, like `JSON.stringify` (web line 162).
+        let (_, user) =
+            build_translation_prompt(&["a\nb".to_string(), "c".to_string()], "es");
+        assert_eq!(
+            user,
+            "Source language: auto-detect\nTarget language: es\n\n[\"a\\nb\",\"c\"]"
+        );
+        // No texts still yields the header plus an empty JSON array.
+        let (_, user) = build_translation_prompt(&[], DEFAULT_TRANSLATION_LANGUAGE);
+        assert_eq!(
+            user,
+            "Source language: auto-detect\nTarget language: es\n\n[]"
+        );
+    }
+
+    #[test]
+    fn parse_translation_reply_plain_fenced_and_preamble() {
+        let pair = vec!["a".to_string(), "b".to_string()];
+        // Plain array.
+        assert_eq!(parse_translation_reply("[\"a\", \"b\"]", 2), Ok(pair.clone()));
+        // Fenced array (web test `caption-translate.test.ts:112`), with and
+        // without the `json` tag, and with an upper-case tag (web `i` flag,
+        // `caption-translate.ts:168`).
+        assert_eq!(
+            parse_translation_reply("```json\n[\"a\",\"b\"]\n```", 2),
+            Ok(pair.clone())
+        );
+        assert_eq!(parse_translation_reply("```\n[\"a\",\"b\"]\n```", 2), Ok(pair));
+        assert_eq!(
+            parse_translation_reply("```JSON\n[\"a\"]\n```", 1),
+            Ok(vec!["a".to_string()])
+        );
+        // Preamble before the array (web test line 113), with the JSON
+        // `\n` escape inside a string decoded to a real line break.
+        assert_eq!(
+            parse_translation_reply("Sure: [\"a\\nb\"]", 1),
+            Ok(vec!["a\nb".to_string()])
+        );
+        // Surrounding whitespace is trimmed first (web line 167).
+        assert_eq!(
+            parse_translation_reply("  [\"a\"]  \n", 1),
+            Ok(vec!["a".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_translation_reply_errors_mirror_web_messages() {
+        // No brackets to slice (web line 172; web test line 117).
+        assert_eq!(
+            parse_translation_reply("nope", 1),
+            Err("The model did not return a translation.".to_string())
+        );
+        assert_eq!(
+            parse_translation_reply("][", 1),
+            Err("The model did not return a translation.".to_string())
+        );
+        // Non-string entries (web lines 179-181; web test line 118): the
+        // could-not-be-read error, checked before length (so `[1]` with
+        // the wrong expected count is still this error, not a mismatch).
+        let unreadable = Err("The model's translation could not be read.".to_string());
+        assert_eq!(parse_translation_reply("[1]", 1), unreadable);
+        assert_eq!(parse_translation_reply("[\"a\", 2]", 2), unreadable);
+        assert_eq!(parse_translation_reply("[1]", 2), unreadable);
+        assert_eq!(parse_translation_reply("[null]", 1), unreadable);
+        // Malformed JSON inside the brackets (web lines 174-178).
+        assert_eq!(parse_translation_reply("[\"a\",]", 1), unreadable);
+        // Strict length mismatch (web lines 182-184; web test line 116):
+        // exact message, web's "1 lines" grammar verbatim.
+        assert_eq!(
+            parse_translation_reply("[\"a\"]", 2),
+            Err("The model returned 1 lines for 2 captions.".to_string())
+        );
+        assert_eq!(
+            parse_translation_reply("[\"a\",\"b\",\"c\"]", 2),
+            Err("The model returned 3 lines for 2 captions.".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_translation_reply_empty_expected_zero() {
+        // Web behaviour (lines 182-185): `[]` has length 0, so an expected
+        // count of 0 is an `Ok` empty vec — plain and fenced alike.
+        assert_eq!(parse_translation_reply("[]", 0), Ok(vec![]));
+        assert_eq!(parse_translation_reply("```json\n[]\n```", 0), Ok(vec![]));
+        // …but 0-for-1 is a strict length mismatch, and no-brackets stays
+        // the no-translation error even at expected 0.
+        assert_eq!(
+            parse_translation_reply("[]", 1),
+            Err("The model returned 0 lines for 1 captions.".to_string())
+        );
+        assert_eq!(
+            parse_translation_reply("nope", 0),
+            Err("The model did not return a translation.".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_translation_reply_strict_then_fallback_guards_blanks_only() {
+        // T2324 pipeline: strict parse first (length mismatch is an Err
+        // and never reaches the fallback), then
+        // `translated_cues_with_fallback` guards blank entries only — a
+        // blank string is a valid parse result but keeps the source text.
+        let cues = vec![cue(0.0, 1.0, "Hello"), cue(1.0, 2.0, "World")];
+        let parsed = parse_translation_reply("[\"\", \"Mundo\"]", 2)
+            .expect("blank string is still a string of the right length");
+        let applied = translated_cues_with_fallback(&cues, &parsed);
+        assert_eq!(applied[0].text, "Hello");
+        assert_eq!(applied[1].text, "Mundo");
+        assert_eq!(
+            parse_translation_reply("[\"Hola\"]", 2),
+            Err("The model returned 1 lines for 2 captions.".to_string())
+        );
     }
 }
