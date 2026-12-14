@@ -44,9 +44,10 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: clippy
 
-      # Includes Cargo.toml: no Cargo.lock is committed yet, so lock-only
-      # hashing would yield an empty hash that never changes (same
-      # rationale as tauri-check.yml).
+      # Includes Cargo.toml: apps/editor-core/Cargo.lock is not committed
+      # yet, so lock-only hashing would yield an empty hash that never
+      # changes (same rationale as tauri-check.yml; native-editor's lock
+      # is committed).
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
         with:
@@ -60,7 +61,8 @@ jobs:
             ${{ runner.os }}-cargo-x86_64-pc-windows-msvc-native-editor-
 
       # Plain `cargo test` (no --offline/--locked): CI may reach the crates
-      # registry, and there is no committed Cargo.lock to lock against yet.
+      # registry; --locked is deferred until apps/editor-core/Cargo.lock
+      # is committed (apps/native-editor/Cargo.lock already is).
       # Output is tee'd so the failure artifact below carries the full log.
       # `set +e` first: the runner's default `bash -e` would otherwise exit
       # on the failing pipeline before PIPESTATUS can be captured/propagated.
@@ -75,10 +77,13 @@ jobs:
           exit "$status"
 
       # Editor core crate: same plain `cargo test` rationale as above
-      # (no committed Cargo.lock to lock against yet). Native-editor does
+      # (apps/editor-core/Cargo.lock not committed yet). Native-editor does
       # not depend on editor-core yet, but gating it here covers a future
-      # path dependency.
+      # path dependency. `if: always()` so this still runs (and reports)
+      # when the native-editor test above fails instead of being skipped
+      # by the default success() gate.
       - name: Cargo test (editor-core)
+        if: always()
         shell: bash
         run: |
           set +e

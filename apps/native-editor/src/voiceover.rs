@@ -2207,7 +2207,7 @@ mod tests {
             state,
             VoiceoverState::Countdown {
                 remaining_sec: 2.0,
-                plan
+                plan: plan.clone(),
             }
         );
         // Tick counts down, then flips to Recording at <= 0.
@@ -2382,7 +2382,7 @@ mod tests {
         ] {
             assert_eq!(
                 transition(
-                    from,
+                    from.clone(),
                     VoiceoverEvent::Fail {
                         message: "device unplugged".to_string()
                     }
