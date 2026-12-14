@@ -1279,7 +1279,7 @@ pub struct ExportDialogState {
     /// captions in.
     pub burn_in_captions: bool,
     /// Loudness-normalize toggle edited by the window's
-    /// "Loudness normalize (single-pass)" checkbox (default `false`;
+    /// "Loudness normalize" checkbox (default `false`;
     /// [`Self::reset`] clears it).
     ///
     /// Dialog-state only, by design: this is deliberately *not* a field
@@ -2066,22 +2066,27 @@ impl ExportDialogState {
             // editing a local copy exactly like the format above (see
             // the field doc on `burn_in_captions`): a headless/no-click
             // render leaves the choice untouched.
-            ui.checkbox(&mut burn_in_captions, "Burn in captions");
+            ui.checkbox(&mut burn_in_captions, "Burn in captions")
+                .on_hover_text("Not yet applied: exports do not burn captions in yet");
             // Loudness-normalize toggle next to burn-in, editing a
             // local copy exactly like the toggles above (see the field
             // doc on `loudnorm`): a headless/no-click render leaves
             // the choice untouched.
-            ui.checkbox(&mut loudnorm, "Loudness normalize (single-pass)");
+            ui.checkbox(&mut loudnorm, "Loudness normalize");
         });
         self.settings.format = format;
         self.burn_in_captions = burn_in_captions;
         self.loudnorm = loudnorm;
         if self.burn_in_captions {
-            ui.label("Requires ASS sidecar + libass (checked at export)");
+            ui.label(
+                "Caption burn-in is not applied yet \
+                 (ASS sidecar + libass are only checked at export)",
+            );
         }
         if self.loudnorm {
             ui.label(
-                "Single-pass loudnorm I=-16 TP=-1.5 (whole-file MP4/MKV; two-pass measured is a follow-up)",
+                "Measured two-pass loudness when audio is present; \
+                 ignored without audio",
             );
         }
 
@@ -2113,6 +2118,24 @@ impl ExportDialogState {
                 HDR_COLOR_SPACE_OPTIONS,
             );
         });
+        // Honesty label for the cryptic HDR values above: the choices
+        // are dialog state only today (no runner consumes them -- see
+        // `hdr_ctx_json_fields`), so say so whenever the user picks a
+        // non-Default value instead of implying it was applied.
+        if self.hdr_color_primaries.is_some()
+            || self.hdr_color_transfer.is_some()
+            || self.hdr_color_space.is_some()
+        {
+            ui.label(
+                egui::RichText::new("HDR colour choices are not yet applied to the export")
+                    .small()
+                    .weak(),
+            )
+            .on_hover_text(
+                "Stored only: no export runner consumes these choices yet \
+                 (\"Default\" = no override)",
+            );
+        }
 
         // Output path: text field plus the native save dialog. The text
         // field edits a lossy UTF-8 view of the `PathBuf` (egui text
@@ -2178,11 +2201,17 @@ impl ExportDialogState {
             let mut preset_width = self.settings.width;
             let mut preset_height = self.settings.height;
             ui.horizontal(|ui| {
-                ui.label("Resolution preset:");
+                ui.label("Resolution preset:").on_hover_text(
+                    "Sets width and height only; frame rate and bitrates are unchanged",
+                );
                 for preset in EXPORT_RESOLUTION_PRESETS.iter() {
                     let selected =
                         preset_width == preset.width && preset_height == preset.height;
-                    if ui.selectable_label(selected, preset.name).clicked() {
+                    if ui
+                        .selectable_label(selected, preset.name)
+                        .on_hover_text(format!("{}x{} px", preset.width, preset.height))
+                        .clicked()
+                    {
                         preset_width = preset.width;
                         preset_height = preset.height;
                     }
@@ -2289,7 +2318,8 @@ impl ExportDialogState {
             let mut range_in_changed = false;
             let mut range_out_changed = false;
             ui.horizontal(|ui| {
-                ui.checkbox(&mut full_timeline, "Full timeline");
+                ui.checkbox(&mut full_timeline, "Full timeline")
+                    .on_hover_text("Uncheck to set a From/To sub-range (seconds)");
                 if !full_timeline {
                     ui.label("From (s)");
                     range_in_changed = ui
@@ -2318,9 +2348,12 @@ impl ExportDialogState {
                 }
             }
             ui.label(
-                egui::RichText::new("Range (native export follow-up)")
-                    .small()
-                    .weak(),
+                egui::RichText::new(
+                    "Range (applies to native timeline export; \
+                     legacy single-clip export ignores it)",
+                )
+                .small()
+                .weak(),
             );
 
             let estimated_bytes = estimate_output_bytes(&self.settings, duration_sec);
@@ -2501,11 +2534,22 @@ pub fn render_presets_section(ui: &mut Ui, state: &mut ExportDialogState) {
                         chosen_preset = Some(name.clone());
                     }
                 }
+                if preset_options.is_empty() {
+                    ui.label(egui::RichText::new("No saved presets yet").small().weak());
+                }
             });
-        ui.add(
+        let draft_response = ui.add(
             TextEdit::singleline(&mut state.preset_name_draft).hint_text("Preset name"),
         );
-        if ui.button("Save preset").clicked() {
+        draft_response.on_hover_text(
+            "Name under which the current settings are saved \
+             (overwrites a preset with the same name)",
+        );
+        if ui
+            .button("Save preset")
+            .on_hover_text("Save the current settings under the typed name")
+            .clicked()
+        {
             save_clicked = true;
         }
     });
@@ -2610,7 +2654,12 @@ pub fn render_queue_section(
         let mut cancel_clicked = false;
         ui.horizontal(|ui| {
             ui.label(text);
-            if cancellable && ui.button("Cancel").clicked() {
+            if cancellable
+                && ui
+                    .button("Cancel")
+                    .on_hover_text("Cancel this export job")
+                    .clicked()
+            {
                 cancel_clicked = true;
             }
         });
