@@ -3465,7 +3465,7 @@ mod tests {
         assert_eq!(drawtext_rate(None), "25");
         assert_eq!(drawtext_rate(Some(29.97002997)), "30000/1001");
         assert_eq!(drawtext_rate(Some(25.0)), "25");
-        assert_eq!(drawtext_rate(Some(23.976)), "23.976");
+        assert_eq!(drawtext_rate(Some(23.976)), "24000/1001");
     }
 
     #[test]

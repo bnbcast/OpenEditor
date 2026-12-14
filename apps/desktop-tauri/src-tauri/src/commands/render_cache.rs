@@ -635,7 +635,9 @@ fn key_for_file_name(name: &str) -> Option<String> {
         return Some("__index__".to_string());
     }
     let stem = name.strip_suffix(".frm")?;
-    if is_valid_frame_key(stem) {
+    // Electron `keyFor` matches only `^(f\d{1,9})\.frm$` here; `__index__`
+    // maps solely via `index.json` above, so `__index__.frm` is not a frame.
+    if stem != "__index__" && is_valid_frame_key(stem) {
         Some(stem.to_string())
     } else {
         None

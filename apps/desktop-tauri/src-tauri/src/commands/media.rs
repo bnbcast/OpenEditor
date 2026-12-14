@@ -939,8 +939,10 @@ fn number_before(line: &str, needle: &str) -> Option<f64> {
 
 /// `, 1920x1080` — comma, then 2–5 digits, `x`, 2–5 digits (Electron's size regex).
 fn parse_dims(line: &str) -> Option<(u64, u64)> {
-    for (_, rest0) in line.match_indices(',') {
-        let rest = rest0[1..].trim_start();
+    // `match_indices` yields (byte index, matched slice); the matched slice is
+    // just "," itself, so the remainder must be taken from `line` at the index.
+    for (idx, _) in line.match_indices(',') {
+        let rest = line[idx + 1..].trim_start();
         let w: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !(2..=5).contains(&w.len()) {
             continue;
@@ -3780,13 +3782,18 @@ fn next_tag(s: &str, from: usize) -> Option<XmlTag> {
             inside
         };
         let body = body.trim_start();
-        let name_end = body
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(body.len());
-        let (closing, qname) = match body[..name_end].strip_prefix('/') {
+        // Strip a closing tag's leading '/' BEFORE measuring the name: it is
+        // itself a name terminator, so measuring first yielded an empty name
+        // for every `</…>` tag and closing tags were silently skipped (which
+        // broke stack-based child extraction in `top_level_description_children`).
+        let (closing, name_part) = match body.strip_prefix('/') {
             Some(stripped) => (true, stripped),
-            None => (false, &body[..name_end]),
+            None => (false, body),
         };
+        let name_end = name_part
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(name_part.len());
+        let qname = &name_part[..name_end];
         if qname.is_empty() {
             i = j + 1;
             continue;
@@ -3794,7 +3801,7 @@ fn next_tag(s: &str, from: usize) -> Option<XmlTag> {
         let attrs = if closing {
             Vec::new()
         } else {
-            parse_tag_attrs(&body[name_end..])
+            parse_tag_attrs(&name_part[name_end..])
         };
         return Some(XmlTag {
             qname: qname.to_string(),

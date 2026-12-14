@@ -2221,7 +2221,11 @@ mod tests {
     #[test]
     fn plan_snaps_boundaries_to_nearest_cut() {
         let segments = plan_segments(1000, &[170, 365, 540, 905], &[], 180, None);
-        assert_eq!(starts(&segments), vec![0, 170, 365, 540, 720, 905]);
+        // Not an absolute 180-grid: snapping forward to 365 carries into
+        // the next ideal (max(ideal, best) + target, as in core
+        // `planSegments`), so the unsnapped boundary after 540 is 725
+        // and 905 then snaps exactly. 720 would need a fixed grid.
+        assert_eq!(starts(&segments), vec![0, 170, 365, 540, 725, 905]);
         assert_eq!(segments.last().unwrap().end_frame, 1000);
     }
 

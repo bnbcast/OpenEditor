@@ -397,7 +397,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 fn is_local_source_path(source_path: &str) -> bool {
-    !source_path.contains('\0') && Path::new(source_path).is_absolute()
+    if source_path.contains('\0') {
+        return false;
+    }
+    if Path::new(source_path).is_absolute() {
+        return true;
+    }
+    // Node `path.isAbsolute` on Windows also accepts rooted paths
+    // without a drive letter ("/media/a.wav"); Rust's does not.
+    cfg!(windows) && (source_path.starts_with('/') || source_path.starts_with('\\'))
 }
 
 fn read_word(bytes: &[u8], mut i: usize) -> (String, usize) {
@@ -920,9 +928,14 @@ fn parse_audio_stream_line(line: &str) -> Option<ParsedAudioStream> {
         return None;
     }
     i = hz_pos + 2;
-    let comma2 = find_depth0_comma(bytes, i)?;
-    let layout = line[i..comma2].trim().to_string();
-    i = skip_ws(bytes, comma2 + 1);
+    // The comma after "Hz" separates it from the layout, which runs to
+    // the next depth-0 comma (Electron regex capture group 4). Slicing
+    // from `i` to that first comma yielded "" (channel count 0).
+    let comma_after_hz = find_depth0_comma(bytes, i)?;
+    let layout_start = skip_ws(bytes, comma_after_hz + 1);
+    let comma_after_layout = find_depth0_comma(bytes, layout_start)?;
+    let layout = line[layout_start..comma_after_layout].trim().to_string();
+    i = skip_ws(bytes, comma_after_layout + 1);
     // Sample format token may be followed by a parenthetical, e.g.
     // "fltp" or "s16 (swapped)"; read_word stops at '(' / ' ' / ','.
     let (sample_format, _) = read_word(bytes, i);
@@ -1960,6 +1973,9 @@ mod tests {
         } else {
             "/media/clip.mp4"
         }));
+        // Node win32 `path.isAbsolute` accepts rooted paths without a
+        // drive letter too, so "/media/..." is absolute on all platforms.
+        assert!(is_local_source_path("/media/clip.mp4"));
         assert!(!is_local_source_path("https://example.com/clip.mp4"));
         assert!(!is_local_source_path("concat:clip.mp4"));
         assert!(!is_local_source_path("relative/clip.mp4"));
