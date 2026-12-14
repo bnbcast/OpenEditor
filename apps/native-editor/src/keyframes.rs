@@ -170,6 +170,14 @@
 //! bare-secs helpers above remain the transition/test surface. The
 //! integrator rebuilds timeline clips with the derived secs and
 //! re-derives them after every lane write.
+//!
+//! Model-lane evaluation (T2002): [`model_lane_value_at`] evaluates one
+//! property lane directly on `&[model::Keyframe]` — trimmed property
+//! match, valid-time filtering, Number-only values, and each segment
+//! eased with its predecessor key's easing — sharing the interpolation
+//! core with the view-based [`lane_value_at`] (which keeps its exact
+//! property match, single caller-supplied curve, and view-value
+//! coercion semantics unchanged).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -1268,6 +1276,58 @@ fn lane_properties_from_iters<'a>(properties: impl Iterator<Item = &'a str>) -> 
     lanes
 }
 
+/// Shared `(time, value, curve)` evaluation core behind
+/// [`lane_value_at`] and [`model_lane_value_at`] (T2002): `entries`
+/// must already be sorted ascending by time (stable for equal times)
+/// and filtered by the caller; this core owns only the interpolation
+/// semantics both public fns document — before/at the first entry the
+/// first value answers, at/after the last entry the last value
+/// answers, otherwise the positive-span segment containing
+/// `query_sec` is eased with its **predecessor** entry's curve
+/// ([`ease`], blended in `f64`), so [`EasingCurve::Hold`] holds the
+/// predecessor's value until the next entry's time. Entry values are
+/// read through [`finite_or`] (non-finite → `0.0`; a non-finite blend
+/// likewise yields `0.0`), and a query no positive-span segment
+/// contains falls back to the last entry's value (the `lane_value_at`
+/// fallback for degenerate times). `None` only for an empty slice.
+/// Pure.
+fn lane_triples_value_at(
+    entries: &[(f64, f64, EasingCurve)],
+    query_sec: f64,
+) -> Option<f64> {
+    if entries.is_empty() {
+        return None;
+    }
+    let first = entries[0];
+    let last = entries[entries.len() - 1];
+    if query_sec <= first.0 {
+        return Some(finite_or(first.1, 0.0));
+    }
+    if query_sec >= last.0 {
+        return Some(finite_or(last.1, 0.0));
+    }
+    for segment in entries.windows(2) {
+        let (prev, next) = (segment[0], segment[1]);
+        if query_sec >= prev.0 && query_sec < next.0 {
+            let span = next.0 - prev.0;
+            if !(span.is_finite() && span > 0.0) {
+                continue;
+            }
+            let eased = f64::from(ease(prev.2, ((query_sec - prev.0) / span) as f32));
+            let from = finite_or(prev.1, 0.0);
+            let to = finite_or(next.1, 0.0);
+            if eased == 0.0 {
+                return Some(from);
+            }
+            if eased == 1.0 {
+                return Some(to);
+            }
+            return Some(finite_or(from + (to - from) * eased, 0.0));
+        }
+    }
+    Some(finite_or(last.1, 0.0))
+}
+
 /// Interpolated `f64` value of one arbitrary property lane at
 /// clip-local `at_sec` among `keyframes` — the string-keyed
 /// generalisation of [`value_at`] (typed to `KeyframeProperty`'s
@@ -1284,7 +1344,9 @@ fn lane_properties_from_iters<'a>(properties: impl Iterator<Item = &'a str>) -> 
 /// non-finite blend likewise yields `0.0`. Note views have already
 /// coerced non-numeric model values to `0.0` (see [`numeric_value`])
 /// — callers seeding *model* lanes should apply the numeric guard
-/// first, as [`add_keyframe_time_synchronized`] does. Pure.
+/// first, as [`add_keyframe_time_synchronized`] does (or evaluate the
+/// model lane directly with [`model_lane_value_at`], which applies
+/// that guard itself). Pure.
 pub fn lane_value_at(
     keyframes: &[KeyframeView],
     property: &str,
@@ -1295,43 +1357,111 @@ pub fn lane_value_at(
         .iter()
         .filter(|view| view.property == property)
         .collect();
-    if matching.is_empty() {
-        return None;
-    }
     matching.sort_by(|a, b| {
         a.at_sec
             .partial_cmp(&b.at_sec)
             .unwrap_or(Ordering::Equal)
     });
     let query = if at_sec.is_finite() { at_sec } else { 0.0 };
-    let first = matching[0];
-    let last = matching[matching.len() - 1];
-    if query <= first.at_sec {
-        return Some(finite_or(first.value, 0.0));
-    }
-    if query >= last.at_sec {
-        return Some(finite_or(last.value, 0.0));
-    }
-    for segment in matching.windows(2) {
-        let (prev, next) = (segment[0], segment[1]);
-        if query >= prev.at_sec && query < next.at_sec {
-            let span = next.at_sec - prev.at_sec;
-            if !(span.is_finite() && span > 0.0) {
-                continue;
+    // Same caller-supplied `curve` on every segment (see the docs
+    // above); the shared core (T2002) owns the interpolation itself.
+    let entries: Vec<(f64, f64, EasingCurve)> = matching
+        .iter()
+        .map(|view| (view.at_sec, finite_or(view.value, 0.0), curve))
+        .collect();
+    lane_triples_value_at(&entries, query)
+}
+
+/// Interpolated `f64` value of one property lane of `model::Keyframe`s
+/// at clip-local `time_sec` (T2002) — the model-slice counterpart of
+/// [`lane_value_at`], sharing its interpolation core
+/// (`lane_triples_value_at`). `None` when no usable keyframe carries
+/// the property (see the filters below) or when `time_sec` is invalid.
+///
+/// Filtering, applied per keyframe before evaluation:
+///
+/// - **Property (trim compare):** a keyframe matches when
+///   `keyframe.property.trim() == property.trim()` — both sides are
+///   trimmed of surrounding whitespace, the comparison stays
+///   case-sensitive, and inner whitespace is preserved (so
+///   `" position.x "` matches `"position.x"`, but `"position . x"`
+///   does not, and an empty/whitespace-only query matches only keys
+///   whose trimmed property is also empty). This is deliberately more
+///   forgiving than [`lane_value_at`]'s exact match.
+/// - **Time (sanitized):** stored times and the query go through
+///   [`valid_keyframe_sec`] (`-0.0` becomes `0.0`; finite and
+///   `>= 0.0` only) — the same rule as the T1884/T1950 model-slice
+///   helpers. An invalid **stored** time (non-finite or negative) is
+///   skipped entirely, never coerced to `0.0`; an invalid **query**
+///   (`time_sec` non-finite or negative; `-0.0` is valid and queries
+///   `0.0`) yields `None`. (So, unlike [`lane_value_at`], a negative
+///   query does not answer the first value and a non-finite query
+///   does not become `0.0`.)
+/// - **Value (Number only):** `model::Keyframe.value` is an opaque
+///   `serde_json::Value`; only JSON numbers are read (`as_f64()`).
+///   Every non-number (string colour, bool, null, point object, …)
+///   **skips the keyframe entirely** — it is not coerced to `0.0` as
+///   the lossy view conversion ([`numeric_value`]) does — and a
+///   skipped key does not anchor a segment: interpolation bridges
+///   between the surrounding numeric keys, and a trailing non-numeric
+///   key does not extend the lane. A (defensively) non-finite number
+///   is likewise skipped.
+///
+/// Evaluation: matching `(time, value, curve)` triples are collected
+/// on a copy (the input slice is not mutated, no sorted order is
+/// assumed) and stable-sorted by time, then evaluated with the same
+/// interpolation as [`lane_value_at`] — before/at the first key the
+/// first value answers, at/after the last key the last value answers
+/// (a single usable key answers its value at every valid time), and
+/// between keys the segment is eased with the **predecessor** key's
+/// easing. Duplicate times keep slice order (stable sort), so at a
+/// duplicated instant the later key in the slice wins (positive-span
+/// segment search, as in [`lane_value_at`]).
+///
+/// Easing comes from each predecessor key's own `easing` string via
+/// [`Interpolation::from_model`] → [`Interpolation::to_easing_curve`]
+/// (exact, case-sensitive `"linear"`/`"hold"` only), falling back to
+/// [`EasingCurve::Linear`] for every other easing (`"ease"`,
+/// `"ease-in-out"`, `"bezier"`, `"smoothstep"`, empty, …) — the panel
+/// lossiness documented on [`EasingCurve::from_interpolation`] and
+/// the same fallback [`add_keyframe_time_synchronized`] uses when
+/// seeding a lane. [`EasingCurve::Hold`] keeps the predecessor's
+/// value for the whole segment, jumping at the next key's time. The
+/// successor key's easing never governs a segment. Pure.
+pub fn model_lane_value_at(
+    keyframes: &[model::Keyframe],
+    property: &str,
+    time_sec: f64,
+) -> Option<f64> {
+    let query_sec = valid_keyframe_sec(time_sec)?;
+    let wanted = property.trim();
+    let mut entries: Vec<(f64, f64, EasingCurve)> = keyframes
+        .iter()
+        .filter_map(|keyframe| {
+            if keyframe.property.trim() != wanted {
+                return None;
             }
-            let eased = f64::from(ease(curve, ((query - prev.at_sec) / span) as f32));
-            let from = finite_or(prev.value, 0.0);
-            let to = finite_or(next.value, 0.0);
-            if eased == 0.0 {
-                return Some(from);
+            let keyframe_sec = valid_keyframe_sec(keyframe.time)?;
+            // Number only: `as_f64()` is `None` for every non-number
+            // `Value`, so string/bool/null/object keys skip above via
+            // `?` instead of coercing to `0.0`.
+            let value = keyframe.value.as_f64()?;
+            if !value.is_finite() {
+                return None;
             }
-            if eased == 1.0 {
-                return Some(to);
-            }
-            return Some(finite_or(from + (to - from) * eased, 0.0));
-        }
+            let curve = Interpolation::from_model(keyframe)
+                .map(Interpolation::to_easing_curve)
+                .unwrap_or(EasingCurve::Linear);
+            Some((keyframe_sec, value, curve))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
     }
-    Some(finite_or(last.value, 0.0))
+    // Stable sort on the copy, same ordering rule as lane_value_at:
+    // equal times keep slice order.
+    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    lane_triples_value_at(&entries, query_sec)
 }
 
 /// Sort model keyframes by `(time, property)` (stable; non-finite
@@ -4820,10 +4950,10 @@ mod tests {
             kf("e", 12.0),
         ];
         let before = keyframes.clone();
-        assert_eq!(id_at(&keyframes, 0.0), Some("a"), "exact first");
-        assert_eq!(id_at(&keyframes, 5.0), Some("c"), "exact middle");
-        assert_eq!(id_at(&keyframes, 12.0), Some("e"), "exact last");
-        assert_eq!(id_at(&keyframes, -0.0), Some("a"), "-0.0 query normalizes to 0.0");
+        assert_eq!(id_at(&keyframes, 0.0), Some("a".to_string()), "exact first");
+        assert_eq!(id_at(&keyframes, 5.0), Some("c".to_string()), "exact middle");
+        assert_eq!(id_at(&keyframes, 12.0), Some("e".to_string()), "exact last");
+        assert_eq!(id_at(&keyframes, -0.0), Some("a".to_string()), "-0.0 query normalizes to 0.0");
         // No keyframe within the epsilon -> None, never the nearest
         // (contrast `nearest_keyframe_index`, which would return one).
         assert_eq!(id_at(&keyframes, 3.0), None, "between keyframes");
@@ -4832,7 +4962,7 @@ mod tests {
 
         // A stored -0.0 matches query 0.0 (both sanitized to 0.0).
         let neg_zero = vec![kf("neg-zero", -0.0)];
-        assert_eq!(id_at(&neg_zero, 0.0), Some("neg-zero"));
+        assert_eq!(id_at(&neg_zero, 0.0), Some("neg-zero".to_string()));
 
         // Duplicate exact times: first in slice order wins (by
         // identity, not just by id).
@@ -4858,16 +4988,16 @@ mod tests {
         // Unsorted slice: every entry is scanned (no sorted-order
         // assumption), so hits are found at any position.
         let unsorted = vec![kf("a", 10.0), kf("b", 0.0), kf("c", 5.0)];
-        assert_eq!(id_at(&unsorted, 5.0), Some("c"));
-        assert_eq!(id_at(&unsorted, 10.0), Some("a"));
-        assert_eq!(id_at(&unsorted, 0.0), Some("b"));
+        assert_eq!(id_at(&unsorted, 5.0), Some("c".to_string()));
+        assert_eq!(id_at(&unsorted, 10.0), Some("a".to_string()));
+        assert_eq!(id_at(&unsorted, 0.0), Some("b".to_string()));
 
         // Epsilon boundaries at a nonzero time, using margins that
         // stay clear of binary representation noise around the
         // boundary itself.
         let five = vec![kf("five", 5.0)];
-        assert_eq!(id_at(&five, 5.0 + 5e-10), Some("five"), "within epsilon above");
-        assert_eq!(id_at(&five, 5.0 - 5e-10), Some("five"), "within epsilon below");
+        assert_eq!(id_at(&five, 5.0 + 5e-10), Some("five".to_string()), "within epsilon above");
+        assert_eq!(id_at(&five, 5.0 - 5e-10), Some("five".to_string()), "within epsilon below");
         assert_eq!(id_at(&five, 5.0 + 2e-9), None, "outside epsilon above");
         assert_eq!(id_at(&five, 5.0 - 2e-9), None, "outside epsilon below");
 
@@ -4881,12 +5011,12 @@ mod tests {
             Some("zero"),
             "diff == epsilon matches (inclusive)"
         );
-        assert_eq!(id_at(&zero, 9e-10), Some("zero"), "diff < epsilon matches");
+        assert_eq!(id_at(&zero, 9e-10), Some("zero".to_string()), "diff < epsilon matches");
         assert_eq!(id_at(&zero, 2e-9), None, "diff > epsilon does not match");
         let at_eps = vec![kf("at-eps", KEYFRAME_TIME_EPSILON_SEC)];
-        assert_eq!(id_at(&at_eps, 0.0), Some("at-eps"), "stored diff == epsilon");
+        assert_eq!(id_at(&at_eps, 0.0), Some("at-eps".to_string()), "stored diff == epsilon");
         let inside_eps = vec![kf("inside-eps", 5e-10)];
-        assert_eq!(id_at(&inside_eps, 0.0), Some("inside-eps"));
+        assert_eq!(id_at(&inside_eps, 0.0), Some("inside-eps".to_string()));
         let outside_eps = vec![kf("outside-eps", 2e-9)];
         assert_eq!(id_at(&outside_eps, 0.0), None, "stored diff > epsilon");
     }
@@ -4917,8 +5047,8 @@ mod tests {
             kf("zero", 0.0),
             kf("five", 5.0),
         ];
-        assert_eq!(id_at(&dirty, 0.0), Some("zero"));
-        assert_eq!(id_at(&dirty, 5.0), Some("five"));
+        assert_eq!(id_at(&dirty, 0.0), Some("zero".to_string()));
+        assert_eq!(id_at(&dirty, 5.0), Some("five".to_string()));
 
         // With no genuine 0.0 present, invalid entries cannot
         // spuriously match a query at 0.0.
@@ -5630,6 +5760,140 @@ mod tests {
         assert_eq!(lane_value_at(&views, "opacity", 1.0, EasingCurve::Linear), Some(0.0));
         assert_eq!(lane_value_at(&views, "missing", 1.0, EasingCurve::Linear), None);
         assert_eq!(lane_value_at(&[], "opacity", 1.0, EasingCurve::Linear), None);
+    }
+
+    // -- model-lane evaluation (T2002) ----------------------------------------
+
+    #[test]
+    fn model_lane_value_at_per_predecessor_easing_and_endpoints_unsorted_input() {
+        // Deliberately unsorted slice order; evaluation sorts a copy.
+        let keyframes = vec![
+            model_keyframe("op-2", 5.0, "opacity", serde_json::json!(20.0), "linear"),
+            model_keyframe("op-0", 1.0, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("vol-1", 2.0, "volume", serde_json::json!(100.0), "linear"),
+            model_keyframe("op-1", 3.0, "opacity", serde_json::json!(10.0), "hold"),
+            model_keyframe("vol-0", 0.0, "volume", serde_json::json!(0.0), "ease-in-out"),
+        ];
+        let before = keyframes.clone();
+
+        // Before/at the first opacity key (t=1) and at/after the last
+        // (t=5) the endpoint values answer.
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 0.0), Some(0.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.0), Some(0.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 5.0), Some(20.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 99.0), Some(20.0));
+        // Segment 1..3 is governed by the t=1 key's "linear" easing.
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.0), Some(5.0));
+        // Segment 3..5 is governed by the t=3 key's "hold" easing: the
+        // t=3 value answers for the whole segment, jumping at t=5.
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 3.0), Some(10.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 4.0), Some(10.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 4.5), Some(10.0));
+        // A wider model easing the panel cannot name ("ease-in-out")
+        // falls back to linear (documented panel lossiness): midpoint.
+        assert_eq!(model_lane_value_at(&keyframes, "volume", 1.0), Some(50.0));
+
+        // The input slice is never mutated or reordered.
+        assert_eq!(keyframes, before);
+    }
+
+    #[test]
+    fn model_lane_value_at_trims_property_and_skips_non_numeric_and_invalid_times() {
+        let keyframes = vec![
+            // Invalid stored times first: skipped, never coerced to 0.0
+            // (either would otherwise answer the t=0 query).
+            model_keyframe("bad-nan", f64::NAN, "opacity", serde_json::json!(999.0), "linear"),
+            model_keyframe("bad-neg", -1.0, "opacity", serde_json::json!(-999.0), "linear"),
+            model_keyframe("a", 0.0, "  opacity", serde_json::json!(0.0), "linear"),
+            // Non-numeric values skip their key entirely (no 0.0
+            // coercion, no segment anchor): the 0..2 segment bridges
+            // straight from "a" to "c" even though this key says "hold".
+            model_keyframe(
+                "b-skip",
+                1.0,
+                "opacity",
+                Value::String("0.5".to_string()),
+                "hold",
+            ),
+            model_keyframe("c", 2.0, "opacity ", serde_json::json!(100.0), "linear"),
+            model_keyframe("other", 2.0, "volume", serde_json::json!(999.0), "linear"),
+            model_keyframe("d-skip", 3.0, "opacity", Value::Bool(true), "hold"),
+            model_keyframe("e-skip", 4.0, "opacity", Value::Null, "linear"),
+        ];
+
+        // Trim compare on both sides: padded stored properties match a
+        // padded query; the match stays case-sensitive.
+        assert_eq!(model_lane_value_at(&keyframes, "  opacity  ", 0.0), Some(0.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.0), Some(50.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.0), Some(100.0));
+        // After the last *numeric* key the last numeric value answers;
+        // the skipped t=3/t=4 keys do not extend or alter the lane.
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.5), Some(100.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 99.0), Some(100.0));
+        assert_eq!(model_lane_value_at(&keyframes, "Opacity", 1.0), None);
+        assert_eq!(model_lane_value_at(&keyframes, "volume", 1.0), Some(999.0));
+    }
+
+    #[test]
+    fn model_lane_value_at_none_cases_single_key_and_invalid_query() {
+        let keyframes = vec![
+            model_keyframe("s", 2.0, "opacity", serde_json::json!(7.0), "linear"),
+            model_keyframe("s-skip", 3.0, "opacity", Value::String("x".to_string()), "linear"),
+            model_keyframe("v", 0.0, "volume", serde_json::json!(1.0), "linear"),
+        ];
+        // A single usable key answers its value at every valid time.
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 0.0), Some(7.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.0), Some(7.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 99.0), Some(7.0));
+        // `-0.0` is a valid query (normalizes to 0.0).
+        assert_eq!(model_lane_value_at(&keyframes, "volume", -0.0), Some(1.0));
+
+        assert_eq!(model_lane_value_at(&[], "opacity", 1.0), None, "empty slice");
+        assert_eq!(model_lane_value_at(&keyframes, "missing", 1.0), None, "no such lane");
+        let only_non_numeric = vec![model_keyframe(
+            "n",
+            0.0,
+            "opacity",
+            Value::String("red".to_string()),
+            "linear",
+        )];
+        assert_eq!(
+            model_lane_value_at(&only_non_numeric, "opacity", 0.0),
+            None,
+            "only non-numeric keys"
+        );
+        let only_invalid_time =
+            vec![model_keyframe("i", f64::NAN, "opacity", serde_json::json!(1.0), "linear")];
+        assert_eq!(
+            model_lane_value_at(&only_invalid_time, "opacity", 0.0),
+            None,
+            "only invalid-time keys"
+        );
+        // Invalid queries (non-finite or negative) yield None, even
+        // when the lane itself is usable.
+        for bad_query in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                model_lane_value_at(&keyframes, "opacity", bad_query),
+                None,
+                "query {bad_query}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_lane_value_at_duplicate_times_later_slice_entry_wins_at_instant() {
+        let keyframes = vec![
+            model_keyframe("d0", 0.0, "opacity", serde_json::json!(0.0), "linear"),
+            model_keyframe("d1a", 1.0, "opacity", serde_json::json!(10.0), "linear"),
+            model_keyframe("d1b", 1.0, "opacity", serde_json::json!(20.0), "linear"),
+            model_keyframe("d2", 2.0, "opacity", serde_json::json!(30.0), "linear"),
+        ];
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 0.5), Some(5.0));
+        // At the duplicated instant the later key in slice order wins,
+        // and the following segment starts from it (as lane_value_at).
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.0), Some(20.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 1.5), Some(25.0));
+        assert_eq!(model_lane_value_at(&keyframes, "opacity", 2.0), Some(30.0));
     }
 
     // -- lane unification: synchronized add/remove (T1204) --------------------

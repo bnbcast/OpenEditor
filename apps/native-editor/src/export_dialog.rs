@@ -80,6 +80,40 @@ pub const DEFAULT_QUEUE_SNAPSHOT_FILE_NAME: &str = "export-queue.json";
 /// `crate::settings::config_dir()` (see [`presets_file_path`]).
 pub const NAMED_EXPORT_PRESETS_FILE_NAME: &str = "export-dialog-presets.json";
 
+/// Allowed dialog HDR colour-primaries choices (`-color_primaries`).
+///
+/// Mirrors, verbatim and in order, editor-core's
+/// `COLOR_PRIMARIES_ALLOWED` in `apps/editor-core/src/export_args.rs`
+/// (read-only source; that crate's strict `ctx.colorPrimaries` parser
+/// is the authority and also trims/lowercases supplied values). Copied
+/// here because this dialog is confined to this file and the editor-core
+/// list is not `pub` there. Dialog-only choices (see
+/// [`ExportDialogState::hdr_color_primaries`]): these strings are only
+/// offered by the HDR pickers and only leave the dialog via
+/// [`hdr_ctx_json_fields`] for the app/export ctx follow-up to consume.
+pub const HDR_PRIMARIES_OPTIONS: &[&str] = &["bt709", "bt2020", "smpte170m"];
+
+/// Allowed dialog HDR colour-transfer choices (`-color_trc`).
+///
+/// Mirrors editor-core's `COLOR_TRANSFER_ALLOWED` in
+/// `apps/editor-core/src/export_args.rs` verbatim and in order (see
+/// [`HDR_PRIMARIES_OPTIONS`] for why copy the list here).
+pub const HDR_TRANSFER_OPTIONS: &[&str] = &[
+    "bt709",
+    "bt2020_10",
+    "bt2020_12",
+    "arib-std-b67",
+    "smpte2084",
+    "linear",
+];
+
+/// Allowed dialog HDR colour-space choices (`-colorspace`).
+///
+/// Mirrors editor-core's `COLOR_SPACE_ALLOWED` in
+/// `apps/editor-core/src/export_args.rs` verbatim and in order (see
+/// [`HDR_PRIMARIES_OPTIONS`] for why copy the list here).
+pub const HDR_COLOR_SPACE_OPTIONS: &[&str] = &["bt709", "bt2020nc", "bt2020c", "smpte170m"];
+
 const MIN_DIMENSION_PX: u32 = 16;
 const MAX_DIMENSION_PX: u32 = 16_384;
 const MIN_FPS: f64 = 0.1;
@@ -1061,15 +1095,47 @@ where
     }
 }
 
+/// Editor-core export-ctx fields for the dialog's HDR colour choices
+/// (T1992): one `("colorPrimaries" | "colorTransfer" | "colorSpace",
+/// value)` pair per `Some` field of `state` (in primaries/transfer/
+/// space order), and no pair for a `None` ("Default") field. Values are
+/// emitted verbatim as stored -- the pickers only ever store one of
+/// [`HDR_PRIMARIES_OPTIONS`] / [`HDR_TRANSFER_OPTIONS`] /
+/// [`HDR_COLOR_SPACE_OPTIONS`], and editor-core's strict
+/// `parse_hdr_color_choice` (`apps/editor-core/src/export_args.rs`)
+/// re-validates (trim + lowercase) at consumption time regardless.
+///
+/// App/export ctx follow-up consumes this: the app layer that builds
+/// the editor-core export ctx (the queued native path's ctx builder /
+/// `confirm_and_start_export` threading) should merge these pairs into
+/// the ctx JSON so `export_args` emits `-color_primaries` /
+/// `-color_trc` / `-colorspace` for the chosen keys (absent key = the
+/// baseline `bt709` tag, whole-file mp4/mkv only). This dialog does not
+/// thread them into a runner yet -- like the export range, the choices
+/// are dialog state only until that wiring lands.
+pub fn hdr_ctx_json_fields(state: &ExportDialogState) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    if let Some(primaries) = &state.hdr_color_primaries {
+        fields.push(("colorPrimaries".to_string(), primaries.clone()));
+    }
+    if let Some(transfer) = &state.hdr_color_transfer {
+        fields.push(("colorTransfer".to_string(), transfer.clone()));
+    }
+    if let Some(space) = &state.hdr_color_space {
+        fields.push(("colorSpace".to_string(), space.clone()));
+    }
+    fields
+}
+
 // ---------------------------------------------------------------------------
 // Dialog state + egui window
 // ---------------------------------------------------------------------------
 
 /// State for the export dialog window: the settings being edited, the
 /// dialog-only caption burn-in and loudness-normalize toggles, the
-/// dialog-only export-range fields, caller-supplied source
-/// dimensions and named-preset UI state, plus the progress/result of
-/// the last (or in-flight) export.
+/// dialog-only export-range fields, the dialog-only HDR colour
+/// choices, caller-supplied source dimensions and named-preset UI
+/// state, plus the progress/result of the last (or in-flight) export.
 ///
 /// Exactly these fields, by design: the caller owns the worker thread
 /// and relays its output back in with [`Self::note_progress`] /
@@ -1136,6 +1202,35 @@ pub struct ExportDialogState {
     /// only, with the same snapshot/runner follow-up status as
     /// [`Self::range_in_sec`].
     pub range_out_sec: Option<f64>,
+    /// HDR colour-primaries choice edited by the window's
+    /// "Primaries" combo-box (default `None` = "Default"; one of
+    /// [`HDR_PRIMARIES_OPTIONS`] when set; [`Self::reset`] clears it
+    /// back to `None`).
+    ///
+    /// Dialog-state only, by design (the `burn_in_captions`/`loudnorm`/
+    /// range precedent, T1672 for the range): this is deliberately
+    /// *not* a field of [`ExportSettings`] and is *not* written by
+    /// [`Self::snapshot_settings_json`] (see [`settings_to_json_value`]),
+    /// so persisted settings/queue snapshots are unchanged and
+    /// [`Self::restore_settings_json`] leaves it untouched. The
+    /// app/export ctx follow-up consumes it via
+    /// [`hdr_ctx_json_fields`] as the editor-core `ctx.colorPrimaries`
+    /// key (T1686); see that helper and [`Self::hdr_color_transfer`].
+    pub hdr_color_primaries: Option<String>,
+    /// HDR colour-transfer choice edited by the window's "Transfer"
+    /// combo-box (default `None` = "Default"; one of
+    /// [`HDR_TRANSFER_OPTIONS`] when set; [`Self::reset`] clears it
+    /// back to `None`). Dialog-state only, with the same
+    /// snapshot/restore/runner follow-up status as
+    /// [`Self::hdr_color_primaries`] (consumed as `ctx.colorTransfer`).
+    pub hdr_color_transfer: Option<String>,
+    /// HDR colour-space choice edited by the window's "Colour space"
+    /// combo-box (default `None` = "Default"; one of
+    /// [`HDR_COLOR_SPACE_OPTIONS`] when set; [`Self::reset`] clears it
+    /// back to `None`). Dialog-state only, with the same
+    /// snapshot/restore/runner follow-up status as
+    /// [`Self::hdr_color_primaries`] (consumed as `ctx.colorSpace`).
+    pub hdr_color_space: Option<String>,
     /// Source `(width, height)` dimensions supplied by the caller via
     /// [`Self::set_source_dimensions`] (default empty; [`Self::new`]
     /// also starts empty, and [`Self::reset`] keeps the stored pairs --
@@ -1211,6 +1306,9 @@ impl ExportDialogState {
             loudnorm: false,
             range_in_sec: None,
             range_out_sec: None,
+            hdr_color_primaries: None,
+            hdr_color_transfer: None,
+            hdr_color_space: None,
             source_dimensions: Vec::new(),
             preset_names: Vec::new(),
             preset_name_draft: String::new(),
@@ -1277,7 +1375,13 @@ impl ExportDialogState {
     /// `preset_status`) are likewise deliberately *not* included:
     /// they are picker state over the separate named-presets file
     /// (see [`Self::preset_names`]), re-populated via
-    /// [`Self::refresh_presets`] on the next open.
+    /// [`Self::refresh_presets`] on the next open. The dialog-only HDR
+    /// choices (`hdr_color_primaries` / `hdr_color_transfer` /
+    /// `hdr_color_space`) are likewise deliberately *not* included:
+    /// they are not [`ExportSettings`] fields (see
+    /// [`Self::hdr_color_primaries`]), and the app/export ctx
+    /// follow-up that would consume them via [`hdr_ctx_json_fields`]
+    /// has not landed yet.
     pub fn snapshot_settings_json(&self) -> Value {
         settings_to_json_value(&self.settings)
     }
@@ -1286,13 +1390,14 @@ impl ExportDialogState {
     /// [`Self::snapshot_settings_json`] (see [`settings_from_json_value`]
     /// for the accepted shape, defaults, and sanitization). Only
     /// `self.settings` is replaced: `burn_in_captions`, `loudnorm`,
-    /// `range_in_sec`/`range_out_sec`, `source_dimensions`, the
-    /// named-preset fields (`preset_names`/`preset_name_draft`/
-    /// `preset_status`), and `started`/`progress`/`result` are left
-    /// untouched (restoring
+    /// `range_in_sec`/`range_out_sec`, the HDR choices
+    /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
+    /// `source_dimensions`, the named-preset fields
+    /// (`preset_names`/`preset_name_draft`/`preset_status`), and
+    /// `started`/`progress`/`result` are left untouched (restoring
     /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
-    /// nor touches the export range, the source dimensions, or the
-    /// named-preset fields), and
+    /// nor touches the export range, the HDR choices, the source
+    /// dimensions, or the named-preset fields), and
     /// on error this state is unchanged, since the value is fully
     /// parsed before anything is assigned.
     pub fn restore_settings_json(&mut self, value: &Value) -> Result<(), String> {
@@ -1478,7 +1583,9 @@ impl ExportDialogState {
     /// Clear `started`/`progress`/`result`, the dialog-only
     /// `burn_in_captions`/`loudnorm` toggles, the dialog-only
     /// range fields (`range_in_sec`/`range_out_sec` back to `None`),
-    /// and the named-preset draft/status (`preset_name_draft` back to
+    /// the dialog-only HDR choices (`hdr_color_primaries`/
+    /// `hdr_color_transfer`/`hdr_color_space` back to `None`), and
+    /// the named-preset draft/status (`preset_name_draft` back to
     /// empty, `preset_status` back to `None`), back to a pristine
     /// dialog. Settings are kept (the toggles and range are not
     /// settings, so they are not kept), as are the caller-supplied
@@ -1496,6 +1603,9 @@ impl ExportDialogState {
         self.loudnorm = false;
         self.range_in_sec = None;
         self.range_out_sec = None;
+        self.hdr_color_primaries = None;
+        self.hdr_color_transfer = None;
+        self.hdr_color_space = None;
         self.preset_name_draft.clear();
         self.preset_status = None;
     }

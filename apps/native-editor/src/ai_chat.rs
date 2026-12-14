@@ -103,6 +103,22 @@
 //! there for the user to correct and resend. See the
 //! [`show_ai_chat`] docs for the drain order.
 //!
+//! Manual/AI mode (additive, T1989; web parity T1705):
+//! [`ChatState::mode`] is the user-facing [`ChatMode`] selection
+//! shown as `"Manual"` | `"AI"` selectable labels in
+//! [`show_ai_chat`]'s header row. It is distinct from the
+//! [`ChatSendMode`] host wiring above: `ChatSendMode` routes panel
+//! submits (legacy stub vs worker hand-off), while `ChatMode` is
+//! the user's Manual/AI choice. The default is [`ChatMode::Ai`],
+//! preserving current behaviour (with [`ChatSendMode::Worker`],
+//! sends go to the backend). Send behaviour is UNCHANGED this
+//! wave — this module records and renders the selection only; the
+//! follow-up host-app wiring must read [`effective_chat_mode`]
+//! and honour `Manual` as "no backend send" (the app must not
+//! spawn/drain a backend send for a Manual turn), versus `Ai`
+//! which keeps the existing Worker path. `new_chat` /
+//! `clear_conversation` keep `mode`, like `send_mode`.
+//!
 //! Message ops (additive, pure state transitions): editing the last
 //! user turn ([`edit_last_user_message`]) or regenerating its reply
 //! ([`regenerate_last_reply`]) truncates the conversation at that
@@ -472,6 +488,73 @@ impl ChatSendMode {
     }
 }
 
+/// User-facing chat mode: the web Manual/AI toggle (T1705), shown
+/// natively as `"Manual"` | `"AI"` selectable labels in
+/// [`show_ai_chat`]'s header (T1989).
+///
+/// This is distinct from [`ChatSendMode`]: `ChatSendMode` is host
+/// wiring that routes panel submits (legacy stub vs [`ChatSendWorker`]
+/// hand-off, set unconditionally by the host app), while `ChatMode`
+/// is the user's Manual/AI selection held on [`ChatState::mode`].
+/// [`ChatMode::Ai`] is the documented default — it preserves the
+/// current behaviour (with [`ChatSendMode::Worker`], sends go to
+/// the backend).
+///
+/// Send behaviour is UNCHANGED this wave: neither [`ChatState::send`]
+/// nor the Worker hand-off consults `ChatMode` yet. The follow-up
+/// host-app wiring must read [`effective_chat_mode`] and honour
+/// [`ChatMode::Manual`] as "no backend send" (do not spawn/drain a
+/// backend send for a Manual turn); [`ChatMode::Ai`] keeps the
+/// existing Worker path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChatMode {
+    /// Manual mode: the user drives edits themselves; a host app
+    /// honouring this mode must not send the turn to a backend.
+    Manual,
+    /// AI mode (default): turns may go to the backend (the current
+    /// [`ChatSendMode::Worker`] behaviour).
+    #[default]
+    Ai,
+}
+
+impl ChatMode {
+    /// Whether this is [`ChatMode::Manual`].
+    pub fn is_manual(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    /// Whether this is [`ChatMode::Ai`].
+    pub fn is_ai(self) -> bool {
+        matches!(self, Self::Ai)
+    }
+
+    /// Human label shown in the panel header: `"Manual"` or `"AI"`.
+    /// Method form of [`chat_mode_label`].
+    pub fn label(self) -> &'static str {
+        chat_mode_label(self)
+    }
+}
+
+/// Human label for a [`ChatMode`]: `"Manual"` or `"AI"` (the strings
+/// rendered as selectable labels in [`show_ai_chat`]'s header).
+pub fn chat_mode_label(mode: ChatMode) -> &'static str {
+    match mode {
+        ChatMode::Manual => "Manual",
+        ChatMode::Ai => "AI",
+    }
+}
+
+/// The [`ChatMode`] a host app must honour for `state`'s next send:
+/// simply [`ChatState::mode`], exposed so the (follow-up) host
+/// wiring reads the user-facing selection through one seam rather
+/// than the field directly. [`ChatMode::Manual`] means "no backend
+/// send"; [`ChatMode::Ai`] (the default) means the existing
+/// backend/Worker path. Pure: never mutates `state`, and panel
+/// send behaviour does not consult it yet this wave.
+pub fn effective_chat_mode(state: &ChatState) -> ChatMode {
+    state.mode
+}
+
 /// State owned by the AI chat panel.
 ///
 /// `provider`/`model` are display/connection identifiers (defaults
@@ -485,7 +568,9 @@ impl ChatSendMode {
 /// or none was made. `send_mode`/`send_requested` are the additive
 /// panel-send seam (see [`ChatSendMode`]): the default
 /// [`ChatSendMode::LegacyStub`] makes [`show_ai_chat`]'s Send behave
-/// exactly as before the seam existed.
+/// exactly as before the seam existed. `mode` is the additive
+/// user-facing Manual/AI selection (see [`ChatMode`]): it defaults
+/// to [`ChatMode::Ai`] and, this wave, changes no send behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
     /// Conversation, oldest first.
@@ -528,10 +613,21 @@ pub struct ChatState {
     /// `new_chat`/`clear_conversation` clear it so a stale request
     /// cannot spawn into a fresh conversation.
     pub send_requested: bool,
+    /// User-facing Manual/AI selection (see [`ChatMode`]), shown as
+    /// `"Manual"` | `"AI"` selectable labels in [`show_ai_chat`]'s
+    /// header and bound here. Defaults to [`ChatMode::Ai`] (current
+    /// behaviour preserved: with [`ChatSendMode::Worker`] sends go
+    /// to the backend). Not reset by `new_chat`/`clear_conversation`
+    /// (like `send_mode`, it is a user/host preference, not
+    /// conversation). Send behaviour is unchanged this wave: the
+    /// follow-up host wiring must honour [`ChatMode::Manual`] as
+    /// "no backend send" via [`effective_chat_mode`].
+    pub mode: ChatMode,
 }
 
 impl Default for ChatState {
-    /// Empty conversation/draft, `openai` / `gpt-4o`, no API key set.
+    /// Empty conversation/draft, `openai` / `gpt-4o`, no API key
+    /// set, [`ChatMode::Ai`].
     fn default() -> Self {
         Self {
             messages: Vec::new(),
@@ -543,6 +639,7 @@ impl Default for ChatState {
             editing_last_user: false,
             send_mode: ChatSendMode::LegacyStub,
             send_requested: false,
+            mode: ChatMode::Ai,
         }
     }
 }
@@ -719,7 +816,9 @@ impl ChatState {
     /// Start a new conversation: clears `messages`, `draft`,
     /// `ai_error`, `editing_last_user`, and any pending
     /// `send_requested`, keeping the connection selection
-    /// (`provider`/`model`/`api_key_set`) and `send_mode`.
+    /// (`provider`/`model`/`api_key_set`), `send_mode`, and
+    /// `mode` (like `send_mode`, a user preference, not
+    /// conversation).
     pub fn new_chat(&mut self) {
         self.messages.clear();
         self.draft.clear();
@@ -865,8 +964,8 @@ pub fn regenerate_last_reply(state: &mut ChatState) -> bool {
 /// Clear the whole conversation. Reuse of [`ChatState::new_chat`]:
 /// clears `messages`, `draft`, `ai_error`, `editing_last_user`,
 /// and any pending `send_requested` while preserving the
-/// non-message connection fields (`provider`/`model`/`api_key_set`)
-/// and `send_mode` verbatim — there is no second reset
+/// non-message connection fields (`provider`/`model`/`api_key_set`),
+/// `send_mode`, and `mode` verbatim — there is no second reset
 /// implementation to drift from `new_chat`.
 pub fn clear_conversation(state: &mut ChatState) {
     state.new_chat();
@@ -1789,10 +1888,11 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 // Panel UI
 // ---------------------------------------------------------------------------
 
-/// Render the AI chat panel into `ui`: header (provider/model + key
-/// status, plus — on a non-empty conversation — an "Export MD"
-/// button copying [`export_conversation_markdown`] to the clipboard
-/// and "New chat"), the scrolling conversation, the suggestion chips
+/// Render the AI chat panel into `ui`: header Manual/AI selectable
+/// labels bound to `state.mode`, provider/model + key status (plus —
+/// on a non-empty conversation — an "Export MD" button copying
+/// [`export_conversation_markdown`] to the clipboard and "New
+/// chat"), the scrolling conversation, the suggestion chips
 /// (clicking one fills the draft), and the composer (single-line
 /// draft field, Enter or the Send button submits per
 /// `state.send_mode` — see below).
@@ -1804,6 +1904,14 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 /// (truncation via `regenerate_last_reply`). Neither button calls a
 /// backend — the panel has no `AiBackend` wired yet (none is stored
 /// in `ChatState`).
+///
+/// The header's `"Manual"` | `"AI"` selectable labels are bound to
+/// `state.mode` (see [`ChatMode`]): clicking one only records that
+/// selection (applied after the widgets below, like the other
+/// clicks in this fn). Send behaviour is UNCHANGED this wave —
+/// `mode` does not gate Send/`send_requested` here; the follow-up
+/// host-app wiring must read [`effective_chat_mode`] and honour
+/// [`ChatMode::Manual`] as "no backend send".
 ///
 /// Send routing by [`ChatState::send_mode`]: in the default
 /// [`ChatSendMode::LegacyStub`] the Send/Save-edit button keeps the
@@ -1837,6 +1945,7 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 /// widgets that produced them, so borrows never overlap.
 pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
     let mut clear_requested = false;
+    let mut pending_mode: Option<ChatMode> = None;
     let mut pending_fill: Option<String> = None;
     let mut send_requested = false;
     let mut edit_requested = false;
@@ -1855,6 +1964,27 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
             if ui.button("New chat").clicked() {
                 clear_requested = true;
             }
+        }
+    });
+    // Manual/AI toggle (T1989): additive always-visible header row
+    // under the heading row (the Export MD / New chat buttons above
+    // only exist on a non-empty conversation). Selectable labels
+    // bound to `state.mode`; the click is applied after the widgets
+    // below, like the other clicks in this fn. Send behaviour is
+    // unchanged this wave — the host app follow-up honours Manual
+    // as "no backend send" via `effective_chat_mode`.
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(state.mode == ChatMode::Manual, chat_mode_label(ChatMode::Manual))
+            .clicked()
+        {
+            pending_mode = Some(ChatMode::Manual);
+        }
+        if ui
+            .selectable_label(state.mode == ChatMode::Ai, chat_mode_label(ChatMode::Ai))
+            .clicked()
+        {
+            pending_mode = Some(ChatMode::Ai);
         }
     });
     ui.label(state.provider_model_label());
@@ -1979,6 +2109,9 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
         }
     });
 
+    if let Some(mode) = pending_mode {
+        state.mode = mode;
+    }
     if clear_requested {
         state.new_chat();
     }
@@ -2623,6 +2756,75 @@ mod tests {
         });
         assert_eq!(state, before, "clickless Worker render must be pure");
         assert!(!state.send_requested);
+    }
+
+    // -- Manual/AI mode toggle (T1989) --------------------------------------
+    //
+    // `ChatMode` is the user-facing selection distinct from the
+    // `ChatSendMode` host wiring above: it defaults to `Ai`
+    // (preserving the Worker backend behaviour), is rendered as
+    // "Manual" | "AI" selectable labels in the header, and — this
+    // wave — gates no send path in this module (the host app
+    // follow-up honours `Manual` as "no backend send" via
+    // `effective_chat_mode`).
+
+    #[test]
+    fn chat_mode_defaults_to_ai_with_manual_ai_labels() {
+        assert_eq!(ChatMode::default(), ChatMode::Ai);
+        assert!(ChatMode::Ai.is_ai());
+        assert!(!ChatMode::Ai.is_manual());
+        assert!(ChatMode::Manual.is_manual());
+        assert!(!ChatMode::Manual.is_ai());
+
+        assert_eq!(chat_mode_label(ChatMode::Manual), "Manual");
+        assert_eq!(chat_mode_label(ChatMode::Ai), "AI");
+        assert_eq!(ChatMode::Manual.label(), "Manual");
+        assert_eq!(ChatMode::Ai.label(), "AI");
+
+        for state in [
+            ChatState::default(),
+            ChatState::new(),
+            configured(),
+            ChatState::with_connection("anthropic", "claude-sonnet-5-5", false),
+        ] {
+            assert_eq!(state.mode, ChatMode::Ai, "default mode must be Ai");
+            assert_eq!(effective_chat_mode(&state), ChatMode::Ai);
+            assert_eq!(chat_mode_label(effective_chat_mode(&state)), "AI");
+        }
+
+        let mut state = ChatState::default();
+        state.mode = ChatMode::Manual;
+        assert_eq!(effective_chat_mode(&state), ChatMode::Manual);
+        assert_eq!(chat_mode_label(effective_chat_mode(&state)), "Manual");
+
+        // Like `send_mode`, `mode` is a user preference held across
+        // a new conversation, not conversation state.
+        state.draft = "about to be cleared".to_string();
+        assert!(state.send());
+        state.new_chat();
+        assert_eq!(state.mode, ChatMode::Manual, "new_chat keeps mode");
+        assert_eq!(effective_chat_mode(&state), ChatMode::Manual);
+    }
+
+    #[test]
+    fn chat_mode_toggle_render_without_clicks_leaves_mode_unchanged() {
+        let ctx = Context::default();
+        for mode in [ChatMode::Ai, ChatMode::Manual] {
+            let mut state = configured();
+            state.mode = mode;
+            state.draft = "not sent yet".to_string();
+            let before = state.clone();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                show_ai_chat_panel(ctx, &mut state);
+                // The Ui-level entry point renders the same toggle.
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_ai_chat(ui, &mut state);
+                });
+            });
+            assert_eq!(state, before, "clickless {mode:?} render must be pure");
+            assert_eq!(state.mode, mode);
+            assert!(!state.send_requested);
+        }
     }
 
     // -- backend seam: FakeBackend ------------------------------------------

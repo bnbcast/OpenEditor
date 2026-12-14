@@ -6,7 +6,10 @@
 //! holding a local path, classified [`MediaKind`], probed
 //! duration/dimensions/stream flags, and a thumbnail handle that stays
 //! `None` (no producer wires a thumbnail sidecar into it yet; see
-//! [`thumbnail_cache_path_for_media`]). The MIGRATION 3.7.2 thumbnail
+//! [`thumbnail_cache_path_for_media`]) -- the panel paints that texture
+//! when it is `Some` (T1975), but the generation/upload pump that would
+//! fill it is an app-shell follow-up, so it stays `None` until then.
+//! The MIGRATION 3.7.2 thumbnail
 //! cache backend (see [`thumbnail_cache_path`],
 //! [`MediaPool::thumbnail_path_for`] and
 //! [`MediaPool::pool_thumbnail_requests`]) is path/freshness logic
@@ -399,7 +402,10 @@ impl GenerationToken {
 
 /// One file in the media pool. `thumb` is an `egui::TextureHandle` slot
 /// reserved for a later thumbnail pass; it is always `None` for now (no
-/// producer fills it), so the panel shows a placeholder instead. The
+/// producer fills it -- generation/upload is an app-shell follow-up), and
+/// the panel paints the texture when it is `Some` (T1975: fitted into the
+/// grid thumb box, or as a small 32px-wide image in list rows) and shows
+/// no thumb mark/just the empty box when it is `None`. The
 /// on-disk thumbnail sidecar convention and its (playerless) generator
 /// live alongside this type; see [`thumbnail_cache_path_for_media`] --
 /// generating a sidecar does not fill this slot, which needs an
@@ -1018,8 +1024,10 @@ pub fn generate_thumbnail_sidecar_with_generation(
 //   media, headerless raw RGBA8 despite the suffix) and its generator
 //   (`generate_thumbnail_sidecar`, via `crate::preview`'s frame grab).
 //   `MediaItem::thumb` is an `egui::TextureHandle` slot that stays
-//   `None`: the panel only prints a `"[thumb]"` label when it is
-//   `Some`, and no producer fills it.
+//   `None` (no producer fills it): at audit time the panel only printed
+//   a `"[thumb]"` label when it was `Some`; since T1975 it paints the
+//   texture instead (see `render_thumb_placeholder` /
+//   `render_grid_thumb_box`), but it is still always `None` in practice.
 // - `crate::preview` *does* have egui-texture-from-RGBA machinery --
 //   `rgba_to_color_image` (-> `egui::ColorImage::from_rgba_unmultiplied`),
 //   `grab_frame`/`grab_frame_rgba_with`, and `PreviewPane`'s upload
@@ -3474,39 +3482,56 @@ impl MediaPool {
         drained
     }
 
-    /// List-mode thumbnail mark for one item: the existing
-    /// `"[thumb]"` label shown when the item carries a thumbnail
-    /// texture slot (texture painting lands with generation; until
-    /// then just mark the slot -- see [`MediaItem::thumb`]). Shared
-    /// by the list row; the grid cell paints the same mark inside its
+    /// List-mode thumbnail for one item (T1975): a small 32px-wide
+    /// (16:9) image painted from [`MediaItem::thumb`] when the item
+    /// carries a thumbnail texture, and nothing when it does not.
+    /// Painting mirrors the proven `painter.image(handle.id(), rect,
+    /// full-UV, WHITE)` form used for textures elsewhere in this
+    /// crate (`welcome`'s thumb slot, `preview`, `timeline` filmstrip;
+    /// there is no `egui::Image` widget usage in `src` to mirror).
+    /// Filling the slot remains the app follow-up: no producer sets
+    /// `thumb` yet, so it stays `None` until the generation/upload
+    /// pump lands (see [`MediaItem::thumb`]). Shared by the list row;
+    /// the grid cell paints the same texture inside its
     /// [`Self::render_grid_thumb_box`].
     fn render_thumb_placeholder(ui: &mut egui::Ui, item: &MediaItem) {
-        if item.thumb.is_some() {
-            ui.label("[thumb]");
+        if let Some(thumb) = &item.thumb {
+            let (rect, _response) =
+                ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.image(
+                thumb.id(),
+                rect,
+                // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
         }
     }
 
-    /// Grid-mode thumbnail placeholder box for one item: a filled
-    /// `cell`-wide (16:9) rectangle standing in for the item's
-    /// thumbnail -- the grid counterpart of
-    /// [`Self::render_thumb_placeholder`], painting the same
-    /// `"[thumb]"` mark centered in the box when a thumbnail texture
-    /// is present. Purely presentational; filling the slot remains
-    /// the app shell's texture-upload follow-up (see the T1741
-    /// thumbnail-cache backend above).
+    /// Grid-mode thumbnail box for one item: a filled `cell`-wide
+    /// (16:9) rectangle -- the grid counterpart of
+    /// [`Self::render_thumb_placeholder`]. When a thumbnail texture is
+    /// present (T1975) it is painted fitted into (stretched over) the
+    /// whole box via the crate's proven
+    /// `painter.image(handle.id(), rect, full-UV, WHITE)` form (see
+    /// [`Self::render_thumb_placeholder`]); when `thumb` is `None` the
+    /// box stays empty as before. Purely presentational; filling the
+    /// slot remains the app shell's texture-upload follow-up (see the
+    /// T1741 thumbnail-cache backend above).
     fn render_grid_thumb_box(ui: &mut egui::Ui, item: &MediaItem, cell: f32) {
         let size = egui::vec2(cell, cell * 9.0 / 16.0);
         let (rect, _response) =
             ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, egui::Color32::from_gray(36));
-        if item.thumb.is_some() {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "[thumb]",
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_gray(160),
+        if let Some(thumb) = &item.thumb {
+            painter.image(
+                thumb.id(),
+                rect,
+                // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                egui::Color32::WHITE,
             );
         }
     }
@@ -3541,7 +3566,8 @@ impl MediaPool {
     /// [`PoolSort::Name`] order at the defaults, then restricted to
     /// the active bin) -- in either layout: kind, name, "Proxy"
     /// badge when a proxy is present, duration/probing state,
-    /// thumbnail placeholder -- with an "Add to timeline" button
+    /// thumbnail (painted from `thumb` when `Some`, T1975) -- with an
+    /// "Add to timeline" button
     /// (the same shared button in list rows and grid cells). List
     /// rows additionally carry a per-item bin assignment combo box
     /// ("Unassigned" / each bin, applied via
@@ -3704,9 +3730,10 @@ impl MediaPool {
         // T1768: lay the same visible items out as list rows or as
         // grid cells per `view_mode`. Both layouts show the same
         // per-item information and use the shared
-        // [`Self::render_add_to_timeline_button`] (and the
-        // `"[thumb]"` placeholder pattern, as a label in list rows
-        // and as a painted box in grid cells; the
+        // [`Self::render_add_to_timeline_button`] (and the thumbnail
+        // pattern, T1975: a small painted image in list rows and the
+        // texture painted into the thumb box in grid cells, both only
+        // when `thumb` is `Some`; the
         // `visible_items_for_filter` ordering/filtering is
         // identical either way.
         let mode = self.view_mode;
@@ -7695,6 +7722,67 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(empty.view_mode, MediaPoolViewMode::GridLarge);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn show_panel_headless_render_smoke_with_thumb_texture_painted() {
+        // T1975 painting smoke (same `Context::default` + `ctx.run`
+        // pattern as the view-mode smoke above, and the preview T1828
+        // texture-creation pattern: `ctx.load_texture` with
+        // `egui::ColorImage::new([1, 1], egui::Color32::WHITE)` and
+        // `egui::TextureOptions::LINEAR` on a headless context). The
+        // seeded item exercises the `thumb: Some` painting branch in
+        // list rows (`render_thumb_placeholder`) and in both grid
+        // modes (`render_grid_thumb_box`); the second item stays
+        // `thumb: None` (the `pooled_item`/`MediaItem::new` default,
+        // and what every pooled item carries until the app follow-up
+        // generation/upload pump fills the slot), covering the
+        // no-texture branch in the same renders. Image items need no
+        // probe, so rendering spawns no probe threads.
+        let ctx = egui::Context::default();
+        let thumb = ctx.load_texture(
+            "t1975-thumb",
+            egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let thumb_id = thumb.id();
+
+        let mut pool = MediaPool::new();
+        pool.add_path("/media/beach.png");
+        pool.add_path("/media/city.png");
+        pool.items[0].thumb = Some(thumb);
+        assert!(pool.items[1].thumb.is_none(), "second item stays thumb-less");
+
+        for mode in [
+            MediaPoolViewMode::List,
+            MediaPoolViewMode::GridSmall,
+            MediaPoolViewMode::GridLarge,
+        ] {
+            pool.set_view_mode(mode);
+            let mut actions: Vec<MediaPoolAction> = Vec::new();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut pick_files = || Vec::<PathBuf>::new();
+                    actions = pool.show_panel(ui, &mut pick_files);
+                });
+            });
+            assert!(actions.is_empty(), "no click may fire headless ({mode:?})");
+            assert_eq!(pool.view_mode, mode);
+            assert_eq!(
+                pool.items[0].thumb.as_ref().map(|handle| handle.id()),
+                Some(thumb_id),
+                "painting must retain the seeded texture ({mode:?})"
+            );
+            assert!(
+                pool.items[1].thumb.is_none(),
+                "thumb-less item must stay thumb-less ({mode:?})"
+            );
+            assert_eq!(
+                visible_item_names(&pool),
+                vec!["beach.png", "city.png"],
+                "view mode must not reorder items ({mode:?})"
+            );
+        }
     }
 
     // -- panel bin filter + bins UI wiring (T1816) ----------------------

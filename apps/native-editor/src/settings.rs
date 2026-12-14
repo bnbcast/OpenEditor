@@ -1863,6 +1863,62 @@ pub fn apply_theme(ctx: &egui::Context, theme_dark: bool) {
     });
 }
 
+/// Settings-window tab names in display order (T1991, AUDIT
+/// §3.11.1: the window was a single column with no tabs).
+///
+/// Grouping of the section headings actually found in
+/// `show_settings_window`'s render code:
+///
+/// - the unnamed top block (Language combo, Theme Auto/Dark,
+///   Automatically save projects + autosave interval) -> `"General"`
+/// - `"Voiceover"` -> `"Audio"` (voiceover device, audio output
+///   device + enumerated summary, default audio channels,
+///   voiceover countdown, mute-while-recording)
+/// - `"Export"` -> `"Export"` (quality, format, last folders)
+/// - `"Whisper"` -> `"AI"` (model / language / CLI paths)
+/// - `"MCP"`, `"Render cache"`, and `"Window"` -> `"System"`
+///   (MCP allowed roots, render-cache settings, display-only
+///   window size/maximized)
+///
+/// Integration note (deferred render wiring): `show_settings_window`
+/// renders every group sequentially inside one `egui::Window`
+/// closure capturing `&mut Settings`, with no per-group helper.
+/// Guarding each block with `if current_tab == ..` and
+/// reindenting it would touch ~400 lines, over the T1991
+/// 150-line threshold, so the render change is deliberately not
+/// made here. The planned wiring is: read the selected tab as a
+/// `usize` temp value (`ctx.data_mut(|d| d.get_temp::<usize>(
+/// egui::Id::new("openeditor.settings.tab")))`, default `0`,
+/// via the `about.rs` (T1757) `insert_temp`/`get_temp` pattern;
+/// render a `selectable_label` row over this const at the top
+/// of the window and write the index back with `insert_temp`;
+/// then guard each group block above with
+/// `tab_for_group_title(<heading>) == current_tab`. The guard
+/// reads only the copied `usize`, so it does not change the
+/// closure's mutable borrow of `settings`.
+pub const SETTINGS_TABS: &[&str] = &["General", "Audio", "Export", "AI", "System"];
+
+/// Index into [`SETTINGS_TABS`] for an existing settings section
+/// heading (T1991) — see that const for the heading-to-tab
+/// grouping. Pure: surrounding whitespace is trimmed, and the
+/// tab names themselves map to their own index.
+///
+/// Unknown or empty titles map to `0` (`"General"`), matching
+/// the default tab (including the unnamed Language/Theme/
+/// Autosave top block, which has no heading string of its own),
+/// so an unrecognized group renders on the default tab rather
+/// than disappearing; the returned index is therefore always
+/// `< SETTINGS_TABS.len()`.
+pub fn tab_for_group_title(title: &str) -> usize {
+    match title.trim() {
+        "Audio" | "Voiceover" => 1,
+        "Export" => 2,
+        "AI" | "Whisper" => 3,
+        "System" | "MCP" | "Render cache" | "Window" => 4,
+        _ => 0,
+    }
+}
+
 /// Show the settings window (always visible while this is called; no
 /// close button) and return whether any setting changed this frame.
 ///
@@ -3962,6 +4018,53 @@ mod tests {
         );
         assert_eq!(settings.render_cache_max_bytes, 10 * 1024 * 1024 * 1024);
         assert!(!settings.render_cache_enabled);
+    }
+
+    #[test]
+    fn settings_tabs_and_group_title_mapping() {
+        // T1991 pure helpers (render wiring deferred — see
+        // SETTINGS_TABS): the tab names are exactly the AUDIT
+        // §3.11.1 shell order, every tab name maps to its own
+        // index, and each section heading actually present in
+        // `show_settings_window` maps to its documented tab.
+        // The existing no-input smokes above need no adaptation:
+        // with no render change they still render on the single
+        // (default-tab-equivalent) column and assert the same
+        // fields are preserved.
+        assert_eq!(SETTINGS_TABS.len(), 5);
+        assert_eq!(SETTINGS_TABS[0], "General");
+        assert_eq!(SETTINGS_TABS[1], "Audio");
+        assert_eq!(SETTINGS_TABS[2], "Export");
+        assert_eq!(SETTINGS_TABS[3], "AI");
+        assert_eq!(SETTINGS_TABS[4], "System");
+        for (index, name) in SETTINGS_TABS.iter().enumerate() {
+            assert_eq!(tab_for_group_title(name), index, "tab name: {name}");
+        }
+        for (title, expected_tab, expected_name) in [
+            // Unnamed top block (Language/Theme/Autosave): no
+            // heading of its own, so the General default covers it.
+            ("General", 0, "General"),
+            ("Language", 0, "General"),
+            ("", 0, "General"),
+            ("No such group", 0, "General"),
+            ("Audio", 1, "Audio"),
+            ("Voiceover", 1, "Audio"),
+            ("Export", 2, "Export"),
+            ("AI", 3, "AI"),
+            ("Whisper", 3, "AI"),
+            ("System", 4, "System"),
+            ("MCP", 4, "System"),
+            ("Render cache", 4, "System"),
+            ("Window", 4, "System"),
+        ] {
+            let tab = tab_for_group_title(title);
+            assert_eq!(tab, expected_tab, "title: {title}");
+            assert_eq!(SETTINGS_TABS[tab], expected_name, "title: {title}");
+            assert!(tab < SETTINGS_TABS.len(), "title: {title}");
+        }
+        // Surrounding whitespace does not change the mapping.
+        assert_eq!(tab_for_group_title("  Whisper  "), 3);
+        assert_eq!(tab_for_group_title(" Render cache "), 4);
     }
 
     #[test]

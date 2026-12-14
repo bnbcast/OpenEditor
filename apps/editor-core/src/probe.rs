@@ -627,6 +627,30 @@ pub fn format_duration_secs_label(sec: f64) -> String {
     format!("{minutes}:{seconds:04.1}")
 }
 
+/// Loudness summary label for measured loudnorm stats (T2011):
+/// exactly `"I={:.1} LUFS · TP={:.1} dBTP · LRA={:.1}"`, taken from
+/// [`crate::audio_probe::LoudnormStats::input_i`],
+/// [`crate::audio_probe::LoudnormStats::input_tp`] and
+/// [`crate::audio_probe::LoudnormStats::input_lra`], each rendered to
+/// one decimal place. The remaining stats (`input_thresh`,
+/// `target_offset`) are not shown.
+pub fn loudness_summary_label(stats: &crate::audio_probe::LoudnormStats) -> String {
+    format!(
+        "I={:.1} LUFS · TP={:.1} dBTP · LRA={:.1}",
+        stats.input_i, stats.input_tp, stats.input_lra
+    )
+}
+
+/// Loudness label for a [`MediaProbe`] (T2011): when
+/// [`MediaProbe::loudness`] is `Some`, its
+/// [`loudness_summary_label`]; otherwise exactly `"loudness unknown"`.
+pub fn probe_loudness_label(probe: &MediaProbe) -> String {
+    match &probe.loudness {
+        Some(stats) => loudness_summary_label(stats),
+        None => "loudness unknown".to_string(),
+    }
+}
+
 /// The `fps`/`tbr` token immediately before `needle` on a video
 /// stream line (`25 fps`, `30000/1001 fps`), gated through
 /// `parse_frame_rate` (T1285) so fraction tokens are accepted and
@@ -3765,6 +3789,65 @@ mod tests {
         }
         probe.duration = None;
         assert_eq!(probe_duration_label(&probe), "0:00.0");
+    }
+
+    // --- loudness_summary_label / probe_loudness_label (T2011) ------
+
+    #[test]
+    fn loudness_summary_label_exact_format() {
+        let stats = crate::audio_probe::LoudnormStats {
+            input_i: -23.0,
+            input_tp: -1.5,
+            input_lra: 7.0,
+            input_thresh: -33.0,
+            target_offset: 0.5,
+        };
+        assert_eq!(
+            loudness_summary_label(&stats),
+            "I=-23.0 LUFS · TP=-1.5 dBTP · LRA=7.0"
+        );
+    }
+
+    #[test]
+    fn loudness_summary_label_rounds_each_value_to_one_decimal() {
+        for (input_i, input_tp, input_lra, expected) in [
+            // Rounds magnitude up / down per value, independently.
+            (-23.46, -1.54, 7.44, "I=-23.5 LUFS · TP=-1.5 dBTP · LRA=7.4"),
+            (-23.44, -1.56, 7.46, "I=-23.4 LUFS · TP=-1.6 dBTP · LRA=7.5"),
+        ] {
+            let stats = crate::audio_probe::LoudnormStats {
+                input_i,
+                input_tp,
+                input_lra,
+                // Not shown in the label.
+                input_thresh: -33.0,
+                target_offset: 0.5,
+            };
+            assert_eq!(loudness_summary_label(&stats), expected);
+        }
+    }
+
+    #[test]
+    fn probe_loudness_label_some_is_summary_and_none_is_unknown() {
+        // `loudness` defaults to `None` (never measured).
+        assert_eq!(
+            probe_loudness_label(&MediaProbe::default()),
+            "loudness unknown"
+        );
+        let mut probe = MediaProbe::default();
+        probe.loudness = Some(crate::audio_probe::LoudnormStats {
+            input_i: -23.46,
+            input_tp: -1.54,
+            input_lra: 7.44,
+            input_thresh: -33.0,
+            target_offset: 0.5,
+        });
+        assert_eq!(
+            probe_loudness_label(&probe),
+            "I=-23.5 LUFS · TP=-1.5 dBTP · LRA=7.4"
+        );
+        probe.loudness = None;
+        assert_eq!(probe_loudness_label(&probe), "loudness unknown");
     }
 
     // --- run_ffprobe_json / sibling_ffprobe_path (T1448) --------------------

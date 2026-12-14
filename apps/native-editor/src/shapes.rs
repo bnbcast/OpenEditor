@@ -112,6 +112,12 @@
 //! [`shapes_at_point`] test a picture-fraction point against the
 //! clips' `rect_frac` boxes (half-open, spatial only).
 //!
+//! At-time composition (T2003): [`shape_count_at_time`] is the
+//! length of [`shape_clips_at_time`], and
+//! [`shape_clips_bounds_at_time`] is [`shape_clips_bounds`] over
+//! that visible slice — both delegate, so the half-open span rule
+//! and the rect-validation rule each stay single-sourced.
+//!
 //! ```ignore
 //! // Next to the text overlay call in `app.rs`, over the same
 //! // resolved picture rect:
@@ -1720,6 +1726,18 @@ pub fn shape_clips_at_time<'a>(
     visible_shape_clips(clips, time_sec)
 }
 
+/// Number of clips visible at `time_sec`: the length of
+/// [`shape_clips_at_time`]. Pure.
+///
+/// Counting is timing visibility only, so a visible clip counts
+/// even when its `rect_frac` is degenerate/non-finite (contrast
+/// [`shape_clips_bounds_at_time`], whose bounds union skips such
+/// rects). An empty slice, or a non-finite `time_sec` (which makes
+/// [`shape_clips_at_time`] empty), yields `0`.
+pub fn shape_count_at_time(clips: &[ShapeOverlayClip], time_sec: f64) -> usize {
+    shape_clips_at_time(clips, time_sec).len()
+}
+
 /// The topmost clip visible at `time_sec`, or `None`.
 ///
 /// "Topmost" follows the vec z-order used by the painter and the
@@ -1930,6 +1948,33 @@ pub fn shape_bounds_area(bounds: [f32; 4]) -> f32 {
     let width = (f64::from(max_x) - f64::from(min_x)).max(0.0);
     let height = (f64::from(max_y) - f64::from(min_y)).max(0.0);
     (width * height).clamp(0.0, f64::from(f32::MAX)) as f32
+}
+
+/// Union bounds `[min_x, min_y, max_x, max_y]` of the clips visible
+/// at `time_sec`, or `None` when there is nothing valid to bound.
+/// Pure. Composition (T2003): visibility delegates to
+/// [`shape_clips_at_time`] (and through it to
+/// [`visible_shape_clips`] / `ShapeOverlayClip::is_visible_at`'s
+/// half-open span test), and the union/rect-validation delegates
+/// to [`shape_clips_bounds`] — no span logic is duplicated here.
+/// Because that bounds fn takes `&[ShapeOverlayClip]` while the
+/// at-time fn returns references, the visible refs are cloned
+/// into a short-lived vec for the call.
+///
+/// `None` when no clip is visible (empty slice, a non-finite
+/// `time_sec`, or every clip outside its span) and when every
+/// visible clip's rect is degenerate/non-finite by
+/// [`shape_clips_bounds`]' rule. Coordinates are used as-is, via
+/// that fn — no clamping to `0..=1`.
+pub fn shape_clips_bounds_at_time(
+    clips: &[ShapeOverlayClip],
+    time_sec: f64,
+) -> Option<[f32; 4]> {
+    let visible: Vec<ShapeOverlayClip> = shape_clips_at_time(clips, time_sec)
+        .into_iter()
+        .cloned()
+        .collect();
+    shape_clips_bounds(&visible)
 }
 
 // ---------------------------------------------------------------------------
@@ -4025,6 +4070,73 @@ mod tests {
         for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(shape_clips_at_time(&clips, bad_time).is_empty(), "{bad_time}");
             assert_eq!(topmost_shape_at_time(&clips, bad_time), None, "{bad_time}");
+        }
+    }
+
+    #[test]
+    fn shape_count_and_bounds_at_time_overlap_windows() {
+        // `back` spans [2, 5) with box [0.5, 0.0]..[0.75, 0.5];
+        // `front` spans [3, 6) with box [0.0, 0.75]..[0.25, 1.0];
+        // `degenerate` spans [4, 5) but has a zero-width rect far
+        // away; `future` spans [10, 11) outside the unit square.
+        let mut back = overlay_clip(ShapeKind::Rect, [0.5, 0.0, 0.25, 0.5]);
+        back.id = "back".to_string();
+        let mut front = overlay_clip(ShapeKind::Rect, [0.0, 0.75, 0.25, 0.25]);
+        front.id = "front".to_string();
+        front.start_sec = 3.0;
+        let mut degenerate = overlay_clip(ShapeKind::Rect, [2.0, 2.0, 0.0, 0.5]);
+        degenerate.id = "degenerate".to_string();
+        degenerate.start_sec = 4.0;
+        degenerate.duration_sec = 1.0;
+        let mut future = overlay_clip(ShapeKind::Rect, [-1.0, -1.0, 0.5, 0.5]);
+        future.id = "future".to_string();
+        future.start_sec = 10.0;
+        future.duration_sec = 1.0;
+        let clips = vec![back, front, degenerate, future];
+
+        // (time, count, bounds): start inclusive, exact end
+        // exclusive. In the [3, 5) overlap the bounds are the union
+        // of `back` and `front` alone (extremes from both clips);
+        // in [4, 5) `degenerate` raises the count but is skipped by
+        // the bounds union, so it cannot widen them to x/y = 2.
+        let cases: [(f64, usize, Option<[f32; 4]>); 7] = [
+            (1.999, 0, None),
+            (2.0, 1, Some([0.5, 0.0, 0.75, 0.5])),
+            (3.0, 2, Some([0.0, 0.0, 0.75, 1.0])),
+            (4.0, 3, Some([0.0, 0.0, 0.75, 1.0])),
+            (4.999, 3, Some([0.0, 0.0, 0.75, 1.0])),
+            (5.0, 1, Some([0.0, 0.75, 0.25, 1.0])),
+            (6.0, 0, None),
+        ];
+        for (time_sec, expected_count, expected_bounds) in cases {
+            assert_eq!(
+                shape_count_at_time(&clips, time_sec),
+                expected_count,
+                "count at {time_sec}"
+            );
+            assert_eq!(
+                shape_count_at_time(&clips, time_sec),
+                shape_clips_at_time(&clips, time_sec).len(),
+                "count is the visible length at {time_sec}"
+            );
+            assert_eq!(
+                shape_clips_bounds_at_time(&clips, time_sec),
+                expected_bounds,
+                "bounds at {time_sec}"
+            );
+        }
+
+        // Empty slice and non-finite times: nothing visible.
+        let empty: &[ShapeOverlayClip] = &[];
+        assert_eq!(shape_count_at_time(empty, 2.0), 0, "empty slice");
+        assert_eq!(shape_clips_bounds_at_time(empty, 2.0), None, "empty slice");
+        for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(shape_count_at_time(&clips, bad_time), 0, "{bad_time}");
+            assert_eq!(
+                shape_clips_bounds_at_time(&clips, bad_time),
+                None,
+                "{bad_time}"
+            );
         }
     }
 

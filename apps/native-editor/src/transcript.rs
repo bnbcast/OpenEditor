@@ -443,9 +443,10 @@ fn synthetic_words(text: &str, start_sec: f64, end_sec: f64) -> Vec<TranscriptWo
 // over a word vec. These mutate only the handed-in
 // `Vec<TranscriptWordView>` (the view projection of
 // `model::SubtitleWord` — `text` / `start_sec` / `end_sec`; see
-// [`TranscriptWordView::from_model`]); writing edits back to the model,
-// refreshing the parent cue's `text`, and panel UI wiring are the
-// caller's job (follow-up). The existing click-seek and selected-word
+// [`TranscriptWordView::from_model`]); writing edits back to the model
+// and refreshing the parent cue's `text` remain the caller's job, while
+// the panel render's selected-word row (T1982) wires these ops over the
+// state's cue words. The existing click-seek and selected-word
 // highlighting ([`word_seek_target`], `TranscriptPanelState::click_word`,
 // and the render's `selected_word` check) read the same fields, so they
 // keep working over an edited vec unchanged. Every op returns `false`
@@ -3355,6 +3356,14 @@ pub struct TranscriptPanelState {
     /// The word most recently clicked, if any. Kept across searches; the
     /// panel highlights it whenever its cue is visible.
     pub selected_word: Option<(usize, usize)>,
+    /// Draft text for editing the selected word (T1982): bound to the
+    /// "Edit word" `TextEdit` in the selected-word row under the cue
+    /// list, and passed to [`edit_word_text`] by that row's Apply
+    /// button (which trims and rejects blank text). Seeded from the
+    /// clicked word's text by [`Self::click_word`]; empty in every
+    /// constructor (`new` / `from_model` / `Default`). Ephemeral like
+    /// the search state: not persisted.
+    pub word_edit_draft: String,
     /// Whisper model file for transcription, as configured via
     /// [`Self::set_whisper_model_path`] (trimmed; blank is `None`).
     /// The app-side worker snapshots it when it spawns (the render
@@ -3409,6 +3418,7 @@ impl TranscriptPanelState {
             cached_matches_query: String::new(),
             cached_matches_fuzzy: false,
             selected_word: None,
+            word_edit_draft: String::new(),
             whisper_model_path: None,
             whisper_language: None,
             transcribe_message: None,
@@ -3430,6 +3440,7 @@ impl TranscriptPanelState {
             cached_matches_query: String::new(),
             cached_matches_fuzzy: false,
             selected_word: None,
+            word_edit_draft: String::new(),
             whisper_model_path: None,
             whisper_language: None,
             transcribe_message: None,
@@ -3697,6 +3708,17 @@ impl TranscriptPanelState {
         match self.seek_target_for_word(cue_index, word_index) {
             Some(target) => {
                 self.selected_word = Some((cue_index, word_index));
+                // Seed the edit draft (T1982) from the clicked word so
+                // the selected-word row's TextEdit starts from its
+                // current text; cloned out first to end the cues borrow.
+                let draft = self
+                    .cues
+                    .get(cue_index)
+                    .and_then(|cue| cue.words.get(word_index))
+                    .map(|word| word.text.clone());
+                if let Some(draft) = draft {
+                    self.word_edit_draft = draft;
+                }
                 Some(target)
             }
             None => {

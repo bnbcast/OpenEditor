@@ -145,10 +145,12 @@
 //! remains a caller-polled follow-up), so a running editor does not
 //! notice installs on its own. Polling support: [`snapshot_user_fonts`]
 //! stamps the installed files (path/length/mtime), [`diff_snapshots`]
-//! compares two snapshots by path, and [`fonts_changed`] summarizes
-//! them — a caller polling on its own cadence can re-run the load path
-//! when the diff is non-empty. Content-only edits that keep both
-//! length and mtime are not detected.
+//! compares two snapshots by path, [`fonts_changed`] summarizes them,
+//! and [`poll_user_fonts_changed`] / [`poll_fonts_changed_in`] do the
+//! snapshot-diff-replace in one call against a caller-held store — a
+//! caller polling on its own cadence can re-run the load path when the
+//! diff is non-empty. Content-only edits that keep both length and
+//! mtime are not detected.
 //!
 //! Installed files are picked up automatically by the listing/loading
 //! surface — [`candidate_font_paths`] (hence
@@ -940,6 +942,41 @@ pub fn diff_snapshots(old: &[FontFileStamp], new: &[FontFileStamp]) -> FontSnaps
 pub fn fonts_changed(old: &[FontFileStamp], new: &[FontFileStamp]) -> bool {
     let diff = diff_snapshots(old, new);
     !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty()
+}
+
+/// Poll [`user_fonts_dir`] for changes against the caller-held
+/// `store` and replace the store with the fresh snapshot in one call:
+/// takes [`snapshot_user_fonts`], diffs it against `*store` via
+/// [`diff_snapshots`], stores the new snapshot back into `*store`,
+/// and returns the diff (against the previous store contents).
+///
+/// An empty store therefore reports every current user font as
+/// `added` on the first poll, and an unchanged directory reports the
+/// default (all-empty) diff. A changed length or mtime at an existing
+/// path reports as `changed`; see [`FontFileStamp`] for the
+/// same-length/same-mtime limitation. No watcher or thread is
+/// started — the caller owns the polling cadence and decides whether
+/// to re-run the load path when the returned diff is non-empty.
+/// [`poll_fonts_changed_in`] is the same poll over an explicit
+/// directory.
+pub fn poll_user_fonts_changed(store: &mut Vec<FontFileStamp>) -> FontSnapshotDiff {
+    let new = snapshot_user_fonts();
+    let diff = diff_snapshots(store, &new);
+    *store = new;
+    diff
+}
+
+/// [`poll_user_fonts_changed`] over an explicit `dir` instead of
+/// [`user_fonts_dir`]: takes [`snapshot_fonts_explicit`], diffs it
+/// against `*store` via [`diff_snapshots`], replaces `*store` with
+/// the new snapshot, and returns the diff. A missing or unreadable
+/// `dir` snapshots empty, so a previously non-empty store reports
+/// every path as `removed`.
+pub fn poll_fonts_changed_in(dir: &Path, store: &mut Vec<FontFileStamp>) -> FontSnapshotDiff {
+    let new = snapshot_fonts_explicit(dir);
+    let diff = diff_snapshots(store, &new);
+    *store = new;
+    diff
 }
 
 /// Every [`candidate_font_paths`] entry that currently exists as a
@@ -2497,6 +2534,70 @@ mod tests {
                 .map(|s| &s.path)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn poll_fonts_changed_in_first_poll_added_second_empty_touch_changed() {
+        let root = temp_install_root("pollfonts");
+        let fonts_dir = root.join("fonts");
+        let mut store: Vec<FontFileStamp> = Vec::new();
+
+        // Missing directory: empty snapshot, empty diff, empty store.
+        assert_eq!(
+            poll_fonts_changed_in(&fonts_dir, &mut store),
+            FontSnapshotDiff::default()
+        );
+        assert!(store.is_empty());
+
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        let a = fonts_dir.join("a.ttf");
+        let b = fonts_dir.join("b.otf");
+        std::fs::write(&a, [1, 2, 3]).unwrap();
+        std::fs::write(&b, [4]).unwrap();
+
+        // First poll against an empty store: everything is `added`,
+        // and the store is replaced with the fresh snapshot.
+        let first = poll_fonts_changed_in(&fonts_dir, &mut store);
+        assert_eq!(
+            first,
+            FontSnapshotDiff {
+                added: vec![a.clone(), b.clone()],
+                removed: vec![],
+                changed: vec![],
+            }
+        );
+        assert_eq!(store, snapshot_fonts_explicit(&fonts_dir));
+
+        // Second poll with nothing changed: empty diff, store kept.
+        assert_eq!(
+            poll_fonts_changed_in(&fonts_dir, &mut store),
+            FontSnapshotDiff::default()
+        );
+        assert_eq!(store, snapshot_fonts_explicit(&fonts_dir));
+
+        // Touch one file (mtime only, same length): reported as
+        // `changed`, and the store picks up the new stamp …
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+        let a_file = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
+        a_file.set_modified(future).unwrap();
+        drop(a_file);
+        assert_eq!(
+            poll_fonts_changed_in(&fonts_dir, &mut store),
+            FontSnapshotDiff {
+                added: vec![],
+                removed: vec![],
+                changed: vec![a.clone()],
+            }
+        );
+        assert_eq!(store, snapshot_fonts_explicit(&fonts_dir));
+
+        // … so the next poll is empty again.
+        assert_eq!(
+            poll_fonts_changed_in(&fonts_dir, &mut store),
+            FontSnapshotDiff::default()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

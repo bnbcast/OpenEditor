@@ -1811,6 +1811,49 @@ pub fn shift_clips_after_index(
     moved_count
 }
 
+// ---------------------------------------------------------------------------
+// T1995: append a clip at the end of its track
+// ---------------------------------------------------------------------------
+
+/// Append `clip` at the end of its own track and return the placed
+/// start time: `clip.start_sec` becomes the maximum sanitized end
+/// (`start + duration`, via [`edit_clip_span_sec`]: non-finite or
+/// negative stored values count as `0.0`) over the existing clips
+/// with the same `track`, or `0.0` when there are none (including
+/// an empty vec), cast back to `f32` via
+/// [`clamp_non_negative_to_f32`]. The incoming clip's stored
+/// `start_sec` is ignored; every other field (track, duration and
+/// all the rest) is carried verbatim, existing clips are untouched
+/// (never rewritten, not even to sanitize them), and the clip is
+/// pushed onto the end of the vec, leaving slice order otherwise
+/// unchanged.
+///
+/// The maximum end, not the last same-track clip in slice order,
+/// anchors the append (slice order is not temporal order in this
+/// module), so the placed clip starts gap-free at the furthest
+/// same-track end however the clips are stored. Always applies:
+/// there is no rejection case.
+pub fn append_clip_at_track_end(
+    clips: &mut Vec<TimelineClip>,
+    mut clip: TimelineClip,
+) -> f32 {
+    let track = clip.track;
+    let mut max_end_sec = 0.0f64;
+    for existing in clips.iter() {
+        if existing.track != track {
+            continue;
+        }
+        let (_, end_sec) = edit_clip_span_sec(existing);
+        if end_sec > max_end_sec {
+            max_end_sec = end_sec;
+        }
+    }
+    let start_sec = clamp_non_negative_to_f32(max_end_sec);
+    clip.start_sec = start_sec;
+    clips.push(clip);
+    start_sec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4194,5 +4237,105 @@ mod tests {
         assert!(clips[0].start_sec.is_nan());
         approx(find_labelled(&clips, "at-end").start_sec, 0.0);
         approx(find_labelled(&clips, "after").start_sec, 2.5);
+    }
+
+    // --- T1995: append at track end -------------------------------------------
+
+    #[test]
+    fn append_clip_at_track_end_empty_vec_starts_at_zero() {
+        let mut clips: Vec<TimelineClip> = Vec::new();
+        // The incoming stored start (99.0) is ignored.
+        let placed = append_clip_at_track_end(
+            &mut clips,
+            labelled_clip(2, 99.0, 3.0, "new"),
+        );
+        approx(placed, 0.0);
+        assert_eq!(clips.len(), 1);
+        approx(clips[0].start_sec, 0.0);
+        approx(clips[0].duration_sec, 3.0);
+        assert_eq!(clips[0].track, 2);
+        assert_eq!(clips[0].label, "new");
+    }
+
+    #[test]
+    fn append_clip_at_track_end_ignores_other_tracks() {
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(1, 0.0, 100.0, "x"),
+            labelled_clip(1, 50.0, 50.0, "y"),
+        ];
+        let before_a = clips[0].clone();
+        let before_x = clips[1].clone();
+        let before_y = clips[2].clone();
+
+        // Track 0's end is 4.0; the far-later track-1 ends do not count.
+        let placed =
+            append_clip_at_track_end(&mut clips, labelled_clip(0, 0.0, 2.0, "b"));
+        approx(placed, 4.0);
+        assert_eq!(clips.len(), 4);
+        approx(find_labelled(&clips, "b").start_sec, 4.0);
+        assert_eq!(clips[0], before_a);
+        assert_eq!(clips[1], before_x);
+        assert_eq!(clips[2], before_y);
+
+        // Appending on track 1 instead lands after its own end (100.0).
+        let placed =
+            append_clip_at_track_end(&mut clips, labelled_clip(1, 0.0, 1.0, "z"));
+        approx(placed, 100.0);
+        approx(find_labelled(&clips, "z").start_sec, 100.0);
+        assert_eq!(clips.len(), 5);
+    }
+
+    #[test]
+    fn append_clip_at_track_end_uses_max_end_not_last_in_slice() {
+        // Max-end pin: the same-track clip stored last in the slice
+        // ("trailing-slice", end 4.0) is NOT the one ending latest;
+        // "furthest" (stored first) ends at 10.0, so the append is
+        // gap-free after that end, with the other track ignored.
+        let mut clips = vec![
+            labelled_clip(0, 8.0, 2.0, "furthest"),
+            labelled_clip(0, 0.0, 3.0, "earlier"),
+            labelled_clip(0, 3.0, 1.0, "trailing-slice"),
+            labelled_clip(1, 0.0, 50.0, "other-track"),
+        ];
+        let placed = append_clip_at_track_end(
+            &mut clips,
+            labelled_clip(0, 123.0, 2.5, "new"),
+        );
+        approx(placed, 10.0);
+        assert_eq!(clips.len(), 5);
+        let new = find_labelled(&clips, "new");
+        approx(new.start_sec, 10.0);
+        approx(new.duration_sec, 2.5);
+        // Pushed at the vec end; existing clips keep their places.
+        assert_eq!(clips.last().map(|c| c.label.as_str()), Some("new"));
+        assert_eq!(clips[0].label, "furthest");
+
+        // A second append follows gap-free after the first (12.5).
+        let placed = append_clip_at_track_end(
+            &mut clips,
+            labelled_clip(0, 0.0, 1.0, "next"),
+        );
+        approx(placed, 12.5);
+        approx(find_labelled(&clips, "next").start_sec, 12.5);
+    }
+
+    #[test]
+    fn append_clip_at_track_end_sanitizes_existing_ends() {
+        // An infinite stored duration sanitizes to 0.0 (end = its
+        // start, 20.0) via edit_clip_span_sec, and the stored clip
+        // itself is carried verbatim (still infinite afterwards).
+        let mut clips = vec![
+            labelled_clip(0, 0.0, 4.0, "a"),
+            labelled_clip(0, 20.0, 1.0, "bad-duration"),
+        ];
+        clips[1].duration_sec = f32::INFINITY;
+        let placed = append_clip_at_track_end(
+            &mut clips,
+            labelled_clip(0, 0.0, 1.0, "new"),
+        );
+        approx(placed, 20.0);
+        assert!(clips[1].duration_sec.is_infinite());
+        approx(find_labelled(&clips, "new").start_sec, 20.0);
     }
 }

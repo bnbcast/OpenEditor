@@ -19,8 +19,9 @@
 //! [`split_at_playhead`], [`freeze_frame_at`], [`delete_selected`],
 //! [`duplicate_selected`], [`linked_indices`],
 //! [`selection_range_indices`]/[`selection_range_inclusive_count`]/
-//! [`clips_between_indices`] (T1900 range-selection indices;
-//! multi-select state is a follow-up — see those helpers),
+//! [`clips_between_indices`] (T1900 range-selection indices) and
+//! [`SelectionSet`] (T1979 multi-select state, lib only — app/widget
+//! adoption is a follow-up, see [`SelectionSet`]),
 //! [`ripple_delete_at`], [`ripple_delete_selected`], [`ripple_trim_clip`],
 //! [`roll_edit`], [`slide_clip`], [`slip_clip`]/[`SlipState`],
 //! [`keyboard_nudge_delta_sec`], [`keyboard_alt_nudge_delta_sec`],
@@ -196,14 +197,21 @@
 //!   Drags/trims and the delete/duplicate keys still act on the single
 //!   primary selected clip; callers wanting multi-clip edits apply
 //!   [`TimelineState::linked_indices`] themselves.
-//! - Range selection (T1900): the pure [`selection_range_indices`] /
+//! - Range selection (T1900) and multi-select state (T1979): the
+//!   pure [`selection_range_indices`] /
 //!   [`selection_range_inclusive_count`] / [`clips_between_indices`]
 //!   helpers compute the inclusive slice-index range between an
 //!   anchor and a target clip (order-independent), clamped to the
-//!   clips slice in the clip-aware variant. This is indices-only for
-//!   a future shift-click/multi-select: [`TimelineState::selected`]
-//!   remains a single `Option<usize>` and no widget wiring stores an
-//!   anchor or a multi-selection yet.
+//!   clips slice in the clip-aware variant, and the standalone
+//!   [`SelectionSet`] stores a multi-selection of slice indices
+//!   (`select`/`toggle`/`extend_range`/`retain_within`). Lib only
+//!   this wave: [`TimelineState::selected`] remains a single
+//!   `Option<usize>` UNCHANGED, no `TimelineState` field holds a
+//!   `SelectionSet` yet, and no widget wiring stores an anchor,
+//!   reads a multi-selection, or wires shift-click — see
+//!   [`SelectionSet`] for the documented app-adoption follow-up
+//!   (`TimelineState` field + shift-click widget via
+//!   [`clips_between_indices`]).
 //! - Track headers (T616) paint in a left gutter ([`TRACK_HEADER_WIDTH`]
 //!   wide; time zero starts to its right): per track row the header
 //!   name (custom [`TimelineState::track_names`] entry or the
@@ -271,7 +279,7 @@ use egui::{
 };
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mixer::TrackMixerState;
 
@@ -3669,12 +3677,14 @@ pub fn selection_range_indices(anchor: usize, target: usize) -> Vec<usize> {
 /// before materializing, so a huge `target` cannot force an
 /// allocation larger than `clips.len()` entries. Pure.
 ///
-/// Indices only (T1900): this deliberately adds no multi-select
-/// state — [`TimelineState::selected`] remains a single
-/// `Option<usize>`. Storing an anchor / a multi-selection and
-/// wiring e.g. shift-click in the widget to it is a follow-up;
-/// until then callers can keep the anchor themselves and apply
-/// this range when the target click lands.
+/// Indices only (T1900; state T1979): this helper itself adds no
+/// widget wiring — [`TimelineState::selected`] remains a single
+/// `Option<usize>`. The standalone [`SelectionSet`] (lib only,
+/// below) can store the resulting indices; storing an anchor / a
+/// multi-selection on `TimelineState` and wiring e.g. shift-click
+/// in the widget to it is the app-adoption follow-up documented
+/// on [`SelectionSet`]. Until then callers can keep the anchor
+/// themselves and apply this range when the target click lands.
 pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usize) -> Vec<usize> {
     if clips.is_empty() {
         return Vec::new();
@@ -3686,6 +3696,179 @@ pub fn clips_between_indices(clips: &[TimelineClip], anchor: usize, target: usiz
         Vec::new()
     } else {
         selection_range_indices(lo, hi)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-select state (T1979, lib only, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Multi-clip selection state (T1979): a sorted set of selected
+/// slice indices, the standalone state a future multi-select /
+/// shift-click widget will operate on.
+///
+/// This is *lib only* this wave: [`SelectionSet`] is deliberately
+/// NOT stored on [`TimelineState`] yet — [`TimelineState::selected`]
+/// remains the single `Option<usize>` primary selection, UNCHANGED,
+/// and the widget (`timeline_ui` / `timeline_ui_readonly` /
+/// `timeline_ui_vec`) neither reads nor writes a `SelectionSet`,
+/// paints outlines for one, nor acts on one for drags/trims or
+/// delete/duplicate. Indices are positional slice indices (the
+/// same basis as [`TimelineState::selected`] / [`linked_indices`]);
+/// nothing here consults a clips slice, so out-of-range indices
+/// can be stored until pruned with
+/// [`SelectionSet::retain_within`]. Pure value type: no egui, no
+/// allocation beyond the set's own nodes (and the vec returned by
+/// [`SelectionSet::selected_sorted`]).
+///
+/// App adoption follow-up (a later wave, documented here so the
+/// integrator does not have to guess the intended wiring):
+/// - Add a `TimelineState` field (e.g.
+///   `pub selection_set: SelectionSet`, starting from
+///   `SelectionSet::default()`) alongside `selected`, keeping
+///   `selected` as the primary/anchor index for the existing
+///   single-clip paths and outcome reporting.
+/// - Plain clip click: `selection_set.select(index)` (plus
+///   `selected = Some(index)`); Ctrl/Cmd+click:
+///   `selection_set.toggle(index)`; Shift+click (shift-click
+///   widget): resolve the clamped range with
+///   [`clips_between_indices`] from the anchor to the clicked
+///   clip, then fold it into the set — start from
+///   `select(anchor)` and call [`SelectionSet::extend_range`] for
+///   the classic replace-with-range behaviour, call
+///   `extend_range` alone to union onto existing toggled
+///   selections, or extend the pub `indices` set directly from
+///   the `clips_between_indices` vec when it must match exactly.
+/// - Paint a selection outline for every index in
+///   [`SelectionSet::selected_sorted`] alongside the primary
+///   `selected` outline, prune with
+///   [`SelectionSet::retain_within`] (`clips.len()`) whenever the
+///   clips slice shrinks, and rebuild/remap the set when an
+///   insert/delete/split shifts slice indices (`retain_within`
+///   only drops indices `>= len`; it does not renumber). Only
+///   then should multi-clip drag/delete/duplicate act on the set
+///   instead of the single primary clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionSet {
+    /// Selected slice indices, ascending (the `BTreeSet` iteration
+    /// order); duplicates are impossible by construction. Pub so
+    /// callers can build/inspect a set directly (e.g.
+/// `SelectionSet { indices: BTreeSet::from([1, 3]) }` in tests, or
+    /// folding a [`clips_between_indices`] vec in during the
+    /// app-adoption shift-click wiring); the methods below are
+    /// the intended mutation surface.
+    pub indices: std::collections::BTreeSet<usize>,
+}
+
+impl Default for SelectionSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SelectionSet {
+    /// An empty selection (no selected clips).
+    pub fn new() -> Self {
+        Self {
+            indices: BTreeSet::new(),
+        }
+    }
+
+    /// An empty selection; alias for [`Self::new`] (and for
+    /// [`Default::default`]), for call sites that read better
+    /// against an explicit "nothing selected" state.
+    pub fn empty() -> Self {
+        Self::new()
+    }
+
+    /// Toggle `index`: selected becomes unselected, unselected
+    /// becomes selected; every other index is untouched. Returns
+    /// the new state of `index` (`true` = now selected,
+    /// `false` = now deselected) — the Ctrl/Cmd+click primitive.
+    /// Pure set operation: no slice is consulted, so any
+    /// `usize` may be toggled (prune with
+    /// [`Self::retain_within`] once a slice length is known).
+    pub fn toggle(&mut self, index: usize) -> bool {
+        if self.indices.remove(&index) {
+            false
+        } else {
+            self.indices.insert(index);
+            true
+        }
+    }
+
+    /// Replace the whole selection with exactly `{index}` (the
+    /// plain-click primitive), discarding every previously
+    /// selected index. Selecting the already-only index is a
+    /// no-op. No slice is consulted.
+    pub fn select(&mut self, index: usize) {
+        self.indices.clear();
+        self.indices.insert(index);
+    }
+
+    /// Union the inclusive range `anchor..=target` into the
+    /// selection (the shift-click *extend* primitive): every
+    /// index of [`selection_range_indices`] (order-independent —
+    /// `(anchor, target)` and `(target, anchor)` agree) is added,
+    /// and indices already selected outside the range are kept.
+    /// Contrast [`Self::select`], which replaces everything, and
+    /// a leading `select(anchor)` + `extend_range(..)`, which
+    /// gives the classic replace-with-range behaviour (see the
+    /// struct-level adoption follow-up).
+    ///
+    /// No slice is consulted, so the range is NOT clamped to any
+    /// clip list (unlike [`clips_between_indices`]): a range past
+    /// the end stores indices `>= clips.len()` until
+    /// [`Self::retain_within`] prunes them, and the vec has
+    /// [`selection_range_inclusive_count`] entries, so check that
+    /// count before materializing a range from untrusted
+    /// endpoints.
+    pub fn extend_range(&mut self, anchor: usize, target: usize) {
+        self.indices.extend(selection_range_indices(anchor, target));
+    }
+
+    /// Drop every selected index, leaving the empty selection.
+    /// Clearing an already-empty set is a no-op.
+    pub fn clear(&mut self) {
+        self.indices.clear();
+    }
+
+    /// Number of selected indices.
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Whether no clip is selected.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// Whether `index` is currently selected.
+    pub fn contains(&self, index: usize) -> bool {
+        self.indices.contains(&index)
+    }
+
+    /// The selected indices as a vec, ascending. A `BTreeSet`
+    /// already iterates in sorted order; this collects that order
+    /// for callers (painting, multi-clip edits) that want an
+    /// owned slice-ordered list.
+    pub fn selected_sorted(&self) -> Vec<usize> {
+        self.indices.iter().copied().collect()
+    }
+
+    /// Prune every index `>= len` (e.g. the clips slice shrank
+    /// under the selection) and return how many indices were
+    /// removed. Indices `< len` are kept verbatim, so
+    /// `retain_within(clips.len())` after a tail deletion leaves
+    /// the surviving prefix selected, `retain_within(0)` clears
+    /// the set, and a second call with the same `len` removes
+    /// `0`. Does not renumber: callers whose edits shift slice
+    /// indices in the middle must rebuild/remap the set
+    /// themselves (see the struct-level follow-up).
+    pub fn retain_within(&mut self, len: usize) -> usize {
+        let before = self.indices.len();
+        self.indices.retain(|&index| index < len);
+        before - self.indices.len()
     }
 }
 
@@ -9226,6 +9409,203 @@ mod tests {
         }
         // A huge target clamps before materializing: bounded by the slice.
         assert_eq!(clips_between_indices(&clips, 997, usize::MAX), vec![997, 998, 999]);
+    }
+
+    // -- multi-select state (T1979) ------------------------------------------
+
+    #[test]
+    fn selection_set_new_default_and_empty_are_empty() {
+        for set in [
+            SelectionSet::new(),
+            SelectionSet::empty(),
+            SelectionSet::default(),
+        ] {
+            assert!(set.is_empty());
+            assert_eq!(set.len(), 0);
+            assert!(!set.contains(0));
+            assert_eq!(set.selected_sorted(), Vec::<usize>::new());
+            assert!(set.indices.is_empty());
+        }
+        assert_eq!(SelectionSet::new(), SelectionSet::default());
+        assert_eq!(SelectionSet::empty(), SelectionSet::new());
+        assert_eq!(SelectionSet::empty(), SelectionSet::default());
+    }
+
+    #[test]
+    fn selection_set_toggle_flips_membership_table() {
+        // (toggled index, now-selected?, expected selection afterwards)
+        let cases: &[(usize, bool, &[usize])] = &[
+            (3, true, &[3]),
+            (1, true, &[1, 3]),
+            (3, false, &[1]),
+            (1, false, &[]),
+            (1, true, &[1]),
+            (0, true, &[0, 1]),
+            (0, false, &[1]),
+        ];
+        let mut set = SelectionSet::new();
+        for &(index, now_selected, expected) in cases {
+            assert_eq!(set.toggle(index), now_selected, "toggle {index}");
+            assert_eq!(
+                set.selected_sorted(),
+                expected.to_vec(),
+                "after toggle {index}"
+            );
+            assert_eq!(set.len(), expected.len(), "len after toggle {index}");
+            assert_eq!(set.is_empty(), expected.is_empty());
+            assert_eq!(set.contains(index), now_selected, "contains {index}");
+            assert!(!set.contains(99), "99 was never toggled");
+        }
+        // Toggle consults no slice: even the largest index is stored verbatim.
+        assert!(set.toggle(usize::MAX));
+        assert!(set.contains(usize::MAX));
+        assert_eq!(set.selected_sorted(), vec![1, usize::MAX]);
+    }
+
+    #[test]
+    fn selection_set_select_replaces_all_and_clear_empties_table() {
+        let mut set = SelectionSet {
+            indices: std::collections::BTreeSet::from([1, 3, 5]),
+        };
+        // select() is replace-all: exactly {index} afterwards, every time.
+        let cases: &[(usize, &[usize])] = &[
+            (4, &[4]),
+            (4, &[4]),
+            (0, &[0]),
+            (usize::MAX, &[usize::MAX]),
+        ];
+        for &(index, expected) in cases {
+            set.select(index);
+            assert_eq!(set.selected_sorted(), expected.to_vec(), "select {index}");
+            assert_eq!(set.len(), 1, "len after select {index}");
+            assert!(!set.is_empty());
+            assert!(set.contains(index));
+        }
+        // The last select left only usize::MAX: earlier members are gone.
+        for absent in [0, 1, 3, 4, 5] {
+            assert!(!set.contains(absent), "{absent} should be replaced away");
+        }
+
+        set.clear();
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.selected_sorted(), Vec::<usize>::new());
+        // Clearing an empty set is a no-op, and select works again after.
+        set.clear();
+        assert!(set.is_empty());
+        set.select(2);
+        assert_eq!(set.selected_sorted(), vec![2]);
+    }
+
+    #[test]
+    fn selection_set_selected_sorted_is_ascending_regardless_of_insertion() {
+        let mut set = SelectionSet::new();
+        // Duplicates through the pub set field are deduplicated; order is sorted.
+        for index in [5, 1, 3, 1, 5, 0] {
+            set.indices.insert(index);
+        }
+        assert_eq!(set.selected_sorted(), vec![0, 1, 3, 5]);
+        assert_eq!(
+            set.indices.iter().copied().collect::<Vec<_>>(),
+            vec![0, 1, 3, 5]
+        );
+    }
+
+    #[test]
+    fn selection_set_extend_range_unions_selection_range_indices_table() {
+        // (initial selection, anchor, target, expected afterwards):
+        // extend_range UNIONS the range onto the initial set (it does
+        // not replace, unlike select), de-duplicates overlaps, is
+        // order-independent, and consults no slice (no clamping).
+        let cases: &[(&[usize], usize, usize, &[usize])] = &[
+            (&[], 1, 3, &[1, 2, 3]),
+            (&[], 2, 2, &[2]),
+            (&[], 0, 0, &[0]),
+            (&[2], 0, 1, &[0, 1, 2]),
+            (&[2], 2, 4, &[2, 3, 4]),
+            (&[5], 1, 3, &[1, 2, 3, 5]),
+            (&[1, 2, 3], 3, 5, &[1, 2, 3, 4, 5]),
+            (&[1, 3], 3, 1, &[1, 2, 3]),
+            (&[0], 4, 2, &[0, 2, 3, 4]),
+            (&[0], 8, 10, &[0, 8, 9, 10]),
+        ];
+        for &(initial, anchor, target, expected) in cases {
+            let mut set = SelectionSet {
+                indices: initial.iter().copied().collect(),
+            };
+            set.extend_range(anchor, target);
+            assert_eq!(
+                set.selected_sorted(),
+                expected.to_vec(),
+                "initial {initial:?} extend {anchor}..={target}"
+            );
+            assert_eq!(set.len(), expected.len());
+            // Order-independent: the reversed range lands identically.
+            let mut reversed = SelectionSet {
+                indices: initial.iter().copied().collect(),
+            };
+            reversed.extend_range(target, anchor);
+            assert_eq!(
+                reversed.selected_sorted(),
+                expected.to_vec(),
+                "initial {initial:?} extend reversed {target}..={anchor}"
+            );
+        }
+        // On an empty set the union is exactly selection_range_indices.
+        for (anchor, target) in [(0, 0), (2, 5), (5, 2), (10, 12)] {
+            let mut set = SelectionSet::new();
+            set.extend_range(anchor, target);
+            assert_eq!(
+                set.selected_sorted(),
+                selection_range_indices(anchor, target),
+                "empty extend {anchor}..={target}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_set_retain_within_prunes_at_and_past_len_table() {
+        // (initial selection, len, expected afterwards, removed count):
+        // indices >= len are pruned, indices < len kept verbatim.
+        let cases: &[(&[usize], usize, &[usize], usize)] = &[
+            (&[], 0, &[], 0),
+            (&[], 5, &[], 0),
+            (&[0, 1, 2], 3, &[0, 1, 2], 0),
+            (&[0, 1, 2, 3], 3, &[0, 1, 2], 1),
+            (&[2], 2, &[], 1),
+            (&[0, 2, 5, 9], 4, &[0, 2], 2),
+            (&[5, 6], 3, &[], 2),
+            (&[0, 1], 0, &[], 2),
+            (&[0, 1, 2], usize::MAX, &[0, 1, 2], 0),
+            (&[0, usize::MAX], usize::MAX, &[0], 1),
+        ];
+        for &(initial, len, expected, removed) in cases {
+            let mut set = SelectionSet {
+                indices: initial.iter().copied().collect(),
+            };
+            assert_eq!(
+                set.retain_within(len),
+                removed,
+                "initial {initial:?} retain_within {len}"
+            );
+            assert_eq!(
+                set.selected_sorted(),
+                expected.to_vec(),
+                "initial {initial:?} after retain_within {len}"
+            );
+            assert_eq!(set.len(), expected.len());
+            assert_eq!(set.is_empty(), expected.is_empty());
+            // Pruning again at the same bound removes nothing further.
+            assert_eq!(set.retain_within(len), 0, "second retain_within {len}");
+            assert_eq!(set.selected_sorted(), expected.to_vec());
+        }
+        // Range-extend then prune (the clips-slice-shrank workflow):
+        // extending 0..=9 and retaining within 5 keeps 0..=4, removing 5.
+        let mut set = SelectionSet::new();
+        set.extend_range(0, 9);
+        assert_eq!(set.selected_sorted(), (0..=9).collect::<Vec<_>>());
+        assert_eq!(set.retain_within(5), 5);
+        assert_eq!(set.selected_sorted(), vec![0, 1, 2, 3, 4]);
     }
 
     // -- speed badge (T603 display label) ------------------------------------

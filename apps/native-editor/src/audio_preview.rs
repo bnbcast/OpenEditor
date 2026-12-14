@@ -11,15 +11,18 @@
 //! - **Reverse shuttle is silent.** The ring is a forward stream; a
 //!   negative rate latches the gate off and [`AudioPreviewHandle::status_text`]
 //!   reports `Audio: reverse shuttle silent` instead of playing garbage.
-//! - **Default output device only (stream routing).** Enumeration and
-//!   name-resolution helpers ([`enumerate_output_devices`] /
-//!   [`resolve_output_device_name`]) exist (MIGRATION 3.9.5, T1711), as
-//!   do the device-object lookups [`find_output_device_by_name`] /
-//!   [`default_output_device_or_err`] (T1861), but the stream builder
-//!   still probes the default device on each build and on the next
-//!   play after a device loss; opening a stream on a selected device
-//!   (in the preview backend) and persisting that selection are
-//!   follow-ups.
+//! - **Stream routing (T2009).** Enumeration and name-resolution
+//!   helpers ([`enumerate_output_devices`] /
+//!   [`resolve_output_device_name`]) exist (MIGRATION 3.9.5, T1711),
+//!   as do the device-object lookups [`find_output_device_by_name`] /
+//!   [`default_output_device_or_err`] (T1861). The `*_with_device`
+//!   loads thread an optional device name through the engine command
+//!   channel; the stream builder resolves it via
+//!   [`resolve_preview_device`] and builds on that device, while
+//!   `None`/blank keeps the default-device probe unchanged. An
+//!   unknown named device surfaces as a `StreamError` event (the
+//!   source stays loaded). Persisting the selection remains the
+//!   caller's job.
 //! - **Audio failure never affects video.** Every failure is a typed
 //!   [`AudioPreviewError`] return or a [`PreviewAudioEvent`]; the worst
 //!   case is labelled silence (the pre-existing behaviour).
@@ -1146,9 +1149,10 @@ pub fn preview_backend_label_for(backend_present: bool, device_name: Option<&str
 // ---------------------------------------------------------------------------
 // Audio output device enumeration + selection (MIGRATION 3.9.5 PARTIAL,
 // T1711): lib-side enumeration/resolution only. Routing the preview
-// stream to a selected device and persisting the selection (a settings
-// field holding `Option<String>`; `None`/blank = system default) are
-// follow-ups owned by the caller.
+// stream to a selected device is T2009 (`resolve_preview_device` +
+// the `*_with_device` loads); persisting the selection (a settings
+// field holding `Option<String>`; `None`/blank = system default)
+// remains a follow-up owned by the caller.
 // ---------------------------------------------------------------------------
 
 /// Trimmed, non-empty device name from a cpal enumeration; `None` for
@@ -1276,9 +1280,10 @@ pub fn output_device_summary(devices: &[AudioDeviceInfo]) -> String {
 // ---------------------------------------------------------------------------
 // Audio output device object lookup by name (T1861, follow-up to the
 // T1711 enumeration above): resolves a live `cpal::Device` object only.
-// Opening a stream on a named device in the preview backend (and
-// persisting the selection, the T1755 settings field) is the caller's
-// follow-up -- these helpers never open a stream.
+// Opening a stream on a named device in the preview backend is T2009
+// (`resolve_preview_device` below); persisting the selection (the
+// T1755 settings field) remains the caller's follow-up -- these
+// helpers never open a stream.
 // ---------------------------------------------------------------------------
 
 /// Find a live output device object by name via the default cpal host,
@@ -1334,6 +1339,26 @@ pub fn default_output_device_or_err() -> Result<cpal::Device, String> {
     let host = cpal::default_host();
     host.default_output_device()
         .ok_or_else(|| "no output device".to_string())
+}
+
+/// Resolve the preview stream's output device for a requested name
+/// (T2009 named-device routing).
+///
+/// - `None`, or `Some` blank/whitespace-only: `Ok(None)` -- the
+///   caller keeps the existing default-device probe in
+///   `build_preview_output_stream` unchanged (no host is touched
+///   here for these inputs).
+/// - `Some(name)` non-blank: the request is trimmed and resolved via
+///   [`find_output_device_by_name`] to `Ok(Some(device))`, or that
+///   helper's `Err` (`"output device not found: {name}"`) when no
+///   such device exists.
+///
+/// Never panics and never opens a stream.
+pub(crate) fn resolve_preview_device(name: Option<&str>) -> Result<Option<cpal::Device>, String> {
+    match name.and_then(trimmed_nonempty) {
+        None => Ok(None),
+        Some(wanted) => find_output_device_by_name(&wanted).map(Some),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1850,10 +1875,24 @@ fn run_reader_thread(
 /// the `!Send` cpal stream). `play`/`seek`/`stop`/`shutdown` carry
 /// one-shot replies (voiceover pattern); rate/volume travel as
 /// atomic stores and `SetRate` only re-asserts the pause gate.
+/// The load variants carry the requested output device name
+/// (T2009; `None`/blank = system default, see
+/// [`resolve_preview_device`]).
 enum Cmd {
-    Load { wav_path: PathBuf, owned_temp: bool },
-    LoadDecoded { source: PreviewAudioSource },
-    DecodeAndLoad { ffmpeg: PathBuf, source: PathBuf },
+    Load {
+        wav_path: PathBuf,
+        owned_temp: bool,
+        device_name: Option<String>,
+    },
+    LoadDecoded {
+        source: PreviewAudioSource,
+        device_name: Option<String>,
+    },
+    DecodeAndLoad {
+        ffmpeg: PathBuf,
+        source: PathBuf,
+        device_name: Option<String>,
+    },
     DecodeFailed { message: String },
     Play { reply: mpsc::Sender<Result<(), AudioPreviewError>> },
     Pause,
@@ -2145,24 +2184,36 @@ fn build_stream_for_format(
     }
 }
 
-/// Probe the default output device and build (but do not play) an
+/// Probe the requested output device and build (but do not play) an
 /// output stream at its default config -- the voiceover
 /// `build_and_play_input_stream` shape, minus the play (the software
 /// gate owns pause; the stream is played once the session plays).
-/// Runs on the engine thread.
+/// `device_name` `None`/blank keeps the pre-existing default-device
+/// probe below byte-for-byte; a non-blank name resolves via
+/// [`resolve_preview_device`] and builds on that device instead
+/// (T2009), so an unknown named device fails here as
+/// `NoDevice(..)` and surfaces through `ensure_stream`'s existing
+/// `StreamError` reporting. Runs on the engine thread.
 fn build_preview_output_stream(
     ring: Arc<RingShared>,
     shared: Arc<SharedState>,
+    device_name: Option<&str>,
 ) -> Result<cpal::Stream, AudioPreviewError> {
-    if cpal::available_hosts().is_empty() {
-        return Err(AudioPreviewError::NoDevice(
-            "no audio host is available on this platform".to_string(),
-        ));
-    }
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| AudioPreviewError::NoDevice("no output device".to_string()))?;
+    let device = match resolve_preview_device(device_name) {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            if cpal::available_hosts().is_empty() {
+                return Err(AudioPreviewError::NoDevice(
+                    "no audio host is available on this platform".to_string(),
+                ));
+            }
+            let host = cpal::default_host();
+            host.default_output_device().ok_or_else(|| {
+                AudioPreviewError::NoDevice("no output device".to_string())
+            })?
+        }
+        Err(message) => return Err(AudioPreviewError::NoDevice(message)),
+    };
     let supported = device
         .default_output_config()
         .map_err(|error| AudioPreviewError::UnsupportedConfig(error.to_string()))?;
@@ -2186,14 +2237,22 @@ fn build_preview_output_stream(
 // Decode worker (blocking ffmpeg decode off every other thread)
 // ---------------------------------------------------------------------------
 
-fn run_decode_worker(ffmpeg: PathBuf, source: PathBuf, cmd_tx: mpsc::Sender<Cmd>) {
+fn run_decode_worker(
+    ffmpeg: PathBuf,
+    source: PathBuf,
+    cmd_tx: mpsc::Sender<Cmd>,
+    device_name: Option<String>,
+) {
     let temp = preview_temp_wav_path();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_preview_wav(&ffmpeg, &source, &temp)
     }));
     match result {
         Ok(Ok(decoded)) => {
-            let _ = cmd_tx.send(Cmd::LoadDecoded { source: decoded });
+            let _ = cmd_tx.send(Cmd::LoadDecoded {
+                source: decoded,
+                device_name,
+            });
         }
         Ok(Err(message)) => {
             let _ = std::fs::remove_file(&temp);
@@ -2225,6 +2284,11 @@ struct EngineState {
     reader_handle: Option<std::thread::JoinHandle<()>>,
     current: Option<CurrentSource>,
     generation: u64,
+    // T2009: normalized requested output device name from the last
+    // successful load (`None` = system default); sticky across
+    // stream-loss rebuilds in `ensure_stream` until the next load
+    // replaces it.
+    device_name: Option<String>,
     finished_emitted: bool,
     ring: Arc<RingShared>,
     shared: Arc<SharedState>,
@@ -2247,6 +2311,7 @@ impl EngineState {
             reader_handle: None,
             current: None,
             generation: 0,
+            device_name: None,
             finished_emitted: false,
             ring,
             shared,
@@ -2345,7 +2410,9 @@ impl EngineState {
     /// swap it in, spawn its reader, emit `Loaded`, then build the
     /// output stream if needed (a device failure latches a
     /// `StreamError` + status but keeps the source loaded).
-    fn load_from_path(&mut self, path: PathBuf, owned_temp: bool) {
+    /// `device_name` is the requested output device (T2009;
+    /// `None`/blank = system default) applied to that build.
+    fn load_from_path(&mut self, path: PathBuf, owned_temp: bool, device_name: Option<String>) {
         self.shared.playing.store(false, Ordering::SeqCst);
         self.clear_source_state(false);
         self.bump_generation();
@@ -2410,6 +2477,16 @@ impl EngineState {
             frames: source.total_frames,
             duration_sec: source.duration_sec,
         });
+        // T2009: apply this load's requested device (normalized;
+        // `None`/blank = system default). A change drops the stream
+        // built on the previous device so `ensure_stream` rebuilds
+        // on the new one; the same name keeps the live stream.
+        let device_name = device_name.and_then(|name| trimmed_nonempty(&name));
+        if self.device_name != device_name {
+            self.device_name = device_name;
+            self.stream.take();
+            self.stream_started = false;
+        }
         if self.stream.is_none() {
             let _ = self.ensure_stream();
         }
@@ -2422,7 +2499,12 @@ impl EngineState {
         if self.stream.is_some() {
             return Ok(());
         }
-        match build_preview_output_stream(self.ring.clone(), self.shared.clone()) {
+        let device_name = self.device_name.clone();
+        match build_preview_output_stream(
+            self.ring.clone(),
+            self.shared.clone(),
+            device_name.as_deref(),
+        ) {
             Ok(stream) => {
                 self.stream = Some(stream);
                 self.stream_started = false;

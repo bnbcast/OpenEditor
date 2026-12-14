@@ -771,6 +771,39 @@ pub fn peaks_sample_count(duration_sec: f64, sample_rate: u32) -> u64 {
     }
 }
 
+// --- Loudnorm first-pass measure builder (T2010) -----------------------
+// Pure delegation wrapper for the first pass of the two-pass loudnorm
+// flow: the argv is built solely by
+// `crate::audio_probe::build_loudnorm_measure_args` (the single source
+// for the measure shape, alongside that module's measure/apply
+// runners), so this spelling cannot drift from it. No spawn here.
+
+/// ffmpeg argv for the first pass of the two-pass loudnorm flow:
+/// measure `input` and print the JSON loudnorm summary (parsed by
+/// `crate::audio_probe::parse_loudnorm_json` from captured stderr)
+/// without writing any real output:
+///
+/// `-hide_banner -protocol_whitelist file -i <input>
+/// -af loudnorm=print_format=json -f null -`
+///
+/// Exact order mirrors
+/// `crate::audio_probe::build_loudnorm_measure_args` verbatim: only
+/// `-hide_banner` heads the argv, and `-protocol_whitelist file`
+/// immediately precedes `-i`, narrowed to local files. `-af
+/// loudnorm=print_format=json` runs the measurement filter, and
+/// `-f null -` sends the decoded output to the null muxer at stdout
+/// purely so ffmpeg runs the filter to completion. Pure argv
+/// construction: no spawn and no output file.
+///
+/// This is a pure delegation wrapper: it calls
+/// `crate::audio_probe::build_loudnorm_measure_args(input)` and
+/// returns that argv unchanged, so the single source for the measure
+/// argv stays `audio_probe` and any change there is reflected here
+/// automatically.
+pub fn build_loudnorm_measure_args(input: &str) -> Vec<String> {
+    crate::audio_probe::build_loudnorm_measure_args(input)
+}
+
 // --- Loudnorm second-pass builder (T1940) ------------------------------
 // Pure argv construction for the second pass of the two-pass loudnorm
 // flow, mirroring the apply pass in `crate::audio_probe` (whose measure
@@ -2117,6 +2150,35 @@ mod tests {
         assert_eq!(peaks_sample_count(1.0e18, 192000), 0);
         // A finite duration whose product overflows f64 itself.
         assert_eq!(peaks_sample_count(f64::MAX, 8000), 0);
+    }
+
+    #[test]
+    fn loudnorm_measure_args_delegates_to_audio_probe() {
+        // T2010: pure delegation -- on a sample input the result is
+        // exactly `crate::audio_probe::build_loudnorm_measure_args`'s
+        // argv (the single source), which is the golden first-pass
+        // shape pinned by `audio_probe`'s own test.
+        let args = build_loudnorm_measure_args("input.wav");
+        assert_eq!(
+            args,
+            crate::audio_probe::build_loudnorm_measure_args("input.wav")
+        );
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "input.wav",
+            "-af",
+            "loudnorm=print_format=json",
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(args, expected);
     }
 
     #[test]

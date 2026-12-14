@@ -80,6 +80,17 @@
 //! start, or blank text) are dropped, mirroring `exportable_cues`, and
 //! file order is preserved (no sorting).
 //!
+//! File IO wrappers ([`cues_from_srt_file`] / [`cues_from_vtt_file`] /
+//! [`write_srt_file`] / [`write_vtt_file`]) are the thin path-based
+//! counterparts of those builders/parsers: reads delegate to
+//! [`parse_srt`] / [`parse_vtt`], writes create missing parent
+//! directories and write [`to_srt`] / [`to_vtt`] output, and every IO or
+//! parse failure names the path. They take a path directly — picking one
+//! via a native file dialog is the app/integrator follow-up — and, like
+//! the parsers, touch no panel state. Speaker handling is inherited
+//! from the parsers/builders: SRT stays lossy (see above), WebVTT
+//! voice tags round-trip.
+//!
 //! Pure cue-timing ops ([`shift_cues`] / [`trim_cues_to_range`] /
 //! [`nudge_cue_times`]) retime cues in place without touching text or
 //! speaker: shift preserves each cue's duration (clamping the applied
@@ -160,6 +171,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use egui::Ui;
 use serde::{Deserialize, Serialize};
@@ -2387,6 +2399,92 @@ pub fn parse_vtt(text: &str) -> Result<Vec<CaptionCueView>, String> {
         }
     }
     Ok(cues)
+}
+
+// ---------------------------------------------------------------------------
+// File IO wrappers: SRT / WebVTT files (path-in, path-out)
+// ---------------------------------------------------------------------------
+
+/// Create `path`'s parent directory (and any missing ancestors), when it
+/// has a non-empty one. A bare relative file name (empty parent) needs
+/// no creation. Failures name both the parent directory and `path`.
+fn create_parent_dirs(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create parent directory {} for {}: {err}",
+                    parent.display(),
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Load cues from the SRT file at `path`: read it as UTF-8 text and
+/// delegate to [`parse_srt`]. Both read and parse failures name `path`
+/// (parse failures keep the parser's block-naming message).
+///
+/// Speaker caveat (inherited from [`parse_srt`]): the returned cues
+/// always carry `speaker: None`; a `Speaker: ` prefix written by
+/// [`to_srt`] comes back as ordinary text. Touches no panel state —
+/// loading the cues into a [`CaptionsPanelState`] (and its `changed`
+/// flag) is the caller's job, as is choosing `path` (file dialogs are
+/// an app follow-up).
+pub fn cues_from_srt_file(path: &Path) -> Result<Vec<CaptionCueView>, String> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        format!("failed to read SRT file {}: {err}", path.display())
+    })?;
+    parse_srt(&text)
+        .map_err(|err| format!("failed to parse SRT file {}: {err}", path.display()))
+}
+
+/// Load cues from the WebVTT file at `path`: read it as UTF-8 text and
+/// delegate to [`parse_vtt`]. Both read and parse failures name `path`
+/// (parse failures keep the parser's block-naming message).
+///
+/// Speaker caveat (inherited from [`parse_vtt`]): `<v Name>…</v>`
+/// voice tags written by [`to_vtt`] come back as `speaker`, so WebVTT
+/// speaker round-trips (unlike SRT). Touches no panel state — loading
+/// the cues into a [`CaptionsPanelState`] (and its `changed` flag) is
+/// the caller's job, as is choosing `path` (file dialogs are an app
+/// follow-up).
+pub fn cues_from_vtt_file(path: &Path) -> Result<Vec<CaptionCueView>, String> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        format!("failed to read WebVTT file {}: {err}", path.display())
+    })?;
+    parse_vtt(&text)
+        .map_err(|err| format!("failed to parse WebVTT file {}: {err}", path.display()))
+}
+
+/// Write `cues` to the SRT file at `path` as [`to_srt`] output: missing
+/// parent directories are created first, then the file is written
+/// (truncating any existing file). Cue selection/sorting and the
+/// `Speaker: ` text prefixes are exactly [`to_srt`]'s (blank/degenerate
+/// cues dropped, sorted by start then end). Every failure names `path`.
+/// Choosing `path` (file dialogs) is an app follow-up; no panel state
+/// is touched.
+pub fn write_srt_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
+    create_parent_dirs(path)?;
+    std::fs::write(path, to_srt(cues)).map_err(|err| {
+        format!("failed to write SRT file {}: {err}", path.display())
+    })
+}
+
+/// Write `cues` to the WebVTT file at `path` as [`to_vtt`] output:
+/// missing parent directories are created first, then the file is
+/// written (truncating any existing file). Cue selection/sorting and
+/// `<v Speaker>` voice-tag wrapping are exactly [`to_vtt`]'s
+/// (blank/degenerate cues dropped, sorted by start then end). Every
+/// failure names `path`. Choosing `path` (file dialogs) is an app
+/// follow-up; no panel state is touched.
+pub fn write_vtt_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), String> {
+    create_parent_dirs(path)?;
+    std::fs::write(path, to_vtt(cues)).map_err(|err| {
+        format!("failed to write WebVTT file {}: {err}", path.display())
+    })
 }
 
 /// ASS `PlayResX`: the horizontal resolution all style coordinates

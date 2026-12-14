@@ -661,6 +661,41 @@ pub fn rack_is_bypassed(rack: &AudioRackView) -> bool {
     rack_enabled_effect_count(rack) == 0
 }
 
+/// Drop every param entry whose value is not a finite number, in
+/// place: for each effect in `rack`, retain only the `params`
+/// entries with finite numeric values (integers/floats kept exactly
+/// as stored; strings — numeric-looking ones included — bools,
+/// nulls, arrays and objects, and any non-finite number, are
+/// dropped). Nothing else changes: effect order, ids, kinds,
+/// `enabled` toggles, and the rack `volume`/`pan` are untouched.
+///
+/// Dropped entries are not replaced with defaults — they are simply
+/// removed. That is safe for downstream consumers because the
+/// filter-chain builders sanitize on the fly and default missing
+/// params (`rack_param_f64`: a missing, non-numeric or non-finite
+/// value falls back to the core spec default), so a removed entry
+/// behaves exactly like an absent one there. Pure state cleanup —
+/// no DSP, and no clamping into per-param ranges (that remains the
+/// builders' job).
+pub fn sanitize_rack_params(rack: &mut AudioRackView) {
+    for effect in &mut rack.effects {
+        effect
+            .params
+            .retain(|_, value| value.as_f64().is_some_and(f64::is_finite));
+    }
+}
+
+/// Clone `rack`, then [`sanitize_rack_params`] the clone: the result
+/// carries only finite numeric param entries (see that function for
+/// exactly what is dropped and why removal needs no default). The
+/// input rack is not modified; `enabled` toggles and all other
+/// fields carry over unchanged.
+pub fn sanitized_rack(rack: &AudioRackView) -> AudioRackView {
+    let mut sanitized = rack.clone();
+    sanitize_rack_params(&mut sanitized);
+    sanitized
+}
+
 // ---------------------------------------------------------------------------
 // Panel state (rack + add-effect menu)
 // ---------------------------------------------------------------------------
@@ -1650,6 +1685,102 @@ mod tests {
         assert_eq!(rack_effect_count(&all_enabled), 2);
         assert_eq!(rack_enabled_effect_count(&all_enabled), 2);
         assert!(!rack_is_bypassed(&all_enabled));
+    }
+
+    // --- rack param sanitization -------------------------------------------
+
+    fn rack_with_dirty_params() -> AudioRackView {
+        AudioRackView {
+            effects: vec![
+                AudioRackEffectView::new(
+                    "fx-comp",
+                    "compressor",
+                    false,
+                    BTreeMap::from([
+                        // Finite numbers: kept exactly as stored.
+                        ("threshold".to_string(), serde_json::json!(-24.5)),
+                        ("ratio".to_string(), serde_json::json!(4)),
+                        ("knee".to_string(), serde_json::json!(0)),
+                        // Non-numbers (numeric-looking string included)
+                        // and null: dropped.
+                        ("label".to_string(), serde_json::json!("loud")),
+                        ("ratioText".to_string(), serde_json::json!("4")),
+                        ("makeupGain".to_string(), Value::Null),
+                        ("flag".to_string(), serde_json::json!(true)),
+                        // serde_json cannot store non-finite f64s
+                        // (`json!(NaN)`/`json!(inf)` become `Null`), so
+                        // these arrive as nulls and are dropped too;
+                        // the retain predicate's finiteness check is
+                        // the guard for any non-finite representation.
+                        ("nanGain".to_string(), serde_json::json!(f64::NAN)),
+                        ("infGain".to_string(), serde_json::json!(f64::INFINITY)),
+                    ]),
+                ),
+                AudioRackEffectView::new(
+                    "fx-gain",
+                    "gain",
+                    true,
+                    BTreeMap::from([
+                        ("gainDb".to_string(), serde_json::json!("6")),
+                        ("other".to_string(), Value::Null),
+                    ]),
+                ),
+            ],
+            volume: Some(1.25),
+            pan: Some(-0.5),
+        }
+    }
+
+    fn kept_compressor_params() -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("knee".to_string(), serde_json::json!(0)),
+            ("ratio".to_string(), serde_json::json!(4)),
+            ("threshold".to_string(), serde_json::json!(-24.5)),
+        ])
+    }
+
+    #[test]
+    fn sanitize_rack_params_drops_string_null_and_non_finite_keeps_numbers() {
+        let mut rack = rack_with_dirty_params();
+        sanitize_rack_params(&mut rack);
+
+        assert_eq!(rack.effects.len(), 2);
+        // Numbers kept verbatim (int stays int); string/null/bool and
+        // NaN/infinity entries dropped.
+        assert_eq!(rack.effects[0].params, kept_compressor_params());
+        // A slot whose params were all non-numeric ends up empty.
+        assert!(rack.effects[1].params.is_empty());
+        // Everything but params is untouched, enabled included.
+        assert_eq!(rack.effects[0].id, "fx-comp");
+        assert_eq!(rack.effects[0].kind, "compressor");
+        assert!(!rack.effects[0].enabled, "enabled untouched");
+        assert_eq!(rack.effects[1].id, "fx-gain");
+        assert!(rack.effects[1].enabled, "enabled untouched");
+        assert_eq!(rack.volume, Some(1.25));
+        assert_eq!(rack.pan, Some(-0.5));
+    }
+
+    #[test]
+    fn sanitized_rack_clones_and_leaves_input_untouched() {
+        let rack = rack_with_dirty_params();
+        let before = rack.clone();
+
+        let cleaned = sanitized_rack(&rack);
+
+        assert_eq!(rack, before, "clone form must not mutate its input");
+        assert_ne!(cleaned, rack, "dirty entries were dropped in the copy");
+        assert_eq!(cleaned.effects[0].params, kept_compressor_params());
+        assert!(cleaned.effects[1].params.is_empty());
+        assert!(!cleaned.effects[0].enabled);
+        assert!(cleaned.effects[1].enabled);
+        assert_eq!(cleaned.volume, Some(1.25));
+        assert_eq!(cleaned.pan, Some(-0.5));
+
+        // Empty rack sanitizes to itself.
+        assert_eq!(
+            sanitized_rack(&AudioRackView::default()),
+            AudioRackView::default()
+        );
     }
 
     // --- panel state: add-effect menu --------------------------------------

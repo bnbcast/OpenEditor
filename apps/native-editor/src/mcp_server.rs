@@ -168,9 +168,13 @@
 //!   `2025-11-25`, exactly like desktop-tauri (Electron negotiates down).
 //! - `instructions` is a short string, not the full Electron
 //!   `MCP_INSTRUCTIONS` text (desktop-tauri does the same).
-//! - No client tracking, confirmation policy, or watch-folder origin
-//!   bypass; chunked `Transfer-Encoding` requests are rejected
-//!   (400), clients must send `Content-Length` — all as in desktop-tauri.
+//! - No client tracking or watch-folder origin bypass; chunked
+//!   `Transfer-Encoding` requests are rejected (400), clients must
+//!   send `Content-Length` — all as in desktop-tauri. The
+//!   confirmation policy is lib-level state only for now
+//!   ([`McpConfirmationPolicy`] / [`MUTATING_MCP_TOOLS`]): app
+//!   enforcement and settings persistence are follow-ups (see
+//!   [`NativeMcpState::confirmation_policy`]).
 //! - Body cap mirrors Electron/desktop-tauri: 4 MiB.
 //! - Path-guard policy is partial (MIGRATION 3.13.1): [`McpPathGuard`]
 //!   plus [`resolve_guarded_path`] are a pure lexical policy layer, and
@@ -541,6 +545,63 @@ pub enum PendingAction {
 /// the most recent requests survive a stalled or absent app drain.
 pub const MAX_PENDING_ACTIONS: usize = 64;
 
+/// Whether mutating MCP tools may run without a confirmation gate.
+///
+/// This is a lib-level policy type only at this stage: the app-side
+/// enforcement (consulting [`mcp_tool_requires_confirmation`] before
+/// dispatching a mutating tool) is a follow-up, and persisting the
+/// policy through settings is a separate follow-up wave (the settings
+/// MCP roots exist; a policy field there is not part of this wave).
+/// Nothing in `call_tool` enforces this yet, so assigning
+/// [`Self::ConfirmMutations`] to [`NativeMcpState::confirmation_policy`]
+/// does not change dispatch behavior until that follow-up lands.
+///
+/// [`Self::AllowAll`] is the `Default` and preserves current
+/// behavior exactly: the mutating tools (see [`MUTATING_MCP_TOOLS`])
+/// queue a [`PendingAction`] immediately, with no confirmation gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpConfirmationPolicy {
+    /// Mutating tools run/queue immediately; nothing requires
+    /// confirmation (current behavior, and the default).
+    #[default]
+    AllowAll,
+    /// Mutating tools should require confirmation before dispatch
+    /// (enforced app-side in a follow-up; read-only tools never
+    /// require confirmation under either policy).
+    ConfirmMutations,
+}
+
+/// Names of the default tools whose `call_tool` branch enqueues a
+/// [`PendingAction`] into the live state via the `pending_sink`:
+/// `seek` (via [`NativeMcpState::queue_seek`]) and `select_clip`
+/// (via [`NativeMcpState::queue_select_clip`]). Exactly those two —
+/// every other default tool (`get_app_state`, `get_timeline_state`,
+/// `get_timeline_summary`, `get_selected_clip`, `get_project_info`,
+/// `get_playback_state`, `list_pending_actions`, `list_clips`,
+/// `get_clip`) is a read-only snapshot report whose branch enqueues
+/// nothing (`list_pending_actions` only peeks at the queue).
+pub const MUTATING_MCP_TOOLS: &[&str] = &["seek", "select_clip"];
+
+/// Whether `name` (trimmed) is one of the mutating MCP tools in
+/// [`MUTATING_MCP_TOOLS`].
+pub fn is_mutating_mcp_tool(name: &str) -> bool {
+    MUTATING_MCP_TOOLS.contains(&name.trim())
+}
+
+/// Whether calling the tool `tool_name` requires confirmation under
+/// `policy`: never under [`McpConfirmationPolicy::AllowAll`], and
+/// under [`McpConfirmationPolicy::ConfirmMutations`] exactly when
+/// `tool_name` (trimmed) is in [`MUTATING_MCP_TOOLS`].
+pub fn mcp_tool_requires_confirmation(
+    policy: McpConfirmationPolicy,
+    tool_name: &str,
+) -> bool {
+    match policy {
+        McpConfirmationPolicy::AllowAll => false,
+        McpConfirmationPolicy::ConfirmMutations => is_mutating_mcp_tool(tool_name),
+    }
+}
+
 /// One clip in the [`NativeMcpState::clips`] mirror served by
 /// `list_clips` / `get_clip`: the clip's label and its timeline
 /// position/duration in seconds, addressed by zero-based `index`
@@ -759,6 +820,14 @@ pub struct NativeMcpState {
     /// [`Self::guard_path`] / [`Self::with_allowed_roots`], for the
     /// first path-taking tool to enforce.
     pub path_guard: McpPathGuard,
+    /// Confirmation policy for mutating MCP tools (see
+    /// [`McpConfirmationPolicy`]); [`McpConfirmationPolicy::AllowAll`]
+    /// (the default in both [`Self::new`] and `Default`) preserves
+    /// current behavior — no confirmation gate. Lib-level state only
+    /// for now: `call_tool` does not enforce it yet (app enforcement
+    /// is a follow-up), and settings persistence is a separate
+    /// follow-up wave.
+    pub confirmation_policy: McpConfirmationPolicy,
     /// Current bearer token (`""` until [`start_native_mcp`] sets one;
     /// an empty expected token fails closed in `token_matches`).
     /// `handle_connection` reads it from the live state on every
@@ -810,6 +879,7 @@ impl PartialEq for NativeMcpState {
             && self.pending == other.pending
             && self.tools == other.tools
             && self.path_guard == other.path_guard
+            && self.confirmation_policy == other.confirmation_policy
     }
 }
 
@@ -827,6 +897,7 @@ impl NativeMcpState {
             pending: VecDeque::new(),
             tools: default_tools(),
             path_guard: McpPathGuard::default(),
+            confirmation_policy: McpConfirmationPolicy::default(),
             token: String::new(),
             port: None,
             running: false,
@@ -957,6 +1028,7 @@ impl Default for NativeMcpState {
             pending: VecDeque::new(),
             tools: default_tools(),
             path_guard: McpPathGuard::default(),
+            confirmation_policy: McpConfirmationPolicy::default(),
             token: String::new(),
             port: None,
             running: false,
@@ -2509,6 +2581,7 @@ mod tests {
             ],
             pending: VecDeque::new(),
             path_guard: McpPathGuard::default(),
+            confirmation_policy: McpConfirmationPolicy::default(),
             token: String::new(),
             port: None,
             running: false,
@@ -4718,4 +4791,5 @@ mod tests {
         // Listener dropped with the loop: new connects are refused.
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
-}
+
+ 

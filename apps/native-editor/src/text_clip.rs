@@ -2269,6 +2269,120 @@ pub fn char_range_of_run(clip: &TextClip, run_index: usize) -> Option<(usize, us
 }
 
 // ---------------------------------------------------------------------------
+// Rich-text runs <-> model Value (pure, T2004)
+// ---------------------------------------------------------------------------
+//
+// Completes the T1670 follow-up noted above: conversion between the
+// native typed runs ([`TextRun`] / [`TextRunStyle`]) and the project
+// model's unported runs field (`model::TextClip::runs: Option<Value>`,
+// "TextRun[] rich-text runs; not yet ported" in `model.rs`). The shape
+// is the web one from `packages/core/src/text/types.ts`
+// (`TextClip.runs?: TextRun[]`, `TextRun { text, style }`): a JSON
+// array of `{"text": …, "style": {…}}` objects. These helpers are
+// pure conversions only; assigning the result to a model clip's
+// `runs` field (and reading it back) is the caller's job.
+
+/// Serialize native `runs` to the model `runs` value: a JSON array
+/// with one `{"text": …, "style": {…}}` object per run, in slice
+/// order (the web `TextRun` shape). Pure.
+///
+/// The style object comes from serializing [`TextRunStyle`] via serde
+/// ([`serde_json::to_value`]), so it uses the web camelCase keys and
+/// omits every `None` override (`skip_serializing_if` on each field):
+/// a default all-inherit style therefore serializes as `"style": {}`.
+/// `to_value` is infallible for this plain struct (every field is a
+/// `String`/`Value`/`f64`/`bool` option), but documented fallback on
+/// the (theoretical) error is `Value::Null` for that run's style —
+/// the run and its text are still emitted, never dropped or panicked
+/// on. An empty `runs` slice yields an empty array (`[]`); use
+/// [`model_runs_value_for_clip`] for the model-facing `Option` form,
+/// which maps the empty/implicit case to `None` instead.
+pub fn runs_to_model_value(runs: &[TextRun]) -> serde_json::Value {
+    serde_json::Value::Array(
+        runs.iter()
+            .map(|run| {
+                serde_json::json!({
+                    "text": run.text,
+                    "style": serde_json::to_value(&run.style)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Parse native runs from a model `runs` value (the shape
+/// [`runs_to_model_value`] builds / the web `TextRun[]` JSON).
+/// Tolerant and pure: it never panics and never fails wholesale.
+///
+/// Rules, per item of the top-level array:
+///
+/// - a non-array `value` (including `Null` and objects) yields an
+///   empty vec;
+/// - a non-object array item is skipped;
+/// - an item whose `text` is missing or not a string is skipped
+///   (documented: there is no text to keep; an empty string *is* a
+///   string, so such an item is kept verbatim);
+/// - an item whose `style` is missing or not an object (including
+///   `null`) keeps its text with [`TextRunStyle::default()`] (the
+///   all-inherit style);
+/// - an object `style` is deserialized whole via
+///   `serde_json::from_value(style.clone()).unwrap_or_default()` —
+///   a documented whole-style fallback: `from_value` fails the
+///   entire style if any one field has a bad type, so that run
+///   falls back to `TextRunStyle::default()` even if sibling fields
+///   in the same style object were valid (this is deliberately not
+///   per-field salvage). Unknown style keys are ignored by serde.
+///
+/// Surviving items are kept verbatim, in order: no normalization
+/// (empty-run dropping / adjacent merging) is applied here — that
+/// remains the T1670 run ops' job.
+pub fn runs_from_model_value(value: &serde_json::Value) -> Vec<TextRun> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(text) = object.get("text").and_then(|field| field.as_str()) else {
+            continue;
+        };
+        let style: TextRunStyle = match object.get("style") {
+            Some(style_value) if style_value.is_object() => {
+                serde_json::from_value(style_value.clone()).unwrap_or_default()
+            }
+            _ => TextRunStyle::default(),
+        };
+        runs.push(TextRun {
+            text: text.to_string(),
+            style,
+        });
+    }
+    runs
+}
+
+/// The model `runs` value for `clip` (`model::TextClip::runs:
+/// Option<Value>`), or `None` when `clip.runs` is empty. Pure.
+///
+/// Parity with the T1670 implicit-run convention (and web
+/// `runsForText` lazy migration): empty native runs mean the single
+/// implicit run over `style.text`, which the model represents by
+/// *absent* runs — so this returns `None` (the model field is
+/// `skip_serializing_if = "Option::is_none"`, hence absent rather
+/// than `[]` on write) and callers must not materialize an
+/// equivalent one-run array for such clips. Any non-empty `runs`
+/// yields `Some(runs_to_model_value(&clip.runs))`.
+pub fn model_runs_value_for_clip(clip: &TextClip) -> Option<serde_json::Value> {
+    if clip.runs.is_empty() {
+        None
+    } else {
+        Some(runs_to_model_value(&clip.runs))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Emphasis animation value (pure, T1786)
 // ---------------------------------------------------------------------------
 //
@@ -5034,6 +5148,171 @@ mod tests {
         assert_eq!(run_index_at_char(&c, 1), Some(1));
         assert_eq!(run_index_at_char(&c, 2), None, "len");
         assert_eq!(run_style_at_char(&c, 0), Some(red_run_style()));
+    }
+
+    // -- rich-text runs <-> model Value (T2004) ------------------------------
+
+    #[test]
+    fn runs_to_model_value_styled_runs_roundtrip() {
+        // Every TextRunStyle field exercised (camelCase web keys);
+        // the middle run is the default all-inherit style, which
+        // serializes as an empty style object.
+        let runs = vec![
+            styled_run(
+                "Hello",
+                TextRunStyle {
+                    font_family: Some("Lora".to_string()),
+                    font_weight: Some(serde_json::json!(700)),
+                    font_style: Some("italic".to_string()),
+                    font_size: Some(20.0),
+                    color: Some("#ff0000".to_string()),
+                    fill: Some(serde_json::json!({"type": "solid", "color": "#00ff00"})),
+                    letter_spacing: Some(1.5),
+                    baseline_shift: Some(-2.0),
+                    underline: Some(true),
+                    small_caps: Some(true),
+                    ligatures: Some(false),
+                    tabular_figures: Some(true),
+                    ..TextRunStyle::default()
+                },
+            ),
+            styled_run(" World", TextRunStyle::default()),
+            styled_run("!", red_run_style()),
+        ];
+        let value = runs_to_model_value(&runs);
+        assert_eq!(
+            value,
+            serde_json::json!([
+                {
+                    "text": "Hello",
+                    "style": {
+                        "fontFamily": "Lora",
+                        "fontWeight": 700,
+                        "fontStyle": "italic",
+                        "fontSize": 20.0,
+                        "color": "#ff0000",
+                        "fill": {"type": "solid", "color": "#00ff00"},
+                        "letterSpacing": 1.5,
+                        "baselineShift": -2.0,
+                        "underline": true,
+                        "smallCaps": true,
+                        "ligatures": false,
+                        "tabularFigures": true,
+                    },
+                },
+                {"text": " World", "style": {}},
+                {"text": "!", "style": {"color": "#ff0000"}},
+            ]),
+            "web TextRun[] shape: [{text, style}] with camelCase style keys"
+        );
+        // Round-trip: parsing the model value reproduces the runs.
+        assert_eq!(runs_from_model_value(&value), runs);
+        // Empty input is the empty array here (the Option/None form
+        // for implicit clips is model_runs_value_for_clip's job).
+        assert_eq!(runs_to_model_value(&[]), serde_json::json!([]));
+        assert!(runs_from_model_value(&serde_json::json!([])).is_empty());
+    }
+
+    #[test]
+    fn model_runs_value_for_clip_implicit_none_and_explicit_some() {
+        // Implicit single run (empty runs, T1670): None, so the model
+        // writes absent `runs` (its Option<Value> skips None).
+        let implicit = TextClip::new(
+            "imp",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Hello".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert!(implicit.runs.is_empty());
+        assert_eq!(model_runs_value_for_clip(&implicit), None);
+
+        // Explicit runs: Some(array), exactly runs_to_model_value.
+        let explicit = runs_clip(
+            "Hello World",
+            vec![
+                styled_run("Hello", red_run_style()),
+                styled_run(" World", TextRunStyle::default()),
+            ],
+        );
+        assert_eq!(
+            model_runs_value_for_clip(&explicit),
+            Some(serde_json::json!([
+                {"text": "Hello", "style": {"color": "#ff0000"}},
+                {"text": " World", "style": {}},
+            ]))
+        );
+        assert_eq!(
+            model_runs_value_for_clip(&explicit),
+            Some(runs_to_model_value(&explicit.runs))
+        );
+        // And the Some value parses back to the clip's runs.
+        let value = model_runs_value_for_clip(&explicit).expect("explicit runs are Some");
+        assert_eq!(runs_from_model_value(&value), explicit.runs);
+    }
+
+    #[test]
+    fn runs_from_model_value_tolerates_garbage() {
+        // Non-array top level (incl. null/object/scalars): empty.
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("runs"),
+            serde_json::json!(42),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!({"text": "not an array"}),
+        ] {
+            assert!(
+                runs_from_model_value(&value).is_empty(),
+                "non-array {value}"
+            );
+        }
+
+        let value = serde_json::json!([
+            "not-an-object",
+            42,
+            null,
+            ["nested", "array"],
+            {"style": {"color": "#ff0000"}},               // text missing: skipped
+            {"text": 42, "style": {"color": "#ff0000"}},   // text non-string: skipped
+            {"text": null},                                // text null: skipped
+            {"text": ""},                                  // empty string text: kept
+            {"text": "ok"},                                // style missing: default
+            {"text": "string-style", "style": "nope"},     // style non-object: default
+            {"text": "null-style", "style": null},         // style null: default
+            {"text": "list-style", "style": []},           // style non-object: default
+            // One bad field type (fontSize as string) fails the whole
+            // style via from_value -> documented whole-style fallback
+            // to default, losing the valid color sibling too.
+            {"text": "bad-field", "style": {"color": "#ff0000", "fontSize": "big"}},
+            // Partial style object: present fields land, absent stay
+            // None, unknown keys are ignored.
+            {"text": "good", "style": {"color": "#0000ff", "fontStyle": "italic", "mystery": 1}},
+            {"text": "extra-keys", "style": {}, "surprise": true},
+        ]);
+        assert_eq!(
+            runs_from_model_value(&value),
+            vec![
+                styled_run("", TextRunStyle::default()),
+                styled_run("ok", TextRunStyle::default()),
+                styled_run("string-style", TextRunStyle::default()),
+                styled_run("null-style", TextRunStyle::default()),
+                styled_run("list-style", TextRunStyle::default()),
+                styled_run("bad-field", TextRunStyle::default()),
+                styled_run(
+                    "good",
+                    TextRunStyle {
+                        color: Some("#0000ff".to_string()),
+                        font_style: Some("italic".to_string()),
+                        ..TextRunStyle::default()
+                    },
+                ),
+                styled_run("extra-keys", TextRunStyle::default()),
+            ],
+            "order preserved; bad items skipped; bad styles fall back whole"
+        );
     }
 
     // -- emphasis animation value (T1786) ------------------------------------

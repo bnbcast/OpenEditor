@@ -1234,6 +1234,46 @@ pub fn placement_for_take_with_settings(
     )
 }
 
+/// File-backed composition (T1985): the take duration is read from the
+/// WAV file at `path` via [`wav_duration_sec`] (streaming header parse),
+/// then placed by [`placement_for_take`]. A [`wav_duration_sec`] failure
+/// propagates unchanged as `Err(..)` naming `path` (open failure, not
+/// RIFF/WAVE, missing/truncated chunks, ...); a readable but unplaceable
+/// take (e.g. a zero-length `data` chunk, or a start at/after a bounded
+/// timeline end) is `Ok(None)`, exactly as [`placement_for_take`] reports.
+pub fn placement_for_take_file(
+    path: &Path,
+    punch: Option<(f64, f64)>,
+    playhead_sec: f64,
+    timeline_duration_sec: f64,
+) -> Result<Option<TakePlacement>, String> {
+    let take_duration_sec = wav_duration_sec(path)?;
+    Ok(placement_for_take(
+        take_duration_sec,
+        punch,
+        playhead_sec,
+        timeline_duration_sec,
+    ))
+}
+
+/// [`placement_for_take_file`] driven by the panel's [`PunchSettings`]:
+/// the WAV duration from [`wav_duration_sec`] (errors propagate naming
+/// `path`) is placed via [`placement_for_take_with_settings`].
+pub fn placement_for_take_file_with_settings(
+    path: &Path,
+    settings: &PunchSettings,
+    playhead_sec: f64,
+    timeline_duration_sec: f64,
+) -> Result<Option<TakePlacement>, String> {
+    let take_duration_sec = wav_duration_sec(path)?;
+    Ok(placement_for_take_with_settings(
+        take_duration_sec,
+        settings,
+        playhead_sec,
+        timeline_duration_sec,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Silence trim (T1771): pure bounds/duration/ratio helpers over f32
 // samples. These only locate/score the non-silent span of a take --
@@ -5647,6 +5687,64 @@ mod tests {
                 f64::NAN
             ),
             placed(2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn placement_for_take_file_reads_1s_wav_and_places_punch() {
+        // Reuses the T1906 synthetic_wav builder (defined with the WAV
+        // duration tests below): 48kHz stereo 16-bit, 192_000 data bytes
+        // = exactly 1.0 s. The (0.25, 0.75) punch caps that 1 s take to
+        // 0.5 s starting at 0.25; the playhead is not consulted.
+        let path = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t1985-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, synthetic_wav(48_000, 2, 16, 192_000))
+            .expect("write synthetic 1s take");
+        let placed = placement_for_take_file(&path, Some((0.25, 0.75)), 99.0, 10.0);
+        let placed_settings = placement_for_take_file_with_settings(
+            &path,
+            &PunchSettings::new(true, 0.25, 0.75),
+            99.0,
+            10.0,
+        );
+        let _ = std::fs::remove_file(&path);
+        let expected = Some(TakePlacement {
+            start_sec: 0.25,
+            duration_sec: 0.5,
+            source_in_sec: 0.0,
+        });
+        assert_eq!(placed.expect("1s wav take places"), expected);
+        assert_eq!(
+            placed_settings.expect("1s wav take places via settings"),
+            expected
+        );
+    }
+
+    #[test]
+    fn placement_for_take_file_missing_file_errors_naming_path() {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-voiceover-t1985-missing-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // wav_duration_sec's Err propagates unchanged (it names path).
+        let error = placement_for_take_file(&path, Some((0.25, 0.75)), 0.0, 10.0)
+            .expect_err("missing take cannot open");
+        assert!(
+            error.contains(&path.display().to_string()),
+            "error {error:?} should name {}",
+            path.display()
+        );
+        let settings_error =
+            placement_for_take_file_with_settings(&path, &PunchSettings::default(), 0.0, 10.0)
+                .expect_err("missing take cannot open via settings variant");
+        assert!(
+            settings_error.contains(&path.display().to_string()),
+            "error {settings_error:?} should name {}",
+            path.display()
         );
     }
 

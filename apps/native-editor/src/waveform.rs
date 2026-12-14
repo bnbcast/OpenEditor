@@ -7,6 +7,9 @@
 //! ranges differ from [`compute_peaks`]). [`overview_columns`] /
 //! [`overview_columns_for_width`] downsample peaks to one min/max
 //! [`OverviewColumn`] per minimap pixel column (see their docs).
+//! [`downsample_peaks`] reduces peaks to a shorter signed slice,
+//! keeping each bucket's largest-magnitude element with its sign
+//! (see its docs).
 //! [`decode_peaks_for_media`] runs ffmpeg (resolved via
 //! [`crate::export::ffmpeg_program`]; see `decode_program`) on a
 //! background thread and sends the result over an
@@ -445,6 +448,76 @@ pub fn overview_columns_for_width(peaks: &[f32], width_px: f32) -> Vec<OverviewC
     let columns = width_px.max(0.0).ceil() as usize;
     let columns = columns.min(MAX_OVERVIEW_COLUMNS);
     overview_columns(peaks, columns)
+}
+
+/// Reduces `peaks` to `target_len` signed peaks, peak-preserving: a
+/// spike inside a reduced bucket survives as that bucket's value
+/// instead of being averaged or sampled away.
+///
+/// Partition: when `target_len < peaks.len()`, the slice is split
+/// into `target_len` contiguous floor-partition ranges — bucket `i`
+/// covers `[floor(i * n / target_len), floor((i + 1) * n /
+/// target_len))` where `n = peaks.len()`, with the boundaries taken
+/// from `bucket_boundary` (the same floor math as
+/// [`compute_peaks`] and the waveform-scope x-bucket), so every peak
+/// lands in exactly one bucket. Each bucket's value is the element
+/// with the largest absolute value in its range, returned verbatim
+/// so its sign is preserved. Buckets are scanned left to right and
+/// a later element must be *strictly* larger in magnitude to win,
+/// so ties in absolute value resolve to the first element that
+/// achieves the maximum (first-wins).
+///
+/// Sanitizing: non-finite peaks (`NaN`, `±inf`) count as `0.0` and
+/// can never win a bucket — `±inf` does not saturate to a peak — so
+/// an all-non-finite bucket yields `0.0`. Finite values are not
+/// clamped: a magnitude above `1.0` is preserved verbatim (unlike
+/// the unsigned-magnitude helpers [`overview_columns`] /
+/// [`peaks_from_samples`]).
+///
+/// Length edges: `target_len == 0` yields an empty vec.
+/// `target_len >= peaks.len()` yields a sanitized clone of the
+/// input element for element (non-finite entries become `0.0`),
+/// with length `peaks.len()` — the result is never padded up to
+/// `target_len`, so empty input yields an empty vec for any
+/// `target_len`. Otherwise the result has exactly `target_len`
+/// entries.
+pub fn downsample_peaks(peaks: &[f32], target_len: usize) -> Vec<f32> {
+    if target_len == 0 {
+        return Vec::new();
+    }
+    if target_len >= peaks.len() {
+        return peaks
+            .iter()
+            .map(|&peak| if peak.is_finite() { peak } else { 0.0 })
+            .collect();
+    }
+    // Here `target_len < peaks.len()`, so every floor range is
+    // non-empty. `bucket_boundary(bucket, ..)` is the exclusive end
+    // of `bucket`; the previous bucket's end is this bucket's start.
+    let total = peaks.len() as u64;
+    let mut result = Vec::with_capacity(target_len);
+    for bucket in 0..target_len {
+        let start = if bucket == 0 {
+            0
+        } else {
+            bucket_boundary(bucket - 1, total, target_len) as usize
+        };
+        let end = bucket_boundary(bucket, total, target_len) as usize;
+        let mut best = 0.0_f32;
+        let mut best_abs = 0.0_f32;
+        for &peak in &peaks[start..end] {
+            let sanitized = if peak.is_finite() { peak } else { 0.0 };
+            let magnitude = sanitized.abs();
+            // Strict `>` keeps the first element achieving the
+            // maximum magnitude — ties are first-wins (see docs).
+            if magnitude > best_abs {
+                best_abs = magnitude;
+                best = sanitized;
+            }
+        }
+        result.push(best);
+    }
+    result
 }
 
 /// Sanitizes a span's start time for [`overview_peaks_from_spans`]:
@@ -3395,6 +3468,91 @@ mod tests {
         assert_eq!(overview_columns_for_width(&peaks, f32::MAX).len(), 4096);
         // ...while just under the cap is not truncated.
         assert_eq!(overview_columns_for_width(&peaks, 4000.0).len(), 4000);
+    }
+
+    #[test]
+    fn downsample_peaks_length_edges_clone_sanitized_without_padding() {
+        // Zero target always yields empty, input or not.
+        assert!(downsample_peaks(&[1.0, -1.0], 0).is_empty());
+        assert!(downsample_peaks(&[], 0).is_empty());
+        // Empty input clones to empty for any target (never padded
+        // up to `target_len` zero entries).
+        assert!(downsample_peaks(&[], 1).is_empty());
+        assert!(downsample_peaks(&[], 4).is_empty());
+        // Target == len and target > len both clone element for
+        // element, signs and magnitudes (no clamping) preserved.
+        let peaks = [0.5, -0.25, 2.0];
+        assert_eq!(downsample_peaks(&peaks, 3), vec![0.5, -0.25, 2.0]);
+        assert_eq!(downsample_peaks(&peaks, 5), vec![0.5, -0.25, 2.0]);
+        assert_eq!(downsample_peaks(&[-0.5], 1), vec![-0.5]);
+        // The clone path sanitizes non-finite entries to 0.0.
+        assert_eq!(
+            downsample_peaks(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5], 4),
+            vec![0.0, 0.0, 0.0, -0.5]
+        );
+        assert_eq!(
+            downsample_peaks(&[f32::INFINITY, 0.5], 8),
+            vec![0.0, 0.5]
+        );
+    }
+
+    #[test]
+    fn downsample_peaks_preserves_signed_peak_over_floor_partition() {
+        // Pairs: [0.1, -0.5] -> -0.5, [0.2, -0.25] -> -0.25,
+        // [0.75, -0.1] -> 0.75, [0.0, 0.3] -> 0.3. The sign of the
+        // largest-magnitude element is kept, not folded away.
+        let peaks = [0.1, -0.5, 0.2, -0.25, 0.75, -0.1, 0.0, 0.3];
+        assert_eq!(
+            downsample_peaks(&peaks, 4),
+            vec![-0.5, -0.25, 0.75, 0.3]
+        );
+        // Single bucket over everything.
+        assert_eq!(downsample_peaks(&[0.1, -0.9, 0.5], 1), vec![-0.9]);
+        // Uneven floor partition, n=5 into 2: [0, 2) and [2, 5).
+        assert_eq!(
+            downsample_peaks(&[0.5, -0.25, 0.125, -0.75, 0.25], 2),
+            vec![0.5, -0.75]
+        );
+        // Uneven floor partition, n=5 into 3: [0, 1), [1, 3), [3, 5).
+        assert_eq!(
+            downsample_peaks(&[-0.5, 0.25, -0.75, 0.125, 0.5], 3),
+            vec![-0.5, -0.75, 0.5]
+        );
+        // Finite magnitudes above 1.0 are preserved, not clamped.
+        assert_eq!(downsample_peaks(&[2.0, -1.5, 0.25], 1), vec![2.0]);
+        assert_eq!(downsample_peaks(&[-2.0, 1.5], 1), vec![-2.0]);
+    }
+
+    #[test]
+    fn downsample_peaks_ties_first_wins_and_non_finite_never_win() {
+        // Equal magnitudes: the first element achieving the maximum
+        // wins, so its sign is the surviving one.
+        assert_eq!(downsample_peaks(&[-0.5, 0.5], 1), vec![-0.5]);
+        assert_eq!(downsample_peaks(&[0.5, -0.5], 1), vec![0.5]);
+        assert_eq!(downsample_peaks(&[0.25, -0.5, 0.5], 1), vec![-0.5]);
+        // A strictly larger later element still wins; a later tie
+        // for that new maximum does not replace it.
+        assert_eq!(downsample_peaks(&[0.5, -0.75, 0.75], 1), vec![-0.75]);
+        // Non-finite entries count as 0.0 inside a bucket: `±inf`
+        // never beats a real finite peak and never saturates one.
+        assert_eq!(
+            downsample_peaks(&[f32::NAN, f32::NEG_INFINITY, 0.25], 1),
+            vec![0.25]
+        );
+        assert_eq!(
+            downsample_peaks(&[f32::INFINITY, -0.5], 1),
+            vec![-0.5]
+        );
+        // An all-non-finite bucket yields 0.0.
+        assert_eq!(
+            downsample_peaks(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 1),
+            vec![0.0]
+        );
+        // n=3 into 2: [0, 1) and [1, 3), both buckets all-non-finite.
+        assert_eq!(
+            downsample_peaks(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 2),
+            vec![0.0, 0.0]
+        );
     }
 
     #[test]

@@ -15,9 +15,10 @@
 //!
 //! Pure SSE streaming helpers ([`build_openai_request_streaming`],
 //! [`SseParser`], [`parse_sse_openai_events`] /
-//! [`parse_sse_events`]) are provided for a future streaming
-//! transport; they are not wired into `stream_reply`, which still
-//! sends the non-streaming request and parses one whole response.
+//! [`parse_sse_events`], [`parse_openai_tool_call_delta`]) are
+//! provided for a future streaming transport; they are not wired
+//! into `stream_reply`, which still sends the non-streaming request
+//! and parses one whole response.
 //!
 //! Transport limits (v1, honest by construction):
 //!
@@ -1043,6 +1044,105 @@ pub fn parse_sse_openai_events(text: &str) -> Result<Vec<String>, String> {
 /// [`SseProvider::Anthropic`] (`content_block_delta` text).
 pub fn parse_sse_anthropic_events(text: &str) -> Result<Vec<String>, String> {
     parse_sse_events(text, SseProvider::Anthropic)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI streaming tool-call deltas (pure parser, unwired)
+// ---------------------------------------------------------------------------
+
+/// One streamed OpenAI tool-call delta: the `tool_calls[0]` entry of
+/// a `chat.completion.chunk` delta (see
+/// [`parse_openai_tool_call_delta`]). `index` identifies which
+/// parallel call this fragment belongs to (accumulation by index is
+/// a follow-up; see the parser docs), `id`/`name` are `Some` only
+/// when the chunk carries them (later fragments usually carry
+/// neither), and `arguments_fragment` is the raw
+/// `function.arguments` string piece to concatenate — never parsed
+/// here, because a fragment is usually not valid JSON on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    /// `tool_calls[0].index`; `0` when the chunk omits it.
+    pub index: u64,
+    /// `tool_calls[0].id` when present as a string.
+    pub id: Option<String>,
+    /// `tool_calls[0].function.name` when present as a string.
+    pub name: Option<String>,
+    /// `tool_calls[0].function.arguments` when present as a string,
+    /// otherwise `""`.
+    pub arguments_fragment: String,
+}
+
+/// Parse the tool-call delta from ONE OpenAI `chat.completion.chunk`
+/// JSON body: `choices[0].delta.tool_calls[0]`, returning its
+/// `index`, `id`, `function.name`, and `function.arguments` as a
+/// [`ToolCallDelta`]. Only the first choice and first tool call are
+/// read, matching the single-delta scope here; accumulating parallel
+/// calls by `index` is the wiring follow-up below.
+///
+/// `body` is the chunk JSON itself (the payload of one SSE `data:`
+/// line, without the `data:` prefix), not a whole SSE stream. This
+/// parser is deliberately standalone and does not reuse
+/// [`SseParser`]: that parser consumes each payload internally and
+/// yields only reply text (`delta.content`), discarding
+/// `tool_calls`, and `AiChunk` has no tool variant — today a tool
+/// delta emitted by a provider would be silently dropped (the
+/// request builders likewise send no `tools`; T1705). Wiring this
+/// up (backend follow-up, not done here) needs raw-payload access
+/// from the SSE layer (or an `SseParser` mode that also surfaces
+/// tool deltas), a tool-carrying `AiChunk` variant, `tools` in the
+/// request builders, and an accumulator that concatenates
+/// `arguments_fragment` per `index` until the finish chunk. Until
+/// then the honest scope is this pure parser on a body string the
+/// future caller extracts from a raw `data:` line.
+///
+/// Absence/malformation rules (pure parser, no I/O, no error type —
+/// mirroring [`parse_openai_usage`]):
+///
+/// - Malformed JSON returns `None`.
+/// - Absent `choices[0].delta.tool_calls` (a text-only delta or a
+///   role/finish chunk), a non-array `tool_calls`, or an empty
+///   `tool_calls` array returns `None`.
+/// - A missing `index` defaults to `0` (documented choice: several
+///   providers omit it on the single-call chunk); a non-`u64`
+///   `index` (negative, float, string, …) likewise falls back to
+///   `0` via `as_u64`.
+/// - `id` and `name` are `Some` only when present as JSON strings
+///   (verbatim, including `""`); a missing or non-string value
+///   yields `None`.
+/// - `arguments_fragment` is the verbatim `function.arguments`
+///   string piece, or `""` when missing or non-string. It is a
+///   fragment: concatenating the fragments per `index` (a
+///   follow-up) yields the full arguments JSON.
+pub fn parse_openai_tool_call_delta(body: &str) -> Option<ToolCallDelta> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let tool_call = value
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("delta")?
+        .get("tool_calls")?
+        .as_array()?
+        .first()?;
+    let function = tool_call.get("function");
+    Some(ToolCallDelta {
+        index: tool_call
+            .get("index")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        id: tool_call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        name: function
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        arguments_fragment: function
+            .and_then(|f| f.get("arguments"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2686,6 +2786,96 @@ data: {"type":"message_stop"}
         );
         assert_eq!(pieces, vec!["a".to_string()]);
         assert!(parser.is_done());
+    }
+
+    // -- OpenAI tool-call deltas (pure parser, unwired) ------------------------
+
+    #[test]
+    fn parse_openai_tool_call_delta_golden_chunk_name_and_args_fragment() {
+        // Realistic `chat.completion.chunk` shape: the opening delta
+        // carries the call id + function name and the first
+        // (incomplete) arguments fragment.
+        assert_eq!(
+            parse_openai_tool_call_delta(
+                r#"{"id":"chatcmpl-123","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"","tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"add_track","arguments":"{\"trackId\":"}}]},"finish_reason":null}]}"#
+            ),
+            Some(ToolCallDelta {
+                index: 0,
+                id: Some("call_abc123".to_string()),
+                name: Some("add_track".to_string()),
+                arguments_fragment: "{\"trackId\":".to_string(),
+            })
+        );
+        // Continuation fragment: no id/name, only the next piece of
+        // the arguments string (here completing the golden JSON).
+        assert_eq!(
+            parse_openai_tool_call_delta(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"t1\"}"}}]}}]}"#
+            ),
+            Some(ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments_fragment: "\"t1\"}".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_openai_tool_call_delta_id_only_and_missing_index_defaults_to_zero() {
+        // Id-only chunk (some providers send id before/without the
+        // function object): name is `None`, fragment is empty.
+        assert_eq!(
+            parse_openai_tool_call_delta(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"id":"call_only"}]}}]}"#
+            ),
+            Some(ToolCallDelta {
+                index: 2,
+                id: Some("call_only".to_string()),
+                name: None,
+                arguments_fragment: String::new(),
+            })
+        );
+        // Missing `index` defaults to 0 (documented choice).
+        assert_eq!(
+            parse_openai_tool_call_delta(
+                r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_x","function":{"name":"list_media","arguments":"{}"}}]}}]}"#
+            ),
+            Some(ToolCallDelta {
+                index: 0,
+                id: Some("call_x".to_string()),
+                name: Some("list_media".to_string()),
+                arguments_fragment: "{}".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_openai_tool_call_delta_without_tool_calls_is_none() {
+        for raw in [
+            // Text-only delta: no `tool_calls` key at all.
+            r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+            // Finish chunk: empty delta.
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            // Present but empty `tool_calls` array.
+            r#"{"choices":[{"delta":{"tool_calls":[]}}]}"#,
+            r#"{"choices":[]}"#,
+            r#"{"nope":1}"#,
+        ] {
+            assert_eq!(parse_openai_tool_call_delta(raw), None, "body {raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_openai_tool_call_delta_malformed_json_is_none() {
+        for raw in [
+            "{not json",
+            "",
+            // Truncated tool-call chunk (valid prefix, no close).
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_x"}]}}]"#,
+        ] {
+            assert_eq!(parse_openai_tool_call_delta(raw), None, "body {raw:?}");
+        }
     }
 
     // -- chunked transfer coding (pure decoder) --------------------------------

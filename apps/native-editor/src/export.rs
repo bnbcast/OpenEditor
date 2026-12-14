@@ -681,6 +681,33 @@ pub fn smart_render_hint(settings: &ExportSettings, sources: &[(u32, u32)]) -> O
     }
 }
 
+/// Whether a single probed source at (`probe_width`, `probe_height`)
+/// can use stream copy (no re-encode) for an export at `settings`
+/// dimensions (T1994, pure helper): `true` iff both settings
+/// dimensions are `> 0` and the probe dimensions equal them exactly.
+///
+/// Delegates to [`smart_render_eligible`] with a single-element
+/// slice `&[(probe_width, probe_height)]`, so the rule is exactly
+/// the multi-source no-scaling rule reduced to one source: any
+/// mismatch, any zero probe dimension against valid settings, and
+/// any zero settings dimension (even against an equal zero probe)
+/// yields `false`. This is a dimension-only precondition, not a
+/// full copy-compatibility check (codec/GOP/container/audio
+/// compatibility is the caller's concern).
+///
+/// Runner adoption follow-up (not in this change): the export_queue
+/// native runner should consult this predicate with the single
+/// input's probed dimensions before selecting stream-copy argv
+/// over the re-encode builders in this module. Until that wiring
+/// lands, this helper changes no builder/runner argv.
+pub fn should_use_stream_copy(
+    settings: &ExportSettings,
+    probe_width: u32,
+    probe_height: u32,
+) -> bool {
+    smart_render_eligible(settings, &[(probe_width, probe_height)])
+}
+
 /// Estimate the encoded media size, in bytes, for an export of
 /// `duration_sec` seconds at the bitrates in `settings`:
 ///
@@ -7252,6 +7279,70 @@ mod tests {
         assert!(smart_render_eligible(&small, &[(1280, 720), (1280, 720)]));
         assert_eq!(smart_render_hint(&small, &[(1280, 720)]).as_deref(), hint);
         assert!(!smart_render_eligible(&small, &[(1920, 1080)]));
+    }
+
+    #[test]
+    fn should_use_stream_copy_matrix_match_mismatch_zero() {
+        // Match: `settings()` is 1920x1080; a non-default settings
+        // size matches its own probe (rule is equality, not 1080p).
+        assert!(should_use_stream_copy(&settings(), 1920, 1080));
+        let mut small = settings();
+        small.width = 1280;
+        small.height = 720;
+        assert!(should_use_stream_copy(&small, 1280, 720));
+        assert!(!should_use_stream_copy(&small, 1920, 1080));
+
+        // Mismatch: smaller, transposed, and one-dimension-off probes.
+        for (probe_width, probe_height) in
+            [(1280, 720), (1080, 1920), (1920, 720), (1280, 1080)]
+        {
+            assert!(
+                !should_use_stream_copy(&settings(), probe_width, probe_height),
+                "{probe_width}x{probe_height}"
+            );
+        }
+
+        // Zero probe dimensions never match valid settings.
+        for (probe_width, probe_height) in [(0, 0), (0, 1080), (1920, 0)] {
+            assert!(
+                !should_use_stream_copy(&settings(), probe_width, probe_height),
+                "{probe_width}x{probe_height}"
+            );
+        }
+
+        // Zero settings dimensions never match, even when the probe
+        // equals them exactly.
+        let mut zero_width = settings();
+        zero_width.width = 0;
+        assert!(!should_use_stream_copy(&zero_width, 0, 1080));
+        assert!(!should_use_stream_copy(&zero_width, 1920, 1080));
+
+        let mut zero_height = settings();
+        zero_height.height = 0;
+        assert!(!should_use_stream_copy(&zero_height, 1920, 0));
+        assert!(!should_use_stream_copy(&zero_height, 1920, 1080));
+
+        let mut zero_both = settings();
+        zero_both.width = 0;
+        zero_both.height = 0;
+        assert!(!should_use_stream_copy(&zero_both, 0, 0));
+
+        // Delegation locked in: agrees with `smart_render_eligible`
+        // on the single-source slice across the matrix above.
+        for (probe_width, probe_height) in [
+            (1920, 1080),
+            (1280, 720),
+            (1080, 1920),
+            (0, 0),
+            (0, 1080),
+            (1920, 0),
+        ] {
+            assert_eq!(
+                should_use_stream_copy(&settings(), probe_width, probe_height),
+                smart_render_eligible(&settings(), &[(probe_width, probe_height)]),
+                "{probe_width}x{probe_height}"
+            );
+        }
     }
 
     #[test]

@@ -389,6 +389,73 @@ pub fn whisper_model_file_ok(path: &Path) -> bool {
     validate_whisper_model_file(path).is_ok()
 }
 
+/// Pre-transcription preflight (T1986): validate `model_path` with
+/// [`validate_whisper_model_file`] (T1838) and normalize `threads` with
+/// the same `normalized_threads` clamp used by
+/// [`WhisperSidecarBackend::with_threads`] and every argv builder
+/// (T1685), returning the *effective* thread count.
+///
+/// The model size reported by the validator is discarded — this is a
+/// pass/fail gate, not a size query. Model errors are mapped verbatim
+/// behind a `model: ` prefix so callers can classify failures by that
+/// prefix while keeping the path/hex detail from the validator:
+/// `Err("model: Whisper model file …")` covers a missing/unreadable or
+/// non-regular path, an empty file, and a bad/short ggml header. The
+/// model is checked first and thread normalization cannot fail, so any
+/// `Err` is a model error regardless of `threads`.
+///
+/// Effective threads follow the `with_threads` default semantics,
+/// returned as a bare `u32`: `None` and `Some(0)` both yield `0`, which
+/// means *use the default* — pass it back through
+/// [`WhisperSidecarBackend::with_threads`] (where `0` stores `None`) or
+/// treat `0` as "omit `-t`" and let whisper-cli apply its own internal
+/// default (4 threads; see [`default_threads`]). `Some(n)` with
+/// `1..=1024` yields `n`; values above 1024 clamp to 1024. A returned
+/// `0` is never a literal `-t 0`.
+///
+/// This performs no spawn, no `whisper-cli` program check, and no model
+/// discovery/resolution — `model_path` is taken verbatim, and beyond
+/// the validator's ggml-magic header check a corrupt-beyond-the-header
+/// file still passes here (whisper-cli remains the spawn-time
+/// authority; see [`validate_whisper_model_file`]). Never panics on a
+/// bad path.
+pub fn transcribe_preflight(model_path: &Path, threads: Option<u32>) -> Result<u32, String> {
+    validate_whisper_model_file(model_path).map_err(|error| format!("model: {error}"))?;
+    Ok(normalized_threads(threads).unwrap_or(0))
+}
+
+/// [`transcribe_preflight`] for a configured [`WhisperSidecarBackend`]
+/// (T1986): validate the effective model and return the backend's
+/// effective thread count (same `0`-means-default semantics and
+/// `model: ` error prefix as [`transcribe_preflight`]).
+///
+/// The effective model mirrors the request-over-backend order in
+/// `resolve_model`: a non-empty explicit `model` wins verbatim; an
+/// empty `model` falls back to the backend's `model_path` when it is
+/// `Some` and non-empty; with neither, the empty path is validated and
+/// fails with the usual `model: ` error. The effective threads are the
+/// backend's `threads` field, re-normalized via `normalized_threads`,
+/// so even a struct-literal `Some(0)` / `Some(9999)` yields `0` /
+/// `1024` instead of leaking an invalid `-t` value. The backend is
+/// only borrowed — nothing is mutated, resolved via the
+/// env/bundled discovery rungs, or spawned.
+pub fn preflight_with_backend(
+    backend: &WhisperSidecarBackend,
+    model: &Path,
+) -> Result<u32, String> {
+    let effective_model = if model.as_os_str().is_empty() {
+        backend
+            .model_path
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(|| model.to_path_buf())
+    } else {
+        model.to_path_buf()
+    };
+    transcribe_preflight(&effective_model, backend.threads)
+}
+
 /// Unique temp *output prefix* for one run: `openreel-whisper-<pid>-<n>`
 /// under the OS temp dir (`<n>` is a per-process counter). whisper-cli
 /// appends `.json` to the `-of` prefix, so the run reads/removes
@@ -2126,5 +2193,94 @@ mod tests {
         assert!(error.contains("6767"), "{error}");
         assert!(!whisper_model_file_ok(&path));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transcribe_preflight_valid_ggml_model_ok() {
+        let path = temp_file_with_contents(b"ggmlpayload-bytes");
+        // Valid ggml file: Ok, with `None`/`Some(0)` meaning default (0)
+        // and an in-range count passed through.
+        assert_eq!(transcribe_preflight(&path, None), Ok(0));
+        assert_eq!(transcribe_preflight(&path, Some(0)), Ok(0));
+        assert_eq!(transcribe_preflight(&path, Some(4)), Ok(4));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transcribe_preflight_bad_magic_err_has_model_prefix() {
+        let path = temp_file_with_contents(b"NOPEpayload");
+        let error = transcribe_preflight(&path, Some(4)).unwrap_err();
+        assert!(error.starts_with("model: "), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        // "NOPE" as lowercase hex, preserved behind the prefix.
+        assert!(error.contains("4e4f5045"), "{error}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transcribe_preflight_missing_model_err_has_model_prefix() {
+        let path = missing_wav_path();
+        let error = transcribe_preflight(&path, Some(4)).unwrap_err();
+        assert!(error.starts_with("model: "), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn transcribe_preflight_threads_clamp_passthrough() {
+        let path = temp_file_with_contents(b"ggmlpayload-bytes");
+        for (input, expected) in [
+            (None, 0),
+            (Some(0), 0),
+            (Some(1), 1),
+            (Some(4), 4),
+            (Some(1024), 1024),
+            (Some(1025), 1024),
+            (Some(u32::MAX), 1024),
+        ] {
+            assert_eq!(
+                transcribe_preflight(&path, input),
+                Ok(expected),
+                "threads: {input:?}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preflight_with_backend_uses_backend_threads_and_model_fallback() {
+        let valid = temp_file_with_contents(b"ggmlpayload-bytes");
+        let bad = temp_file_with_contents(b"NOPEpayload");
+        let backend = WhisperSidecarBackend::new()
+            .with_threads(8)
+            .with_model(valid.clone());
+        // Explicit valid model + backend threads: passthrough.
+        assert_eq!(preflight_with_backend(&backend, &valid), Ok(8));
+        // Empty explicit model falls back to the backend's model_path.
+        assert_eq!(preflight_with_backend(&backend, Path::new("")), Ok(8));
+        // A non-empty explicit model wins over the backend's valid one:
+        // a bad-magic explicit model is an Err behind the `model: ` prefix.
+        let error = preflight_with_backend(&backend, &bad).unwrap_err();
+        assert!(error.starts_with("model: "), "{error}");
+        // Default backend (no threads, no model) + explicit valid model:
+        // the explicit model suffices and threads mean default (0).
+        assert_eq!(
+            preflight_with_backend(&WhisperSidecarBackend::new(), &valid),
+            Ok(0)
+        );
+        // Struct-literal-style field bypasses are re-normalized:
+        // Some(9999) clamps, Some(0)/None mean default.
+        let mut backend = WhisperSidecarBackend::new();
+        backend.threads = Some(9999);
+        assert_eq!(preflight_with_backend(&backend, &valid), Ok(1024));
+        backend.threads = Some(0);
+        assert_eq!(preflight_with_backend(&backend, &valid), Ok(0));
+        backend.threads = None;
+        assert_eq!(preflight_with_backend(&backend, &valid), Ok(0));
+        // Neither an explicit model nor a backend model: still the
+        // `model: `-prefixed validator error, never a panic.
+        let error = preflight_with_backend(&backend, Path::new("")).unwrap_err();
+        assert!(error.starts_with("model: "), "{error}");
+        let _ = fs::remove_file(&valid);
+        let _ = fs::remove_file(&bad);
     }
 }

@@ -3,17 +3,23 @@
 //!
 //! [`build_share_link`] is a pure function joining a base URL and a
 //! project id into `{base}/p/{id}`, percent-encoding the id as a single
-//! URL path segment (see [`sanitize_project_id`]). The panel's Generate
-//! button calls an *injected* link-builder closure; the default,
+//! URL path segment (see [`sanitize_project_id`]). The default,
 //! [`default_share_link`], only builds the local placeholder
 //! `https://app.openreel.video/p/{id}`.
 //!
-//! TODO(cloud sharing): the placeholder link points nowhere -- no
-//! project is uploaded and nothing is registered server-side. When
-//! cloud sharing lands, inject a closure that uploads/registers the
-//! project (with whatever base URL and credentials it needs) and
-//! returns the server-issued URL; the panel and [`ShareState`] stay
-//! unchanged. Until then, treat the generated link as a UI placeholder.
+//! Placeholder Generate button removed (T1988, AUDIT-COLLAB-312): the
+//! panel no longer renders a "Generate link" button invoking a
+//! placeholder builder -- that `/p/{id}` link pointed nowhere (no
+//! project is uploaded and nothing is registered server-side) and sat
+//! beside the real cloud-upload button in the app's Share window
+//! (`app.rs` "Upload exported file…", which drives
+//! [`ShareState::generate_async`]). The panel now only displays/copies
+//! the link stored in [`ShareState`] (e.g. the server link stored by
+//! `poll_upload` after that upload). [`ShareState::generate`] /
+//! [`ShareState::generate_with`] and the injected-builder parameters
+//! of the `show_panel*`/`show_share_panel*`/`show_share_window*`
+//! helpers are kept for tests/back-compat but are deprecated-unwired:
+//! the panel render no longer calls them.
 //!
 //! Role/expiry layer (T784, pure + URL-compatible): [`ShareState::role`]
 //! is [`ShareRole::Viewer`] by default and only [`ShareRole::Editor`]
@@ -99,9 +105,9 @@
 //! `http://` bases are supported (the P0 loopback deployment); an
 //! `https://` base yields the honest error
 //! "https share upload requires TLS backend" via the channel. The
-//! existing synchronous panel Generate button still uses the pure
-//! placeholder builders above -- wiring it to this worker is the
-//! integrator's step, not part of T1130.
+//! synchronous panel Generate button that used the pure placeholder
+//! builders above was removed in T1988 (AUDIT-COLLAB-312); the real
+//! upload is driven app-side (see the module note above).
 //!
 //! Reverse parsing (T886, pure; extended by T999): [`parse_share_link`]
 //! inverts [`build_share_link_with_role`] (and the T999 expiry
@@ -117,15 +123,18 @@
 //! each frame, either inline with [`show_share_panel`] /
 //! [`ShareState::show_panel`] or as a window with
 //! [`show_share_window`]. A link generated for one project is cleared
-//! automatically when the rendered `project_id` changes (and Generate
-//! is disabled when the id sanitizes to empty); only a link assigned
+//! automatically when the rendered `project_id` changes (an id that
+//! sanitizes to empty renders a "No project selected" hint instead of
+//! any generate affordance, T1988); only a link assigned
 //! to [`ShareState::link`] by hand needs a manual [`ShareState::reset`]
 //! on a project change:
 //!
 //! ```ignore
-//! // with the default placeholder link builder:
+//! // default panel (displays the stored/uploaded link; T1988: no
+//! // placeholder Generate button is rendered):
 //! share::show_share_panel(ui, &mut self.share, &self.project_id);
-//! // with a custom (e.g. future cloud) builder:
+//! // the builder parameter is kept for back-compat but no longer
+//! // invoked by the panel render (deprecated-unwired, T1988):
 //! share::show_share_panel_with(ui, &mut self.share, &self.project_id,
 //!                              &|id| build_share_link("https://example.test", id));
 //! ```
@@ -2163,6 +2172,13 @@ impl ShareState {
     /// Generate a link with the default local placeholder builder
     /// ([`default_share_link`]). Returns the stored link.
     ///
+    /// Deprecated-unwired (T1988, AUDIT-COLLAB-312): kept for
+    /// tests/back-compat -- the share panel no longer renders the
+    /// placeholder Generate button that called this, because the
+    /// `/p/{id}` link points nowhere. The real path is the app-side
+    /// cloud upload ([`Self::generate_async`]); treat links built
+    /// here as a UI placeholder only.
+    ///
     /// With [`ShareRole::Viewer`] (default) the stored link is the bare
     /// placeholder, byte-identical to pre-T784 links; with
     /// [`ShareRole::Editor`] it gains `?role=editor`.
@@ -2497,8 +2513,9 @@ impl ShareState {
         self.upload_rx = None;
     }
 
-    /// Draw the share panel with the default placeholder link builder.
-    /// See [`Self::show_panel_with`].
+    /// Draw the share panel (default placeholder builder kept for
+    /// back-compat, deprecated-unwired since T1988). See
+    /// [`Self::show_panel_with`].
     pub fn show_panel(&mut self, ui: &mut Ui, project_id: &str) {
         self.show_panel_with(ui, project_id, &|id: &str| default_share_link(id));
     }

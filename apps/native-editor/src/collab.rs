@@ -2781,6 +2781,27 @@ impl CollabSession {
     pub fn smoothed_playheads(&self) -> &SmoothedPlayheads {
         &self.smoothed
     }
+
+    /// Non-advancing snapshot of every tracked peer's smoothed
+    /// display playhead, as `(name, current_sec)` pairs sorted by
+    /// name (an empty vec when no peer is tracked). `current_sec`
+    /// is the last value advanced by
+    /// [`Self::tick_peer_playheads`] (or the first observed target
+    /// before any tick), not the raw latest target -- cf. the raw
+    /// [`Self::peer_playheads`] / [`Self::peer_playhead_sec`] and
+    /// the per-peer [`Self::smoothed_peer_playhead_sec`] single
+    /// lookup. Unlike `tick_peer_playheads`, taking a snapshot
+    /// never advances the smoothed values.
+    pub fn peer_playheads_snapshot(&self) -> Vec<(String, f64)> {
+        let mut snapshot: Vec<(String, f64)> = self
+            .smoothed
+            .values
+            .iter()
+            .map(|(name, (current, _target))| (name.clone(), *current))
+            .collect();
+        snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshot
+    }
 }
 
 impl Default for CollabSession {
@@ -6204,6 +6225,81 @@ mod tests {
         assert_eq!(a.smoothed_peer_playhead_sec("Grace Hopper"), None);
         assert_eq!(a.tick_peer_playheads(SMOOTH_TAU_SEC), vec![]);
         a.disconnect();
+    }
+
+    #[test]
+    fn session_peer_playheads_snapshot_empty_sorted_and_smoothed_current() {
+        let mut session = CollabSession::websocket_stub();
+        session
+            .state
+            .add_participant(Participant::with_default_color("Grace Hopper", true));
+
+        // Empty session: no tracked peers, empty snapshot.
+        assert_eq!(session.peer_playheads_snapshot(), vec![]);
+
+        // Observe peers out of alphabetical order (insertion
+        // order here is Katherine, Ada, Alan).
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Katherine Johnson",
+            "#e5484d",
+            9.0,
+        )));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#30a46c",
+            2.0,
+        )));
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Alan Turing",
+            "#f76b15",
+            4.0,
+        )));
+
+        // Snapshot is sorted by name and carries each peer's
+        // smoothed `current` (seeded at the first target); the
+        // pre-existing single smoothed lookup agrees with it.
+        // Self (Grace) is never tracked.
+        assert_eq!(
+            session.peer_playheads_snapshot(),
+            vec![
+                ("Ada Lovelace".to_string(), 2.0),
+                ("Alan Turing".to_string(), 4.0),
+                ("Katherine Johnson".to_string(), 9.0),
+            ]
+        );
+        assert_eq!(session.smoothed_peer_playhead_sec("Ada Lovelace"), Some(2.0));
+
+        // A later report moves Ada's raw target to 12.0 only: the
+        // snapshot still shows the smoothed current, while the
+        // raw `peer_playhead_sec` lookup returns the new target.
+        session.apply_event(&CollabEvent::PresenceUpdated(presence(
+            "Ada Lovelace",
+            "#30a46c",
+            12.0,
+        )));
+        assert_eq!(session.peer_playhead_sec("Ada Lovelace"), Some(12.0));
+        assert_eq!(session.smoothed_peer_playhead_sec("Ada Lovelace"), Some(2.0));
+        let snapshot = session.peer_playheads_snapshot();
+        assert_eq!(snapshot[0], ("Ada Lovelace".to_string(), 2.0));
+
+        // Taking a snapshot never advances the values.
+        assert_eq!(session.peer_playheads_snapshot(), snapshot);
+
+        // After a tick the snapshot reflects the advanced current
+        // (2 + 10 * (1 - exp(-1))), still sorted, matching the
+        // values `tick_peer_playheads` returned.
+        let advanced = session.tick_peer_playheads(SMOOTH_TAU_SEC);
+        let after = session.peer_playheads_snapshot();
+        assert_eq!(after, advanced);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].0, "Ada Lovelace");
+        assert!(
+            (after[0].1 - 8.321205588285576).abs() < 1e-9,
+            "got {}",
+            after[0].1
+        );
+        assert_eq!(after[1], ("Alan Turing".to_string(), 4.0));
+        assert_eq!(after[2], ("Katherine Johnson".to_string(), 9.0));
     }
 
     // -- websocket wire protocol (T922 Phase P0) ------------------------------

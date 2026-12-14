@@ -118,6 +118,13 @@
 //! T986's replace-all, indexed application upserts one pair in place
 //! and leaves every other entry untouched.
 //!
+//! State seeding from indexed cuts (T1984): [`seed_transitions_state`] /
+//! [`load_cuts_into_state`] put `(cut_index, CutTransition)` pairs into a
+//! [`TransitionsState`] (the state-side counterpart of the T1307 bridge
+//! reads above), and [`seed_transitions_state_from_track_cuts`] /
+//! [`load_track_cuts_into_state`] accept the bridge's
+//! `(usize, TransitionKind, f64)` triples directly.
+//!
 //! Source of truth (web / core):
 //! - `packages/core/src/types/effects.ts` — `TRANSITION_TYPES` (the exact
 //!   wire strings mirrored by [`TransitionKind::as_str`]) and
@@ -2501,6 +2508,100 @@ pub fn transition_cuts_from_timeline(
         Some(track) => transition_cuts_from_track(track),
         None => Vec::new(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Seeding panel state from indexed cuts (T1984)
+// ---------------------------------------------------------------------------
+
+/// Build a [`TransitionsState`] seeded with `cuts` (T1984): a
+/// [`TransitionsState::default`] (no track name, empty kind-picker
+/// query) with every `(cut_index, cut)` pair inserted.
+///
+/// Insertion goes through [`TransitionsState::set_cut`], so each cut is
+/// sanitised on the way in (duration clamped into the global
+/// `0.1..=2.0`s via [`clamp_duration_sec`], non-finite -> 1s) and, for
+/// duplicate indices, the LAST entry wins. `selected_cut` is the first
+/// key of the resulting map — the smallest cut index, `BTreeMap`
+/// order, regardless of input order — or `0` when `cuts` is empty.
+/// (Implemented as default + [`load_cuts_into_state`]: the default
+/// selection `0` is preserved when present, which is exactly the
+/// first key in that case, and otherwise falls back to the first key.)
+///
+/// This is the state-side counterpart of the T1307 bridge reads: feed
+/// it [`transition_cuts_from_track`]'s output converted to
+/// [`CutTransition`]s, or use [`seed_transitions_state_from_track_cuts`]
+/// to seed straight from those `(usize, TransitionKind, f64)` triples.
+pub fn seed_transitions_state(cuts: &[(usize, CutTransition)]) -> TransitionsState {
+    let mut state = TransitionsState::default();
+    load_cuts_into_state(&mut state, cuts);
+    state
+}
+
+/// Replace `state`'s cuts map with `cuts` (T1984): every previously
+/// stored cut is dropped (loading `&[]` clears the map), then each
+/// `(cut_index, cut)` pair is inserted via
+/// [`TransitionsState::set_cut`] — sanitised as there (global
+/// `0.1..=2.0`s clamp, non-finite -> 1s), duplicates last-wins.
+///
+/// Selection: `selected_cut` is preserved when it is still present in
+/// the new map; otherwise it falls back to the first key of the new
+/// map (the smallest cut index, `BTreeMap` order), or to `0` when the
+/// new map is empty. Every other field (`track_name`, `query`) is
+/// left untouched. Pure data move: `cuts` is only read.
+pub fn load_cuts_into_state(state: &mut TransitionsState, cuts: &[(usize, CutTransition)]) {
+    state.cuts.clear();
+    for &(index, cut) in cuts {
+        state.set_cut(index, cut);
+    }
+    if state.get(state.selected_cut).is_none() {
+        state.selected_cut = state.cuts.keys().next().copied().unwrap_or(0);
+    }
+}
+
+/// [`seed_transitions_state`] for the T1307 bridge's own cut shape
+/// (T1984): seed straight from [`transition_cuts_from_track`] /
+/// [`transition_cuts_from_timeline`] output,
+/// `&[(cut_index, kind, duration_sec)]`, with no caller-side
+/// conversion. Each triple becomes a [`CutTransition`] whose duration
+/// is normalised per-kind via [`clamp_duration_for`] (exactly the
+/// normalisation the bridge reads already apply), so a track written
+/// by [`apply_transition_cuts_to_track`] round-trips into the state
+/// unchanged. Selection and duplicate handling match
+/// [`seed_transitions_state`]: first (smallest) key, or `0` when empty.
+pub fn seed_transitions_state_from_track_cuts(
+    cuts: &[(usize, TransitionKind, f64)],
+) -> TransitionsState {
+    let mut state = TransitionsState::default();
+    load_track_cuts_into_state(&mut state, cuts);
+    state
+}
+
+/// [`load_cuts_into_state`] for the T1307 bridge's own cut shape
+/// (T1984): replace `state`'s cuts map from
+/// `&[(cut_index, kind, duration_sec)]` — e.g. the output of
+/// [`transition_cuts_from_track`] / [`transition_cuts_from_timeline`] —
+/// converting each triple with a per-kind [`clamp_duration_for`]
+/// normalisation (see [`seed_transitions_state_from_track_cuts`]).
+/// Replace-all, selection-preservation (else first key, else `0`) and
+/// last-wins duplicates are exactly as in [`load_cuts_into_state`].
+pub fn load_track_cuts_into_state(
+    state: &mut TransitionsState,
+    cuts: &[(usize, TransitionKind, f64)],
+) {
+    let converted: Vec<(usize, CutTransition)> = cuts
+        .iter()
+        .map(|&(index, kind, duration_sec)| {
+            (
+                index,
+                CutTransition {
+                    kind,
+                    duration_sec: clamp_duration_for(kind, duration_sec),
+                },
+            )
+        })
+        .collect();
+    load_cuts_into_state(state, &converted);
 }
 
 // ---------------------------------------------------------------------------
@@ -5514,6 +5615,186 @@ mod tests {
             transition_cuts_from_timeline(&timeline),
             vec![(0, TransitionKind::Wipe, 0.75)]
         );
+    }
+
+    // --- state seeding from indexed cuts (T1984) ---------------------------
+
+    #[test]
+    fn seed_transitions_state_empty_is_a_default_state() {
+        let state = seed_transitions_state(&[]);
+        assert_eq!(state, TransitionsState::default());
+        assert_eq!(state.len(), 0);
+        assert!(state.is_empty());
+        assert_eq!(state.selected_cut, 0, "no cuts -> cut 0 selected");
+        assert_eq!(state.get(0), None);
+        assert_eq!(state.track_name, None);
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn seed_transitions_state_inserts_all_and_selects_first_key() {
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        let zoom = CutTransition::new(TransitionKind::Zoom, 1.25);
+        // Unsorted input on purpose: "first key" is the smallest cut
+        // index (BTreeMap order), not the first input entry.
+        let state = seed_transitions_state(&[(5, zoom), (2, wipe)]);
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.get(2), Some(wipe));
+        assert_eq!(state.get(5), Some(zoom));
+        assert_eq!(state.get(0), None, "no materialised defaults");
+        assert_eq!(state.selected_cut, 2, "first (smallest) key selected");
+        assert_eq!(state.selected(), wipe);
+        assert_eq!(state.track_name, None, "seed starts from default");
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn seed_transitions_state_sanitises_and_last_duplicate_wins() {
+        // Raw struct literals bypass CutTransition::new's clamp, so
+        // seeding (via set_cut) must sanitise: 99s -> global max,
+        // NaN -> the 1s default; a repeated index keeps the last entry.
+        let raw = CutTransition {
+            kind: TransitionKind::Glitch,
+            duration_sec: 99.0,
+        };
+        let last = CutTransition {
+            kind: TransitionKind::Zoom,
+            duration_sec: f64::NAN,
+        };
+        let state = seed_transitions_state(&[(1, raw), (1, last), (3, raw)]);
+        assert_eq!(state.len(), 2, "duplicate index collapses");
+        assert_eq!(
+            state.get(1),
+            Some(CutTransition::new(TransitionKind::Zoom, f64::NAN)),
+            "last duplicate wins, sanitised to 1s"
+        );
+        assert_eq!(
+            state.get(3),
+            Some(CutTransition::new(TransitionKind::Glitch, 99.0)),
+            "sanitised to the global 2s max"
+        );
+        assert_eq!(state.selected_cut, 1);
+    }
+
+    #[test]
+    fn load_cuts_into_state_replaces_map_and_preserves_selection_and_panel_fields() {
+        let mut state = TransitionsState::default();
+        state.set_cut(0, CutTransition::new(TransitionKind::Zoom, 1.5));
+        state.set_cut(7, CutTransition::new(TransitionKind::Glitch, 0.5));
+        state.selected_cut = 7;
+        state.track_name = Some("V2".to_string());
+        state.set_query("wi");
+
+        let flash = CutTransition::new(TransitionKind::Flash, 0.3);
+        let wipe = CutTransition::new(TransitionKind::Wipe, 0.75);
+        load_cuts_into_state(&mut state, &[(7, flash), (1, wipe)]);
+
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.get(0), None, "stale cuts replaced, not merged");
+        assert_eq!(state.get(7), Some(flash));
+        assert_eq!(state.get(1), Some(wipe));
+        assert_eq!(state.selected_cut, 7, "still present -> preserved");
+        assert_eq!(
+            state.track_name.as_deref(),
+            Some("V2"),
+            "panel fields untouched"
+        );
+        assert_eq!(state.query, "wi", "panel fields untouched");
+    }
+
+    #[test]
+    fn load_cuts_into_state_falls_back_to_first_key_then_zero() {
+        let mut state = TransitionsState::default();
+        state.set_cut(4, CutTransition::default());
+        state.selected_cut = 4;
+
+        // Selected cut absent from the new map -> first (smallest) key.
+        load_cuts_into_state(
+            &mut state,
+            &[
+                (6, CutTransition::new(TransitionKind::Zoom, 1.0)),
+                (2, CutTransition::new(TransitionKind::Wipe, 0.5)),
+            ],
+        );
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.get(4), None);
+        assert_eq!(state.selected_cut, 2, "first key of the new map");
+
+        // Empty load clears the map and resets the selection to 0.
+        load_cuts_into_state(&mut state, &[]);
+        assert_eq!(state.len(), 0);
+        assert!(state.is_empty());
+        assert_eq!(state.get(2), None);
+        assert_eq!(state.selected_cut, 0);
+    }
+
+    #[test]
+    fn track_cut_seed_and_load_roundtrip_the_bridge_triples() {
+        // Write a track through the T1307 bridge, read its triples
+        // back, and seed straight from them: per-kind clamping from
+        // the bridge (Flash 99s -> its 1s max) survives seeding,
+        // which a plain CutTransition::new conversion would not.
+        let mut track = track_with_clip_ids(&["a", "b", "c"], Vec::new());
+        assert_eq!(
+            apply_transition_cuts_to_track(
+                &mut track,
+                &[(0, TransitionKind::Wipe, 0.75), (1, TransitionKind::Flash, 99.0)],
+            ),
+            2
+        );
+        let triples = transition_cuts_from_track(&track);
+        assert_eq!(
+            triples,
+            vec![
+                (0, TransitionKind::Wipe, 0.75),
+                (1, TransitionKind::Flash, 1.0),
+            ]
+        );
+
+        let state = seed_transitions_state_from_track_cuts(&triples);
+        assert_eq!(state.len(), 2);
+        assert_eq!(
+            state.get(0),
+            Some(CutTransition::new(TransitionKind::Wipe, 0.75))
+        );
+        assert_eq!(
+            state.get(1),
+            Some(CutTransition {
+                kind: TransitionKind::Flash,
+                duration_sec: 1.0,
+            }),
+            "per-kind max preserved, not the global clamp"
+        );
+        assert_eq!(state.selected_cut, 0);
+
+        // Load form: replaces an existing map with the same
+        // selection fallback (selected 5 absent -> first key 0), and
+        // non-finite durations take the kind's own default.
+        let mut loaded = seed_transitions_state(&[(
+            5,
+            CutTransition::new(TransitionKind::Zoom, 1.0),
+        )]);
+        loaded.selected_cut = 5;
+        load_track_cuts_into_state(
+            &mut loaded,
+            &[(1, TransitionKind::Flash, f64::NAN), (0, TransitionKind::Wipe, 0.75)],
+        );
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get(5), None, "replaced, not merged");
+        assert_eq!(
+            loaded.get(1),
+            Some(CutTransition {
+                kind: TransitionKind::Flash,
+                duration_sec: 0.3,
+            }),
+            "Flash default on non-finite input"
+        );
+        assert_eq!(loaded.selected_cut, 0, "first key of the new map");
+
+        // Empty bridge-style load clears and selects cut 0.
+        load_track_cuts_into_state(&mut loaded, &[]);
+        assert!(loaded.is_empty());
+        assert_eq!(loaded.selected_cut, 0);
     }
 
     // --- per-kind clamp + global presets (T1743) ---------------------------

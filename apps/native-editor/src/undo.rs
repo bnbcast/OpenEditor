@@ -79,9 +79,11 @@
 //!   snapshots taken by [`CommandStack::take_version`] and restored by
 //!   [`CommandStack::restore_version`] as a [`SnapshotCommand`] through
 //!   [`CommandStack::execute`], so undoing a restore returns to the
-//!   pre-restore list. The stack stores no versions — callers keep a
-//!   `Vec<HistoryVersion<_>>` app-side (see the storage/restore snippet
-//!   in `restore_version`'s docs).
+//!   pre-restore list. The stack stores no versions — callers keep
+//!   them app-side in [`NamedVersions`] (the storage container whose
+//!   `take`/`restore` delegate to those two methods; see its docs for
+//!   the app-field + UI follow-up) or a bare `Vec<HistoryVersion<_>>`
+//!   (see the storage/restore snippet in `restore_version`'s docs).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -223,11 +225,12 @@ pub struct HistoryEntry {
 ///
 /// Versions are deliberately NOT stored on [`CommandStack`]: the stack
 /// neither retains nor lists them. The caller keeps them app-side,
-/// typically a `Vec<HistoryVersion<…>>` in editor state alongside the
-/// stack, and lists/renders that vec directly (see the app-side
-/// snippet in [`CommandStack::restore_version`]'s docs). Generic over
-/// the clip type `C` like [`SnapshotCommand`], with no trait bound on
-/// the struct itself beyond what cloning/comparing needs.
+/// typically in a [`NamedVersions`] container (or a bare
+/// `Vec<HistoryVersion<…>>`) in editor state alongside the stack, and
+/// lists/renders that storage directly (see [`NamedVersions`] and the
+/// app-side snippet in [`CommandStack::restore_version`]'s docs).
+/// Generic over the clip type `C` like [`SnapshotCommand`], with no
+/// trait bound on the struct itself beyond what cloning/comparing needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryVersion<C> {
     /// Caller-supplied name. [`CommandStack::take_version`] stores it
@@ -238,6 +241,169 @@ pub struct HistoryVersion<C> {
     pub created_unix_secs: i64,
     /// Whole clip list cloned at take time.
     pub clips: Vec<C>,
+}
+
+/// App-side storage for named [`HistoryVersion`] snapshots (T1999,
+/// building on T1708's `take_version`/`restore_version`): owns the
+/// versions in take order behind a private field, so callers store one
+/// `NamedVersions<…>` in editor state instead of handling a bare
+/// `Vec<HistoryVersion<…>>` (and its index bookkeeping) themselves.
+///
+/// The container is deliberately NOT part of [`CommandStack`] (see
+/// [`HistoryVersion`]): [`take`](Self::take) delegates to the pure
+/// `&self` [`CommandStack::take_version`] and [`restore`](Self::restore)
+/// delegates to [`CommandStack::restore_version`], so the stack still
+/// retains no versions — this type is the caller-side store those two
+/// methods' docs sketch (`versions.push(...)` there becomes
+/// [`take`](Self::take) here, which also returns the new index).
+///
+/// Indices are positions in take order: [`take`](Self::take) returns
+/// the index it appended at, and [`get`](Self::get) /
+/// [`restore`](Self::restore) / [`remove`](Self::remove) address that
+/// same order. [`remove`](Self::remove) shifts every later version
+/// down by one (plain `Vec` removal), so a cached index is only valid
+/// until the next removal — re-read it via
+/// [`list_names`](Self::list_names) / [`get`](Self::get) rather than
+/// caching across mutations. Generic over the clip type `C` with no
+/// bound on the struct itself; the `Clone` / `Clone + 'static` bounds
+/// live on the delegating methods, mirroring the methods they wrap.
+///
+/// # App field + UI follow-up (documented, not in this wave)
+///
+/// This wave is confined to `undo.rs`; mounting the container in the
+/// editor is the follow-up. Sketch (app state gets a field next to the
+/// stack and the undo mirror, and the versions UI drives it):
+///
+/// ```text
+/// // App state:  named_versions: NamedVersions<TimelineClip>,
+/// // Take (name input + button; `now_unix` from the app clock):
+/// //   named_versions.take(&stack, name, &mirror.borrow(), now_unix)?;
+/// //   // mirror.borrow() clones inside take_version; the created
+/// //   // version is at the returned index, listed via
+/// //   // list_names() / get(i) (name + created_unix_secs).
+/// // Restore (row button): restore into the mirror, then copy the
+/// // mirror back to the live list exactly as after undo/redo:
+/// //   if named_versions.restore(&mut stack, i, &mirror) {
+/// //       timeline_clips = mirror.borrow().clone();
+/// //   }
+/// // Delete (row button): named_versions.remove(i);
+/// ```
+///
+/// Until that lands, the container is exercised headlessly by the
+/// `named_versions_*` tests in this module.
+pub struct NamedVersions<C> {
+    versions: Vec<HistoryVersion<C>>,
+}
+
+impl<C> NamedVersions<C> {
+    /// Empty container (see also the `Default` impl).
+    pub fn new() -> Self {
+        Self {
+            versions: Vec::new(),
+        }
+    }
+
+    /// Whether no version is stored.
+    pub fn is_empty(&self) -> bool {
+        self.versions.is_empty()
+    }
+
+    /// Number of stored versions (indices `0..len()` are in range).
+    pub fn len(&self) -> usize {
+        self.versions.len()
+    }
+
+    /// Stored version at `index` (take order), or `None` when `index`
+    /// is out of range (including on an empty container). Read its
+    /// `name` / `created_unix_secs` / `clips` fields directly.
+    pub fn get(&self, index: usize) -> Option<&HistoryVersion<C>> {
+        self.versions.get(index)
+    }
+
+    /// Names of every stored version in storage (take) order, cloned.
+    /// Names are the trimmed forms stored by
+    /// [`CommandStack::take_version`] (see [`take`](Self::take)).
+    pub fn list_names(&self) -> Vec<String> {
+        self.versions
+            .iter()
+            .map(|version| version.name.clone())
+            .collect()
+    }
+
+    /// Drop the version at `index`, shifting later versions down by
+    /// one (see the type docs on index validity). Storage only: the
+    /// stack, its history, and any clip list are untouched. Returns
+    /// `false`, removing nothing, when `index` is out of range
+    /// (including on an empty container).
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.versions.len() {
+            return false;
+        }
+        self.versions.remove(index);
+        true
+    }
+}
+
+impl<C> Default for NamedVersions<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: Clone> NamedVersions<C> {
+    /// Take a named version of `clips` at `now_unix` (Unix seconds) and
+    /// store it, returning its index (the position [`get`](Self::get) /
+    /// [`restore`](Self::restore) / [`remove`](Self::remove) then use).
+    ///
+    /// Delegates construction to [`CommandStack::take_version`] — the
+    /// pure `&self` generic method (it needs nothing from the stack,
+    /// records no history, and leaves any pending redo branch intact):
+    /// the name is trimmed, an empty-after-trim name is an `Err`, and
+    /// `clips` is cloned into the version. Only on success is the
+    /// version pushed, so a failed take (`Err` propagated verbatim)
+    /// stores nothing and leaves the container untouched.
+    pub fn take(
+        &mut self,
+        stack: &CommandStack,
+        name: &str,
+        clips: &[C],
+        now_unix: i64,
+    ) -> Result<usize, String> {
+        let version = stack.take_version(name, clips, now_unix)?;
+        let index = self.versions.len();
+        self.versions.push(version);
+        Ok(index)
+    }
+}
+
+impl<C: Clone + 'static> NamedVersions<C> {
+    /// Restore the version at `index` into the shared clip list
+    /// `clips`, recording the restore on `stack` so it can itself be
+    /// undone (see [`CommandStack::restore_version`] for the full
+    /// semantics: one `Restore version {name}` entry via
+    /// [`CommandStack::execute`], redo branch cleared, `undo` returns
+    /// to the exact pre-restore list). The stored version is never
+    /// mutated (`&self`).
+    ///
+    /// Returns `false` — leaving the stack (both histories), `clips`,
+    /// and this container completely untouched, with no entry recorded
+    /// — when `index` is out of range (including on an empty
+    /// container); the range check runs before any delegation, so an
+    /// out-of-range restore cannot even clear a pending redo branch.
+    /// Callers whose live list is a plain `Vec` copy the mirror back
+    /// after a successful restore, as with undo/redo (see
+    /// [`CommandStack::restore_version`]).
+    pub fn restore(
+        &self,
+        stack: &mut CommandStack,
+        index: usize,
+        clips: &SharedClips<C>,
+    ) -> bool {
+        match self.get(index) {
+            Some(version) => stack.restore_version(version, clips),
+            None => false,
+        }
+    }
 }
 
 /// Undo/redo history. `undo` holds applied commands (most recent last);
@@ -2826,5 +2992,193 @@ mod tests {
             ["redo:before-version", "undo:before-version"]
         );
         assert!(!stack.can_undo());
+    }
+
+    // --- NamedVersions storage container (T1999, on T1708) ----------------
+
+    #[test]
+    fn named_versions_take_list_get_defaults_and_failed_take() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        let mut versions: NamedVersions<Clip> = NamedVersions::new();
+
+        // Empty container: new() and Default agree, everything is OOB.
+        assert!(versions.is_empty());
+        assert_eq!(versions.len(), 0);
+        assert!(versions.list_names().is_empty());
+        assert!(versions.get(0).is_none());
+        let defaulted: NamedVersions<Clip> = NamedVersions::default();
+        assert!(defaulted.is_empty());
+        assert_eq!(defaulted.len(), 0);
+        assert!(defaulted.get(0).is_none());
+
+        // Take delegates to stack.take_version: trimmed name, verbatim
+        // timestamp, cloned clips, returned index addresses get().
+        let live = clips.borrow().clone();
+        assert_eq!(
+            versions.take(&stack, "  Rough cut  ", &live, 1_700_000_000),
+            Ok(0)
+        );
+        assert_eq!(versions.len(), 1);
+        assert!(!versions.is_empty());
+        assert_eq!(versions.list_names(), ["Rough cut"]);
+        let first = versions.get(0).expect("index 0 was just taken");
+        assert_eq!(first.name, "Rough cut", "name stored trimmed");
+        assert_eq!(first.created_unix_secs, 1_700_000_000);
+        assert_eq!(
+            first.clips,
+            vec![Clip::new("c1", 0.0), Clip::new("c2", 100.0)]
+        );
+        assert!(versions.get(1).is_none(), "index == len is OOB");
+
+        // A second take appends after the first; later edits to the
+        // live list never leak into either stored version.
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        let live_after_move = clips.borrow().clone();
+        assert_eq!(
+            versions.take(&stack, "After move", &live_after_move, 42),
+            Ok(1)
+        );
+        assert_eq!(versions.list_names(), ["Rough cut", "After move"]);
+        assert_eq!(versions.get(0).unwrap().clips[0].start, 0.0);
+        assert_eq!(versions.get(1).unwrap().created_unix_secs, 42);
+        assert_eq!(versions.get(1).unwrap().clips, live_after_move);
+        // Taking recorded nothing: the only history entry is the move.
+        assert_eq!((stack.undo_len(), stack.redo_len()), (1, 0));
+
+        // Failed take (empty-after-trim name) propagates take_version's
+        // Err verbatim and stores nothing.
+        assert_eq!(
+            versions.take(&stack, "  \t\n ", &live_after_move, 7),
+            Err("version name must not be empty".to_string())
+        );
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions.list_names(), ["Rough cut", "After move"]);
+    }
+
+    #[test]
+    fn named_versions_restore_roundtrip_via_stack_and_mirror() {
+        // `clips` is the undo mirror; `live` is the plain-Vec live list
+        // the app copies the mirror back into after restore/undo/redo
+        // (the mirror pattern in `restore_version`'s docs).
+        let clips = demo_clips();
+        let mut live = clips.borrow().clone();
+        let initial = live.clone();
+        let mut stack = CommandStack::new();
+        let mut versions: NamedVersions<Clip> = NamedVersions::new();
+
+        let index = versions
+            .take(&stack, "Rough cut", &live, 1_700_000_000)
+            .unwrap();
+        assert_eq!(index, 0);
+
+        // Diverge live + mirror from the version via a recorded move.
+        stack.execute(move_c1(&clips, 0.0, 20.0));
+        live = clips.borrow().clone();
+        assert_eq!(live[0].start, 20.0);
+        let pre_restore = live.clone();
+        let undo_len_before = stack.undo_len();
+
+        // Restore by index through the stack into the mirror, then
+        // mirror -> live copy-back.
+        assert!(versions.restore(&mut stack, index, &clips));
+        assert_eq!(
+            stack.peek_undo_label(),
+            Some("Restore version Rough cut")
+        );
+        assert_eq!(
+            stack.undo_len(),
+            undo_len_before + 1,
+            "restore is one history entry"
+        );
+        live = clips.borrow().clone();
+        assert_eq!(
+            live,
+            vec![Clip::new("c1", 0.0), Clip::new("c2", 100.0)],
+            "restore applies the stored version whole"
+        );
+
+        // Undoing the restore returns stack + mirror to the exact
+        // pre-restore list; redoing re-applies the version.
+        assert!(stack.undo());
+        live = clips.borrow().clone();
+        assert_eq!(live, pre_restore);
+        assert_eq!(
+            stack.peek_redo_label(),
+            Some("Restore version Rough cut")
+        );
+        assert!(stack.redo());
+        live = clips.borrow().clone();
+        assert_eq!(live[0].start, 0.0);
+
+        // Restore never mutates the stored version.
+        let stored = versions.get(index).unwrap();
+        assert_eq!(stored.name, "Rough cut");
+        assert_eq!(stored.created_unix_secs, 1_700_000_000);
+        assert_eq!(stored.clips, initial);
+    }
+
+    #[test]
+    fn named_versions_remove_shifts_and_oob_paths_leave_everything_untouched() {
+        let clips = demo_clips();
+        let mut stack = CommandStack::new();
+        let mut versions: NamedVersions<Clip> = NamedVersions::new();
+
+        let live = clips.borrow().clone();
+        assert_eq!(versions.take(&stack, "A", &live, 1).unwrap(), 0);
+        stack.execute(move_c1(&clips, 0.0, 10.0));
+        let live_after_move = clips.borrow().clone();
+        assert_eq!(
+            versions.take(&stack, "B", &live_after_move, 2).unwrap(),
+            1
+        );
+        assert_eq!(versions.list_names(), ["A", "B"]);
+
+        // OOB restore: false, and neither mirror nor history is
+        // touched — not even a pending redo branch (no entry recorded,
+        // redo not cleared by a delegated execute).
+        assert!(stack.undo()); // open a redo branch; c1 back to 0.0
+        assert_eq!((stack.undo_len(), stack.redo_len()), (0, 1));
+        let mirror_before = clips.borrow().clone();
+        assert!(!versions.restore(&mut stack, 2, &clips), "index == len");
+        assert!(!versions.restore(&mut stack, usize::MAX, &clips));
+        assert_eq!(*clips.borrow(), mirror_before);
+        assert_eq!(
+            (stack.undo_len(), stack.redo_len()),
+            (0, 1),
+            "failed restore records nothing and keeps the redo branch"
+        );
+        assert!(stack.redo(), "redo branch survived the failed restores");
+        assert_eq!(start_of(&clips, "c1"), 10.0);
+
+        // OOB remove: false, storage untouched.
+        assert!(!versions.remove(2));
+        assert!(!versions.remove(usize::MAX));
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions.list_names(), ["A", "B"]);
+
+        // In-range remove: true, later versions shift down by one and
+        // stay addressable by their new index.
+        assert!(versions.remove(0));
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions.list_names(), ["B"]);
+        let shifted = versions.get(0).unwrap();
+        assert_eq!(shifted.name, "B");
+        assert_eq!(shifted.created_unix_secs, 2);
+        assert_eq!(shifted.clips, live_after_move);
+        assert!(versions.get(1).is_none());
+
+        // Removing the last version empties the container; further
+        // remove/restore are plain OOB false.
+        assert!(versions.remove(0));
+        assert!(versions.is_empty());
+        assert_eq!(versions.len(), 0);
+        assert!(versions.list_names().is_empty());
+        assert!(!versions.remove(0));
+        let mirror_before = clips.borrow().clone();
+        let undo_len_before = stack.undo_len();
+        assert!(!versions.restore(&mut stack, 0, &clips));
+        assert_eq!(*clips.borrow(), mirror_before);
+        assert_eq!(stack.undo_len(), undo_len_before);
     }
 }

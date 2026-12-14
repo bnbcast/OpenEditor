@@ -1390,6 +1390,43 @@ pub fn autosave_path_for(project_path: &Path) -> PathBuf {
     }
 }
 
+/// The parent directory of `path`, when it has a non-empty one.
+///
+/// Pure path computation: this never touches the filesystem. It
+/// returns `None` when `path.parent()` is `None` (e.g. `""` or a
+/// root) or when the parent is empty — a bare file name such as
+/// `"movie.oreel"` has parent `Some("")` in `std`, which is filtered
+/// out here because an empty parent denotes the current directory
+/// rather than a directory to create or check. Otherwise the parent
+/// is returned as an owned [`PathBuf`].
+pub fn parent_dir_of(path: &Path) -> Option<PathBuf> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf())
+}
+
+/// Create the parent directory of `path` (including any missing
+/// ancestors) so a file can be written at `path`.
+///
+/// When `path` has no parent or an empty parent — a bare file name
+/// in the current working directory, e.g. `"movie.oreel"` — this is
+/// a no-op returning `Ok(())`: the current directory already exists
+/// and there is nothing to create (see [`parent_dir_of`], which
+/// filters the empty parent out). Otherwise the parent is created
+/// with `fs::create_dir_all`; on failure the returned error names
+/// the parent path that could not be created.
+pub fn ensure_parent_dir(path: &Path) -> std::result::Result<(), String> {
+    let Some(parent) = parent_dir_of(path) else {
+        return Ok(());
+    };
+    fs::create_dir_all(&parent).map_err(|err| {
+        format!(
+            "failed to create parent directory {}: {err}",
+            parent.display()
+        )
+    })
+}
+
 /// Seconds without a heartbeat before a project-lock holder is
 /// considered stale and its lock may be taken over (`PROJECT-LOCK-DESIGN.md`
 /// §3.1: heartbeat every 30 s, so this is 4 missed beats).
@@ -2923,6 +2960,62 @@ mod tests {
             autosave_path_for(Path::new("movie.oreel")),
             PathBuf::from("movie.autosave.oreel")
         );
+    }
+
+    #[test]
+    fn parent_dir_of_and_ensure_parent_dir_handle_no_parent_paths() {
+        // `parent_dir_of` is pure and filters the empty parent of a
+        // bare file name (and a missing parent) down to `None`.
+        assert_eq!(parent_dir_of(Path::new("movie.oreel")), None);
+        assert_eq!(parent_dir_of(Path::new("")), None);
+        assert_eq!(
+            parent_dir_of(Path::new("some").join("dir").join("movie.oreel").as_path()),
+            Some(Path::new("some").join("dir"))
+        );
+
+        // A file in the current working directory has nothing to
+        // create, so ensuring its parent is an `Ok` no-op.
+        assert_eq!(
+            ensure_parent_dir(Path::new("movie.oreel")),
+            Ok(()),
+            "bare file name in the cwd must be an Ok no-op"
+        );
+        assert_eq!(ensure_parent_dir(Path::new("")), Ok(()));
+    }
+
+    #[test]
+    fn ensure_parent_dir_creates_missing_nested_parents() {
+        let dir = temp_test_dir("t1990-ensure-parent-nested");
+        let nested = dir.join("a").join("b").join("c");
+        let target = nested.join("movie.oreel");
+        assert!(!nested.exists());
+
+        ensure_parent_dir(&target).unwrap();
+        assert!(nested.is_dir(), "nested parents must be created");
+        assert_eq!(parent_dir_of(&target), Some(nested.clone()));
+
+        // Idempotent: an existing parent stays an `Ok`.
+        ensure_parent_dir(&target).unwrap();
+        assert!(nested.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_parent_dir_parent_is_file_errors_naming_parent() {
+        let dir = temp_test_dir("t1990-ensure-parent-is-file");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let target = blocker.join("movie.oreel");
+
+        let err = ensure_parent_dir(&target).unwrap_err();
+        assert!(
+            err.contains(&blocker.display().to_string()),
+            "error {err:?} must name the parent path {}",
+            blocker.display()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // --- validate_project_file / validate_project_path (T877) ---

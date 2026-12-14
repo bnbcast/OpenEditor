@@ -34,8 +34,9 @@
 //! and [`mixdown_plan_hash`] fingerprints an extracted plan for
 //! preview render dedupe. Per-track stem extraction
 //! ([`mixdown_clips_for_track`] / [`stem_clips_by_track`], Migration
-//! 3.10.6 PARTIAL) isolates one timeline track at a time, and the
-//! Broadcast Wave helpers ([`bwf_bext_chunk`] /
+//! 3.10.6 PARTIAL) isolates one timeline track at a time,
+//! [`stem_export_plan`] pairs each stem with its track-name-derived
+//! file name, and the Broadcast Wave helpers ([`bwf_bext_chunk`] /
 //! [`insert_bext_into_wav`]) build and splice the EBU `bext` chunk
 //! into a finished WAV.
 
@@ -1556,6 +1557,69 @@ pub fn stem_filenames(names: &[&str], extension: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Stem export plan: one `(file_name, clips)` pair per stem track,
+/// ready to render track-by-track (feed each `clips` to
+/// [`build_timeline_mixdown_args`] with its `file_name` as the output
+/// path). This composes [`stem_clips_by_track`] (the clips, keyed by
+/// track `id`) with [`stem_filenames`] (the file names, derived from
+/// track *names*): the stems are extracted first, each stem's track
+/// `id` is looked up in `project.timeline.tracks` (first match wins)
+/// to recover that track's `name`, and the resulting names are passed
+/// to [`stem_filenames`] with `extension`, whose sanitization,
+/// extension handling, and collision deduping (`A.wav`,
+/// `A (2).wav`, ...) are inherited unchanged. The file names are then
+/// zipped against the stems' clips in stem order, so a file name
+/// never drifts from its track's clips.
+///
+/// Name lookup fallback: if no track in `project.timeline.tracks`
+/// matches a stem's `id`, the `id` itself is used as the name (and
+/// hence as the file-name base, after [`stem_filenames`]
+/// sanitization). For stems just produced by [`stem_clips_by_track`]
+/// from this same `project` the lookup always succeeds -- the ids
+/// are cloned from those very tracks -- so the fallback is a
+/// defensive, documented guarantee that the lookup stays total
+/// rather than panicking or dropping the stem. Note this is distinct
+/// from an empty matched name: a track whose `name` sanitizes away
+/// falls through to [`stem_filenames`]' own `track-{i + 1}` fallback,
+/// where `i` is the stem's index within this plan (not its timeline
+/// track index).
+///
+/// Order and omission follow [`stem_clips_by_track`]: timeline order,
+/// one entry per track yielding at least one clip. An empty result
+/// (no tracks, or no track yields a clip) yields an empty `Vec`.
+/// Pure: clones the project in memory (inside
+/// [`stem_clips_by_track`]), calls the resolver, touches no I/O; the
+/// caller owns turning each file name into an output path.
+pub fn stem_export_plan(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    extension: &str,
+) -> Vec<(String, Vec<MixdownClip>)> {
+    let stems = stem_clips_by_track(project, media_paths);
+    if stems.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = stems
+        .iter()
+        .map(|(track_id, _clips)| {
+            project
+                .timeline
+                .tracks
+                .iter()
+                .find(|track| track.id == *track_id)
+                .map_or_else(|| track_id.clone(), |track| track.name.clone())
+        })
+        .collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let filenames = stem_filenames(&name_refs, extension);
+    // `stem_filenames` yields exactly one file name per input name,
+    // so the zip pairs every stem with its own file name.
+    filenames
+        .into_iter()
+        .zip(stems.into_iter().map(|(_track_id, clips)| clips))
+        .collect()
 }
 
 /// FNV-1a 64 offset basis (fixed forever, so hashes are stable).
@@ -3764,6 +3828,131 @@ mod tests {
                 "names={names:?} extension={extension:?}"
             );
         }
+    }
+
+    // --- stem export plan (stem_clips_by_track + stem_filenames) -----------
+
+    #[test]
+    fn stem_export_plan_pairs_track_name_filenames_with_clips() {
+        // Mirrors `stem_clips_by_track_groups_counts_and_omits_empty_tracks`:
+        // t1 has two resolvable clips, t-missing misses the resolver,
+        // t-empty has no clips, t-muted is muted, and t5 has one clip.
+        // `fx_track` names a track after its id, so the names are
+        // overridden here to prove the file names come from the track
+        // `name` lookup by id -- not from the id itself.
+        let mut lead = fx_track(
+            "t1",
+            vec![fx_clip("c1", "m-a", "t1"), fx_clip("c2", "m-b", "t1")],
+        );
+        lead["name"] = serde_json::json!("Lead Vocal");
+        let mut muted = fx_one_clip_track("t-muted");
+        muted["name"] = serde_json::json!("Muted Guitar");
+        muted["muted"] = serde_json::json!(true);
+        let mut backing = fx_one_clip_track("t5");
+        backing["name"] = serde_json::json!("Backing/BV");
+        let project = fx_project(
+            vec![
+                lead,
+                fx_track("t-missing", vec![fx_clip("cm", "missing", "t-missing")]),
+                fx_track("t-empty", vec![]),
+                muted,
+                backing,
+            ],
+            vec![],
+            None,
+        );
+        let resolver = |media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        };
+
+        // ".WAV" also exercises `stem_filenames`' extension handling.
+        let plan = stem_export_plan(&project, &resolver, ".WAV");
+        let filenames: Vec<&str> = plan
+            .iter()
+            .map(|(filename, _clips)| filename.as_str())
+            .collect();
+        assert_eq!(filenames, ["Lead-Vocal.wav", "Backing-BV.wav"]);
+        // Clips stay paired with their own track, in timeline order.
+        assert_eq!(
+            fx_sources(&plan[0].1),
+            [PathBuf::from("media/m-a.wav"), PathBuf::from("media/m-b.wav")]
+        );
+        assert_eq!(fx_sources(&plan[1].1), [PathBuf::from("media/m-t5.wav")]);
+        for (filename, clips) in &plan {
+            assert!(
+                build_timeline_mixdown_args(clips, Path::new(filename.as_str())).is_ok(),
+                "stem {filename} must build"
+            );
+        }
+    }
+
+    #[test]
+    fn stem_export_plan_dedupes_duplicate_track_names() {
+        let mut first = fx_one_clip_track("t-a");
+        first["name"] = serde_json::json!("Lead");
+        let mut second = fx_one_clip_track("t-b");
+        second["name"] = serde_json::json!("Lead");
+        // The third track keeps `fx_track`'s default name (its id).
+        let project = fx_project(
+            vec![first, second, fx_one_clip_track("t-c")],
+            vec![],
+            None,
+        );
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        let plan = stem_export_plan(&project, &resolver, "wav");
+        let filenames: Vec<&str> = plan
+            .iter()
+            .map(|(filename, _clips)| filename.as_str())
+            .collect();
+        assert_eq!(filenames, ["Lead.wav", "Lead (2).wav", "t-c.wav"]);
+        // Deduping renames a stem, never re-pairs its clips.
+        assert_eq!(fx_sources(&plan[0].1), [PathBuf::from("media/m-t-a.wav")]);
+        assert_eq!(fx_sources(&plan[1].1), [PathBuf::from("media/m-t-b.wav")]);
+        assert_eq!(fx_sources(&plan[2].1), [PathBuf::from("media/m-t-c.wav")]);
+    }
+
+    #[test]
+    fn stem_export_plan_empty_and_empty_name_fallback() {
+        let resolver = |media_id: &str| Some(PathBuf::from(format!("media/{media_id}.wav")));
+
+        // No tracks at all, and no track yielding a clip: empty plan.
+        let empty = fx_project(vec![], vec![], None);
+        assert!(stem_export_plan(&empty, &resolver, "wav").is_empty());
+        let mut muted = fx_one_clip_track("t-muted");
+        muted["muted"] = serde_json::json!(true);
+        let inaudible = fx_project(
+            vec![
+                muted,
+                fx_track("t-missing", vec![fx_clip("cm", "missing", "t-missing")]),
+            ],
+            vec![],
+            None,
+        );
+        let missing_resolver = |media_id: &str| {
+            if media_id == "missing" {
+                None
+            } else {
+                Some(PathBuf::from(format!("media/{media_id}.wav")))
+            }
+        };
+        assert!(stem_export_plan(&inaudible, &missing_resolver, "wav").is_empty());
+
+        // An empty track name takes `stem_filenames`' fallback at the
+        // stem's plan index (second stem -> `track-2`), not the id.
+        let mut unnamed = fx_one_clip_track("t-unnamed");
+        unnamed["name"] = serde_json::json!("");
+        let project = fx_project(vec![fx_one_clip_track("t-first"), unnamed], vec![], None);
+        let plan = stem_export_plan(&project, &resolver, "wav");
+        let filenames: Vec<&str> = plan
+            .iter()
+            .map(|(filename, _clips)| filename.as_str())
+            .collect();
+        assert_eq!(filenames, ["t-first.wav", "track-2.wav"]);
     }
 
     // --- BWF bext chunk + insertion (Migration 3.10.6, PARTIAL)--------------

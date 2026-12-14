@@ -48,8 +48,11 @@
 //! `timeline.rs`'s `TimelineState.track_mixer` vec, which is not
 //! read or written here. `solo_safe`, model automation, rack effects/
 //! `extra`, and per-clip volumes are otherwise left untouched (the
-//! mixer-side automation lanes above are state-only and not bridged
-//! to the model yet).
+//! mixer-side automation lanes above are state-only in the sync
+//! paths — the pure conversions
+//! [`automation_offsets_to_model_volume`] /
+//! [`model_volume_to_automation_offsets`] added for them are not
+//! wired into any sync path either).
 //!
 //! Effective-gain rule (mirrors the web engine's
 //! `packages/core/src/audio/track-audibility.ts`, minus solo-safe,
@@ -115,13 +118,27 @@
 //! playing, not a dB offset added to it. The mixer types above are
 //! distinct from `model::AutomationPoint` /
 //! `model::TrackAutomation`, use dB offsets (rest `0` dB), and are
-//! **not** bridged yet: `mixer_state_*_from_tracks` leaves
-//! `MixerState::automation` empty and `apply_*` never reads or
-//! writes `Track.automation` (state-only for now, like the master
-//! limiter). A follow-up bridge must convert units *and* semantics
-//! (absolute-linear-replaces vs offset-adds) and translate
-//! [`TrackAutomation::track_index`] — a mixer row index here —
-//! through [`TrackMixerBinding`]s to project track indices.
+//! **not** wired into the sync paths yet:
+//! `mixer_state_*_from_tracks` leaves `MixerState::automation`
+//! empty and `apply_*` never reads or writes `Track.automation`
+//! (state-only for now, like the master limiter). Pure
+//! point-for-point conversions do exist (T1687):
+//! [`automation_offsets_to_model_volume_with_base`] /
+//! [`automation_offsets_to_model_volume`] and
+//! [`model_volume_to_automation_offsets_with_base`] /
+//! [`model_volume_to_automation_offsets`] convert units *and*
+//! semantics (absolute-linear-replaces vs offset-adds) for a
+//! single volume lane, given a base fader gain — see their docs
+//! for the documented lossy approximations (base frozen at
+//! conversion time, `0..4` / `-60..=12` dB saturation, the
+//! silence floor, and dropped point `extra`). Wiring them into
+//! the sync paths is still a follow-up: it must pick that base
+//! (the track fader at conversion time), decide lane
+//! presence/absence (`Option<TrackAutomation>`.`volume` vs the
+//! rest values), and translate [`TrackAutomation::track_index`]
+//! — a mixer row index here — through [`TrackMixerBinding`]s to
+//! project track indices. Pan automation and
+//! `Track.automation_mode` remain unbridged.
 //!
 //! Wire-up in the app crate: hold a [`MixerState`] field and, inside
 //! any panel/window, call [`render_mixer_panel`]:

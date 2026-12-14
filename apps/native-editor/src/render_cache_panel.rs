@@ -75,6 +75,25 @@
 //! [`RenderCachePanelState::plan_and_maybe_evict`] wires the two
 //! together for the panel's Evict button.
 //!
+//! Settings sync (T2007): [`sync_from_settings`] copies the
+//! persisted settings values (`render_cache_dir` /
+//! `render_cache_max_bytes` / `render_cache_enabled` in
+//! `crate::settings::Settings`, passed here as plain values so
+//! this module gains no `Settings` dependency) into the panel
+//! state, and [`settings_values_for_sync`] reads the state back
+//! in the same shape for the reverse write. A `None`/blank
+//! directory resolves to [`render_cache_dir`] (the same default
+//! resolution the settings field's `None` means — there is no
+//! `default_cache_dir` helper in this file; `render_cache_dir`
+//! is the helper `with_default_dir` uses), the limit goes
+//! through [`clamp_limit_bytes`], and `enabled` is stored
+//! verbatim. App twin-sync follow-up (integrator, `app.rs`):
+//! call `sync_from_settings` when settings load and whenever
+//! the settings window changes those fields, and write panel
+//! edits back via `settings_values_for_sync` through the
+//! `Settings` setters; honoring `enabled == false` (skip cache
+//! use/eviction) at the app sites is likewise the integrator's.
+//!
 //! Keyed entries (v2, migration 3.10.10 partial): before this
 //! section existed the file had no per-entry key, lookup, or store —
 //! invalidation was only the blunt clear/evict above. The v2 core
@@ -1757,6 +1776,13 @@ pub struct RenderCachePanelState {
     /// [`MIN_LIMIT_BYTES`]..=[`MAX_LIMIT_BYTES`] when set through
     /// [`set_limit_bytes`](Self::set_limit_bytes).
     pub limit_bytes: u64,
+    /// Whether the render cache is enabled (T2007), mirroring
+    /// `Settings::render_cache_enabled`; `true` on a fresh state
+    /// (the settings default). Stored and synced here via
+    /// [`sync_from_settings`]; the panel itself does not gate on
+    /// it — the app integrator honors `false` by skipping cache
+    /// use/eviction (see the module docs' settings-sync note).
+    pub enabled: bool,
     /// Cached [`dir_size_bytes`] snapshot shown by the size label;
     /// `None` until the first scan (see the type docs), stale
     /// thereafter until [`refresh_size`](Self::refresh_size) runs.
@@ -1795,6 +1821,7 @@ impl RenderCachePanelState {
         Self {
             dir: dir.into(),
             limit_bytes: DEFAULT_LIMIT_BYTES,
+            enabled: true,
             size_bytes: None,
             file_count: None,
             extension_stats: None,
@@ -2031,6 +2058,100 @@ impl Default for RenderCachePanelState {
     fn default() -> Self {
         Self::with_default_dir()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settings sync (T2007)
+// ---------------------------------------------------------------------------
+
+/// Copy persisted settings values into `state`: the settings-side
+/// half of the panel/settings twin-sync (the reverse read is
+/// [`settings_values_for_sync`]). The values arrive as plain
+/// arguments — `crate::settings::Settings`' `render_cache_dir` /
+/// `render_cache_max_bytes` / `render_cache_enabled` — so this
+/// module does not depend on the `Settings` type.
+///
+/// Directory: `Some` values are trimmed and, when non-blank
+/// after trimming, stored as the state's `dir`. `None` and blank
+/// (`""` / whitespace-only) values resolve to the default
+/// directory via [`render_cache_dir`] — the same resolution the
+/// settings field's `None` denotes ("no user-supplied directory,
+/// so the panel's default applies"), and the helper
+/// [`RenderCachePanelState::with_default_dir`] constructs from
+/// (this file has no separate `default_cache_dir` helper). This
+/// deliberately does **not** keep the current directory: syncing
+/// a cleared settings override must move the panel back to the
+/// default root, not strand it on a stale custom path. When the
+/// resolved directory differs from the current one, the cached
+/// size snapshots (`size_bytes` / `file_count` /
+/// `extension_stats`) are reset to `None` (unknown, lazy as at
+/// construction) so the panel rescans the new directory instead
+/// of showing the old one's size under the new location; an
+/// unchanged directory keeps its snapshot, so repeated syncs
+/// with identical settings never invalidate a scan. No
+/// filesystem walk or creation happens here either way.
+///
+/// Limit: stored through
+/// [`RenderCachePanelState::set_limit_bytes`], i.e. clamped by
+/// [`clamp_limit_bytes`] to
+/// [`MIN_LIMIT_BYTES`]..=[`MAX_LIMIT_BYTES`] (so `0` becomes the
+/// minimum, never "unlimited" — `enabled` is the off switch).
+/// `enabled` is stored verbatim in
+/// [`RenderCachePanelState::enabled`].
+///
+/// App twin-sync follow-up (integrator, `app.rs` — not done
+/// here): call this when settings load and whenever the
+/// settings window edits the render-cache fields, and write
+/// panel edits back with [`settings_values_for_sync`] through
+/// the `Settings` setters. Note the reverse direction is lossy
+/// for the default case: syncing `None` here resolves to the
+/// concrete default path, so reading the state back yields
+/// `Some(<default path>)`, not `None`.
+pub fn sync_from_settings(
+    state: &mut RenderCachePanelState,
+    dir: Option<&str>,
+    max_bytes: u64,
+    enabled: bool,
+) {
+    let dir = match dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => render_cache_dir(),
+    };
+    if dir != state.dir {
+        state.dir = dir;
+        state.size_bytes = None;
+        state.file_count = None;
+        state.extension_stats = None;
+    }
+    state.set_limit_bytes(max_bytes);
+    state.enabled = enabled;
+}
+
+/// Read `state` back in settings shape — the reverse of
+/// [`sync_from_settings`], for writing panel edits into
+/// `Settings` (`render_cache_dir` / `render_cache_max_bytes` /
+/// `render_cache_enabled`, through their setters, which trim
+/// and clamp again as belt-and-braces): the directory as
+/// `Some(state.dir.to_string_lossy())` when the stored path is
+/// non-empty, else `None`; the limit verbatim from
+/// [`RenderCachePanelState::limit_bytes`] (already clamped when
+/// set through the setter/sync, returned as-is if a caller
+/// hand-set the field out of range); and `enabled` verbatim
+/// from [`RenderCachePanelState::enabled`].
+///
+/// Lossy edges, by design: a non-UTF-8 directory path comes back
+/// with replacement characters (the settings side stores
+/// strings), and a state synced from a `None` settings directory
+/// reads back as `Some(<resolved default path>)` — writing that
+/// back through `Settings::set_render_cache_dir` materializes
+/// the default as an explicit override string.
+pub fn settings_values_for_sync(state: &RenderCachePanelState) -> (Option<String>, u64, bool) {
+    let dir = if state.dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(state.dir.to_string_lossy().into_owned())
+    };
+    (dir, state.limit_bytes, state.enabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2703,6 +2824,141 @@ mod tests {
         assert_eq!(state.size_label(), "0 B (0 files)");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_from_settings_sets_trimmed_dir_clamped_limit_and_enabled() {
+        // T2007 fixtures: plain paths only — sync is pure
+        // assignment (no walk, no creation), so the directories
+        // need not exist.
+        let base = temp_dir("sync-settings");
+        let cache = base.join("cache");
+        let other = base.join("other-cache");
+
+        // Fresh states default to enabled (the settings default),
+        // whatever constructor built them.
+        assert!(RenderCachePanelState::new(&cache).enabled);
+        assert!(RenderCachePanelState::with_limit_bytes(&cache, 1).enabled);
+        assert!(RenderCachePanelState::with_default_dir().enabled);
+        assert!(RenderCachePanelState::default().enabled);
+
+        let mut state = RenderCachePanelState::new(&cache);
+        // A scanned snapshot belonging to the old directory...
+        state.size_bytes = Some(7);
+        state.file_count = Some(2);
+        state.extension_stats = Some(Vec::new());
+
+        // ...is invalidated when sync moves the directory,
+        // the trimmed Some dir is stored, 0 clamps up to the
+        // minimum, and enabled is stored verbatim (false).
+        let padded = format!("  {}  ", other.display());
+        sync_from_settings(&mut state, Some(&padded), 0, false);
+        assert_eq!(state.dir, other);
+        assert_eq!(state.limit_bytes, MIN_LIMIT_BYTES);
+        assert_eq!(state.limit_bytes, clamp_limit_bytes(0));
+        assert!(!state.enabled);
+        assert_eq!(state.size_bytes, None, "snapshot invalidated on dir change");
+        assert_eq!(state.file_count, None);
+        assert_eq!(state.extension_stats, None);
+        assert!(!other.exists(), "sync never creates the directory");
+
+        // Re-syncing the same directory keeps a fresh snapshot,
+        // clamps the top end the same way, and stores true.
+        state.size_bytes = Some(3);
+        state.file_count = Some(1);
+        sync_from_settings(&mut state, Some(&padded), u64::MAX, true);
+        assert_eq!(state.dir, other);
+        assert_eq!(state.limit_bytes, MAX_LIMIT_BYTES);
+        assert!(state.enabled);
+        assert_eq!(state.size_bytes, Some(3), "same-dir sync keeps the snapshot");
+        assert_eq!(state.file_count, Some(1));
+
+        // An in-range limit passes through clamp_limit_bytes
+        // unchanged.
+        sync_from_settings(&mut state, Some(&padded), 600_000_000, true);
+        assert_eq!(state.limit_bytes, 600_000_000);
+    }
+
+    #[test]
+    fn sync_from_settings_none_and_blank_resolve_to_default_dir() {
+        // T2007: None (the settings field's "no override") and
+        // blank Some values both resolve through
+        // render_cache_dir() — the helper with_default_dir uses —
+        // rather than keeping the current custom directory.
+        let base = temp_dir("sync-settings-default");
+        let custom = base.join("custom-cache");
+        let mut state = RenderCachePanelState::new(&custom);
+
+        for dir in [None, Some(""), Some("   "), Some("\t \n")] {
+            sync_from_settings(&mut state, dir, DEFAULT_LIMIT_BYTES, true);
+            assert_eq!(state.dir, render_cache_dir(), "dir arg: {dir:?}");
+            assert_eq!(
+                state.dir,
+                RenderCachePanelState::with_default_dir().dir,
+                "dir arg: {dir:?}"
+            );
+            // Reset to the custom path so each iteration proves
+            // the default resolution from a non-default start.
+            state.dir = custom.clone();
+        }
+    }
+
+    #[test]
+    fn settings_values_for_sync_reverse_reads_state() {
+        // T2007 reverse read: (dir string, limit_bytes, enabled).
+        let base = temp_dir("sync-values");
+        let cache = base.join("cache");
+        let mut state = RenderCachePanelState::new(&cache);
+
+        // Defaults: the constructor's dir/limit, enabled true.
+        let (dir, limit, enabled) = settings_values_for_sync(&state);
+        assert_eq!(dir, Some(cache.to_string_lossy().into_owned()));
+        assert_eq!(limit, DEFAULT_LIMIT_BYTES);
+        assert!(enabled);
+
+        // After a sync, the reverse read reproduces the synced
+        // settings shape (trimmed dir, clamped limit, enabled),
+        // and feeding it into a fresh state round-trips.
+        // (A temp-dir fixture path, not a literal: PathBuf
+        // separators are platform-specific, so a "/tmp/..." literal
+        // would not round-trip byte-for-byte on Windows.)
+        let other = base.join("other-cache");
+        let padded = format!("  {}  ", other.display());
+        sync_from_settings(&mut state, Some(&padded), 10 * GIB_BYTES, false);
+        let values = settings_values_for_sync(&state);
+        let expected_dir = other.to_string_lossy().into_owned();
+        assert_eq!(values.0.as_deref(), Some(expected_dir.as_str()));
+        assert_eq!(values.1, 10 * GIB_BYTES);
+        assert!(!values.2);
+
+        let mut round_tripped = RenderCachePanelState::new(&base);
+        sync_from_settings(
+            &mut round_tripped,
+            values.0.as_deref(),
+            values.1,
+            values.2,
+        );
+        assert_eq!(round_tripped.dir, state.dir);
+        assert_eq!(round_tripped.limit_bytes, state.limit_bytes);
+        assert_eq!(round_tripped.enabled, state.enabled);
+
+        // An empty stored path reads back as None; limit and
+        // enabled still read verbatim.
+        state.dir = PathBuf::new();
+        let (dir, limit, enabled) = settings_values_for_sync(&state);
+        assert_eq!(dir, None);
+        assert_eq!(limit, 10 * GIB_BYTES);
+        assert!(!enabled);
+
+        // Documented lossy edge: syncing None resolves to the
+        // concrete default path, so the reverse read is
+        // Some(<default>), not None.
+        sync_from_settings(&mut state, None, DEFAULT_LIMIT_BYTES, true);
+        let (dir, _, _) = settings_values_for_sync(&state);
+        assert_eq!(
+            dir,
+            Some(render_cache_dir().to_string_lossy().into_owned())
+        );
     }
 
     #[test]

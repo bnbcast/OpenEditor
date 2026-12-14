@@ -796,6 +796,87 @@ pub fn running_job_id(queue: &ExportQueue) -> Option<ExportJobId> {
     queue.running_job_id()
 }
 
+/// Terminal outcome of one claimed job, handed to
+/// [`finish_job_and_claim_next`] (T1993). It mirrors the three terminal
+/// [`JobState`] variants and is translated onto the existing per-job
+/// write-backs (`finish_claimed` for `Done` / `Failed`, and
+/// `finish_as_cancelled` for `Cancelled`) -- there is no separate
+/// outcome-to-state assignment anywhere else.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobOutcome {
+    /// The runner succeeded: `Running` -> [`JobState::Done`].
+    Done {
+        /// Produced output file.
+        path: PathBuf,
+    },
+    /// The runner returned an error: `Running` -> [`JobState::Failed`].
+    Failed {
+        /// Human-readable failure message from the runner.
+        error: String,
+    },
+    /// The run was cancelled: `Running` -> [`JobState::Cancelled`].
+    Cancelled,
+}
+
+/// Finish one job and claim the next queued job (T1993): apply the
+/// terminal transition for `outcome` to `job_id`, then claim the next
+/// job single-flight and return the claimed job's id.
+///
+/// The transition reuses the existing per-job write-backs verbatim --
+/// this helper contains no state-assignment logic of its own:
+/// `Done { path }` and `Failed { error }` go through `finish_claimed`
+/// as `Ok(path)` / `Err(error)`, and `Cancelled` goes through
+/// `finish_as_cancelled` (the [`ExportRunner`] write-back). Those
+/// write-backs act only on a job that is still [`JobState::Running`],
+/// so:
+///
+/// - a `Running` job becomes the terminal state for `outcome`;
+/// - an already-terminal job (`Done` / `Failed` / `Cancelled`) is
+///   left untouched -- its original state (path / error) is preserved,
+///   never overwritten by a late outcome;
+/// - an unknown `job_id` touches nothing (no job is created or
+///   removed);
+/// - a [`JobState::Queued`] job is likewise not finished by these
+///   write-backs (they write back claimed jobs only). Pass a claimed
+///   `Running` job -- or an already-terminal / unknown id whose late
+///   write-back is discarded -- not a queued one; to stop queued work
+///   outright use [`ExportQueue::cancel`].
+///
+/// The claim is then evaluated regardless of whether the transition
+/// above applied (running, already-terminal, unknown, or queued), via
+/// the shared `claim_next_single_flight` guard, and its result is
+/// returned as `Option<ExportJobId>` (the claim's cloned
+/// `ExportSettings` is discarded -- read the claimed job back with
+/// [`ExportQueue::get`] if needed): when any job is
+/// [`JobState::Running`] (e.g. another job is still running) the
+/// claim refuses with `None` and leaves every queued job untouched;
+/// otherwise the first claimable queued job flips
+/// `Queued -> Running { progress01: 0.0 }` and `Some(id)` is returned,
+/// or `None` when nothing is queued. In particular, finishing the
+/// sole running job with nothing behind it returns `None` (the job is
+/// still terminal), and an unknown or already-terminal `job_id` still
+/// claims the next job whenever nothing is running -- both pinned by
+/// the tests below.
+///
+/// Atomicity: both steps happen under the caller's `&mut ExportQueue`
+/// borrow, so for a shared `Arc<Mutex<ExportQueue>>` hold the queue
+/// lock across this call and finish-plus-claim is a single lock hold
+/// no other claimant can interleave with.
+pub fn finish_job_and_claim_next(
+    queue: &mut ExportQueue,
+    job_id: ExportJobId,
+    outcome: JobOutcome,
+) -> Option<ExportJobId> {
+    match outcome {
+        JobOutcome::Done { path } => queue.finish_claimed(job_id, Ok(path)),
+        JobOutcome::Failed { error } => queue.finish_claimed(job_id, Err(error)),
+        JobOutcome::Cancelled => queue.finish_as_cancelled(job_id),
+    }
+    queue
+        .claim_next_single_flight()
+        .map(|(claimed_id, _settings)| claimed_id)
+}
+
 /// Exact output-path equality for the collision guards (T919): lossy
 /// UTF-8 string equality of the two paths (`a/b.mp4` equals only
 /// `a/b.mp4`). Deliberately no canonicalization, case folding, or
@@ -7197,5 +7278,190 @@ mod tests {
 
         assert_eq!(queued_count(&queue), 2);
         assert_eq!(queued_count(&queue), queue_stats(&queue).queued);
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_finishes_running_job_and_claims_next() {
+        // T1993: a Running job finished with Done becomes Done via the
+        // existing `finish_claimed` write-back, and the next queued job
+        // is claimed in the same call (Queued -> Running { 0.0 }).
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("a.mp4"), "a");
+        let next = queue.enqueue(settings("b.mp4"), "b");
+        let later = queue.enqueue(settings("c.mp4"), "c");
+        queue.jobs[0].state = JobState::Running { progress01: 0.4 };
+
+        let claimed = finish_job_and_claim_next(
+            &mut queue,
+            running,
+            JobOutcome::Done {
+                path: PathBuf::from("a.mp4"),
+            },
+        );
+
+        assert_eq!(claimed, Some(next));
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("a.mp4")
+            }
+        );
+        assert_eq!(
+            queue.get(next).unwrap().state,
+            JobState::Running { progress01: 0.0 },
+            "the claimed next job is running at 0.0"
+        );
+        assert_eq!(queue.get(later).unwrap().state, JobState::Queued);
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_returns_none_when_no_job_is_queued() {
+        // T1993: finishing the only (running) job leaves it terminal
+        // and claims nothing when the queue behind it is empty.
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("a.mp4"), "a");
+        queue.jobs[0].state = JobState::Running { progress01: 0.75 };
+
+        let claimed = finish_job_and_claim_next(
+            &mut queue,
+            running,
+            JobOutcome::Failed {
+                error: "boom".to_string(),
+            },
+        );
+
+        assert_eq!(claimed, None);
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Failed {
+                error: "boom".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_with_unknown_id_still_claims_next() {
+        // T1993, documented semantics: an unknown id finishes nothing
+        // (no job created or removed) but the claim is still
+        // evaluated, so the first queued job is claimed when nothing
+        // is running.
+        let mut queue = ExportQueue::new();
+        let first = queue.enqueue(settings("a.mp4"), "a");
+        let second = queue.enqueue(settings("b.mp4"), "b");
+
+        let claimed = finish_job_and_claim_next(
+            &mut queue,
+            ExportJobId(999),
+            JobOutcome::Done {
+                path: PathBuf::from("ghost.mp4"),
+            },
+        );
+
+        assert_eq!(claimed, Some(first), "unknown id: claim still evaluated");
+        assert_eq!(queue.len(), 2, "unknown id creates/removes no job");
+        assert_eq!(
+            queue.get(first).unwrap().state,
+            JobState::Running { progress01: 0.0 }
+        );
+        assert_eq!(queue.get(second).unwrap().state, JobState::Queued);
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_with_already_terminal_job_preserves_it_and_claims_next() {
+        // T1993, documented semantics: an already-terminal job is not
+        // overwritten by the late outcome (existing write-back no-op),
+        // but the claim is still evaluated and claims the next queued
+        // job when nothing is running.
+        let mut queue = ExportQueue::new();
+        let done = queue.enqueue(settings("a.mp4"), "a");
+        let next = queue.enqueue(settings("b.mp4"), "b");
+        let later = queue.enqueue(settings("c.mp4"), "c");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+
+        let claimed = finish_job_and_claim_next(
+            &mut queue,
+            done,
+            JobOutcome::Failed {
+                error: "late failure".to_string(),
+            },
+        );
+
+        assert_eq!(claimed, Some(next));
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("a.mp4")
+            },
+            "already-terminal job keeps its original state"
+        );
+        assert_eq!(
+            queue.get(next).unwrap().state,
+            JobState::Running { progress01: 0.0 }
+        );
+        assert_eq!(queue.get(later).unwrap().state, JobState::Queued);
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_cancelled_outcome_claims_next() {
+        // T1993: the Cancelled outcome goes through the existing
+        // `finish_as_cancelled` write-back, then claims the next job.
+        let mut queue = ExportQueue::new();
+        let running = queue.enqueue(settings("a.mp4"), "a");
+        let next = queue.enqueue(settings("b.mp4"), "b");
+        queue.jobs[0].state = JobState::Running { progress01: 0.9 };
+
+        let claimed = finish_job_and_claim_next(&mut queue, running, JobOutcome::Cancelled);
+
+        assert_eq!(claimed, Some(next));
+        assert_eq!(queue.get(running).unwrap().state, JobState::Cancelled);
+        assert_eq!(
+            queue.get(next).unwrap().state,
+            JobState::Running { progress01: 0.0 }
+        );
+    }
+
+    #[test]
+    fn finish_job_and_claim_next_claim_refused_while_another_job_is_running() {
+        // T1993: the claim half is the single-flight claim, so while
+        // another job is still Running nothing is claimed (the queued
+        // job stays Queued) even though the finished job's write-back
+        // was evaluated -- here it is already terminal, so it is
+        // preserved verbatim too.
+        let mut queue = ExportQueue::new();
+        let done = queue.enqueue(settings("a.mp4"), "a");
+        let running = queue.enqueue(settings("b.mp4"), "b");
+        let queued = queue.enqueue(settings("c.mp4"), "c");
+        queue.jobs[0].state = JobState::Done {
+            path: PathBuf::from("a.mp4"),
+        };
+        queue.jobs[1].state = JobState::Running { progress01: 0.5 };
+
+        let claimed = finish_job_and_claim_next(
+            &mut queue,
+            done,
+            JobOutcome::Done {
+                path: PathBuf::from("late.mp4"),
+            },
+        );
+
+        assert_eq!(claimed, None, "single-flight: another job is running");
+        assert_eq!(
+            queue.get(done).unwrap().state,
+            JobState::Done {
+                path: PathBuf::from("a.mp4")
+            }
+        );
+        assert_eq!(
+            queue.get(running).unwrap().state,
+            JobState::Running { progress01: 0.5 },
+            "the still-running job is untouched"
+        );
+        assert_eq!(
+            queue.get(queued).unwrap().state,
+            JobState::Queued,
+            "nothing is claimed while a job is running"
+        );
     }
 }

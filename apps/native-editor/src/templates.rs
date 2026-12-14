@@ -1065,6 +1065,29 @@ pub fn template_detail_text(spec: &TemplateSpec) -> String {
     )
 }
 
+/// One-line appearance summary of `spec` for a card, list row or
+/// tooltip, in the exact format `"{W}x{H} · {duration label} · {n}
+/// clips"` (the separator is space, `·`, space), e.g.
+/// `"1920x1080 · 10s · 1 clip"` for `builtin-youtube-intro` and
+/// `"1920x1080 · 30s · 6 clips"` for the slideshow.
+///
+/// The width/height come from [`TemplateSpec::dimensions`], the
+/// duration label from [`template_total_duration_label`] (a seconds
+/// label such as `"30s"` / `"60s"`, not [`TemplateSpec::duration_label`]'s
+/// `"1m"` form), and the count from [`template_clip_count`] (media
+/// placeholder slots plus non-blank text slots). The noun is the
+/// singular `"clip"` only for a count of exactly 1 (`"1 clip"`);
+/// every other count, including 0, takes the plural `"clips"`.
+pub fn template_appearance_summary(spec: &TemplateSpec) -> String {
+    let (width, height) = spec.dimensions();
+    let clip_count = template_clip_count(spec);
+    let clip_word = if clip_count == 1 { "clip" } else { "clips" };
+    format!(
+        "{width}x{height} · {} · {clip_count} {clip_word}",
+        template_total_duration_label(spec)
+    )
+}
+
 /// Built-in templates whose media-placeholder count
 /// ([`TemplateSpec::media_placeholder_count`]) is at least `min_media`,
 /// in [`BUILTIN_TEMPLATES`] order. `templates_matching_media_count(0)`
@@ -4549,6 +4572,63 @@ mod tests {
             assert!(detail.contains(template.description), "{id}: {detail}");
             assert!(!detail.ends_with('\n'), "{id}");
         }
+    }
+
+    #[test]
+    fn template_appearance_summary_pins_builtin_literals() {
+        // builtin-youtube-intro: 1920x1080 (Horizontal), 10s, and
+        // 1 placeholder whose sole text slot is non-blank (0 media +
+        // 1 text = 1 clip, singular).
+        assert_eq!(
+            template_appearance_summary(spec("builtin-youtube-intro")),
+            "1920x1080 · 10s · 1 clip"
+        );
+        // builtin-tiktok-promo: 1080x1920 (Vertical), 15s, 1 clip.
+        assert_eq!(
+            template_appearance_summary(spec("builtin-tiktok-promo")),
+            "1080x1920 · 15s · 1 clip"
+        );
+        // builtin-slideshow: 1920x1080, 30s, 5 media + 1 caption = 6 clips.
+        assert_eq!(
+            template_appearance_summary(spec("builtin-slideshow")),
+            "1920x1080 · 30s · 6 clips"
+        );
+        // builtin-quote-card: 1080x1080 (Square), 10s, 2 clips.
+        assert_eq!(
+            template_appearance_summary(spec("builtin-quote-card")),
+            "1080x1080 · 10s · 2 clips"
+        );
+    }
+
+    #[test]
+    fn template_appearance_summary_matches_helper_values_for_all_builtins() {
+        for template in BUILTIN_TEMPLATES {
+            let (width, height) = template.dimensions();
+            let clip_count = template_clip_count(template);
+            let expected = format!(
+                "{width}x{height} · {} · {clip_count} {}",
+                template_total_duration_label(template),
+                if clip_count == 1 { "clip" } else { "clips" }
+            );
+            assert_eq!(
+                template_appearance_summary(template),
+                expected,
+                "{}",
+                template.id
+            );
+        }
+
+        // Zero clips takes the plural: an empty spec (0 placeholders,
+        // no text slots, 0s) on a Horizontal builtin id.
+        let mut empty = *spec("builtin-lower-third");
+        empty.duration_secs = 0;
+        empty.placeholder_count = 0;
+        empty.text_slots = &[];
+        assert_eq!(template_clip_count(&empty), 0);
+        assert_eq!(
+            template_appearance_summary(&empty),
+            "1920x1080 · 0s · 0 clips"
+        );
     }
 
     #[test]

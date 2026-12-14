@@ -1637,6 +1637,13 @@ pub struct NativeEditorApp {
     /// beside `effect_state` in the color window; daylight-neutral by
     /// default, so adoption is behaviour-neutral until touched.
     color_wb: crate::color::ColorPanelState,
+    /// User-picked `.cube` 3D LUT state (T1978 mount of T1744):
+    /// hosted in `color_window` via
+    /// `crate::color::render_lut_picker_section`, fed by that
+    /// window's rfd picker; blank (inactive) by default. Preview
+    /// application is deliberately pending — see the skip note in
+    /// `central_preview_ui`.
+    pub lut_picker: crate::color::LutPickerState,
     effects_open: bool,
     color_open: bool,
     /// AI chat state (T757); panel Send routes to the worker below
@@ -1823,6 +1830,7 @@ impl NativeEditorApp {
             transitions_open: false,
             effect_state: crate::effects::EffectState::default(),
             color_wb: crate::color::ColorPanelState::default(),
+            lut_picker: crate::color::LutPickerState::default(),
             effects_open: false,
             color_open: false,
             ai_chat_state: {
@@ -3382,6 +3390,14 @@ impl NativeEditorApp {
     /// preview today. WB is a CPU grade (`apply_white_balance_to_frame`)
     /// earmarked for the export/stills follow-up; the sliders only
     /// edit panel state for now.
+    ///
+    /// LUT picker (T1978 mount of T1744): the section below renders
+    /// `lut_picker` after the WB controls; its "Choose LUT file…"
+    /// button is the app-side rfd dialog `color.rs` delegates to
+    /// (the share-window pattern: `.cube` filter, Android stub),
+    /// feeding the pick to `LutPickerState::set_selected_path`.
+    /// Preview application of the picked LUT is pending by design
+    /// (skip note in `central_preview_ui`).
     fn color_window(&mut self, ctx: &egui::Context) {
         if !self.color_open {
             return;
@@ -3414,6 +3430,32 @@ impl NativeEditorApp {
                     )
                     .weak(),
                 );
+                ui.separator();
+                // LUT picker (T1978 mount of T1744): `color.rs` opens
+                // no dialog, so the app-side picker lives here,
+                // mirroring the share-window rfd pattern (`pick_file`
+                // + filter) with its Android cfg stub.
+                if ui.button("Choose LUT file…").clicked() {
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Choose LUT file")
+                            .add_filter("3D LUT (.cube)", &["cube"])
+                            .pick_file();
+                        if let Some(path) = picked {
+                            // A load failure is stored in the
+                            // picker's `error` and shown by the
+                            // section rendered just below.
+                            let _ = self.lut_picker.set_selected_path(path);
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        self.status_line =
+                            "File picker not available on Android yet".to_string();
+                    }
+                }
+                crate::color::render_lut_picker_section(ui, &mut self.lut_picker);
             });
         self.color_open = open;
     }
@@ -8064,6 +8106,12 @@ impl NativeEditorApp {
                     scopes_reserve += 20.0 + crate::color::VECTORSCOPE_HEIGHT;
                 }
             }
+            // T1978: one row for the LUT status label painted below
+            // the pane when the picker is active (same anti-push-out
+            // rationale as the scopes reserve above).
+            if self.lut_picker.is_active() {
+                scopes_reserve += 20.0;
+            }
             let preview_h = (avail.y - reserve - scopes_reserve).max(60.0);
             // Rect the pane's `vertical` inherits (its first widget is the
             // picture), captured before `preview.ui` runs: PreviewPane has
@@ -8075,6 +8123,26 @@ impl NativeEditorApp {
                 preview_pane_rect = ui.available_rect_before_wrap();
                 self.preview.ui(ui);
             });
+
+            // LUT preview status (T1978 mount of T1744/T1971,
+            // skip-apply decision): `PreviewPane::set_program_frame_rgba`
+            // (T1974) is NOT display-only — it retains the supplied
+            // pixels via `retain_frame_rgba`, overwriting the retained
+            // source frame `PreviewPane::frame_rgba` returns. Feeding
+            // it `preview::preview_frame_with_lut(...)` here would
+            // therefore grade the retained buffer in place, and the
+            // next frame would grade the already-graded pixels again
+            // (double-apply); the pane has no retained-frame sequence
+            // number for pumped frames (T1917) to guard "changed
+            // since last apply", and the pool-thumbnail slot is the
+            // wrong slot. So this wave deliberately does NOT call the
+            // setter: the picker is mounted (color window) and this
+            // row only reports it. Wiring the apply needs a
+            // display-only texture path or a retained-frame seq guard
+            // in `preview.rs` first.
+            if self.lut_picker.is_active() {
+                ui.label("LUT active (preview apply pending)");
+            }
 
             // Colour scopes (T1968 mount of T1738): a small toggle
             // row above the scopes paint — checkbox labels are the
@@ -10268,6 +10336,82 @@ mod tests {
     }
 
     #[test]
+    fn blank_lut_picker_starts_inactive_default() {
+        // T1978: `blank()` (the sole constructor) seeds the mounted
+        // LUT picker empty/inactive, mirroring the scopes/WB idle
+        // seeds, so adoption is behaviour-neutral until a `.cube`
+        // is picked in the color window.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.lut_picker,
+            crate::color::LutPickerState::default()
+        );
+        assert!(!app.lut_picker.is_active());
+    }
+
+    #[test]
+    fn color_window_renders_lut_picker_and_preview_status_skips_apply() {
+        // T1978 headless mounts (the `color_window` / scopes-test
+        // patterns above): an active picker renders in the color
+        // window without a click mutating it, and `central_preview_ui`
+        // reports-then-skips — the retained frame installed via the
+        // T1974 setter is byte-identical after two preview frames, so
+        // no LUT grade (let alone a double grade) has been applied
+        // to the retained source.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Active picker by hand: an all-white size-2 LUT — applying
+        // it would change any pixel, so the retained-frame assertion
+        // below distinguishes skip-apply from an identity no-op.
+        app.lut_picker = crate::color::LutPickerState {
+            selected_path: Some(PathBuf::from("look.cube")),
+            lut: Some(
+                crate::color::Lut3d::new(2, vec![255_u8; 24]).expect("valid LUT"),
+            ),
+            intensity: 1.0,
+            error: None,
+        };
+        assert!(app.lut_picker.is_active());
+        let snapshot = app.lut_picker.clone();
+
+        app.color_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.color_window(ctx),
+        );
+        assert!(app.color_open, "headless render must not close the window");
+        assert_eq!(app.lut_picker, snapshot, "unclicked render is state-neutral");
+
+        let rgba: Vec<u8> = (0..16).collect();
+        assert!(app.preview.set_program_frame_rgba(&ctx, &rgba, 2, 2));
+        assert_eq!(app.preview.frame_rgba(), Some((rgba.as_slice(), 2, 2)));
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.central_preview_ui(ctx),
+            );
+        }
+        assert_eq!(
+            app.preview.frame_rgba(),
+            Some((rgba.as_slice(), 2, 2)),
+            "preview apply is pending-skip: retained source untouched"
+        );
+        assert_eq!(app.lut_picker, snapshot);
+    }
+
+    #[test]
     fn update_mcp_mirrors_timeline_clips_before_lock() {
         // T1348: `update_mcp` projects mirror clips into the shared
         // snapshot (index/label/start/duration). T1877 follow-up:
@@ -12068,24 +12212,31 @@ mod tests {
         let mut app = NativeEditorApp::blank(settings);
         assert_eq!(app.active_coach, None);
         assert!(!app.coach_started, "trigger is deferred to update");
-        let frame = |app: &mut NativeEditorApp| {
-            let ctx = egui::Context::default();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(800.0, 600.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| app.coach_overlay_ui(ctx),
-            );
-        };
-        frame(&mut app);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.coach_overlay_ui(ctx),
+        );
         assert!(app.coach_started);
         assert_eq!(app.active_coach, Some(0));
         assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
-        frame(&mut app);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.coach_overlay_ui(ctx),
+        );
         assert!(app.coach_started, "latch stays set");
         assert_eq!(app.active_coach, Some(0), "no click: tour holds at mark 0");
     }
