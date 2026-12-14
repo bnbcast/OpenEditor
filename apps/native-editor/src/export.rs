@@ -4119,6 +4119,33 @@ fn extractor_audio_clip_capable(
     }
 }
 
+/// Whether one model effect's kind is rendered by the native export
+/// runner's whole-export filter chain (T2270 alignment of the
+/// extractor gate with renderer capability): the predicate is exactly
+/// the bridge the runner threading uses --
+/// [`crate::effects::effect_state_from_model`] (via
+/// `effect_state_for_clip` / `effect_states_from_model` in the app's
+/// `native_export_effects`) -- so it cannot drift from what
+/// `ExportRunner::with_effects` later renders through
+/// [`crate::effects::ffmpeg_filter_chain`]. In model-kind terms the
+/// supported set is `"brightness"` / `"contrast"` / `"saturation"`
+/// (-> `eq=` params) and `"blur"` (-> `gblur=sigma=`), plus
+/// `"grayscale"` (-> the saturation approximation
+/// `saturation = -100 * amount`, i.e. `eq` `saturation=0` at full
+/// amount); every other kind (`"sepia"`, `"invert"`, `"hue"`,
+/// `"hue-saturation"`, `"vignette"`, `"grain"`/`"film-grain"`,
+/// `"sharpen"`, ...) converts to `None` and is unsupported. Matching
+/// is the bridge's exact lowercase spelling. Params are deliberately
+/// not gated here: for a known kind the bridge reads its documented
+/// param key with a neutral fallback for missing/wrong-typed/
+/// non-finite values and sanitizes (clamps) the result -- exactly
+/// the values the runner will render -- so a known kind never
+/// rejects on params, only on kind. The caller applies this only to
+/// `enabled` effects; disabled effects never reject.
+fn extractor_effect_is_supported(effect: &model::Effect) -> bool {
+    crate::effects::effect_state_from_model(effect).is_some()
+}
+
 /// Trim extracted [`crate::audio_mixdown::MixdownClip`]s to the
 /// half-open timeline range `[range_start, range_end)` (range-aware
 /// extraction, T1723): the post-extraction counterpart of the video
@@ -4332,7 +4359,10 @@ pub fn export_specs_from_project(
 /// the builder stretches every clip to the output dimensions (the
 /// documented P0 aspect behaviour, spec §14.1). P0 rejects, naming
 /// the clip and feature: `speed` ≠ 1 (±1e-6; `None` = 1), `reversed`,
-/// keyframes / speed keyframes / freeze frames, enabled effects,
+/// keyframes / speed keyframes / freeze frames, enabled effects
+/// whose kind the export filter chain cannot render (supported
+/// enabled effects pass -- the runner threads them globally, see
+/// [`extractor_effect_is_supported`]),
 /// non-identity transform or a crop, non-`normal` blend mode,
 /// color grading / chroma key / stabilization / time interpolation /
 /// object removal, image media, track transitions, visible
@@ -4595,7 +4625,18 @@ fn export_specs_from_project_core(
                  yet (cuts-only P0)"
             ));
         }
-        if let Some(effect) = clip.effects.iter().find(|effect| effect.enabled) {
+        // Enabled effects reject only when their kind cannot be
+        // rendered by the export filter chain (see
+        // `extractor_effect_is_supported` for the supported set and
+        // its derivation). Supported enabled effects do not change
+        // the per-clip spec: the runner threads them globally
+        // (`with_effects` -> `ffmpeg_filter_chain` at encode time).
+        // Disabled effects never reject, whatever their kind.
+        if let Some(effect) = clip
+            .effects
+            .iter()
+            .find(|effect| effect.enabled && !extractor_effect_is_supported(effect))
+        {
             return Err(format!(
                 "stage 'extract': clip {clip_id}: effects are not supported yet \
                  (cuts-only P0; enabled effect {})",
@@ -9935,14 +9976,103 @@ mod tests {
             .expect_err("reversed video must fail");
         assert!(err.contains("clip-a") && err.contains("reversed"), "{err}");
 
+        // An enabled effect whose kind the export filter chain
+        // cannot render still rejects with the honest error (shape
+        // preserved); supported kinds pass -- see the T2270 test
+        // below (`brightness` here previously stood in for this
+        // case, but it is a supported kind).
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][1]["effects"] = serde_json::json!([
-            {"id": "e1", "type": "brightness", "params": {}, "enabled": true}
+            {"id": "e1", "type": "sepia", "params": {}, "enabled": true}
         ]);
         let project = export_spec_fx_parse(value);
         let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
-            .expect_err("enabled video effect must fail");
-        assert!(err.contains("clip-a") && err.contains("effects"), "{err}");
+            .expect_err("unsupported enabled video effect must fail");
+        assert!(
+            err.contains("clip-a")
+                && err.contains("effects are not supported yet")
+                && err.contains("enabled effect sepia"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_supported_effects_pass_and_disabled_effects_never_reject() {
+        // T2270: the extractor gate aligns with renderer capability.
+        // The exact kinds/values the app tests attach via
+        // `model_effects_from_state` (brightness 20 / contrast -15
+        // -> value 0.85 / saturation 25 -> value 1.25 / blur 2.5 ->
+        // radius 2.5, all enabled) must extract: the runner threads
+        // them globally through `with_effects` ->
+        // `ffmpeg_filter_chain`, so they are not a per-clip spec
+        // concern and must not block eligibility.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["effects"] = serde_json::json!([
+            {"id": "e1", "type": "brightness", "params": {"value": 20}, "enabled": true},
+            {"id": "e2", "type": "contrast", "params": {"value": 0.85}, "enabled": true},
+            {"id": "e3", "type": "saturation", "params": {"value": 1.25}, "enabled": true},
+            {"id": "e4", "type": "blur", "params": {"radius": 2.5}, "enabled": true}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("supported enabled effects must extract");
+        assert_eq!(video.len(), 2);
+
+        // Grayscale is in the supported set via the bridge's
+        // saturation approximation (`amount` -> saturation
+        // `-100 * amount`, rendered as `eq` saturation), and a
+        // known kind with a missing param falls back to neutral in
+        // that same bridge -- neither rejects on params.
+        for effects in [
+            serde_json::json!([
+                {"id": "e1", "type": "grayscale", "params": {"amount": 1}, "enabled": true}
+            ]),
+            serde_json::json!([
+                {"id": "e1", "type": "brightness", "params": {}, "enabled": true}
+            ]),
+        ] {
+            let mut value = export_spec_fx_base();
+            value["timeline"]["tracks"][0]["clips"][1]["effects"] = effects;
+            let project = export_spec_fx_parse(value);
+            let (video, _, _) =
+                export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                    .expect("known-kind enabled effect must extract");
+            assert_eq!(video.len(), 2);
+        }
+
+        // Disabled effects never reject, whatever their kind.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["effects"] = serde_json::json!([
+            {"id": "e1", "type": "sepia", "params": {}, "enabled": false},
+            {"id": "e2", "type": "hue", "params": {}, "enabled": false},
+            {"id": "e3", "type": "brightness", "params": {"value": 999}, "enabled": false}
+        ]);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("disabled effects must never reject");
+        assert_eq!(video.len(), 2);
+
+        // Unsupported enabled kinds still reject with the existing
+        // honest error shape, including when mixed behind a
+        // supported kind (ALL enabled effects must be supported).
+        for kind in ["sepia", "hue", "hue-saturation", "vignette", "invert"] {
+            let mut value = export_spec_fx_base();
+            value["timeline"]["tracks"][0]["clips"][1]["effects"] = serde_json::json!([
+                {"id": "e0", "type": "brightness", "params": {"value": 20}, "enabled": true},
+                {"id": "e1", "type": kind, "params": {}, "enabled": true}
+            ]);
+            let project = export_spec_fx_parse(value);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("unsupported enabled effect must fail");
+            assert!(
+                err.contains("clip-a")
+                    && err.contains("effects are not supported yet")
+                    && err.contains(&format!("enabled effect {kind}")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
