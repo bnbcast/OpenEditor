@@ -126,6 +126,7 @@ export function EditorMenuBar({
       { label: t("New project…"), action: () => navigate("new"), shortcut: "⌘N" },
       {
         label: t("Open project…"),
+        shortcut: "⌘O",
         action: () => {
           void openEditorProject().then((opened) => {
             if (opened) navigate("editor");

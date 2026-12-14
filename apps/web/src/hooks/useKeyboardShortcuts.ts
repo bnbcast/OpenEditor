@@ -14,6 +14,7 @@ import { useUIStore } from "../stores/ui-store";
 import { useTimelineStore } from "../stores/timeline-store";
 import { toast } from "../stores/notification-store";
 import { projectManager } from "../services/project-manager";
+import { openEditorProject } from "../services/project-replacement";
 import { insertTimelineOverlay } from "../stores/project/insert-timeline-overlay";
 import { editGraphicSelection, selectionHasGraphics } from "../services/graphic-commands";
 import {
@@ -531,6 +532,17 @@ export function useKeyboardShortcuts() {
       ["file.saveAs", () => runSave(true)],
       ["collab.open", () => useCollabStore.getState().openDialog()],
       ["file.save", () => runSave(false)],
+      // Both paths can coexist: Tauri's native Cmd/Ctrl+O accelerator may emit
+      // "open" (DesktopApp) instead of delivering the keydown here. Either way
+      // this calls openEditorProject, whose `opening` guard no-ops the second
+      // call while the picker is open, so the two never stack two pickers.
+      ["file.open", () => {
+        void openEditorProject().then((opened) => {
+          if (opened) window.location.hash = "#/editor";
+        }).catch((error: unknown) => {
+          toast.error(translateNow("Could not open project"), error instanceof Error ? error.message : translateNow("Your current project is still open. Please try again."));
+        });
+      }],
       ["file.import", openMediaImport],
       ["file.export", () => { if (window.openreel?.platform === "desktop") window.dispatchEvent(new CustomEvent("openreel:menu:export")); else useUIStore.getState().openModal("export"); }],
       ["tools.addText", () => {

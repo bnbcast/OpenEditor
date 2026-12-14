@@ -976,6 +976,16 @@ const DEFAULT_SHORTCUTS: ShortcutDefinition[] = [
     enabled: true,
   },
   {
+    id: "file.open",
+    name: "Open Project",
+    description: "Open an existing project file",
+    category: "file",
+    defaultKey: "cmd+o",
+    currentKey: "cmd+o",
+    action: "file.open",
+    enabled: true,
+  },
+  {
     id: "file.save",
     name: "Save",
     description: "Save project",

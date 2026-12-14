@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   projectState: vi.fn(),
   uiState: vi.fn(),
   save: vi.fn(),
+  openProject: vi.fn(),
   success: vi.fn(),
   error: vi.fn(),
   warning: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock("../stores/ui-store", () => ({
   useUIStore: Object.assign(vi.fn(), { getState: mocks.uiState }),
 }));
 vi.mock("../services/project-manager", () => ({ projectManager: { saveProject: mocks.save, releaseCurrentFileHandle: vi.fn() } }));
+vi.mock("../services/project-replacement", () => ({ openEditorProject: mocks.openProject }));
 vi.mock("../stores/notification-store", () => ({ toast: { success: mocks.success, error: mocks.error, warning: mocks.warning } }));
 vi.mock("../stores/project/insert-timeline-overlay", () => ({ insertTimelineOverlay: mocks.insertOverlay }));
 
@@ -90,6 +92,7 @@ beforeEach(() => {
   mocks.projectState.mockImplementation(() => store);
   mocks.uiState.mockImplementation(() => ui);
   mocks.save.mockResolvedValue(true);
+  mocks.openProject.mockResolvedValue(true);
   mocks.insertOverlay.mockImplementation(async (_time, _duration, create) => create("new-track"));
 });
 afterEach(() => {
@@ -252,6 +255,17 @@ describe("keyboard editing commands", () => {
     await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Project saved", "My video"));
     press("e", { ctrlKey: true });
     expect(ui.openModal).toHaveBeenCalledWith("export");
+    view.unmount();
+  });
+
+  it("opens a project with Cmd/Ctrl+O, leaving plain O to mark-out", async () => {
+    const view = renderHook(useKeyboardShortcuts);
+    press("o", { ctrlKey: true });
+    press("o", { metaKey: true });
+    expect(mocks.openProject).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(window.location.hash).toBe("#/editor"));
+    press("o");
+    expect(mocks.openProject).toHaveBeenCalledTimes(2);
     view.unmount();
   });
 
