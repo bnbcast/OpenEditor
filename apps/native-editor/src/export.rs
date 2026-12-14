@@ -2396,9 +2396,10 @@ pub struct XfadeJoin {
     /// [`crate::transitions::CutTransition::alignment`] or
     /// `model::Transition::alignment()` -- never re-derived from a
     /// caller-shifted offset. (The project extractor still rejects
-    /// track transitions outright -- cuts-only P0 -- so no extractor
-    /// population site exists yet; this field is what a future one
-    /// fills from the model.)
+    /// track transitions (T2462 Model B source-handle extension:
+    /// pairs whose ffmpeg name resolves via
+    /// `crate::transitions::xfade_transition_name`), and this field
+    /// is what the extractor fills from `model::Transition::alignment()`.)
     pub alignment: crate::transitions::TransitionAlignment,
     /// ffmpeg `xfade` transition name (e.g. `"fade"`, `"wipeleft"`);
     /// must be in `XFADE_JOIN_TRANSITIONS` or [`xfade_join_filter`]
@@ -2585,6 +2586,177 @@ pub fn xfade_join_filter(
     ))
 }
 
+/// Whether any entry of `joins` is an `xfade` join (T2462): the pure
+/// selection predicate the stage-'video' runners and the queue's
+/// `execute_native` use to pick [`build_xfade_export_args`] over
+/// [`build_concat_export_args`]. An empty slice and an all-`None`
+/// slice are both inactive (byte-identical concat paths).
+pub fn xfade_joins_active(joins: &[Option<XfadeJoin>]) -> bool {
+    joins.iter().any(|join| join.is_some())
+}
+
+/// Validate concat/xfade builder clip specs (shared by
+/// [`build_concat_export_args`] and [`build_xfade_export_args`]):
+/// every named rejection the concat builder has always made, with
+/// `fps` additionally required when `require_fps` (the xfade
+/// builder emits an `fps=` normalisation per input whenever any
+/// join is present, at `speed == 1.0` too). The legacy error strings
+/// are preserved verbatim on the `require_fps == false` path.
+fn validate_concat_export_clips(
+    clips: &[ExportClipSpec],
+    require_fps: bool,
+) -> Result<(), String> {
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.source.as_os_str().is_empty() {
+            return Err(format!("clips[{index}].source must not be empty"));
+        }
+        for (field, value) in [
+            ("in_sec", clip.in_sec),
+            ("out_sec", clip.out_sec),
+            ("timeline_start", clip.timeline_start),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "clips[{index}].{field} must be finite and non-negative (got {value})"
+                ));
+            }
+        }
+        if clip.out_sec <= clip.in_sec {
+            return Err(format!(
+                "clips[{index}].out_sec ({}) must be greater than clips[{index}].in_sec ({})",
+                format_concat_sec(clip.out_sec),
+                format_concat_sec(clip.in_sec)
+            ));
+        }
+        if clip.width == 0 {
+            return Err(format!("clips[{index}].width must be positive"));
+        }
+        if clip.height == 0 {
+            return Err(format!("clips[{index}].height must be positive"));
+        }
+        // Speed (T2433): finite and positive always (a zero/negative/
+        // non-finite rate cannot be rendered); `fps` is validated
+        // only when it will actually be emitted (`speed != 1.0`, or
+        // xfade normalization), so a legacy `1.0` spec carrying any
+        // fps value stays valid on the concat path.
+        if !clip.speed.is_finite() || clip.speed <= 0.0 {
+            return Err(format!(
+                "clips[{index}].speed must be finite and > 0 (got {})",
+                clip.speed
+            ));
+        }
+        if (require_fps || clip.speed != 1.0) && (!clip.fps.is_finite() || clip.fps <= 0.0) {
+            return Err(format!(
+                "clips[{index}].fps must be finite and > 0 when {} (got {})",
+                if require_fps {
+                    "xfade fps/format normalization is required"
+                } else {
+                    "speed != 1"
+                },
+                clip.fps
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One per-input filter chain for the concat/xfade builders (T2462
+/// extraction of the chain `build_concat_export_args` used to inline,
+/// so both builders emit byte-identical per-input segments):
+/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[<label>]`.
+/// When `xfade_normalize` is set (any join present in
+/// [`build_xfade_export_args`]), `,fps=<fps>,format=yuv420p` is
+/// appended after the `scale=` so every input handed to `xfade`
+/// shares frame rate and pixel format (`xfade` requires both).
+/// Assumes the clip already passed [`validate_concat_export_clips`].
+fn concat_export_clip_chain(
+    index: usize,
+    clip: &ExportClipSpec,
+    target_width: u32,
+    target_height: u32,
+    label: &str,
+    xfade_normalize: bool,
+) -> String {
+    // Speed chain (T2433): only when `speed != 1.0`, so `1.0`
+    // argv stays byte-identical to the legacy goldens. The rate
+    // rescale (`setpts=PTS/<r>`: `r > 1` compresses timestamps,
+    // playing faster) comes first, then `fps=` normalises the
+    // segment to the project frame rate for `concat` (which
+    // requires one rate/size for all segments). Numbers use the
+    // module's shortest-decimal formatter (integers bare).
+    let speed_chain = if clip.speed == 1.0 {
+        String::new()
+    } else {
+        format!(
+            ",setpts=PTS/{},fps={}",
+            format_concat_sec(clip.speed),
+            format_concat_sec(clip.fps)
+        )
+    };
+    let normalize_chain = if xfade_normalize {
+        format!(
+            ",fps={},format=yuv420p",
+            format_concat_sec(clip.fps)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}[{label}]",
+        format_concat_sec(clip.in_sec),
+        format_concat_sec(clip.out_sec)
+    )
+}
+
+/// Timeline duration a spec occupies in the joined stream:
+/// `(out_sec - in_sec) / speed` (source seconds at the segment's
+/// constant rate). Assumes a validated spec.
+fn spec_timeline_duration(clip: &ExportClipSpec) -> f64 {
+    (clip.out_sec - clip.in_sec) / clip.speed
+}
+
+/// Shared argv tail for the concat/xfade export builders (T2462):
+/// `-y`, one `-protocol_whitelist file` + `-i` pair per clip, the
+/// single `-filter_complex` graph, `-map <map_label>`, the libx264
+/// encode tail, the container pair, and `output` last. Factored out
+/// of `build_concat_export_args` so the xfade builder's tail is
+/// byte-identical by construction.
+fn export_args_with_filter_graph(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    graph: &str,
+    map_label: &str,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
+    push(&mut args, "-y");
+    for clip in clips {
+        // T850/F1: repeated before each `-i` (per-input options), file
+        // inputs only.
+        push_pair(&mut args, "-protocol_whitelist", "file");
+        push_pair(&mut args, "-i", clip.source.as_os_str().to_os_string());
+    }
+    push_pair(&mut args, "-filter_complex", graph);
+    push_pair(&mut args, "-map", map_label);
+    push_pair(&mut args, "-c:v", "libx264");
+    push_pair(&mut args, "-crf", "18");
+    push_pair(&mut args, "-preset", "medium");
+    // Container (T972 mirror, keyed on the output extension here): MKV
+    // forces the `matroska` muxer and takes no MP4-only faststart; any
+    // other output is the MP4 case (inferred muxer + faststart).
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        push_pair(&mut args, "-f", "matroska");
+    } else {
+        push_pair(&mut args, "-movflags", "+faststart");
+    }
+    push(&mut args, output.as_os_str().to_os_string());
+    args
+}
+
 /// Build the ffmpeg argv (without the program name) for a P0 cuts-only
 /// concat export: every clip in `clips`, in slice order, trimmed to
 /// `[in_sec, out_sec)`, scaled to the first clip's `width`x`height`, and
@@ -2658,51 +2830,7 @@ pub fn build_concat_export_args(
     if output.as_os_str().is_empty() {
         return Err("output must not be empty".to_string());
     }
-    for (index, clip) in clips.iter().enumerate() {
-        if clip.source.as_os_str().is_empty() {
-            return Err(format!("clips[{index}].source must not be empty"));
-        }
-        for (field, value) in [
-            ("in_sec", clip.in_sec),
-            ("out_sec", clip.out_sec),
-            ("timeline_start", clip.timeline_start),
-        ] {
-            if !value.is_finite() || value < 0.0 {
-                return Err(format!(
-                    "clips[{index}].{field} must be finite and non-negative (got {value})"
-                ));
-            }
-        }
-        if clip.out_sec <= clip.in_sec {
-            return Err(format!(
-                "clips[{index}].out_sec ({}) must be greater than clips[{index}].in_sec ({})",
-                format_concat_sec(clip.out_sec),
-                format_concat_sec(clip.in_sec)
-            ));
-        }
-        if clip.width == 0 {
-            return Err(format!("clips[{index}].width must be positive"));
-        }
-        if clip.height == 0 {
-            return Err(format!("clips[{index}].height must be positive"));
-        }
-        // Speed (T2433): finite and positive always (a zero/negative/
-        // non-finite rate cannot be rendered); `fps` is validated
-        // only when it will actually be emitted (`speed != 1.0`), so
-        // a legacy `1.0` spec carrying any fps value stays valid.
-        if !clip.speed.is_finite() || clip.speed <= 0.0 {
-            return Err(format!(
-                "clips[{index}].speed must be finite and > 0 (got {})",
-                clip.speed
-            ));
-        }
-        if clip.speed != 1.0 && (!clip.fps.is_finite() || clip.fps <= 0.0) {
-            return Err(format!(
-                "clips[{index}].fps must be finite and > 0 when speed != 1 (got {})",
-                clip.fps
-            ));
-        }
-    }
+    validate_concat_export_clips(clips, false)?;
 
     // Scale target: the first clip's dimensions, for every input.
     let (target_width, target_height) = (clips[0].width, clips[0].height);
@@ -2717,26 +2845,13 @@ pub fn build_concat_export_args(
         } else {
             format!("v{index}")
         };
-        // Speed chain (T2433): only when `speed != 1.0`, so `1.0`
-        // argv stays byte-identical to the legacy goldens. The rate
-        // rescale (`setpts=PTS/<r>`: `r > 1` compresses timestamps,
-        // playing faster) comes first, then `fps=` normalises the
-        // segment to the project frame rate for `concat` (which
-        // requires one rate/size for all segments). Numbers use the
-        // module's shortest-decimal formatter (integers bare).
-        let speed_chain = if clip.speed == 1.0 {
-            String::new()
-        } else {
-            format!(
-                ",setpts=PTS/{},fps={}",
-                format_concat_sec(clip.speed),
-                format_concat_sec(clip.fps)
-            )
-        };
-        graph.push_str(&format!(
-            "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos[{label}]",
-            format_concat_sec(clip.in_sec),
-            format_concat_sec(clip.out_sec)
+        graph.push_str(&concat_export_clip_chain(
+            index,
+            clip,
+            target_width,
+            target_height,
+            &label,
+            false,
         ));
     }
     if !single {
@@ -2747,34 +2862,153 @@ pub fn build_concat_export_args(
         graph.push_str(&format!("concat=n={}:v=1:a=0[v]", clips.len()));
     }
 
-    let mut args: Vec<OsString> = Vec::new();
-    // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
-    push(&mut args, "-y");
-    for clip in clips {
-        // T850/F1: repeated before each `-i` (per-input options), file
-        // inputs only.
-        push_pair(&mut args, "-protocol_whitelist", "file");
-        push_pair(&mut args, "-i", clip.source.as_os_str().to_os_string());
+    Ok(export_args_with_filter_graph(clips, output, &graph, "[v]"))
+}
+
+/// Build the ffmpeg argv for a Model-B xfade export (T2462): like
+/// [`build_concat_export_args`], but the cut between spec `i` and
+/// spec `i + 1` is an ffmpeg `xfade` when `joins[i]` is `Some` and a
+/// plain `concat=n=2` butt-join when it is `None`. `joins` is
+/// parallel to the spec boundaries: `joins.len() == clips.len() - 1`
+/// (an empty `joins` for a single clip), with joins only at clip
+/// boundaries in extractor output (speed-segment cuts inside one
+/// clip stay `None`).
+///
+/// Exact fold shape for two clips with a Center `fade` of 1s at cut
+/// 5:
+///
+/// ```text
+/// [0:v]trim=...,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];
+/// [1:v]trim=...,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];
+/// [v0][v1]xfade=transition=fade:duration=1:offset=4.5[v]
+/// ```
+///
+/// Chaining folds left to right: the accumulated stream's label
+/// starts at `[v0]`; join `i` emits `[acc][v{i+1}]xfade=...[<out>]`
+/// (built by [`xfade_join_filter`], so the aligned offset is derived
+/// from `cut_sec` + alignment, T2422) or
+/// `[acc][v{i+1}]concat=n=2:v=1:a=0[<out>]` for `None`, where
+/// `<out>` is `[x{i}]` for every non-final join and `[v]` for the
+/// final one (the `crate::transitions::build_xfade_chain_filter`
+/// label scheme). Per-input chains are [`concat_export_clip_chain`]'s
+/// (byte-identical to the concat builder's), plus — whenever any
+/// join is present — `,fps=<spec.fps>,format=yuv420p` after the
+/// `scale=` on *every* input, because `xfade` requires one frame
+/// rate and pixel format across both streams; `fps` is validated
+/// finite and `> 0` on every clip in that case (named `Err`).
+///
+/// Duration accounting: each spec occupies
+/// `(out_sec - in_sec) / speed` timeline seconds. The accumulated
+/// length starts at spec 0's duration; a `None` join adds the next
+/// spec's duration; a `Some` join sets it to
+/// `window_start + next_spec_duration` (the transition window
+/// starts at the aligned offset in the accumulated stream, and the
+/// right stream then plays out from there — for extractor-produced
+/// Model-B specs this reproduces the original timeline exactly,
+/// because the head/tail source extensions cancel the `xfade`
+/// overlap). Sanity: a join whose aligned window end
+/// (`offset + duration`) exceeds the accumulated extended length
+/// before it is a named `Err` — the transition would reach past
+/// the left stream.
+///
+/// Delegation: an empty `clips`, a single clip, or an all-`None`
+/// `joins` delegates to [`build_concat_export_args`] (after the
+/// length check below for the non-empty cases), so cuts-only argv
+/// stays byte-identical. Errors (named): `joins.len()` not equal
+/// to `clips.len() - 1`; empty `output`; the concat builder's clip
+/// validation (plus the fps requirement above); the
+/// window-past-accumulated sanity check; and
+/// [`xfade_join_filter`]'s per-join validation (unsupported
+/// transition name, bad cut/duration, negative aligned offset).
+/// Pure: no filesystem, process, or environment access (spawn via
+/// [`run_xfade_stage`]).
+pub fn build_xfade_export_args(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+) -> Result<Vec<OsString>, String> {
+    if clips.is_empty() {
+        return build_concat_export_args(clips, output);
     }
-    push_pair(&mut args, "-filter_complex", graph);
-    push_pair(&mut args, "-map", "[v]");
-    push_pair(&mut args, "-c:v", "libx264");
-    push_pair(&mut args, "-crf", "18");
-    push_pair(&mut args, "-preset", "medium");
-    // Container (T972 mirror, keyed on the output extension here): MKV
-    // forces the `matroska` muxer and takes no MP4-only faststart; any
-    // other output is the MP4 case (inferred muxer + faststart).
-    let is_mkv = output
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
-    if is_mkv {
-        push_pair(&mut args, "-f", "matroska");
-    } else {
-        push_pair(&mut args, "-movflags", "+faststart");
+    if joins.len() + 1 != clips.len() {
+        return Err(format!(
+            "joins.len() must equal clips.len() - 1 ({}), got {} xfade join(s) \
+             for {} clip(s)",
+            clips.len() - 1,
+            joins.len(),
+            clips.len()
+        ));
     }
-    push(&mut args, output.as_os_str().to_os_string());
-    Ok(args)
+    if output.as_os_str().is_empty() {
+        return Err("output must not be empty".to_string());
+    }
+    if !xfade_joins_active(joins) {
+        return build_concat_export_args(clips, output);
+    }
+    validate_concat_export_clips(clips, true)?;
+
+    // Scale target: the first clip's dimensions, for every input
+    // (as in the concat builder).
+    let (target_width, target_height) = (clips[0].width, clips[0].height);
+    let mut graph = String::new();
+    for (index, clip) in clips.iter().enumerate() {
+        if index > 0 {
+            graph.push(';');
+        }
+        graph.push_str(&concat_export_clip_chain(
+            index,
+            clip,
+            target_width,
+            target_height,
+            &format!("v{index}"),
+            true,
+        ));
+    }
+
+    // Fold left to right over the joins, tracking the accumulated
+    // stream's label and extended timeline length (see docs).
+    let mut accumulated_sec = spec_timeline_duration(&clips[0]);
+    let mut acc_label = "v0".to_string();
+    for (index, join) in joins.iter().enumerate() {
+        let out_label = if index + 1 == joins.len() {
+            "v".to_string()
+        } else {
+            format!("x{index}")
+        };
+        match join {
+            Some(join) => {
+                let fragment =
+                    xfade_join_filter(join, &acc_label, &format!("v{}", index + 1), &out_label)?;
+                let (window_start_sec, window_end_sec) =
+                    crate::transitions::transition_window_at_cut(
+                        join.cut_sec,
+                        join.duration_sec,
+                        join.alignment,
+                    );
+                if window_end_sec > accumulated_sec + 1e-6 {
+                    return Err(format!(
+                        "joins[{index}] window end {window_end_sec} exceeds accumulated \
+                         extended length {accumulated_sec} for transition {:?} at \
+                         cut_sec {} (duration_sec {}, alignment {:?})",
+                        join.transition, join.cut_sec, join.duration_sec, join.alignment
+                    ));
+                }
+                graph.push(';');
+                graph.push_str(&fragment);
+                accumulated_sec = window_start_sec + spec_timeline_duration(&clips[index + 1]);
+            }
+            None => {
+                graph.push_str(&format!(
+                    ";[{acc_label}][v{}]concat=n=2:v=1:a=0[{out_label}]",
+                    index + 1
+                ));
+                accumulated_sec += spec_timeline_duration(&clips[index + 1]);
+            }
+        }
+        acc_label = out_label;
+    }
+
+    Ok(export_args_with_filter_graph(clips, output, &graph, "[v]"))
 }
 
 /// Build the ffmpeg argv for a P0 cuts-only concat export, with
@@ -2830,6 +3064,18 @@ pub fn build_concat_export_args_with_burnin(
     // named Err here, never a corrupt filtergraph at spawn time.
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
     let mut args = build_concat_export_args(clips, output)?;
+    apply_burnin_to_export_args(&mut args, &escaped)?;
+    Ok(args)
+}
+
+/// Append the post-`[v]` `subtitles` burn-in segment to a built
+/// concat/xfade argv (T2462 extraction of the surgery
+/// [`build_concat_export_args_with_burnin`] used to inline, shared
+/// with [`build_xfade_export_args_with_burnin`]): the
+/// `-filter_complex` value gains `;[v]subtitles=<escaped>[vout]`
+/// LAST and the single `-map` switches from `[v]` to `[vout]`.
+/// `escaped` is the already-escaped sidecar path.
+fn apply_burnin_to_export_args(args: &mut Vec<OsString>, escaped: &str) -> Result<(), String> {
     let Some(graph_index) = args.iter().position(|arg| arg.to_str() == Some("-filter_complex"))
     else {
         return Err(
@@ -2849,6 +3095,32 @@ pub fn build_concat_export_args_with_burnin(
         return Err("internal error: ffmpeg -map value is missing".to_string());
     }
     args[map_index + 1] = OsString::from("[vout]");
+    Ok(())
+}
+
+/// Model-B xfade variant of [`build_concat_export_args_with_burnin`]
+/// (T2462): with `burn_in_ass` `None` this delegates to
+/// [`build_xfade_export_args`] byte-identically (including its
+/// all-`None`/single-clip concat delegation); with `Some` the path
+/// is escaped first (its named `Err` propagates before any argv is
+/// built) and a single `;[v]subtitles=<escaped>[vout]` segment is
+/// appended LAST to the xfade graph, with `-map [vout]` — the
+/// `[v]` label is the fold's final join output, exactly as the
+/// concat builder's `[v]` is its concat output. Clip/join/output
+/// validation errors are exactly [`build_xfade_export_args`]'s.
+pub fn build_xfade_export_args_with_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_xfade_export_args(clips, joins, output);
+    };
+    // Escape before building any argv, as in the concat variant.
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let mut args = build_xfade_export_args(clips, joins, output)?;
+    apply_burnin_to_export_args(&mut args, &escaped)?;
     Ok(args)
 }
 
@@ -2984,6 +3256,94 @@ pub fn run_concat_stage_with_burnin(
         });
     }
     check_output_file(output).map_err(|e| format!("stage 'video': {e}"))
+}
+
+/// Spawn a built stage-'video' argv and verify its output (T2462
+/// shared tail of [`run_xfade_stage`] /
+/// [`run_xfade_stage_with_burnin`]): the same spawn/`Command::output`
+/// + `stage 'video': `-prefixed error handling as
+/// [`run_concat_stage`], minus its exists-check (the xfade runners
+/// do that first, before building, so a missing binary wins over
+/// builder errors exactly as on the concat path).
+fn run_video_filter_stage_args(
+    ffmpeg: &Path,
+    args: &[OsString],
+    output: &Path,
+) -> Result<(), String> {
+    let spawned = assembled_command(ffmpeg.as_os_str(), args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "stage 'video': failed to spawn ffmpeg program '{}': {e}",
+                ffmpeg.display()
+            )
+        })?;
+    if !spawned.status.success() {
+        let stderr = String::from_utf8_lossy(&spawned.stderr).into_owned();
+        let tail = editor_core::ffmpeg::stderr_tail(&stderr, 500);
+        return Err(if tail.is_empty() {
+            format!(
+                "stage 'video': ffmpeg exited with {} (no stderr output)",
+                spawned.status
+            )
+        } else {
+            format!(
+                "stage 'video': ffmpeg exited with {}: {tail}",
+                spawned.status
+            )
+        });
+    }
+    check_output_file(output).map_err(|e| format!("stage 'video': {e}"))
+}
+
+/// Run stage `'video'` with the Model-B xfade argv (T2462): the
+/// [`run_concat_stage`] sibling whose argv comes from
+/// [`build_xfade_export_args`] for `clips` + `joins`. Same
+/// exists-check-first order and `stage 'video': `-prefixed errors;
+/// an all-`None` (or single-clip) `joins` spawns exactly the plain
+/// concat argv by the builder's delegation.
+pub fn run_xfade_stage(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_xfade_export_args(clips, joins, output).map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Caption-burn-in variant of [`run_xfade_stage`] (stage `'video'`,
+/// T2462): the argv is built by
+/// [`build_xfade_export_args_with_burnin`] with `burn_in_ass`
+/// threaded through (`None` spawns exactly [`run_xfade_stage`]'s
+/// argv; `Some` appends the post-`[v]` `subtitles` segment after
+/// the xfade fold). Same exists-check-first order and errors; like
+/// the concat burn-in runners it does not probe for the `subtitles`
+/// filter (the wrapper gates own that).
+pub fn run_xfade_stage_with_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_burnin(clips, joins, output, burn_in_ass)
+        .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
 }
 
 /// Build the ffmpeg argv (without the program name) for the final mux
@@ -3944,6 +4304,37 @@ pub fn run_concat_stage_observed_with_burnin(
     spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
 }
 
+/// Observed Model-B xfade variant of [`run_concat_stage_observed`]
+/// (stage `'video'`, T2462): same cancellation-first,
+/// exists-check-next order and stage-named errors, but the argv is
+/// built by [`build_xfade_export_args`] for `clips` + `joins` (an
+/// all-`None` `joins` spawns exactly the observed concat argv by
+/// delegation). The queue's native runner selects this runner
+/// when [`xfade_joins_active`] holds for the plan, and
+/// [`run_concat_stage_observed`] otherwise, so cuts-only exports
+/// keep their byte-identical observed path.
+pub fn run_xfade_stage_observed(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    observer: &StageObserver,
+    duration_sec: f64,
+) -> Result<(), String> {
+    if observer.is_cancelled() {
+        return Err(STAGE_CANCELLED_ERROR.to_string());
+    }
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_xfade_export_args(clips, joins, output).map_err(|e| format!("stage 'video': {e}"))?;
+    spawn_with_progress(ffmpeg, &args, output, observer, duration_sec, "video")
+}
+
 /// Observed variant of [`run_final_mux_stage`] (stage `'mux'`,
 /// EXPORT-RUNNER-INTEGRATION-SPEC §6/§7): same exists-check-first order
 /// and stage-named errors as the plain runner, but spawned through
@@ -4294,7 +4685,7 @@ impl Drop for TempExportDir {
 /// `'video'`/`'mux'`/`'finish'` core. The specs name no such struct
 /// (LOUDNORM-RUNNER-SPEC §5's `loudnorm: bool` lives on the
 /// dialog/runner, not here); this is the orchestrator-level spelling.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct NativeExportStages {
     /// Run stage `'loudness'` (measured two-pass loudnorm via
     /// [`run_loudnorm_two_pass_stage`]) between `'mixdown'` and
@@ -4318,6 +4709,20 @@ pub struct NativeExportStages {
     /// happen here: [`run_native_export_with_options`] gates it, and
     /// the dialog gate remains the app-level double-gate.
     pub burn_in_ass: Option<PathBuf>,
+    /// Per-spec-boundary xfade joins for stage `'video'` (T2462,
+    /// Model B): parallel to the `specs` slice passed to
+    /// [`run_native_export_stages`] — `joins[i]` joins spec `i` to
+    /// spec `i + 1`, `Some` for an `xfade` clip-boundary transition
+    /// and `None` for a plain/speed-segment cut (see
+    /// [`build_xfade_export_args`]). The default (empty) and an
+    /// all-`None` slice select the plain concat runner
+    /// byte-identically ([`xfade_joins_active`]); any `Some` selects
+    /// [`run_xfade_stage_with_burnin`] (stages that rewrite spec
+    /// sources, like `'stabilize'`, preserve slice length/order, so
+    /// the joins stay parallel). Populated from the extractor's
+    /// fourth return element by [`run_native_export_with_options`].
+    /// (No `Eq`: [`XfadeJoin`] carries `f64`s.)
+    pub xfade_joins: Vec<Option<XfadeJoin>>,
     /// Per-frame CEA-608 schedule for stage `'sei'` (T2330 M2+M3,
     /// between `'mux'` and `'finish'`): `Some(schedule)` with a
     /// non-empty schedule runs [`embed_sei_into_mp4_file`] over the
@@ -4464,14 +4869,28 @@ pub fn run_native_export_stages(
     }
 
     // Stage 'video' -- format-aware intermediate (spec §5:
-    // `video.mp4|mkv`, extension from `settings.format`).
+    // `video.mp4|mkv`, extension from `settings.format`). T2462:
+    // any active xfade join selects the xfade builder/runner (the
+    // prepared specs preserve slice length/order, so the joins stay
+    // parallel to them); empty/all-`None` joins keep the plain
+    // concat runner byte-identically.
     let video_path = temp.video_path_for_format(settings.format);
-    run_concat_stage_with_burnin(
-        ffmpeg,
-        &prepared_specs,
-        &video_path,
-        stages.burn_in_ass.as_deref(),
-    )?;
+    if xfade_joins_active(&stages.xfade_joins) {
+        run_xfade_stage_with_burnin(
+            ffmpeg,
+            &prepared_specs,
+            &stages.xfade_joins,
+            &video_path,
+            stages.burn_in_ass.as_deref(),
+        )?;
+    } else {
+        run_concat_stage_with_burnin(
+            ffmpeg,
+            &prepared_specs,
+            &video_path,
+            stages.burn_in_ass.as_deref(),
+        )?;
+    }
 
     // Stage 'mux' -- loudnorm WAV if the two-pass ran, else the raw
     // mixdown WAV if produced, else video-only.
@@ -4602,7 +5021,7 @@ pub fn run_native_export_with_options(
     burn_in_ass: Option<&Path>,
     loudness_two_pass: bool,
 ) -> Result<(), String> {
-    let (specs, mixdown, _duration_sec) = export_specs_from_project(
+    let (specs, mixdown, _duration_sec, xfade_joins) = export_specs_from_project(
         project,
         media_paths,
         settings.width,
@@ -4656,6 +5075,7 @@ pub fn run_native_export_with_options(
         &NativeExportStages {
             loudness_two_pass,
             burn_in_ass: burn_in_ass.map(Path::to_path_buf),
+            xfade_joins,
             sei_schedule,
         },
     )?;
@@ -6326,6 +6746,440 @@ fn trim_mixdown_clips_to_range(
     trimmed
 }
 
+/// One validated Model-B xfade cut on the chosen track (T2462): the
+/// extractor-internal plan for a pair transition, after every
+/// phase-1 check in [`validate_track_xfade_transitions`] passes.
+/// `cut_sec` is the ORIGINAL timeline cut (`A.start + A`'s effective
+/// duration); rebasing by the export range start happens when the
+/// join is emitted onto the final specs.
+#[derive(Debug, Clone)]
+struct XfadeCutPlan {
+    transition_id: String,
+    clip_a_id: String,
+    clip_b_id: String,
+    cut_sec: f64,
+    /// Per-kind clamped stored duration
+    /// (`crate::transitions::clamp_duration_for`).
+    duration_sec: f64,
+    alignment: crate::transitions::TransitionAlignment,
+    /// ffmpeg `xfade` name (`xfade_transition_name(kind)`, always
+    /// `Some` here — the other 36 kinds are named rejects).
+    ffmpeg_name: &'static str,
+    /// Aligned window (`transition_window_at_cut(cut, D, alignment)`).
+    window_start_sec: f64,
+    window_end_sec: f64,
+    /// Edge-segment speeds from the segmentation specs: the last
+    /// segment of A drives its tail extension, the first of B its
+    /// head extension (source seconds = timeline seconds × rate).
+    tail_rate: f64,
+    head_rate: f64,
+    /// `params.audioFade === true` (strict/search: only the JSON
+    /// boolean `true`; absent/false/anything else does not fold).
+    audio_fade: bool,
+}
+
+/// Validate every transition on the chosen track for Model-B xfade
+/// export (T2462, replacing the blanket cuts-only reject) and
+/// return the cut plans in track-transition order. `mapped` is the
+/// extractor's sorted `(clip, segment spec)` list AFTER per-clip
+/// validation/segmentation, so edge-segment rates and the
+/// multi-segment (speed-ramped) edge check read the real specs.
+///
+/// Per transition, all failures are named `stage 'extract':` `Err`s:
+/// unknown kind (not a `TransitionKind::from_wire_str`); a kind with
+/// no ffmpeg `xfade` equivalent (`xfade_transition_name` is `None`
+/// — 10 kinds map, the other 36 reject by name, `morphCut`/`glitch`
+/// included); not pair-shaped (`edge` set, or `clip_b_id` absent);
+/// a `wipe`/`slide` whose `params.direction` is present and not
+/// `"left"` (the only direction the mapped `wipeleft`/`slideleft`
+/// names render); unknown `clip_a_id`/`clip_b_id`; a pair that is
+/// not ADJACENT in the sorted clip order; a duplicate transition
+/// for an already-claimed adjacency. `params.holdDuration` is
+/// accepted and IGNORED (accept-and-ignore, documented: the xfade
+/// filter has no hold concept — storage carries it, rendering
+/// does not read it).
+///
+/// Geometry per adjacent pair (cut = `A.start_time +
+/// A.effective_duration()`, `D` = per-kind clamped stored duration,
+/// window from `transition_window_at_cut(cut, D, alignment)`):
+/// `handles_fit_aligned` over the two neighbour spans; the head
+/// handle `B`'s first-segment `in_sec - (cut - window_start) ×
+/// head_rate >= 0` (there must be unused source before B's trim);
+/// and the tail handle — A's extended `out_sec` (last segment out
+/// plus `(window_end - cut) × tail_rate`) must stay within A's
+/// media `metadata.duration + 1e-3` when that bound is known
+/// (finite `> 0`); an unknown bound proceeds unguarded, exactly as
+/// the base past-end guard documents. Phase-1 restriction: if
+/// either edge clip segmented into multiple specs (a speed-ramped
+/// clip), the transition rejects by name — extending one constant
+/// segment of a ramp is deferred; a single constant-speed segment
+/// at any rate (including `!= 1`) is fine.
+///
+/// Audio fades (T2462 §6): for plans with `audioFade === true` the
+/// folded fades (`max(old, D/2)` on A's out / B's in, applied by
+/// [`apply_xfade_audio_fades`] to the delegation clone) are
+/// pre-validated here: each affected clip's resulting
+/// `fade_in + fade_out` must not exceed its effective duration, or
+/// extraction rejects by name before any delegation/spawn.
+fn validate_track_xfade_transitions(
+    project: &model::Project,
+    track: &model::Track,
+    mapped: &[(&model::Clip, ExportClipSpec)],
+) -> Result<Vec<XfadeCutPlan>, String> {
+    if track.transitions.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Sorted unique clips, in mapped (timeline) order.
+    let mut sorted: Vec<&model::Clip> = Vec::new();
+    for (clip, _) in mapped {
+        if !sorted.iter().any(|seen| seen.id == clip.id) {
+            sorted.push(clip);
+        }
+    }
+
+    let mut plans: Vec<XfadeCutPlan> = Vec::with_capacity(track.transitions.len());
+    let mut claimed_adjacency: BTreeMap<usize, String> = BTreeMap::new();
+    for transition in &track.transitions {
+        let transition_id = transition.id.as_str();
+        let Some(kind) =
+            crate::transitions::TransitionKind::from_wire_str(&transition.transition_type)
+        else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: unknown \
+                 transition kind {:?} (not a known TransitionKind)",
+                track.id, transition.transition_type
+            ));
+        };
+        let Some(ffmpeg_name) = crate::transitions::xfade_transition_name(kind) else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: transition \
+                 kind {:?} ({kind}) has no ffmpeg xfade equivalent and is not \
+                 supported for export yet",
+                track.id, transition.transition_type
+            ));
+        };
+        if let Some(edge) = &transition.edge {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: edge \
+                 transitions are not supported for export (edge {edge:?} on clip \
+                 {}); only pair transitions between adjacent clips render",
+                track.id, transition.clip_a_id
+            ));
+        }
+        let Some(clip_b_id) = transition.clip_b_id.as_deref() else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: pair \
+                 transitions require clip_b_id (clip_a_id {} has none); edge \
+                 transitions are not supported for export yet",
+                track.id, transition.clip_a_id
+            ));
+        };
+        // Direction: only `wipe`/`slide` carry one in the mapped
+        // xfade names (`wipeleft`/`slideleft`); absent or "left"
+        // renders, anything else would need a differently-named
+        // xfade and rejects by name. Other kinds' params are not
+        // consulted here.
+        if matches!(
+            kind,
+            crate::transitions::TransitionKind::Wipe | crate::transitions::TransitionKind::Slide
+        ) {
+            match transition.params.get("direction") {
+                None => {}
+                Some(value) if value.as_str() == Some("left") => {}
+                Some(other) => {
+                    return Err(format!(
+                        "stage 'extract': track {}: transition {transition_id}: \
+                         params.direction {other} for kind {} is not supported \
+                         (only absent or \"left\" renders as {ffmpeg_name})",
+                        track.id, transition.transition_type
+                    ));
+                }
+            }
+        }
+        // `params.holdDuration`: accepted and ignored (see docs).
+        let audio_fade =
+            transition.params.get("audioFade").and_then(|value| value.as_bool()) == Some(true);
+        let Some(pos_a) = sorted.iter().position(|clip| clip.id == transition.clip_a_id) else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: unknown \
+                 clip_a_id {:?} (no such clip on the track)",
+                track.id, transition.clip_a_id
+            ));
+        };
+        let Some(pos_b) = sorted.iter().position(|clip| clip.id == clip_b_id) else {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: unknown \
+                 clip_b_id {clip_b_id:?} (no such clip on the track)",
+                track.id
+            ));
+        };
+        if pos_b != pos_a + 1 {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: pair \
+                 (clip {} at clips[{pos_a}], clip {clip_b_id} at clips[{pos_b}]) \
+                 is not adjacent in timeline order; xfade export requires \
+                 adjacent clips",
+                track.id, transition.clip_a_id
+            ));
+        }
+        if let Some(previous_id) = claimed_adjacency.get(&pos_a) {
+            return Err(format!(
+                "stage 'extract': track {}: transition {transition_id}: \
+                 duplicate transition at the cut between clips[{}] (clip {}) \
+                 and clips[{}] (clip {clip_b_id}); transition {previous_id} \
+                 already claims this cut",
+                track.id, pos_a, transition.clip_a_id, pos_b
+            ));
+        }
+        claimed_adjacency.insert(pos_a, transition_id.to_string());
+
+        let clip_a = sorted[pos_a];
+        let duration_sec = crate::transitions::clamp_duration_for(kind, transition.duration);
+        let alignment = transition.alignment();
+        let cut_sec = clip_a.start_time + clip_a.effective_duration();
+        let (window_start_sec, window_end_sec) =
+            crate::transitions::transition_window_at_cut(cut_sec, duration_sec, alignment);
+        plans.push(XfadeCutPlan {
+            transition_id: transition_id.to_string(),
+            clip_a_id: transition.clip_a_id.clone(),
+            clip_b_id: clip_b_id.to_string(),
+            cut_sec,
+            duration_sec,
+            alignment,
+            ffmpeg_name,
+            window_start_sec,
+            window_end_sec,
+            // Filled from the edge specs in the geometry pass below.
+            tail_rate: 1.0,
+            head_rate: 1.0,
+            audio_fade,
+        });
+    }
+
+    // Geometry pass (handles / head / tail / ramped-edge), per plan.
+    for plan in &mut plans {
+        let clip_a = sorted
+            .iter()
+            .find(|clip| clip.id == plan.clip_a_id)
+            .expect("validated adjacency: clip A is in the sorted list");
+        let clip_b = sorted
+            .iter()
+            .find(|clip| clip.id == plan.clip_b_id)
+            .expect("validated adjacency: clip B is in the sorted list");
+        let handles = crate::transitions::transition_handles_aligned(
+            plan.cut_sec,
+            plan.duration_sec,
+            plan.alignment,
+            Some((
+                clip_a.start_time,
+                clip_a.start_time + clip_a.effective_duration(),
+            )),
+            Some((
+                clip_b.start_time,
+                clip_b.start_time + clip_b.effective_duration(),
+            )),
+        );
+        if !crate::transitions::handles_fit_aligned(&handles, plan.duration_sec, plan.alignment) {
+            return Err(format!(
+                "stage 'extract': track {}: transition {}: duration {} ({:?}) \
+                 does not fit the neighbouring clips at the cut {} between \
+                 clip {} and clip {} (handles before {}s / after {}s, \
+                 alignment {:?}); shorten the transition or lengthen a clip",
+                track.id,
+                plan.transition_id,
+                plan.duration_sec,
+                plan.ffmpeg_name,
+                plan.cut_sec,
+                plan.clip_a_id,
+                plan.clip_b_id,
+                handles.before_sec,
+                handles.after_sec,
+                plan.alignment
+            ));
+        }
+        let a_specs: Vec<&ExportClipSpec> = mapped
+            .iter()
+            .filter(|(clip, _)| clip.id == plan.clip_a_id)
+            .map(|(_, spec)| spec)
+            .collect();
+        let b_specs: Vec<&ExportClipSpec> = mapped
+            .iter()
+            .filter(|(clip, _)| clip.id == plan.clip_b_id)
+            .map(|(_, spec)| spec)
+            .collect();
+        // Phase-1 restriction (see docs): a speed-ramped (multi-
+        // segment) edge clip rejects; one constant segment at any
+        // rate is fine.
+        if a_specs.len() > 1 || b_specs.len() > 1 {
+            let (ramped_id, count) = if a_specs.len() > 1 {
+                (plan.clip_a_id.as_str(), a_specs.len())
+            } else {
+                (plan.clip_b_id.as_str(), b_specs.len())
+            };
+            return Err(format!(
+                "stage 'extract': track {}: transition {}: clip {ramped_id} is \
+                 speed-ramped ({count} constant-rate segments) at an xfade \
+                 boundary; multi-segment ramped edges are not supported yet \
+                 (phase-1)",
+                track.id, plan.transition_id
+            ));
+        }
+        let tail_spec = a_specs
+            .last()
+            .expect("clip A produced at least one spec (it is in mapped)");
+        let head_spec = b_specs
+            .first()
+            .expect("clip B produced at least one spec (it is in mapped)");
+        plan.tail_rate = tail_spec.speed;
+        plan.head_rate = head_spec.speed;
+
+        // Head handle: B's source must reach back before its
+        // in_point by the window's before-cut part, at B's rate.
+        let head_ext_sec = plan.cut_sec - plan.window_start_sec;
+        let extended_head_in = head_spec.in_sec - head_ext_sec * plan.head_rate;
+        if extended_head_in < -1e-9 {
+            return Err(format!(
+                "stage 'extract': track {}: transition {}: clip {} has \
+                 insufficient head handle for the transition window \
+                 (in_sec {} - {}s x head rate {} = {} < 0); move the clip's \
+                 in-point earlier or shorten the transition",
+                track.id,
+                plan.transition_id,
+                plan.clip_b_id,
+                head_spec.in_sec,
+                head_ext_sec,
+                plan.head_rate,
+                extended_head_in
+            ));
+        }
+
+        // Tail handle: A's extended out must stay inside A's known
+        // media duration (+1e-3, mirroring the base past-end guard);
+        // an unknown bound (absent item, or non-finite/non-positive
+        // `metadata.duration`) proceeds unguarded, documented.
+        let tail_ext_sec = plan.window_end_sec - plan.cut_sec;
+        let extended_out = tail_spec.out_sec + tail_ext_sec * plan.tail_rate;
+        let bound_sec = project
+            .media_library
+            .items
+            .iter()
+            .find(|item| item.id == clip_a.media_id)
+            .map(|item| item.metadata.duration)
+            .filter(|duration| duration.is_finite() && *duration > 0.0);
+        if let Some(bound_sec) = bound_sec {
+            if extended_out > bound_sec + 1e-3 {
+                return Err(format!(
+                    "stage 'extract': track {}: transition {}: clip {} tail \
+                     handle exceeds the media duration (extended out_sec \
+                     {extended_out}s exceeds media duration {bound_sec}s); \
+                     trim the clip or shorten the transition, then export again",
+                    track.id, plan.transition_id, plan.clip_a_id
+                ));
+            }
+        }
+    }
+
+    // Audio-fade pre-validation: folds that would leave a clip's
+    // fade_in + fade_out past its own duration reject here (the
+    // mixdown builder would refuse them later, after the video
+    // encode). Accumulate per clip across plans (a middle clip can
+    // fold on both sides), longer existing fades win (`max`).
+    let mut proposed_fades: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    for plan in &plans {
+        if !plan.audio_fade {
+            continue;
+        }
+        let half_sec = plan.duration_sec / 2.0;
+        for (clip_id, is_clip_a) in [
+            (plan.clip_a_id.as_str(), true),
+            (plan.clip_b_id.as_str(), false),
+        ] {
+            let clip = sorted
+                .iter()
+                .find(|clip| clip.id == clip_id)
+                .expect("validated adjacency: clip is in the sorted list");
+            let entry = proposed_fades.entry(clip_id.to_string()).or_insert_with(|| {
+                clip.fade
+                    .as_ref()
+                    .map_or((0.0, 0.0), |fade| (fade.fade_in, fade.fade_out))
+            });
+            if is_clip_a {
+                entry.1 = entry.1.max(half_sec);
+            } else {
+                entry.0 = entry.0.max(half_sec);
+            }
+        }
+    }
+    for (clip_id, (folded_in, folded_out)) in &proposed_fades {
+        let clip = sorted
+            .iter()
+            .find(|clip| &clip.id == clip_id)
+            .expect("validated adjacency: clip is in the sorted list");
+        let duration_sec = clip.effective_duration();
+        if folded_in + folded_out > duration_sec + 1e-9 {
+            return Err(format!(
+                "stage 'extract': track {}: clip {clip_id}: audioFade folds \
+                 (fade_in {folded_in}s + fade_out {folded_out}s from transition \
+                 audio fades) exceed the clip duration {duration_sec}s; \
+                 shorten the existing fades or the transition, then export again",
+                track.id
+            ));
+        }
+    }
+
+    Ok(plans)
+}
+
+/// Fold `audioFade === true` transition fades into a cloned
+/// project's clips for the delegated audio extractor (T2462 §6,
+/// the [`presplit_ramped_clips_for_audio`] delegation precedent):
+/// at each such pair, clip A's `fade_out` becomes
+/// `max(old, D/2)` and clip B's `fade_in` becomes `max(old, D/2)`
+/// (per-kind clamped `D` from the plan), creating a bare
+/// [`model::ClipFade`] when the clip has none. Absent/false pairs
+/// are untouched, and there is NO `acrossfade` — the folds ride the
+/// clips' existing timeline fades into the mixdown exactly like
+/// authored fades. Clips the capability filter already dropped are
+/// skipped silently (they contribute no audio either way). Runs
+/// BEFORE the ramp presplit on the clone, so original clip ids
+/// still resolve (phase-1 ramped multi-segment edges already
+/// rejected, so a folded clip is never presplit into `-segN` ids).
+fn apply_xfade_audio_fades(
+    project: &mut model::Project,
+    track_id: &str,
+    plans: &[XfadeCutPlan],
+) {
+    let Some(track) = project
+        .timeline
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == track_id)
+    else {
+        return;
+    };
+    for plan in plans.iter().filter(|plan| plan.audio_fade) {
+        let half_sec = plan.duration_sec / 2.0;
+        if let Some(clip) = track.clips.iter_mut().find(|clip| clip.id == plan.clip_a_id) {
+            let fade = clip.fade.get_or_insert(model::ClipFade {
+                fade_in: 0.0,
+                fade_out: 0.0,
+                origin: None,
+                extra: BTreeMap::new(),
+            });
+            fade.fade_out = fade.fade_out.max(half_sec);
+        }
+        if let Some(clip) = track.clips.iter_mut().find(|clip| clip.id == plan.clip_b_id) {
+            let fade = clip.fade.get_or_insert(model::ClipFade {
+                fade_in: 0.0,
+                fade_out: 0.0,
+                origin: None,
+                extra: BTreeMap::new(),
+            });
+            fade.fade_in = fade.fade_in.max(half_sec);
+        }
+    }
+}
+
 /// Range-aware snapshot of a typed project into the two P0 builder
 /// specs plus duration, completing the export-dialog range preference
 /// (T1723): identical to [`export_specs_from_project`] when `range`
@@ -6403,7 +7257,15 @@ pub fn export_specs_from_project_ranged(
     width: u32,
     height: u32,
     range: Option<(f64, f64)>,
-) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+) -> Result<
+    (
+        Vec<ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+        f64,
+        Vec<Option<XfadeJoin>>,
+    ),
+    String,
+> {
     export_specs_from_project_core(project, media_paths, width, height, range)
 }
 
@@ -6421,7 +7283,15 @@ pub fn export_specs_from_project(
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
-) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+) -> Result<
+    (
+        Vec<ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+        f64,
+        Vec<Option<XfadeJoin>>,
+    ),
+    String,
+> {
     export_specs_from_project_ranged(project, media_paths, width, height, None)
 }
 
@@ -6478,7 +7348,7 @@ pub fn export_specs_from_project(
 /// rejects, mirroring disabled effects),
 /// non-identity transform or a crop, non-`normal` blend mode,
 /// color grading / chroma key / time interpolation /
-/// object removal, image media, track transitions, visible
+/// object removal, image media, visible
 /// text/shape/svg/sticker clip collections,
 /// a source range (`in_point + source span`) exceeding the
 /// media item's known `metadata.duration` by > 1e-3 (K7-CLAMP §8:
@@ -6520,13 +7390,40 @@ pub fn export_specs_from_project(
 /// Duration (§4.1): `max(timeline.duration, timeline.max_clip_end())`
 /// with non-finite/non-positive fields sanitized to 0; the result
 /// must be finite and > 0.
+///
+/// Track transitions (T2462 Model B xfade export): the fourth
+/// return element is the per-spec-boundary join vec
+/// (`joins[i]` joins spec `i` to `i + 1`; `specs.len() - 1`
+/// entries, all `None` on a cuts-only track, so legacy behaviour
+/// is byte-identical). Each pair transition on the chosen track
+/// is validated by [`validate_track_xfade_transitions`] (known
+/// kind, ffmpeg `xfade` name, pair shape, direction, adjacency,
+/// duplicates, handle + ramped-edge checks); its source-handle
+/// extensions are applied to the final specs after the
+/// contiguity/range passes (A's last spec `out_sec` grows by
+/// `(window_end - cut) × rate`, B's first spec `in_sec` shrinks by
+/// `(cut - window_start) × rate`, `timeline_start` unchanged) and
+/// the join is emitted at the rebased cut. The returned duration
+/// is unchanged (extensions cancel the `xfade` overlaps).
+/// `params.audioFade === true` folds `D/2` fades into the audio
+/// delegation clone (no `acrossfade`); `params.holdDuration` is
+/// accepted and ignored. Ranged exports reject a transition whose
+/// window is not fully inside the clamped range (phase-1).
 fn export_specs_from_project_core(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
     range: Option<(f64, f64)>,
-) -> Result<(Vec<ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64), String> {
+) -> Result<
+    (
+        Vec<ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+        f64,
+        Vec<Option<XfadeJoin>>,
+    ),
+    String,
+> {
     // Contiguity tolerance (spec §4.2): first clip at 0, each next
     // clip within this of the previous clip's end.
     const TOL_SEC: f64 = 1e-3;
@@ -6625,13 +7522,13 @@ fn export_specs_from_project_core(
             ));
         }
     }
-    if !track.transitions.is_empty() {
-        return Err(format!(
-            "stage 'extract': track {}: transitions are not supported yet \
-             (cuts-only P0)",
-            track.id
-        ));
-    }
+    // Track transitions (T2462 Model B): no longer a blanket reject.
+    // Every transition on this track is validated after the per-clip
+    // mapping/segmentation below (`validate_track_xfade_transitions`:
+    // kind/name/pair/direction/adjacency/duplicates, handle geometry,
+    // ramped-edge phase-1 restriction, audio-fade pre-validation),
+    // and its source-handle extensions are applied to the FINAL
+    // specs after the contiguity/range passes.
 
     // Visible text/shape/svg/sticker side collections have no P0
     // rendering (spec §4.2, P4b territory): name them, never drop them.
@@ -6931,6 +7828,14 @@ fn export_specs_from_project_core(
             .then_with(|| a.1.timeline_start.total_cmp(&b.1.timeline_start))
     });
 
+    // Xfade transitions (T2462 Model B): validate every transition
+    // on the chosen track against the segmented specs now (kinds,
+    // pair shape, adjacency, handles, ramped edges, audio-fade
+    // folds); the plans are applied to the FINAL specs after the
+    // contiguity/range passes below. Empty on a cuts-only track, so
+    // the legacy path is untouched.
+    let xfade_plans = validate_track_xfade_transitions(project, track, &mapped)?;
+
     // Branch on the range (T1723): with no range, the contiguity and
     // duration passes below are the original full-file ones verbatim
     // (same specs, same errors, same duration); with a range, the
@@ -6938,6 +7843,10 @@ fn export_specs_from_project_core(
     // 0, and contiguity/duration are judged in range coordinates.
     let mut effective_range = sanitized_range;
     let video_clips: Vec<ExportClipSpec>;
+    // Owning clip id per final spec, parallel to `video_clips`
+    // (T2462: the xfade extension pass finds each transition's
+    // A-last/B-first specs by clip id after the range trim).
+    let spec_clip_ids: Vec<String>;
     let duration_sec: f64;
     if let Some((range_start, range_end_raw)) = sanitized_range {
         // Clamp the end to the timeline end, defined as the sanitized
@@ -7064,7 +7973,14 @@ fn export_specs_from_project_core(
             }
         }
 
-        video_clips = kept.into_iter().map(|(_, spec)| spec).collect();
+        let mut ids = Vec::with_capacity(kept.len());
+        let mut specs = Vec::with_capacity(kept.len());
+        for (clip, spec) in kept {
+            ids.push(clip.id.clone());
+            specs.push(spec);
+        }
+        spec_clip_ids = ids;
+        video_clips = specs;
         duration_sec = range_end - range_start;
     } else {
         // Contiguity (spec §4.2): the concat builder butt-joins in slice
@@ -7111,7 +8027,14 @@ fn export_specs_from_project_core(
             }
         }
 
-        video_clips = mapped.into_iter().map(|(_, spec)| spec).collect();
+        let mut ids = Vec::with_capacity(mapped.len());
+        let mut specs = Vec::with_capacity(mapped.len());
+        for (clip, spec) in mapped {
+            ids.push(clip.id.clone());
+            specs.push(spec);
+        }
+        spec_clip_ids = ids;
+        video_clips = specs;
         if video_clips.is_empty() {
             return Err(
                 "stage 'extract': no eligible video clips: no visible video track with clips"
@@ -7138,6 +8061,103 @@ fn export_specs_from_project_core(
             return Err(format!(
                 "stage 'extract': timeline duration must be finite and > 0 (got \
                  duration {stored_duration}, max clip end {clip_end})"
+            ));
+        }
+    }
+
+    // Xfade extensions (T2462 Model B), applied AFTER the
+    // contiguity/range passes on the final specs (extending earlier
+    // would make the extended durations look like overlaps to those
+    // passes): each validated cut extends A's last retained spec
+    // forward and B's first retained spec backward IN SOURCE
+    // SECONDS (timeline extension × that segment's rate — the specs
+    // are source-domain: `out_sec`/`in_sec` are source bounds and
+    // the builder plays them at `speed`), leaving `timeline_start`
+    // unchanged, and records the join at that spec boundary.
+    // `duration_sec` above is deliberately untouched: the
+    // extensions and the `xfade` overlaps cancel, so the exported
+    // timeline length is the unextended one. Ranged exports
+    // (phase-1) reject a transition whose aligned window is not
+    // fully inside the clamped range, by name.
+    let mut video_clips = video_clips;
+    let mut xfade_joins: Vec<Option<XfadeJoin>> =
+        vec![None; video_clips.len().saturating_sub(1)];
+    if !xfade_plans.is_empty() {
+        let export_start_sec = effective_range.map(|(start, _)| start).unwrap_or(0.0);
+        for plan in &xfade_plans {
+            if let Some((range_start, range_end)) = effective_range {
+                if plan.window_start_sec < range_start - 1e-9
+                    || plan.window_end_sec > range_end + 1e-9
+                {
+                    return Err(format!(
+                        "stage 'extract': track {}: transition {}: transition \
+                         window [{}, {}] is not fully inside the clamped \
+                         export range [{range_start}, {range_end}] (phase-1: \
+                         ranged xfade export requires the whole window); \
+                         widen the range or remove the transition",
+                        track.id,
+                        plan.transition_id,
+                        plan.window_start_sec,
+                        plan.window_end_sec
+                    ));
+                }
+            }
+            let Some(last_a) = spec_clip_ids
+                .iter()
+                .rposition(|clip_id| clip_id == &plan.clip_a_id)
+            else {
+                return Err(format!(
+                    "stage 'extract': track {}: transition {}: clip {} has no \
+                     retained spec in this export (phase-1 ranged xfade: the \
+                     transition window must lie inside the range with both \
+                     neighbouring clips retained)",
+                    track.id, plan.transition_id, plan.clip_a_id
+                ));
+            };
+            let Some(first_b) = spec_clip_ids
+                .iter()
+                .position(|clip_id| clip_id == &plan.clip_b_id)
+            else {
+                return Err(format!(
+                    "stage 'extract': track {}: transition {}: clip {} has no \
+                     retained spec in this export (phase-1 ranged xfade: the \
+                     transition window must lie inside the range with both \
+                     neighbouring clips retained)",
+                    track.id, plan.transition_id, plan.clip_b_id
+                ));
+            };
+            if first_b != last_a + 1 {
+                return Err(format!(
+                    "stage 'extract': track {}: transition {}: clips {} and {} \
+                     are not adjacent specs in this export (their retained \
+                     specs are separated); phase-1 xfade export requires the \
+                     boundary specs to meet",
+                    track.id, plan.transition_id, plan.clip_a_id, plan.clip_b_id
+                ));
+            }
+            // Same segment speeds the geometry pass read (a range
+            // trim preserves a segment's rate); read them off the
+            // final specs so the extension arithmetic is in the
+            // final specs' own domain.
+            let tail_rate = video_clips[last_a].speed;
+            let tail_ext_source = (plan.window_end_sec - plan.cut_sec) * tail_rate;
+            video_clips[last_a].out_sec += tail_ext_source;
+            let head_rate = video_clips[first_b].speed;
+            let head_ext_source = (plan.cut_sec - plan.window_start_sec) * head_rate;
+            let extended_in = video_clips[first_b].in_sec - head_ext_source;
+            // The geometry pass allowed a -1e-9 float hair below 0;
+            // clamp that hair to the builder's non-negative domain.
+            video_clips[first_b].in_sec =
+                if extended_in < 0.0 && extended_in > -1e-9 {
+                    0.0
+                } else {
+                    extended_in
+                };
+            xfade_joins[last_a] = Some(XfadeJoin::at_cut(
+                plan.cut_sec - export_start_sec,
+                plan.duration_sec,
+                plan.alignment,
+                plan.ffmpeg_name,
             ));
         }
     }
@@ -7197,7 +8217,13 @@ fn export_specs_from_project_core(
                 .is_some_and(|keys| !keys.is_empty())
         })
     });
-    let audio_clips = if needs_capability_filter || needs_audio_presplit {
+    // T2462 §6: an `audioFade === true` transition also forces the
+    // clone, so its D/2 fades can fold into clips A/B on the clone
+    // (`apply_xfade_audio_fades`, before the presplit so original
+    // clip ids resolve) without mutating the caller's project;
+    // absent/false folds keep the no-clone delegation.
+    let needs_xfade_audio_fade = xfade_plans.iter().any(|plan| plan.audio_fade);
+    let audio_clips = if needs_capability_filter || needs_audio_presplit || needs_xfade_audio_fade {
         let mut filtered = project.clone();
         if needs_capability_filter {
             for track in &mut filtered.timeline.tracks {
@@ -7206,6 +8232,9 @@ fn export_specs_from_project_core(
                     .clips
                     .retain(|clip| extractor_audio_clip_capable(project, track_type, clip));
             }
+        }
+        if needs_xfade_audio_fade {
+            apply_xfade_audio_fades(&mut filtered, &track.id, &xfade_plans);
         }
         if needs_audio_presplit {
             presplit_ramped_clips_for_audio(&mut filtered);
@@ -7226,7 +8255,7 @@ fn export_specs_from_project_core(
         None => audio_clips,
     };
 
-    Ok((video_clips, audio_clips, duration_sec))
+    Ok((video_clips, audio_clips, duration_sec, xfade_joins))
 }
 
 /// Resolve the ffmpeg program to spawn by delegating to editor-core
@@ -11774,6 +12803,243 @@ mod tests {
         assert!(build_concat_export_args(&clips, Path::new("joined.mp4")).is_ok());
     }
 
+    // --- Model-B xfade export builder (T2462) --------------------------
+
+    #[test]
+    fn build_xfade_export_args_two_clip_center_golden() {
+        use crate::transitions::TransitionAlignment;
+        // Extended specs: A grew past the cut (5.5) and B's head
+        // reaches back to 0.5, so the Center window [4.5, 5.5]
+        // ends exactly at A's accumulated length.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1280, 720),
+        ];
+        let joins = [Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade"))];
+        assert!(xfade_joins_active(&joins));
+        let args =
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4")).expect("xfade build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "b.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn build_xfade_export_args_three_clip_all_xfade_fold_labels() {
+        use crate::transitions::TransitionAlignment;
+        // Model-B extended specs for cuts at 5 and 10 (D=1 Center):
+        // durations 5.5 / 6 / 5.5, each window ending exactly at the
+        // accumulated length before it (5.5, then 10.5).
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.5, 7.5, 5.0, 1920, 1080),
+            concat_clip("c.mp4", 2.5, 8.0, 10.0, 1920, 1080),
+        ];
+        let joins = [
+            Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade")),
+            Some(XfadeJoin::at_cut(10.0, 1.0, TransitionAlignment::Center, "wipeleft")),
+        ];
+        let args =
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4")).expect("xfade build");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=1.5:end=7.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[2:v]trim=start=2.5:end=8,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v2];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[x0];[x0][v2]xfade=transition=wipeleft:duration=1:offset=9.5[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[v]"), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_xfade_export_args_mixed_some_none_fold() {
+        use crate::transitions::TransitionAlignment;
+        // First cut xfades ([x0]); the second is a plain concat=n=2
+        // butt-join of the accumulated stream with clip 2.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.5, 7.5, 5.0, 1920, 1080),
+            concat_clip("c.mp4", 2.5, 8.0, 10.0, 1920, 1080),
+        ];
+        let joins = [
+            Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade")),
+            None,
+        ];
+        let args =
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4")).expect("mixed build");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=1.5:end=7.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[2:v]trim=start=2.5:end=8,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v2];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[x0];[x0][v2]concat=n=2:v=1:a=0[v]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+    }
+
+    #[test]
+    fn build_xfade_export_args_all_none_and_single_delegate_byte_identical() {
+        // All-`None` (and single-clip) joins delegate to the concat
+        // builder: argv byte-identical, selection predicate false.
+        for clips in [
+            vec![concat_clip("only.mp4", 0.0, 1.0, 0.0, 640, 360)],
+            vec![
+                concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+                concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+            ],
+            vec![
+                concat_clip("a.mp4", 0.0, 1.0, 0.0, 640, 360),
+                concat_clip("b.mp4", 0.0, 1.0, 1.0, 640, 360),
+                concat_clip("c.mp4", 0.0, 1.0, 2.0, 640, 360),
+            ],
+        ] {
+            let joins = vec![None; clips.len() - 1];
+            assert!(!xfade_joins_active(&joins));
+            assert_eq!(
+                build_xfade_export_args(&clips, &joins, Path::new("joined.mp4"))
+                    .expect("all-none xfade delegates"),
+                build_concat_export_args(&clips, Path::new("joined.mp4"))
+                    .expect("plain concat builds")
+            );
+        }
+        assert!(!xfade_joins_active(&[]));
+    }
+
+    #[test]
+    fn build_xfade_export_args_with_burnin_golden_and_none_delegates() {
+        use crate::transitions::TransitionAlignment;
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let joins = [Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade"))];
+        // `None` delegates to the plain xfade builder byte-identically.
+        assert_eq!(
+            build_xfade_export_args_with_burnin(&clips, &joins, Path::new("joined.mp4"), None)
+                .expect("None burn-in delegates"),
+            build_xfade_export_args(&clips, &joins, Path::new("joined.mp4"))
+                .expect("plain xfade builds")
+        );
+        // `Some` appends the subtitles segment after the xfade fold.
+        let args = build_xfade_export_args_with_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("xfade with burn-in builds");
+        let a = str_args(&args);
+        assert!(
+            pair(
+                &a,
+                "-filter_complex",
+                "[0:v]trim=start=0:end=5.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0];[1:v]trim=start=0.5:end=5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=4.5[v];[v]subtitles='/tmp/captions.ass'[vout]"
+            ),
+            "{}",
+            a.join(" ")
+        );
+        assert!(pair(&a, "-map", "[vout]"), "{}", a.join(" "));
+        assert!(!pair(&a, "-map", "[v]"), "{}", a.join(" "));
+        // Unrepresentable sidecar rejects before any argv is built.
+        let err = build_xfade_export_args_with_burnin(
+            &clips,
+            &joins,
+            Path::new("joined.mp4"),
+            Some(Path::new("/tmp/cap'test/captions.ass")),
+        )
+        .expect_err("apostrophe burn-in path must fail");
+        assert!(err.contains("single quote"), "{err}");
+    }
+
+    #[test]
+    fn build_xfade_export_args_rejects_name_the_join_or_clip() {
+        use crate::transitions::TransitionAlignment;
+        let clips = [
+            concat_clip("a.mp4", 0.0, 5.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.5, 5.0, 5.0, 1920, 1080),
+        ];
+        let join = Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "fade"));
+
+        // Length mismatch, both directions.
+        for joins in [Vec::new(), vec![join.clone(), join.clone()]] {
+            let err = build_xfade_export_args(&clips, &joins, Path::new("joined.mp4"))
+                .expect_err("joins length must match clips - 1");
+            assert!(err.contains("joins.len()"), "{err}");
+        }
+        // Empty output.
+        let err = build_xfade_export_args(&clips, &[join.clone()], Path::new(""))
+            .expect_err("empty output must fail");
+        assert!(err.contains("output"), "{err}");
+        // fps is required on every clip when any join is present,
+        // even at speed 1.0 (the normalization emits it).
+        let mut bad_fps = clips.clone();
+        bad_fps[1].fps = 0.0;
+        let err = build_xfade_export_args(&bad_fps, &[join.clone()], Path::new("joined.mp4"))
+            .expect_err("bad fps with an xfade join must fail");
+        assert!(err.contains("clips[1]") && err.contains("fps"), "{err}");
+        // Window end past the accumulated extended length: A is
+        // only 2s long, the Center window at cut 2 ends at 2.5.
+        let short = [
+            concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 0.0, 3.0, 2.0, 1920, 1080),
+        ];
+        let late = [Some(XfadeJoin::at_cut(2.0, 1.0, TransitionAlignment::Center, "fade"))];
+        let err = build_xfade_export_args(&short, &late, Path::new("joined.mp4"))
+            .expect_err("window past accumulated length must fail");
+        assert!(
+            err.contains("joins[0]") && err.contains("window end") && err.contains("accumulated"),
+            "{err}"
+        );
+        // Unsupported ffmpeg transition name reaches the join filter.
+        let glitch = [Some(XfadeJoin::at_cut(5.0, 1.0, TransitionAlignment::Center, "glitch"))];
+        let err = build_xfade_export_args(&clips, &glitch, Path::new("joined.mp4"))
+            .expect_err("unsupported transition must fail");
+        assert!(err.contains("glitch"), "{err}");
+        // A constant-speed != 1 clip keeps its speed chain AND gains
+        // the xfade normalization after the scale.
+        let mut sped = clips.clone();
+        sped[0].speed = 2.0;
+        sped[0].out_sec = 11.0;
+        let args = build_xfade_export_args(&sped, &[join], Path::new("joined.mp4"))
+            .expect("sped xfade clip builds");
+        let joined = str_args(&args).join(" ");
+        assert!(
+            joined.contains(",setpts=PTS/2,fps=30,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p[v0]"),
+            "{joined}"
+        );
+    }
+
     // --- concat caption burn-in: build_concat_export_args_with_burnin --
     // (CAPTION-BURNIN-DESIGN native section; EXPORT-RUNNER-INTEGRATION-
     // SPEC §10 post-concat segment, §8 stage naming) --------------------
@@ -12729,7 +13995,7 @@ mod tests {
     fn export_specs_two_contiguous_cuts_exact_mapping_sort_and_audio() {
         let mut project = export_spec_fx_parse(export_spec_fx_base());
 
-        let (video, audio, duration) =
+        let (video, audio, duration, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("two contiguous cuts extract");
         // Exact mapping in timeline (sorted) order, output dims on
@@ -12776,10 +14042,424 @@ mod tests {
 
         // With no stored duration, the furthest clip end wins (§4.1).
         project.timeline.duration = 0.0;
-        let (_, _, duration) =
+        let (_, _, duration, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("extract with derived duration");
         assert_eq!(duration, 4.0);
+    }
+
+    // --- xfade transition extraction: Model-B source handles (T2462) --
+
+    fn export_spec_fx_transition(
+        id: &str,
+        clip_a_id: &str,
+        clip_b_id: &str,
+        transition_type: &str,
+        duration: f64,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "clipAId": clip_a_id,
+            "clipBId": clip_b_id,
+            "type": transition_type,
+            "duration": duration,
+            "params": params
+        })
+    }
+
+    fn export_spec_fx_add_transitions(
+        value: &mut serde_json::Value,
+        transitions: Vec<serde_json::Value>,
+    ) {
+        value["timeline"]["tracks"][0]["transitions"] =
+            serde_json::Value::Array(transitions);
+    }
+
+    #[test]
+    fn export_specs_xfade_crossfade_extends_handles_and_emits_join() {
+        use crate::transitions::TransitionAlignment;
+        // Spec example on the base fixture: clip-a [0, 2.5) source
+        // 0.5..3.0, clip-b [2.5, 4.0) source 1.0..2.5, crossfade
+        // D=1 Center at cut 2.5 -> window [2.0, 3.0]. A extends to
+        // out 3.5, B's head reaches back to in 0.5, timeline starts
+        // untouched, duration stays the stored 6.0 (Model B).
+        let mut value = export_spec_fx_base();
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t-ab",
+                "clip-a",
+                "clip-b",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let (video, _, duration, joins) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("crossfade pair must extract");
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0].in_sec, 0.5);
+        assert_eq!(video[0].out_sec, 3.5, "A tail extended by (3.0-2.5) x rate 1");
+        assert_eq!(video[0].timeline_start, 0.0);
+        assert_eq!(video[1].in_sec, 0.5, "B head extended back by (2.5-2.0) x rate 1");
+        assert_eq!(video[1].out_sec, 2.5);
+        assert_eq!(video[1].timeline_start, 2.5, "timeline_start unchanged");
+        assert_eq!(
+            joins,
+            vec![Some(XfadeJoin::at_cut(2.5, 1.0, TransitionAlignment::Center, "fade"))]
+        );
+        assert_eq!(duration, 6.0, "Model B duration accounting unchanged");
+        // The extended specs + join feed the xfade builder (offset
+        // is the aligned window start 2.0).
+        let args = build_xfade_export_args(&video, &joins, Path::new("joined.mp4"))
+            .expect("extracted xfade specs build");
+        assert!(
+            str_args(&args).join(" ").contains("xfade=transition=fade:duration=1:offset=2"),
+            "{}",
+            str_args(&args).join(" ")
+        );
+
+        // Cuts-only regression: the same project without transitions
+        // keeps the unextended specs and an all-`None` join vec.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (video, _, _, joins) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("cuts-only fixture extracts");
+        assert_eq!(video[0].out_sec, 3.0);
+        assert_eq!(video[1].in_sec, 1.0);
+        assert_eq!(joins, vec![None]);
+    }
+
+    #[test]
+    fn export_specs_xfade_rejects_bad_kinds_shapes_and_refs() {
+        // One project per case (base fixture otherwise valid); each
+        // error must name the transition and the offending shape.
+        let cases: Vec<(Vec<serde_json::Value>, &[&str])> = vec![
+            // Unknown kind.
+            (
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "nope", 1.0, serde_json::json!({}))],
+                &["t1", "unknown", "nope"],
+            ),
+            // Known kind with no ffmpeg xfade equivalent.
+            (
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "glitch", 1.0, serde_json::json!({}))],
+                &["t1", "glitch", "xfade"],
+            ),
+            (
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "morphCut", 1.0, serde_json::json!({}))],
+                &["t1", "morphCut", "xfade"],
+            ),
+            // Edge-shaped (clipBId present but edge set).
+            (
+                vec![serde_json::json!({"id": "t1", "clipAId": "clip-a", "clipBId": "clip-b", "edge": "out", "type": "crossfade", "duration": 1.0, "params": {}})],
+                &["t1", "edge"],
+            ),
+            // No clipBId at all (edge form, no edge key).
+            (
+                vec![serde_json::json!({"id": "t1", "clipAId": "clip-a", "type": "crossfade", "duration": 1.0, "params": {}})],
+                &["t1", "clip_b_id"],
+            ),
+            // Unknown clip_b reference.
+            (
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-z", "crossfade", 1.0, serde_json::json!({}))],
+                &["t1", "unknown", "clip-z"],
+            ),
+            // Reversed pair: not adjacent in timeline order.
+            (
+                vec![export_spec_fx_transition("t1", "clip-b", "clip-a", "crossfade", 1.0, serde_json::json!({}))],
+                &["t1", "not adjacent"],
+            ),
+            // Duplicate cut claims.
+            (
+                vec![
+                    export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({})),
+                    export_spec_fx_transition("t2", "clip-a", "clip-b", "wipe", 0.5, serde_json::json!({})),
+                ],
+                &["t2", "duplicate"],
+            ),
+        ];
+        for (transitions, needles) in cases {
+            let mut value = export_spec_fx_base();
+            export_spec_fx_add_transitions(&mut value, transitions);
+            let project = export_spec_fx_parse(value);
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("bad xfade transition must fail extraction");
+            assert!(err.starts_with("stage 'extract':"), "{err}");
+            for needle in needles {
+                assert!(err.contains(needle), "expected {needle:?} in: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn export_specs_xfade_wipe_direction_left_ok_right_rejected() {
+        // `wipe` maps to `wipeleft` only for absent/"left" direction.
+        let mut value = export_spec_fx_base();
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t1",
+                "clip-a",
+                "clip-b",
+                "wipe",
+                1.0,
+                serde_json::json!({"direction": "right"}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("wipe direction right must fail");
+        assert!(err.contains("direction") && err.contains("left"), "{err}");
+
+        let mut value = export_spec_fx_base();
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t1",
+                "clip-a",
+                "clip-b",
+                "wipe",
+                1.0,
+                serde_json::json!({"direction": "left", "holdDuration": 2.0}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let (_, _, _, joins) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("wipe left (+ignored holdDuration) must extract");
+        assert_eq!(
+            joins[0].as_ref().expect("wipe join").transition,
+            "wipeleft"
+        );
+    }
+
+    #[test]
+    fn export_specs_xfade_rejects_insufficient_head_and_tail_past_bound() {
+        // Head: clip-b (stored first) in_point 0.2 needs 0.5 of
+        // head for the Center D=1 window -> insufficient.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["inPoint"] = serde_json::json!(0.2);
+        value["timeline"]["tracks"][0]["clips"][0]["outPoint"] = serde_json::json!(1.7);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({}))],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("insufficient head handle must fail");
+        assert!(err.contains("head handle") && err.contains("clip-b"), "{err}");
+
+        // Tail: A's media bound 3.2s passes the base span (3.0) but
+        // not the extended out (3.5).
+        let mut value = export_spec_fx_base();
+        value["mediaLibrary"]["items"] = serde_json::json!([
+            {"id": "m-a", "name": "m-a", "type": "video",
+             "metadata": {"duration": 3.2}}
+        ]);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({}))],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("tail past the known media bound must fail");
+        assert!(
+            err.contains("tail") && err.contains("clip-a") && err.contains("3.5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_xfade_constant_speed_edge_extends_at_rate() {
+        // Constant speed 2 on clip-a (span 0.5..5.5 over a 2.5s
+        // timeline duration): the tail extension is timeline
+        // seconds TIMES the segment rate (0.5 x 2 = 1.0 source s).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
+        value["timeline"]["tracks"][0]["clips"][1]["outPoint"] = serde_json::json!(5.5);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({}))],
+        );
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, joins) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("constant-speed edge must extract");
+        assert_eq!(video[0].speed, 2.0);
+        assert_eq!(video[0].out_sec, 6.5, "5.5 + 0.5 timeline s at rate 2");
+        assert_eq!(video[1].in_sec, 0.5);
+        assert!(joins[0].is_some());
+    }
+
+    #[test]
+    fn export_specs_xfade_rejects_ramped_multi_segment_edge() {
+        // Phase-1: a speed-ramped (multi-segment) clip at the cut
+        // rejects by name (the T2433 ramp fixture verbatim).
+        let expected_duration = 1.0 + 2.0 * 2f64.ln();
+        let mut value = export_spec_fx_base();
+        let clip_a = &mut value["timeline"]["tracks"][0]["clips"][1];
+        clip_a["inPoint"] = serde_json::json!(1.0);
+        clip_a["outPoint"] = serde_json::json!(5.0);
+        clip_a["duration"] = serde_json::json!(expected_duration);
+        clip_a["speedKeyframes"] = serde_json::json!([
+            {"id": "k1", "time": 0.0, "speed": 1.0, "easing": "linear"},
+            {"id": "k2", "time": 2.0, "speed": 2.0, "easing": "linear"}
+        ]);
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] =
+            serde_json::json!(expected_duration);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({}))],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("ramped multi-segment edge must fail phase-1");
+        assert!(
+            err.contains("speed-ramped") && err.contains("clip-a") && err.contains("phase-1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_xfade_audio_fade_folds_longer_wins_and_absent_untouched() {
+        // Audio-capable typed media for both video clips, so their
+        // fades reach the mixdown specs; clip-a already fades out
+        // 0.9s (longer than D/2 = 0.5), clip-b has no fade.
+        let build = |audio_fade: Option<bool>| {
+            let mut value = export_spec_fx_base();
+            value["mediaLibrary"]["items"] = serde_json::json!([
+                {"id": "m-a", "name": "m-a", "type": "video",
+                 "metadata": {"duration": 0.0, "channels": 2, "sampleRate": 48000}},
+                {"id": "m-b", "name": "m-b", "type": "video",
+                 "metadata": {"duration": 0.0, "channels": 2, "sampleRate": 48000}}
+            ]);
+            value["timeline"]["tracks"][0]["clips"][1]["fade"] =
+                serde_json::json!({"fadeIn": 0.0, "fadeOut": 0.9});
+            let params = match audio_fade {
+                Some(true) => serde_json::json!({"audioFade": true}),
+                Some(false) => serde_json::json!({"audioFade": false}),
+                None => serde_json::json!({}),
+            };
+            export_spec_fx_add_transitions(
+                &mut value,
+                vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, params)],
+            );
+            export_spec_fx_parse(value)
+        };
+        let find = |audio: &[crate::audio_mixdown::MixdownClip], source: &str| {
+            audio
+                .iter()
+                .find(|clip| clip.source == PathBuf::from(source))
+                .unwrap_or_else(|| panic!("no mixdown clip for {source}: {audio:?}"))
+        };
+
+        // audioFade === true: A keeps its longer 0.9 fade-out, B
+        // gains fade_in = D/2 = 0.5 (no acrossfade; audio specs
+        // themselves are unextended).
+        let project = build(Some(true));
+        let (_, audio, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect("audioFade pair must extract");
+        // The fold rides the delegation clone only: the caller's
+        // clip-b still has no fade object at all.
+        assert!(
+            project.timeline.tracks[0]
+                .clips
+                .iter()
+                .find(|clip| clip.id == "clip-b")
+                .expect("clip-b present")
+                .fade
+                .is_none(),
+            "fold must not mutate the caller's project"
+        );
+        assert_eq!(find(&audio, "media/m-a.mp4").fade_out_sec, 0.9, "longer fade wins");
+        assert_eq!(find(&audio, "media/m-b.mp4").fade_in_sec, 0.5, "folded D/2");
+
+        // Absent and explicit false: untouched (A 0.9 authored, B 0).
+        for flag in [None, Some(false)] {
+            let project = build(flag);
+            let (_, audio, _, _) =
+                export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                    .expect("no-fold pair must extract");
+            assert_eq!(find(&audio, "media/m-a.mp4").fade_out_sec, 0.9);
+            assert_eq!(find(&audio, "media/m-b.mp4").fade_in_sec, 0.0);
+        }
+    }
+
+    #[test]
+    fn export_specs_xfade_audio_fade_sum_past_duration_rejected() {
+        // clip-a duration 2.5 with fade_in 2.2 + folded fade_out
+        // max(0, D/2=0.5) = 2.7 > 2.5: named extract reject.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["fade"] =
+            serde_json::json!({"fadeIn": 2.2, "fadeOut": 0.0});
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t1",
+                "clip-a",
+                "clip-b",
+                "crossfade",
+                1.0,
+                serde_json::json!({"audioFade": true}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("folded fades past the clip duration must fail");
+        assert!(
+            err.contains("audioFade") && err.contains("clip-a") && err.contains("exceed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_xfade_ranged_window_inside_rebased_and_outside_rejected() {
+        use crate::transitions::TransitionAlignment;
+        let mut value = export_spec_fx_base();
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition("t1", "clip-a", "clip-b", "crossfade", 1.0, serde_json::json!({}))],
+        );
+        let project = export_spec_fx_parse(value);
+
+        // Window [2.0, 3.0] fully inside range [1.0, 4.0]: the
+        // extensions land on the trimmed specs and the join's cut
+        // rebases to 2.5 - 1.0 = 1.5.
+        let (video, _, duration, joins) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 4.0)),
+        )
+        .expect("window inside the range must extract");
+        assert_eq!(duration, 3.0);
+        assert_eq!(video.len(), 2);
+        assert_eq!(video[0].in_sec, 1.5, "trimmed to the range start");
+        assert_eq!(video[0].out_sec, 3.5, "then tail-extended by 0.5");
+        assert_eq!(video[1].in_sec, 0.5, "head-extended after the range trim");
+        assert_eq!(
+            joins,
+            vec![Some(XfadeJoin::at_cut(1.5, 1.0, TransitionAlignment::Center, "fade"))]
+        );
+
+        // Window end 3.0 past the clamped range end 2.2: phase-1
+        // named reject.
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 2.2)),
+        )
+        .expect_err("window outside the range must fail phase-1");
+        assert!(
+            err.contains("not fully inside") && err.contains("range") && err.contains("t1"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -12792,7 +14472,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
             serde_json::json!({"enabled": true, "strength": 80});
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("enabled stabilization extracts");
         let settings = video[0]
@@ -12810,7 +14490,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
             serde_json::json!({"enabled": false, "strength": 80});
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("disabled stabilization extracts unstabilized");
         assert_eq!(video[0].stabilization, None);
@@ -12821,7 +14501,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
             serde_json::json!({"enabled": true});
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("strength-less enabled stabilization extracts");
         let settings = video[0]
@@ -12840,7 +14520,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][1]["stabilization"] =
             serde_json::json!({"enabled": true, "strength": 50});
         let project = export_spec_fx_parse(value);
-        let (video, _, duration) = export_specs_from_project_ranged(
+        let (video, _, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -12973,7 +14653,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][1]["speed"] = serde_json::json!(2.0);
         value["timeline"]["tracks"][0]["clips"][1]["outPoint"] = serde_json::json!(5.5);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+        let (video, _, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
             .expect("consistent constant speed 2 must extract");
         assert_eq!(video.len(), 2);
         assert_eq!(video[0].in_sec, 0.5);
@@ -13028,7 +14708,7 @@ mod tests {
             {"id": "e4", "type": "blur", "params": {"radius": 2.5}, "enabled": true}
         ]);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("supported enabled effects must extract");
         assert_eq!(video.len(), 2);
@@ -13049,7 +14729,7 @@ mod tests {
             let mut value = export_spec_fx_base();
             value["timeline"]["tracks"][0]["clips"][1]["effects"] = effects;
             let project = export_spec_fx_parse(value);
-            let (video, _, _) =
+            let (video, _, _, _) =
                 export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                     .expect("known-kind enabled effect must extract");
             assert_eq!(video.len(), 2);
@@ -13063,7 +14743,7 @@ mod tests {
             {"id": "e3", "type": "brightness", "params": {"value": 999}, "enabled": false}
         ]);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("disabled effects must never reject");
         assert_eq!(video.len(), 2);
@@ -13104,7 +14784,7 @@ mod tests {
             .expect("tracks array")
             .push(hidden_track);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("hidden track features never block");
         assert_eq!(video.len(), 2);
@@ -13193,7 +14873,7 @@ mod tests {
              "metadata": {"duration": 3.0}}
         ]);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("clip trimmed exactly to the media duration must extract");
         assert_eq!(video.len(), 2);
@@ -13219,7 +14899,7 @@ mod tests {
              "metadata": {"duration": 0.0}}
         ]);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) =
+        let (video, _, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("unknown (0.0 sentinel) media duration must not reject");
         assert_eq!(video.len(), 2);
@@ -13250,7 +14930,7 @@ mod tests {
              "metadata": {"duration": 1.0}}
         ]);
         let project = export_spec_fx_parse(value);
-        let (video, audio, _) =
+        let (video, audio, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("audio span past its metadata bound must not trip the video guard");
         assert_eq!(video.len(), 2);
@@ -13280,7 +14960,7 @@ mod tests {
         value["timeline"]["tracks"][0]["clips"][0]["startTime"] =
             serde_json::json!(expected_duration);
         let project = export_spec_fx_parse(value);
-        let (video, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+        let (video, _, _, _) = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
             .expect("ramped clip extracts");
         assert!(video.len() >= 3, "ramp segments + clip-b: {}", video.len());
         let (ramp, rest) = video.split_at(video.len() - 1);
@@ -13353,7 +15033,7 @@ mod tests {
             value["timeline"]["tracks"][0]["clips"][0]["startTime"] =
                 serde_json::json!(duration);
             let project = export_spec_fx_parse(value);
-            let (video, _, _) =
+            let (video, _, _, _) =
                 export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                     .unwrap_or_else(|err| panic!("easing {easing} must extract: {err}"));
             let (ramp, _) = video.split_at(video.len() - 1);
@@ -13481,7 +15161,7 @@ mod tests {
         ]);
         audio["fade"] = serde_json::json!({"fadeIn": 0.4, "fadeOut": 0.6});
         let project = export_spec_fx_parse(value);
-        let (video, audio, _) =
+        let (video, audio, _, _) =
             export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
                 .expect("ramped audio clip extracts");
         assert_eq!(video.len(), 2);
@@ -13569,7 +15249,7 @@ mod tests {
         // audio [0, 4.0) in 0.0..4.0. Range (1.0, 3.0) cuts clip-a's
         // head/tail of the range mid-clip and clip-b at the range end.
         let project = export_spec_fx_parse(export_spec_fx_base());
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -13624,7 +15304,7 @@ mod tests {
 
         // Range ending exactly at clip-b's start: clip-b only touches
         // the range and drops; clip-a keeps its tail partial.
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -13654,7 +15334,7 @@ mod tests {
 
         // Range starting exactly at clip-b's start: clip-a ends at
         // the range start and drops; clip-b is kept whole, rebased.
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -13685,7 +15365,7 @@ mod tests {
         // Range end past the timeline end clamps to the sanitized
         // max clip end (4.0 here -- not the stored duration 6.0),
         // so the returned duration is 1.0, not 97.0.
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -13861,7 +15541,7 @@ mod tests {
             serde_json::json!({"fadeIn": 0.4, "fadeOut": 0.6});
         let project = export_spec_fx_parse(value);
 
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,
@@ -13913,7 +15593,7 @@ mod tests {
         value["timeline"]["tracks"][1]["clips"][0]["outPoint"] = serde_json::json!(1.0);
         let project = export_spec_fx_parse(value);
 
-        let (video, audio, duration) = export_specs_from_project_ranged(
+        let (video, audio, duration, _) = export_specs_from_project_ranged(
             &project,
             &export_spec_fx_paths,
             1280,

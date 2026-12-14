@@ -3071,14 +3071,30 @@ impl ExportRunner {
             video_index,
             Arc::clone(&progress_sink),
         );
-        crate::export::run_concat_stage_observed(
-            &ffmpeg,
-            &video_clips,
-            &video_path,
-            &observer,
-            plan.duration_sec,
-        )
-        .map_err(stage_error_or_cancelled)?;
+        // T2462: any active xfade join selects the xfade stage
+        // runner/builder; empty/all-`None` joins keep the observed
+        // concat stage byte-identically. `stages_run` is unchanged
+        // either way (the `'video'` stage still runs).
+        if crate::export::xfade_joins_active(&plan.xfade_joins) {
+            crate::export::run_xfade_stage_observed(
+                &ffmpeg,
+                &video_clips,
+                &plan.xfade_joins,
+                &video_path,
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        } else {
+            crate::export::run_concat_stage_observed(
+                &ffmpeg,
+                &video_clips,
+                &video_path,
+                &observer,
+                plan.duration_sec,
+            )
+            .map_err(stage_error_or_cancelled)?;
+        }
         forward_sink_progress(&progress_sink, &stages_run, video_index, 1.0);
 
         // Stage 'mux' -- loudness WAV if the two-pass ran, else the
@@ -3957,6 +3973,19 @@ pub struct NativeExportPlan {
     /// queue path. (The `crate::export` one-call orchestrator
     /// already populates its twin carrier from the same flag.)
     pub sei_schedule: Option<BTreeMap<u64, crate::captions::Cc608Pair>>,
+    /// Per-spec-boundary xfade joins for stage `'video'` (T2462,
+    /// Model B): parallel to [`Self::video_clips`] —
+    /// `xfade_joins[i]` joins clip `i` to clip `i + 1`, `Some` for
+    /// an `xfade` transition and `None` for a plain/speed-segment
+    /// cut. The default (empty, from [`Self::new`] / the legacy
+    /// 3-tuple `From`) and an all-`None` slice keep the concat
+    /// stage byte-identical; any `Some` selects the xfade stage
+    /// builder/runner in `execute_native` (via
+    /// `crate::export::xfade_joins_active`). The 4-tuple `From`
+    /// (the extractor's current return shape) carries it verbatim.
+    /// Stage `'video'` still runs under joins — `stages_run` is
+    /// unchanged.
+    pub xfade_joins: Vec<Option<crate::export::XfadeJoin>>,
 }
 
 impl NativeExportPlan {
@@ -3973,7 +4002,20 @@ impl NativeExportPlan {
             audio_clips,
             duration_sec,
             sei_schedule: None,
+            xfade_joins: Vec::new(),
         }
+    }
+
+    /// Attach the per-spec-boundary xfade joins (T2462), builder
+    /// form of assigning [`Self::xfade_joins`] directly (the
+    /// `with_sei_schedule` precedent). Empty/all-`None` joins keep
+    /// the concat stage byte-identically (see the field docs).
+    pub fn with_xfade_joins(
+        mut self,
+        xfade_joins: Vec<Option<crate::export::XfadeJoin>>,
+    ) -> Self {
+        self.xfade_joins = xfade_joins;
+        self
     }
 
     /// Attach the stage `'sei'` schedule (T2330 M2+M3), builder form
@@ -4029,7 +4071,8 @@ impl NativeExportPlan {
 impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::MixdownClip>, f64)>
     for NativeExportPlan
 {
-    /// The extractor's `(video, audio, duration_sec)` tuple, verbatim.
+    /// The extractor's legacy `(video, audio, duration_sec)` tuple,
+    /// verbatim, with empty xfade joins (cuts-only).
     fn from(
         (video_clips, audio_clips, duration_sec): (
             Vec<crate::export::ExportClipSpec>,
@@ -4038,6 +4081,29 @@ impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::Mixdown
         ),
     ) -> Self {
         Self::new(video_clips, audio_clips, duration_sec)
+    }
+}
+
+impl
+    From<(
+        Vec<crate::export::ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+        f64,
+        Vec<Option<crate::export::XfadeJoin>>,
+    )> for NativeExportPlan
+{
+    /// The extractor's current
+    /// `(video, audio, duration_sec, xfade_joins)` tuple (T2462),
+    /// verbatim — including joins parallel to the video specs.
+    fn from(
+        (video_clips, audio_clips, duration_sec, xfade_joins): (
+            Vec<crate::export::ExportClipSpec>,
+            Vec<crate::audio_mixdown::MixdownClip>,
+            f64,
+            Vec<Option<crate::export::XfadeJoin>>,
+        ),
+    ) -> Self {
+        Self::new(video_clips, audio_clips, duration_sec).with_xfade_joins(xfade_joins)
     }
 }
 
@@ -7752,6 +7818,52 @@ mod tests {
         // No audio: mixdown skipped, and loudness has nothing to measure.
         assert_eq!(native_plan(false).stages_run(true), vec![Video, Mux]);
         assert_eq!(native_plan(false).stages_run(false), vec![Video, Mux]);
+    }
+
+    #[test]
+    fn native_plan_carries_xfade_joins_and_stage_selection_unchanged() {
+        // T2462: the 4-tuple From carries joins verbatim; the legacy
+        // 3-tuple From and `new` yield empty joins. The pure
+        // selection predicate `xfade_joins_active` (what
+        // `execute_native`'s video stage branches on) is true only
+        // for a slice with a `Some`, and `stages_run` is unchanged
+        // by joins — the `'video'` stage runs either way, just with
+        // the xfade builder inside it.
+        use crate::export::XfadeJoin;
+        use crate::transitions::TransitionAlignment;
+        let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
+
+        let plan4: NativeExportPlan = (
+            vec![native_video_clip(), native_video_clip()],
+            Vec::new(),
+            4.0,
+            vec![Some(join.clone())],
+        )
+            .into();
+        assert_eq!(plan4.xfade_joins, vec![Some(join.clone())]);
+        assert!(crate::export::xfade_joins_active(&plan4.xfade_joins));
+
+        let plan3: NativeExportPlan = (
+            vec![native_video_clip(), native_video_clip()],
+            Vec::new(),
+            4.0,
+        )
+            .into();
+        assert!(plan3.xfade_joins.is_empty());
+        assert!(!crate::export::xfade_joins_active(&plan3.xfade_joins));
+        assert!(native_plan(false).xfade_joins.is_empty());
+
+        // Builder form agrees with the 4-tuple From.
+        assert_eq!(
+            native_plan(false).with_xfade_joins(vec![Some(join.clone())]).xfade_joins,
+            vec![Some(join)]
+        );
+        // All-`None` joins are inactive (concat path preserved).
+        assert!(!crate::export::xfade_joins_active(&[None, None]));
+
+        use NativeExportStage::{Mux, Video};
+        assert_eq!(plan4.stages_run(false), vec![Video, Mux]);
+        assert_eq!(plan4.stages_run(false), plan3.stages_run(false));
     }
 
     #[test]
