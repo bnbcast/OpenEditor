@@ -874,14 +874,75 @@ fn model_effects_equal_ignoring_ids(
 /// `SpeedState::default`), so `None` maps to exactly those defaults;
 /// [`crate::speed::SpeedState::new`] clamps the rate into `0.1..=4.0`
 /// (non-finite -> `1.0×`), so an out-of-range stored rate seeds as its
-/// clamped value. Inverse writes live in
+/// clamped value. Ramp keys seed too (T2431): `state.keyframes` comes
+/// from the inspector's T1665 mapping
+/// (`inspector::speed_keyframes_from_model`, sanitized; a `None` ramp
+/// seeds the panel's empty vec). Inverse writes live in
 /// `NativeEditorApp::write_back_speed_if_changed`. Pure; no I/O.
 fn speed_state_for_model_clip(clip: &model::Clip) -> crate::speed::SpeedState {
-    crate::speed::SpeedState::new(
+    let mut state = crate::speed::SpeedState::new(
         clip.speed.unwrap_or(crate::speed::DEFAULT_RATE),
         clip.reversed.unwrap_or(false),
         clip.pitch_correction.unwrap_or(true),
-    )
+    );
+    state.keyframes = inspector::speed_keyframes_from_model(clip);
+    state
+}
+
+/// Write panel ramp keys back onto a model clip (T2431): delegates the
+/// sanitize / empty-`None` rules to the inspector's T1665 inverse
+/// (`inspector::apply_speed_keyframes_to_model`), then re-preserves
+/// each key's `id` / `easing` / `extra` **by matched `time_sec`** (the
+/// first unused prior key at that exact time) rather than by index —
+/// the inspector fn preserves positionally, so a panel insert/delete
+/// in the middle would otherwise reassign identities to the wrong
+/// times. A time with no prior key is new: it gets a fresh
+/// `project_io::fresh_id("speed-key")`, `"linear"` easing, and an
+/// empty `extra`; prior keys with no surviving panel key at their
+/// time are dropped. Only `clip.speed_keyframes` is written. This
+/// remap only runs on a real canonical diff (the write-back gate), so
+/// a minted id is preserved by later writes instead of churned.
+fn apply_panel_speed_keyframes_to_model_clip(
+    clip: &mut model::Clip,
+    keys: &[crate::speed::SpeedKey],
+) {
+    let prior: Vec<model::SpeedKeyframe> = clip.speed_keyframes.clone().unwrap_or_default();
+    inspector::apply_speed_keyframes_to_model(clip, keys);
+    let Some(model_keys) = clip.speed_keyframes.as_mut() else {
+        return; // empty sanitized ramp -> `None` written by the inspector fn
+    };
+    let mut used = vec![false; prior.len()];
+    for model_key in model_keys.iter_mut() {
+        let matched = prior.iter().enumerate().find_map(|(idx, prior_key)| {
+            if !used[idx] && prior_key.time == model_key.time {
+                Some(idx)
+            } else {
+                None
+            }
+        });
+        match matched {
+            Some(idx) => {
+                used[idx] = true;
+                let prior_key = &prior[idx];
+                model_key.id = if prior_key.id.is_empty() {
+                    project_io::fresh_id("speed-key")
+                } else {
+                    prior_key.id.clone()
+                };
+                model_key.easing = if prior_key.easing.is_empty() {
+                    "linear".to_string()
+                } else {
+                    prior_key.easing.clone()
+                };
+                model_key.extra = prior_key.extra.clone();
+            }
+            None => {
+                model_key.id = project_io::fresh_id("speed-key");
+                model_key.easing = "linear".to_string();
+                model_key.extra.clear();
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1578,6 +1639,7 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
         minimum_reader_version: None,
         capabilities: None,
         project: model::Project {
+            multicam_sources: Vec::new(),
             id: format!("native-{}-{now}", std::process::id()),
             name: spec.name.clone(),
             created_at: now,
@@ -6840,9 +6902,11 @@ impl NativeEditorApp {
     /// `render_speed_panel` returns `()` (no changed signal), so
     /// per-clip write-back is the `update()` snapshot-compare around
     /// this window (T2155 pattern, `write_back_speed_if_changed`).
-    /// Honest scope: this hosts the constant-rate panel only — ramp
-    /// keys (`speed_keyframes`) keep their inspector summary section
-    /// and are not edited here. A rate change re-stretches the
+    /// Ramp keys are edited here too (T2429 panel, T2431 wiring): the
+    /// seed carries the clip's `speed_keyframes` into
+    /// `speed_state.keyframes` and the write-back persists panel ramp
+    /// edits (empty -> `None`) via
+    /// `apply_panel_speed_keyframes_to_model_clip`. A rate change re-stretches the
     /// selected timeline mirror via
     /// `timeline_ops::rate_stretch_clip` in
     /// `write_back_speed_if_changed` (T2325; single-clip, no ripple —
@@ -7066,8 +7130,9 @@ impl NativeEditorApp {
 
     /// Per-clip speed write-back (T2244, MIGRATION 3.4.10 + 3.5.10):
     /// persist the speed panel state (`speed_state`) into the selected
-    /// typed clip's `speed` / `reversed` / `pitch_correction` model
-    /// fields, returning whether a write landed.
+    /// typed clip's `speed` / `reversed` / `pitch_correction` /
+    /// `speed_keyframes` model fields (T2431), returning whether a
+    /// write landed.
     ///
     /// Change detection mirrors the T2155 effects write-back:
     /// `render_speed_panel` returns `()` (no changed signal), so
@@ -7083,13 +7148,20 @@ impl NativeEditorApp {
     /// never writes or dirties. Both sides pass through
     /// `SpeedState::new`/`sanitize` clamping and the fields are plain
     /// `f64`/`bool`s, so exact `PartialEq` is sound here (unlike the
-    /// effects JSON round-trip, no tolerance is needed). On a real
-    /// difference the three model fields are replaced wholesale with
-    /// `Some(..)` spellings of the panel state, and only then
-    /// `mark_dirty` (the T1248 §0.2 autosave-snapshot ordering: the
-    /// snapshot must already contain the edit). Only those three
-    /// model fields are written — `speed_keyframes` and every other
-    /// field are untouched.
+    /// effects JSON round-trip, no tolerance is needed). The seeded
+    /// side now also carries sanitized ramp keyframes
+    /// (`speed_state_for_model_clip`), so the whole-state compare
+    /// covers `keyframes`: a ramp-only edit diffs and persists, while
+    /// a `None` ramp vs the panel's empty vec stays canonical-equal.
+    /// On a real difference the three scalar model fields are
+    /// replaced wholesale with `Some(..)` spellings of the panel
+    /// state and `speed_keyframes` is written via
+    /// `apply_panel_speed_keyframes_to_model_clip` (empty panel ramp
+    /// -> `None`; ids/easings/extras preserved by matched time), and
+    /// only then `mark_dirty` (the T1248 §0.2 autosave-snapshot
+    /// ordering: the snapshot must already contain the edit). Only
+    /// those four model fields are written — every other field is
+    /// untouched.
     ///
     /// Mirror re-stretch (T2325, MIGRATION 3.4.10 remainder): when
     /// the canonical rate actually changed (reverse/pitch-only edits
@@ -7118,7 +7190,7 @@ impl NativeEditorApp {
         let Some(clip_id) = self.selected_model_clip_id() else {
             return false;
         };
-        let mut panel_state = self.speed_state;
+        let mut panel_state = self.speed_state.clone();
         panel_state.sanitize();
         let existing_state = match self.project_file.as_ref() {
             Some(file) => file
@@ -7152,6 +7224,7 @@ impl NativeEditorApp {
                     clip.speed = Some(panel_state.rate);
                     clip.reversed = Some(panel_state.reverse);
                     clip.pitch_correction = Some(panel_state.pitch_correction);
+                    apply_panel_speed_keyframes_to_model_clip(clip, &panel_state.keyframes);
                     written = true;
                     break;
                 }
@@ -16906,7 +16979,7 @@ mod tests {
         assert_eq!(clip_a.speed, Some(3.0));
         assert_eq!(clip_a.reversed, Some(true));
         assert_eq!(clip_a.pitch_correction, Some(true));
-        let mut expected_a = state_a;
+        let mut expected_a = state_a.clone();
         expected_a.set_rate(3.0);
         expected_a.pitch_correction = true;
         assert_eq!(
@@ -17114,6 +17187,248 @@ mod tests {
         assert_eq!(app.timeline_clips[2].start_sec, 6.0, "start anchored");
         assert_eq!(app.timeline_clips[2].speed_rate, 0.5);
         assert_eq!(app.transport.duration_sec, 12.0, "widened to stretched end");
+    }
+
+    /// T2431 ramp fixture: the T2244 app with a three-key ramp stored
+    /// on clip A (`k-a`@0.0/0.5, `k-b`@1.0/1.5 with an `extra` sentinel,
+    /// `k-c`@2.0/2.5), so seed/write-back tests can exercise identity
+    /// preservation across panel edits.
+    fn app_with_speed_ramp_model_clip() -> NativeEditorApp {
+        let (mut app, _state_a, _state_b) = app_with_speed_model_clips();
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let clip_a = file
+                .project
+                .timeline
+                .tracks
+                .iter_mut()
+                .flat_map(|track| track.clips.iter_mut())
+                .find(|clip| clip.id == "clip-sp-a")
+                .expect("clip A present");
+            let mut mid_extra: BTreeMap<String, Value> = BTreeMap::new();
+            mid_extra.insert("note".to_string(), Value::String("mid".to_string()));
+            clip_a.speed_keyframes = Some(vec![
+                model::SpeedKeyframe {
+                    id: "k-a".to_string(),
+                    time: 0.0,
+                    speed: 0.5,
+                    easing: "ease-in".to_string(),
+                    extra: BTreeMap::new(),
+                },
+                model::SpeedKeyframe {
+                    id: "k-b".to_string(),
+                    time: 1.0,
+                    speed: 1.5,
+                    easing: "ease-out".to_string(),
+                    extra: mid_extra,
+                },
+                model::SpeedKeyframe {
+                    id: "k-c".to_string(),
+                    time: 2.0,
+                    speed: 2.5,
+                    easing: "linear".to_string(),
+                    extra: BTreeMap::new(),
+                },
+            ]);
+        }
+        app
+    }
+
+    #[test]
+    fn speed_seed_includes_ramp_keyframes_from_model() {
+        // T2431: the seed helper carries the model's ramp (via the
+        // inspector mapping: time/speed only, sanitized; `None` -> empty)
+        // into `SpeedState.keyframes`, and selection seeding lands it
+        // in the panel state without dirtying.
+        let mut clip = model_clip_for_pool(
+            "clip-sp-ramp".to_string(),
+            "media-1".to_string(),
+            "t".to_string(),
+            "R".to_string(),
+            0.0,
+            3.0,
+        );
+        clip.speed_keyframes = Some(vec![
+            model::SpeedKeyframe {
+                id: "k-x".to_string(),
+                time: 0.0,
+                speed: 0.5,
+                easing: "ease-in".to_string(),
+                extra: BTreeMap::new(),
+            },
+            model::SpeedKeyframe {
+                id: "k-y".to_string(),
+                time: 1.0,
+                speed: 1.5,
+                easing: "linear".to_string(),
+                extra: BTreeMap::new(),
+            },
+        ]);
+        assert_eq!(
+            speed_state_for_model_clip(&clip).keyframes,
+            vec![
+                crate::speed::SpeedKey {
+                    time_sec: 0.0,
+                    rate: 0.5,
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 1.0,
+                    rate: 1.5,
+                },
+            ],
+            "model ramp seeds panel keyframes (ids/easings do not carry)"
+        );
+        clip.speed_keyframes = None;
+        assert!(
+            speed_state_for_model_clip(&clip).keyframes.is_empty(),
+            "no model ramp seeds an empty panel ramp"
+        );
+
+        let mut app = app_with_speed_ramp_model_clip();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(
+            app.speed_state.keyframes,
+            vec![
+                crate::speed::SpeedKey {
+                    time_sec: 0.0,
+                    rate: 0.5,
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 1.0,
+                    rate: 1.5,
+                },
+                crate::speed::SpeedKey {
+                    time_sec: 2.0,
+                    rate: 2.5,
+                },
+            ],
+            "selection seed lands clip A's ramp in the panel"
+        );
+        assert!(!app.dirty, "ramp seeding alone must not dirty");
+    }
+
+    #[test]
+    fn speed_ramp_only_edit_persists_preserving_matched_ids() {
+        // T2431: a ramp-only panel edit (base rate/toggles untouched)
+        // diffs against the canonical seeded state — keyframes included —
+        // and persists to the model: ids/easings/extras survive at
+        // matched times, a new time mints a fresh id, a removed time
+        // drops, and the mirror does not stretch (rate unchanged).
+        let mut app = app_with_speed_ramp_model_clip();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state.keyframes.len(), 3, "ramp seeded");
+        assert!(!app.dirty);
+
+        assert!(
+            crate::speed::delete_speed_key(&mut app.speed_state, 0),
+            "drop the k-a key at time 0.0"
+        );
+        app.speed_state.keyframes[0].rate = 1.25; // time 1.0 (k-b), rate only
+        assert!(
+            crate::speed::add_speed_key(&mut app.speed_state, 0.5, 0.75),
+            "insert a new key at time 0.5"
+        );
+        assert_eq!(app.speed_state.rate, 2.0, "base rate untouched");
+        let panel_keys = app.speed_state.keyframes.clone();
+
+        assert!(app.write_back_speed_if_changed());
+        assert!(app.dirty, "ramp-only write-back must dirty");
+        assert_eq!(app.timeline_clips[0].duration_sec, 3.0, "no stretch");
+        assert_eq!(app.timeline_clips[0].speed_rate, 2.0, "mirror rate untouched");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(clip_a.speed, Some(2.0), "base speed persisted unchanged");
+        let keys = clip_a
+            .speed_keyframes
+            .as_ref()
+            .expect("ramp written back to the model");
+        assert_eq!(keys.len(), 3);
+        assert_eq!((keys[0].time, keys[0].speed), (0.5, 0.75));
+        assert!(
+            keys[0].id.starts_with("speed-key-"),
+            "new time mints a fresh id, got {:?}",
+            keys[0].id
+        );
+        assert!(
+            !["k-a", "k-b", "k-c"].contains(&keys[0].id.as_str()),
+            "minted id is not a recycled prior id"
+        );
+        assert_eq!(keys[0].easing, "linear");
+        assert!(keys[0].extra.is_empty());
+        assert_eq!((keys[1].time, keys[1].speed), (1.0, 1.25));
+        assert_eq!(keys[1].id, "k-b", "matched time preserves id");
+        assert_eq!(keys[1].easing, "ease-out", "matched time preserves easing");
+        assert_eq!(
+            keys[1].extra.get("note"),
+            Some(&Value::String("mid".to_string())),
+            "matched time preserves extra"
+        );
+        assert_eq!((keys[2].time, keys[2].speed), (2.0, 2.5));
+        assert_eq!(keys[2].id, "k-c", "matched time preserves id");
+        assert!(
+            !keys.iter().any(|key| key.id == "k-a"),
+            "removed time's key is dropped"
+        );
+        assert_eq!(
+            speed_state_for_model_clip(clip_a).keyframes,
+            panel_keys,
+            "write-back round-trips through the seed helper"
+        );
+
+        // Idempotent: canonical equality (panel keys vs seeded model
+        // keys) means no second write — minted ids never churn.
+        assert!(!app.write_back_speed_if_changed());
+    }
+
+    #[test]
+    fn speed_ramp_empty_edit_clears_model_to_none() {
+        // T2431: clearing the panel ramp persists as the model's
+        // no-ramp spelling (`None`, not `Some([])`), dirtying once.
+        let mut app = app_with_speed_ramp_model_clip();
+        app.selected_clip = Some(0);
+        app.inspector_synced_to = None;
+        app.reconcile_inspector();
+        assert_eq!(app.speed_state.keyframes.len(), 3, "ramp seeded");
+        assert!(!app.dirty);
+
+        app.speed_state.keyframes.clear();
+        assert!(app.write_back_speed_if_changed());
+        assert!(app.dirty, "clearing the ramp must dirty");
+
+        let file = app.project_file.as_ref().expect("typed project");
+        let clip_a = file
+            .project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-sp-a")
+            .expect("clip A present");
+        assert_eq!(clip_a.speed, Some(2.0));
+        assert_eq!(clip_a.reversed, Some(true));
+        assert_eq!(clip_a.pitch_correction, Some(false));
+        assert_eq!(
+            clip_a.speed_keyframes, None,
+            "empty panel ramp clears the model ramp to None"
+        );
+
+        assert!(!app.write_back_speed_if_changed(), "second run is a no-op");
+        assert!(
+            app.speed_state.keyframes.is_empty(),
+            "panel ramp stays empty (None seeds empty)"
+        );
     }
 
     #[test]
