@@ -2150,9 +2150,9 @@ pub fn paint_diagonal_gradient(
 /// Each card paints the template's diagonal gradient thumbnail with
 /// its initials, then shows the name and duration/editable/category
 /// badges plus up to two tag badges (web `TemplateCard` style).
-/// Clicking a card's thumbnail or name, or its "Use template" button,
-/// returns [`TemplatesAction::UseTemplate`] with the template id;
-/// otherwise the action is [`TemplatesAction::None`]. Pill clicks
+/// Clicking anywhere on a card (its thumbnail, name, badges or
+/// "Use template" button) returns [`TemplatesAction::UseTemplate`]
+/// with the template id; otherwise [`TemplatesAction::None`]. Pill clicks
 /// update `state.filter` directly.
 ///
 /// Column count adapts to the available width (230pt per card, 1..=4).
@@ -2258,87 +2258,125 @@ fn show_templates_gallery_inner(
             .num_columns(columns)
             .spacing([GRID_SPACING, GRID_SPACING])
             .show(ui, |ui| {
-                for template in filtered {
-                    ui.vertical(|ui| {
-                        let (rect, response) = ui.allocate_exact_size(
-                            Vec2::new(cell_width, thumb_height),
-                            Sense::click(),
-                        );
-                        let painter = ui.painter();
-                        paint_diagonal_gradient(
-                            painter,
-                            rect,
-                            template.from_color,
-                            template.to_color,
-                        );
-                        painter.text(
-                            rect.center() + Vec2::new(1.5, 1.5),
-                            Align2::CENTER_CENTER,
-                            template.initials,
-                            FontId::proportional(28.0),
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                        );
-                        painter.text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            template.initials,
-                            FontId::proportional(28.0),
-                            Color32::WHITE,
-                        );
-                        if response.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                            && pending_id.is_none()
-                        {
-                            pending_id = Some(template.id);
-                        }
+                let card_count = filtered.len();
+                for (index, template) in filtered.into_iter().enumerate() {
+                    // Whole-card click: the scope's `Sense::click` is
+                    // registered behind its children (egui `UiBuilder::sense`
+                    // docs), so thumbnail/name/button keep their own clicks
+                    // and the card only fires on gaps between them when no
+                    // child was clicked. `num_columns` alone does not wrap:
+                    // without `end_row` every card stays in row 0.
+                    let card = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .layout(egui::Layout::top_down(egui::Align::Min))
+                            .sense(Sense::click()),
+                        |ui| {
+                            let mut child_clicked = false;
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(cell_width, thumb_height),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            paint_diagonal_gradient(
+                                painter,
+                                rect,
+                                template.from_color,
+                                template.to_color,
+                            );
+                            painter.text(
+                                rect.center() + Vec2::new(1.5, 1.5),
+                                Align2::CENTER_CENTER,
+                                template.initials,
+                                FontId::proportional(28.0),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                            );
+                            painter.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                template.initials,
+                                FontId::proportional(28.0),
+                                Color32::WHITE,
+                            );
+                            if response
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                child_clicked = true;
+                                if pending_id.is_none() {
+                                    pending_id = Some(template.id);
+                                }
+                            }
 
-                        ui.add_space(4.0);
-                        if ui
-                            .selectable_label(false, template.name)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                            && pending_id.is_none()
-                        {
-                            pending_id = Some(template.id);
-                        }
-                        ui.label(template.description);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(template.duration_label()).small(),
-                            );
-                            ui.label("·");
-                            ui.label(
-                                egui::RichText::new(template.editable_label()).small(),
-                            );
-                            ui.label("·");
-                            ui.label(
-                                egui::RichText::new(template.category_label()).small(),
-                            );
-                        });
-                        if !template.tags.is_empty() {
+                            ui.add_space(4.0);
+                            if ui
+                                .selectable_label(false, template.name)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                child_clicked = true;
+                                if pending_id.is_none() {
+                                    pending_id = Some(template.id);
+                                }
+                            }
+                            ui.label(template.description);
                             ui.horizontal(|ui| {
-                                for tag in template.tags.iter().take(2) {
-                                    ui.label(
-                                        egui::RichText::new(format!("#{tag}"))
+                                ui.label(
+                                    egui::RichText::new(template.duration_label()).small(),
+                                );
+                                ui.label("·");
+                                ui.label(
+                                    egui::RichText::new(template.editable_label()).small(),
+                                );
+                                ui.label("·");
+                                ui.label(
+                                    egui::RichText::new(template.category_label()).small(),
+                                );
+                            });
+                            if !template.tags.is_empty() {
+                                ui.horizontal(|ui| {
+                                    for tag in template.tags.iter().take(2) {
+                                        ui.label(
+                                            egui::RichText::new(format!("#{tag}"))
+                                                .small()
+                                                .color(Color32::from_gray(160)),
+                                        );
+                                    }
+                                    if template.tags.len() > 2 {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "+{}",
+                                                template.tags.len() - 2
+                                            ))
                                             .small()
                                             .color(Color32::from_gray(160)),
-                                    );
+                                        );
+                                    }
+                                });
+                            }
+                            if ui.button("Use template").clicked() {
+                                child_clicked = true;
+                                if pending_id.is_none() {
+                                    pending_id = Some(template.id);
                                 }
-                                if template.tags.len() > 2 {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "+{}",
-                                            template.tags.len() - 2
-                                        ))
-                                        .small()
-                                        .color(Color32::from_gray(160)),
-                                    );
-                                }
-                            });
-                        }
-                        if ui.button("Use template").clicked() && pending_id.is_none() {
-                            pending_id = Some(template.id);
-                        }
-                    });
+                            }
+                            child_clicked
+                        },
+                    );
+                    if card
+                        .response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                        && !card.inner
+                        && pending_id.is_none()
+                    {
+                        pending_id = Some(template.id);
+                    }
+                    if (index + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
+                if card_count % columns != 0 {
+                    ui.end_row();
                 }
             });
     }

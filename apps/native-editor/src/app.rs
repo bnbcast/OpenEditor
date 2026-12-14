@@ -3,7 +3,9 @@
 //!
 //! State ownership (canonical types; no placeholder duplicates):
 //! - Screen: [`welcome::AppScreen`] + [`welcome::WelcomeState`].
-//!   `Welcome` -> [`welcome::show_welcome_panel`] +
+//!   `Welcome` -> `show_welcome_with_new_project_form` (the mounted
+//!   new-project form, T2189, composed over [`welcome::show_welcome`]
+//!   in one `CentralPanel`) +
 //!   [`welcome::apply_welcome_action`] (OpenProject path ->
 //!   [`project_io::load_project`]); `Editor` -> the panel layout below.
 //! - Project: [`project_io::ProjectModel`] (raw `serde_json::Value` from
@@ -394,6 +396,32 @@ fn word_segments_in_cue_order(
             })
     });
     entries
+}
+
+/// REPLACE the transcript panel's cues with a fresh transcription
+/// generation (T2228, T2207 audit #2): when `segments` sanitize to at
+/// least one cue, existing cues are cleared first and the new ones
+/// applied via the existing append-shaped `apply_transcription`, so
+/// the panel ends up holding exactly the new generation — mirroring
+/// the captions REPLACE in `poll_transcribe`, instead of appending
+/// old+new on every re-transcription. Returns the cues added.
+///
+/// Empty/invalid-only input leaves `state` untouched (returns 0),
+/// preserving `apply_transcription`'s existing message/selection
+/// semantics for a no-op result. Other `apply_transcription` callers
+/// (transcript.rs `attempt_transcription` / `apply_transcription_result`)
+/// keep their append semantics — this helper is the app-side
+/// replace-only variant, used solely by `poll_transcribe` (the only
+/// app-side caller; verified by grep over `src/`).
+fn replace_transcript_with_segments(
+    state: &mut crate::transcript::TranscriptPanelState,
+    segments: &[crate::transcript::TranscriptSegment],
+) -> usize {
+    if crate::transcript::segments_to_cues(segments).is_empty() {
+        return 0;
+    }
+    state.cues.clear();
+    state.apply_transcription(segments)
 }
 
 /// One transcription job, run entirely off the UI thread (T1293
@@ -973,9 +1001,17 @@ fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
 }
 
 /// `undo::ApplyMoveFn` for mirror timeline clips: `clip_id` is the
-/// decimal mirror index, `start` is seconds. Out-of-range / unparseable
-/// ids are no-ops (clip deleted after the move was recorded).
-fn apply_timeline_move(clips: &mut Vec<timeline::TimelineClip>, clip_id: &str, start: f64) {
+/// decimal mirror index, `start` is seconds, `track` is the target
+/// track row. Both are assigned absolutely (undo semantics: no overlap
+/// reject, unlike a live drag drop) — a vertical-only move must be able
+/// to restore its track on undo. Out-of-range / unparseable ids are
+/// no-ops (clip deleted after the move was recorded).
+fn apply_timeline_move(
+    clips: &mut Vec<timeline::TimelineClip>,
+    clip_id: &str,
+    start: f64,
+    track: usize,
+) {
     if let Ok(idx) = clip_id.parse::<usize>() {
         if let Some(clip) = clips.get_mut(idx) {
             clip.start_sec = if start.is_finite() && start > 0.0 {
@@ -983,8 +1019,22 @@ fn apply_timeline_move(clips: &mut Vec<timeline::TimelineClip>, clip_id: &str, s
             } else {
                 0.0
             };
+            clip.track = track;
         }
     }
+}
+
+/// Whether a drag actually changed a clip: start moved by more than the
+/// epsilon (seconds) OR the track row changed. Computed from the clip's
+/// real post-drag values, so a rejected drop (timeline untouched) and a
+/// drop back on the origin both read as no change and record no undo.
+pub(crate) fn move_change(
+    orig_start: f64,
+    orig_track: usize,
+    post_start: f64,
+    post_track: usize,
+) -> bool {
+    (post_start - orig_start).abs() > 1e-6 || post_track != orig_track
 }
 
 /// App-level file/edit chord (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3),
@@ -999,6 +1049,13 @@ enum AppShortcut {
     Export,
     Undo,
     Redo,
+    // T2190 (AUDIT-SHELL-1x 1.5): only chords whose backing action
+    // already exists are classified. Cut/Copy/Paste have no clip
+    // clipboard in `timeline`/`app` yet, so Ctrl+X/C/V stay
+    // unclassified (their Edit items are disabled, see `menu_bar`).
+    New,
+    SelectAll,
+    ToggleCollab,
 }
 
 /// Classify a key press as an app-level chord, or `None`.
@@ -1008,7 +1065,8 @@ enum AppShortcut {
 /// key block uses, so Ctrl on Windows/Linux and Cmd on macOS both
 /// count — and Alt never matches. Shift is required for Save-As and
 /// for the Shift+Z redo form, and is rejected for the plain
-/// Open/Export/Y-redo chords, so e.g. bare `S` (split-adjacent/wash)
+/// Open/Export/Y-redo chords (and the T2190 plain New/SelectAll/
+/// ToggleCollab chords), so e.g. bare `S` (split-adjacent/wash)
 /// and `Ctrl+Alt+S` do nothing here.
 fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppShortcut> {
     let command = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
@@ -1023,6 +1081,9 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
         egui::Key::Z if modifiers.shift => Some(AppShortcut::Redo),
         egui::Key::Z => Some(AppShortcut::Undo),
         egui::Key::Y if !modifiers.shift => Some(AppShortcut::Redo),
+        egui::Key::N if !modifiers.shift => Some(AppShortcut::New),
+        egui::Key::A if !modifiers.shift => Some(AppShortcut::SelectAll),
+        egui::Key::J if !modifiers.shift => Some(AppShortcut::ToggleCollab),
         _ => None,
     }
 }
@@ -1161,9 +1222,54 @@ fn default_transform() -> model::Transform {
     }
 }
 
+/// Merge a clicked preset-card spec into the welcome new-project
+/// draft (T2189): the result takes the preset's dimensions and
+/// frame rate verbatim, but keeps `current`'s typed `name`
+/// (including a blank draft name verbatim — the creation-boundary
+/// [`welcome::sanitize_spec`] in [`NativeEditorApp::handle_welcome_action`]
+/// turns a blank/whitespace name into `"Untitled"`). Pure; no I/O.
+pub(crate) fn apply_preset_to_new_project_spec(
+    current: &welcome::NewProjectSpec,
+    preset: &welcome::NewProjectSpec,
+) -> welcome::NewProjectSpec {
+    let mut merged = preset.clone();
+    merged.name = current.name.clone();
+    merged
+}
+
+/// Decision for a `welcome::WelcomeAction::BrowseProject` click
+/// (T2217, follow-up to T2196), factored out of
+/// [`NativeEditorApp::handle_welcome_action`] as a pure seam: the
+/// picker itself is the blocking `rfd` dialog behind
+/// `project_io::pick_open_project_with_dir`, which cannot run in a
+/// headless test, so the handler wires picker result ->
+/// [`browse_project_target`] -> (on [`BrowseOutcome::Picked`]) open,
+/// and only this mapping is unit-tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BrowseOutcome {
+    /// The user picked a project file; open it.
+    Picked(PathBuf),
+    /// The dialog was cancelled; stay on the welcome screen with no
+    /// project created and nothing changed.
+    Cancelled,
+}
+
+/// Map a browse-dialog result onto a [`BrowseOutcome`] (T2217):
+/// `Some(path)` -> [`BrowseOutcome::Picked`], `None` (cancelled) ->
+/// [`BrowseOutcome::Cancelled`]. Pure; no I/O.
+pub(crate) fn browse_project_target(picked: Option<PathBuf>) -> BrowseOutcome {
+    match picked {
+        Some(path) => BrowseOutcome::Picked(path),
+        None => BrowseOutcome::Cancelled,
+    }
+}
+
 /// Minimal constructible [`model::ProjectFile`] for a welcome-screen
 /// `NewProject` choice: schema `1.2.0`, one empty track per
 /// [`welcome::DefaultProjectState`] track (video + audio), 48 kHz stereo.
+/// The project name is `state.spec.name` (T2189; creation paths pass a
+/// [`welcome::sanitize_spec`]-sanitized spec, so a blank draft name has
+/// already become `"Untitled"` by the time it gets here).
 fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectFile {
     let spec = state.spec.clone();
     let now = now_ms();
@@ -1185,7 +1291,7 @@ fn minimal_project_file(state: &welcome::DefaultProjectState) -> model::ProjectF
         capabilities: None,
         project: model::Project {
             id: format!("native-{}-{now}", std::process::id()),
-            name: "Untitled".to_string(),
+            name: spec.name.clone(),
             created_at: now,
             modified_at: now,
             settings: model::ProjectSettings {
@@ -1512,6 +1618,18 @@ pub(crate) fn coach_action_advance(
     }
 }
 
+/// Pure screen gate for the coach tour (T2200): the tour describes
+/// editor panels (Media Pool, Timeline, Preview, ...), so it may
+/// only render on the editor screen — never on Welcome, where it
+/// previously floated centred over the project-home central panel
+/// (and consumed its one-shot `coach_started` latch there). While
+/// gated off the tour simply does not start; it begins on the first
+/// editor-screen frame instead. Kept `Ui`-free so the gate is
+/// table-testable without ticking a frame.
+pub(crate) fn coach_visible_on_screen(screen: welcome::AppScreen) -> bool {
+    matches!(screen, welcome::AppScreen::Editor)
+}
+
 /// Max media-pool thumbnail grabs in flight at once (T2043): the
 /// spawn phase of `poll_thumbnails` tops up to this many worker
 /// threads, then drains their results on later frames.
@@ -1599,6 +1717,17 @@ pub struct NativeEditorApp {
     /// Slot consumed by [`welcome::apply_welcome_action`] for
     /// `NewProject` (kept after creation; overwritten on the next one).
     welcome_default: Option<welcome::DefaultProjectState>,
+    /// Welcome new-project form draft (T2189), bound to
+    /// [`welcome::render_new_project_form`] in
+    /// [`Self::show_welcome_with_new_project_form`]: the typed name,
+    /// frame-rate preset and dimensions a preset-card click (merged
+    /// via [`apply_preset_to_new_project_spec`] in
+    /// [`Self::handle_welcome_action`]) or the form's Create button
+    /// (sanitized there) creates from. Blank default is
+    /// `NewProjectSpec::default()` — documented in `welcome.rs` as
+    /// `horizontal()` (1920x1080 at 30 fps, named `"Untitled"`), not
+    /// `vertical()`.
+    pub new_project_spec: welcome::NewProjectSpec,
     /// Raw loaded project (`project_io::load_project` value); save
     /// source of truth when no typed model is available.
     pub project: Option<project_io::ProjectModel>,
@@ -1804,6 +1933,18 @@ pub struct NativeEditorApp {
     /// (distinguishes programme `Loaded` late-starts from P0 ones).
     audio_programme_awaiting_load: bool,
     mcp_state: Option<Arc<Mutex<mcp_server::NativeMcpState>>>,
+    /// Cached OS dark-mode preference (T2223, was dead T1707
+    /// `theme_auto`): one `crate::system_dark_mode()` result fed to
+    /// `settings::effective_dark` at the `update()` apply site.
+    /// Ctor decision: `blank()` seeds `false` WITHOUT probing (it is
+    /// the disk-free/fast test constructor called hundreds of times,
+    /// and tests don't assert theme); the production ctors `new` /
+    /// `with_preview_source` — both already post-process `blank()` —
+    /// overwrite it once at startup (unconditionally, so toggling
+    /// Auto on mid-session still has a real cached value).
+    /// Limitation (matches `lib.rs` "cache one startup result"
+    /// guidance): an OS theme change mid-session is not tracked.
+    pub system_dark_cached: bool,
     last_theme_applied: Option<bool>,
     /// Unsaved-changes flag (T619): set by timeline / inspector edits,
     /// cleared by a successful save or a fresh project load. Drives the
@@ -1863,8 +2004,10 @@ pub struct NativeEditorApp {
     /// Captions / transcript / markers panel states (T757), seeded
     /// from the typed project's subtitles/markers in
     /// `rebuild_from_project`. Caption/marker edits write back to the
-    /// typed model in their window fns (T1248); transcript stays
-    /// in-memory (no `apply_*` bridge yet).
+    /// typed model in their window fns (T1248); transcript word edits
+    /// write back via the snapshot-compare in `transcript_window`
+    /// (T2228: refreshed cue text + words to the model, mirrored into
+    /// `captions_panel` with `changed` latched for its write-back).
     captions_panel: crate::captions::CaptionsPanelState,
     captions_open: bool,
     transcript_panel: crate::transcript::TranscriptPanelState,
@@ -2036,6 +2179,9 @@ impl NativeEditorApp {
                 welcome
             },
             welcome_default: None,
+            // T2189: `NewProjectSpec::default()` == `horizontal()`
+            // (1920x1080 @ 30 fps, "Untitled"; see the field doc).
+            new_project_spec: welcome::NewProjectSpec::default(),
             project: None,
             project_file: None,
             preview: PreviewPane::default(),
@@ -2099,6 +2245,12 @@ impl NativeEditorApp {
             audio_programme_pending: None,
             audio_programme_awaiting_load: false,
             mcp_state: None,
+            // T2223: seeded `false` here — `blank()` must stay
+            // disk-free/fast (no `system_dark_mode()` probe, which
+            // spawns `reg query` on Windows); production ctors
+            // (`new` / `with_preview_source`) overwrite with the real
+            // cached OS value, tests toggle the field manually.
+            system_dark_cached: false,
             last_theme_applied: None,
             dirty: false,
             project_lock: None,
@@ -2183,6 +2335,16 @@ impl NativeEditorApp {
         // disk-free for headless tests). A load failure only notes
         // the status line — startup never blocks on it.
         app.load_persisted_export_queue();
+        // T2191 render-cache twin-sync: seed the panel from the
+        // loaded Settings (post-`blank`, like the queue restore
+        // above; `blank` itself stays unsynced/disk-free for tests).
+        app.apply_render_cache_settings();
+        // T2223: cache the OS dark-mode probe once at startup for
+        // `theme_auto` (post-`blank`, like the hooks above; `blank`
+        // seeds `false` without probing). Unconditional so a
+        // mid-session Auto toggle has a real value; probed once,
+        // never per frame (see `crate::system_dark_mode` docs).
+        app.system_dark_cached = crate::system_dark_mode();
         // T730/T1651 (MIGRATION 3.17.5): spawn the async font loader
         // instead of the synchronous `fonts::try_load_fonts` read, so
         // startup no longer blocks on reading the ~19 MB system CJK
@@ -2216,6 +2378,45 @@ impl NativeEditorApp {
         self.ai_chat_state.send_mode = crate::ai_chat::ChatSendMode::Worker;
     }
 
+    /// T2191 render-cache twin-sync (Settings -> panel): seed
+    /// `render_cache_state` from `Settings` via
+    /// `render_cache_panel::sync_from_settings`. Called from the
+    /// production constructors (`new` / `with_preview_source`)
+    /// after `blank` — `blank` stays disk-free and unsynced for
+    /// headless tests, which call this manually — and after every
+    /// settings-window save (`settings_window`). Sync is
+    /// unconditional (`enabled=false` is still copied into the
+    /// panel state): no app consumer of the preview-frame cache
+    /// exists yet (no `store_preview_frame` / `load_preview_frame`
+    /// callers in `app.rs`), so gating on `enabled` is a follow-up
+    /// for that future consumer site, not this sync.
+    pub(crate) fn apply_render_cache_settings(&mut self) {
+        crate::render_cache_panel::sync_from_settings(
+            &mut self.render_cache_state,
+            self.settings.render_cache_dir.as_deref(),
+            self.settings.render_cache_max_bytes,
+            self.settings.render_cache_enabled,
+        );
+    }
+
+    /// T2191: preview-audio output device from `Settings`
+    /// (`None` = system default). Threaded into the
+    /// `audio_preview` `load_with_device` / `load_wav_with_device` /
+    /// `load_source_with_device` variants at every app load site;
+    /// blank is normalized to `None` by the Settings setter /
+    /// sanitizer already.
+    pub(crate) fn audio_device_for_settings(settings: &settings::Settings) -> Option<&str> {
+        settings.audio_output_device.as_deref()
+    }
+
+    /// Effective dark flag applied by `update()` (T2223): delegates
+    /// to `settings::effective_dark` — `system_dark` when
+    /// `theme_auto`, else persisted `theme_dark`. Pure; the caller
+    /// supplies the startup-cached OS value (`system_dark_cached`).
+    pub(crate) fn applied_theme_dark(settings: &settings::Settings, system_dark: bool) -> bool {
+        settings::effective_dark(settings, system_dark)
+    }
+
     /// Preview-spike entry preserved from the old `main.rs`: editor
     /// screen with one media file loaded into the preview pane
     /// (`main` parses `<media-path> <width> <height> [duration] [fps]`).
@@ -2243,6 +2444,10 @@ impl NativeEditorApp {
         // after the spike status above so a restore failure's note
         // is not overwritten by it (on success it stays).
         app.load_persisted_export_queue();
+        // T2191: same post-`blank` render-cache sync as `new`.
+        app.apply_render_cache_settings();
+        // T2223: same post-`blank` cached system-dark probe as `new`.
+        app.system_dark_cached = crate::system_dark_mode();
         app
     }
 
@@ -2333,6 +2538,14 @@ impl NativeEditorApp {
             guard.clips = mcp_clips;
             actions
         };
+        // Queued actions apply in FIFO order against the live
+        // timeline. The clip-mutating variants address clips by the
+        // `McpClipInfo.index` mirror position validated in `call_tool`
+        // against the snapshot above — whose rows `update_mcp` builds
+        // by enumerating `timeline_clips` in slice order (see the
+        // T1348 projection), so snapshot index == live slice index at
+        // drain; an earlier queued delete/split shifts what a later
+        // queued index addresses, exactly as sequential edits would.
         for action in actions {
             match action {
                 mcp_server::PendingAction::Seek { position_sec } => {
@@ -2384,20 +2597,250 @@ impl NativeEditorApp {
                         }
                     }
                 }
+                mcp_server::PendingAction::DeleteClip { index } => {
+                    // Delete the mirror clip at snapshot `index` (see
+                    // the loop note above on index alignment) via the
+                    // existing `timeline::delete_selected` path: point
+                    // the timeline selection at the clip, then let that
+                    // op remove it (respecting the track lock and
+                    // repairing any drag), mirroring the editor's
+                    // delete outcome for the index-aligned side tables
+                    // (`clip_media`, text clips), the inspector reset,
+                    // the undo-stack clear + mirror re-sync, and
+                    // `mark_dirty`.
+                    let Some(clip) = self.timeline_clips.get(index).cloned() else {
+                        self.status_line = format!("MCP clip not found: index {index}");
+                        continue;
+                    };
+                    let label = clip.label.clone();
+                    let deleted_text_id = self
+                        .clip_media
+                        .get(index)
+                        .and_then(|m| m.text_id.clone());
+                    let adjust_after_remove = |sel: Option<usize>| match sel {
+                        Some(sel) if sel == index => None,
+                        Some(sel) if sel > index => Some(sel - 1),
+                        other => other,
+                    };
+                    let prior_selected = self.selected_clip;
+                    let prior_timeline_selected = self.timeline.selected;
+                    let prior_synced = self.inspector_synced_to;
+                    self.timeline.selected = Some(index);
+                    if timeline::delete_selected(&mut self.timeline, &mut self.timeline_clips) {
+                        if index < self.clip_media.len() {
+                            self.clip_media.remove(index);
+                        }
+                        if let Some(tid) = deleted_text_id {
+                            self.text_clips.retain(|c| c.id != tid);
+                            if let Some(f) = &mut self.project_file {
+                                let _ =
+                                    text_clip::remove_text_from_project(&mut f.project, &tid);
+                            }
+                        }
+                        self.selected_clip = adjust_after_remove(prior_selected);
+                        self.timeline.selected =
+                            adjust_after_remove(prior_timeline_selected);
+                        if prior_selected == Some(index) || prior_synced == Some(index) {
+                            self.inspector_props = None;
+                            self.inspector_synced_to = None;
+                            self.inspector_seeded_for = None;
+                        } else if prior_synced.is_some_and(|sel| sel > index) {
+                            // The inspected clip shifted down one row:
+                            // force an inspector reseed for it.
+                            self.inspector_synced_to = None;
+                            self.inspector_seeded_for = None;
+                        }
+                        self.undo_stack.clear();
+                        self.sync_undo_clips_from_timeline();
+                        self.mark_dirty();
+                        self.status_line = format!("MCP deleted clip {index} \"{label}\"");
+                    } else {
+                        // In-range but refused (locked track):
+                        // `delete_selected` left the clips unchanged;
+                        // restore the timeline selection mirror.
+                        self.timeline.selected = prior_timeline_selected;
+                        self.status_line =
+                            format!("MCP could not delete clip {index} \"{label}\"");
+                    }
+                }
+                mcp_server::PendingAction::TrimClip {
+                    index,
+                    new_start,
+                    new_duration,
+                } => {
+                    // Trim the mirror clip at snapshot `index` (see the
+                    // loop note above) reusing the existing trim ops,
+                    // with the editor trim outcome's bookkeeping
+                    // (`mark_dirty` + text-clip sync; a trim changes no
+                    // clip count, so no undo clear/re-sync, as there):
+                    // - start only: left trim keeping the end fixed,
+                    //   clamped by `timeline::trim_left_start_sec`
+                    //   (previous same-track clip / timeline start and
+                    //   the minimum-duration floor);
+                    // - duration only: right trim at the fixed start
+                    //   via `timeline_ops::ripple_trim_end_at`, which
+                    //   ripples following same-track clips by the delta;
+                    // - both: the duration ripple from the original
+                    //   start first, then the start is set as given.
+                    // Raw `queue_action` values are re-validated here
+                    // (finite, representable in `f32`) before any clip
+                    // is touched.
+                    let Some(clip) = self.timeline_clips.get(index).cloned() else {
+                        self.status_line = format!("MCP clip not found: index {index}");
+                        continue;
+                    };
+                    let label = clip.label.clone();
+                    let old_start = if clip.start_sec.is_finite() && clip.start_sec > 0.0 {
+                        clip.start_sec
+                    } else {
+                        0.0
+                    };
+                    let old_end_raw = clip.end_sec();
+                    let old_end = if old_end_raw.is_finite() && old_end_raw > 0.0 {
+                        old_end_raw
+                    } else {
+                        old_start
+                    };
+                    let inputs_valid = new_start
+                        .map_or(true, |v| v.is_finite() && (v as f32).is_finite())
+                        && new_duration
+                            .map_or(true, |v| v.is_finite() && (v as f32).is_finite());
+                    let applied = if !inputs_valid {
+                        false
+                    } else {
+                        match (new_start, new_duration) {
+                            (Some(start), Some(duration)) => {
+                                let new_end = old_start + duration as f32;
+                                if crate::timeline_ops::ripple_trim_end_at(
+                                    &mut self.timeline_clips,
+                                    index,
+                                    new_end,
+                                ) {
+                                    self.timeline_clips[index].start_sec =
+                                        start.max(0.0) as f32;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            (Some(start), None) => {
+                                match timeline::trim_left_start_sec(
+                                    &self.timeline_clips,
+                                    index,
+                                    start as f32,
+                                ) {
+                                    Some(clamped_start) => {
+                                        let new_duration = old_end - clamped_start;
+                                        if new_duration > 0.0 {
+                                            self.timeline_clips[index].start_sec =
+                                                clamped_start;
+                                            self.timeline_clips[index].duration_sec =
+                                                new_duration;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    None => false,
+                                }
+                            }
+                            (None, Some(duration)) => {
+                                crate::timeline_ops::ripple_trim_end_at(
+                                    &mut self.timeline_clips,
+                                    index,
+                                    old_start + duration as f32,
+                                )
+                            }
+                            (None, None) => false,
+                        }
+                    };
+                    if applied {
+                        self.mark_dirty();
+                        self.sync_and_apply_text_clip_at(index);
+                        self.status_line = format!("MCP trimmed clip {index} \"{label}\"");
+                    } else {
+                        self.status_line =
+                            format!("MCP could not trim clip {index} \"{label}\"");
+                    }
+                }
+                mcp_server::PendingAction::SplitClip { index, at_sec } => {
+                    // Split the mirror clip at snapshot `index` (see
+                    // the loop note above) at absolute timeline time
+                    // `at_sec` via `timeline::split_clip_at_time`
+                    // (which re-validates strictly-inside), mirroring
+                    // the editor's split outcome for the right-hand
+                    // piece's `clip_media` entry, the selection shift
+                    // for clips after the split point, the undo-stack
+                    // clear + mirror re-sync, and `mark_dirty`.
+                    let Some(clip) = self.timeline_clips.get(index).cloned() else {
+                        self.status_line = format!("MCP clip not found: index {index}");
+                        continue;
+                    };
+                    let label = clip.label.clone();
+                    if timeline::split_clip_at_time(
+                        &mut self.timeline_clips,
+                        index,
+                        at_sec as f32,
+                    ) {
+                        if let Some(entry) = self.clip_media.get(index).cloned() {
+                            if index < self.clip_media.len() {
+                                self.clip_media.insert(index + 1, entry);
+                            }
+                        }
+                        let adjust_after_insert = |sel: Option<usize>| match sel {
+                            Some(sel) if sel > index => Some(sel + 1),
+                            other => other,
+                        };
+                        self.selected_clip = adjust_after_insert(self.selected_clip);
+                        self.timeline.selected =
+                            adjust_after_insert(self.timeline.selected);
+                        if self
+                            .inspector_synced_to
+                            .is_some_and(|sel| sel > index)
+                        {
+                            self.inspector_synced_to = None;
+                            self.inspector_seeded_for = None;
+                        }
+                        self.undo_stack.clear();
+                        self.sync_undo_clips_from_timeline();
+                        self.mark_dirty();
+                        self.status_line = format!("MCP split clip {index} \"{label}\"");
+                    } else {
+                        self.status_line =
+                            format!("MCP could not split clip {index} \"{label}\"");
+                    }
+                }
             }
         }
-        // Re-mirror the playhead and selection after applying any
-        // queued actions so this frame's snapshot already reflects
-        // them (the pre-drain mirror above ran before Seek/SelectClip
-        // applied; MCP-SELECTCLIP-DESIGN §5 hunk 2).
+        // Re-mirror the playhead, selection, duration and clips after
+        // applying any queued actions so this frame's snapshot
+        // already reflects them (the pre-drain mirror above ran
+        // before Seek/SelectClip — and any drained
+        // delete/trim/split — applied; MCP-SELECTCLIP-DESIGN §5
+        // hunk 2). The clip rows are rebuilt with the same T1348
+        // projection as the pre-drain mirror (zero-based mirror
+        // position as `index`).
         let mut guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.playhead_sec = self.transport.playhead_sec;
+        guard.duration_sec = self.export_duration_sec();
         guard.selected_clip_label = self
             .selected_clip
             .and_then(|idx| self.timeline_clips.get(idx))
             .map(|clip| clip.label.clone());
+        guard.clips = self
+            .timeline_clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| mcp_server::McpClipInfo {
+                label: clip.label.clone(),
+                index,
+                start_sec: clip.start_sec as f64,
+                duration_sec: clip.duration_sec as f64,
+                track_index: Some(clip.track),
+            })
+            .collect();
     }
 
     fn sync_undo_clips_from_timeline(&mut self) {
@@ -2599,7 +3042,12 @@ impl NativeEditorApp {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button(self.i18n.t("File", &[]), |ui| {
-                    if ui.button(self.i18n.t("New Project", &[])).clicked() {
+                    // T2190: Ctrl+N hint (chord in `app_shortcut_for`);
+                    // the label-hint pattern is the T750 one below.
+                    if ui
+                        .button(format!("{}  Ctrl+N", self.i18n.t("New Project", &[])))
+                        .clicked()
+                    {
                         self.screen = welcome::AppScreen::Welcome;
                         self.welcome.refresh();
                         // T1250 §8.1: returning to Welcome re-checks recovery.
@@ -2675,6 +3123,57 @@ impl NativeEditorApp {
                         self.do_redo();
                     }
                     ui.separator();
+                    // T2190 (AUDIT-SHELL-1x 1.4): Cut/Copy/Paste are
+                    // shown but DISABLED — honest follow-up, not fake
+                    // actions. Evidence: no clip clipboard exists in
+                    // `timeline.rs` or here (grep for
+                    // `clipboard`/`fn cut|copy|paste` found none; the
+                    // timeline docs note multi-clip edits over
+                    // `selection_set` remain a follow-up). Wire these
+                    // (plus Ctrl+X/C/V in `app_shortcut_for`) only
+                    // once a real clip clipboard lands. No chord hint
+                    // is shown, so the labels do not imply they work.
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(format!(
+                            "{} (unavailable)",
+                            self.i18n.t("Cut", &[])
+                        )),
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(format!(
+                            "{} (unavailable)",
+                            self.i18n.t("Copy", &[])
+                        )),
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(format!(
+                            "{} (unavailable)",
+                            self.i18n.t("Paste", &[])
+                        )),
+                    );
+                    // Select All (T2190): no dedicated `select_all`
+                    // helper exists in `timeline.rs`, but its
+                    // `SelectionSet` primitives do (`clear` +
+                    // `extend_range`, the same set Shift-click
+                    // extends) — composed in `select_all_clips`,
+                    // shared with the Ctrl+A chord. Enabled only
+                    // when the timeline has clips.
+                    if ui
+                        .add_enabled(
+                            !self.timeline_clips.is_empty(),
+                            egui::Button::new(format!(
+                                "{}  Ctrl+A",
+                                self.i18n.t("Select All", &[])
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.select_all_clips();
+                    }
+                    ui.separator();
                     if ui.button(self.i18n.t("Add Text Clip", &[])).clicked() {
                         self.add_text_clip();
                     }
@@ -2721,7 +3220,14 @@ impl NativeEditorApp {
                     if ui.button(self.i18n.t("AI Chat", &[])).clicked() {
                         self.ai_chat_open = true;
                     }
-                    if ui.button(self.i18n.t("Collaboration", &[])).clicked() {
+                    // T2190: Ctrl+J toggles (this item only opens).
+                    if ui
+                        .button(format!(
+                            "{}  Ctrl+J",
+                            self.i18n.t("Collaboration", &[])
+                        ))
+                        .clicked()
+                    {
                         self.collab_open = true;
                     }
                     if ui.button(self.i18n.t("Share", &[])).clicked() {
@@ -2797,6 +3303,10 @@ impl NativeEditorApp {
                 self.i18n.set_locale(&language);
             }
             let _ = self.settings.save();
+            // T2191: re-seed the render-cache panel from the just-
+            // saved Settings (the settings window may have edited
+            // `render_cache_dir` / `_max_bytes` / `_enabled`).
+            self.apply_render_cache_settings();
         }
     }
 
@@ -3473,6 +3983,8 @@ impl NativeEditorApp {
     /// in `rebuild_from_project`. A clicked cue seeks the transport.
     /// Edits write back via `apply_captions_to_model` on the panel's
     /// `take_changed` signal (T1248 §1), BEFORE `mark_dirty()` (§0.2).
+    /// Queued style cards (`pending_style_cards`, T2229) write back in
+    /// the same pass via `apply_pending_style_cards`.
     fn captions_window(&mut self, ctx: &egui::Context) {
         if !self.captions_open {
             return;
@@ -3497,7 +4009,19 @@ impl NativeEditorApp {
         // T1248 §1.3 primary: `take_changed()` (verified present).
         // Apply BEFORE `mark_dirty()` (§0.2); with no typed project,
         // consume the signal, say so honestly, and do not dirty (§0.4).
-        if self.captions_panel.take_changed() {
+        // T2229 (T2207 audit #3): pending style cards are an equally
+        // valid trigger on their own. `apply_pending_style_cards`
+        // (captions.rs) is a pure read returning how many model
+        // subtitles it styled; the queue is cleared after consumption
+        // (lib contract). Order matters: cue views carry no style
+        // (`to_model` hard-codes `style: None`, `apply_to_model`
+        // preserves the old style), so cards land AFTER
+        // `apply_captions_to_model` materialises the subtitles —
+        // appended cues included — never before it.
+        let captions_changed = self.captions_panel.take_changed();
+        let has_pending_style_cards =
+            !self.captions_panel.pending_style_cards.is_empty();
+        if captions_changed || has_pending_style_cards {
             let cues = self.captions_panel.cues.clone();
             // T2179 path (b): measured words retained by
             // `poll_transcribe` attach HERE, after
@@ -3512,23 +4036,47 @@ impl NativeEditorApp {
             // preservation. Pairing is positional (cue order, set
             // in `poll_transcribe`), matching
             // `apply_captions_to_model`'s own index contract.
-            let pending_words = self.pending_word_segments.take();
+            // Taken only with a cue write-back: `poll_transcribe`
+            // always latches `changed` alongside the retained words,
+            // so a style-card-only pass must not drop them.
+            let pending_words = if captions_changed {
+                self.pending_word_segments.take()
+            } else {
+                None
+            };
+            let mut styled_subtitles = 0usize;
             let applied = {
                 if let Some(f) = self.project_file.as_mut() {
-                    crate::captions::apply_captions_to_model(&mut f.project, &cues);
-                    if let Some(segments) = pending_words.as_deref() {
-                        crate::transcript::apply_timed_words_to_subtitles(
-                            &mut f.project.timeline.subtitles,
-                            segments,
-                        );
+                    if captions_changed {
+                        crate::captions::apply_captions_to_model(&mut f.project, &cues);
+                        if let Some(segments) = pending_words.as_deref() {
+                            crate::transcript::apply_timed_words_to_subtitles(
+                                &mut f.project.timeline.subtitles,
+                                segments,
+                            );
+                        }
                     }
+                    styled_subtitles = self
+                        .captions_panel
+                        .apply_pending_style_cards(&mut f.project.timeline.subtitles);
                     true
                 } else {
                     false
                 }
             };
+            // Consumed on every write-back attempt (including the
+            // no-project and out-of-bounds-only cases), so stale cards
+            // can never restyle a later unrelated cue — same rationale
+            // as the retained words above.
+            self.captions_panel.clear_pending_style_cards();
             if applied {
-                self.mark_dirty();
+                // Dirty once, only on an actual change: a cue edit, or
+                // at least one subtitle actually styled. A queue whose
+                // indices are all out of bounds styles nothing and,
+                // with no cue change, stays clean.
+                if captions_changed || styled_subtitles > 0 {
+                    self.mark_dirty();
+                }
             } else {
                 self.status_line =
                     "Caption edits cannot be saved: no typed project open".to_string();
@@ -3546,7 +4094,9 @@ impl NativeEditorApp {
     /// here after the render (the render closure borrows
     /// `transcript_panel`, so no `&mut self` helper may run inside
     /// it) and results are polled in `update()` (`poll_transcribe`,
-    /// T1293 §7.2).
+    /// T1293 §7.2). Word edits write back after the render via
+    /// `write_back_transcript_edits_if_changed` (T2228 snapshot-compare
+    /// — the render returns only a seek target, no changed signal).
     fn transcript_window(&mut self, ctx: &egui::Context) {
         if !self.transcript_open {
             return;
@@ -3555,6 +4105,12 @@ impl NativeEditorApp {
         // render closure borrows the panel (same `self.transport.playhead_sec`
         // field pattern as `captions_window`/`markers_window` above).
         let playhead_sec = self.transport.playhead_sec;
+        // T2228 (T2207 audit #1): snapshot the cues before the render
+        // mutates `words` in place (word ops discard their results and
+        // the render returns only `Option<f64>` seek — no changed
+        // flag exists on `TranscriptPanelState`); the write-back
+        // helper diffs after the render (markers/effects pattern).
+        let cues_before = self.transcript_panel.cues.clone();
         let mut open = self.transcript_open;
         let mut seek_target: Option<f64> = None;
         egui::Window::new(self.i18n.t("Transcript", &[]))
@@ -3568,6 +4124,11 @@ impl NativeEditorApp {
                 );
             });
         self.transcript_open = open;
+        // T2228: persist any word edit made during the render above
+        // (cue text refresh + captions mirror + model words; see the
+        // helper). Runs before the worker start so a same-frame
+        // Transcribe click cannot race the edit snapshot.
+        self.write_back_transcript_edits_if_changed(&cues_before);
         // T1293 §7.2: the click latched `transcribe_pending` during
         // the render above; start the worker now (snapshots source +
         // settings by value). Results poll in `update()`.
@@ -3577,6 +4138,168 @@ impl NativeEditorApp {
         if let Some(sec) = seek_target {
             self.transport.seek_clamped(sec);
         }
+    }
+
+    /// Transcript word-edit write-back (T2228, T2207 audit #1):
+    /// snapshot-compare `transcript_panel.cues` against the pre-render
+    /// clone from `transcript_window`. The render fn
+    /// (`render_transcript_panel_with_playhead`, transcript.rs) returns
+    /// only `Option<f64>` (seek target) and the state has no changed
+    /// flag — word ops mutate `cues[i].words` in place and discard
+    /// their results — so, like `markers_window` / the T2155 effects
+    /// write-back, the diff IS the signal. Returns `true` when a diff
+    /// was written back. Pure no-op (returns `false`) when unchanged.
+    ///
+    /// On a diff, for each changed cue index only (untouched cues are
+    /// never rewritten, so captions-panel-only edits to other cues
+    /// cannot be clobbered by this panel's stale seed):
+    /// - the transcript cue's `text` is refreshed from its words
+    ///   (`words.join(" ")`; skipped for wordless cues, whose text is
+    ///   their only content) — exports and the panel then agree with
+    ///   the edited words;
+    /// - the same fields mirror into `captions_panel.cues[i]` and
+    ///   `captions_panel.changed` is latched, handing the text to the
+    ///   existing captions write-back (`captions_window`'s
+    ///   `take_changed` -> `apply_captions_to_model`);
+    /// - with a typed project, the model subtitle at `i` gets the
+    ///   refreshed text/times/speaker and the edited words as
+    ///   `SubtitleWord`s (per-word `extra` preserved when the word
+    ///   count did not change, e.g. a text edit or nudge; fresh empty
+    ///   `extra` after a split/merge), then `mark_dirty()` — so the
+    ///   edit survives `rebuild_from_project` re-seeding instead of
+    ///   reverting to the model's preserved words. Without a typed
+    ///   project nothing is dirtied (the captions mirror + latched
+    ///   flag still ride the usual no-project captions path).
+    ///
+    /// Frame ordering (verified in `update()`/`editor_ui`):
+    /// `poll_transcribe` runs first, then `captions_window`, then
+    /// `transcript_window`. A transcript edit therefore latches
+    /// `captions_panel.changed` AFTER this frame's captions pass, so
+    /// the model `text` lands via `apply_captions_to_model` on the
+    /// NEXT frame's captions pass (or next Captions open) — while the
+    /// words/text written directly above are already in the model
+    /// this frame, and `apply_to_model`'s verbatim word preservation
+    /// means that later pass keeps them. `pending_word_segments` is
+    /// never taken here: when an edit lands BEFORE the first captions
+    /// apply (`pending == Some(..)`), the retained entry at the same
+    /// index is patched to the edited words/text, so the index-paired
+    /// `apply_timed_words_to_subtitles` attach in `captions_window`
+    /// carries the edit instead of overwriting it with the measured
+    /// pre-edit words (cue count/order are unchanged by word ops, so
+    /// the pairing `word_segments_in_cue_order` established still
+    /// holds). Post-write-back edits have `pending == None` (consumed
+    /// at that write-back) and patch nothing.
+    fn write_back_transcript_edits_if_changed(
+        &mut self,
+        before: &[crate::transcript::TranscriptCueView],
+    ) -> bool {
+        let changed: Vec<usize> = self
+            .transcript_panel
+            .cues
+            .iter()
+            .enumerate()
+            .filter(|(index, cue)| before.get(*index) != Some(cue))
+            .map(|(index, _cue)| index)
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        // Refresh cue text from the edited words in place (the ops
+        // touch only `words`; cue `text` is the caller's job), then
+        // snapshot the edited cues so no borrow of the panel is held
+        // across the captions/model writes below.
+        for &index in &changed {
+            if let Some(cue) = self.transcript_panel.cues.get_mut(index) {
+                if !cue.words.is_empty() {
+                    cue.text = cue
+                        .words
+                        .iter()
+                        .map(|word| word.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+            }
+        }
+        let edited: Vec<(usize, crate::transcript::TranscriptCueView)> = changed
+            .iter()
+            .filter_map(|&index| {
+                self.transcript_panel
+                    .cues
+                    .get(index)
+                    .map(|cue| (index, cue.clone()))
+            })
+            .collect();
+        if edited.is_empty() {
+            return false;
+        }
+        // Mirror into the captions panel (changed indices only) and
+        // patch any retained measured words at the same index; latch
+        // `changed` for the next captions write-back pass.
+        for (index, cue) in &edited {
+            if let Some(caption) = self.captions_panel.cues.get_mut(*index) {
+                caption.start_sec = cue.start_sec;
+                caption.end_sec = cue.end_sec;
+                caption.text = cue.text.clone();
+                caption.speaker = cue.speaker.clone();
+            }
+            if let Some(pending) = self.pending_word_segments.as_mut() {
+                if let Some(entry) = pending.get_mut(*index) {
+                    entry.segment.text = cue.text.clone();
+                    entry.words = cue
+                        .words
+                        .iter()
+                        .map(|word| (word.text.clone(), word.start_sec, word.end_sec))
+                        .collect();
+                }
+            }
+        }
+        self.captions_panel.changed = true;
+        // Persist text + words to the typed model now (before the
+        // `mark_dirty` call, §0.2), so the edit is in the save/export
+        // source even before the next captions pass re-applies text.
+        let mut applied = false;
+        if let Some(f) = self.project_file.as_mut() {
+            for (index, cue) in &edited {
+                if let Some(subtitle) = f.project.timeline.subtitles.get_mut(*index) {
+                    subtitle.start_time = cue.start_sec;
+                    subtitle.end_time = cue.end_sec;
+                    subtitle.text = cue.text.clone();
+                    subtitle.speaker = cue.speaker.clone();
+                    if !cue.words.is_empty() {
+                        let old_words = subtitle.words.take();
+                        let same_len = matches!(&old_words, Some(old) if old.len() == cue.words.len());
+                        subtitle.words = Some(
+                            cue.words
+                                .iter()
+                                .enumerate()
+                                .map(|(word_index, word)| {
+                                    let extra = if same_len {
+                                        old_words
+                                            .as_ref()
+                                            .and_then(|old| old.get(word_index))
+                                            .map(|old| old.extra.clone())
+                                            .unwrap_or_default()
+                                    } else {
+                                        BTreeMap::new()
+                                    };
+                                    model::SubtitleWord {
+                                        text: word.text.clone(),
+                                        start_time: word.start_sec,
+                                        end_time: word.end_sec,
+                                        extra,
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                    applied = true;
+                }
+            }
+        }
+        if applied {
+            self.mark_dirty();
+        }
+        true
     }
 
     /// Markers panel (T757): toggled window hosting
@@ -4340,10 +5063,21 @@ impl NativeEditorApp {
     /// `render_cache_panel` over the state built with the module's
     /// default cache directory in `blank()` (Refresh/Clear act on
     /// that directory for real, per the module).
+    ///
+    /// T2191 twin-sync writeback (panel -> Settings, mirroring the
+    /// voiceover step-9 clone-compare in `voiceover_window`): the
+    /// pre-render `settings_values_for_sync` snapshot is compared
+    /// against the post-render one; on a difference the values go
+    /// through the `Settings` render-cache setters and are saved.
+    /// Comparing snapshots (not the live `Settings` fields) keeps
+    /// the lossy `None`-dir default resolution from materializing
+    /// an explicit override when the user changed nothing.
     fn render_cache_window(&mut self, ctx: &egui::Context) {
         if !self.render_cache_open {
             return;
         }
+        let prev =
+            crate::render_cache_panel::settings_values_for_sync(&self.render_cache_state);
         let mut open = self.render_cache_open;
         egui::Window::new(self.i18n.t("Render Cache", &[]))
             .id(egui::Id::new("openeditor.render-cache"))
@@ -4355,6 +5089,14 @@ impl NativeEditorApp {
                 );
             });
         self.render_cache_open = open;
+        let curr =
+            crate::render_cache_panel::settings_values_for_sync(&self.render_cache_state);
+        if curr != prev {
+            self.settings.set_render_cache_dir(curr.0);
+            self.settings.set_render_cache_max_bytes(curr.1);
+            self.settings.set_render_cache_enabled(curr.2);
+            let _ = self.settings.save();
+        }
     }
 
     /// Templates window (T1265): toggled window (View menu) hosting
@@ -4963,7 +5705,14 @@ impl NativeEditorApp {
                     .iter()
                     .map(|entry| entry.segment.clone())
                     .collect();
-                self.transcript_panel.apply_transcription(&segments);
+                // T2228 (T2207 audit #2): REPLACE the transcript cues
+                // with the new generation (mirroring the captions
+                // REPLACE below) instead of appending old+new on a
+                // re-transcription. `apply_transcription`'s append
+                // semantics are unchanged for its other callers; an
+                // empty/invalid-only result still leaves the panel
+                // untouched (see `replace_transcript_with_segments`).
+                replace_transcript_with_segments(&mut self.transcript_panel, &segments);
                 self.transcript_panel.transcribe_pending = false;
                 // T1732 auto-captions write-back (AUDIT-TRANSCRIPT-38
                 // §3.8.5): populate the captions panel from the SAME
@@ -4979,6 +5728,12 @@ impl NativeEditorApp {
                 // same frame when the captions window is open (next
                 // open when it is closed — `changed` is panel state,
                 // and `poll_transcribe` runs even with windows closed).
+                // T2228 (T2207 audit #2): the cues are ALSO applied to
+                // the typed model directly below, so they reach
+                // save/export even if Captions is never opened; the
+                // latched `changed` + retained words keep the
+                // captions-window pass (measured-word attach, queued
+                // style cards) single-sited and exactly-once.
                 // The captions selection is cleared (it indexed the old
                 // cue list and would be stale). Empty/invalid-only
                 // segments generate no cues, so captions, the selection,
@@ -5024,6 +5779,31 @@ impl NativeEditorApp {
                     self.pending_word_segments =
                         Some(word_segments_in_cue_order(segments_with_words));
                     self.status_line = format!("Generated {generated_count} captions");
+                    // T2228 (T2207 audit #2): materialise the generated
+                    // cues in the typed model NOW, not at next Captions
+                    // open, so a save/export before the window is ever
+                    // opened cannot persist stale subtitles. Deliberately
+                    // NOT taken here: `changed` stays latched and
+                    // `pending_word_segments` stays retained, so
+                    // `captions_window`'s write-back (same frame when
+                    // open — `poll_transcribe` runs before `editor_ui` —
+                    // next open when closed) re-applies these cues
+                    // idempotently, attaches the measured words by
+                    // index, applies queued style cards, and consumes
+                    // the retention exactly once. No typed project:
+                    // nothing applied or dirtied; the latched flag
+                    // rides the existing honest no-project path.
+                    let cues = self.captions_panel.cues.clone();
+                    let applied = match self.project_file.as_mut() {
+                        Some(f) => {
+                            crate::captions::apply_captions_to_model(&mut f.project, &cues);
+                            true
+                        }
+                        None => false,
+                    };
+                    if applied {
+                        self.mark_dirty();
+                    }
                 }
             }
             Ok(Err(error)) => {
@@ -6330,7 +7110,26 @@ impl NativeEditorApp {
     /// because panel rects are untracked app-side; resolving
     /// `CoachMark::target` labels to anchor rects is a documented
     /// follow-up limitation.
+    ///
+    /// T2200 live-GUI fixes: (a) the tour is gated to the editor
+    /// screen via [`coach_visible_on_screen`] — it previously
+    /// rendered (and consumed its one-shot latch) on the Welcome
+    /// screen, describing editor panels that do not exist there;
+    /// while gated off it does not start at all. (b) The card is
+    /// rendered app-side in an explicit foreground [`egui::Area`]
+    /// (`Order::Foreground`, interactable, immovable) instead of
+    /// the `egui::Window` inside
+    /// [`crate::onboarding::show_coach_mark`], so Next/Dismiss are
+    /// registered in the topmost interactable layer with no
+    /// window move/resize widgets competing in that layer — in the
+    /// live app the window form's buttons never fired (clicks on
+    /// the centred card changed nothing, same-session panel
+    /// buttons worked). Centre placement and the
+    /// [`coach_action_advance`] state machine are unchanged.
     fn coach_overlay_ui(&mut self, ctx: &egui::Context) {
+        if !coach_visible_on_screen(self.screen) {
+            return;
+        }
         if !self.coach_started && self.settings.onboarding_state.is_complete() {
             self.coach_started = true;
             if self.active_coach.is_none()
@@ -6354,10 +7153,52 @@ impl NativeEditorApp {
             self.active_coach = None;
             return;
         }
-        let mark_id = marks[active].id;
+        let mark = marks[active];
+        let mark_id = mark.id;
         let total = marks.len();
-        let action =
-            crate::onboarding::show_coach_mark(ctx, marks[active], None, (active + 1, total));
+        // T2200: render the card app-side in a foreground Area
+        // (same content/progress/primary-button semantics as
+        // `crate::onboarding::render_coach_mark_overlay`, centred
+        // placement kept) so the buttons sit in the topmost
+        // interactable layer — see the fn doc above.
+        let primary_is_finish = total > 0 && active + 1 >= total;
+        let screen = ctx.screen_rect();
+        let size = egui::vec2(
+            crate::onboarding::COACH_TOOLTIP_WIDTH,
+            crate::onboarding::COACH_TOOLTIP_ESTIMATED_HEIGHT,
+        );
+        let mut pos = screen.center() - size * 0.5;
+        pos.x = pos.x.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
+        pos.y = pos.y.clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
+        let style = ctx.style();
+        let mut action = crate::onboarding::CoachOverlayAction::None;
+        egui::Area::new(egui::Id::new("openeditor.coach-mark"))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .default_width(crate::onboarding::COACH_TOOLTIP_WIDTH)
+            .fixed_pos(pos)
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                egui::Frame::window(&style).show(ui, |ui| {
+                    ui.set_width(crate::onboarding::COACH_TOOLTIP_WIDTH);
+                    ui.label(egui::RichText::new(mark.title).strong());
+                    ui.add(egui::Label::new(mark.body).wrap());
+                    ui.label(format!("Step {} of {}", active + 1, total));
+                    ui.horizontal(|ui| {
+                        let primary_label = if primary_is_finish { "Finish" } else { "Next" };
+                        if ui.button(primary_label).clicked() {
+                            action = if primary_is_finish {
+                                crate::onboarding::CoachOverlayAction::Finish
+                            } else {
+                                crate::onboarding::CoachOverlayAction::Next
+                            };
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            action = crate::onboarding::CoachOverlayAction::Dismiss;
+                        }
+                    });
+                });
+            });
         if matches!(
             action,
             crate::onboarding::CoachOverlayAction::Finish
@@ -6366,6 +7207,46 @@ impl NativeEditorApp {
             self.settings.onboarding_state.mark_seen(mark_id);
         }
         self.active_coach = coach_action_advance(Some(active), total, action);
+    }
+
+    /// Welcome screen composition with the mounted new-project form
+    /// (T2189): owns the frame's single `CentralPanel` (exactly what
+    /// [`welcome::show_welcome_panel`] would, with the same no-op
+    /// thumbnail loader `show_welcome_panel` injects), renders
+    /// [`welcome::render_new_project_form`] bound to
+    /// [`Self::new_project_spec`] ahead of [`welcome::show_welcome`]
+    /// — the only app-side interleaving point, since the format
+    /// cards render *inside* `show_welcome` (`welcome.rs` unchanged:
+    /// a card click emits `WelcomeAction::NewProject(preset)`, which
+    /// [`Self::handle_welcome_action`] merges with the typed name) —
+    /// followed by a Create button that confirms the form draft as
+    /// `sanitize_spec(self.new_project_spec.clone())`. The typed
+    /// name stays verbatim while editing (see `render_new_project_form`);
+    /// sanitization happens only at this confirm site and in
+    /// `handle_welcome_action`. Returns the welcome action for the
+    /// caller to dispatch (recovery drain first, as before).
+    fn show_welcome_with_new_project_form(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> welcome::WelcomeAction {
+        let mut action = welcome::WelcomeAction::None;
+        let mut create_with_form_spec = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.label(egui::RichText::new("New project details").size(18.0).strong());
+            ui.add_space(8.0);
+            let _ = welcome::render_new_project_form(ui, &mut self.new_project_spec);
+            if ui.button("Create new project").clicked() {
+                create_with_form_spec = true;
+            }
+            ui.add_space(16.0);
+            action = welcome::show_welcome(ui, &mut self.welcome);
+        });
+        if create_with_form_spec {
+            action = welcome::WelcomeAction::NewProject(welcome::sanitize_spec(
+                self.new_project_spec.clone(),
+            ));
+        }
+        action
     }
 
     fn handle_welcome_action(&mut self, action: welcome::WelcomeAction) {
@@ -6379,6 +7260,60 @@ impl NativeEditorApp {
             let _ = self.settings.save();
             return;
         }
+        // T2217 (T2196 follow-up; documented snippet on
+        // `welcome::WelcomeAction::BrowseProject`): intercept BEFORE
+        // the `apply_welcome_action` delegation below (which no-ops
+        // BrowseProject to `None`), mirroring the PinToggle intercept
+        // above. Show the native open dialog seeded from
+        // `settings.last_open_dir`, map the result through the pure
+        // [`browse_project_target`] seam, and open a picked path via
+        // [`Self::open_project_path`] — which sets the success/failure
+        // `status_line` and enters the editor on success — falling
+        // back to the welcome screen on failure exactly like the
+        // `OpenProject` hook branch below. A cancelled dialog
+        // ([`BrowseOutcome::Cancelled`]) stays on welcome untouched:
+        // no project created, no screen change.
+        if matches!(action, welcome::WelcomeAction::BrowseProject) {
+            let picked = project_io::pick_open_project_with_dir(
+                "Open OpenReel Project",
+                self.settings
+                    .last_open_dir
+                    .as_deref()
+                    .map(std::path::Path::new),
+            );
+            if let BrowseOutcome::Picked(path) = browse_project_target(picked) {
+                if !self.open_project_path(path) {
+                    self.screen = welcome::AppScreen::Welcome;
+                    self.welcome.refresh();
+                    // T1250 §8.1: returning to Welcome re-checks recovery.
+                    self.welcome_recovery_checked_for = None;
+                }
+            }
+            return;
+        }
+        // T2189 confirm site for a new project: a preset-card click
+        // arrives as `NewProject(preset)` (the cards render inside
+        // `welcome::show_welcome_with_thumb_loader`); merge it with
+        // the form draft so the created project takes the preset's
+        // dimensions + fps but keeps the typed name, then sanitize
+        // at this creation boundary (blank name -> "Untitled", fps
+        // clamped) and sync the draft to the confirmed spec. The
+        // form's Create button confirms the same way: it sends
+        // `NewProject(sanitized_form_spec)`, for which this merge is
+        // idempotent (preset == form spec; name re-sanitized).
+        // `UseTemplate` is deliberately untouched: a template keeps
+        // its derived spec.
+        let mut confirmed_new_project_spec: Option<welcome::NewProjectSpec> = None;
+        let action = match action {
+            welcome::WelcomeAction::NewProject(preset) => {
+                let merged = apply_preset_to_new_project_spec(&self.new_project_spec, &preset);
+                let sanitized = welcome::sanitize_spec(merged);
+                self.new_project_spec = sanitized.clone();
+                confirmed_new_project_spec = Some(sanitized.clone());
+                welcome::WelcomeAction::NewProject(sanitized)
+            }
+            other => other,
+        };
         let was_welcome = self.screen.is_welcome();
         let hook =
             welcome::apply_welcome_action(&mut self.screen, &mut self.welcome_default, action);
@@ -6395,6 +7330,16 @@ impl NativeEditorApp {
             }
             None => {
                 if was_welcome && self.screen.is_editor() {
+                    // T2189: `apply_welcome_action` already stored the
+                    // confirmed spec in `welcome_default.spec`; assert
+                    // it explicitly so `new_project_from_welcome` (and
+                    // thus `minimal_project_file(&state)`) reads the
+                    // sanitized form/preset spec, name included.
+                    if let Some(spec) = &confirmed_new_project_spec {
+                        if let Some(state) = self.welcome_default.as_mut() {
+                            state.spec = spec.clone();
+                        }
+                    }
                     self.new_project_from_welcome();
                 }
             }
@@ -7353,7 +8298,12 @@ impl NativeEditorApp {
                 if !edited_since_spawn {
                     self.audio_programme_stale = false;
                 }
-                self.audio_preview.load(source);
+                // T2191: route the programme preview stream to
+                // the Settings audio output device (None = default).
+                self.audio_preview.load_with_device(
+                    source,
+                    Self::audio_device_for_settings(&self.settings),
+                );
             }
             Err(error) => {
                 self.audio_programme_failed_hash = Some(result.hash);
@@ -7600,11 +8550,15 @@ impl NativeEditorApp {
                 match &wanted {
                     Some(path) if path.is_file() => {
                         let ffmpeg = PathBuf::from(crate::export::ffmpeg_program());
+                        // T2191: preview stream goes to the Settings
+                        // audio output device (None = system default).
+                        let device = Self::audio_device_for_settings(&self.settings);
                         if ffmpeg.is_file() {
                             // Resolved ffmpeg program: decode on the
                             // sink's worker (load_source handles the
                             // starts-check/decode internally).
-                            self.audio_preview.load_source(&ffmpeg, path);
+                            self.audio_preview
+                                .load_source_with_device(&ffmpeg, path, device);
                         } else if path
                             .extension()
                             .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
@@ -7612,12 +8566,13 @@ impl NativeEditorApp {
                         {
                             // No real ffmpeg path but the source is
                             // already WAV: stream it directly.
-                            self.audio_preview.load_wav(path);
+                            self.audio_preview.load_wav_with_device(path, device);
                         } else {
                             // Bare program name only: the decode runner
                             // fails its exists-check and reports an
                             // honest EngineError via drain_events below.
-                            self.audio_preview.load_source(&ffmpeg, path);
+                            self.audio_preview
+                                .load_source_with_device(&ffmpeg, path, device);
                         }
                     }
                     // Missing/non-file source or none selected: unload
@@ -8566,10 +9521,53 @@ impl NativeEditorApp {
         }
     }
 
+    /// Select every timeline clip (T2190; Edit > Select All and the
+    /// Ctrl+A chord): fills `timeline.selection_set` with
+    /// `0..len` via the existing `timeline` primitives
+    /// ([`timeline::clear_clip_selection`] +
+    /// `SelectionSet::extend_range` — there is no dedicated
+    /// `select_all` helper in `timeline.rs`) and keeps a valid
+    /// primary selection (`selected_clip` / `timeline.selected`):
+    /// the current primary when still in range, else clip 0, so
+    /// the inspector/preview stay bound to a real clip exactly as
+    /// after a click-select. Selection-only: never marks dirty
+    /// (mirrors the `outcome.selected` handling in `editor_ui`).
+    /// Multi-clip edits over the set remain the documented
+    /// follow-up in `timeline.rs`; this only selects/outlines.
+    fn select_all_clips(&mut self) {
+        if self.timeline_clips.is_empty() {
+            timeline::clear_clip_selection(&mut self.timeline);
+            self.selected_clip = None;
+            self.status_line = "No clips to select".to_string();
+            return;
+        }
+        let last = self.timeline_clips.len() - 1;
+        timeline::clear_clip_selection(&mut self.timeline);
+        self.timeline.selection_set.extend_range(0, last);
+        let primary = match self.selected_clip {
+            Some(idx) if idx <= last => idx,
+            _ => 0,
+        };
+        let primary_changed = self.selected_clip != Some(primary);
+        self.selected_clip = Some(primary);
+        self.timeline.selected = Some(primary);
+        if primary_changed {
+            self.load_preview_for_selection(primary);
+        }
+        self.status_line = format!("Selected all {} clips", self.timeline_clips.len());
+    }
+
     /// App-level file/edit chords (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3):
     /// `Ctrl/Cmd+S` save, `Ctrl/Cmd+Shift+S` save-as, `Ctrl/Cmd+O`
     /// open, `Ctrl/Cmd+E` export, `Ctrl/Cmd+Z` undo, and
-    /// `Ctrl/Cmd+Shift+Z` / `Ctrl/Cmd+Y` redo. Every chord dispatches
+    /// `Ctrl/Cmd+Shift+Z` / `Ctrl/Cmd+Y` redo; plus T2190
+    /// `Ctrl/Cmd+N` new (the File > New Project welcome switch,
+    /// inlined there — no standalone new-project fn exists; the
+    /// welcome flow's `new_project_from_welcome` needs a chosen
+    /// spec, so the chord only navigates like the menu item),
+    /// `Ctrl/Cmd+A` select all ([`Self::select_all_clips`], the
+    /// Edit > Select All fn), and `Ctrl/Cmd+J` collaboration
+    /// window toggle (`collab_open`). Every chord dispatches
     /// to the exact fn its menu item calls (Save/Save-As above,
     /// `open_project_dialog` + [`Self::open_project_path`],
     /// [`Self::open_export_dialog`], [`Self::do_undo`]/[`Self::do_redo`]),
@@ -8637,6 +9635,23 @@ impl NativeEditorApp {
             }
             Some(AppShortcut::Redo) => {
                 self.do_redo();
+            }
+            // T2190: identical body to File > New Project in
+            // `menu_bar` (the only "new" entry point; creating the
+            // project itself happens in the welcome flow).
+            Some(AppShortcut::New) => {
+                self.screen = welcome::AppScreen::Welcome;
+                self.welcome.refresh();
+                // T1250 §8.1: returning to Welcome re-checks recovery.
+                self.welcome_recovery_checked_for = None;
+                self.status_line =
+                    "Choose a format or open a recent project.".to_string();
+            }
+            Some(AppShortcut::SelectAll) => {
+                self.select_all_clips();
+            }
+            Some(AppShortcut::ToggleCollab) => {
+                self.collab_open = !self.collab_open;
             }
             None => {}
         }
@@ -8810,9 +9825,22 @@ impl NativeEditorApp {
             .iter()
             .map(|c| c.start_sec)
             .collect();
+        let tracks_before: Vec<usize> = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.track)
+            .collect();
         let mut outcome = timeline::TimelineOutcome::default();
+        // T2226: egui panels default to `resizable: false`, so the
+        // timeline could neither grow past 220 (extra tracks clipped)
+        // nor shrink. Floor 120 ~= `timeline_content_height(1)` (100:
+        // overview 28 + ruler 28 + track pitch 40 + gap 4) + heading
+        // row/frame margins. Resized height persists via egui's
+        // `PanelState`, keyed by this panel's unchanged id.
         egui::TopBottomPanel::bottom("timeline_panel")
             .default_height(220.0)
+            .resizable(true)
+            .min_height(120.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(self.i18n.t("Timeline", &[]));
@@ -8877,16 +9905,33 @@ impl NativeEditorApp {
             }
         }
         if let Some(mv) = outcome.moved_clip {
-            if let Some(&from) = starts_before.get(mv.clip_index) {
-                if (from - mv.start_sec).abs() > 1e-6 {
+            if let (Some(&from_start), Some(&from_track), Some(post_clip)) = (
+                starts_before.get(mv.clip_index),
+                tracks_before.get(mv.clip_index),
+                self.timeline_clips.get(mv.clip_index),
+            ) {
+                // `mv` is the *requested* drop; record only a real
+                // change, read from the clip's actual post-drag values
+                // (a rejected cross-track drop leaves the timeline
+                // untouched, so it no-ops here automatically).
+                let post_start = post_clip.start_sec;
+                let post_track = post_clip.track;
+                if move_change(
+                    from_start as f64,
+                    from_track,
+                    post_start as f64,
+                    post_track,
+                ) {
                     self.sync_undo_clips_from_timeline();
                     let shared = self.undo_clips.clone();
                     self.undo_stack.execute(Box::new(
                         undo::MoveClipCommand::<timeline::TimelineClip>::with_apply(
                             shared,
                             mv.clip_index.to_string(),
-                            from as f64,
-                            mv.start_sec as f64,
+                            from_start as f64,
+                            post_start as f64,
+                            from_track,
+                            post_track,
                             apply_timeline_move,
                         ),
                     ));
@@ -9372,9 +10417,17 @@ impl NativeEditorApp {
 
 impl eframe::App for NativeEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_theme_applied != Some(self.settings.theme_dark) {
-            settings::apply_theme(ctx, self.settings.theme_dark);
-            self.last_theme_applied = Some(self.settings.theme_dark);
+        // T2223: apply the EFFECTIVE dark flag so `theme_auto`
+        // tracks the OS via the startup-cached `system_dark_cached`
+        // (was manual `theme_dark` only — Auto was a dead control).
+        // Guard semantics unchanged: `last_theme_applied` tracks the
+        // last APPLIED dark bool, now the effective one. The cached
+        // system value is probed once at startup, so an OS theme
+        // change mid-session is not tracked (documented limitation).
+        let dark = Self::applied_theme_dark(&self.settings, self.system_dark_cached);
+        if self.last_theme_applied != Some(dark) {
+            settings::apply_theme(ctx, dark);
+            self.last_theme_applied = Some(dark);
         }
         // T1651: async font arrival registers here (before the
         // screen match below) so the welcome screen gets the CJK
@@ -9434,7 +10487,12 @@ impl eframe::App for NativeEditorApp {
                 if self.show_onboarding && !self.settings.onboarding_state.is_complete() {
                     self.show_onboarding_panel(ctx);
                 } else {
-                    let action = welcome::show_welcome_panel(ctx, &mut self.welcome);
+                    // T2189: same single CentralPanel (and same no-op
+                    // thumbnail loader) as `welcome::show_welcome_panel`,
+                    // composed app-side so the new-project form can
+                    // mount in the welcome flow (see
+                    // `show_welcome_with_new_project_form`).
+                    let action = self.show_welcome_with_new_project_form(ctx);
                     // T1250 §8.2: a Recover click returns
                     // `WelcomeAction::None`, so drain-first is exclusive.
                     if let Some(autosave_path) = self.welcome.take_recovery_accept() {
@@ -9462,10 +10520,6 @@ impl eframe::App for NativeEditorApp {
             }
         }
 
-        // T1968: coach-mark tour overlay, after the welcome/editor
-        // dispatch above (it self-gates on onboarding completion).
-        self.coach_overlay_ui(ctx);
-
         // T709: export window + per-frame job polling on both screens
         // (the File menu is shown on both; polling also runs while
         // the dialog window is closed).
@@ -9475,6 +10529,12 @@ impl eframe::App for NativeEditorApp {
         // then show the unsaved-changes dialog if a close is pending.
         self.sync_window_title(ctx);
         self.close_confirm_dialog(ctx);
+
+        // T2200: coach-mark tour mounted last in the frame (after
+        // the screen dispatch, the export window and the
+        // close-confirm dialog) so its foreground Area registers
+        // topmost; it self-gates to the editor screen.
+        self.coach_overlay_ui(ctx);
     }
 }
 
@@ -9739,6 +10799,206 @@ mod tests {
     }
 
     #[test]
+    fn blank_new_project_spec_defaults_to_untitled_horizontal() {
+        // T2189: the blank-app draft is `NewProjectSpec::default()`,
+        // documented in welcome.rs as `horizontal()` — 1920x1080 at
+        // 30 fps named "Untitled", not `vertical()`.
+        let app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.new_project_spec, welcome::NewProjectSpec::default());
+        assert_eq!(app.new_project_spec, welcome::NewProjectSpec::horizontal());
+        assert_eq!(app.new_project_spec.name, "Untitled");
+        assert_eq!(app.new_project_spec.width, 1920);
+        assert_eq!(app.new_project_spec.height, 1080);
+        assert_eq!(app.new_project_spec.fps, 30.0);
+    }
+
+    #[test]
+    fn applied_theme_dark_auto_tracks_cached_system_and_manual_overrides() {
+        // T2223: `update()` applies `applied_theme_dark(&settings,
+        // system_dark_cached)` (was manual `theme_dark` only, so
+        // `theme_auto` was dead). Full effective-dark table through
+        // the pure helper, locked against `settings::effective_dark`.
+        for (theme_auto, theme_dark, system_dark, expected) in [
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, true),
+            (true, false, false, false),
+            (false, true, true, true),
+            (false, true, false, true),
+            (false, false, true, false),
+            (false, false, false, false),
+        ] {
+            let mut settings = settings::Settings::default();
+            settings.theme_auto = theme_auto;
+            settings.theme_dark = theme_dark;
+            assert_eq!(
+                NativeEditorApp::applied_theme_dark(&settings, system_dark),
+                expected,
+                "theme_auto={theme_auto} theme_dark={theme_dark} system_dark={system_dark}"
+            );
+            assert_eq!(
+                NativeEditorApp::applied_theme_dark(&settings, system_dark),
+                settings::effective_dark(&settings, system_dark),
+                "helper must delegate to effective_dark"
+            );
+        }
+        // Blank-app seam: `blank()` seeds `system_dark_cached=false`
+        // without probing (tests don't assert theme); toggling the
+        // pub field manually drives the applied value under Auto.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(!app.system_dark_cached, "blank seeds false, no probe");
+        app.settings.theme_auto = true;
+        app.settings.theme_dark = false;
+        app.system_dark_cached = true;
+        assert!(NativeEditorApp::applied_theme_dark(
+            &app.settings,
+            app.system_dark_cached
+        ));
+        app.system_dark_cached = false;
+        assert!(!NativeEditorApp::applied_theme_dark(
+            &app.settings,
+            app.system_dark_cached
+        ));
+        // Manual override on the blank app: cached system ignored.
+        app.settings.theme_auto = false;
+        app.settings.theme_dark = true;
+        app.system_dark_cached = false;
+        assert!(NativeEditorApp::applied_theme_dark(
+            &app.settings,
+            app.system_dark_cached
+        ));
+    }
+
+    #[test]
+    fn minimal_project_file_uses_spec_name() {
+        // T2189: the created project carries `spec.name`, no longer
+        // a hardcoded "Untitled" (constructor defaults still provide
+        // "Untitled" for unnamed specs, covered above).
+        let state = welcome::DefaultProjectState::new(
+            welcome::NewProjectSpec::vertical().with_name("Named Project"),
+        );
+        let file = minimal_project_file(&state);
+        assert_eq!(file.project.name, "Named Project");
+    }
+
+    #[test]
+    fn apply_preset_to_new_project_spec_preserves_typed_name() {
+        // T2189 table: preset dimensions + fps win, typed name kept.
+        let cases: [(welcome::NewProjectSpec, welcome::NewProjectSpec, &str, u32, u32, f64); 3] = [
+            (
+                welcome::NewProjectSpec::horizontal()
+                    .with_name("My Film")
+                    .with_fps(24.0),
+                welcome::NewProjectSpec::vertical(),
+                "My Film",
+                1080,
+                1920,
+                30.0,
+            ),
+            (
+                welcome::NewProjectSpec::default().with_name("   ").with_fps(24.0),
+                welcome::NewProjectSpec::horizontal().with_fps(29.97),
+                "   ",
+                1920,
+                1080,
+                29.97,
+            ),
+            (
+                welcome::NewProjectSpec::default(),
+                welcome::NewProjectSpec::square(),
+                "Untitled",
+                1080,
+                1080,
+                30.0,
+            ),
+        ];
+        for (current, preset, expected_name, expected_width, expected_height, expected_fps) in
+            cases
+        {
+            let merged = apply_preset_to_new_project_spec(&current, &preset);
+            assert_eq!(merged.name, expected_name);
+            assert_eq!(merged.width, expected_width);
+            assert_eq!(merged.height, expected_height);
+            assert_eq!(merged.fps, expected_fps);
+        }
+        // A blank typed name is kept verbatim by the merge; only the
+        // creation-boundary sanitize turns it into "Untitled".
+        let blank_merged = apply_preset_to_new_project_spec(
+            &welcome::NewProjectSpec::default().with_name("   "),
+            &welcome::NewProjectSpec::vertical(),
+        );
+        assert_eq!(blank_merged.name, "   ");
+        assert_eq!(
+            welcome::sanitize_spec(blank_merged).name,
+            welcome::NewProjectSpec::DEFAULT_NAME
+        );
+    }
+
+    #[test]
+    fn handle_welcome_action_preset_click_preserves_typed_name() {
+        // T2189: simulate a preset-card click after typing in the
+        // form. The card (rendered inside welcome.rs) emits
+        // `NewProject(vertical())`; the app handler must create a
+        // vertical project carrying the typed name, with the
+        // preset's 30 fps overriding the form's custom 24 fps.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.new_project_spec.name = "Typed Name".to_string();
+        app.new_project_spec.fps = 24.0;
+        app.handle_welcome_action(welcome::WelcomeAction::NewProject(
+            welcome::NewProjectSpec::vertical(),
+        ));
+
+        assert!(app.screen.is_editor());
+        let file = app.project_file.as_ref().expect("created project file");
+        assert_eq!(file.project.name, "Typed Name");
+        assert_eq!(file.project.settings.width, 1080);
+        assert_eq!(file.project.settings.height, 1920);
+        assert_eq!(file.project.settings.frame_rate, 30.0);
+        let state = app.welcome_default.as_ref().expect("welcome default state");
+        assert_eq!(state.spec.name, "Typed Name");
+        assert_eq!(app.new_project_spec.name, "Typed Name");
+    }
+
+    #[test]
+    fn handle_welcome_action_form_confirm_uses_sanitized_form_spec() {
+        // T2189: simulate the form's Create button, which confirms
+        // with `NewProject(sanitize_spec(form_spec))`: custom
+        // dimensions/fps survive (no preset overwrite) and the name
+        // is trimmed only at this creation boundary.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.new_project_spec = welcome::NewProjectSpec::square()
+            .with_name("  Custom Cut  ")
+            .with_fps(59.94);
+        let confirmed = welcome::sanitize_spec(app.new_project_spec.clone());
+        app.handle_welcome_action(welcome::WelcomeAction::NewProject(confirmed));
+
+        assert!(app.screen.is_editor());
+        let file = app.project_file.as_ref().expect("created project file");
+        assert_eq!(file.project.name, "Custom Cut");
+        assert_eq!(file.project.settings.width, 1080);
+        assert_eq!(file.project.settings.height, 1080);
+        assert_eq!(file.project.settings.frame_rate, 59.94);
+    }
+
+    #[test]
+    fn browse_project_target_maps_picker_result() {
+        // T2217 (T2196 follow-up): the BrowseProject decision seam.
+        // `handle_welcome_action` cannot be fed `BrowseProject` here —
+        // it would invoke the blocking `rfd` picker
+        // (`project_io::pick_open_project_with_dir`) and hang/fail
+        // headless — so the pure mapping is pinned instead: a picked
+        // path is handed to the opener verbatim, and a cancelled
+        // dialog (`None`) maps to `Cancelled`, the stay-on-welcome
+        // no-op (no project created, no screen change).
+        let picked = PathBuf::from("/tmp/projects/my-film.oreel");
+        assert_eq!(
+            browse_project_target(Some(picked.clone())),
+            BrowseOutcome::Picked(picked)
+        );
+        assert_eq!(browse_project_target(None), BrowseOutcome::Cancelled);
+    }
+
+    #[test]
     fn new_project_from_welcome_applies_template() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state =
@@ -9827,15 +11087,45 @@ mod tests {
             timeline::TimelineClip::new(0, 1.0, 4.0, "a", egui::Color32::RED),
             timeline::TimelineClip::new(0, 9.0, 2.0, "b", egui::Color32::GREEN),
         ];
-        apply_timeline_move(&mut clips, "1", 3.5);
+        apply_timeline_move(&mut clips, "1", 3.5, 2);
         assert_eq!(clips[1].start_sec, 3.5);
+        assert_eq!(clips[1].track, 2, "track assigns absolutely too");
         assert_eq!(clips[0].start_sec, 1.0);
-        apply_timeline_move(&mut clips, "nope", 7.0);
-        apply_timeline_move(&mut clips, "99", 7.0);
+        assert_eq!(clips[0].track, 0);
+        apply_timeline_move(&mut clips, "nope", 7.0, 5);
+        apply_timeline_move(&mut clips, "99", 7.0, 5);
         assert_eq!(clips[0].start_sec, 1.0);
+        assert_eq!(clips[0].track, 0, "unparseable id is a no-op");
         assert_eq!(clips[1].start_sec, 3.5);
-        apply_timeline_move(&mut clips, "0", -2.0);
+        assert_eq!(clips[1].track, 2, "out-of-range id is a no-op");
+        apply_timeline_move(&mut clips, "0", -2.0, 3);
         assert_eq!(clips[0].start_sec, 0.0, "negative start clamps to zero");
+        assert_eq!(clips[0].track, 3);
+        // Undo semantics are absolute: re-applying the recorded origin
+        // restores both fields even onto an overlapping neighbour.
+        apply_timeline_move(&mut clips, "1", 9.0, 0);
+        assert_eq!((clips[1].start_sec, clips[1].track), (9.0, 0));
+    }
+
+    #[test]
+    fn move_change_detects_start_or_track_change_only() {
+        // (orig_start, orig_track, post_start, post_track, changed)
+        let cases: [(f64, usize, f64, usize, bool); 7] = [
+            (1.0, 0, 1.0, 2, true),       // vertical-only
+            (1.0, 0, 2.5, 0, true),       // start-only
+            (1.0, 2, 2.5, 5, true),       // both
+            (1.0, 1, 1.0, 1, false),      // neither (rejected / dropped back)
+            (1.0, 0, 1.0 + 5e-7, 0, false), // within epsilon
+            (0.0, 0, 1e-6, 0, false),     // exactly at epsilon
+            (0.0, 0, 2e-6, 0, true),      // just past epsilon
+        ];
+        for (orig_start, orig_track, post_start, post_track, changed) in cases {
+            assert_eq!(
+                move_change(orig_start, orig_track, post_start, post_track),
+                changed,
+                "orig=({orig_start}, {orig_track}) post=({post_start}, {post_track})"
+            );
+        }
     }
 
     #[test]
@@ -10641,6 +11931,71 @@ mod tests {
     }
 
     #[test]
+    fn blank_render_cache_sync_applies_settings_to_panel() {
+        // T2191: `blank` does not sync (disk-free test ctor — the
+        // production `new` / `with_preview_source` call
+        // `apply_render_cache_settings` right after `blank`); the
+        // factored helper mirrors all three Settings fields into
+        // the panel state, and the reverse read round-trips.
+        // Single-component relative path: platform-safe (no
+        // separator round-trip issue on Windows).
+        let cache_dir = std::path::PathBuf::from("t2191-render-cache");
+        let mut settings = settings::Settings::default();
+        settings.set_render_cache_dir(Some(
+            cache_dir.to_string_lossy().into_owned(),
+        ));
+        settings.set_render_cache_max_bytes(10 * 1024 * 1024 * 1024);
+        settings.set_render_cache_enabled(false);
+        let mut app = NativeEditorApp::blank(settings);
+        // Pre-sync defaults from `with_default_dir` construction.
+        assert!(app.render_cache_state.enabled);
+        assert_eq!(
+            app.render_cache_state.limit_bytes,
+            crate::render_cache_panel::DEFAULT_LIMIT_BYTES
+        );
+        app.apply_render_cache_settings();
+        assert_eq!(app.render_cache_state.dir, cache_dir);
+        assert_eq!(
+            app.render_cache_state.limit_bytes,
+            10 * 1024 * 1024 * 1024
+        );
+        assert!(!app.render_cache_state.enabled);
+        let (dir, max_bytes, enabled) =
+            crate::render_cache_panel::settings_values_for_sync(
+                &app.render_cache_state,
+            );
+        assert_eq!(
+            dir,
+            Some(cache_dir.to_string_lossy().into_owned())
+        );
+        assert_eq!(max_bytes, 10 * 1024 * 1024 * 1024);
+        assert!(!enabled);
+    }
+
+    #[test]
+    fn audio_device_for_settings_maps_some_and_none() {
+        // T2191: the helper threaded into every preview-audio
+        // `load*_with_device` call is a plain passthrough —
+        // `Some(name)` routes to that device, `None` (the default
+        // and the blank-normalized value) keeps the system default.
+        let mut settings = settings::Settings::default();
+        assert_eq!(
+            NativeEditorApp::audio_device_for_settings(&settings),
+            None
+        );
+        settings.set_audio_output_device(Some("USB Headphones".to_string()));
+        assert_eq!(
+            NativeEditorApp::audio_device_for_settings(&settings),
+            Some("USB Headphones")
+        );
+        settings.set_audio_output_device(None);
+        assert_eq!(
+            NativeEditorApp::audio_device_for_settings(&settings),
+            None
+        );
+    }
+
+    #[test]
     fn blank_shortcuts_help_state_and_toasts_start_idle() {
         // AUDIT-COLLAB-312 + AUDIT-LAYOUT-3x (T1870): `blank()` (the
         // sole app constructor; `new`/`with_preview_source` delegate
@@ -10804,6 +12159,194 @@ mod tests {
             Some("Intro".to_string())
         );
         assert!(!app.dirty);
+    }
+
+    /// Two-clip MCP drain fixture (mirrors the `mcp_select_clip_*`
+    /// tests): `Intro` @0s/4s and `Outro` @4s/4s on track 0, with
+    /// index-aligned `clip_media` rows, plus a fresh MCP state.
+    fn mcp_two_clip_app() -> (NativeEditorApp, Arc<Mutex<mcp_server::NativeMcpState>>) {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        for (label, start, id) in [("Intro", 0.0, "clip-1"), ("Outro", 4.0, "clip-2")] {
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                start,
+                4.0,
+                label,
+                egui::Color32::RED,
+            ));
+            app.clip_media.push(ClipMediaRef {
+                model_clip_id: Some(id.to_string()),
+                model_media_id: None,
+                path: None,
+                kind: inspector::ClipKind::Video,
+                text_id: None,
+            });
+        }
+        let state = Arc::new(Mutex::new(mcp_server::NativeMcpState::default()));
+        app.mcp_state = Some(state.clone());
+        (app, state)
+    }
+
+    #[test]
+    fn mcp_delete_clip_removes_clip_at_mirror_index_and_dirties() {
+        let (mut app, state) = mcp_two_clip_app();
+        app.selected_clip = Some(1);
+        app.timeline.selected = Some(1);
+        assert!(
+            state
+                .lock()
+                .expect("mcp state lock")
+                .queue_delete_clip(0)
+        );
+        app.update_mcp();
+        // Clip 0 removed from both index-aligned vecs; the selection
+        // on Outro (was index 1) shifts down with it.
+        assert_eq!(app.timeline_clips.len(), 1);
+        assert_eq!(app.timeline_clips[0].label, "Outro");
+        assert_eq!(app.clip_media.len(), 1);
+        assert_eq!(
+            app.clip_media[0].model_clip_id.as_deref(),
+            Some("clip-2")
+        );
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.timeline.selected, Some(0));
+        assert!(app.dirty, "a drained deletion must dirty");
+        assert_eq!(app.status_line, "MCP deleted clip 0 \"Intro\"");
+        // Post-drain re-mirror already reflects the deletion.
+        let guard = state.lock().expect("mcp state lock");
+        assert_eq!(guard.clips.len(), 1);
+        assert_eq!(guard.clips[0].index, 0);
+        assert_eq!(guard.clips[0].label, "Outro");
+        assert_eq!(guard.selected_clip_label.as_deref(), Some("Outro"));
+    }
+
+    #[test]
+    fn mcp_trim_clip_drain_applies_start_duration_and_both() {
+        let (mut app, state) = mcp_two_clip_app();
+
+        // Start only: left trim keeping the end (4s) fixed.
+        assert_eq!(
+            state
+                .lock()
+                .expect("mcp state lock")
+                .queue_trim_clip(0, Some(1.0), None),
+            Some((Some(1.0), None))
+        );
+        app.update_mcp();
+        assert!((app.timeline_clips[0].start_sec - 1.0).abs() < 1e-6);
+        assert!((app.timeline_clips[0].duration_sec - 3.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].start_sec - 4.0).abs() < 1e-6);
+        assert!(app.dirty, "a drained trim must dirty");
+        assert_eq!(app.status_line, "MCP trimmed clip 0 \"Intro\"");
+
+        // Duration only: right trim at the fixed start (1s), with the
+        // following same-track clip rippling by the -1s delta.
+        app.dirty = false;
+        assert_eq!(
+            state
+                .lock()
+                .expect("mcp state lock")
+                .queue_trim_clip(0, None, Some(2.0)),
+            Some((None, Some(2.0)))
+        );
+        app.update_mcp();
+        assert!((app.timeline_clips[0].start_sec - 1.0).abs() < 1e-6);
+        assert!((app.timeline_clips[0].duration_sec - 2.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].start_sec - 3.0).abs() < 1e-6);
+        assert!(app.dirty);
+
+        // Both: start and duration are set as given.
+        app.dirty = false;
+        state
+            .lock()
+            .expect("mcp state lock")
+            .queue_action(mcp_server::PendingAction::TrimClip {
+                index: 1,
+                new_start: Some(6.0),
+                new_duration: Some(2.0),
+            });
+        app.update_mcp();
+        assert!((app.timeline_clips[1].start_sec - 6.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].duration_sec - 2.0).abs() < 1e-6);
+        assert!(app.dirty);
+        assert_eq!(app.status_line, "MCP trimmed clip 1 \"Outro\"");
+        // Post-drain re-mirror reflects the trimmed span.
+        let guard = state.lock().expect("mcp state lock");
+        assert!((guard.clips[1].start_sec - 6.0).abs() < 1e-6);
+        assert!((guard.clips[1].duration_sec - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mcp_split_clip_drain_splits_at_mirror_index_and_dirties() {
+        let (mut app, state) = mcp_two_clip_app();
+        app.selected_clip = Some(1);
+        app.timeline.selected = Some(1);
+        assert_eq!(
+            state
+                .lock()
+                .expect("mcp state lock")
+                .queue_split_clip(0, 2.0),
+            Some(2.0)
+        );
+        app.update_mcp();
+        assert_eq!(app.timeline_clips.len(), 3);
+        assert_eq!(app.timeline_clips[0].label, "Intro");
+        assert!((app.timeline_clips[0].duration_sec - 2.0).abs() < 1e-6);
+        assert_eq!(app.timeline_clips[1].label, "Intro (2)");
+        assert!((app.timeline_clips[1].start_sec - 2.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].duration_sec - 2.0).abs() < 1e-6);
+        assert_eq!(app.timeline_clips[2].label, "Outro");
+        // The right-hand piece shares the split clip's media entry;
+        // the Outro selection (was index 1) shifts past the insert.
+        assert_eq!(app.clip_media.len(), 3);
+        assert_eq!(
+            app.clip_media[1].model_clip_id.as_deref(),
+            Some("clip-1")
+        );
+        assert_eq!(
+            app.clip_media[2].model_clip_id.as_deref(),
+            Some("clip-2")
+        );
+        assert_eq!(app.selected_clip, Some(2));
+        assert_eq!(app.timeline.selected, Some(2));
+        assert!(app.dirty, "a drained split must dirty");
+        assert_eq!(app.status_line, "MCP split clip 0 \"Intro\"");
+        assert_eq!(
+            state.lock().expect("mcp state lock").clips.len(),
+            3,
+            "post-drain re-mirror includes the new piece"
+        );
+    }
+
+    #[test]
+    fn mcp_mutating_clip_drain_out_of_range_is_noop() {
+        // Raw `queue_action` can smuggle an out-of-range index past
+        // the `call_tool` snapshot validation; the drain must refuse
+        // it without touching clips, selection, or the dirty flag.
+        let (mut app, state) = mcp_two_clip_app();
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        {
+            let mut guard = state.lock().expect("mcp state lock");
+            guard.queue_action(mcp_server::PendingAction::DeleteClip { index: 99 });
+            guard.queue_action(mcp_server::PendingAction::TrimClip {
+                index: 99,
+                new_start: Some(0.0),
+                new_duration: Some(1.0),
+            });
+            guard.queue_action(mcp_server::PendingAction::SplitClip {
+                index: 99,
+                at_sec: 1.0,
+            });
+        }
+        app.update_mcp();
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert_eq!(app.timeline_clips[0].label, "Intro");
+        assert_eq!(app.timeline_clips[1].label, "Outro");
+        assert_eq!(app.clip_media.len(), 2);
+        assert_eq!(app.selected_clip, Some(0));
+        assert!(!app.dirty);
+        assert_eq!(app.status_line, "MCP clip not found: index 99");
     }
 
     #[test]
@@ -13703,15 +15246,45 @@ mod tests {
             app_shortcut_for(egui::Key::Y, ctrl),
             Some(AppShortcut::Redo)
         );
+        // T2190 plain chords (backing actions exist: welcome switch,
+        // `select_all_clips`, `collab_open` toggle).
+        assert_eq!(
+            app_shortcut_for(egui::Key::N, ctrl),
+            Some(AppShortcut::New)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::A, ctrl),
+            Some(AppShortcut::SelectAll)
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::A, command),
+            Some(AppShortcut::SelectAll),
+            "platform command (Cmd on macOS) counts like Ctrl"
+        );
+        assert_eq!(
+            app_shortcut_for(egui::Key::J, ctrl),
+            Some(AppShortcut::ToggleCollab)
+        );
 
         // Exactness: bare keys and Alt combos never match, and Shift
-        // does not leak into the plain Open/Export/Y chords.
+        // does not leak into the plain Open/Export/Y chords (nor the
+        // T2190 N/A/J chords). Cut/Copy/Paste (X/C/V) are deliberately
+        // unclassified: no clip clipboard backing exists yet.
         assert_eq!(app_shortcut_for(egui::Key::S, Modifiers::NONE), None);
         assert_eq!(app_shortcut_for(egui::Key::S, ctrl_alt), None);
         assert_eq!(app_shortcut_for(egui::Key::Z, Modifiers::NONE), None);
         assert_eq!(app_shortcut_for(egui::Key::O, ctrl_shift), None);
         assert_eq!(app_shortcut_for(egui::Key::E, ctrl_shift), None);
         assert_eq!(app_shortcut_for(egui::Key::Y, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::N, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::A, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::J, ctrl_shift), None);
+        assert_eq!(app_shortcut_for(egui::Key::N, Modifiers::NONE), None);
+        assert_eq!(app_shortcut_for(egui::Key::A, ctrl_alt), None);
+        assert_eq!(app_shortcut_for(egui::Key::J, ctrl_alt), None);
+        assert_eq!(app_shortcut_for(egui::Key::X, ctrl), None);
+        assert_eq!(app_shortcut_for(egui::Key::C, ctrl), None);
+        assert_eq!(app_shortcut_for(egui::Key::V, ctrl), None);
     }
 
     #[test]
@@ -13796,22 +15369,30 @@ mod tests {
                 "0".to_string(),
                 0.0,
                 2.0,
+                0,
+                1,
                 apply_timeline_move,
             ),
         ));
         app.timeline_clips = app.undo_clips.borrow().clone();
         assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(app.timeline_clips[0].track, 1);
         assert!(!app.dirty, "direct stack execute does not dirty by itself");
 
         // Ctrl+Z undoes through `do_undo` (status + dirty, like the menu).
         press(&ctx, &mut app, key_event(egui::Key::Z, ctrl));
         assert_eq!(app.timeline_clips[0].start_sec, 0.0);
+        assert_eq!(app.timeline_clips[0].track, 0, "undo restores the track too");
         assert_eq!(app.status_line, "Undo");
         assert!(app.dirty, "undo marks dirty like the menu path");
 
         // Ctrl+Shift+Z redoes through `do_redo`.
         press(&ctx, &mut app, key_event(egui::Key::Z, ctrl_shift));
         assert_eq!(app.timeline_clips[0].start_sec, 2.0);
+        assert_eq!(
+            app.timeline_clips[0].track, 1,
+            "redo re-applies the track too"
+        );
         assert_eq!(app.status_line, "Redo");
 
         // Ctrl+Y is the redo alias.
@@ -13825,6 +15406,38 @@ mod tests {
         assert!(!app.export_open);
         press(&ctx, &mut app, key_event(egui::Key::E, ctrl));
         assert!(app.export_open);
+
+        // T2190 Ctrl+A select all: fills the timeline multi-selection
+        // set with every clip and keeps a valid primary selection.
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            4.0,
+            4.0,
+            "clip2",
+            egui::Color32::GREEN,
+        ));
+        press(&ctx, &mut app, key_event(egui::Key::A, ctrl));
+        assert_eq!(app.timeline.selection_set.selected_sorted(), vec![0, 1]);
+        assert_eq!(app.selected_clip, Some(0));
+        assert_eq!(app.timeline.selected, Some(0));
+        assert_eq!(app.status_line, "Selected all 2 clips");
+
+        // T2190 Ctrl+J toggles the collaboration window both ways.
+        assert!(!app.collab_open);
+        press(&ctx, &mut app, key_event(egui::Key::J, ctrl));
+        assert!(app.collab_open);
+        press(&ctx, &mut app, key_event(egui::Key::J, ctrl));
+        assert!(!app.collab_open);
+
+        // T2190 Ctrl+N mirrors File > New Project: switch to the
+        // welcome screen (project creation stays a welcome flow).
+        app.screen = welcome::AppScreen::Editor;
+        press(&ctx, &mut app, key_event(egui::Key::N, ctrl));
+        assert!(app.screen.is_welcome());
+        assert_eq!(
+            app.status_line,
+            "Choose a format or open a recent project."
+        );
     }
 
     // -- T1404 wiring (T1247b/T1248/T1250/T1263/T1268) -------------------
@@ -13853,6 +15466,154 @@ mod tests {
         assert!(!app.captions_panel.has_changed(), "signal consumed");
         let file = app.project_file.as_ref().expect("typed project");
         assert_eq!(file.project.timeline.subtitles.len(), 1);
+    }
+
+    #[test]
+    fn captions_window_applies_pending_style_cards_after_captions_writeback() {
+        // T2229 (T2207 audit #3): queued style cards must land on the
+        // model subtitles in the same write-back pass. The model starts
+        // empty, so `apply_captions_to_model` APPENDS both cues with
+        // `style: None` (`CaptionCueView::to_model`) — the cards only
+        // survive if applied after that materialisation, onto
+        // `project.timeline.subtitles`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_open = true;
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(0.0, 1.0, "first", None),
+            crate::captions::CaptionCueView::new(2.0, 3.0, "second", None),
+        ];
+        app.captions_panel.selected = Some(0);
+        assert!(
+            app.captions_panel
+                .apply_style_card_to_selected(crate::captions::CaptionStylePreset::Bold)
+        );
+        app.captions_panel.toggle_batch_select(1);
+        assert_eq!(
+            app.captions_panel
+                .apply_style_card_to_batch(crate::captions::CaptionStylePreset::Minimal),
+            1
+        );
+        assert_eq!(app.captions_panel.pending_style_cards.len(), 2);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "styled captions must dirty after write-back");
+        assert!(!app.captions_panel.has_changed(), "signal consumed");
+        assert!(
+            app.captions_panel.pending_style_cards.is_empty(),
+            "cards consumed exactly once"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let subtitles = &file.project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].text, "first");
+        assert_eq!(
+            subtitles[0].style,
+            Some(crate::captions::style_card_to_model(
+                crate::captions::CaptionStylePreset::Bold
+            ))
+        );
+        assert_eq!(
+            subtitles[1].style,
+            Some(crate::captions::style_card_to_model(
+                crate::captions::CaptionStylePreset::Minimal
+            ))
+        );
+
+        // Card-only trigger: a queued card with the cue-changed flag
+        // already clear still writes back and dirties — the subtitles
+        // already exist in the model, so no cue materialisation is
+        // needed for the card to land.
+        app.dirty = false;
+        assert!(
+            app.captions_panel
+                .apply_style_card_to_selected(crate::captions::CaptionStylePreset::Pop)
+        );
+        app.captions_panel.mark_clean();
+        assert!(!app.captions_panel.has_changed());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "styled subtitle must dirty");
+        assert!(
+            app.captions_panel.pending_style_cards.is_empty(),
+            "card consumed exactly once"
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        let subtitles = &file.project.timeline.subtitles;
+        assert_eq!(
+            subtitles[0].style,
+            Some(crate::captions::style_card_to_model(
+                crate::captions::CaptionStylePreset::Pop
+            ))
+        );
+        assert_eq!(
+            subtitles[1].style,
+            Some(crate::captions::style_card_to_model(
+                crate::captions::CaptionStylePreset::Minimal
+            )),
+            "cue without a queued card keeps its style"
+        );
+    }
+
+    #[test]
+    fn captions_window_without_pending_style_cards_stays_clean() {
+        // T2229: no queued cards and no cue change -> no write-back, no
+        // dirty (the pre-fix false-dirty: a card click dirtied the
+        // project while styling nothing on the model).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_open = true;
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            0.0,
+            1.0,
+            "first",
+            None,
+        )];
+        assert!(!app.captions_panel.has_changed());
+        assert!(app.captions_panel.pending_style_cards.is_empty());
+        assert!(!app.dirty);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(!app.dirty, "no change must not dirty");
+        assert!(!app.captions_panel.has_changed(), "signal consumed");
+        assert!(app.captions_panel.pending_style_cards.is_empty());
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(
+            file.project.timeline.subtitles.len(),
+            0,
+            "no write-back without a change"
+        );
     }
 
     #[test]
@@ -14390,11 +16151,15 @@ mod tests {
         // and a click-free second frame leaves mark 0 showing and
         // nothing recorded seen. A full `update()` tick is avoided
         // headlessly; the overlay mount point in `update()` is a
-        // direct call after the screen dispatch.
+        // direct call after the screen dispatch. T2200: the mount
+        // is editor-gated (`coach_visible_on_screen`), and `blank()`
+        // defaults to Welcome, so the fixture enters the editor
+        // screen first.
         let mut settings = settings::Settings::default();
         settings.onboarding_state.skip();
         assert!(settings.onboarding_state.is_complete());
         let mut app = NativeEditorApp::blank(settings);
+        app.screen = crate::welcome::AppScreen::Editor;
         assert_eq!(app.active_coach, None);
         assert!(!app.coach_started, "trigger is deferred to update");
         let ctx = egui::Context::default();
@@ -14438,6 +16203,8 @@ mod tests {
             settings.onboarding_state.mark_seen(mark.id);
         }
         let mut app = NativeEditorApp::blank(settings);
+        // T2200: editor-gated mount — `blank()` defaults to Welcome.
+        app.screen = crate::welcome::AppScreen::Editor;
         let ctx = egui::Context::default();
         let _ = ctx.run(
             egui::RawInput {
@@ -14451,5 +16218,54 @@ mod tests {
         );
         assert!(app.coach_started);
         assert_eq!(app.active_coach, None);
+    }
+
+    #[test]
+    fn coach_visible_only_on_editor_screen() {
+        // T2200 pure gate: the tour describes editor panels, so it
+        // may render on the editor screen only — never on Welcome.
+        assert!(!coach_visible_on_screen(crate::welcome::AppScreen::Welcome));
+        assert!(coach_visible_on_screen(crate::welcome::AppScreen::Editor));
+    }
+
+    #[test]
+    fn coach_tour_does_not_start_on_welcome_screen() {
+        // T2200: onboarding complete but still on the Welcome
+        // screen (the `blank()` default) -> the overlay mount is a
+        // no-op: the one-shot latch is NOT consumed and no tour
+        // starts. Entering the editor screen lets the same mount
+        // start the tour.
+        let mut settings = settings::Settings::default();
+        settings.onboarding_state.skip();
+        assert!(settings.onboarding_state.is_complete());
+        let mut app = NativeEditorApp::blank(settings);
+        assert_eq!(app.screen, crate::welcome::AppScreen::Welcome);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.coach_overlay_ui(ctx),
+        );
+        assert!(!app.coach_started, "latch not consumed on Welcome");
+        assert_eq!(app.active_coach, None, "no tour on Welcome");
+        app.screen = crate::welcome::AppScreen::Editor;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.coach_overlay_ui(ctx),
+        );
+        assert!(app.coach_started, "tour starts on the editor screen");
+        assert_eq!(app.active_coach, Some(0));
     }
 }

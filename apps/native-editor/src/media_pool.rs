@@ -405,7 +405,9 @@ impl GenerationToken {
 /// producer fills it -- generation/upload is an app-shell follow-up), and
 /// the panel paints the texture when it is `Some` (T1975: fitted into the
 /// grid thumb box, or as a small 32px-wide image in list rows) and shows
-/// no thumb mark/just the empty box when it is `None`. The
+/// a fixed-size muted placeholder box when it is `None` (T2231: the
+/// slot is always allocated, so rows do not shift when a thumbnail
+/// lands). The
 /// on-disk thumbnail sidecar convention and its (playerless) generator
 /// live alongside this type; see [`thumbnail_cache_path_for_media`] --
 /// generating a sidecar does not fill this slot, which needs an
@@ -2811,6 +2813,79 @@ pub fn probe_status_label_for(pool: &MediaPool, item: &MediaItem) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Panel affordance text (pure, T2231; audit T2206 findings 1, 4, 6, 9)
+// ---------------------------------------------------------------------------
+
+/// Guidance for the empty pool (T2231, audit finding 1): names the
+/// two real import affordances -- the panel's "Import media" button
+/// and OS drag-and-drop, which the app shell handles window-wide in
+/// the editor (`app.rs` `handle_dropped_files` polling
+/// `RawInput::dropped_files` into [`MediaPool::add_dropped_files`];
+/// verified read-only for T2231, which is why this says "drop ...
+/// here" rather than naming an unimplemented panel drop target).
+/// Pure.
+fn empty_pool_guidance() -> &'static str {
+    "No media imported yet — click Import media or drag and drop files here."
+}
+
+/// Guidance for a non-empty pool whose search/bin filters hide every
+/// item (T2231, audit finding 1). The panel pairs it with a "Clear"
+/// button when the search query is non-blank (see
+/// [`MediaPool::show_panel`]). Pure.
+fn filtered_empty_guidance() -> &'static str {
+    "No media matches filter."
+}
+
+/// Hover text identifying one pooled item (T2231, audit finding 9
+/// partial): the display [`MediaItem::name`] plus the full
+/// [`MediaItem::path`] display, so same-named files from different
+/// folders are distinguishable. Used on the thumbnail slot and the
+/// name label in both list rows and grid cells. Pure.
+fn media_item_hover_text(item: &MediaItem) -> String {
+    format!("{}\n{}", item.name, item.path.display())
+}
+
+/// Hover text for an item's "Add to timeline" button (T2231, audit
+/// finding 4). The wording matches the verified app-side handler
+/// (`app.rs` `add_pool_item`, read-only for T2231): the clip is
+/// appended at the end of the timeline (not at the playhead), using
+/// the probed duration when it is finite and positive and a 5-second
+/// clip otherwise (unprobed, failed, or non-positive/non-finite
+/// duration -- the same fallback
+/// [`DEFAULT_MEDIA_CLIP_DURATION_SEC`] documents for
+/// [`media_item_to_timeline_clip`]). Pure.
+fn add_to_timeline_hover_text(item: &MediaItem) -> String {
+    match item.duration_sec.filter(|d| d.is_finite() && *d > 0.0) {
+        Some(duration) => format!(
+            "Add this file to the timeline at the end (probed duration {duration:.2}s)"
+        ),
+        None => {
+            "Add this file to the timeline at the end (duration unknown — adds a 5s clip)"
+                .to_string()
+        }
+    }
+}
+
+/// Status text for one "New bin" creation attempt (T2231, audit
+/// finding 6): `created` is whether
+/// [`MediaPool::create_bin_from_new_bin_name`] returned `Some`.
+/// Creation can only fail for a blank-after-trim name or a
+/// case-insensitive duplicate (see [`MediaPool::create_bin`]), so a
+/// non-blank rejection is reported as a duplicate. Pure; the panel
+/// stores the result in [`MediaPool::bin_status`] instead of
+/// discarding the outcome silently.
+fn new_bin_status_text(attempted_name: &str, created: bool) -> String {
+    let name = attempted_name.trim();
+    if created {
+        format!("Created bin \"{name}\"")
+    } else if name.is_empty() {
+        "Bin name required".to_string()
+    } else {
+        format!("Bin \"{name}\" already exists")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pool state + panel
 // ---------------------------------------------------------------------------
 
@@ -3075,6 +3150,18 @@ pub struct MediaPool {
     /// above (same no-literal construction argument).
     /// [`Self::clear`] leaves it untouched, like `filter_query`.
     pub new_bin_name: String,
+    /// Transient panel feedback for the last "New bin" creation
+    /// attempt (T2231): written by [`Self::show_panel`] (via
+    /// `new_bin_status_text`) when an attempt is rejected
+    /// (blank-after-trim or duplicate name) or succeeds, and shown
+    /// under the bins row while non-empty, so those outcomes are no
+    /// longer silent no-ops (the button's `Option` result used to be
+    /// discarded). Empty on a fresh pool via `Default`; pub like
+    /// `new_bin_name` above (same no-exhaustive-`MediaPool`-literal
+    /// construction argument). Editing the draft name clears it in
+    /// the panel; [`Self::clear`] resets it together with the bins
+    /// it describes.
+    pub bin_status: String,
     /// Proxy generation queue (T2193; MIGRATION 3.17.2 groundwork):
     /// pure runtime state for pending/running proxy generations (see
     /// [`ProxyQueue`]); the ffmpeg spawn and panel UI that would
@@ -3999,8 +4086,10 @@ impl MediaPool {
     /// panel state is untouched, as before, with one bin-filter
     /// exception (T1816): a `Bin(..)` [`Self::bin_filter`] resets to
     /// [`MediaPoolBinFilter::All`] because the bin it named no
-    /// longer exists (`All`/`Unassigned` and the `new_bin_name`
-    /// draft are untouched). Also advances the work
+    /// longer exists (`All`/`Unassigned`, the `new_bin_name` draft,
+    /// and the filter query are untouched; the transient
+    /// [`Self::bin_status`] feedback describing the dropped bins is
+    /// reset). Also advances the work
     /// generation ([`next_generation`], like
     /// [`Self::advance_generation`]): contents replaced after a clear
     /// -- the usual welcome/media-switch path -- must not inherit a
@@ -4013,6 +4102,7 @@ impl MediaPool {
         self.probe_done.clear();
         self.bins.clear();
         self.item_bin.clear();
+        self.bin_status.clear();
         self.proxy_queue = ProxyQueue::new();
         if matches!(self.bin_filter, MediaPoolBinFilter::Bin(_)) {
             self.bin_filter = MediaPoolBinFilter::All;
@@ -4146,27 +4236,43 @@ impl MediaPool {
 
     /// List-mode thumbnail for one item (T1975): a small 32px-wide
     /// (16:9) image painted from [`MediaItem::thumb`] when the item
-    /// carries a thumbnail texture, and nothing when it does not.
-    /// Painting mirrors the proven `painter.image(handle.id(), rect,
-    /// full-UV, WHITE)` form used for textures elsewhere in this
-    /// crate (`welcome`'s thumb slot, `preview`, `timeline` filmstrip;
-    /// there is no `egui::Image` widget usage in `src` to mirror).
+    /// carries a thumbnail texture. The 32x18 slot is now always
+    /// allocated (T2231, audit finding 5): with no texture it paints
+    /// a muted placeholder rect with a centered glyph instead of
+    /// allocating nothing, so rows do not shift by 32x18 when a
+    /// thumbnail lands. The allocated response carries the item's
+    /// name/path hover text (`media_item_hover_text`, audit finding
+    /// 9 partial). Painting mirrors the proven
+    /// `painter.image(handle.id(), rect, full-UV, WHITE)` form used
+    /// for textures elsewhere in this crate (`welcome`'s thumb slot,
+    /// `preview`, `timeline` filmstrip; there is no `egui::Image`
+    /// widget usage in `src` to mirror).
     /// Filling the slot remains the app follow-up: no producer sets
     /// `thumb` yet, so it stays `None` until the generation/upload
     /// pump lands (see [`MediaItem::thumb`]). Shared by the list row;
     /// the grid cell paints the same texture inside its
     /// [`Self::render_grid_thumb_box`].
     fn render_thumb_placeholder(ui: &mut egui::Ui, item: &MediaItem) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::hover());
+        response.on_hover_text(media_item_hover_text(item));
+        let painter = ui.painter();
         if let Some(thumb) = &item.thumb {
-            let (rect, _response) =
-                ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::hover());
-            let painter = ui.painter();
             painter.image(
                 thumb.id(),
                 rect,
                 // Full-texture UV rect (0..=1); Pos2 has no ONE const in 0.29.
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                 egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(rect, 2.0, egui::Color32::from_gray(36));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "…",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(160),
             );
         }
     }
@@ -4178,13 +4284,19 @@ impl MediaPool {
     /// whole box via the crate's proven
     /// `painter.image(handle.id(), rect, full-UV, WHITE)` form (see
     /// [`Self::render_thumb_placeholder`]); when `thumb` is `None` the
-    /// box stays empty as before. Purely presentational; filling the
-    /// slot remains the app shell's texture-upload follow-up (see the
-    /// T1741 thumbnail-cache backend above).
+    /// box paints a centered muted kind label instead of staying
+    /// blank (T2231, audit finding 5), so loading/missing thumbnails
+    /// are distinguishable from a missing cell. The allocated
+    /// response carries the item's name/path hover text
+    /// (`media_item_hover_text`, audit finding 9 partial). Purely
+    /// presentational; filling the slot remains the app shell's
+    /// texture-upload follow-up (see the T1741 thumbnail-cache
+    /// backend above).
     fn render_grid_thumb_box(ui: &mut egui::Ui, item: &MediaItem, cell: f32) {
         let size = egui::vec2(cell, cell * 9.0 / 16.0);
-        let (rect, _response) =
+        let (rect, response) =
             ui.allocate_exact_size(size, egui::Sense::hover());
+        response.on_hover_text(media_item_hover_text(item));
         let painter = ui.painter();
         painter.rect_filled(rect, 4.0, egui::Color32::from_gray(36));
         if let Some(thumb) = &item.thumb {
@@ -4195,19 +4307,34 @@ impl MediaPool {
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                item.kind.label(),
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(160),
+            );
         }
     }
 
     /// The per-item "Add to timeline" button shared by the list row
     /// and the grid cell: pushes [`MediaPoolAction::AddToTimeline`]
     /// for `item` onto `actions` when clicked (the integrator maps
-    /// it via [`add_media_to_timeline`]).
+    /// it via [`add_media_to_timeline`]). The hover text
+    /// (`add_to_timeline_hover_text`, T2231) states the verified
+    /// app-side semantics -- append at the timeline end, probed
+    /// duration or a 5-second fallback clip (see there).
     fn render_add_to_timeline_button(
         ui: &mut egui::Ui,
         item: &MediaItem,
         actions: &mut Vec<MediaPoolAction>,
     ) {
-        if ui.button("Add to timeline").clicked() {
+        if ui
+            .button("Add to timeline")
+            .on_hover_text(add_to_timeline_hover_text(item))
+            .clicked()
+        {
             actions.push(MediaPoolAction::AddToTimeline(item.id));
         }
     }
@@ -4219,7 +4346,11 @@ impl MediaPool {
     /// `sort` / `view_mode` state (T1360), a bin filter selector
     /// ("All media" / each bin / "Unassigned") and bins row (new-bin
     /// name box + "New bin", per-bin selectable name and "×" delete)
-    /// bound to `bin_filter` / `new_bin_name` (T1816; bin rename has
+    /// bound to `bin_filter` / `new_bin_name` / `bin_status` (T1816;
+    /// T2231: the name box submits on Enter as well as on the
+    /// "New bin" button, and the attempt's outcome -- created,
+    /// blank-name, or duplicate -- is shown from `bin_status`
+    /// instead of being discarded silently; bin rename has
     /// no panel UI in this minimal wiring -- [`Self::rename_bin`]
     /// remains the backend entry point), then one row (list mode) or
     /// grid cell (grid modes) per *visible* item (see
@@ -4228,13 +4359,21 @@ impl MediaPool {
     /// [`PoolSort::Name`] order at the defaults, then restricted to
     /// the active bin) -- in either layout: kind, name, "Proxy"
     /// badge when a proxy is present, duration/probing state,
-    /// thumbnail (painted from `thumb` when `Some`, T1975) -- with an
-    /// "Add to timeline" button
-    /// (the same shared button in list rows and grid cells). List
-    /// rows additionally carry a per-item bin assignment combo box
-    /// ("Unassigned" / each bin, applied via
-    /// [`Self::assign_to_bin`] after the scroll area); grid cells
-    /// deliberately skip assignment UI. Requests probes for
+    /// thumbnail (painted from `thumb` when `Some`, T1975; a
+    /// fixed-size placeholder when `None`, T2231) -- with an
+    /// "Add to timeline" button (the same shared button in list
+    /// rows and grid cells, hover text from
+    /// `add_to_timeline_hover_text`). List rows are two lines
+    /// (T2231, audit finding 2): line 1 carries thumbnail + kind +
+    /// name + proxy/status, line 2 the per-item bin assignment
+    /// combo box ("Unassigned" / each bin, applied via
+    /// [`Self::assign_to_bin`] after the scroll area) and the
+    /// add button, so the primary action no longer clips in the
+    /// 260pt panel; grid cells deliberately skip assignment UI.
+    /// Thumb/name hover shows the item's name + path (T2231). An
+    /// empty pool shows import/drop guidance instead of a bare
+    /// label, and a search-filtered-empty pool offers a "Clear"
+    /// button for `filter_query` (T2231). Requests probes for
     /// unprobed items and polls results before drawing. Returns the
     /// actions clicked this frame
     /// (usually empty or one [`MediaPoolAction::AddToTimeline`]).
@@ -4315,17 +4454,40 @@ impl MediaPool {
         });
         ui.horizontal(|ui| {
             ui.label("Bins:");
-            ui.add(
+            let name_response = ui.add(
                 egui::TextEdit::singleline(&mut self.new_bin_name)
                     .hint_text("New bin name")
                     .desired_width(140.0),
             );
-            if ui.button("New bin").clicked() {
+            if name_response.changed() {
+                // The previous attempt's feedback no longer
+                // describes the draft being edited (T2231).
+                self.bin_status.clear();
+            }
+            // Enter in the name field submits, mirroring the
+            // `lost_focus` + Enter pattern used by the crate's
+            // other single-line submit fields (`ai_chat` prompt,
+            // `export_dialog` output path).
+            let enter_pressed = name_response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let new_bin_clicked = ui
+                .button("New bin")
+                .on_hover_text("Create a bin from the name typed above")
+                .clicked();
+            if enter_pressed || new_bin_clicked {
                 // Clears `new_bin_name` only on success (see
-                // [`Self::create_bin_from_new_bin_name`]).
-                self.create_bin_from_new_bin_name();
+                // [`Self::create_bin_from_new_bin_name`]); the
+                // outcome is no longer discarded -- surface it in
+                // `bin_status` (T2231: blank/duplicate names used
+                // to be silent no-ops).
+                let attempted_name = self.new_bin_name.clone();
+                let created = self.create_bin_from_new_bin_name().is_some();
+                self.bin_status = new_bin_status_text(&attempted_name, created);
             }
         });
+        if !self.bin_status.is_empty() {
+            ui.label(&self.bin_status);
+        }
         for (bin_id, bin_name) in &header_bins {
             ui.horizontal(|ui| {
                 let is_active_filter = self.bin_filter.bin_id() == Some(bin_id.as_str());
@@ -4345,7 +4507,11 @@ impl MediaPool {
         }
         ui.separator();
         if self.items.is_empty() {
-            ui.label("No media imported yet.");
+            // T2231 (audit finding 1): name the real import
+            // affordances (button above + app-side drag-and-drop)
+            // instead of a bare dead-end label; wrapped so the
+            // guidance fits the narrow panel.
+            ui.add(egui::Label::new(empty_pool_guidance()).wrap());
             return actions;
         }
 
@@ -4358,7 +4524,15 @@ impl MediaPool {
         if visible.is_empty() {
             // The pool is non-empty (checked above), so the query
             // and/or the bin filter filtered everything out.
-            ui.label("No media matches the filter.");
+            ui.add(egui::Label::new(filtered_empty_guidance()).wrap());
+            if !self.filter_query.trim().is_empty() {
+                // T2231: a non-blank search query gets a way out --
+                // "Clear" resets the panel's `filter_query` field
+                // (the search box above is bound to it).
+                if ui.button("Clear").clicked() {
+                    self.filter_query.clear();
+                }
+            }
             return actions;
         }
 
@@ -4391,11 +4565,13 @@ impl MediaPool {
             .collect();
         // T1768: lay the same visible items out as list rows or as
         // grid cells per `view_mode`. Both layouts show the same
-        // per-item information and use the shared
-        // [`Self::render_add_to_timeline_button`] (and the thumbnail
-        // pattern, T1975: a small painted image in list rows and the
-        // texture painted into the thumb box in grid cells, both only
-        // when `thumb` is `Some`; the
+        // per-item information and the same "Add to timeline"
+        // button + hover text (grid cells via the shared
+        // [`Self::render_add_to_timeline_button`], list rows inline
+        // with `add_to_timeline_hover_text`; T2231) (and the thumbnail
+        // pattern, T1975/T2231: a small painted image or fixed-size
+        // placeholder in list rows and the texture or centered kind
+        // label painted into the thumb box in grid cells; the
         // `visible_items_for_filter` ordering/filtering is
         // identical either way.
         let mode = self.view_mode;
@@ -4438,53 +4614,73 @@ impl MediaPool {
                                         .unwrap_or_else(|| bin_id.clone()),
                                 };
                                 let mut add_clicked = false;
-                                ui.horizontal(|ui| {
-                                    Self::render_thumb_placeholder(ui, *item);
-                                    ui.label(format!("[{}]", item.kind.label()));
-                                    ui.label(&item.name);
-                                    if item.proxy_path.is_some() {
-                                        ui.label("Proxy");
-                                    }
-                                    ui.label(status_label.as_str());
-                                    // T1816 per-item bin assignment
-                                    // (list rows only): "Unassigned"
-                                    // plus every bin, preselected to
-                                    // the item's current bin. The
-                                    // salt is the item id, stable per
-                                    // item across frames/reordering.
-                                    egui::ComboBox::from_id_salt(item_id)
-                                        .selected_text(selected_text)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut selected_bin,
-                                                    None,
-                                                    "Unassigned",
-                                                )
-                                                .clicked()
-                                            {
-                                                pending_bin_assignments
-                                                    .push((item_id, None));
-                                            }
-                                            for (bin_id, bin_name) in
-                                                &bin_options
-                                            {
+                                // T2231 (audit finding 2): two lines
+                                // per row instead of one non-wrapping
+                                // horizontal packing every widget --
+                                // line 1 thumb + kind + name + proxy/
+                                // status, line 2 bin combo + the
+                                // primary Add button, so neither
+                                // clips at the 260pt panel width.
+                                // Handlers are unchanged (same combo
+                                // assignments, same Add action below);
+                                // only the layout grouping moved.
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        Self::render_thumb_placeholder(ui, *item);
+                                        ui.label(format!("[{}]", item.kind.label()));
+                                        ui.label(&item.name)
+                                            .on_hover_text(media_item_hover_text(item));
+                                        if item.proxy_path.is_some() {
+                                            ui.label("Proxy");
+                                        }
+                                        ui.label(status_label.as_str());
+                                    });
+                                    ui.horizontal(|ui| {
+                                        // T1816 per-item bin assignment
+                                        // (list rows only): "Unassigned"
+                                        // plus every bin, preselected to
+                                        // the item's current bin. The
+                                        // salt is the item id, stable per
+                                        // item across frames/reordering.
+                                        egui::ComboBox::from_id_salt(item_id)
+                                            .selected_text(selected_text)
+                                            .show_ui(ui, |ui| {
                                                 if ui
                                                     .selectable_value(
                                                         &mut selected_bin,
-                                                        Some(bin_id.clone()),
-                                                        bin_name.as_str(),
+                                                        None,
+                                                        "Unassigned",
                                                     )
                                                     .clicked()
                                                 {
-                                                    pending_bin_assignments.push((
-                                                        item_id,
-                                                        Some(bin_id.clone()),
-                                                    ));
+                                                    pending_bin_assignments
+                                                        .push((item_id, None));
                                                 }
-                                            }
-                                        });
-                                    add_clicked = ui.button("Add to timeline").clicked();
+                                                for (bin_id, bin_name) in
+                                                    &bin_options
+                                                {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut selected_bin,
+                                                            Some(bin_id.clone()),
+                                                            bin_name.as_str(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pending_bin_assignments.push((
+                                                            item_id,
+                                                            Some(bin_id.clone()),
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        add_clicked = ui
+                                            .button("Add to timeline")
+                                            .on_hover_text(
+                                                add_to_timeline_hover_text(item),
+                                            )
+                                            .clicked();
+                                    });
                                 });
                                 if add_clicked { actions.push(MediaPoolAction::AddToTimeline(item_id)); }
                             }
@@ -4516,7 +4712,8 @@ impl MediaPool {
                                                 "[{}]",
                                                 item.kind.label()
                                             ));
-                                            ui.label(&item.name);
+                                            ui.label(&item.name)
+                                                .on_hover_text(media_item_hover_text(item));
                                             if item.proxy_path.is_some() {
                                                 ui.label("Proxy");
                                             }
@@ -9368,6 +9565,89 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(empty.bins().len(), 1);
         assert_eq!(empty.bin_filter, MediaPoolBinFilter::Bin("bin-1".to_string()));
+    }
+
+    // -- panel affordance text (T2231) ---------------------------------
+
+    #[test]
+    fn t2231_empty_state_guidance_names_import_and_drop_affordances() {
+        let guidance = empty_pool_guidance();
+        assert!(
+            guidance.contains("No media imported yet"),
+            "names the empty pool: {guidance}"
+        );
+        assert!(
+            guidance.contains("Import media"),
+            "names the Import media button: {guidance}"
+        );
+        assert!(
+            guidance.contains("drop files here"),
+            "names drag-and-drop import: {guidance}"
+        );
+        assert_eq!(filtered_empty_guidance(), "No media matches filter.");
+    }
+
+    #[test]
+    fn t2231_add_to_timeline_hover_text_notes_probed_duration_or_5s_fallback() {
+        // Unprobed: the app-side `add_pool_item` fallback (5s clip).
+        let mut item = MediaItem::new("/media/clip.mp4");
+        assert_eq!(
+            add_to_timeline_hover_text(&item),
+            "Add this file to the timeline at the end \
+             (duration unknown — adds a 5s clip)"
+        );
+        // Probed: the probed duration is what gets appended, at the end.
+        item.duration_sec = Some(12.5);
+        assert_eq!(
+            add_to_timeline_hover_text(&item),
+            "Add this file to the timeline at the end (probed duration 12.50s)"
+        );
+        // Non-finite / non-positive durations take the same 5s
+        // fallback in `add_pool_item` (`filter(|d| finite && > 0)`).
+        for duration in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            item.duration_sec = Some(duration);
+            assert!(
+                add_to_timeline_hover_text(&item).contains("adds a 5s clip"),
+                "duration {duration} must fall back to a 5s clip"
+            );
+        }
+    }
+
+    #[test]
+    fn t2231_media_item_hover_text_is_name_then_full_path() {
+        let item = MediaItem::new("/media/beach.png");
+        assert_eq!(
+            media_item_hover_text(&item),
+            format!("{}\n{}", item.name, item.path.display())
+        );
+        assert!(media_item_hover_text(&item).contains("beach.png"));
+    }
+
+    #[test]
+    fn t2231_new_bin_status_text_distinguishes_blank_duplicate_and_created() {
+        assert_eq!(new_bin_status_text("   ", false), "Bin name required");
+        assert_eq!(new_bin_status_text("", false), "Bin name required");
+        assert_eq!(
+            new_bin_status_text("Selects", false),
+            "Bin \"Selects\" already exists"
+        );
+        assert_eq!(
+            new_bin_status_text("  Selects  ", true),
+            "Created bin \"Selects\""
+        );
+    }
+
+    #[test]
+    fn t2231_bin_status_defaults_empty_and_clear_resets_it() {
+        let mut pool = MediaPool::new();
+        assert_eq!(MediaPool::default().bin_status, "");
+        assert_eq!(pool.bin_status, "");
+        pool.bin_status = "Bin \"Selects\" already exists".to_string();
+        pool.clear();
+        assert_eq!(
+            pool.bin_status, "",
+            "clear drops the bins the status described"
+        );
     }
 
     // -- reveal a media file in the OS file explorer (T2017) -----------

@@ -1851,15 +1851,83 @@ pub fn effective_dark(settings: &Settings, system_dark: bool) -> bool {
     }
 }
 
+/// Opacity of a floating scroll-bar handle at rest — neither
+/// hovering the scroll area nor the bar (egui 0.29.1
+/// `ScrollStyle::dormant_handle_opacity`, vendored
+/// `egui-0.29.1/src/style.rs:508`). The egui floating default is
+/// `0.0` (`style.rs:587`), so handles are invisible until hovered
+/// (audit finding 7). `0.6` keeps a faint handle discoverable at
+/// rest on both themes.
+pub const SCROLLBAR_DORMANT_HANDLE_OPACITY: f32 = 0.6;
+
+/// Opacity of a floating scroll-bar handle while the bar itself is
+/// hovered/dragged (egui 0.29.1 `interact_handle_opacity` —
+/// `style.rs:522`; there is no `hovered_handle_opacity` field in
+/// 0.29.1. `containers/scroll_area.rs:1174-1175` selects it on
+/// `response.hovered() || response.dragged()`). `1.0` is the
+/// floating preset's inherited `solid()` value (`style.rs:551`),
+/// pinned explicitly (the `thin()` preset would lower it to `0.6`
+/// at `style.rs:571`).
+pub const SCROLLBAR_INTERACT_HANDLE_OPACITY: f32 = 1.0;
+
+/// Scroll-bar width at its widest — the expanded-on-hover width for
+/// floating bars (egui 0.29.1 `ScrollStyle::bar_width`,
+/// `style.rs:454`). `10.0` matches both the `floating()`
+/// (`style.rs:583`) and `thin()` (`style.rs:559`) presets, so
+/// pinning it changes no layout while making the 8–10 range
+/// explicit instead of inherited.
+pub const SCROLLBAR_BAR_WIDTH: f32 = 10.0;
+
+/// Minimum scroll-handle length (egui 0.29.1
+/// `ScrollStyle::handle_min_length`, `style.rs:457`; enforced at
+/// `containers/scroll_area.rs:1140-1150`). `12.0` is egui's own
+/// `solid()` default (`style.rs:537`), pinned explicitly.
+pub const SCROLLBAR_HANDLE_MIN_LENGTH: f32 = 12.0;
+
 /// Apply the persisted theme to an egui context. Call once at startup
 /// (with the loaded [`Settings::theme_dark`]) and whenever the theme
 /// toggle changes; [`render_settings_window`] also applies it every
 /// frame it is shown (manual theme only — see `effective_dark`).
+///
+/// Scroll bars (audit finding 7, T2236): after swapping visuals,
+/// the same scroll style is pinned on BOTH the dark and light
+/// styles, so a later theme/OS switch cannot resurrect the
+/// invisible-at-rest floating default in either mode. In egui
+/// 0.29.1 the scroll style lives at `Style.spacing.scroll`
+/// (`Spacing::scroll`, vendored `style.rs:413`; `ScrollStyle`
+/// fields at `style.rs:443-523`) — there is no `visuals.scroll_bar`.
+/// `Context::all_styles_mut` (`context.rs:1814-1819`) is used
+/// rather than `style_mut` (`context.rs:1790-1792`), which would
+/// mutate only the currently active theme's style
+/// (`memory/mod.rs:353-358`); `all_styles_mut` covers both. This
+/// survives theme toggles because `set_visuals` replaces only
+/// `style.visuals` (`context.rs:1881-1883`), never the spacing.
+///
+/// Deliberately untouched (audit finding 8, conservative scope):
+/// `spacing.item_spacing` / `button_padding` / `interact_size`
+/// stay at the egui defaults `(8, 3)` / `(4, 1)` / `(40, 18)`
+/// (`style.rs:1241-1246`) — changing them globally would
+/// re-layout every panel and test, so no spacing redesign is made
+/// here — and the floating-bar geometry (`floating`,
+/// `floating_width`, `floating_allocated_width`,
+/// `dormant_background_opacity`) keeps its egui floating defaults,
+/// so no allocated gutter is added and no `ScrollArea` content
+/// shrinks; only the four pinned opacity/width fields above
+/// change. Status text colours (audit finding 4, settings-owned
+/// part) are call-site literals in the render modules, not owned
+/// by `apply_theme`, so they are not addressed here.
 pub fn apply_theme(ctx: &egui::Context, theme_dark: bool) {
     ctx.set_visuals(if theme_dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
+    });
+    ctx.all_styles_mut(|style| {
+        let scroll = &mut style.spacing.scroll;
+        scroll.dormant_handle_opacity = SCROLLBAR_DORMANT_HANDLE_OPACITY;
+        scroll.interact_handle_opacity = SCROLLBAR_INTERACT_HANDLE_OPACITY;
+        scroll.bar_width = SCROLLBAR_BAR_WIDTH;
+        scroll.handle_min_length = SCROLLBAR_HANDLE_MIN_LENGTH;
     });
 }
 
@@ -4685,6 +4753,78 @@ mod tests {
         settings.set_theme_auto(false);
         assert!(!settings.theme_auto);
         assert!(settings.theme_dark);
+    }
+
+    #[test]
+    fn apply_theme_pins_visible_scroll_bar_style_on_both_themes() {
+        // T2236 (audit findings 7+8): `apply_theme` must leave a
+        // faintly visible scroll handle at rest (egui 0.29.1's
+        // floating default `dormant_handle_opacity = 0.0` made all
+        // 25 `ScrollArea` bars invisible until hovered), with the
+        // same style on both the dark and light styles and the
+        // visuals swap preserved. Headless pattern mirrors the
+        // `egui::Context::default()` tab tests above (helpers are
+        // callable outside `ctx.run`; cf. the `style_mut` doc
+        // example in egui's `context.rs`).
+        for theme_dark in [true, false] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme_dark);
+            // The visuals swap itself is unchanged (a fresh
+            // headless context's active style is the dark fallback
+            // style, `ThemePreference::System` with no system
+            // theme — `set_visuals` writes into the active style).
+            assert_eq!(
+                ctx.style().visuals.dark_mode, theme_dark,
+                "theme_dark={theme_dark}"
+            );
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                let style = ctx.style_of(theme);
+                let scroll = &style.spacing.scroll;
+                assert_eq!(
+                    scroll.dormant_handle_opacity, SCROLLBAR_DORMANT_HANDLE_OPACITY,
+                    "theme_dark={theme_dark} theme={theme:?}"
+                );
+                assert_eq!(
+                    scroll.dormant_handle_opacity, 0.6,
+                    "theme_dark={theme_dark} theme={theme:?}"
+                );
+                assert_eq!(
+                    scroll.interact_handle_opacity, SCROLLBAR_INTERACT_HANDLE_OPACITY,
+                    "theme_dark={theme_dark} theme={theme:?}"
+                );
+                assert_eq!(
+                    scroll.bar_width, SCROLLBAR_BAR_WIDTH,
+                    "theme_dark={theme_dark} theme={theme:?}"
+                );
+                assert_eq!(
+                    scroll.handle_min_length, SCROLLBAR_HANDLE_MIN_LENGTH,
+                    "theme_dark={theme_dark} theme={theme:?}"
+                );
+                // Finding 8 (report-only/conservative): global
+                // spacing stays at the egui defaults — pinning
+                // them here proves `apply_theme` does not redesign
+                // spacing, and the floating geometry is untouched
+                // (no allocated gutter shrinks any `ScrollArea`).
+                assert_eq!(style.spacing.button_padding, egui::vec2(4.0, 1.0));
+                assert_eq!(style.spacing.interact_size, egui::vec2(40.0, 18.0));
+                assert_eq!(style.spacing.item_spacing, egui::vec2(8.0, 3.0));
+                assert!(scroll.floating, "theme={theme:?}");
+                assert_eq!(scroll.floating_allocated_width, 0.0, "theme={theme:?}");
+            }
+        }
+
+        // Toggling on one context keeps the scroll style in both
+        // styles (`set_visuals` replaces only `visuals`).
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, true);
+        apply_theme(&ctx, false);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            assert_eq!(
+                ctx.style_of(theme).spacing.scroll.dormant_handle_opacity,
+                SCROLLBAR_DORMANT_HANDLE_OPACITY,
+                "theme={theme:?}"
+            );
+        }
     }
 
     #[test]

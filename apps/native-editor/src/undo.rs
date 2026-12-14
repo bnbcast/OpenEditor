@@ -19,7 +19,8 @@
 //!   thread (egui); consequently `CommandStack` is `!Send`, like other
 //!   UI-owned state in this crate.
 //! - How to mutate a `C` is supplied as a plain function pointer,
-//!   [`ApplyMoveFn<C>`] = `fn(&mut Vec<C>, &str, f64)`, stored by value.
+//!   [`ApplyMoveFn<C>`] = `fn(&mut Vec<C>, &str, f64, usize)`
+//!   `(clips, clip_id, start_sec, track)`, stored by value.
 //!   No boxed closures capturing state, so commands stay `'static` and
 //!   object-safe. [`MoveClipCommand`] is generic over the clip type `C`:
 //!   `with_apply` takes any `C` plus its apply fn, and the specialized
@@ -38,7 +39,7 @@
 //!   ```text
 //!   let clips = SharedClips::from(vec![Clip::new("c1", 0.0)]);
 //!   let mut stack = CommandStack::new();
-//!   stack.execute(Box::new(MoveClipCommand::new(clips, "c1", 0.0, 10.0)));
+//!   stack.execute(Box::new(MoveClipCommand::new(clips, "c1", 0.0, 10.0, 0, 0)));
 //!   // clip "c1" now starts at 10.0; stack.undo() restores 0.0.
 //!   ```
 //! - Grouping: [`CompoundCommand`] (built directly, via [`compound`], or
@@ -147,9 +148,13 @@ pub const DEFAULT_CAPACITY: usize = DEFAULT_MAX_HISTORY;
 /// renders/edits the timeline) and any [`MoveClipCommand`] targeting it.
 pub type SharedClips<C> = Rc<RefCell<Vec<C>>>;
 
-/// Applies `start` (seconds) to the clip with `clip_id` in `clips`.
+/// Applies `start_sec` (seconds) and `track` to the clip with
+/// `clip_id` in `clips`. Argument order is
+/// `(clips, clip_id, start_sec, track)`; both values are absolute
+/// assignments (the apply fn sets the clip's start to `start_sec`
+/// and its track to `track`), mirroring `undo`/`redo` semantics.
 /// A plain `fn` pointer (not a closure) so commands stay closure-free.
-pub type ApplyMoveFn<C> = fn(&mut Vec<C>, &str, f64);
+pub type ApplyMoveFn<C> = fn(&mut Vec<C>, &str, f64, usize);
 
 /// Applies a whole-vector snapshot to a live vector: makes `target`
 /// reflect `snapshot` (the default does this by wholesale
@@ -1131,21 +1136,28 @@ impl Clip {
 
 /// [`ApplyMoveFn`] for [`Clip`]: set `start` on the clip with `clip_id`.
 /// A missing id is a no-op (e.g. the clip was deleted after the move).
-pub fn apply_clip_move(clips: &mut Vec<Clip>, clip_id: &str, start: f64) {
+///
+/// The `track` argument is deliberately ignored (`_track`): the demo
+/// [`Clip`] type has no track field, so this stand-in apply fn cannot
+/// record it (smaller diff than adding a field to `Clip` and updating
+/// every literal). Real apply fns (e.g. `apply_timeline_move` in
+/// `app.rs`) assign `track` to the clip's track absolutely.
+pub fn apply_clip_move(clips: &mut Vec<Clip>, clip_id: &str, start: f64, _track: usize) {
     if let Some(clip) = clips.iter_mut().find(|clip| clip.id == clip_id) {
         clip.start = start;
     }
 }
 
-/// Moves one clip from `from_start_sec` to `to_start` (seconds) in a
+/// Moves one clip from `(from_start_sec, from_track)` to
+/// `(to_start, to_track)` (start in seconds, track a track index) in a
 /// shared clip vector. Owns before/after values plus a clone of the
 /// shared handle and an apply fn pointer — no borrowed state, no
 /// closures.
 ///
-/// `undo` sets the clip back to `from_start_sec`; `redo` sets it to
-/// `to_start`. Because both are absolute assignments (and a missing clip
-/// is a no-op), undo/redo stay safe if the clip was edited or deleted
-/// in between.
+/// `undo` sets the clip back to `(from_start_sec, from_track)`; `redo`
+/// sets it to `(to_start, to_track)`. Because both are absolute
+/// assignments (and a missing clip is a no-op), undo/redo stay safe if
+/// the clip was edited or deleted in between.
 ///
 /// `from_start_sec` is the seconds-suffixed name matching
 /// `TimelineClip::start_sec` (T1251); `from_start` is retained as its
@@ -1165,6 +1177,10 @@ pub struct MoveClipCommand<C> {
     /// canonical field `undo` reads (see the type docs on the
     /// `from_start` alias).
     pub from_start_sec: f64,
+    /// Track index before the move; applied by `undo`.
+    pub from_track: usize,
+    /// Track index after the move; applied by `redo`.
+    pub to_track: usize,
     clips: SharedClips<C>,
     apply: ApplyMoveFn<C>,
     label: String,
@@ -1174,7 +1190,8 @@ impl<C> MoveClipCommand<C> {
     /// Command over `clips` using a custom `apply` fn for clip type `C`
     /// (for any future real timeline clip type, or other clip-like items).
     ///
-    /// The apply fn receives the locked vector; it must not access the
+    /// The apply fn receives the locked vector plus
+    /// `(clip_id, start_sec, track)`; it must not access the
     /// same [`SharedClips`] handle re-entrantly (that would panic on the
     /// `RefCell` borrow).
     pub fn with_apply(
@@ -1182,6 +1199,8 @@ impl<C> MoveClipCommand<C> {
         clip_id: impl Into<String>,
         from_start: f64,
         to_start: f64,
+        from_track: usize,
+        to_track: usize,
         apply: ApplyMoveFn<C>,
     ) -> Self {
         let clip_id = clip_id.into();
@@ -1191,6 +1210,8 @@ impl<C> MoveClipCommand<C> {
             from_start,
             to_start,
             from_start_sec: from_start,
+            from_track,
+            to_track,
             clips,
             apply,
             label,
@@ -1203,17 +1224,28 @@ impl<C> MoveClipCommand<C> {
     /// the timeline app records it (`apply_timeline_move` in `app.rs`
     /// parses it back), so [`moved_clip_index`](Self::moved_clip_index)
     /// recovers it without any extra stored field. Argument order is
-    /// `(clips, from_start_sec, to_start, clip_index, apply)` (T1251's
+    /// `(clips, from_start_sec, to_start, from_track, to_track,
+    /// clip_index, apply)` (T1251's
     /// `new_with_from(old_start, new_start, index)` sketch, with the
     /// shared handle first to match `with_apply`).
     pub fn new_with_from(
         clips: SharedClips<C>,
         from_start_sec: f64,
         to_start: f64,
+        from_track: usize,
+        to_track: usize,
         clip_index: usize,
         apply: ApplyMoveFn<C>,
     ) -> Self {
-        Self::with_apply(clips, clip_index.to_string(), from_start_sec, to_start, apply)
+        Self::with_apply(
+            clips,
+            clip_index.to_string(),
+            from_start_sec,
+            to_start,
+            from_track,
+            to_track,
+            apply,
+        )
     }
 
     /// Set the pre-move start (seconds), updating both
@@ -1249,18 +1281,18 @@ impl<C> MoveClipCommand<C> {
         &self.clips
     }
 
-    fn set_start(&self, start: f64) {
-        (self.apply)(&mut self.clips.borrow_mut(), &self.clip_id, start);
+    fn set_start_and_track(&self, start: f64, track: usize) {
+        (self.apply)(&mut self.clips.borrow_mut(), &self.clip_id, start, track);
     }
 }
 
 impl<C> Undoable for MoveClipCommand<C> {
     fn undo(&mut self) {
-        self.set_start(self.from_start_sec);
+        self.set_start_and_track(self.from_start_sec, self.from_track);
     }
 
     fn redo(&mut self) {
-        self.set_start(self.to_start);
+        self.set_start_and_track(self.to_start, self.to_track);
     }
 
     fn moved_clip_index(&self) -> Option<usize> {
@@ -1273,17 +1305,29 @@ impl<C> Undoable for MoveClipCommand<C> {
 }
 
 impl MoveClipCommand<Clip> {
-    /// Move clip `clip_id` in `clips` from `from_start` to `to_start`,
-    /// using [`apply_clip_move`]. Signature unchanged by T1251:
-    /// `from_start` is recorded into both `from_start` and
-    /// `from_start_sec` (see the type docs).
+    /// Move clip `clip_id` in `clips` from `(from_start, from_track)` to
+    /// `(to_start, to_track)`, using [`apply_clip_move`]. `from_start`
+    /// is recorded into both `from_start` and `from_start_sec` (see the
+    /// type docs); `from_track`/`to_track` are recorded and applied by
+    /// `undo`/`redo`, though the demo apply fn ignores the track (see
+    /// [`apply_clip_move`]).
     pub fn new(
         clips: SharedClips<Clip>,
         clip_id: impl Into<String>,
         from_start: f64,
         to_start: f64,
+        from_track: usize,
+        to_track: usize,
     ) -> Self {
-        Self::with_apply(clips, clip_id, from_start, to_start, apply_clip_move)
+        Self::with_apply(
+            clips,
+            clip_id,
+            from_start,
+            to_start,
+            from_track,
+            to_track,
+            apply_clip_move,
+        )
     }
 
     // NOTE: no `Clip`-specialized `new_with_from` — it would duplicate
@@ -1813,7 +1857,7 @@ mod tests {
     }
 
     fn move_c1(clips: &SharedClips<Clip>, from: f64, to: f64) -> Box<dyn Undoable> {
-        Box::new(MoveClipCommand::new(clips.clone(), "c1", from, to))
+        Box::new(MoveClipCommand::new(clips.clone(), "c1", from, to, 0, 0))
     }
 
     #[test]
@@ -2228,7 +2272,7 @@ mod tests {
     #[test]
     fn move_command_direct_undo_redo_and_missing_clip() {
         let clips = demo_clips();
-        let mut cmd = MoveClipCommand::new(clips.clone(), "c1", 0.0, 7.5);
+        let mut cmd = MoveClipCommand::new(clips.clone(), "c1", 0.0, 7.5, 0, 0);
         assert_eq!(cmd.label(), "Move clip c1");
         cmd.redo();
         assert_eq!(start_of(&clips, "c1"), 7.5);
@@ -2236,7 +2280,7 @@ mod tests {
         assert_eq!(start_of(&clips, "c1"), 0.0);
 
         // A command for a clip that does not exist is a harmless no-op.
-        let mut ghost = MoveClipCommand::new(clips.clone(), "ghost", 0.0, 9.0);
+        let mut ghost = MoveClipCommand::new(clips.clone(), "ghost", 0.0, 9.0, 0, 0);
         ghost.redo();
         ghost.undo();
         assert_eq!(start_of(&clips, "c1"), 0.0);
@@ -2252,17 +2296,22 @@ mod tests {
             Clip::new("1", 100.0),
         ]));
 
-        // Generic `new_with_from(clips, from, to, index, apply)`:
-        // records `from` into both fields and the index into `clip_id`.
+        // Generic `new_with_from(clips, from, to, from_track, to_track,
+        // index, apply)`: records `from` into both fields, the tracks
+        // into `from_track`/`to_track`, and the index into `clip_id`.
         let cmd = MoveClipCommand::<Clip>::new_with_from(
             clips.clone(),
             1.0,
             5.0,
+            2,
+            7,
             0,
             apply_clip_move,
         );
         assert_eq!(cmd.from_start_sec, 1.0);
         assert_eq!(cmd.from_start, 1.0, "alias kept equal at construction");
+        assert_eq!(cmd.from_track, 2);
+        assert_eq!(cmd.to_track, 7);
         assert_eq!(cmd.moved_clip_index(), Some(0));
 
         let mut stack = CommandStack::new();
@@ -2283,22 +2332,28 @@ mod tests {
             clips.clone(),
             5.0,
             9.0,
+            7,
+            3,
             0,
             apply_clip_move,
         )
         .with_from_start_sec(2.5);
         assert_eq!(cmd.from_start_sec, 2.5);
         assert_eq!(cmd.from_start, 2.5, "builder updates the alias too");
+        assert_eq!(cmd.from_track, 7);
+        assert_eq!(cmd.to_track, 3);
         cmd.redo();
         assert_eq!(start_of(&clips, "0"), 9.0);
         cmd.undo();
         assert_eq!(start_of(&clips, "0"), 2.5, "undo applies the built `from`");
 
         // Plain `new()` also populates `from_start_sec` from its
-        // `from_start` argument (signature unchanged).
-        let cmd = MoveClipCommand::new(clips.clone(), "1", 100.0, 42.0);
+        // `from_start` argument and stores the track arguments.
+        let cmd = MoveClipCommand::new(clips.clone(), "1", 100.0, 42.0, 3, 5);
         assert_eq!(cmd.from_start_sec, 100.0);
         assert_eq!(cmd.from_start, 100.0);
+        assert_eq!(cmd.from_track, 3);
+        assert_eq!(cmd.to_track, 5);
     }
 
     #[test]
@@ -2308,16 +2363,16 @@ mod tests {
         // Inherent parse: decimal index ids parse, everything the
         // timeline apply fn would reject does not.
         assert_eq!(
-            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0).moved_clip_index(),
+            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0, 0, 0).moved_clip_index(),
             Some(2)
         );
         assert_eq!(
-            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0).clip_index(),
+            MoveClipCommand::new(clips.clone(), "2", 0.0, 1.0, 0, 0).clip_index(),
             Some(2)
         );
         for bad in ["c1", "nope", "-1", "", " 1", "99999999999999999999999"] {
             assert_eq!(
-                MoveClipCommand::new(clips.clone(), bad, 0.0, 1.0).moved_clip_index(),
+                MoveClipCommand::new(clips.clone(), bad, 0.0, 1.0, 0, 0).moved_clip_index(),
                 None,
                 "clip_id {bad:?} must not parse as an index"
             );
@@ -2338,6 +2393,8 @@ mod tests {
             "1",
             10.0,
             20.0,
+            0,
+            0,
         )));
         assert_eq!(stack.peek_undo_moved_clip_index(), Some(1));
         assert_eq!(stack.peek_redo_moved_clip_index(), None);
@@ -2422,20 +2479,26 @@ mod tests {
     fn generic_with_apply_supports_custom_clip_type() {
         // A different clip-like item proves the fn-pointer decoupling:
         // only the data + apply fn differ, the command/stack are reused.
+        // The apply fn records the `(start, track)` pair into the marker
+        // itself, so execute/undo/redo show exactly which pair each
+        // direction applied (track restores alongside start).
         #[derive(Debug)]
         struct Marker {
             name: String,
             pos: f64,
+            track: usize,
         }
-        fn apply_marker(markers: &mut Vec<Marker>, name: &str, start: f64) {
+        fn apply_marker(markers: &mut Vec<Marker>, name: &str, start: f64, track: usize) {
             if let Some(marker) = markers.iter_mut().find(|m| m.name == name) {
                 marker.pos = start;
+                marker.track = track;
             }
         }
 
         let markers: SharedClips<Marker> = Rc::new(RefCell::new(vec![Marker {
             name: "m1".to_string(),
             pos: 3.0,
+            track: 1,
         }]));
         let mut stack = CommandStack::new();
         stack.execute(Box::new(MoveClipCommand::with_apply(
@@ -2443,13 +2506,21 @@ mod tests {
             "m1",
             3.0,
             42.0,
+            1,
+            4,
             apply_marker,
         )));
         assert_eq!(markers.borrow()[0].pos, 42.0);
+        assert_eq!(markers.borrow()[0].track, 4, "execute applies `to_track`");
         assert!(stack.undo());
         assert_eq!(markers.borrow()[0].pos, 3.0);
+        assert_eq!(
+            markers.borrow()[0].track, 1,
+            "undo restores `from_track`"
+        );
         assert!(stack.redo());
         assert_eq!(markers.borrow()[0].pos, 42.0);
+        assert_eq!(markers.borrow()[0].track, 4, "redo re-applies `to_track`");
     }
 
     // --- SnapshotCommand tests --------------------------------------------
