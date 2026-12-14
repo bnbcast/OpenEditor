@@ -3011,6 +3011,37 @@ pub fn format_duration(duration_sec: f64) -> String {
     }
 }
 
+/// Compact `m:ss.t` duration chip for one pooled item (T2298,
+/// parity item 7): minutes unpadded, seconds zero-padded to two
+/// digits, one decimal place. Returns `None` for `None`,
+/// non-finite, or `<= 0.0` input -- an unknown duration renders
+/// nothing, never a faked `0:00.0` placeholder. Pure; distinct
+/// from [`format_duration`] (`MM:SS.cc` / `H:MM:SS.cc`, `--:--`
+/// for invalid input), which the probe-status label still uses.
+///
+/// Rounding is pinned: the duration is first rounded to the
+/// nearest tenth of a second (half away from zero, via
+/// `f64::round`) and only then decomposed into minutes/seconds
+/// and rendered with `format!("{}:{:04.1}", mins, secs)`, so a
+/// rounding carry propagates instead of producing `0:60.0`:
+/// `59.95 -> "1:00.0"` and `9.96 -> "0:10.0"`. A positive
+/// duration below half a tenth (`0.04`) therefore formats as
+/// `Some("0:00.0")`. Hours are deliberately not special-cased:
+/// `3600.0 -> "60:00.0"` (minutes keep counting past 59). A
+/// finite duration so large that its tenth-count overflows
+/// `u64` also yields `None` rather than a saturating cast.
+pub fn format_media_duration(duration_sec: Option<f64>) -> Option<String> {
+    let duration_sec = duration_sec.filter(|d| d.is_finite() && *d > 0.0)?;
+    let total_tenths = (duration_sec * 10.0).round();
+    if !total_tenths.is_finite() || total_tenths > u64::MAX as f64 {
+        return None;
+    }
+    let total_tenths = total_tenths as u64;
+    let mins = total_tenths / 600;
+    let secs = (total_tenths % 600) as f64 / 10.0;
+    Some(format!("{mins}:{secs:04.1}"))
+}
+
 /// Short probe-status label for one pooled item, for the panel row.
 /// Pure. A known duration wins and is shown in the existing
 /// [`format_duration`] style (the style the panel already used, so
@@ -4802,15 +4833,18 @@ impl MediaPool {
     /// [`Self::visible_items_for_filter`]: [`Self::visible_items`]
     /// filtered by the query, ordered by the sort, legacy
     /// [`PoolSort::Name`] order at the defaults, then restricted to
-    /// the active bin) -- in either layout: kind, name, "Proxy"
-    /// badge when a proxy is present, duration/probing state,
+    /// the active bin) -- in either layout: kind, name, a compact
+    /// weak duration chip when a finite positive duration is known
+    /// ([`format_media_duration`], T2298), "Proxy" badge only when
+    /// `proxy_path` is present, duration/probing state,
     /// thumbnail (painted from `thumb` when `Some`, T1975; a
     /// fixed-size placeholder when `None`, T2231) -- with an
     /// "Add to timeline" button (the same shared button in list
     /// rows and grid cells, hover text from
     /// `add_to_timeline_hover_text`). List rows are two lines
     /// (T2231, audit finding 2): line 1 carries thumbnail + kind +
-    /// name + proxy/status, line 2 the per-item bin assignment
+    /// name + duration chip (T2298, when known) + proxy/status,
+    /// line 2 the per-item bin assignment
     /// combo box ("Unassigned" / each bin, applied via
     /// [`Self::assign_to_bin`] after the scroll area) and the
     /// add button, so the primary action no longer clips in the
@@ -5126,6 +5160,19 @@ impl MediaPool {
                                             )
                                             .on_hover_text(media_item_hover_text(item)),
                                         );
+                                        // T2298: compact duration chip
+                                        // after the name, only when a
+                                        // finite positive duration is
+                                        // known (never faked).
+                                        if let Some(duration) =
+                                            format_media_duration(item.duration_sec)
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(duration)
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                        }
                                         if item.proxy_path.is_some() {
                                             ui.label("Proxy");
                                         }
@@ -5246,6 +5293,19 @@ impl MediaPool {
                                                 ));
                                                 ui.label(&item.name)
                                                     .on_hover_text(media_item_hover_text(item));
+                                                // T2298: same compact
+                                                // duration chip as list
+                                                // rows, under the name,
+                                                // only when known.
+                                                if let Some(duration) =
+                                                    format_media_duration(item.duration_sec)
+                                                {
+                                                    ui.label(
+                                                        egui::RichText::new(duration)
+                                                            .small()
+                                                            .weak(),
+                                                    );
+                                                }
                                                 if item.proxy_path.is_some() {
                                                     ui.label("Proxy");
                                                 }
@@ -7851,6 +7911,66 @@ mod tests {
         assert_eq!(format_duration(-1.0), "--:--");
         assert_eq!(format_duration(f64::NAN), "--:--");
         assert_eq!(format_duration(f64::INFINITY), "--:--");
+    }
+
+    #[test]
+    fn format_media_duration_cases() {
+        // Unknown/non-positive/non-finite durations never fake a chip.
+        assert_eq!(format_media_duration(None), None);
+        assert_eq!(format_media_duration(Some(0.0)), None);
+        assert_eq!(format_media_duration(Some(-1.0)), None);
+        assert_eq!(format_media_duration(Some(f64::NAN)), None);
+        assert_eq!(format_media_duration(Some(f64::INFINITY)), None);
+        assert_eq!(format_media_duration(Some(f64::NEG_INFINITY)), None);
+
+        // `m:ss.t`: minutes unpadded, seconds zero-padded, one decimal.
+        assert_eq!(
+            format_media_duration(Some(0.1)).as_deref(),
+            Some("0:00.1")
+        );
+        assert_eq!(
+            format_media_duration(Some(5.0)).as_deref(),
+            Some("0:05.0")
+        );
+        assert_eq!(
+            format_media_duration(Some(83.4)).as_deref(),
+            Some("1:23.4")
+        );
+        assert_eq!(
+            format_media_duration(Some(600.0)).as_deref(),
+            Some("10:00.0")
+        );
+
+        // Pinned rounding: round to the nearest tenth first, so the
+        // carry propagates (`59.95` is `1:00.0`, not `0:60.0`) and
+        // `9.96` rounds up to `0:10.0`; a sub-half-tenth positive
+        // duration (`0.04`) rounds to `0:00.0`.
+        assert_eq!(
+            format_media_duration(Some(9.96)).as_deref(),
+            Some("0:10.0")
+        );
+        assert_eq!(
+            format_media_duration(Some(59.95)).as_deref(),
+            Some("1:00.0")
+        );
+        assert_eq!(
+            format_media_duration(Some(60.0)).as_deref(),
+            Some("1:00.0")
+        );
+        assert_eq!(
+            format_media_duration(Some(0.04)).as_deref(),
+            Some("0:00.0")
+        );
+
+        // Hours are not special-cased: minutes keep counting.
+        assert_eq!(
+            format_media_duration(Some(3600.0)).as_deref(),
+            Some("60:00.0")
+        );
+        assert_eq!(
+            format_media_duration(Some(3661.5)).as_deref(),
+            Some("61:01.5")
+        );
     }
 
     #[test]

@@ -4414,6 +4414,25 @@ mod tests {
         // for ANY focused widget, which used to suppress this key
         // entirely (audit P1 #4 dead-key half). The text-edit-only
         // probe must let the press through.
+        //
+        // Harness ordering matters (T2294): the stand-in widget must
+        // be created BEFORE the panel in the focus frame, mirroring
+        // frame 1. egui auto-ids are a per-`Ui` counter seeded from
+        // the `Ui` id, so the stand-in re-takes its frame-1 id only
+        // at the same counter position; if the panel renders first,
+        // its non-focusable heading label takes that id instead and
+        // `Context::create_widget` surrenders focus for every
+        // non-focusable widget it registers, leaving the gate's
+        // probe blind by panel time (focus still read correctly at
+        // the top of the frame). The focused id and the probe are
+        // therefore both captured in-harness immediately before the
+        // panel call and asserted, so an ordering slip fails as a
+        // harness precondition, not as a gate defect. (Real app:
+        // `TextEditState` is persisted every frame a text edit is
+        // created and the probe reads that persisted state, so from
+        // the frame after focus is gained the gate is blind to
+        // intra-frame ordering; the inspector also renders before
+        // the keyframes window in `app::update`.)
         let ctx = egui::Context::default();
         let clip = sample_clip();
         let mut state = panel_delete_state(Some(0));
@@ -4426,6 +4445,7 @@ mod tests {
             });
         });
         let mut focused_at_panel = None;
+        let mut text_focused_at_panel = true;
         let _ = ctx.run(
             egui::RawInput {
                 events: vec![panel_key_press(Key::Delete, Modifiers::NONE)],
@@ -4433,9 +4453,11 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                focused_at_panel = ctx.memory(|m| m.focused());
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = ui.button("Activate");
+                    focused_at_panel = ctx.memory(|m| m.focused());
+                    text_focused_at_panel =
+                        crate::shortcuts_help::focused_widget_is_text_edit(ctx);
                     let _ = render_keyframes_panel(ui, &mut state, Some(&clip), 11.0);
                 });
             },
@@ -4443,6 +4465,10 @@ mod tests {
         assert_eq!(
             focused_at_panel, button_id,
             "harness: button must hold focus in the panel frame"
+        );
+        assert!(
+            !text_focused_at_panel,
+            "harness: focused button must not read as text focus at the panel"
         );
         assert_eq!(
             state.len(),
@@ -4464,6 +4490,7 @@ mod tests {
             });
         });
         let mut focused_at_panel = None;
+        let mut text_focused_at_panel = false;
         let _ = ctx.run(
             egui::RawInput {
                 events: vec![panel_key_press(Key::Delete, Modifiers::NONE)],
@@ -4471,16 +4498,22 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                focused_at_panel = ctx.memory(|m| m.focused());
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = render_keyframes_panel(ui, &mut state, Some(&clip), 11.0);
                     let _ = ui.add(egui::TextEdit::singleline(&mut text));
+                    focused_at_panel = ctx.memory(|m| m.focused());
+                    text_focused_at_panel =
+                        crate::shortcuts_help::focused_widget_is_text_edit(ctx);
+                    let _ = render_keyframes_panel(ui, &mut state, Some(&clip), 11.0);
                 });
             },
         );
         assert_eq!(
             focused_at_panel, text_id,
             "harness: text edit must hold focus in the panel frame"
+        );
+        assert!(
+            text_focused_at_panel,
+            "harness: focused text edit must read as text focus at the panel"
         );
         assert_eq!(
             state.len(),

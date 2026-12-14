@@ -4054,6 +4054,14 @@ impl PreviewPane {
 
             // --- transport bar ------------------------------------------------
             ui.horizontal(|ui| {
+                let can_seek_start_end = has_source && duration > 0.0;
+                if ui
+                    .add_enabled(can_seek_start_end, Button::new("Start"))
+                    .on_hover_text("Go to start (Home)")
+                    .clicked()
+                {
+                    self.transport.seek(0.0);
+                }
                 let play_label = if self.transport.playing {
                     "Pause"
                 } else {
@@ -4064,6 +4072,13 @@ impl PreviewPane {
                     .clicked()
                 {
                     self.transport.toggle_playing();
+                }
+                if ui
+                    .add_enabled(can_seek_start_end, Button::new("End"))
+                    .on_hover_text("Go to end (End)")
+                    .clicked()
+                {
+                    self.transport.seek(duration);
                 }
                 if ui
                     .add_enabled(has_source, Button::new("Step -"))

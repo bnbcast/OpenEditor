@@ -1988,6 +1988,11 @@ pub struct NativeEditorApp {
     /// between frames).
     pub timeline_view: transport::TimelineViewState,
     pub media_pool: media_pool::MediaPool,
+    /// Whether the docked media-pool `SidePanel` (`media_pool_panel`)
+    /// is showing (T2295 rail): toggled by the rail's Pool button;
+    /// `true` by default in `blank`, preserving the prior always-on
+    /// left dock.
+    pool_open: bool,
     pub settings: settings::Settings,
     /// Frozen at [`Self::blank`] from
     /// `settings.onboarding_state.should_show_on_startup()` (T1120
@@ -2009,6 +2014,12 @@ pub struct NativeEditorApp {
     /// Timeline index of the selected clip (`timeline.selected` mirrors it).
     pub selected_clip: Option<usize>,
     pub inspector_props: Option<inspector::ClipProps>,
+    /// Whether the docked inspector `SidePanel` (`inspector_panel`,
+    /// owned by `inspector::render_inspector_panel`) is showing
+    /// (T2295 rail): toggled by the rail's Inspector button; `true`
+    /// by default in `blank`, preserving the prior always-on dock.
+    /// `reconcile_inspector` still syncs props while it is closed.
+    inspector_open: bool,
     /// Selection the current `inspector_props` were built from.
     inspector_synced_to: Option<usize>,
     /// Identity `(track, mirror_index, id_key)` the current
@@ -2450,6 +2461,9 @@ impl NativeEditorApp {
             transport: transport::TransportState::default(),
             timeline_view: transport::TimelineViewState::default(),
             media_pool: media_pool::MediaPool::new(),
+            // T2295: docked pool/inspector start visible (prior
+            // always-on behaviour); the rail toggles them.
+            pool_open: true,
             settings,
             show_onboarding,
             active_coach: None,
@@ -2457,6 +2471,7 @@ impl NativeEditorApp {
             i18n,
             selected_clip: None,
             inspector_props: None,
+            inspector_open: true,
             inspector_synced_to: None,
             inspector_seeded_for: None,
             settings_open: false,
@@ -11361,6 +11376,104 @@ impl NativeEditorApp {
             });
         }
 
+        // Left rail (T2295, parity audit #1 phase 1): thin vertical
+        // strip created FIRST among the left panels (egui stacks
+        // left panels left-to-right in creation order), so it sits
+        // at the far left of the media pool. Text labels stacked
+        // vertically (honest text, no glyphs; full names also in the
+        // hover text) mirror the toggles the View menu already
+        // drives: Pool/Inspector gate their docked `SidePanel`s
+        // below (`pool_open` / `inspector_open`, default visible),
+        // the rest flip the existing floating-window `*_open` flags
+        // rendered later this frame. `selectable_label` paints the
+        // active (visible/open) state. Editor-only by construction:
+        // this fn runs only on the Editor screen, never on Welcome.
+        egui::SidePanel::left("rail")
+            .default_width(44.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if ui
+                    .selectable_label(
+                        self.pool_open,
+                        egui::RichText::new("Pool").size(10.0),
+                    )
+                    .on_hover_text("Media Pool — show/hide the docked panel")
+                    .clicked()
+                {
+                    self.pool_open = !self.pool_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.inspector_open,
+                        egui::RichText::new("Inspector").size(10.0),
+                    )
+                    .on_hover_text("Inspector — show/hide the docked panel")
+                    .clicked()
+                {
+                    self.inspector_open = !self.inspector_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.captions_open,
+                        egui::RichText::new("Captions").size(10.0),
+                    )
+                    .on_hover_text("Captions — show/hide the Captions window")
+                    .clicked()
+                {
+                    self.captions_open = !self.captions_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.transcript_open,
+                        egui::RichText::new("Transcript").size(10.0),
+                    )
+                    .on_hover_text("Transcript — show/hide the Transcript window")
+                    .clicked()
+                {
+                    self.transcript_open = !self.transcript_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.mixer_open,
+                        egui::RichText::new("Mixer").size(10.0),
+                    )
+                    .on_hover_text("Mixer — show/hide the Mixer window")
+                    .clicked()
+                {
+                    self.mixer_open = !self.mixer_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.effects_open,
+                        egui::RichText::new("Effects").size(10.0),
+                    )
+                    .on_hover_text("Effects — show/hide the Effects window")
+                    .clicked()
+                {
+                    self.effects_open = !self.effects_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.color_open,
+                        egui::RichText::new("Color").size(10.0),
+                    )
+                    .on_hover_text("Color — show/hide the Color window")
+                    .clicked()
+                {
+                    self.color_open = !self.color_open;
+                }
+                if ui
+                    .selectable_label(
+                        self.speed_open,
+                        egui::RichText::new("Speed").size(10.0),
+                    )
+                    .on_hover_text("Speed — show/hide the Speed window")
+                    .clicked()
+                {
+                    self.speed_open = !self.speed_open;
+                }
+            });
+
         // Left: media pool (panel first; actions applied right after).
         let mut pool_actions: Vec<media_pool::MediaPoolAction> = Vec::new();
         // T2251: set by the Android `pick_files` stub below when the
@@ -11368,37 +11481,41 @@ impl NativeEditorApp {
         // `status_line` instead of silently no-opping.
         #[cfg(target_os = "android")]
         let mut pool_import_unavailable = false;
-        egui::SidePanel::left("media_pool_panel")
-            .default_width(260.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                // rfd 0.15 blocking pick_files -> Vec<PathBuf> (see the
-                // note in project_io.rs on the blocking dialog API).
-                // PR-A: cfg-gated on Android (no rfd backend; SAF is
-                // P1) — the Android stub returns an empty vec, but
-                // T2251: it also flags the click so `status_line`
-                // explains the unavailable picker instead of the
-                // Import button silently no-opping (the button
-                // widget itself is rendered in
-                // `media_pool::MediaPool::show_panel`, outside this
-                // file, so it cannot be `add_enabled(false)`-ed
-                // from here).
-                let mut pick_files = || -> Vec<PathBuf> {
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        rfd::FileDialog::new()
-                            .set_title("Import media")
-                            .pick_files()
-                            .unwrap_or_default()
-                    }
-                    #[cfg(target_os = "android")]
-                    {
-                        pool_import_unavailable = true;
-                        Vec::new()
-                    }
-                };
-                pool_actions = self.media_pool.show_panel(ui, &mut pick_files);
-            });
+        // T2295 rail: the pool panel (id unchanged) is shown only
+        // while `pool_open` — the rail toggled it above, this frame.
+        if self.pool_open {
+            egui::SidePanel::left("media_pool_panel")
+                .default_width(260.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    // rfd 0.15 blocking pick_files -> Vec<PathBuf> (see the
+                    // note in project_io.rs on the blocking dialog API).
+                    // PR-A: cfg-gated on Android (no rfd backend; SAF is
+                    // P1) — the Android stub returns an empty vec, but
+                    // T2251: it also flags the click so `status_line`
+                    // explains the unavailable picker instead of the
+                    // Import button silently no-opping (the button
+                    // widget itself is rendered in
+                    // `media_pool::MediaPool::show_panel`, outside this
+                    // file, so it cannot be `add_enabled(false)`-ed
+                    // from here).
+                    let mut pick_files = || -> Vec<PathBuf> {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            rfd::FileDialog::new()
+                                .set_title("Import media")
+                                .pick_files()
+                                .unwrap_or_default()
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            pool_import_unavailable = true;
+                            Vec::new()
+                        }
+                    };
+                    pool_actions = self.media_pool.show_panel(ui, &mut pick_files);
+                });
+        }
         #[cfg(target_os = "android")]
         {
             if pool_import_unavailable {
@@ -11417,10 +11534,16 @@ impl NativeEditorApp {
         // pre-render view and write model-backed edits back only when
         // the render actually changed it (name/text still sync via
         // the next `reconcile_inspector`, idempotently).
-        let inspector_before = self.inspector_props.clone();
-        inspector::render_inspector_panel(ctx, &mut self.inspector_props);
-        if inspector_before != self.inspector_props {
-            self.apply_inspector_to_model_clip();
+        // T2295 rail: `render_inspector_panel` owns its `SidePanel`
+        // (`inspector_panel`, id unchanged), so gating visibility
+        // is simply not calling it while `inspector_open` is off;
+        // `reconcile_inspector` above still syncs the props.
+        if self.inspector_open {
+            let inspector_before = self.inspector_props.clone();
+            inspector::render_inspector_panel(ctx, &mut self.inspector_props);
+            if inspector_before != self.inspector_props {
+                self.apply_inspector_to_model_clip();
+            }
         }
 
         // Voiceover (T669): toggled window (View menu); synced and
@@ -14333,6 +14456,13 @@ mod tests {
     #[test]
     fn blank_panel_fields_start_idle() {
         let app = NativeEditorApp::blank(settings::Settings::default());
+        // T2295 rail defaults: the docked pool/inspector panels
+        // start visible (prior always-on behaviour), while the
+        // rail-mirrored floating windows asserted below
+        // (captions/transcript/mixer/effects/color/speed) start
+        // closed — the rail only flips these same `*_open` flags.
+        assert!(app.pool_open);
+        assert!(app.inspector_open);
         assert!(!app.keyframes_open);
         assert!(app.keyframes_panel.is_empty());
         assert!(!app.mixer_open);

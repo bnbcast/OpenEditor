@@ -5234,18 +5234,10 @@ mod tests {
     fn render_smoke_recents_keyboard_navigation_blocks_only_text_edit_focus() {
         use egui::{Event, Modifiers, RawInput};
 
-        // One synthetic key tap per `ctx.run` frame (release then
-        // press, as in `render_smoke_recents_keyboard_navigation_moves_and_opens`),
-        // capturing the focus at the top of the frame, before
-        // `show_welcome_panel` renders (the gate reads it there).
-        fn run_key_probe(
-            ctx: &egui::Context,
-            state: &mut WelcomeState,
-            key: egui::Key,
-            focused_at_gate: &mut Option<egui::Id>,
-            wants_any_focus: &mut bool,
-        ) -> WelcomeAction {
-            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+        // One synthetic key tap (release then press, as in
+        // `render_smoke_recents_keyboard_navigation_moves_and_opens`)
+        // for the key frame of each arm below.
+        fn key_tap_input(key: egui::Key) -> RawInput {
             let ev = |pressed: bool| Event::Key {
                 key,
                 physical_key: None,
@@ -5253,18 +5245,10 @@ mod tests {
                 repeat: false,
                 modifiers: Modifiers::NONE,
             };
-            let _ = ctx.run(
-                RawInput {
-                    events: vec![ev(false), ev(true)],
-                    ..Default::default()
-                },
-                |ctx| {
-                    *focused_at_gate = ctx.memory(|m| m.focused());
-                    *wants_any_focus = ctx.wants_keyboard_input();
-                    action = show_welcome_panel(ctx, &mut *state);
-                },
-            );
-            action
+            RawInput {
+                events: vec![ev(false), ev(true)],
+                ..Default::default()
+            }
         }
 
         let dir = temp_fixture_dir("keyboard-nav-focus-gate");
@@ -5276,16 +5260,31 @@ mod tests {
         state.recent = fixture.clone();
         state.selected = Some(0);
         let ctx = egui::Context::default();
-        let mut focused_at_gate: Option<egui::Id> = None;
-        let mut wants_any_focus = false;
 
         // T2282: a focused button must not block nav. There is no
         // welcome-side focus harness that can focus a widget inside
         // `show_welcome_panel` (it returns no response handles), so
         // mirror the T2272 poll-level harness (`shortcuts_help` /
-        // `app`): `request_focus()` on a stand-in button in one
-        // frame, keys in the next. The probe is id-agnostic — any
+        // `timeline`): stand-in `request_focus()` in one frame, an
+        // EMPTY-input probe frame that re-renders the stand-in, then
+        // a separate key frame. The probe is id-agnostic — any
         // non-text focused id reads the same.
+        //
+        // T2293: the probe and the key must not share a frame (the
+        // old harness did, without re-rendering the stand-in, and
+        // CI read the gate focus as `None`). In egui 0.29.1 an
+        // un-locked `ArrowDown` press only records a focus
+        // direction at pass start; at `end_pass` egui moves focus
+        // in that direction and its dead-man switch clears focus
+        // whose id was not used that pass — so on a discarded
+        // re-pass of the same `ctx.run` the closure re-reads focus
+        // after it has already been moved/cleared. The empty probe
+        // frame (no direction, stand-in re-rendered, id used)
+        // holds focus deterministically and is where the focus /
+        // probe / `wants_keyboard_input` asserts live; the key
+        // frame asserts only the selection outcome.
+        //
+        // Frame 1 (both arms): render the stand-in, request focus.
         let mut button_id = None;
         let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -5294,16 +5293,20 @@ mod tests {
                 response.request_focus();
             });
         });
-        assert_eq!(
-            run_key_probe(
-                &ctx,
-                &mut state,
-                egui::Key::ArrowDown,
-                &mut focused_at_gate,
-                &mut wants_any_focus,
-            ),
-            WelcomeAction::None
-        );
+
+        // Frame 2 (button, empty probe — the `timeline` mirror):
+        // read focus/probe at the top, re-render the stand-in.
+        let mut focused_at_gate: Option<egui::Id> = None;
+        let mut wants_any_focus = false;
+        let mut text_focused = true;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            wants_any_focus = ctx.wants_keyboard_input();
+            text_focused = crate::shortcuts_help::focused_widget_is_text_edit(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.button("Activate");
+            });
+        });
         assert_eq!(
             focused_at_gate, button_id,
             "harness: button must hold focus at the gate"
@@ -5312,6 +5315,27 @@ mod tests {
             wants_any_focus,
             "harness: a focused button makes egui 0.29 wants_keyboard_input true (the old gate would have blocked)"
         );
+        assert!(!text_focused, "focused button must not read as text focus");
+        assert_eq!(state.selected, Some(0), "empty probe frame must not navigate");
+
+        // Frame 3 (button, key): `show_welcome_panel` owns the
+        // frame's `CentralPanel`, so the stand-in cannot be
+        // re-rendered inside it as in the `app`/`keyframes`
+        // harnesses; re-render it in an `Area` before the panel
+        // and re-request focus, so the gate inside
+        // `show_welcome_panel` reads a genuinely focused button
+        // on the pass carrying the arrow event. No focus-id assert
+        // here: `end_pass` focus movement after the gate is
+        // expected and irrelevant to the outcome.
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+        let _ = ctx.run(key_tap_input(egui::Key::ArrowDown), |ctx| {
+            egui::Area::new(egui::Id::new("focus-gate-button-stand-in")).show(ctx, |ui| {
+                let response = ui.button("Activate");
+                response.request_focus();
+            });
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
         assert_eq!(
             state.selected,
             Some(1),
@@ -5323,6 +5347,8 @@ mod tests {
         // does not return (see above) — the probe only asks whether
         // the focused id carries a `TextEditState`. Enter shares
         // the same gate block, so one arrow proves both keys.
+        //
+        // Frame 1 (text): render the stand-in, request focus.
         let mut text = String::from("hi");
         let mut text_id = None;
         let _ = ctx.run(RawInput::default(), |ctx| {
@@ -5332,16 +5358,19 @@ mod tests {
                 response.request_focus();
             });
         });
-        assert_eq!(
-            run_key_probe(
-                &ctx,
-                &mut state,
-                egui::Key::ArrowDown,
-                &mut focused_at_gate,
-                &mut wants_any_focus,
-            ),
-            WelcomeAction::None
-        );
+
+        // Frame 2 (text, empty probe — the `timeline` mirror).
+        focused_at_gate = None;
+        wants_any_focus = false;
+        text_focused = false;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            wants_any_focus = ctx.wants_keyboard_input();
+            text_focused = crate::shortcuts_help::focused_widget_is_text_edit(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.add(egui::TextEdit::singleline(&mut text));
+            });
+        });
         assert_eq!(
             focused_at_gate, text_id,
             "harness: text edit must hold focus at the gate"
@@ -5350,6 +5379,22 @@ mod tests {
             wants_any_focus,
             "harness: a focused text edit makes egui 0.29 wants_keyboard_input true"
         );
+        assert!(text_focused, "focused text edit must read as text focus");
+        assert_eq!(state.selected, Some(1), "empty probe frame must not navigate");
+
+        // Frame 3 (text, key): same `Area` stand-in as the button
+        // arm, reusing the frame-1 id explicitly so the re-rendered
+        // widget is the focused one; the gate must still block.
+        let text_id = text_id.expect("harness: text stand-in id from frame 1");
+        let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+        let _ = ctx.run(key_tap_input(egui::Key::ArrowDown), |ctx| {
+            egui::Area::new(egui::Id::new("focus-gate-text-stand-in")).show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+                response.request_focus();
+            });
+            action = show_welcome_panel(ctx, &mut state);
+        });
+        assert_eq!(action, WelcomeAction::None);
         assert_eq!(
             state.selected,
             Some(1),
