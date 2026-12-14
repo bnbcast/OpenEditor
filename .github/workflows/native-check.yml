@@ -55,9 +55,10 @@ jobs:
             apps/editor-core -> target
           cache-targets: "true"
 
-      # Plain `cargo test` (no --offline/--locked): CI may reach the crates
-      # registry; --locked is deferred until apps/editor-core/Cargo.lock
-      # is committed (apps/native-editor/Cargo.lock already is).
+      # `cargo test --locked` (no --offline): apps/native-editor/Cargo.lock
+      # is committed (kept in sync by the lockfile-refresh job below), so
+      # CI must not silently re-resolve dependencies; the registry stays
+      # reachable, hence no --offline.
       # Output is tee'd so the failure artifact below carries the full log.
       # `set +e` first: the runner's default `bash -e` would otherwise exit
       # on the failing pipeline before PIPESTATUS can be captured/propagated.
@@ -66,15 +67,19 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo test --manifest-path apps/native-editor/Cargo.toml 2>&1 | tee native-editor-cargo-test.log
+          cargo test --locked --manifest-path apps/native-editor/Cargo.toml 2>&1 | tee native-editor-cargo-test.log
           status=${PIPESTATUS[0]}
           echo "cargo test exit code: $status"
           exit "$status"
 
-      # Editor core crate: same plain `cargo test` rationale as above
-      # (apps/editor-core/Cargo.lock not committed yet). Native-editor
-      # depends on editor-core by path (probe-output parsing), so gating
-      # it here covers that dependency. `if: always()` so this still runs
+      # Editor core crate: deliberately NO --locked here --
+      # apps/editor-core/Cargo.lock is not committed (standalone crate,
+      # no workspace), and --locked with no lockfile fails ("the lock
+      # file needs to be updated"). Its resolution as a path dependency
+      # of apps/native-editor is already covered by the native --locked
+      # test above. Native-editor depends on editor-core by path
+      # (probe-output parsing), so gating it here covers that
+      # dependency. `if: always()` so this still runs
       # (and reports) when the native-editor test above fails instead of
       # being skipped by the default success() gate.
       - name: Cargo test (editor-core)
@@ -90,14 +95,15 @@ jobs:
 
       # Report-only: no `-D warnings`, and continue-on-error keeps the gate
       # green. Clippy warnings surface in the log / annotations but do not
-      # fail the gate; `cargo test` above is the must-pass gate.
+      # fail the gate; `cargo test` above is the must-pass gate. --locked
+      # against the committed native lock, as for `cargo test` above.
       - name: Cargo clippy (report only)
         continue-on-error: true
         shell: bash
         run: |
           set +e
           set -o pipefail
-          cargo clippy --manifest-path apps/native-editor/Cargo.toml --all-targets 2>&1 | tee native-editor-clippy.log
+          cargo clippy --locked --manifest-path apps/native-editor/Cargo.toml --all-targets 2>&1 | tee native-editor-clippy.log
           status=${PIPESTATUS[0]}
           echo "cargo clippy exit code: $status"
           exit "$status"
@@ -115,10 +121,11 @@ jobs:
             native-editor-clippy.log
 
   # Report-only drift detector (T1125/T1088/T1097): the committed
-  # apps/native-editor/Cargo.lock went stale (missing cpal/hound/
-  # sys-locale/tungstenite declared in Cargo.toml) and CI stayed green
-  # because `cargo test` above runs without --locked, silently
-  # re-resolving in the runner. This job regenerates the lockfile and,
+  # apps/native-editor/Cargo.lock once went stale (missing cpal/hound/
+  # sys-locale/tungstenite declared in Cargo.toml) while CI stayed
+  # green because `cargo test` then ran without --locked, silently
+  # re-resolving in the runner. check-windows now runs --locked, so a
+  # stale lock fails there; this job regenerates the lockfile and,
   # only when it differs from the committed one, uploads it as the
   # `cargo-lock` artifact (with a `git diff --stat` summary) for a
   # deliberate human/parent commit -- it never commits or pushes:

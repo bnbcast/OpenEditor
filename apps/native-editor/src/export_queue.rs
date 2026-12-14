@@ -2563,18 +2563,25 @@ impl ExportRunner {
                 }
             }
             LoudnormPlan::TwoPass { source_wav } => {
-                // Between-pass cancel checks (spec §6.4): the timed
-                // measure/apply runners poll no cancel flag, so poll
-                // here -- before measure, before apply, and (the
-                // existing post-argv check below) before the encode
-                // spawn. A cancel landing mid-pass takes effect when
-                // that audio-only pass returns; the guard still cleans
-                // up. Since T1632 each pass is also bounded by
-                // `loudnorm_prepass_timeout` (§5 budget above): a
-                // timeout comes back as a plain `Err` and takes the
-                // same single-pass fallback below (§6 taxonomy for
-                // `measure_loudnorm` / `apply_loudnorm_to_wav`), never
-                // a hard fail.
+                // Cancel + timeout (T1642/T1632, spec §6.4/§5): both
+                // passes are the editor-core `*_with_timeout_and_cancel`
+                // runners over the unchanged `loudnorm_prepass_timeout`
+                // budget, sharing this runner's own flag
+                // (`self.cancel_flag()` -- the same `Arc<AtomicBool>`
+                // behind `is_cancelled` / `cancel_export`), so a cancel
+                // lands before spawn and at every timed poll mid-pass,
+                // not only when the pass returns. The between-pass
+                // checks here and the post-argv check below stay as
+                // backstop. A timeout comes back as a plain `Err` and
+                // takes the same single-pass fallback below (§6
+                // taxonomy for `measure_loudnorm` /
+                // `apply_loudnorm_to_wav`), never a hard fail -- but a
+                // cancel returns the bare `"export cancelled"` string
+                // (== [`EXPORT_CANCELLED_ERROR`]), mapped to the
+                // cancelled return BEFORE any fallback in both `Err`
+                // arms below (exact-string check OR the flag currently
+                // set), so a mid-pass cancel can never degrade to
+                // single-pass nor land `Failed`.
                 if self.is_cancelled() {
                     return Err(EXPORT_CANCELLED_ERROR.to_string());
                 }
@@ -2582,13 +2589,19 @@ impl ExportRunner {
                     self.config.duration_sec,
                     editor_core::ffmpeg::runner_timeout_override(),
                 );
+                let cancel_flag = self.cancel_flag();
+                let cancel_token = Some(&*cancel_flag);
                 loudnorm_temp = Some(LoudnormTempWav::new(loudnorm_temp_wav_path()));
-                match editor_core::audio_probe::measure_loudnorm_timed(
+                match editor_core::audio_probe::measure_loudnorm_with_timeout_and_cancel(
                     &ffmpeg_path,
                     &source_wav,
                     loudnorm_timeout,
+                    cancel_token,
                 ) {
                     Err(error) => {
+                        if error == EXPORT_CANCELLED_ERROR || self.is_cancelled() {
+                            return Err(EXPORT_CANCELLED_ERROR.to_string());
+                        }
                         ctx_loudnorm = true;
                         self.set_runner_warning(Some(loudnorm_fallback_warning(&error)));
                     }
@@ -2601,14 +2614,18 @@ impl ExportRunner {
                             .expect("temp guard created above")
                             .path()
                             .to_path_buf();
-                        match editor_core::audio_probe::apply_loudnorm_to_wav_timed(
+                        match editor_core::audio_probe::apply_loudnorm_to_wav_with_timeout_and_cancel(
                             &ffmpeg_path,
                             &source_wav,
                             &temp_path,
                             &measured,
                             loudnorm_timeout,
+                            cancel_token,
                         ) {
                             Err(error) => {
+                                if error == EXPORT_CANCELLED_ERROR || self.is_cancelled() {
+                                    return Err(EXPORT_CANCELLED_ERROR.to_string());
+                                }
                                 ctx_loudnorm = true;
                                 self.set_runner_warning(Some(loudnorm_fallback_warning(&error)));
                             }
@@ -5594,10 +5611,13 @@ mod tests {
 
     #[test]
     fn loudnorm_timed_missing_ffmpeg_fails_fast_with_not_found_not_timeout() {
-        // T1632 timeout classification, deterministic leg: with a
-        // missing ffmpeg program the timed runners' `exists()` check
-        // fires before any spawn or deadline, so both passes return
-        // the existing `ffmpeg not found: {path}` string -- never a
+        // T1632 timeout classification, deterministic leg (T1642: via
+        // the `*_with_timeout_and_cancel` runners `execute` now calls):
+        // with a missing ffmpeg program the `exists()` check fires
+        // before any spawn, deadline or cancel poll -- proven here by
+        // passing a SET cancel flag, which would otherwise yield the
+        // bare `export cancelled` -- so both passes return the
+        // existing `ffmpeg not found: {path}` string, never a
         // `timed out after ...` string. (A real expiry needs a
         // sleeping fake binary, so no such harness is faked here;
         // the fallback classification of a genuine timeout `Err` is
@@ -5605,10 +5625,16 @@ mod tests {
         let missing = Path::new("openreel-t1632-no-such-ffmpeg");
         let wav = Path::new("mixdown.wav");
         let budget = loudnorm_prepass_timeout(600.0, None);
+        let cancelled = AtomicBool::new(true);
         let expected = format!("ffmpeg not found: {}", missing.display());
         assert_eq!(
-            editor_core::audio_probe::measure_loudnorm_timed(missing, wav, budget)
-                .expect_err("missing ffmpeg must fail the measure pass"),
+            editor_core::audio_probe::measure_loudnorm_with_timeout_and_cancel(
+                missing,
+                wav,
+                budget,
+                Some(&cancelled),
+            )
+            .expect_err("missing ffmpeg must fail the measure pass"),
             expected
         );
         let measured = editor_core::audio_probe::LoudnormStats {
@@ -5619,15 +5645,63 @@ mod tests {
             target_offset: 0.0,
         };
         assert_eq!(
-            editor_core::audio_probe::apply_loudnorm_to_wav_timed(
+            editor_core::audio_probe::apply_loudnorm_to_wav_with_timeout_and_cancel(
                 missing,
                 wav,
                 Path::new("loudnorm.wav"),
                 &measured,
                 budget,
+                Some(&cancelled),
             )
             .expect_err("missing ffmpeg must fail the apply pass"),
             expected
+        );
+    }
+
+    #[test]
+    fn loudnorm_prepass_pre_cancelled_runner_returns_cancelled_before_measure() {
+        use std::sync::atomic::AtomicU64;
+
+        // T1642 deterministic leg: loudnorm on + WAV present + an
+        // existing (but unspawnable) ffmpeg path (`"."`, the
+        // audio_probe tests' exists-but-cannot-spawn discriminator)
+        // plans the measured two-pass, so only the pre-pass cancel
+        // discipline can stop it before measure. With the runner's
+        // flag preset, `execute` must return the bare cancelled error
+        // with no fallback warning recorded and no provider call --
+        // i.e. the cancelled path, never the single-pass fallback a
+        // measure `Err` would otherwise take, and measure never
+        // spawns. (The background wrappers key `Cancelled` off
+        // `is_cancelled()` on this same return, as the pre-cancelled
+        // native test asserts for its path.)
+        let calls = Arc::new(AtomicU64::new(0));
+        let provider_calls = Arc::clone(&calls);
+        let runner = ExportRunner::new(ExportRunnerConfig {
+            ffmpeg_program: OsString::from("."),
+            wav_path: Some(PathBuf::from("mixdown.wav")),
+            duration_sec: 1.0,
+            total_frames: 2,
+        })
+        .with_loudnorm(true);
+        runner.cancel();
+        assert!(runner.is_cancelled());
+
+        let err = runner
+            .run(
+                &settings("render/final.mp4"),
+                move |_index: u64| -> Result<Vec<u8>, String> {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+                |_progress: ExportProgress| {},
+            )
+            .expect_err("a pre-cancelled loudnorm runner must not encode");
+        assert_eq!(err, EXPORT_CANCELLED_ERROR);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "provider must not be called");
+        assert_eq!(
+            runner.take_warning(),
+            None,
+            "no single-pass fallback warning on the cancelled path"
         );
     }
 

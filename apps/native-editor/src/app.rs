@@ -193,6 +193,50 @@ fn transcription_supported(
         && !frozen
 }
 
+/// Source-span duration of a transcription snapshot, for the decode
+/// budget: `source_out_sec - in_point_sec`. The snapshot carries no
+/// duration field; `transcribe_source` builds `source_out_sec` as the
+/// model out-point when valid, else in-point + mirror clip duration,
+/// so the span is the clip's source-domain duration either way.
+/// Non-finite / non-positive spans yield `None` (unknown -> cap, §3.2).
+fn transcribe_span_duration_opt(source: &TranscribeSource) -> Option<f64> {
+    let span_sec = source.source_out_sec - source.in_point_sec;
+    (span_sec.is_finite() && span_sec > 0.0).then_some(span_sec)
+}
+
+/// Whisper WAV decode budget (T1643, RUNNER-TIMEOUT-POLICY §5): class B
+/// at `30 s + 2 s per media-minute`, capped at `1800 s`, shared by both
+/// decode branches of [`run_transcribe_job`] (the editor-core timed
+/// runner and the bare-program fallback). A present `override_`
+/// (production: `OPENREEL_RUNNER_TIMEOUT_SECS` via
+/// `editor_core::ffmpeg::runner_timeout_override`, §3.4) replaces the
+/// computed budget outright. Pure core of [`whisper_decode_budget`]
+/// with the override injected (the `loudnorm_prepass_timeout` pattern,
+/// T1632), so the table test never touches the process environment.
+pub(crate) fn whisper_decode_budget_with(
+    duration_opt: Option<f64>,
+    override_: Option<Duration>,
+) -> Duration {
+    editor_core::ffmpeg::effective_timeout(
+        editor_core::ffmpeg::scaled_timeout(
+            editor_core::ffmpeg::DECODE_BASE_TIMEOUT,
+            editor_core::ffmpeg::DECODE_PER_MEDIA_MINUTE,
+            duration_opt,
+            editor_core::ffmpeg::DECODE_TIMEOUT_CAP,
+        ),
+        override_,
+    )
+}
+
+/// Production whisper-decode budget: [`whisper_decode_budget_with`]
+/// over the process-environment override (§3.4).
+pub(crate) fn whisper_decode_budget(duration_opt: Option<f64>) -> Duration {
+    whisper_decode_budget_with(
+        duration_opt,
+        editor_core::ffmpeg::runner_timeout_override(),
+    )
+}
+
 /// One transcription job, run entirely off the UI thread (T1293
 /// §7.2): model preflight (the sidecar's exact `ModelMissing` texts,
 /// before any decode/spawn), source → 16 kHz mono temp WAV decode
