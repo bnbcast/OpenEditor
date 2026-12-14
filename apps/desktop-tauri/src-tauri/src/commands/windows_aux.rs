@@ -617,6 +617,7 @@ pub async fn linked_comp_post(
 /// composition-to-host type (`hello`/`edit`/`closed`), and that the
 /// composition window is still open; then emits to `main` only (see
 /// `emit_linked_comp_message`).
+#[allow(dead_code)]
 pub fn relay_comp_message(
     app: &AppHandle,
     comp_id: &str,

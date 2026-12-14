@@ -2510,12 +2510,12 @@ pub fn ingest_resolve_folders(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProxyEnqueueItem {
-    media_id: String,
-    name: String,
-    src_path: String,
-    profile: ProxyProfile,
-    preview_twin: bool,
+pub struct ProxyEnqueueItem {
+    pub media_id: String,
+    pub name: String,
+    pub src_path: String,
+    pub profile: ProxyProfile,
+    pub preview_twin: bool,
 }
 
 /// `ingest.enqueueProxies` — queue proxy builds for the given items.
@@ -2563,17 +2563,17 @@ pub fn ingest_proxy_enqueue(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CopyEnqueueItem {
-    media_id: String,
-    name: String,
-    src_path: String,
+pub struct CopyEnqueueItem {
+    pub media_id: String,
+    pub name: String,
+    pub src_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThenProxies {
-    profile: ProxyProfile,
-    preview_twin: bool,
+pub struct ThenProxies {
+    pub profile: ProxyProfile,
+    pub preview_twin: bool,
 }
 
 /// `ingest.enqueueCopies` — queue verified copies into the project's Media

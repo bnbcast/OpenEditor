@@ -160,6 +160,7 @@ use tauri::Manager as _;
 
 /// Every command defined in this file, for the integrator's
 /// `generate_handler!` list. Nothing is registered from here.
+#[allow(dead_code)]
 pub const PLUGINS_COMMANDS: &[&str] = &[
     "plugins_list",
     "plugins_put",

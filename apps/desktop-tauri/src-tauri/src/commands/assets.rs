@@ -106,6 +106,7 @@ use tauri::{AppHandle, Manager};
 
 /// Every command defined in this file, for the integrator's
 /// `generate_handler!` list. Nothing is registered from here.
+#[allow(dead_code)]
 pub const ASSET_COMMANDS: &[&str] = &["asset_allow_directory", "asset_allow_file"];
 
 /// Validate a caller-supplied path for a scope grant: non-empty, absolute,

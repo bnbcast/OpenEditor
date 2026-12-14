@@ -543,6 +543,7 @@ mod tests {
 
 /// Every frame-store command defined in this section, for the integrator's
 /// `generate_handler!` list (same pattern as `FS_COMMANDS` in `commands/fs.rs`).
+#[allow(dead_code)]
 pub const RENDER_CACHE_FRAME_COMMANDS: &[&str] = &[
     "render_cache_pick_scratch",
     "render_cache_open",

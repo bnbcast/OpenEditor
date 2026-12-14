@@ -98,6 +98,7 @@ use tauri_plugin_dialog::DialogExt;
 
 /// Every command defined in this file, for the integrator's
 /// `generate_handler!` list. Nothing is registered from here.
+#[allow(dead_code)]
 pub const FS_COMMANDS: &[&str] = &[
     "fs_open_dialog",
     "fs_save_dialog",
@@ -180,6 +181,7 @@ pub struct PickFilesResult {
     pub paths: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub type OpenDialogResult = PickFilesResult;
 
 /// `fs_stat` result. No Electron preload equivalent (the closest is
@@ -1588,6 +1590,7 @@ fn lock_release_inner(project_path: &str, owner: &str) -> bool {
 /// held by `${instanceId}:${window_label}`. For the integrator's
 /// window destroyed/navigation hook (not wired in `lib.rs` here).
 /// Returns how many locks were released.
+#[allow(dead_code)]
 pub fn fs_release_locks_for_window(window_label: &str) -> usize {
     let owner = lock_owner(window_label, None);
     let paths: Vec<PathBuf> = {
@@ -1612,6 +1615,7 @@ pub fn fs_release_locks_for_window(window_label: &str) -> usize {
 
 /// Electron `releaseAllSync` for process quit: remove every lock file
 /// this process still owns. For the integrator's exit hook.
+#[allow(dead_code)]
 pub fn fs_release_all_project_locks_sync() {
     let entries: Vec<(PathBuf, String)> = {
         let mut guard = held_project_locks()

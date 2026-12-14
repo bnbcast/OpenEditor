@@ -354,6 +354,7 @@ impl Session {
     /// `SegmentSession.segmentPath`: `segment-0000.ts` (or `.mov` for
     /// ProRes) inside the session dir. Not created here — the segment
     /// encodes (T15 spawn/pipe) own their files.
+    #[allow(dead_code)]
     pub fn segment_path(&self, index: u64) -> PathBuf {
         self.segment_dir.join(format!(
             "segment-{index:04}.{}",

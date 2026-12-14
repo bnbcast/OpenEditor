@@ -101,6 +101,7 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 /// [`build_menu_with_labels`] under the name the localization pass was specced
 /// with; kept as a thin alias so both call spellings work.
+#[allow(dead_code)]
 pub fn build_menu_labels(
     app: &AppHandle,
     labels: Option<&MenuLabels>,

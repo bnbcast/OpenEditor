@@ -124,6 +124,7 @@ use tauri::{AppHandle, Manager as _};
 /// Every command defined in this file, for the integrator's
 /// `generate_handler!` list (`mcp_files_resolve_files` is the alias of
 /// `mcp_files_resolve`; see module docs).
+#[allow(dead_code)]
 pub const MCP_FILES_COMMANDS: &[&str] = &[
     "mcp_app_info",
     "mcp_files_resolve",
