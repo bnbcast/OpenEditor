@@ -7137,7 +7137,12 @@ impl NativeEditorApp {
                     .collect()
             })
             .unwrap_or_default();
-        let changed = changed
+        let changed: Vec<(
+            usize,
+            crate::transitions::TransitionKind,
+            f64,
+            crate::transitions::TransitionAlignment,
+        )> = changed
             .into_iter()
             .map(|(index, kind, duration_sec, alignment)| {
                 let next_index = index.checked_add(1);
@@ -9794,6 +9799,7 @@ impl NativeEditorApp {
             Vec<crate::export::ExportClipSpec>,
             Vec<crate::audio_mixdown::MixdownClip>,
             f64,
+            Vec<Option<crate::export::XfadeJoin>>,
         ),
     ) {
         // Same settings gate as the legacy
