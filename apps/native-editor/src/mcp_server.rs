@@ -32,6 +32,8 @@
 //! //         mcp_server::PendingAction::SelectClip { label } => {
 //! //             // select the clip whose label == label
 //! //         }
+//! //         // DeleteClip / TrimClip / SplitClip arms likewise apply
+//! //         // the indexed edit (see `update_mcp` in app.rs).
 //! //     }
 //! // }
 //! ```
@@ -122,8 +124,10 @@
 //! `call_tool` logic the HTTP handler uses, with one compact JSON
 //! response line (flushed) per request. It takes a borrowed
 //! `&NativeMcpState` snapshot (whose `path_guard` carries the T1663
-//! policy unchanged), so snapshot-only `seek` / `select_clip` calls
-//! report `queued: false` honestly. No real stdin thread is spawned in
+//! policy unchanged), so snapshot-only mutating calls
+//! (`seek` / `select_clip` / `delete_clip` / `trim_clip` /
+//! `split_clip`) report `queued: false` honestly (and remain subject
+//! to the confirmation gate). No real stdin thread is spawned in
 //! the app yet (follow-up wiring note on [`run_stdio_reader`]).
 //!
 //! Token entropy caveat (audit F1): the bearer token is 32 bytes
@@ -2343,7 +2347,7 @@ fn handle_rpc_message(
 /// a buffered reply.
 ///
 /// `state` is a borrowed snapshot, so dispatch is snapshot-only
-/// (`pending_sink: None`): `seek` / `select_clip` validate and clamp
+/// (`pending_sink: None`): the mutating tools validate and clamp
 /// exactly as over HTTP but report `queued: false` / `applied: false`
 /// honestly, since there is no live `Mutex` here to queue into. The
 /// snapshot's `path_guard` (T1663) rides along unchanged for any future
@@ -2371,7 +2375,7 @@ fn handle_rpc_message(
 /// a thread feeding it `io::stdin().lock()` / `io::stdout().lock()`,
 /// and will likely want per-request `Arc<Mutex<NativeMcpState>>`
 /// snapshots plus a live pending sink (as `handle_connection` does) if
-/// stdio `seek` / `select_clip` are to queue rather than only report.
+/// stdio mutating tools are to queue rather than only report.
 ///
 /// Returns the number of non-empty lines processed.
 pub fn run_stdio_reader<R: BufRead, W: Write>(

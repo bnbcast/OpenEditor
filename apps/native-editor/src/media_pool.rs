@@ -773,6 +773,579 @@ pub fn effective_source_path(item: &MediaItem, use_proxy: bool) -> &Path {
 }
 
 // ---------------------------------------------------------------------------
+// Proxy generation queue (pure types, T2193; MIGRATION 3.17.2 groundwork)
+// ---------------------------------------------------------------------------
+//
+// Audit (T2193, read before adding anything):
+// - [`MediaItem::proxy_path`] already exists (T1701): the attached/
+//   generated low-resolution rendition path, `None` until one is
+//   attached, defaulted to `None` by every constructor (and carried by
+//   the manual `Clone`/`Debug`/`PartialEq` impls for `MediaItem`).
+// - [`effective_source_path`] above (T1701) already picks proxy vs.
+//   original purely, falling back to [`MediaItem::path`] while no
+//   proxy is present.
+// - `MediaProxyRef` exists only as the *serialized* model type in
+//   `crate::model` (project JSON: `storage`/`path`/`width`/`height`/
+//   `codec`/`status`/`preset`/...). It is not a runtime queue job
+//   keyed by pool [`MediaId`] and is deliberately not reused here.
+// - No `ProxyJob` / `ProxyQueue` existed in this crate (grep: no
+//   matches), so the pure types below are new.
+//
+// Scope: state only -- no ffmpeg spawn, no filesystem access, no
+// threads, and no UI. The queue below owns *which* proxy generations
+// are queued/running/finished; producing a proxy file is a follow-up
+// (the tauri port, sized L): the AUDIT-TAURI-PARITY proxy row (read by
+// the parent in ci-logs) and the MIGRATION 3.17.2 row in
+// `apps/native-editor/MIGRATION.md` ("Proxy creation
+// queue/presets/background generation") point at the tauri ingest
+// proxy lane (`apps/desktop-tauri/.../commands/ingest.rs`, proxy
+// ffmpeg arguments ported from `proxy-args.ts buildProxyArgs`, plus
+// the one-shot `media_generate_proxy`). That follow-up (app shell,
+// not here) would: call [`ProxyQueue::claim_next`] under the queue
+// lock, spawn ffmpeg with the tauri-ported proxy arguments on a
+// worker thread (never the UI thread) writing `ProxyJob::proxy_path`,
+// then report via [`ProxyQueue::finish`]; on `Ok` it attaches the
+// result by setting the pooled item's [`MediaItem::proxy_path`] to
+// the job's `proxy_path` (re-checking the captured
+// [`GenerationToken`] via [`MediaPool::is_generation_current`]
+// before applying, exactly like stale probe results are dropped),
+// and on `Err` leaves `proxy_path` untouched and surfaces the
+// `Failed` error. Preset/argument selection, cancellation, and
+// progress reporting for that spawn remain follow-ups too.
+
+/// Lifecycle state of one [`ProxyJob`] in a [`ProxyQueue`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProxyJobState {
+    /// Waiting for the single-flight claim ([`ProxyQueue::claim_next`]).
+    Queued,
+    /// Claimed by a worker; no other job may claim while any job is in
+    /// this state (single-flight, mirroring `crate::export_queue`).
+    Running,
+    /// Generation succeeded; the proxy file is at
+    /// [`ProxyJob::proxy_path`] (attaching it to the pooled item is
+    /// the follow-up worker's job -- see the section note above).
+    Done,
+    /// Generation failed; carries the worker's error message.
+    Failed(String),
+}
+
+/// One queued proxy generation: build the proxy at `proxy_path` from
+/// the original media at `source_path` (typically the pooled item's
+/// [`MediaItem::path`] -- never its effective/proxy path) for the
+/// pooled item identified by `media_id`. Runtime state only; see the
+/// section note above for what is deliberately not here yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProxyJob {
+    pub media_id: MediaId,
+    pub source_path: PathBuf,
+    pub proxy_path: PathBuf,
+    pub state: ProxyJobState,
+}
+
+/// Ordered queue of [`ProxyJob`]s, at most one job per [`MediaId`]
+/// (see [`ProxyQueue::enqueue`]). Queue order is enqueue order; a
+/// re-queued finished job keeps its original position (it is replaced
+/// in place, not moved to the back). Pure state: no method here
+/// spawns, blocks, or touches the filesystem.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProxyQueue {
+    jobs: Vec<ProxyJob>,
+}
+
+impl Default for ProxyQueue {
+    fn default() -> Self {
+        Self { jobs: Vec::new() }
+    }
+}
+
+impl ProxyQueue {
+    /// An empty queue (same as `ProxyQueue::default()`).
+    pub fn new() -> Self {
+        Self { jobs: Vec::new() }
+    }
+
+    /// Whether the queue holds no jobs in any state.
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// How many jobs the queue holds, in any state.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Enqueue a proxy generation for `media_id`, deduped by
+    /// `media_id` (at most one job per medium):
+    ///
+    /// - No existing job for `media_id`: append a new
+    ///   [`ProxyJobState::Queued`] job and return `true`.
+    /// - Existing `Queued` or `Running` job: return `false` and
+    ///   change nothing (the in-flight/waiting job for that medium
+    ///   already covers the request; its paths and state are kept,
+    ///   even if the new paths differ).
+    /// - Existing `Done` or `Failed` job: *replace* it in place --
+    ///   `source_path`/`proxy_path` are overwritten with the new
+    ///   values, the state returns to `Queued`, and the job keeps its
+    ///   queue position -- and return `true`. Re-generating a proxy
+    ///   (e.g. after a failure, or at a new destination) is therefore
+    ///   an explicit re-enqueue, never a second concurrent job.
+    pub fn enqueue(
+        &mut self,
+        media_id: MediaId,
+        source_path: impl Into<PathBuf>,
+        proxy_path: impl Into<PathBuf>,
+    ) -> bool {
+        if let Some(existing) = self.jobs.iter_mut().find(|job| job.media_id == media_id) {
+            if matches!(
+                existing.state,
+                ProxyJobState::Queued | ProxyJobState::Running
+            ) {
+                return false;
+            }
+            existing.source_path = source_path.into();
+            existing.proxy_path = proxy_path.into();
+            existing.state = ProxyJobState::Queued;
+            return true;
+        }
+        self.jobs.push(ProxyJob {
+            media_id,
+            source_path: source_path.into(),
+            proxy_path: proxy_path.into(),
+            state: ProxyJobState::Queued,
+        });
+        true
+    }
+
+    /// The first [`ProxyJobState::Queued`] job (front of the line),
+    /// without claiming it; `None` when no job is queued. Snapshot
+    /// only -- mirrors `ExportQueue::next_queued`: it reports the
+    /// first queued job even while another job is `Running`, so it is
+    /// *not* claim eligibility (that is [`ProxyQueue::claim_next`]'s
+    /// single-flight check) and must not be treated as a reservation.
+    pub fn next_queued(&self) -> Option<&ProxyJob> {
+        self.jobs
+            .iter()
+            .find(|job| matches!(job.state, ProxyJobState::Queued))
+    }
+
+    /// Claim the first queued job for a worker: flip it
+    /// `Queued -> Running` and return its [`MediaId`]; the caller
+    /// then reads the job's paths via [`ProxyQueue::job_for`].
+    ///
+    /// Single-flight, mirroring the export queue's claim semantics
+    /// (`crate::export_queue`, T973/T2070): while any job is already
+    /// `Running`, this refuses with `None` and changes no state, so
+    /// callers can never start a second concurrent proxy generation;
+    /// `None` also when no job is queued. The has-running check and
+    /// the flip happen inside this one `&mut self` call -- a caller
+    /// sharing the queue across threads must hold its queue lock
+    /// across the call (as the export runners do), so concurrent
+    /// claims serialize and the second necessarily observes the
+    /// first's `Running` state.
+    pub fn claim_next(&mut self) -> Option<MediaId> {
+        if self
+            .jobs
+            .iter()
+            .any(|job| matches!(job.state, ProxyJobState::Running))
+        {
+            return None;
+        }
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| matches!(job.state, ProxyJobState::Queued))?;
+        job.state = ProxyJobState::Running;
+        Some(job.media_id)
+    }
+
+    /// Write a worker result back onto its claimed job:
+    /// `Running -> Done` for `Ok(())`, `Running -> Failed(error)` for
+    /// `Err(error)`. Returns `true` only in those cases.
+    ///
+    /// Any other state (`Queued`, `Done`, `Failed`) -- or an unknown
+    /// `media_id` -- returns `false` and changes nothing: a late or
+    /// duplicate result is discarded instead of overwriting a job
+    /// that was re-queued or already finished (mirroring the export
+    /// queue's `finish_claimed` write-back guard).
+    pub fn finish(&mut self, media_id: MediaId, result: Result<(), String>) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|job| job.media_id == media_id) else {
+            return false;
+        };
+        if !matches!(job.state, ProxyJobState::Running) {
+            return false;
+        }
+        job.state = match result {
+            Ok(()) => ProxyJobState::Done,
+            Err(error) => ProxyJobState::Failed(error),
+        };
+        true
+    }
+
+    /// The job for `media_id`, in whatever state it currently is;
+    /// `None` when the queue holds no job for that medium.
+    pub fn job_for(&self, media_id: MediaId) -> Option<&ProxyJob> {
+        self.jobs.iter().find(|job| job.media_id == media_id)
+    }
+
+    /// Remove every finished job (`Done` / `Failed`), keeping queued
+    /// and running jobs in their original order. Returns how many
+    /// jobs were removed. Mirrors `ExportQueue::clear_finished`
+    /// (T2070 semantics; that queue's terminal set also includes
+    /// `Cancelled`, which proxy jobs do not have).
+    pub fn clear_finished(&mut self) -> usize {
+        let before = self.jobs.len();
+        self.jobs.retain(|job| {
+            !matches!(job.state, ProxyJobState::Done | ProxyJobState::Failed(_))
+        });
+        before - self.jobs.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy generation planning (pure, T2215; spawn remains a follow-up)
+// ---------------------------------------------------------------------------
+//
+// T2193 above deliberately left preset/argument selection and the ffmpeg
+// spawn as follow-ups. T2215 resolves the *pure planning* half here --
+// [`ProxyOptions`], [`build_proxy_args`], [`proxy_output_path`] and
+// [`plan_proxy_job`] -- and leaves process spawning, cancellation and
+// progress reporting to the app-shell worker (exact follow-up shape at
+// the end of this note). Nothing below spawns, touches the filesystem,
+// reads the environment/clock, or mutates the queue.
+//
+// Tauri reference read first (read-only): there are TWO proxy arg
+// builders in the tauri app, and they are different lanes.
+//
+// (a) Ingest queue lane -- `apps/desktop-tauri/src-tauri/src/commands/
+//     ingest.rs`, `build_proxy_args` (lines 1498-1596), used by
+//     `run_proxy_job` (lines 2360-2499) for queued `ProxyJob`s. This is
+//     the lane ported below: it is the queue lane the T2193
+//     [`ProxyQueue`] keys against, and its module docs (lines 66-81)
+//     state the simplified sketch is NOT what runs. For the `h264`
+//     profile it emits, arg-for-arg (line numbers = ingest.rs):
+//       -y -hide_banner -nostdin -loglevel error        (1514-1517)
+//       [-hwaccel auto]  (first attempt; software retry) (1518-1521, 2445-2451)
+//       -i <src>                                        (1522-1523)
+//       -threads <proxy_threads(concurrency)>           (1524-1525, 1661-1665)
+//       -vf scale=<W>:<H>:flags=bicubic,format=yuv420p  (1503, 1549-1550)
+//       -map 0:v:0                                      (1551-1552)
+//       keep audio: -map 0:a:0?  / strip audio: -an     (1527-1532, 1553)
+//       -c:v libx264 -preset veryfast -crf 24 -g 12 -bf 0
+//                                                       (1533-1536, 1554)
+//       [keep audio: -c:a aac -b:a 128k]                (1537-1541, 1555)
+//       -movflags +faststart -f mp4 <out>               (1556-1557)
+//       -progress pipe:1 -nostats                       (1592-1594, after <out>)
+//     `<W>:<H>` comes from `proxy_dimensions` (682-706) over the probed
+//     source size: aspect preserved, even dimensions (`even_dim`,
+//     671-678, minimum 2), a fixed height never upscales, and a zero
+//     source size is an error (1499-1502). No frame-rate conversion
+//     happens on either lane: there is no `-r` and no `fps=` filter in
+//     lines 1498-1596 (frame rate is read only for the optional
+//     drawtext burn-in rate, 1402-1421/1471, which this port does not
+//     include -- see deviations). Audio is `-map 0:a:0?` (optional
+//     first audio stream) transcoded to AAC 128k, or `-an` when the
+//     profile strips audio; note `-an` replaces the audio map and
+//     suppresses the AAC args entirely (1528-1541).
+//
+// (b) One-shot preview lane -- `media_generate_proxy` in
+//     `apps/desktop-tauri/src-tauri/src/commands/media_ops.rs` (lines
+//     777-803) over its own `build_proxy_args` (637-675) and
+//     `h264_video_args` (603-633): `-y [-hwaccel auto] -i <src>
+//     -vf scale=-2:<H> -c:v <encoder> ... -g 30 -pix_fmt yuv420p
+//     -threads 0 -c:a aac -b:a 128k -movflags +faststart
+//     -progress pipe:2 <temp out>`, with preset tables (125-128)
+//     low = height 540 / crf 32 / ultrafast, medium = 720 / 28 / fast,
+//     high = 1080 / 23 / medium, hardware-encoder selection by probing
+//     `ffmpeg -encoders`, and a software fallback retry. That lane is
+//     deliberately NOT ported here: it writes a temp preview file (789),
+//     picks encoders by probing the installed ffmpeg, and serves the
+//     one-shot `media_generate_proxy` command -- none of which fits a
+//     pure planner feeding the persisted [`ProxyQueue`] lane (a). The
+//     constants in [`ProxyOptions::default`] therefore mirror lane (a)
+//     (veryfast / crf 24), not lane (b)'s medium preset (fast / crf 28).
+//
+// Native patterns checked (read-only): `crate::export::build_ffmpeg_args`
+// (export.rs lines 1044-1193) returns `Vec<OsString>` argv *without* the
+// program name, one `OsString` element per path, `-threads 0` (1155),
+// `-preset fast` for exports (1161 -- an export default, not a proxy
+// one), `-progress pipe:2`; `crate::whisper_sidecar::build_whisper_args`
+// (whisper_sidecar.rs 817-819) likewise returns `Vec<OsString>` without
+// the program, and its spawn is `Command::new(&program).args(&args)
+// .stdin(Stdio::null())` (1392-1393) plus Windows `CREATE_NO_WINDOW`
+// (1394-1401). Deviations from tauri lane (a), each deliberate:
+//
+// 1. Return type / program element: tauri returns `Vec<String>`
+//    without the program and spawns `Command::new(ffmpeg).args(args)`
+//    (ingest.rs 2263-2264). This fn takes `ffmpeg: &Path`, so it
+//    returns the full argv as `Vec<OsString>` with the program as
+//    element 0 (the native OsString convention, extended to carry the
+//    program the caller already handed us). Paths are copied verbatim
+//    as single elements -- a source with spaces stays one element and
+//    needs no shell quoting (there is no shell); non-UTF-8 paths are
+//    preserved instead of lossy-converted. Element order otherwise
+//    matches lane (a) exactly, including `-progress pipe:1 -nostats`
+//    after the output path.
+// 2. Sizing: lane (a) computes `<W>:<H>` from probed dimensions and
+//    errors on a zero size. This pure builder has no probe input and
+//    an infallible signature, so [`ProxyOptions::scale`] carries the
+//    already-computed target: `Some((w,h))` (both > 0) emits the
+//    `scale=w:h:flags=bicubic` segment; `None` -- or a zero dimension,
+//    the defensive equivalent of lane (a)'s error -- emits only
+//    `format=yuv420p` (full-size re-encode, no scale segment).
+//    Dimensions are passed through verbatim (odd sizes included):
+//    evening/aspect sizing is the caller's job, mirroring
+//    `proxy_dimensions`/`even_dim` upstream (worker follow-up below).
+// 3. Threads: lane (a) computes roughly a quarter of the cores at
+//    spawn time (`proxy_threads`, 1661-1665). A pure, golden-testable
+//    builder must not read the CPU count, so [`ProxyOptions::threads`]
+//    is emitted verbatim and defaults to `0` (ffmpeg/libx264 auto) --
+//    the same value lane (b) (media_ops.rs 629-630) and native export
+//    (export.rs 1155) use. A worker that wants lane (a)'s budgeting
+//    computes it at spawn time and passes it in.
+// 4. No validation: crf/preset/dimension validity is the caller's
+//    (x264 crf and preset names, even dimensions for yuv420p). Lane
+//    (a)'s unknown-size/font errors have no pure equivalent here.
+// 5. Not ported (worker/UI follow-ups, not [2]'s scope): ProRes/DNxHR
+//    intermediate profiles and the preview twin (1558-1589), drawtext
+//    burn-in (1443-1485), hardware-encoder probing (lane b), the
+//    per-run `.part` output with rename-on-success (2390-2396,
+//    2461-2464), stale-part sweeping, probe-back of the finished
+//    proxy (2473-2478), progress parsing, and cancellation.
+//
+// Worker spawn follow-up (app shell, exact shape; NOT implemented
+// here): capture `GenerationToken::new(pool.work_generation())` when a
+// job is planned; on a worker thread (never the UI thread) lock the
+// queue (however the shell shares `MediaPool::proxy_queue`), call
+// [`ProxyQueue::claim_next`], copy the claimed job's paths via
+// [`ProxyQueue::job_for`] under the same lock, then unlock *before*
+// spawning. Create `proxy_dir` (`create_dir_all`, ingest.rs
+// 2380-2381) and pick a per-run `.part` output next to
+// `ProxyJob::proxy_path` (2390-2396). Compute `opts.scale` from the
+// pooled item's probed width/height with lane (a)'s
+// `proxy_dimensions`/`even_dim` logic (682-706/671-678), or `None`
+// when unprobed. Build `argv = build_proxy_args(ffmpeg, &job.source_path,
+// &part, &opts)` and spawn split at element 0 --
+// `Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::null())
+// .stdout(Stdio::piped()).stderr(Stdio::piped())`, plus Windows
+// `CREATE_NO_WINDOW` (whisper_sidecar.rs 1394-1401) -- draining stdout
+// (`-progress pipe:1`, parse `out_time_us`/`out_time_ms` like ingest.rs
+// 1615-1632) and stderr concurrently on helper threads (the
+// `run_ffmpeg_encode` shape, ingest.rs 2257-2358) so neither pipe can
+// deadlock the child. On exit 0, rename `.part` over
+// `job.proxy_path` (Windows-safe overwrite, 1698-1701/2461), then
+// under the queue lock call [`ProxyQueue::finish`] with `Ok(())` and,
+// only if the captured generation is still current
+// ([`MediaPool::is_generation_current`]), attach by setting the item's
+// [`MediaItem::proxy_path`]. On failure cleanup the `.part`, retry
+// once with `opts.hwaccel = false` (2445-2451), then `finish` with
+// `Err(stderr_tail)`; `finish` only transitions `Running` jobs, so a
+// late/duplicate result is discarded by the queue itself.
+
+/// Options for [`build_proxy_args`]: the explicit target size (if any),
+/// the libx264 quality/speed pair, and the lane-(a) toggles (hwaccel
+/// first attempt, audio strip) plus the encode thread budget.
+///
+/// Field values are passed through verbatim -- see the section note
+/// for the citations and the caller-owned validity rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyOptions {
+    /// Explicit output frame size `(width, height)` in pixels, already
+    /// computed by the caller (see the section note, deviation 2).
+    /// `Some((w, h))` with both > 0 emits
+    /// `-vf scale=<w>:<h>:flags=bicubic,format=yuv420p`; `None` (the
+    /// default) or any zero dimension emits `-vf format=yuv420p` only.
+    pub scale: Option<(u32, u32)>,
+    /// libx264 constant-rate-factor quality, verbatim after `-crf`.
+    /// Default 24 (ingest.rs line 1533).
+    pub crf: u8,
+    /// libx264 speed preset name, verbatim after `-preset`. Default
+    /// `"veryfast"` (ingest.rs line 1533).
+    pub preset: String,
+    /// Emit `-hwaccel auto` before `-i` (the first-attempt decode
+    /// accel of ingest.rs 1518-1521; the worker's software retry sets
+    /// this `false`, ingest.rs 2448-2450). Default `true`.
+    pub hwaccel: bool,
+    /// Strip audio: `-an` and no AAC args (ingest.rs 1527-1541).
+    /// Default `false` (keep: `-map 0:a:0?` + AAC 128k).
+    pub strip_audio: bool,
+    /// Value emitted after `-threads`, verbatim. Default `0`
+    /// (ffmpeg/libx264 auto; section note deviation 3).
+    pub threads: u32,
+}
+
+impl Default for ProxyOptions {
+    /// Lane-(a) defaults (ingest.rs line 1533): crf 24, preset
+    /// `"veryfast"`, hwaccel on, audio kept, `-threads 0`, and no
+    /// explicit scale (`None` -- the caller sizes from probed
+    /// dimensions; see the section note, deviation 2).
+    fn default() -> Self {
+        Self {
+            scale: None,
+            crf: 24,
+            preset: "veryfast".to_string(),
+            hwaccel: true,
+            strip_audio: false,
+            threads: 0,
+        }
+    }
+}
+
+/// Build the full ffmpeg argv (program included as element 0) that
+/// generates the proxy at `proxy` from `source`, mirroring the tauri
+/// ingest queue lane's h264 profile arg-for-arg (ingest.rs lines
+/// 1498-1596; see the section note above for the full citation map,
+/// the second tauri lane that was not ported, and every deviation).
+///
+/// Pure: no filesystem, process, environment or clock access, and no
+/// validation (empty paths and out-of-range crf/preset/dimensions are
+/// passed through; a zero scale dimension selects the no-scale form).
+/// The frame rate is never converted and no fps filter is emitted --
+/// neither tauri lane alters fps. Spawn shape for the follow-up
+/// worker: `Command::new(&argv[0]).args(&argv[1..])` (section note).
+pub fn build_proxy_args(
+    ffmpeg: &Path,
+    source: &Path,
+    proxy: &Path,
+    opts: &ProxyOptions,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![ffmpeg.as_os_str().to_os_string()];
+    // Ingest prefix (ingest.rs 1514-1517), with the hwaccel toggle of
+    // the first attempt / software retry (1518-1521).
+    args.extend(
+        ["-y", "-hide_banner", "-nostdin", "-loglevel", "error"]
+            .iter()
+            .map(|arg| OsString::from(*arg)),
+    );
+    if opts.hwaccel {
+        args.push("-hwaccel".into());
+        args.push("auto".into());
+    }
+    args.push("-i".into());
+    args.push(source.as_os_str().to_os_string());
+    args.push("-threads".into());
+    args.push(opts.threads.to_string().into());
+    // Video filter: lane (a) `scale=...:flags=bicubic` chain segment
+    // plus `format=yuv420p` (1503, 1549-1550); no scale segment when
+    // unsized (deviation 2).
+    let vf = match opts.scale {
+        Some((width, height)) if width > 0 && height > 0 => {
+            format!("scale={width}:{height}:flags=bicubic,format=yuv420p")
+        }
+        _ => "format=yuv420p".to_string(),
+    };
+    args.push("-vf".into());
+    args.push(vf.into());
+    args.push("-map".into());
+    args.push("0:v:0".into());
+    // Audio map (1527-1532): strip replaces it with `-an`.
+    if opts.strip_audio {
+        args.push("-an".into());
+    } else {
+        args.push("-map".into());
+        args.push("0:a:0?".into());
+    }
+    // Video encoder (1533-1536): codec/preset/crf from opts, then the
+    // fixed `-g 12 -bf 0` of the lane.
+    args.push("-c:v".into());
+    args.push("libx264".into());
+    args.push("-preset".into());
+    args.push(opts.preset.as_str().into());
+    args.push("-crf".into());
+    args.push(opts.crf.to_string().into());
+    args.push("-g".into());
+    args.push("12".into());
+    args.push("-bf".into());
+    args.push("0".into());
+    // Audio encoder (1540), suppressed entirely when stripping.
+    if !opts.strip_audio {
+        args.push("-c:a".into());
+        args.push("aac".into());
+        args.push("-b:a".into());
+        args.push("128k".into());
+    }
+    args.extend(
+        ["-movflags", "+faststart", "-f", "mp4"]
+            .iter()
+            .map(|arg| OsString::from(*arg)),
+    );
+    args.push(proxy.as_os_str().to_os_string());
+    // Machine-readable progress on stdout (1592-1594), after <out>.
+    args.extend(
+        ["-progress", "pipe:1", "-nostats"]
+            .iter()
+            .map(|arg| OsString::from(*arg)),
+    );
+    args
+}
+
+/// Proxy output path for `source` inside `proxy_dir`:
+/// `<proxy_dir>/<stem>.proxy.mp4`, where `<stem>` is `source`'s file
+/// stem (final extension stripped: `archive.tar.mp4` ->
+/// `archive.tar.proxy.mp4`, extensionless `clip` -> `clip`), falling
+/// back to the full file name and then to `"media"` when the source
+/// has neither (e.g. a root or empty path). Pure: the directory is
+/// not created and nothing is checked on disk.
+///
+/// Documented naming deviation: tauri's ingest lane names proxies
+/// `proxy_file_name` = `<safe_stem>-<shortId8>_<token>_proxy.(mp4|mov)`
+/// (ingest.rs 769-775, token at 740-767, stem sanitizer at 715-738),
+/// which needs the media id and profile -- neither is in this
+/// signature, so the collision-free id/token suffix cannot be formed.
+/// The `<stem>.proxy.mp4` choice keeps the source stem verbatim
+/// (spaces included) under one directory; two same-stem sources from
+/// different folders would collide there, which the follow-up
+/// worker/UI (which does have the id/profile) may revisit by passing
+/// a different `proxy_dir` or renaming -- [`ProxyJob`] stores the
+/// full path, so the queue shape does not depend on this choice.
+pub fn proxy_output_path(source: &Path, proxy_dir: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .filter(|stem| !stem.is_empty())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .or_else(|| {
+            source
+                .file_name()
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "media".to_string());
+    proxy_dir.join(format!("{stem}.proxy.mp4"))
+}
+
+/// Plan (but do not enqueue) a proxy generation for `media_id`:
+/// `Some(ProxyJob { state: Queued, source_path: <the item's original
+/// path>, proxy_path: proxy_output_path(..) })` when the item exists
+/// in `pool` and [`ProxyQueue::job_for`] holds no job for it in any
+/// state; `None` when the item is unknown or a job already exists.
+///
+/// Pure: takes `&MediaPool`, mutates nothing and enqueues nothing --
+/// the caller enqueues the returned job's fields via
+/// [`ProxyQueue::enqueue`] (which re-dedupes, and replaces a
+/// `Done`/`Failed` job in place, so explicit regeneration after a
+/// finish goes through `enqueue`, not back through this planner; a
+/// finished job therefore also yields `None` here). `source_path` is
+/// always [`MediaItem::path`], never the effective/proxy path (no
+/// proxy-of-a-proxy; see [`ProxyJob`]). No kind/probe gate is applied
+/// (the queue keys any [`MediaId`]; the spawn worker is where a
+/// non-video source fails probing, ingest.rs 2376-2379), and an
+/// already-attached [`MediaItem::proxy_path`] does not block planning
+/// a fresh destination -- callers wanting skip-if-present check
+/// [`effective_source_path`] themselves.
+pub fn plan_proxy_job(pool: &MediaPool, media_id: MediaId, proxy_dir: &Path) -> Option<ProxyJob> {
+    let item = pool.get(media_id)?;
+    if pool.proxy_queue.job_for(media_id).is_some() {
+        return None;
+    }
+    Some(ProxyJob {
+        media_id,
+        source_path: item.path.clone(),
+        proxy_path: proxy_output_path(&item.path, proxy_dir),
+        state: ProxyJobState::Queued,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Media thumbnail sidecar (T903)
 // ---------------------------------------------------------------------------
 //
@@ -2502,6 +3075,27 @@ pub struct MediaPool {
     /// above (same no-literal construction argument).
     /// [`Self::clear`] leaves it untouched, like `filter_query`.
     pub new_bin_name: String,
+    /// Proxy generation queue (T2193; MIGRATION 3.17.2 groundwork):
+    /// pure runtime state for pending/running proxy generations (see
+    /// [`ProxyQueue`]); the ffmpeg spawn and panel UI that would
+    /// claim jobs from it and attach results to
+    /// [`MediaItem::proxy_path`] are follow-ups (see the proxy-queue
+    /// section note above). Pub like `view_mode`/`bin_filter` above
+    /// (pool-level state callers read/write directly): pools are
+    /// built via [`Self::new`] / `Default` (T1836 verified no
+    /// exhaustive `MediaPool { .. }` literal exists in this file or
+    /// the crate; that grep still finds only this struct definition
+    /// and its `impl` blocks), and `MediaPool` has *no* manual
+    /// `Clone`/`Debug`/`PartialEq` impls to update for the new field
+    /// (it is `#[derive(Default)]` only, and deliberately not
+    /// `Clone`/`Debug` -- it owns the probe receiver), so the derive
+    /// defaults this to an empty queue via `ProxyQueue`'s manual
+    /// `Default` impl. Unlike the panel-state fields above,
+    /// [`Self::clear`] resets it (with the items/bins it keys
+    /// against): jobs left over from before a pool switch would be
+    /// stale, and a stale `Running` job would block
+    /// [`ProxyQueue::claim_next`]'s single-flight claim forever.
+    pub proxy_queue: ProxyQueue,
 }
 
 /// Sort order for [`MediaPool::sorted_items`].
@@ -3395,8 +3989,10 @@ impl MediaPool {
         format_duration(self.total_probed_duration_sec())
     }
 
-    /// Drop all items, bins and bin assignments, and probe
-    /// bookkeeping (a late probe result for a dropped id is ignored
+    /// Drop all items, bins and bin assignments, the proxy queue
+    /// (T2193: its jobs key against the dropped items' [`MediaId`]s,
+    /// and a stale `Running` job would block all future claims),
+    /// and probe bookkeeping (a late probe result for a dropped id is ignored
     /// on arrival; a re-added same-path item starts unassigned). The
     /// bin-id counter is *not* reset, so a post-clear bin never
     /// reuses a pre-clear bin's id within this pool. Sort/filter/view-mode
@@ -3417,6 +4013,7 @@ impl MediaPool {
         self.probe_done.clear();
         self.bins.clear();
         self.item_bin.clear();
+        self.proxy_queue = ProxyQueue::new();
         if matches!(self.bin_filter, MediaPoolBinFilter::Bin(_)) {
             self.bin_filter = MediaPoolBinFilter::All;
         }
@@ -4830,6 +5427,434 @@ mod tests {
         let other = MediaItem::new("/media/clip.mp4");
         assert_ne!(other, item);
         assert_ne!(format!("{:?}", item), format!("{:?}", other));
+    }
+
+    #[test]
+    fn proxy_queue_new_and_default_are_empty() {
+        // T2193: `new()` and the manual `Default` agree, and every
+        // operation on an empty queue is a harmless no-op.
+        for queue in [ProxyQueue::new(), ProxyQueue::default()] {
+            assert!(queue.is_empty());
+            assert_eq!(queue.len(), 0);
+            assert_eq!(queue.next_queued(), None);
+            assert_eq!(queue.job_for(MediaId(101)), None);
+        }
+        let mut queue = ProxyQueue::new();
+        assert_eq!(queue.claim_next(), None);
+        assert!(!queue.finish(MediaId(101), Ok(())));
+        assert!(!queue.finish(MediaId(101), Err("boom".to_string())));
+        assert_eq!(queue.clear_finished(), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn proxy_queue_enqueue_dedupes_active_and_requeues_finished_in_place() {
+        // T2193: dedupe by media_id -- Queued/Running reject a second
+        // enqueue unchanged; Done/Failed are replaced in place (new
+        // paths, back to Queued, same queue position) and requeue.
+        let a = MediaId(101);
+        let b = MediaId(102);
+        let mut queue = ProxyQueue::new();
+
+        assert!(queue.enqueue(
+            a,
+            PathBuf::from("/media/a.mp4"),
+            PathBuf::from("/media/proxies/a.mp4"),
+        ));
+        assert_eq!(queue.len(), 1);
+        let job = queue.job_for(a).expect("job a queued");
+        assert_eq!(job.media_id, a);
+        assert_eq!(job.source_path, PathBuf::from("/media/a.mp4"));
+        assert_eq!(job.proxy_path, PathBuf::from("/media/proxies/a.mp4"));
+        assert_eq!(job.state, ProxyJobState::Queued);
+
+        // Queued: a second enqueue (even with different paths) is
+        // refused and changes nothing.
+        assert!(!queue.enqueue(
+            a,
+            PathBuf::from("/media/other.mp4"),
+            PathBuf::from("/media/proxies/other.mp4"),
+        ));
+        assert_eq!(queue.len(), 1);
+        let job = queue.job_for(a).expect("job a still queued");
+        assert_eq!(job.source_path, PathBuf::from("/media/a.mp4"));
+        assert_eq!(job.proxy_path, PathBuf::from("/media/proxies/a.mp4"));
+        assert_eq!(job.state, ProxyJobState::Queued);
+
+        assert!(queue.enqueue(b, "/media/b.mp4", "/media/proxies/b.mp4"));
+
+        // Running: still refused, unchanged.
+        assert_eq!(queue.claim_next(), Some(a));
+        assert!(!queue.enqueue(
+            a,
+            PathBuf::from("/media/other.mp4"),
+            PathBuf::from("/media/proxies/other.mp4"),
+        ));
+        let job = queue.job_for(a).expect("job a running");
+        assert_eq!(job.proxy_path, PathBuf::from("/media/proxies/a.mp4"));
+        assert_eq!(job.state, ProxyJobState::Running);
+
+        // Failed: re-enqueue replaces paths, requeues, and keeps the
+        // job's position (it is ahead of b, so it is next again).
+        assert!(queue.finish(a, Err("ffmpeg missing".to_string())));
+        assert_eq!(
+            queue.job_for(a).expect("job a failed").state,
+            ProxyJobState::Failed("ffmpeg missing".to_string())
+        );
+        assert!(queue.enqueue(
+            a,
+            PathBuf::from("/media/a2.mp4"),
+            PathBuf::from("/media/proxies/a2.mp4"),
+        ));
+        assert_eq!(queue.len(), 2);
+        let job = queue.job_for(a).expect("job a requeued");
+        assert_eq!(job.source_path, PathBuf::from("/media/a2.mp4"));
+        assert_eq!(job.proxy_path, PathBuf::from("/media/proxies/a2.mp4"));
+        assert_eq!(job.state, ProxyJobState::Queued);
+        assert_eq!(queue.next_queued().expect("a first").media_id, a);
+        assert_eq!(queue.claim_next(), Some(a));
+
+        // Done: also replaced + requeued in place.
+        assert!(queue.finish(a, Ok(())));
+        assert_eq!(queue.job_for(a).expect("job a done").state, ProxyJobState::Done);
+        assert!(queue.enqueue(a, "/media/a3.mp4", "/media/proxies/a3.mp4"));
+        assert_eq!(queue.len(), 2);
+        let job = queue.job_for(a).expect("job a requeued again");
+        assert_eq!(job.source_path, PathBuf::from("/media/a3.mp4"));
+        assert_eq!(job.proxy_path, PathBuf::from("/media/proxies/a3.mp4"));
+        assert_eq!(job.state, ProxyJobState::Queued);
+        assert_eq!(queue.next_queued().expect("a first again").media_id, a);
+    }
+
+    #[test]
+    fn proxy_queue_claim_next_is_fifo_and_single_flight() {
+        // T2193: claim flips the first Queued job to Running; while
+        // any job is Running every further claim refuses with None
+        // (export-queue T973 claim semantics), even though
+        // `next_queued` still reports the queued job behind it.
+        let (a, b) = (MediaId(201), MediaId(202));
+        let mut queue = ProxyQueue::new();
+        assert!(queue.enqueue(a, "/media/a.mp4", "/media/proxies/a.mp4"));
+        assert!(queue.enqueue(b, "/media/b.mp4", "/media/proxies/b.mp4"));
+
+        assert_eq!(queue.next_queued().expect("a queued").media_id, a);
+        assert_eq!(queue.claim_next(), Some(a));
+        assert_eq!(queue.job_for(a).expect("a running").state, ProxyJobState::Running);
+        // Single-flight refusal: no state change for b.
+        assert_eq!(queue.claim_next(), None);
+        assert_eq!(queue.job_for(b).expect("b queued").state, ProxyJobState::Queued);
+        // ...but the snapshot picker still sees b (not a reservation).
+        assert_eq!(queue.next_queued().expect("b queued").media_id, b);
+
+        assert!(queue.finish(a, Ok(())));
+        assert_eq!(queue.claim_next(), Some(b));
+        assert!(queue.finish(b, Err("boom".to_string())));
+        assert_eq!(
+            queue.job_for(b).expect("b failed").state,
+            ProxyJobState::Failed("boom".to_string())
+        );
+        // Nothing queued any more.
+        assert_eq!(queue.next_queued(), None);
+        assert_eq!(queue.claim_next(), None);
+    }
+
+    #[test]
+    fn proxy_queue_finish_only_transitions_running_jobs() {
+        // T2193: finish on a Queued/Done/Failed/unknown job is a
+        // no-op returning false (a late result must not overwrite a
+        // re-queued or already-finished job).
+        let (a, b) = (MediaId(301), MediaId(302));
+        let mut queue = ProxyQueue::new();
+        assert!(queue.enqueue(a, "/media/a.mp4", "/media/proxies/a.mp4"));
+        assert!(queue.enqueue(b, "/media/b.mp4", "/media/proxies/b.mp4"));
+
+        // Queued: not finishable.
+        assert!(!queue.finish(b, Ok(())));
+        assert_eq!(queue.job_for(b).expect("b queued").state, ProxyJobState::Queued);
+        assert!(!queue.finish(b, Err("early".to_string())));
+        assert_eq!(queue.job_for(b).expect("b queued").state, ProxyJobState::Queued);
+
+        // Unknown id: not finishable.
+        assert!(!queue.finish(MediaId(999), Ok(())));
+
+        assert_eq!(queue.claim_next(), Some(a));
+        assert!(queue.finish(a, Ok(())));
+        assert_eq!(queue.job_for(a).expect("a done").state, ProxyJobState::Done);
+        // Done: a duplicate/late result changes nothing.
+        assert!(!queue.finish(a, Err("late".to_string())));
+        assert_eq!(queue.job_for(a).expect("a done").state, ProxyJobState::Done);
+        assert!(!queue.finish(a, Ok(())));
+
+        assert_eq!(queue.claim_next(), Some(b));
+        assert!(queue.finish(b, Err("boom".to_string())));
+        assert!(!queue.finish(b, Ok(())));
+        assert_eq!(
+            queue.job_for(b).expect("b failed").state,
+            ProxyJobState::Failed("boom".to_string())
+        );
+    }
+
+    #[test]
+    fn proxy_queue_clear_finished_removes_only_done_and_failed() {
+        // T2193: clear_finished (export-queue T2070 semantics)
+        // removes Done/Failed only, returns the count, and leaves
+        // Running/Queued jobs untouched in queue order.
+        let (a, b, c, d) = (MediaId(401), MediaId(402), MediaId(403), MediaId(404));
+        let mut queue = ProxyQueue::new();
+        for id in [a, b, c, d] {
+            assert!(queue.enqueue(
+                id,
+                format!("/media/{id}.mp4"),
+                format!("/media/proxies/{id}.mp4"),
+            ));
+        }
+        assert_eq!(queue.claim_next(), Some(a));
+        assert!(queue.finish(a, Ok(())));
+        assert_eq!(queue.claim_next(), Some(b));
+        assert!(queue.finish(b, Err("boom".to_string())));
+        assert_eq!(queue.claim_next(), Some(c)); // c stays Running, d Queued
+
+        assert_eq!(queue.clear_finished(), 2);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.job_for(a), None);
+        assert_eq!(queue.job_for(b), None);
+        assert_eq!(queue.job_for(c).expect("c running").state, ProxyJobState::Running);
+        assert_eq!(queue.job_for(d).expect("d queued").state, ProxyJobState::Queued);
+        assert_eq!(queue.next_queued().expect("d queued").media_id, d);
+        // Idempotent when nothing else is finished.
+        assert_eq!(queue.clear_finished(), 0);
+
+        // The survivors keep their order: after c finishes, d is the
+        // only claimable job, and clearing then takes c alone.
+        assert!(queue.finish(c, Ok(())));
+        assert_eq!(queue.claim_next(), Some(d));
+        assert_eq!(queue.clear_finished(), 1);
+        assert_eq!(queue.job_for(c), None);
+        assert_eq!(queue.job_for(d).expect("d running").state, ProxyJobState::Running);
+    }
+
+    #[test]
+    fn media_pool_proxy_queue_defaults_empty_and_clear_resets_it() {
+        // T2193: the pool field defaults empty via derive(Default)
+        // (both constructors), accepts jobs for pooled items, and
+        // `clear()` drops the queue with the items it keys against.
+        for pool in [MediaPool::new(), MediaPool::default()] {
+            assert!(pool.proxy_queue.is_empty());
+            assert_eq!(pool.proxy_queue.len(), 0);
+        }
+
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/clip.mp4");
+        let source_path = pool
+            .get(id)
+            .expect("clip pooled")
+            .path
+            .as_path()
+            .to_path_buf();
+        assert!(pool
+            .proxy_queue
+            .enqueue(id, source_path, PathBuf::from("/media/proxies/clip.mp4")));
+        assert_eq!(pool.proxy_queue.claim_next(), Some(id));
+
+        pool.clear();
+        assert!(pool.is_empty());
+        assert!(pool.proxy_queue.is_empty());
+        assert_eq!(pool.proxy_queue.job_for(id), None);
+        // No stale Running job survives to block the flight slot.
+        assert_eq!(pool.proxy_queue.claim_next(), None);
+    }
+
+    #[test]
+    fn proxy_options_default_mirrors_tauri_ingest_h264() {
+        // T2215: lane (a) constants (ingest.rs line 1533), not lane
+        // (b)'s medium preset (media_ops.rs lines 125-128).
+        let opts = ProxyOptions::default();
+        assert_eq!(opts.scale, None);
+        assert_eq!(opts.crf, 24);
+        assert_eq!(opts.preset, "veryfast");
+        assert!(opts.hwaccel);
+        assert!(!opts.strip_audio);
+        assert_eq!(opts.threads, 0);
+    }
+
+    #[test]
+    fn build_proxy_args_golden_argv_with_spaces_in_paths() {
+        // T2215: full golden argv for the lane-(a) h264 form
+        // (ingest.rs 1498-1596): program first, each path one element
+        // (spaces preserved verbatim, no quoting), `-progress pipe:1`
+        // after the output. 1920x1080 is the even half-size of a
+        // 3840x2160 source under `proxy_dimensions` (ingest.rs 682-706).
+        let os = |parts: &[&str]| -> Vec<OsString> {
+            parts.iter().map(|part| OsString::from(*part)).collect()
+        };
+        let opts = ProxyOptions {
+            scale: Some((1920, 1080)),
+            threads: 4,
+            ..ProxyOptions::default()
+        };
+        let args = build_proxy_args(
+            Path::new("/opt/ffmpeg/ffmpeg"),
+            Path::new("/media/my clips/interview final.mov"),
+            Path::new("/media/proxies/interview final.proxy.mp4"),
+            &opts,
+        );
+        assert_eq!(
+            args,
+            os(&[
+                "/opt/ffmpeg/ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-hwaccel",
+                "auto",
+                "-i",
+                "/media/my clips/interview final.mov",
+                "-threads",
+                "4",
+                "-vf",
+                "scale=1920:1080:flags=bicubic,format=yuv420p",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "24",
+                "-g",
+                "12",
+                "-bf",
+                "0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                "/media/proxies/interview final.proxy.mp4",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+            ])
+        );
+    }
+
+    #[test]
+    fn build_proxy_args_strip_audio_no_hwaccel_and_unsized_scale() {
+        // T2215: strip audio is `-an` with no map/AAC (ingest.rs
+        // 1527-1541), hwaccel off drops the pair (software retry), and
+        // an unsized (or zero-dimension) scale is `format=yuv420p` only.
+        let args = build_proxy_args(
+            Path::new("ffmpeg"),
+            Path::new("a.mov"),
+            Path::new("a.proxy.mp4"),
+            &ProxyOptions {
+                crf: 28,
+                preset: "fast".to_string(),
+                hwaccel: false,
+                strip_audio: true,
+                ..ProxyOptions::default()
+            },
+        );
+        assert!(args.contains(&OsString::from("-an")), "{args:?}");
+        assert!(!args.contains(&OsString::from("-hwaccel")), "{args:?}");
+        assert!(!args.contains(&OsString::from("aac")), "{args:?}");
+        assert!(!args.contains(&OsString::from("0:a:0?")), "{args:?}");
+        let vf_at = args
+            .iter()
+            .position(|arg| arg.to_str() == Some("-vf"))
+            .expect("-vf present");
+        assert_eq!(args[vf_at + 1], OsString::from("format=yuv420p"));
+
+        // Zero dimension is treated as unsized, never emitted.
+        let zero = build_proxy_args(
+            Path::new("ffmpeg"),
+            Path::new("a.mov"),
+            Path::new("a.proxy.mp4"),
+            &ProxyOptions {
+                scale: Some((0, 720)),
+                ..ProxyOptions::default()
+            },
+        );
+        let zero_vf_at = zero
+            .iter()
+            .position(|arg| arg.to_str() == Some("-vf"))
+            .expect("-vf present");
+        assert_eq!(zero[zero_vf_at + 1], OsString::from("format=yuv420p"));
+    }
+
+    #[test]
+    fn proxy_output_path_cases() {
+        // T2215: `<stem>.proxy.mp4` under the proxy dir (documented
+        // deviation from tauri's id/token naming, ingest.rs 769-775).
+        let dir = Path::new("/media/proxies");
+        assert_eq!(
+            proxy_output_path(Path::new("/media/my clips/interview final.mov"), dir),
+            PathBuf::from("/media/proxies/interview final.proxy.mp4")
+        );
+        assert_eq!(
+            proxy_output_path(Path::new("/media/archive.tar.mp4"), dir),
+            PathBuf::from("/media/proxies/archive.tar.proxy.mp4")
+        );
+        assert_eq!(
+            proxy_output_path(Path::new("/media/clip"), dir),
+            PathBuf::from("/media/proxies/clip.proxy.mp4")
+        );
+        assert_eq!(
+            proxy_output_path(Path::new("/"), dir),
+            PathBuf::from("/media/proxies/media.proxy.mp4")
+        );
+        assert_eq!(
+            proxy_output_path(Path::new("clip.mp4"), Path::new("proxies")),
+            PathBuf::from("proxies/clip.proxy.mp4")
+        );
+    }
+
+    #[test]
+    fn plan_proxy_job_builds_queued_job_and_dedupes() {
+        // T2215: planning is pure (pool queue untouched), builds a
+        // Queued job from the item's original path + planned output,
+        // and refuses when the item is unknown or any job exists.
+        let mut pool = MediaPool::new();
+        let id = pool.add_path("/media/my clip.mov");
+        let dir = Path::new("/media/proxies");
+
+        let planned = plan_proxy_job(&pool, id, dir).expect("plan for pooled item");
+        assert_eq!(
+            planned,
+            ProxyJob {
+                media_id: id,
+                source_path: PathBuf::from("/media/my clip.mov"),
+                proxy_path: PathBuf::from("/media/proxies/my clip.proxy.mp4"),
+                state: ProxyJobState::Queued,
+            }
+        );
+        // Pure: nothing enqueued, and re-planning is idempotent.
+        assert!(pool.proxy_queue.is_empty());
+        assert_eq!(plan_proxy_job(&pool, id, dir), Some(planned));
+
+        // Unknown item: no plan.
+        assert_eq!(
+            plan_proxy_job(&pool, media_id_for_path(Path::new("/media/nope.mp4")), dir),
+            None
+        );
+
+        // Dedupe: once a job exists (Queued, then Done) planning refuses.
+        assert!(pool.proxy_queue.enqueue(
+            id,
+            PathBuf::from("/media/my clip.mov"),
+            PathBuf::from("/media/proxies/my clip.proxy.mp4"),
+        ));
+        assert_eq!(plan_proxy_job(&pool, id, dir), None);
+        assert_eq!(pool.proxy_queue.claim_next(), Some(id));
+        assert!(pool.proxy_queue.finish(id, Ok(())));
+        assert_eq!(plan_proxy_job(&pool, id, dir), None);
     }
 
     #[test]
