@@ -2841,6 +2841,11 @@ pub struct NativeEditorApp {
     /// Last `settings.autosave` value pushed to the handle, so the
     /// per-frame live toggle calls `set_enabled` only on change.
     autosave_enabled_applied: Option<bool>,
+    /// Interval the running worker was spawned with
+    /// ([`Self::autosave_interval_for_settings`]); `None` when no
+    /// worker is running. Lets a settings save tell an interval
+    /// change from an unchanged respawn.
+    autosave_interval_applied: Option<Duration>,
     /// Project path the welcome recovery offer was last checked for
     /// (T1250 §8); `None` forces a re-check on next Welcome frame.
     welcome_recovery_checked_for: Option<PathBuf>,
@@ -3201,6 +3206,7 @@ impl NativeEditorApp {
             autosave_snapshot_pending: false,
             autosave_last_snapshot: None,
             autosave_enabled_applied: None,
+            autosave_interval_applied: None,
             welcome_recovery_checked_for: None,
             close_prompt_open: false,
             last_window_title: None,
@@ -3925,10 +3931,58 @@ impl NativeEditorApp {
         self.autosave_snapshot_pending = false;
         self.autosave_last_snapshot = None;
         self.autosave_enabled_applied = None;
+        self.autosave_interval_applied = None;
+    }
+
+    /// Gap 3.11.2 (T2406): the `settings.autosave_interval_sec`
+    /// preference as a [`Duration`] for the autosave worker, via the
+    /// existing [`settings::autosave_interval_duration`] re-clamp
+    /// (60..=1800s; a default-constructed/missing value is 300s, an
+    /// out-of-range stored `u64` re-clamps without mutating the
+    /// stored field). Pure; the `audio_device_for_settings` pattern.
+    pub(crate) fn autosave_interval_for_settings(
+        settings: &settings::Settings,
+    ) -> Duration {
+        settings::autosave_interval_duration(settings)
+    }
+
+    /// Gap 3.11.2 (T2406): restart the autosave worker after a
+    /// settings-window save when the autosave enabled flag or the
+    /// (clamped) interval changed vs the pre-render capture in
+    /// `settings_window`; unchanged values leave the running worker
+    /// (and its snapshot slot) untouched. Enabled-only changes also
+    /// flow through the per-frame `set_enabled` toggle in `update`,
+    /// but the respawn here re-seeds both gates atomically with the
+    /// new interval. Pending snapshot demand (coalesced refresh
+    /// owed, or the handle dirty) is re-snapshotted + re-marked into
+    /// the fresh worker so the respawn cannot drop an unsaved edit;
+    /// a clean worker stays clean. No-op respawn when no project
+    /// gates pass (mirrors `restart_autosave_worker`).
+    fn restart_autosave_worker_if_settings_changed(
+        &mut self,
+        autosave_before: bool,
+        interval_before: Duration,
+    ) {
+        let interval = Self::autosave_interval_for_settings(&self.settings);
+        if self.settings.autosave == autosave_before && interval == interval_before {
+            return;
+        }
+        let had_pending_demand = self.autosave_snapshot_pending
+            || self
+                .autosave_worker
+                .as_ref()
+                .is_some_and(|h| h.needs_autosave());
+        self.restart_autosave_worker();
+        if had_pending_demand && self.autosave_worker.is_some() {
+            self.refresh_autosave_snapshot();
+            if let Some(h) = &self.autosave_worker {
+                h.mark_dirty();
+            }
+        }
     }
 
     /// (Re)spawn the autosave worker for the current project (T1250 §4,
-    /// §6.1/§6.2 — the only `spawn_autosave_worker` site). Gates: `None`
+    /// §6.1/§6.2 — the only `spawn_autosave_worker_with_interval` site). Gates: `None`
     /// without a typed model or with an empty project path (never spawn
     /// CWD-relative). The worker closure captures a fresh latest-wins
     /// `Arc<Mutex<Option<String>>>` slot + owned path; it locks only to
@@ -3951,7 +4005,12 @@ impl NativeEditorApp {
         let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let worker_slot = Arc::clone(&slot);
         let worker_path = path.clone();
-        let handle = crate::autosave::spawn_autosave_worker(
+        // Gap 3.11.2 (T2406): pace the worker from the persisted
+        // `settings.autosave_interval_sec` preference (re-clamped
+        // 60..=1800s by `autosave_interval_duration`, and again by
+        // the spawn sanitizer) instead of the fixed default.
+        let interval = Self::autosave_interval_for_settings(&self.settings);
+        let handle = crate::autosave::spawn_autosave_worker_with_interval(
             move || {
                 let snapshot = {
                     let guard = worker_slot
@@ -3977,11 +4036,12 @@ impl NativeEditorApp {
                         e
                     })
             },
-            crate::autosave::DEFAULT_INTERVAL_SEC * 1000,
+            interval,
         );
         let enabled = self.settings.autosave;
         handle.set_enabled(enabled);
         self.autosave_enabled_applied = Some(enabled);
+        self.autosave_interval_applied = Some(interval);
         self.autosave_worker = Some(handle);
         self.autosave_snapshot = Some(slot);
         self.autosave_path = Some(path);
@@ -4499,6 +4559,12 @@ impl NativeEditorApp {
         // Clone the translator so the closure does not borrow `self`
         // while `self.settings` is borrowed mutably.
         let translator = self.i18n.clone();
+        // Gap 3.11.2 (T2406): capture the autosave gate/interval
+        // pre-render so the changed branch below can respawn the
+        // worker only when one of them actually moved.
+        let autosave_before = self.settings.autosave;
+        let autosave_interval_before =
+            Self::autosave_interval_for_settings(&self.settings);
         let changed = settings::render_settings_window(
             ctx,
             &mut self.settings,
@@ -4534,6 +4600,13 @@ impl NativeEditorApp {
             // `mcp_require_confirmation`); takes effect in the
             // running server without a restart.
             self.apply_mcp_confirmation_policy();
+            // Gap 3.11.2 (T2406): if this save toggled `autosave`
+            // or edited `autosave_interval_sec`, respawn the
+            // worker at the new interval (no-op when unchanged).
+            self.restart_autosave_worker_if_settings_changed(
+                autosave_before,
+                autosave_interval_before,
+            );
         }
     }
 
@@ -10441,6 +10514,31 @@ impl NativeEditorApp {
                 }
                 self.screen = welcome::AppScreen::Editor;
                 self.status_line = format!("Opened {name} ({}){lock_note}", path.display());
+                // T2412 (T2366 #7): a successful open makes this
+                // project the most-recent one. `touch_recent_project`
+                // only reorders the in-memory welcome list (and
+                // follows the selection); it does not persist — and
+                // `welcome.refresh()` must NOT follow, since a rescan
+                // would replace the MRU order with the scan's mtime
+                // order. The failure arm below never touches. Reuse
+                // the scanned entry when present so its name /
+                // modified metadata survive verbatim; otherwise build
+                // one exactly as `scan_recent_projects_in_dir` does.
+                let entry = self
+                    .welcome
+                    .recent
+                    .iter()
+                    .find(|recent| recent.path == path)
+                    .cloned()
+                    .unwrap_or_else(|| welcome::RecentProject {
+                        name: path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        path: path.clone(),
+                        modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                    });
+                self.welcome.touch_recent_project(entry);
                 true
             }
             Err(e) => {
@@ -24449,6 +24547,69 @@ mod tests {
         app.shutdown_autosave_worker();
         app.project_lock = None;
         assert!(!lock_path.exists(), "dropping the guard releases the lock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_open_touches_recent_project_and_failed_open_does_not() {
+        // T2412 (T2366 #7): `open_project_path` success moves the
+        // opened project to the front of the in-memory welcome
+        // recents (MRU); a failed load leaves the order untouched.
+        // `touch_recent_project` is in-memory only (welcome.rs
+        // contract), so nothing here asserts settings persistence.
+        let dir = std::env::temp_dir().join(format!(
+            "openreel-t2412-touch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let project_path = dir.join("b.oreel");
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let file = minimal_project_file(&state);
+        project_io::save_project_as(&file, &project_path).expect("seed project file");
+
+        let test_settings = settings::Settings {
+            autosave: false,
+            ..Default::default()
+        };
+        let mut app = NativeEditorApp::blank(test_settings);
+        // Seed recents [A, B] in scan order: opening B must move it
+        // ahead of A even though neither file changed.
+        app.welcome.recent = vec![
+            welcome::RecentProject {
+                name: "a.oreel".to_string(),
+                path: dir.join("a.oreel"),
+                modified: None,
+            },
+            welcome::RecentProject {
+                name: "b.oreel".to_string(),
+                path: project_path.clone(),
+                modified: None,
+            },
+        ];
+        app.welcome.selected = Some(1);
+
+        // Failure arm: no touch.
+        assert!(!app.open_project_path(dir.join("missing.oreel")));
+        assert_eq!(app.welcome.recent[0].name, "a.oreel");
+        assert_eq!(app.welcome.recent[1].name, "b.oreel");
+        assert_eq!(app.welcome.selected, Some(1));
+
+        // Success arm: B first, selection follows it to row 0.
+        assert!(app.open_project_path(project_path.clone()));
+        assert_eq!(app.welcome.recent.len(), 2);
+        assert_eq!(
+            app.welcome.recent[0].path.as_path(),
+            project_path.as_path()
+        );
+        assert_eq!(app.welcome.recent[1].name, "a.oreel");
+        assert_eq!(app.welcome.selected, Some(0));
+
+        app.shutdown_autosave_worker();
+        app.project_lock = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
