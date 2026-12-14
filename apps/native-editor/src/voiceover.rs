@@ -3928,7 +3928,8 @@ mod tests {
         // No name filtering (unlike web listVoiceOverTakes): every
         // RecordedTake is already a take, listed by path.
         let mixed = recorded_takes(&["z.wav", "Music.mp3", "a.wav"]);
-        let paths: Vec<&str> = sorted_takes(&mixed)
+        let sorted_mixed = sorted_takes(&mixed);
+        let paths: Vec<&str> = sorted_mixed
             .iter()
             .map(|take| take.path.as_str())
             .collect();

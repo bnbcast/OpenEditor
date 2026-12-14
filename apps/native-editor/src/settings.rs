@@ -1053,8 +1053,9 @@ mod tests {
             corrupt_backup_path(Path::new(SETTINGS_FILE_NAME)),
             PathBuf::from("settings.json.corrupt.bak")
         );
+        let nested_path = Path::new("nested").join(SETTINGS_FILE_NAME);
         assert_eq!(
-            corrupt_backup_path(Path::new("nested").join(SETTINGS_FILE_NAME)),
+            corrupt_backup_path(&nested_path),
             PathBuf::from("nested").join("settings.json.corrupt.bak")
         );
         // Appended to the full name, not an extension replacement.

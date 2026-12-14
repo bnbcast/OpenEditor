@@ -2977,7 +2977,8 @@ mod tests {
 
         // Input order is the caller's slice order, not builtin order.
         let subset = [*spec("builtin-countdown"), *spec("builtin-slideshow")];
-        let subset_ids: Vec<&str> = summaries_for(&subset)
+        let subset_summaries = summaries_for(&subset);
+        let subset_ids: Vec<&str> = subset_summaries
             .iter()
             .map(|summary| summary.id.as_str())
             .collect();

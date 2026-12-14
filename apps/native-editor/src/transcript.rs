@@ -699,7 +699,7 @@ pub fn matching_word_count(cues: &[TranscriptCueView], query: &str) -> usize {
 /// A match never spans two cues, so both indices always name real token
 /// positions in the one anchored cue. Unlike the web matcher's flat
 /// `wordStart`/`wordEnd`, there is no cross-cue representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptMatch {
     pub cue_index: usize,
     pub word_range: Range<usize>,
@@ -1715,7 +1715,7 @@ impl TranscriptPanelState {
     /// Pure; does not move the cursor.
     pub fn current_match(&self) -> Option<TranscriptMatch> {
         let index = self.match_cursor?;
-        self.search_matches().get(index).copied()
+        self.search_matches().get(index).cloned()
     }
 
     /// Advance the match cursor to the next phrase match (wrap-around:
@@ -1750,7 +1750,7 @@ impl TranscriptPanelState {
             None => matches.len() - 1,
         };
         self.match_cursor = Some(index);
-        matches.get(index).copied()
+        matches.get(index).cloned()
     }
 
     /// Total-count label, preserving the panel's existing display
@@ -2100,7 +2100,7 @@ pub fn render_transcript_panel(
     state.cached_matches_query = state.search_text.clone();
     let active_match = state
         .match_cursor
-        .and_then(|index| phrase_matches.get(index).copied());
+        .and_then(|index| phrase_matches.get(index).cloned());
 
     egui::ScrollArea::vertical()
         .max_height(220.0)

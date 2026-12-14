@@ -4371,12 +4371,13 @@ pub fn timeline_ui_readonly(
             // rates (see `TimelineClip::display_label`); an empty
             // display text (no label, normal speed) paints nothing.
             if rect.width() > 44.0 {
-                let display_text = clip.display_label();
+                let display_text_cow = clip.display_label();
+                let display_text: &str = &display_text_cow;
                 if !display_text.is_empty() {
                     painter.text(
                         Pos2::new(rect.min.x + 6.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        display_text.as_str(),
+                        display_text,
                         FontId::proportional(11.0),
                         text_color_for(fill),
                     );
@@ -6836,17 +6837,17 @@ mod tests {
         assert_eq!(rated("c", 1.0).speed_badge(), None);
         assert_eq!(clip(0, 0.0, 2.0).speed_badge(), None);
         // Badge-only text when the label is empty.
-        assert_eq!(rated("", 2.0).display_label().as_str(), "×2.0");
-        assert_eq!(rated("", 0.5).display_label().as_str(), "×0.5");
+        assert_eq!(&*rated("", 2.0).display_label(), "×2.0");
+        assert_eq!(&*rated("", 0.5).display_label(), "×0.5");
         // Label plus badge; plain label (or empty) at normal speed.
-        assert_eq!(rated("Intro", 2.0).display_label().as_str(), "Intro ×2.0");
-        assert_eq!(rated("Intro", 1.0).display_label().as_str(), "Intro");
-        assert_eq!(rated("", 1.0).display_label().as_str(), "");
+        assert_eq!(&*rated("Intro", 2.0).display_label(), "Intro ×2.0");
+        assert_eq!(&*rated("Intro", 1.0).display_label(), "Intro");
+        assert_eq!(&*rated("", 1.0).display_label(), "");
         // A rate written straight into the pub field is sanitized on read.
         let mut direct = clip(0, 0.0, 2.0);
         direct.speed_rate = 2.0;
         assert_eq!(direct.speed_badge().as_deref(), Some("×2.0"));
-        assert_eq!(direct.display_label().as_str(), "clip ×2.0");
+        assert_eq!(&*direct.display_label(), "clip ×2.0");
     }
 
     #[test]

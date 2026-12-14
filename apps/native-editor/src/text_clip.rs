@@ -2165,6 +2165,7 @@ mod tests {
         assert_eq!(opacity_at(&bad_start, TextAnimation::FadeIn, 0.0, 1.0), 0.0);
         assert_eq!(opacity_at(&bad_start, TextAnimation::None, 0.0, 1.0), 1.0);
         let bad_duration = TextClip {
+            id: "bad-duration".to_string(),
             start_time: 0.0,
             duration: f64::NAN,
             style: TextClipStyle::default(),

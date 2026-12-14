@@ -278,7 +278,7 @@ fn ensure_project_extension(path: &Path) -> PathBuf {
 pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    (&mut file)
         .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {

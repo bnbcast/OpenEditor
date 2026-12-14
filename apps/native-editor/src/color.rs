@@ -741,7 +741,7 @@ pub const HISTOGRAM_BLUE_COLOR: Color32 = Color32::from_rgb(0x00, 0x00, 0xff);
 /// channel (see [`histogram_from_rgba`] for the exact luma formula).
 /// Bin `i` of every array holds the number of pixels whose channel
 /// value is `i`; alpha is never counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbaHistogram {
     /// Counts per red byte value (`0..=255`).
     pub red: [u32; 256],
@@ -754,6 +754,18 @@ pub struct RgbaHistogram {
     /// Pixels counted (`width * height` for [`histogram_from_rgba`]
     /// results; the sum of any one channel's bins for those too).
     pub total_pixels: u64,
+}
+
+impl Default for RgbaHistogram {
+    fn default() -> Self {
+        Self {
+            red: [0; 256],
+            green: [0; 256],
+            blue: [0; 256],
+            luma: [0; 256],
+            total_pixels: 0,
+        }
+    }
 }
 
 impl RgbaHistogram {

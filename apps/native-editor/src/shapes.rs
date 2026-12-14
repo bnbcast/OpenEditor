@@ -1958,7 +1958,7 @@ mod tests {
             // (Byte-quantised colours and binary-fraction rect are
             // exact by construction.)
             assert_eq!(model_to_overlay_clip(&model), overlay, "{kind:?}");
-            assert_eq!(model_to_overlay_clip_strict(&model), Some(overlay), "{kind:?}");
+            assert_eq!(model_to_overlay_clip_strict(&model), Some(overlay.clone()), "{kind:?}");
             // Method forms agree with the free functions.
             assert_eq!(ShapeOverlayClip::from_model(&model), overlay, "{kind:?}");
             assert_eq!(overlay.to_model("track-gfx"), model, "{kind:?}");

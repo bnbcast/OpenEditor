@@ -654,7 +654,7 @@ pub fn load_thumbnail_rgba(sidecar_path: &Path, width: u32, height: u32) -> Opti
         return None;
     }
     let bytes = std::fs::read(sidecar_path).ok()?;
-    (bytes.len() == expected).then_some(bytes)
+    (bytes.len() == expected as usize).then_some(bytes)
 }
 
 /// Grab one frame of `media_path` at `at_sec` and write it as a raw
@@ -721,7 +721,7 @@ pub fn generate_thumbnail_sidecar(
     // The grab already guarantees exactly `expected` bytes or an
     // `Err`; re-check so a future grab change cannot silently write a
     // sidecar [`load_thumbnail_rgba`] would reject as truncated.
-    if rgba.len() != expected {
+    if rgba.len() != expected as usize {
         return Err(format!(
             "ffmpeg produced {} bytes for a {max_w}x{max_h} RGBA thumbnail, \
              expected {expected}",
