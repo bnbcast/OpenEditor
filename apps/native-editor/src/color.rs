@@ -905,6 +905,9 @@ pub fn render_look_presets_panel(ui: &mut Ui, state: &mut EffectState) {
 /// Height (points) allocated by [`render_histogram_section`].
 pub const HISTOGRAM_HEIGHT: f32 = 96.0;
 /// Background painted behind the histogram curves (cf. waveform meter track).
+/// The dark-branch slab colour: [`paint_histogram`] paints the themed
+/// [`scope_slab_colors`] background instead of this constant directly
+/// (equal to it in dark mode; see there).
 pub const HISTOGRAM_BACKGROUND_COLOR: Color32 = Color32::from_rgb(0x33, 0x3a, 0x45);
 /// Stroke color of the red channel curve in [`paint_histogram`].
 pub const HISTOGRAM_RED_COLOR: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
@@ -912,6 +915,50 @@ pub const HISTOGRAM_RED_COLOR: Color32 = Color32::from_rgb(0xff, 0x00, 0x00);
 pub const HISTOGRAM_GREEN_COLOR: Color32 = Color32::from_rgb(0x00, 0xff, 0x00);
 /// Stroke color of the blue channel curve in [`paint_histogram`].
 pub const HISTOGRAM_BLUE_COLOR: Color32 = Color32::from_rgb(0x00, 0x00, 0xff);
+
+/// Blend `color` toward black by `amount` (0 = unchanged, 1 = black;
+/// `amount` clamped to `0.0..=1.0`) — the same local derivation as
+/// `timeline_palette`'s helpers in `timeline.rs`.
+fn scope_slab_darken(color: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let blend = |channel: u8| (channel as f32 * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(blend(color.r()), blend(color.g()), blend(color.b()))
+}
+
+/// Theme-aware scope-slab chrome colours (T2256, theme audit finding 3):
+/// `(background, grid)` for the histogram/vectorscope slabs painted by
+/// [`paint_histogram`] / [`paint_vectorscope`], mirroring
+/// `timeline_palette` (T2235) in `timeline.rs`. The dark branch returns
+/// the EXACT legacy hardcoded colours (background
+/// [`HISTOGRAM_BACKGROUND_COLOR`] / [`VECTORSCOPE_BACKGROUND_COLOR`],
+/// both `0x33, 0x3a, 0x45`; grid `52, 52, 60`, the legacy chrome grid
+/// grey cf. the timeline's `grid_line`) so dark rendering is unchanged;
+/// the light branch seeds from egui's stock light visuals —
+/// `Visuals::light().panel_fill` darkened by `0.07` (cf. the timeline's
+/// light `track_row_alt`) for the recessed slab background and
+/// `Visuals::light().code_bg_color` darkened by `0.25` (cf. its light
+/// `border`) for the grid tone. Neither scope currently paints
+/// gridlines, so the paint entry points consume only the background
+/// component (`.0`), threaded via `ui.visuals().dark_mode`; the grid
+/// component is pinned here for the palette's completeness. Semantic/
+/// data colours are deliberately NOT in here: the histogram channel
+/// traces ([`HISTOGRAM_RED_COLOR`] and friends) and the vectorscope
+/// bin colour ([`VECTORSCOPE_BIN_COLOR`], alpha-scaled per bin) keep
+/// their hues in both themes. Pure.
+pub(crate) fn scope_slab_colors(dark: bool) -> (Color32, Color32) {
+    if dark {
+        (
+            Color32::from_rgb(0x33, 0x3a, 0x45),
+            Color32::from_rgb(52, 52, 60),
+        )
+    } else {
+        let visuals = egui::Visuals::light();
+        (
+            scope_slab_darken(visuals.panel_fill, 0.07),
+            scope_slab_darken(visuals.code_bg_color, 0.25),
+        )
+    }
+}
 
 /// Per-channel 256-bin histogram of an RGBA frame: counts of each
 /// byte value in the red/green/blue channels plus a Rec.709 luma
@@ -1100,8 +1147,10 @@ fn histogram_channel_points(rect: Rect, bins: &[u32; 256], max: u32) -> Vec<Pos2
     points
 }
 
-/// Paints the RGB curves of `hist` as line strips over a
-/// `HISTOGRAM_BACKGROUND_COLOR` track in an exact-size `size` rect,
+/// Paints the RGB curves of `hist` as line strips over a themed
+/// scope-slab track ([`scope_slab_colors`] fed by
+/// `ui.visuals().dark_mode`; the exact `HISTOGRAM_BACKGROUND_COLOR`
+/// in dark mode) in an exact-size `size` rect,
 /// each bin normalised to [`RgbaHistogram::max_value`] (shared across
 /// channels, so relative channel heights stay comparable). A
 /// non-finite or non-positive `size` paints nothing and allocates
@@ -1115,7 +1164,8 @@ pub fn paint_histogram(ui: &mut Ui, hist: &RgbaHistogram, size: Vec2) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::ZERO, HISTOGRAM_BACKGROUND_COLOR);
+    let (slab_bg, _slab_grid) = scope_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, Rounding::ZERO, slab_bg);
     let max = hist.max_value();
     if max == 0 {
         return;
@@ -1181,7 +1231,9 @@ pub const VECTORSCOPE_MAX_PAINT_GRID: usize = 128;
 /// Height (points) allocated by [`render_vectorscope_section`].
 pub const VECTORSCOPE_HEIGHT: f32 = 160.0;
 /// Background painted behind the vectorscope bins (same dark track as
-/// the histogram).
+/// the histogram). The dark-branch slab colour: [`paint_vectorscope`]
+/// paints the themed [`scope_slab_colors`] background instead of this
+/// constant directly (equal to it in dark mode; see there).
 pub const VECTORSCOPE_BACKGROUND_COLOR: Color32 = Color32::from_rgb(0x33, 0x3a, 0x45);
 /// Base colour of the painted bins in [`paint_vectorscope`]; the alpha
 /// of each bin rect scales with its normalized count over this colour.
@@ -1332,8 +1384,10 @@ fn vectorscope_block_count(
     count
 }
 
-/// Paints the bins of `data` as filled rects over a
-/// `VECTORSCOPE_BACKGROUND_COLOR` track in an exact-size `size` rect:
+/// Paints the bins of `data` as filled rects over a themed
+/// scope-slab track ([`scope_slab_colors`] fed by
+/// `ui.visuals().dark_mode`; the exact `VECTORSCOPE_BACKGROUND_COLOR`
+/// in dark mode) in an exact-size `size` rect:
 /// each bin's alpha is its count normalized by the largest painted
 /// block count (`1..=255`, so the densest bin is opaque and fainter
 /// bins blend toward the background). +Cb points right and +Cr points
@@ -1359,7 +1413,8 @@ pub fn paint_vectorscope(ui: &mut Ui, data: &VectorscopeData, size: Vec2) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::ZERO, VECTORSCOPE_BACKGROUND_COLOR);
+    let (slab_bg, _slab_grid) = scope_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, Rounding::ZERO, slab_bg);
     if data.grid == 0 || data.grid.checked_mul(data.grid) != Some(data.bins.len()) {
         return;
     }
@@ -4308,6 +4363,40 @@ mod tests {
         state.enabled = true;
         state.saturation += 1.0;
         assert!(!teal.matches_state(&state));
+    }
+
+    // -- theme-aware scope slabs (T2256) ----------------------------------
+    // Dark branch = the exact legacy hardcoded slab colours, so dark
+    // rendering is pixel-identical; light branch is seeded from egui's
+    // stock `Visuals::light()` fields (mirrors the T2235 timeline
+    // palette tests). The scope paint entry points thread
+    // `ui.visuals().dark_mode` into `scope_slab_colors`.
+
+    #[test]
+    fn scope_slab_colors_dark_branch_equals_legacy_constants() {
+        let (bg, grid) = scope_slab_colors(true);
+        assert_eq!(bg, HISTOGRAM_BACKGROUND_COLOR);
+        assert_eq!(bg, VECTORSCOPE_BACKGROUND_COLOR);
+        assert_eq!(bg, Color32::from_rgb(0x33, 0x3a, 0x45));
+        assert_eq!(grid, Color32::from_rgb(52, 52, 60));
+    }
+
+    #[test]
+    fn scope_slab_colors_light_branch_differs_and_is_visuals_seeded() {
+        let visuals = egui::Visuals::light();
+        let (bg, grid) = scope_slab_colors(false);
+        let (dark_bg, dark_grid) = scope_slab_colors(true);
+        assert_ne!(bg, dark_bg);
+        assert_ne!(grid, dark_grid);
+        assert_ne!(bg, grid);
+        // Seeded from the stock light visuals, darkened analogously to
+        // the timeline palette's light surfaces.
+        assert_eq!(bg, scope_slab_darken(visuals.panel_fill, 0.07));
+        assert_eq!(grid, scope_slab_darken(visuals.code_bg_color, 0.25));
+        // The recessed slab/grid stay distinct from their light seeds
+        // (and hence from the surrounding light panel).
+        assert_ne!(bg, visuals.panel_fill);
+        assert_ne!(grid, visuals.code_bg_color);
     }
 
     // --- histogram ---------------------------------------------------------

@@ -615,9 +615,55 @@ pub const EASING_CURVE_PAINT_SAMPLES: usize = 64;
 /// speed-curve palette is followed.
 pub const EASING_CURVE_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 140, 220);
 
-/// Color of the faint `0.25` / `0.5` / `0.75` grid lines drawn by
-/// [`paint_easing_curve`]: the timeline track gray (`52, 52, 60`).
+/// Legacy (dark) color of the faint `0.25` / `0.5` / `0.75` grid lines
+/// drawn by [`paint_easing_curve`]: the timeline track gray
+/// (`52, 52, 60`). The painter no longer reads this directly — it goes
+/// through [`keyframes_slab_colors`] (the `grid` field, T2258) so the
+/// grid follows the theme; this constant remains the exact dark-branch
+/// value.
 pub const EASING_CURVE_GRID_COLOR: egui::Color32 = egui::Color32::from_rgb(52, 52, 60);
+
+/// Theme-aware chrome colours for the easing-curve slab painted by
+/// [`paint_easing_curve`] (T2258, theme audit #3): the slab background
+/// fill and the faint quarter grid lines — the paint this file used to
+/// hardcode dark. The curve stroke ([`EASING_CURVE_COLOR`]) is a
+/// semantic data colour and is deliberately NOT in here: it keeps its
+/// hue in both themes, as do the timeline's keyframe diamonds (painted
+/// in `timeline.rs`, not here). Pure value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyframesSlabColors {
+    /// Slab background fill, painted behind the grid and curve. In the
+    /// dark branch this is [`egui::Color32::TRANSPARENT`] — the exact
+    /// legacy paint, which allocated the rect but filled nothing — so
+    /// dark rendering is unchanged; in the light branch it is the light
+    /// theme's `panel_fill`, so the slab reads as a panel surface there.
+    pub slab_bg: egui::Color32,
+    /// Faint `0.25` / `0.5` / `0.75` grid lines on both axes.
+    pub grid: egui::Color32,
+}
+
+/// Slab chrome colours for theme `dark` (T2258): the dark branch returns
+/// the EXACT legacy paint (transparent slab, [`EASING_CURVE_GRID_COLOR`]
+/// grid), so dark rendering is pixel-identical to before; the light
+/// branch seeds both fields from `Visuals::light()`, mirroring the
+/// `timeline_palette` derivations in `timeline.rs` (read-only
+/// reference, not called here — that palette is timeline-internal and
+/// this fn takes only the `dark` flag): `panel_fill` for the slab
+/// background and `window_stroke.color` for the grid. Pure.
+pub fn keyframes_slab_colors(dark: bool) -> KeyframesSlabColors {
+    if dark {
+        KeyframesSlabColors {
+            slab_bg: egui::Color32::TRANSPARENT,
+            grid: EASING_CURVE_GRID_COLOR,
+        }
+    } else {
+        let visuals = egui::Visuals::light();
+        KeyframesSlabColors {
+            slab_bg: visuals.panel_fill,
+            grid: visuals.window_stroke.color,
+        }
+    }
+}
 
 /// Cubic-bezier control points `(P1, P2)` for `curve` between the
 /// shared endpoints `(0, 0)` / `(1, 1)` — see the section docs for the
@@ -716,10 +762,11 @@ pub fn easing_curve_points(curve: &EasingCurve, samples: usize) -> Vec<(f32, f32
 /// still allocate (at zero size) and then paint nothing, so the
 /// surrounding layout does not collapse or panic. Painting is
 /// clipped to the allocated rect. Colors are
-/// [`EASING_CURVE_COLOR`] (curve, `2.0` stroke) and
-/// [`EASING_CURVE_GRID_COLOR`] (grid, `1.0` stroke) — this file
-/// painted no shapes before T1709, so the neighboring timeline
-/// palette is followed.
+/// [`EASING_CURVE_COLOR`] (curve, `2.0` stroke — a semantic data
+/// colour, the same in both themes) and the slab chrome from
+/// [`keyframes_slab_colors`] (slab fill, then grid at `1.0` stroke),
+/// read once at entry from `ui.visuals().dark_mode` so the slab
+/// follows the theme (T2258; dark branch = exact legacy paint).
 ///
 /// Call-site with the chosen panel curve:
 ///
@@ -731,6 +778,10 @@ pub fn easing_curve_points(curve: &EasingCurve, samples: usize) -> Vec<(f32, f32
 /// );
 /// ```
 pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Vec2) {
+    // T2258: theme-aware slab chrome read once at paint entry from the
+    // live visuals (dark branch = exact legacy colours). The curve
+    // stroke below stays the semantic `EASING_CURVE_COLOR`.
+    let slab_colors = keyframes_slab_colors(ui.visuals().dark_mode);
     let width = if size.x.is_finite() && size.x > 0.0 {
         size.x
     } else {
@@ -748,17 +799,20 @@ pub fn paint_easing_curve(ui: &mut egui::Ui, curve: &EasingCurve, size: egui::Ve
     }
 
     let painter = ui.painter().with_clip_rect(rect);
+    // Slab background first (transparent in dark — the legacy paint
+    // filled nothing), then the faint grid under the curve.
+    painter.rect_filled(rect, egui::Rounding::ZERO, slab_colors.slab_bg);
     // Faint grid at quarters on both axes, painted under the curve.
     for fraction in [0.25, 0.5, 0.75] {
         let x = rect.left() + fraction * rect.width();
         painter.line_segment(
             [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.0, EASING_CURVE_GRID_COLOR),
+            egui::Stroke::new(1.0, slab_colors.grid),
         );
         let y = rect.bottom() - fraction * rect.height();
         painter.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(1.0, EASING_CURVE_GRID_COLOR),
+            egui::Stroke::new(1.0, slab_colors.grid),
         );
     }
 
@@ -7107,5 +7161,36 @@ mod tests {
                 });
             }
         }
+    }
+
+    // -- theme slab colours (T2258) --------------------------------------
+    // Dark branch = exact legacy paint (grid pin; the slab was unfilled,
+    // so `slab_bg` is transparent), light branch seeded from
+    // `Visuals::light()` mirroring `timeline_palette`. The curve stroke
+    // colour is semantic and stays fixed in both themes.
+
+    #[test]
+    fn keyframes_slab_colors_dark_branch_equals_legacy_constants() {
+        let colors = keyframes_slab_colors(true);
+        assert_eq!(colors.slab_bg, egui::Color32::TRANSPARENT);
+        assert_eq!(colors.grid, egui::Color32::from_rgb(52, 52, 60));
+        assert_eq!(colors.grid, EASING_CURVE_GRID_COLOR);
+        // Semantic curve data colour is not part of the slab palette and
+        // keeps its legacy value in both themes.
+        assert_eq!(EASING_CURVE_COLOR, egui::Color32::from_rgb(80, 140, 220));
+    }
+
+    #[test]
+    fn keyframes_slab_colors_light_branch_differs_and_is_visuals_seeded() {
+        let light = keyframes_slab_colors(false);
+        let dark = keyframes_slab_colors(true);
+        assert_ne!(light, dark);
+        assert_ne!(light.slab_bg, dark.slab_bg);
+        assert_ne!(light.grid, dark.grid);
+        let visuals = egui::Visuals::light();
+        assert_eq!(light.slab_bg, visuals.panel_fill);
+        assert_eq!(light.grid, visuals.window_stroke.color);
+        // Grid stays visible against the slab in light too.
+        assert_ne!(light.grid, light.slab_bg);
     }
 }

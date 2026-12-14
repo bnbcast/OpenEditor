@@ -101,7 +101,9 @@ pub const METER_GREEN_COLOR: egui::Color32 = egui::Color32::from_rgb(0x22, 0xc5,
 pub const METER_YELLOW_COLOR: egui::Color32 = egui::Color32::from_rgb(0xfa, 0xcc, 0x15);
 /// Meter fill color in the red (hot/clipping) zone (`METER_RED_START..=1.0`).
 pub const METER_RED_COLOR: egui::Color32 = egui::Color32::from_rgb(0xef, 0x44, 0x44);
-/// Meter track color behind the filled portion.
+/// Meter track color behind the filled portion (legacy dark value;
+/// paint actually uses [`WaveformSlabColors::meter_background`] from
+/// [`waveform_slab_colors`], which equals this in the dark branch).
 pub const METER_BACKGROUND_COLOR: egui::Color32 = egui::Color32::from_rgb(0x33, 0x3a, 0x45);
 /// Level fraction at which the yellow zone starts.
 pub const METER_YELLOW_START: f32 = 0.7;
@@ -109,6 +111,58 @@ pub const METER_YELLOW_START: f32 = 0.7;
 pub const METER_RED_START: f32 = 0.9;
 /// Height (points) allocated by [`render_meter`].
 pub const METER_HEIGHT: f32 = 12.0;
+
+/// Theme-aware slab (track/background) colours for waveform paint
+/// (T2257, theme audit finding 3): the meter track and the waveform
+/// scope background — the two full-rect fills that used to hardcode
+/// the dark slate [`METER_BACKGROUND_COLOR`] /
+/// [`WAVEFORM_SCOPE_BACKGROUND_COLOR`] in both themes.
+/// Semantic/data colours are deliberately NOT in here: the played /
+/// unplayed bars, the meter green/yellow/red zones, the overview
+/// min/max spans and viewport stroke, and the scope's pure RGB
+/// channel paints keep their hues in both themes (see
+/// [`waveform_slab_colors`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaveformSlabColors {
+    /// Meter track behind the filled portion ([`render_meter`]).
+    pub(crate) meter_background: egui::Color32,
+    /// Background slab behind the waveform-scope bins
+    /// ([`paint_waveform_scope`]).
+    pub(crate) scope_background: egui::Color32,
+}
+
+/// Blend `color` toward black by `amount` (0 = unchanged, 1 = black);
+/// the light-branch shading helper mirroring `timeline.rs`'s private
+/// `darken` (T2235). Pure.
+fn slab_darken(color: egui::Color32, amount: f32) -> egui::Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let blend = |channel: u8| (channel as f32 * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgb(blend(color.r()), blend(color.g()), blend(color.b()))
+}
+
+/// Slab colours for the theme selected by `dark` (T2257): the dark
+/// branch returns the EXACT legacy hardcoded colours (pixel-identical
+/// dark rendering, pinned by
+/// `waveform_slab_colors_dark_branch_equals_legacy_constants`); the
+/// light branch seeds from [`egui::Visuals::light`] fields the way
+/// `timeline_palette` (T2235) seeds its light surfaces —
+/// `code_bg_color` darkened for the inset meter track,
+/// `panel_fill` darkened for the large scope slab. Callers thread
+/// `ui.visuals().dark_mode` at paint entry. Pure.
+pub(crate) fn waveform_slab_colors(dark: bool) -> WaveformSlabColors {
+    if dark {
+        WaveformSlabColors {
+            meter_background: METER_BACKGROUND_COLOR,
+            scope_background: WAVEFORM_SCOPE_BACKGROUND_COLOR,
+        }
+    } else {
+        let visuals = egui::Visuals::light();
+        WaveformSlabColors {
+            meter_background: slab_darken(visuals.code_bg_color, 0.10),
+            scope_background: slab_darken(visuals.panel_fill, 0.07),
+        }
+    }
+}
 
 /// Exclusive end of bucket `bucket` in the floor partition of
 /// `total_samples` samples into `buckets` contiguous ranges:
@@ -877,7 +931,9 @@ pub const WAVEFORM_SCOPE_MAX_DIM: u32 = 512;
 
 /// Background painted behind the waveform-scope bins in
 /// [`paint_waveform_scope`] (the same dark track as the histogram and
-/// vectorscope scopes in `crate::color`).
+/// vectorscope scopes in `crate::color`; legacy dark value — paint
+/// actually uses [`WaveformSlabColors::scope_background`] from
+/// [`waveform_slab_colors`], which equals this in the dark branch).
 pub const WAVEFORM_SCOPE_BACKGROUND_COLOR: egui::Color32 =
     egui::Color32::from_rgb(0x33, 0x3a, 0x45);
 /// Paint color of the red channel counts in [`paint_waveform_scope`]
@@ -1053,8 +1109,9 @@ pub fn waveform_scope_from_rgba(
     Some(data)
 }
 
-/// Paints the bins of `data` as filled cells over a
-/// [`WAVEFORM_SCOPE_BACKGROUND_COLOR`] track in an exact-size `size`
+/// Paints the bins of `data` as filled cells over the
+/// [`WaveformSlabColors::scope_background`] slab (dark branch: the
+/// legacy [`WAVEFORM_SCOPE_BACKGROUND_COLOR`]) in an exact-size `size`
 /// rect allocated with `ui.allocate_exact_size(size, egui::Sense::hover())`.
 ///
 /// Geometry: the scope grid maps onto the rect column-by-column (x
@@ -1089,7 +1146,8 @@ pub fn paint_waveform_scope(ui: &mut egui::Ui, data: &WaveformScopeData, size: e
         return;
     }
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, egui::Rounding::ZERO, WAVEFORM_SCOPE_BACKGROUND_COLOR);
+    let slab_colors = waveform_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, egui::Rounding::ZERO, slab_colors.scope_background);
     let expected_bins = (data.width as usize).checked_mul(data.height as usize);
     if data.width == 0 || data.height == 0 || expected_bins != Some(data.bins.len()) {
         return;
@@ -3115,7 +3173,9 @@ pub fn meter_rects(rect: egui::Rect, level01: f32) -> Vec<(egui::Rect, egui::Col
 
 /// Paints a horizontal live level meter [`METER_HEIGHT`] points tall
 /// spanning the available width, filled to `level01` (clamped to
-/// `0.0..=1.0`; `NaN` counts as `0.0`) over a dim track.
+/// `0.0..=1.0`; `NaN` counts as `0.0`) over the theme slab track
+/// ([`WaveformSlabColors::meter_background`]; dark branch: the legacy
+/// [`METER_BACKGROUND_COLOR`]).
 ///
 /// The fill is split into green/yellow/red zones by [`meter_rects`]
 /// (see [`METER_YELLOW_START`] / [`METER_RED_START`]); a zero or
@@ -3131,7 +3191,8 @@ pub fn render_meter(ui: &mut egui::Ui, level01: f32) -> egui::Response {
         return response;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::Rounding::ZERO, METER_BACKGROUND_COLOR);
+    let slab_colors = waveform_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, egui::Rounding::ZERO, slab_colors.meter_background);
     for (segment, color) in meter_rects(rect, level01) {
         painter.rect_filled(segment, egui::Rounding::ZERO, color);
     }
@@ -4935,6 +4996,54 @@ mod tests {
         for playhead in [0.0, 0.3, 0.9, 1.0] {
             assert_eq!(level_at_time(&[0.42], playhead), 0.42);
         }
+    }
+
+    // -- theme slab colours (T2257) --------------------------------------
+    // Dark branch = the exact legacy hardcoded slab fills, so dark
+    // rendering is pixel-identical; light branch is seeded from
+    // `Visuals::light()` fields like `timeline_palette` (T2235).
+
+    #[test]
+    fn waveform_slab_colors_dark_branch_equals_legacy_constants() {
+        let colors = waveform_slab_colors(true);
+        assert_eq!(colors.meter_background, METER_BACKGROUND_COLOR);
+        assert_eq!(
+            colors.meter_background,
+            egui::Color32::from_rgb(0x33, 0x3a, 0x45)
+        );
+        assert_eq!(colors.scope_background, WAVEFORM_SCOPE_BACKGROUND_COLOR);
+        assert_eq!(
+            colors.scope_background,
+            egui::Color32::from_rgb(0x33, 0x3a, 0x45)
+        );
+    }
+
+    #[test]
+    fn waveform_slab_colors_light_branch_differs_and_is_visuals_seeded() {
+        let light = waveform_slab_colors(false);
+        let dark = waveform_slab_colors(true);
+        assert_ne!(light, dark);
+        assert_ne!(light.meter_background, dark.meter_background);
+        assert_ne!(light.scope_background, dark.scope_background);
+        // Seeded from the stock light visuals (timeline_palette-style
+        // panel/code_bg darkening), not fixed constants.
+        let visuals = egui::Visuals::light();
+        assert_eq!(
+            light.meter_background,
+            slab_darken(visuals.code_bg_color, 0.10)
+        );
+        assert_eq!(
+            light.scope_background,
+            slab_darken(visuals.panel_fill, 0.07)
+        );
+        // Light slabs stay light: every channel sits above the legacy
+        // dark slate instead of staying a dark island in the light theme.
+        assert!(light.meter_background.r() > dark.meter_background.r());
+        assert!(light.meter_background.g() > dark.meter_background.g());
+        assert!(light.meter_background.b() > dark.meter_background.b());
+        assert!(light.scope_background.r() > dark.scope_background.r());
+        assert!(light.scope_background.g() > dark.scope_background.g());
+        assert!(light.scope_background.b() > dark.scope_background.b());
     }
 
     #[test]

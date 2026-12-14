@@ -168,8 +168,14 @@
 //! [`first_available_font`], [`first_available_font_in`], and the
 //! loaders built on the candidate list) includes them via
 //! [`user_font_paths`] in the priority
-//! described above. (No `enumerate_fonts` exists in this module; the
-//! candidate-based listing above is the enumeration surface.)
+//! described above. [`enumerate_fonts`] / [`enumerate_fonts_in`]
+//! layer a picker-ready catalog ([`FontEntry`]) over that surface:
+//! they scan the candidate directories (see [`FontEntry`]) for
+//! `.ttf`/`.otf`/`.ttc` files — the extensions
+//! [`install_font_file`] accepts and [`user_font_paths`] lists —
+//! derive family/style from file names only (no font parser is a
+//! direct dependency of this crate; see [`FontEntry`]), dedupe by
+//! exact path, and sort by family then path.
 //! [`is_installed_font`] is a lexical namesake check, documented on
 //! the function.
 
@@ -655,6 +661,237 @@ fn user_font_paths_in(dir: &Path) -> Vec<PathBuf> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// One entry of the font catalog returned by [`enumerate_fonts`] /
+/// [`enumerate_fonts_in`]: a font file plus the family and style a
+/// picker would display and assign (the text model's
+/// `style.font_family` is a plain `String`, so `family` drops in
+/// verbatim).
+///
+/// `family` and `style` are **file-name-derived guesses, not parsed
+/// font metadata**: this crate has no direct `fontdb`/`ttf-parser`
+/// dependency (verified in `Cargo.toml`; `ttf-parser` appears only
+/// transitively in `Cargo.lock` via egui, which cannot be named
+/// without a direct dependency — out of scope here), and enumeration
+/// never opens a font file. The stem (file name without extension)
+/// is split on `-`/`_`/space/`.` into tokens; tokens recognized as
+/// style words (see `FONT_STYLE_TOKENS`, including separator-free
+/// concatenations of them such as `BoldItalic`) become `style`
+/// (canonical casing, space-joined, duplicates removed) and the
+/// remaining tokens, space-joined, become `family`. When no style
+/// token is present `style` is `"Regular"`. Documented limits of
+/// the heuristic: abbreviations stay as written (`msyh.ttc` →
+/// family `"msyh"`, not "Microsoft YaHei"), a style suffix glued
+/// onto a family token inside one token is not split
+/// (`ArialBold.ttf` → family `"ArialBold"`, style `"Regular"`),
+/// and a stem that is *only* style words keeps the whole stem as
+/// `family` with style `"Regular"` (removing them would leave an
+/// empty family). Every file listed is a rendering guess only —
+/// validity is a separate question ([`validate_font_file`]), so
+/// empty or garbage files with a font extension are catalogued
+/// exactly like real fonts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontEntry {
+    /// Family-name guess derived from the file name (see the type
+    /// docs); never empty for a listed file.
+    pub family: String,
+    /// The font file this entry describes.
+    pub path: PathBuf,
+    /// Style guess derived from file-name tokens (`"Regular"` when
+    /// none was recognized); e.g. `"Bold"`, `"Bold Italic"`.
+    pub style: String,
+}
+
+/// Recognized style tokens for [`font_entry_for_path`]: lower-cased
+/// file-name token → canonical display casing. `normal`/`roman`
+/// normalize to `"Regular"`.
+const FONT_STYLE_TOKENS: &[(&str, &str)] = &[
+    ("extralight", "ExtraLight"),
+    ("semibold", "SemiBold"),
+    ("demibold", "DemiBold"),
+    ("extrabold", "ExtraBold"),
+    ("expanded", "Expanded"),
+    ("condensed", "Condensed"),
+    ("regular", "Regular"),
+    ("normal", "Regular"),
+    ("roman", "Regular"),
+    ("medium", "Medium"),
+    ("italic", "Italic"),
+    ("oblique", "Oblique"),
+    ("heavy", "Heavy"),
+    ("black", "Black"),
+    ("light", "Light"),
+    ("thin", "Thin"),
+    ("bold", "Bold"),
+    ("book", "Book"),
+];
+
+/// Canonical style for a single lower-cased token, or `None`.
+fn canonical_style_token(lowered_token: &str) -> Option<&'static str> {
+    FONT_STYLE_TOKENS
+        .iter()
+        .find(|(key, _)| *key == lowered_token)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// If `token` (lower-cased by the caller) is exactly one style word
+/// or a concatenation of style words (`bolditalic` →
+/// `["Bold", "Italic"]`), return the canonical styles in order.
+/// Otherwise `None` — the token is family text. The longest
+/// matching style word wins at each position, so `extrabold` is one
+/// style, not `extra`+`bold` debris.
+fn decompose_style_token(lowered_token: &str) -> Option<Vec<&'static str>> {
+    if let Some(canonical) = canonical_style_token(lowered_token) {
+        return Some(vec![canonical]);
+    }
+    let mut styles: Vec<&'static str> = Vec::new();
+    let mut remainder = lowered_token;
+    while !remainder.is_empty() {
+        let (key, canonical) = FONT_STYLE_TOKENS
+            .iter()
+            .filter(|(key, _)| remainder.starts_with(key))
+            .max_by_key(|(key, _)| key.len())?;
+        styles.push(canonical);
+        remainder = &remainder[key.len()..];
+    }
+    if styles.len() >= 2 {
+        Some(styles)
+    } else {
+        None
+    }
+}
+
+/// [`FontEntry`] for `path` by file-name heuristic only (no
+/// filesystem access; see [`FontEntry`] for the rules and limits).
+/// Paths with no usable file stem fall back to family `"Unknown"`
+/// and style `"Regular"`.
+fn font_entry_for_path(path: &Path) -> FontEntry {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut family_tokens: Vec<&str> = Vec::new();
+    let mut style_tokens: Vec<&'static str> = Vec::new();
+    for token in stem
+        .split(|c: char| c == '-' || c == '_' || c == ' ' || c == '.')
+        .filter(|t| !t.is_empty())
+    {
+        match decompose_style_token(&token.to_ascii_lowercase()) {
+            Some(styles) => {
+                for style in styles {
+                    if !style_tokens.contains(&style) {
+                        style_tokens.push(style);
+                    }
+                }
+            }
+            None => family_tokens.push(token),
+        }
+    }
+    let (family, style) = if family_tokens.is_empty() {
+        // Every token was a style word (or the stem had no tokens):
+        // keep the stem itself as the family guess rather than
+        // reporting an empty family.
+        let family = if stem.trim().is_empty() {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Unknown".to_owned())
+        } else {
+            stem.clone()
+        };
+        (family, "Regular".to_owned())
+    } else {
+        let style = if style_tokens.is_empty() {
+            "Regular".to_owned()
+        } else {
+            style_tokens.join(" ")
+        };
+        (family_tokens.join(" "), style)
+    };
+    FontEntry {
+        family,
+        path: path.to_path_buf(),
+        style,
+    }
+}
+
+/// Catalog of the font files directly inside `dirs` (non-recursive,
+/// mirroring [`user_font_paths`]): regular files with a
+/// `.ttf`/`.otf`/`.ttc` extension (case-insensitive — the set
+/// [`install_font_file`] accepts and [`user_font_paths`] lists;
+/// `.woff`/`.woff2` are excluded on that same basis) in each given
+/// directory. Missing, unreadable, or non-directory entries in
+/// `dirs` contribute nothing (an empty `dirs` slice catalogues
+/// nothing), as do subdirectories — including ones named like
+/// fonts — and nested files.
+///
+/// Entries are deduped by exact path (first occurrence wins, so
+/// passing the same directory twice changes nothing, while
+/// same-named files in different directories are both kept) and
+/// sorted ascending by `family` (case-sensitive `String` order),
+/// then by `path`. Family/style are file-name guesses only — no
+/// font file is opened, so empty/garbage files with a font
+/// extension are listed too (see [`FontEntry`]).
+pub fn enumerate_fonts_in(dirs: &[PathBuf]) -> Vec<FontEntry> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut entries: Vec<FontEntry> = Vec::new();
+    for dir in dirs {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in read_dir.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if !path.is_file() || !has_supported_font_extension(&path) || seen.contains(&path) {
+                continue;
+            }
+            seen.push(path.clone());
+            entries.push(font_entry_for_path(&path));
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.family
+            .cmp(&b.family)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.style.cmp(&b.style))
+    });
+    entries
+}
+
+/// Directories [`enumerate_fonts`] scans: the parent directory of
+/// every [`candidate_font_paths`] entry (the `$OPENREEL_FONT_PATH`
+/// override's parent when set, the compiled-in system guesses'
+/// parents — e.g. `C:\Windows\Fonts` on Windows — and the
+/// per-user fonts directory via [`user_font_paths`]), plus
+/// [`user_fonts_dir`] itself so installed fonts are scanned even
+/// before one exists to list. Duplicates and empty parents (bare
+/// relative file names) are dropped, order preserved.
+fn candidate_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    for candidate in candidate_font_paths() {
+        if let Some(parent) = candidate.parent() {
+            push(parent.to_path_buf());
+        }
+    }
+    push(user_fonts_dir());
+    dirs
+}
+
+/// Catalog every font in the candidate directories (see
+/// [`candidate_font_dirs`]): on a typical Windows install this is
+/// essentially all of `C:\Windows\Fonts` plus the per-user fonts
+/// directory — the picker surface, broader than the candidate
+/// loader list ([`candidate_font_paths`], which only ever *loads*
+/// the first font). Delegates to [`enumerate_fonts_in`]; the
+/// result is deduped by path and sorted by family then path, and
+/// family/style are file-name guesses (see [`FontEntry`]).
+pub fn enumerate_fonts() -> Vec<FontEntry> {
+    enumerate_fonts_in(&candidate_font_dirs())
 }
 
 /// Install the font file at `source` into [`user_fonts_dir`] (see
@@ -2882,5 +3119,201 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn font_entry_for_path_filename_heuristic_table() {
+        // No parser is a direct dependency, so this table pins the
+        // documented file-name heuristic exactly (family, style) —
+        // including its limits (abbreviations and glued-on suffixes
+        // stay in the family guess).
+        let cases: &[(&str, &str, &str)] = &[
+            ("arial.ttf", "arial", "Regular"),
+            ("Arial.ttf", "Arial", "Regular"),
+            ("Arial-Bold.ttf", "Arial", "Bold"),
+            ("Arial-BoldItalic.ttf", "Arial", "Bold Italic"),
+            ("Arial_Bold_Italic.otf", "Arial", "Bold Italic"),
+            ("Roboto-Regular.ttf", "Roboto", "Regular"),
+            ("Inter-Italic.ttf", "Inter", "Italic"),
+            ("My Font Medium.ttf", "My Font", "Medium"),
+            ("My.Foundry-Font.ttf", "My Foundry Font", "Regular"),
+            ("NotoSansCJK-Regular.ttc", "NotoSansCJK", "Regular"),
+            ("STHeiti Medium.ttc", "STHeiti", "Medium"),
+            ("Hiragino Sans GB.ttc", "Hiragino Sans GB", "Regular"),
+            ("DejaVuSans-BoldOblique.ttf", "DejaVuSans", "Bold Oblique"),
+            ("Font-SemiBoldItalic.ttf", "Font", "SemiBold Italic"),
+            ("Font-ExtraBold.ttf", "Font", "ExtraBold"),
+            ("Font-Normal.ttf", "Font", "Regular"),
+            ("Font-Bold-Bold.ttf", "Font", "Bold"),
+            ("Font--Light___.ttf", "Font", "Light"),
+            ("ARIAL-BOLD.TTF", "ARIAL", "Bold"),
+            // Documented limits: abbreviation kept verbatim, and a
+            // style suffix glued into the single family token is
+            // not split.
+            ("msyh.ttc", "msyh", "Regular"),
+            ("ArialBold.ttf", "ArialBold", "Regular"),
+            // All-style stems keep the whole stem as family.
+            ("BoldItalic.ttf", "BoldItalic", "Regular"),
+            ("Bold-Italic.ttf", "Bold-Italic", "Regular"),
+            ("Regular.ttf", "Regular", "Regular"),
+            // No usable stem: honest Unknown fallback.
+            ("/", "Unknown", "Regular"),
+            ("", "Unknown", "Regular"),
+        ];
+        for &(path, family, style) in cases {
+            let entry = font_entry_for_path(Path::new(path));
+            assert_eq!(
+                (entry.family.as_str(), entry.style.as_str()),
+                (family, style),
+                "{path}"
+            );
+            assert_eq!(entry.path, PathBuf::from(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn enumerate_fonts_in_temp_dirs_dedupes_sorts_and_filters_extensions() {
+        // Dummy (empty/garbage) files only: enumeration reads no
+        // contents, so empty and non-font files with a font
+        // extension are catalogued by file name exactly like real
+        // fonts (no parser-failure entries are dropped — there is
+        // no parser).
+        let root = temp_install_root("enumeratefonts");
+        let fonts_dir = root.join("fonts");
+        let other_dir = root.join("other");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        std::fs::write(fonts_dir.join("Roboto-Regular.ttf"), b"").unwrap();
+        std::fs::write(fonts_dir.join("Roboto-Bold.ttf"), [0xDE, 0xAD]).unwrap();
+        std::fs::write(fonts_dir.join("Arial-Italic.otf"), b"").unwrap();
+        std::fs::write(fonts_dir.join("Zebra.ttc"), b"Z").unwrap();
+        // Excluded: wrong extensions (.woff/.woff2 are rejected by
+        // install_font_file and by the user-fonts listing, so the
+        // catalog excludes them on the same basis), no extension,
+        // a directory named like a font, and nested files
+        // (non-recursive, mirroring user_font_paths_in).
+        for name in ["notes.txt", "Font.woff", "Font.woff2", "noext"] {
+            std::fs::write(fonts_dir.join(name), [1]).unwrap();
+        }
+        std::fs::create_dir_all(fonts_dir.join("Dir.ttf")).unwrap();
+        std::fs::create_dir_all(fonts_dir.join("sub")).unwrap();
+        std::fs::write(fonts_dir.join("sub").join("inner.ttf"), [1]).unwrap();
+
+        // Same file name in a different directory: both kept
+        // (dedupe is by exact path, unlike dedupe_font_paths).
+        std::fs::write(other_dir.join("Roboto-Regular.ttf"), b"").unwrap();
+        std::fs::write(other_dir.join("Inter-Medium.otf"), b"").unwrap();
+
+        // The fonts dir is passed twice: exact-path duplicates
+        // collapse, so no entry repeats.
+        let entries = enumerate_fonts_in(&[
+            fonts_dir.clone(),
+            other_dir.clone(),
+            fonts_dir.clone(),
+        ]);
+        assert_eq!(
+            entries,
+            vec![
+                FontEntry {
+                    family: "Arial".to_owned(),
+                    path: fonts_dir.join("Arial-Italic.otf"),
+                    style: "Italic".to_owned(),
+                },
+                FontEntry {
+                    family: "Inter".to_owned(),
+                    path: other_dir.join("Inter-Medium.otf"),
+                    style: "Medium".to_owned(),
+                },
+                FontEntry {
+                    family: "Roboto".to_owned(),
+                    path: fonts_dir.join("Roboto-Bold.ttf"),
+                    style: "Bold".to_owned(),
+                },
+                FontEntry {
+                    family: "Roboto".to_owned(),
+                    path: fonts_dir.join("Roboto-Regular.ttf"),
+                    style: "Regular".to_owned(),
+                },
+                FontEntry {
+                    family: "Roboto".to_owned(),
+                    path: other_dir.join("Roboto-Regular.ttf"),
+                    style: "Regular".to_owned(),
+                },
+                FontEntry {
+                    family: "Zebra".to_owned(),
+                    path: fonts_dir.join("Zebra.ttc"),
+                    style: "Regular".to_owned(),
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enumerate_fonts_in_empty_missing_and_file_dirs_yield_empty() {
+        let root = temp_install_root("enumerateempty");
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        // A regular file passed where a directory is expected.
+        let file_as_dir = root.join("NotADir.ttf");
+        std::fs::write(&file_as_dir, [1]).unwrap();
+
+        assert_eq!(enumerate_fonts_in(&[]), Vec::<FontEntry>::new());
+        assert_eq!(enumerate_fonts_in(&[empty_dir.clone()]), Vec::<FontEntry>::new());
+        assert_eq!(
+            enumerate_fonts_in(&[root.join("missing")]),
+            Vec::<FontEntry>::new()
+        );
+        assert_eq!(
+            enumerate_fonts_in(&[file_as_dir, empty_dir]),
+            Vec::<FontEntry>::new()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enumerate_fonts_wrapper_is_sorted_deduped_and_supported_on_disk() {
+        // Host-dependent contents (which system fonts exist), so
+        // assert invariants rather than a fixed list: sorted by
+        // family then path, deduped by path, every entry a real
+        // regular file with a supported extension and non-empty
+        // family/style guesses.
+        let entries = enumerate_fonts();
+        let unique: HashSet<&PathBuf> = entries.iter().map(|entry| &entry.path).collect();
+        assert_eq!(unique.len(), entries.len());
+        for pair in entries.windows(2) {
+            assert!(
+                (pair[0].family.as_str(), pair[0].path.as_path())
+                    < (pair[1].family.as_str(), pair[1].path.as_path()),
+                "out of order: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for entry in &entries {
+            assert!(entry.path.is_file(), "{entry:?}");
+            assert!(has_supported_font_extension(&entry.path), "{entry:?}");
+            assert!(!entry.family.trim().is_empty(), "{entry:?}");
+            assert!(!entry.style.trim().is_empty(), "{entry:?}");
+        }
+        // Supported available candidates living in a real directory
+        // are catalogued: their parent is a scanned candidate dir.
+        for path in available_system_fonts()
+            .into_iter()
+            .filter(|path| has_supported_font_extension(path))
+        {
+            if path
+                .parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            {
+                assert!(
+                    entries.iter().any(|entry| entry.path == path),
+                    "available font {path:?} missing from enumerate_fonts()"
+                );
+            }
+        }
     }
 }

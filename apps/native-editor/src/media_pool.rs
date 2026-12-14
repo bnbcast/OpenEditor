@@ -1348,6 +1348,236 @@ pub fn plan_proxy_job(pool: &MediaPool, media_id: MediaId, proxy_dir: &Path) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Proxy generation worker (T2254; synchronous spawn of the T2215 plan)
+// ---------------------------------------------------------------------------
+//
+// This section implements the worker follow-up sketched at the end of
+// the T2215 note above (that note is preserved verbatim as the
+// planning record), with these documented deviations from the sketch:
+//
+// - No helper threads drain the pipes and no progress is parsed:
+//   `Command::output()` collects stdout/stderr while the child runs
+//   (the `-progress pipe:1` stdout is captured and discarded), so
+//   neither pipe can deadlock the child, but progress reporting and
+//   cancellation remain follow-ups and a spawned generation cannot be
+//   cancelled. The stderr tail used on failure is the last 500 chars
+//   of the trimmed stderr (the whisper sidecar's `output()` shape,
+//   whisper_sidecar.rs 1392-1425, with a shorter tail).
+// - The pump is [`MediaPool::pump_proxy_queue`] in this file instead
+//   of app-shell code; the shell follow-up is now only to call it and
+//   to supply the ffmpeg program. Threading: the pump is blocking for
+//   the whole encode (`&mut self` plus a synchronous spawn), so
+//   calling it from the per-frame UI poll would stall the UI for the
+//   encode duration -- call it from a worker thread that owns the
+//   pool, or accept the block for short proxies for now. A
+//   non-blocking pump (worker thread plus a result channel, like the
+//   probe threads) is a further follow-up.
+// - Hwaccel retry mirrors the tauri ingest lane exactly: tauri's
+//   `run_proxy_job` runs the first attempt with hwaccel on and, on a
+//   non-zero exit, cleans the `.part` and retries once in software
+//   (ingest.rs 2445-2451). [`run_proxy_generation`] gates that retry
+//   on `opts.hwaccel`: first attempt as given, one retry with
+//   `hwaccel: false` when the first attempt fails for any reason
+//   (non-zero exit, spawn failure, or rename failure); with
+//   `opts.hwaccel == false` there is exactly one run.
+// - Staging is deterministic ([`proxy_part_path`]) rather than
+//   tauri's per-run tokenized `.part` name (ingest.rs 2390-2396):
+//   concurrent runs of the same job would share one `.part` file, so
+//   direct callers of [`run_proxy_generation`] must not run the same
+//   job concurrently (the pump's single-flight claim already
+//   guarantees this for queue-driven runs). `-y` in the argv
+//   overwrites a stale `.part` from a crashed earlier run, and every
+//   failure path removes it.
+// - No source probe and no probe-back of the finished proxy (tauri
+//   ingest.rs 2372-2379, 2473-2478): success here means exit 0 plus
+//   the `.part` renamed into place; a missing/undecodable source
+//   surfaces as ffmpeg's own non-zero exit and stderr tail.
+//
+// ffmpeg location: [`run_proxy_generation`] and
+// [`MediaPool::pump_proxy_queue`] take the program as an `ffmpeg:
+// &Path` parameter and never resolve one themselves. Crate callers
+// supply the resolved program the rest of the shell uses --
+// `crate::export::ffmpeg_program` (export.rs 5048, exposed as
+// `crate::preview::ffmpeg_path`, preview.rs 438: env
+// `OPENREEL_FFMPEG`/`OPENREEL_FFMPEG_PATH`, then a `PATH` hit, then
+// bare `"ffmpeg"`). Unlike whisper there is no app-sibling sidecar
+// lookup for ffmpeg in this crate; the caller-supplied path is the
+// whole contract.
+
+/// Staging path for one proxy generation run: `proxy_path`'s file
+/// stem plus `".part.mp4"`, in the same directory as `proxy_path`
+/// (`<dir>/clip.proxy.mp4` -> `<dir>/clip.proxy.part.mp4`,
+/// extensionless `<dir>/clip` -> `<dir>/clip.part.mp4`, relative
+/// `clip.mp4` -> `clip.part.mp4`). The file stem is used verbatim as
+/// an `OsString` (multi-dot stems keep their dots; non-UTF-8 stems
+/// survive), falling back to the full file name, then to `"media"`,
+/// when the path has no usable stem (e.g. the root `/`, which yields
+/// the relative `media.part.mp4`). Pure: nothing is checked or
+/// created on disk. See the section note for why the name is
+/// deterministic rather than per-run tokenized.
+pub fn proxy_part_path(proxy_path: &Path) -> PathBuf {
+    let stem = proxy_path
+        .file_stem()
+        .filter(|stem| !stem.is_empty())
+        .map(|stem| stem.to_os_string())
+        .or_else(|| {
+            proxy_path
+                .file_name()
+                .filter(|name| !name.is_empty())
+                .map(|name| name.to_os_string())
+        })
+        .unwrap_or_else(|| OsString::from("media"));
+    let mut file_name = stem;
+    file_name.push(".part.mp4");
+    match proxy_path.parent() {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+/// Run one proxy generation synchronously (blocking) and return the
+/// finished proxy path (`job.proxy_path`): build the argv with
+/// [`build_proxy_args`] -- program as element 0, split for the spawn
+/// as `Command::new(&argv[0]).args(&argv[1..])` -- aimed at the
+/// staging path [`proxy_part_path`] (`job.proxy_path` file stem +
+/// `".part.mp4"` sibling), spawn it with stdin null and stdout/stderr
+/// captured via `Command::output()` (see the section note), and on
+/// exit 0 rename the `.part` over `job.proxy_path`.
+///
+/// Order of operations: the proxy's parent directory is created
+/// first (`create_dir_all`, mirroring ingest.rs 2380-2381; a failure
+/// here errors before any spawn and is not retried), then the spawn.
+/// On success the rename is Windows-safe-overwrite style (remove the
+/// destination first, ignoring the result, then `rename` --
+/// ingest.rs 1698-1701 `rename_overwrite`). On any failure (spawn
+/// error, non-zero exit, rename failure) the `.part` is removed
+/// best-effort and an existing destination is left untouched (except
+/// the rename-overwrite removal already attempted). If the first
+/// attempt fails and `opts.hwaccel` is set, the run is retried once
+/// with a cloned `opts` whose `hwaccel` is `false` (ingest.rs
+/// 2445-2451; see the section note).
+///
+/// Errors: `"could not run ffmpeg <program>: …"` on spawn failure;
+/// `"ffmpeg exited with code <code>: <tail>"` (tail omitted when
+/// empty) on non-zero exit, where `<tail>` is the last 500 chars of
+/// the trimmed stderr; `"cannot move … into place …"` on rename
+/// failure; `"cannot create proxy directory …"` when the parent
+/// cannot be created. The captured `-progress pipe:1` stdout is
+/// discarded (no progress reporting yet). Blocking: call from a
+/// worker thread, never the UI thread (see the section note).
+/// Concurrent runs of the same job are not safe (shared `.part`
+/// path); the queue pump's single-flight claim prevents them.
+pub fn run_proxy_generation(
+    ffmpeg: &Path,
+    job: &ProxyJob,
+    opts: &ProxyOptions,
+) -> Result<PathBuf, String> {
+    let part_path = proxy_part_path(&job.proxy_path);
+    if let Some(parent) = job.proxy_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "cannot create proxy directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let mut attempt = run_proxy_attempt(ffmpeg, job, &part_path, opts);
+    if attempt.is_err() && opts.hwaccel {
+        // Software retry (ingest.rs 2445-2451): the failed attempt
+        // already removed its `.part`; run once more with hwaccel off
+        // (hardware decode can fail on odd streams).
+        let mut software_opts = opts.clone();
+        software_opts.hwaccel = false;
+        attempt = run_proxy_attempt(ffmpeg, job, &part_path, &software_opts);
+    }
+    attempt.map(|()| job.proxy_path.clone())
+}
+
+/// One spawn attempt of [`run_proxy_generation`]: spawn ffmpeg
+/// writing `part_path`, and rename `part_path` over
+/// `job.proxy_path` on exit 0. Every failure path removes
+/// `part_path` best-effort first. See [`run_proxy_generation`] for
+/// the error strings and the retry policy that wraps this.
+fn run_proxy_attempt(
+    ffmpeg: &Path,
+    job: &ProxyJob,
+    part_path: &Path,
+    opts: &ProxyOptions,
+) -> Result<(), String> {
+    // `build_proxy_args` always emits the program as element 0 (the
+    // `ffmpeg` argument); split it off for `Command::new` exactly as
+    // the spawn shape in the T2215 note prescribes.
+    let argv = build_proxy_args(ffmpeg, &job.source_path, part_path, opts);
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| "proxy ffmpeg argv is empty".to_string())?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like the whisper sidecar spawn
+        // (whisper_sidecar.rs 1394-1401): a console-less GUI process
+        // must not flash a terminal.
+        command.creation_flags(0x0800_0000);
+    }
+    // `output()` collects both pipes while waiting (the
+    // `-progress pipe:1` stdout lands in `output.stdout` and is
+    // discarded -- no progress parsing yet, see the section note).
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = std::fs::remove_file(part_path);
+            return Err(format!(
+                "could not run ffmpeg {}: {error}",
+                ffmpeg.display()
+            ));
+        }
+    };
+    if !output.status.success() {
+        let _ = std::fs::remove_file(part_path);
+        let code = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let trimmed = stderr.trim();
+        let tail: String = {
+            let count = trimmed.chars().count();
+            if count > 500 {
+                trimmed.chars().skip(count - 500).collect()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        return Err(if tail.is_empty() {
+            format!("ffmpeg exited with code {code}")
+        } else {
+            format!("ffmpeg exited with code {code}: {tail}")
+        });
+    }
+    // Windows-safe rename-overwrite (ingest.rs 1698-1701): `rename`
+    // does not reliably overwrite on Windows, so remove the
+    // destination first (result ignored: usually it does not exist).
+    let _ = std::fs::remove_file(&job.proxy_path);
+    std::fs::rename(part_path, &job.proxy_path).map_err(|error| {
+        let _ = std::fs::remove_file(part_path);
+        format!(
+            "cannot move {} into place at {}: {error}",
+            part_path.display(),
+            job.proxy_path.display()
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Media thumbnail sidecar (T903)
 // ---------------------------------------------------------------------------
 //
@@ -3443,6 +3673,69 @@ impl MediaPool {
     /// `None` on an empty pool or when no item matches. Pure.
     pub fn index_by_path(&self, path: &Path) -> Option<usize> {
         self.items.iter().position(|item| item.path.as_path() == path)
+    }
+
+    /// Run one queued proxy generation synchronously (T2254):
+    /// claim the first queued job via [`ProxyQueue::claim_next`]
+    /// (single-flight), clone its fields via [`ProxyQueue::job_for`],
+    /// run [`run_proxy_generation`] with `ffmpeg`/`opts`, write the
+    /// outcome back via [`ProxyQueue::finish`], and on success attach
+    /// the result by setting the pooled item's
+    /// [`MediaItem::proxy_path`] to the job's `proxy_path`.
+    ///
+    /// Returns `None` when nothing was pumped: no job queued, or a
+    /// job already `Running` (the single-flight claim refuses and no
+    /// state changes). Otherwise `Some(Ok(media_id))` on success
+    /// (job `Done`, item attached when the item exists) or
+    /// `Some(Err(message))` on failure (job
+    /// [`ProxyJobState::Failed`] with the same message, the item's
+    /// `proxy_path` untouched). The hwaccel software retry lives
+    /// inside [`run_proxy_generation`].
+    ///
+    /// If the job's item has vanished from the pool (the queue keys
+    /// any [`MediaId`], so a job can exist for a never-pooled or
+    /// removed item -- synchronously it cannot vanish *during* the
+    /// run, since `&mut self` is held throughout), the `finish`
+    /// write-back is still recorded and only the attach is skipped:
+    /// a successful generation of an unknown id still returns
+    /// `Some(Ok(media_id))` with the job `Done`.
+    ///
+    /// Blocking: this runs the whole encode before returning (see
+    /// the worker section note above) -- call from a worker thread
+    /// that owns the pool, or accept the UI stall for short proxies
+    /// for now; the app poll calling it per frame on the UI thread
+    /// would freeze the UI for each encode. `ffmpeg` is
+    /// caller-supplied (see the section note for how the crate
+    /// resolves it); generation tokens are not consulted because the
+    /// synchronous `&mut self` pump cannot interleave a pool switch.
+    pub fn pump_proxy_queue(
+        &mut self,
+        ffmpeg: &Path,
+        opts: &ProxyOptions,
+    ) -> Option<Result<MediaId, String>> {
+        let media_id = self.proxy_queue.claim_next()?;
+        // `claim_next` only returns ids present in this same vec, so
+        // the claimed job is necessarily found here (under the
+        // `&mut self` this cannot race).
+        let job = self.proxy_queue.job_for(media_id)?.clone();
+        let outcome = run_proxy_generation(ffmpeg, &job, opts);
+        // Record before attaching (its `bool` is discarded: the job
+        // was flipped `Running` by our own claim above and nothing
+        // else can touch the queue while `&mut self` is held, so
+        // `finish` necessarily transitions it).
+        self.proxy_queue
+            .finish(media_id, outcome.clone().map(|_| ()));
+        match outcome {
+            Ok(_) => {
+                if let Some(item) =
+                    self.items.iter_mut().find(|item| item.id == media_id)
+                {
+                    item.proxy_path = Some(job.proxy_path.clone());
+                }
+                Some(Ok(media_id))
+            }
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// Borrowed view of the pooled items in `sort` order (see
@@ -6052,6 +6345,161 @@ mod tests {
         assert_eq!(pool.proxy_queue.claim_next(), Some(id));
         assert!(pool.proxy_queue.finish(id, Ok(())));
         assert_eq!(plan_proxy_job(&pool, id, dir), None);
+    }
+
+    #[test]
+    fn proxy_part_path_derivation_cases() {
+        // T2254: staging sibling = proxy file stem + ".part.mp4"
+        // (multi-dot stems kept verbatim intention: final extension
+        // only is dropped), same directory; stemless paths fall back
+        // to the file name, then "media".
+        assert_eq!(
+            proxy_part_path(Path::new("/media/proxies/clip.proxy.mp4")),
+            PathBuf::from("/media/proxies/clip.proxy.part.mp4")
+        );
+        assert_eq!(
+            proxy_part_path(Path::new("/media/proxies/archive.tar.mp4")),
+            PathBuf::from("/media/proxies/archive.tar.part.mp4")
+        );
+        assert_eq!(
+            proxy_part_path(Path::new("/media/proxies/clip")),
+            PathBuf::from("/media/proxies/clip.part.mp4")
+        );
+        assert_eq!(
+            proxy_part_path(Path::new("clip.mp4")),
+            PathBuf::from("clip.part.mp4")
+        );
+        assert_eq!(proxy_part_path(Path::new("/")), PathBuf::from("media.part.mp4"));
+    }
+
+    #[test]
+    fn run_proxy_generation_bogus_ffmpeg_errs_and_leaves_no_part() {
+        // T2254: a missing ffmpeg fails both the hwaccel attempt and
+        // the software retry, surfaces the spawn error naming the
+        // program, creates the parent dir before spawning, and
+        // leaves no `.part` (and no destination) behind. The success
+        // run is not exercised here (no cross-platform fake ffmpeg);
+        // the staging derivation is pinned by
+        // `proxy_part_path_derivation_cases` above.
+        let dir = thumb_temp_dir("proxy-bogus");
+        let proxy_path = dir.join("proxies").join("clip.proxy.mp4");
+        let part_path = proxy_part_path(&proxy_path);
+        let bogus = dir.join("definitely-missing-ffmpeg-t2254");
+        let job = ProxyJob {
+            media_id: MediaId(1),
+            source_path: dir.join("clip.mp4"),
+            proxy_path: proxy_path.clone(),
+            state: ProxyJobState::Running,
+        };
+        let err = run_proxy_generation(&bogus, &job, &ProxyOptions::default())
+            .expect_err("bogus ffmpeg must fail");
+        assert!(err.contains("could not run ffmpeg"), "err: {err}");
+        assert!(
+            err.contains(&bogus.display().to_string()),
+            "err names the program: {err}"
+        );
+        assert!(!part_path.exists(), "no .part left behind");
+        assert!(!proxy_path.exists(), "no destination written");
+        assert!(
+            proxy_path.parent().expect("parent").is_dir(),
+            "parent created before the spawn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_proxy_queue_empty_and_single_flight_return_none() {
+        // T2254: an empty queue pumps nothing, and a manually claimed
+        // Running job blocks the pump (single-flight) without
+        // touching the queued job behind it. No spawn ever happens
+        // on these paths, so the ffmpeg path need not exist.
+        let opts = ProxyOptions::default();
+        let bogus = Path::new("/no/such/ffmpeg-t2254");
+        let mut pool = MediaPool::new();
+        assert_eq!(pool.pump_proxy_queue(bogus, &opts), None);
+
+        let a = pool.add_path("/media/a.mp4");
+        let b = pool.add_path("/media/b.mp4");
+        assert!(pool.proxy_queue.enqueue(
+            a,
+            PathBuf::from("/media/a.mp4"),
+            PathBuf::from("/media/proxies/a.proxy.mp4"),
+        ));
+        assert!(pool.proxy_queue.enqueue(
+            b,
+            PathBuf::from("/media/b.mp4"),
+            PathBuf::from("/media/proxies/b.proxy.mp4"),
+        ));
+        assert_eq!(pool.proxy_queue.claim_next(), Some(a));
+        assert_eq!(pool.pump_proxy_queue(bogus, &opts), None);
+        assert_eq!(
+            pool.proxy_queue.job_for(a).expect("a running").state,
+            ProxyJobState::Running
+        );
+        assert_eq!(
+            pool.proxy_queue.job_for(b).expect("b queued").state,
+            ProxyJobState::Queued
+        );
+    }
+
+    #[test]
+    fn pump_proxy_queue_bogus_ffmpeg_fails_job_and_attaches_nothing() {
+        // T2254: a claimed job pumped against a missing ffmpeg comes
+        // back `Some(Err(..))`, is recorded `Failed` with the same
+        // message via `finish`, leaves the item's `proxy_path`
+        // untouched, and leaves no `.part`/destination behind.
+        let dir = thumb_temp_dir("proxy-pump-fail");
+        let mut pool = MediaPool::new();
+        let id = pool.add_path(dir.join("clip.mp4"));
+        let proxy_path = dir.join("proxies").join("clip.proxy.mp4");
+        let part_path = proxy_part_path(&proxy_path);
+        assert!(pool
+            .proxy_queue
+            .enqueue(id, dir.join("clip.mp4"), proxy_path.clone()));
+        let bogus = dir.join("definitely-missing-ffmpeg-t2254");
+        let err = pool
+            .pump_proxy_queue(&bogus, &ProxyOptions::default())
+            .expect("a claimed job pumps to Some")
+            .expect_err("bogus ffmpeg must fail");
+        assert!(err.contains("could not run ffmpeg"), "err: {err}");
+        assert_eq!(
+            pool.proxy_queue.job_for(id).expect("job recorded").state,
+            ProxyJobState::Failed(err)
+        );
+        assert_eq!(
+            pool.get(id).expect("item still pooled").proxy_path,
+            None
+        );
+        assert!(!part_path.exists(), "no .part left behind");
+        assert!(!proxy_path.exists(), "no destination written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_proxy_queue_unknown_item_still_records_outcome() {
+        // T2254: a job queued for an id that was never pooled still
+        // claims, runs (and fails against the bogus ffmpeg), and is
+        // recorded `Failed` by `finish`; the attach step is skipped
+        // with no panic — there is no item to attach to.
+        let dir = thumb_temp_dir("proxy-pump-vanished");
+        let mut pool = MediaPool::new();
+        let id = MediaId(424242);
+        let proxy_path = dir.join("proxies").join("gone.proxy.mp4");
+        assert!(pool
+            .proxy_queue
+            .enqueue(id, dir.join("gone.mp4"), proxy_path.clone()));
+        let bogus = dir.join("definitely-missing-ffmpeg-t2254");
+        let err = pool
+            .pump_proxy_queue(&bogus, &ProxyOptions::default())
+            .expect("a claimed job pumps to Some")
+            .expect_err("bogus ffmpeg must fail");
+        assert_eq!(
+            pool.proxy_queue.job_for(id).expect("job recorded").state,
+            ProxyJobState::Failed(err)
+        );
+        assert!(!proxy_part_path(&proxy_path).exists(), "no .part left behind");
+        assert!(!proxy_path.exists(), "no destination written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

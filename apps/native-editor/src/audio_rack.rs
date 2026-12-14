@@ -54,10 +54,15 @@
 //!
 //! ```ignore
 //! egui::SidePanel::right("audio_rack_panel").show(ctx, |ui| {
+//!     ui.heading("Audio Rack");
 //!     audio_rack::render_audio_rack_panel(ui, &mut self.audio_rack);
 //! });
 //! let model_rack = self.audio_rack.apply_to_model(original_rack);
 //! ```
+//!
+//! The panel itself renders no heading: the host supplies one (the
+//! inspector's "Audio effects" section is the only compiled caller),
+//! so a hosted view shows a single heading, not two.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1489,7 +1494,7 @@ pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectVie
     });
 }
 
-/// Render the audio rack panel into an existing `ui`: heading, the
+/// Render the audio rack panel into an existing `ui`: the
 /// state-only note, one row per effect (`No effects` when empty),
 /// stored volume/pan when the model carries them, and the
 /// add-effect menu — an `Add effect` button toggling a list of
@@ -1497,8 +1502,14 @@ pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectVie
 /// enabled effect and closes the menu. The add button is disabled
 /// at [`MAX_RACK_EFFECTS`]. Mutates `state` in place (state only,
 /// no DSP, no project wiring).
+///
+/// No heading is rendered here: the host supplies one (the
+/// inspector's "Audio effects" collapsing section is the only
+/// compiled caller; a standalone host adds its own `ui.heading`
+/// before calling, per the module docs). Volume/pan below are
+/// read-only labels of the rack's stored `volume`/`pan`, distinct
+/// from the inspector Audio section's editable clip volume/pan.
 pub fn render_audio_rack_panel(ui: &mut Ui, state: &mut AudioRackPanelState) {
-    ui.heading("Audio Rack");
     ui.label(STATE_ONLY_NOTE);
     ui.separator();
 

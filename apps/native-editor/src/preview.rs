@@ -165,8 +165,8 @@
 //! search, else bare `"ffmpeg"` (see [`ffmpeg_path`]).
 
 use egui::{
-    Align2, Button, Color32, ColorImage, Context, FontId, Label, Pos2, Rect, Sense, Slider,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Button, Color32, ColorImage, Context, FontId, Label, Pos2, Rect, Sense, Shape, Slider,
+    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::ffi::OsString;
 use std::io::Read;
@@ -2425,6 +2425,28 @@ pub fn preview_frame_changed_since(pane: &PreviewPane, last_fingerprint: u64) ->
     retained_frame_fingerprint(pane).map_or(false, |fp| fp != last_fingerprint)
 }
 
+/// Empty-preview guidance (T2248): `Some((main, guidance))` only when
+/// `has_frame` is `false` — the caller passes `true` when a program
+/// frame was drawn or a source is loaded, so the decoding / error /
+/// no-frame-yet placeholders keep their own single-line text — and
+/// `None` otherwise. The guidance names the real flow: the Media
+/// Pool's "Import media" button (`crate::media_pool`), its per-item
+/// "Add to timeline" button, then selecting the timeline clip (which
+/// loads the preview source in the app). Pure, paint-only: the glyph
+/// painted with it is decorative, not a button. [`PreviewPane::ui`]
+/// has no click callback (its picture allocation is `Sense::hover`
+/// and it returns `()`), so no click is handled here.
+pub fn preview_empty_guidance(has_frame: bool) -> Option<(&'static str, &'static str)> {
+    if has_frame {
+        None
+    } else {
+        Some((
+            "Open a media file to preview",
+            "Import media from the Media Pool, add it to the timeline, then select a clip",
+        ))
+    }
+}
+
 impl PreviewPane {
     pub fn new() -> Self {
         Self::default()
@@ -3896,13 +3918,93 @@ impl PreviewPane {
                 }
             }
             if !drew_texture {
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    self.placeholder_text(),
-                    FontId::proportional(15.0),
-                    Color32::from_gray(160),
-                );
+                // T2248: the enriched empty state (muted play glyph +
+                // main line + weaker guidance line, clipped to the
+                // letterboxed rect) applies only when no frame at all
+                // was drawn AND no source is loaded — `!drew_texture`
+                // excludes a drawn program frame, the source check
+                // excludes the decoding/error/no-frame-yet
+                // placeholders, which keep the single line below.
+                // Decorative only: this paint has no click callback
+                // (`ui` returns `()`, allocation above is
+                // `Sense::hover`), so no button affordance is painted.
+                match preview_empty_guidance(drew_texture || self.source.is_some()) {
+                    Some((main_line, guidance_line))
+                        if rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 =>
+                    {
+                        let clipped = painter.with_clip_rect(rect);
+                        let center = rect.center();
+                        // Skip the glyph on tiny rects so the two text
+                        // lines stay inside the rect.
+                        let show_glyph = rect.width() >= 120.0 && rect.height() >= 96.0;
+                        let glyph_radius = if show_glyph {
+                            (rect.height() * 0.11)
+                                .clamp(14.0, 28.0)
+                                .min((rect.height() - 45.0) * 0.5)
+                        } else {
+                            0.0
+                        };
+                        let glyph_height = 2.0 * glyph_radius;
+                        let glyph_gap = if show_glyph { 12.0 } else { 0.0 };
+                        // Stack: glyph + gap + 15pt main + 6pt gap +
+                        // 12pt guidance, centred in the rect.
+                        let stack_height = glyph_height + glyph_gap + 15.0 + 6.0 + 12.0;
+                        let stack_top = center.y - stack_height * 0.5;
+                        if show_glyph {
+                            let glyph_center =
+                                Pos2::new(center.x, stack_top + glyph_radius);
+                            clipped.circle(
+                                glyph_center,
+                                glyph_radius,
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.5, Color32::from_gray(120)),
+                            );
+                            let triangle = vec![
+                                Pos2::new(
+                                    glyph_center.x - glyph_radius * 0.35,
+                                    glyph_center.y - glyph_radius * 0.55,
+                                ),
+                                Pos2::new(
+                                    glyph_center.x - glyph_radius * 0.35,
+                                    glyph_center.y + glyph_radius * 0.55,
+                                ),
+                                Pos2::new(
+                                    glyph_center.x + glyph_radius * 0.65,
+                                    glyph_center.y,
+                                ),
+                            ];
+                            clipped.add(Shape::convex_polygon(
+                                triangle,
+                                Color32::from_gray(130),
+                                Stroke::NONE,
+                            ));
+                        }
+                        let main_y = stack_top + glyph_height + glyph_gap + 7.5;
+                        clipped.text(
+                            Pos2::new(center.x, main_y),
+                            Align2::CENTER_CENTER,
+                            main_line,
+                            FontId::proportional(15.0),
+                            Color32::from_gray(160),
+                        );
+                        clipped.text(
+                            Pos2::new(center.x, main_y + 19.5),
+                            Align2::CENTER_CENTER,
+                            guidance_line,
+                            FontId::proportional(12.0),
+                            Color32::from_gray(120),
+                        );
+                    }
+                    _ => {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            self.placeholder_text(),
+                            FontId::proportional(15.0),
+                            Color32::from_gray(160),
+                        );
+                    }
+                }
             }
 
             if let Some(err) = self.last_error.clone() {
@@ -5202,6 +5304,36 @@ mod tests {
         assert_eq!(up, Vec2::new(50.0, 50.0));
         assert_eq!(fit_size(Vec2::ZERO, Vec2::new(50.0, 50.0)), Vec2::ZERO);
         assert_eq!(fit_size(Vec2::new(10.0, 10.0), Vec2::ZERO), Vec2::ZERO);
+    }
+
+    #[test]
+    fn preview_empty_guidance_only_when_no_frame() {
+        // (has_frame, expected): guidance only for the true empty
+        // state (no drawn frame / no loaded source at the paint site).
+        let cases: [(bool, Option<(&str, &str)>); 2] = [
+            (
+                false,
+                Some((
+                    "Open a media file to preview",
+                    "Import media from the Media Pool, add it to the timeline, then select a clip",
+                )),
+            ),
+            (true, None),
+        ];
+        for (has_frame, expected) in cases {
+            assert_eq!(
+                preview_empty_guidance(has_frame),
+                expected,
+                "has_frame={has_frame}"
+            );
+        }
+        // The enriched main line stays in sync with the no-source
+        // placeholder text it replaces at the paint site.
+        let pane = PreviewPane::default();
+        assert_eq!(
+            pane.placeholder_text(),
+            preview_empty_guidance(false).expect("empty guidance").0
+        );
     }
 
     #[test]

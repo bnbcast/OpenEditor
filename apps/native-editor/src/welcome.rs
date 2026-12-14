@@ -2979,7 +2979,12 @@ pub fn show_welcome_with_thumb_loader(
             }
             // Recents search (T875), in the section header: bound
             // directly to the query the rows below filter through.
-            ui.add(
+            // Disabled while the list is empty (T2252, from the T2202
+            // audit): egui still paints the field — greyed text/hint,
+            // like the bottom Open button below — but it cannot take
+            // focus or edits that would only filter nothing.
+            ui.add_enabled(
+                !state.recent.is_empty(),
                 egui::TextEdit::singleline(&mut state.recents_query)
                     .hint_text(RECENTS_SEARCH_HINT_TEXT)
                     .desired_width(220.0),
