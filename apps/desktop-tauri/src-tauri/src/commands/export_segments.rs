@@ -852,7 +852,7 @@ fn plan_segments(
             .copied()
             .filter(|frame| {
                 frame.abs_diff(ideal) <= window
-                    && frame.checked_sub(previous).map_or(false, |gap| gap >= min_len)
+                    && frame.checked_sub(previous).is_some_and(|gap| gap >= min_len)
                     && !frame_in_span(*frame, forbidden)
             })
             .collect();

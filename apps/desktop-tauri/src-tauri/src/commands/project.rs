@@ -936,7 +936,7 @@ fn rewrite_project_paths(text: &str, replacements: &[(String, String)]) -> Strin
     if tokens.is_empty() {
         return text.to_string();
     }
-    tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    tokens.sort_by_key(|token| std::cmp::Reverse(token.0.len()));
 
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

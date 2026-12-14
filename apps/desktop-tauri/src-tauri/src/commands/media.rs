@@ -2301,7 +2301,7 @@ fn poll_watch_once(
                         // reset awaiting its render) is exempt so a touch
                         // cannot cancel an explicit retry.
                         let fingerprint = watch_file_fingerprint(Path::new(&f.path));
-                        let already_handled = ledger_entry.map_or(false, |e| {
+                        let already_handled = ledger_entry.is_some_and(|e| {
                             !(folder.kind != "ingest" && e.outcome == "seen")
                                 && ledger_content_matches(e, f.size, &fingerprint)
                         });
