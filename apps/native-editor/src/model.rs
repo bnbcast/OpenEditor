@@ -57,6 +57,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::multicam::MulticamSource;
+
 /// On-disk schema version written by
 /// `packages/core/src/storage/project-serializer.ts` (`SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: &str = "1.2.0";
@@ -156,6 +158,27 @@ where
             .filter_map(|value| serde_json::from_value::<SmartBin>(value).ok())
             .collect()
     }))
+}
+
+/// Lenient `Project.multicam_sources` deserializer (spec §3.1): absent
+/// is handled by `#[serde(default)]`; `null`/non-array yields empty
+/// and malformed entries drop per-entry, mirroring
+/// `multicam::multicam_sources_from_value` and the web compat posture
+/// (`multicam-compat.test.ts:15-19`) instead of failing the whole load.
+fn deserialize_lenient_multicam_sources<'de, D>(
+    deserializer: D,
+) -> Result<Vec<MulticamSource>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<MulticamSource>(entry).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// The `.oreel` file envelope: `{version, project, ...}`.
@@ -404,8 +427,24 @@ pub struct Project {
     pub capabilities: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_reader_version: Option<String>,
+    /// Typed Premiere-style multicam sources (`multicamSources`, spec
+    /// §3.1; `MulticamSource`/`MulticamAngle`/`MulticamAudioMode` shapes
+    /// are owned by `crate::multicam` and reused here, not redefined).
+    /// Empty on pre-multicam projects and omitted on serialize
+    /// (`Vec::is_empty`), so files without the field are unchanged.
+    /// Legacy `multicamGroups` is a different model (spec §2.1) and is
+    /// deliberately NOT typed here; it stays verbatim in `extra`.
+    #[serde(
+        default,
+        rename = "multicamSources",
+        deserialize_with = "deserialize_lenient_multicam_sources",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub multicam_sources: Vec<MulticamSource>,
     /// Unknown project-level keys (e.g. `savedStyles`, `speakers`,
-    /// `adjustmentLayers`, `masks`, `effectPresets`, `creation`, ...) are
+    /// `adjustmentLayers`, `masks`, `effectPresets`, `creation`, plus
+    /// legacy `multicamGroups` — a different model from
+    /// `multicamSources`, deliberately untyped, spec §2.1/§3.1) are
     /// preserved here until ported.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -3161,6 +3200,130 @@ mod tests {
         let reparsed: Project =
             serde_json::from_str(&json).expect("re-parse serialized project");
         assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_multicam_sources_typed_field_wins_over_extra() {
+        // Web compat fixture shape (`multicam.rs` sources test,
+        // `multicam-compat.test.ts:15-43`), plus a legacy
+        // `multicamGroups` key that must stay verbatim in `extra`.
+        let project: Project = serde_json::from_str(
+            r##"{
+              "id": "p-multi", "name": "Multicam",
+              "createdAt": 0, "modifiedAt": 0,
+              "settings": {"width": 1920, "height": 1080, "frameRate": 30,
+                           "sampleRate": 48000, "channels": 2},
+              "mediaLibrary": {"items": []},
+              "timeline": {},
+              "multicamSources": [
+                {
+                  "id": "mcsrc_1", "name": "Take", "syncMethod": "audio",
+                  "audio": { "mode": "follow" }, "createdAt": 1,
+                  "futureSourceField": true,
+                  "angles": [
+                    { "id": "a1", "name": "A", "mediaId": "media-scenes", "offset": 0, "duration": 6, "color": "#ef4444" },
+                    { "id": "a2", "name": "B", "mediaId": "media-tone", "offset": 0.5, "duration": 6, "color": "#22c55e", "futureAngleField": 2 }
+                  ]
+                },
+                { "bogus": true }
+              ],
+              "multicamGroups": [{ "id": "legacy-1", "activeAngleId": "a1" }]
+            }"##,
+        )
+        .expect("project with multicamSources must parse");
+
+        // Typed field populated (malformed `bogus` entry dropped).
+        assert_eq!(project.multicam_sources.len(), 1);
+        let source = &project.multicam_sources[0];
+        assert_eq!(source.id, "mcsrc_1");
+        assert_eq!(source.name, "Take");
+        assert_eq!(source.sync_method, "audio");
+        assert_eq!(source.audio.mode(), "follow");
+        assert_eq!(source.created_at, 1);
+        assert_eq!(
+            source.extra.get("futureSourceField"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(source.angles.len(), 2);
+        assert_eq!(source.angles[0].media_id, "media-scenes");
+        assert_eq!(source.angles[1].media_id, "media-tone");
+        assert_eq!(source.angles[1].offset, 0.5);
+        assert_eq!(
+            source.angles[1].extra.get("futureAngleField"),
+            Some(&serde_json::json!(2))
+        );
+
+        // Named field wins over the flattened `extra`: serde consumes
+        // `multicamSources` as the typed field, so `extra` must not
+        // also carry it (no duplicate key on re-serialize). Legacy
+        // `multicamGroups` is deliberately untyped and stays there.
+        assert!(!project.extra.contains_key("multicamSources"));
+        assert_eq!(
+            project.extra.get("multicamGroups"),
+            Some(&serde_json::json!([{ "id": "legacy-1", "activeAngleId": "a1" }]))
+        );
+
+        let json = serde_json::to_string(&project).expect("serialize project");
+        assert_eq!(
+            json.matches("\"multicamSources\"").count(),
+            1,
+            "multicamSources must serialize exactly once: {json}"
+        );
+        let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
+        assert_eq!(value["multicamSources"][0]["id"], serde_json::json!("mcsrc_1"));
+        assert_eq!(value["multicamSources"][0]["angles"][1]["offset"], serde_json::json!(0.5));
+        assert_eq!(
+            value["multicamSources"][0]["audio"],
+            serde_json::json!({ "mode": "follow" })
+        );
+        assert_eq!(
+            value["multicamGroups"],
+            serde_json::json!([{ "id": "legacy-1", "activeAngleId": "a1" }])
+        );
+        let reparsed: Project =
+            serde_json::from_str(&json).expect("re-parse serialized project");
+        assert_eq!(reparsed, project);
+    }
+
+    #[test]
+    fn project_without_multicam_sources_stays_empty_and_omitted() {
+        // Old JSON (no `multicamSources` key, as in `test_project()`):
+        // typed field is empty and re-serialize omits the key, so
+        // existing fixture bytes are unchanged.
+        let project = test_project();
+        assert!(project.multicam_sources.is_empty());
+        let value = serde_json::to_value(&project).expect("serialize project");
+        assert!(
+            value.as_object().expect("project object").get("multicamSources").is_none(),
+            "empty multicamSources must be omitted: {value}"
+        );
+
+        // Lenient load (spec §3.1): null / non-array / empty /
+        // malformed-only values all read as empty, never fail the
+        // load, never land in `extra`, and never re-invent the key.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{ "bogus": true }]),
+        ] {
+            let mut document = serde_json::to_value(test_project()).expect("serialize base");
+            document
+                .as_object_mut()
+                .expect("project object")
+                .insert("multicamSources".to_string(), bad.clone());
+            let parsed: Project =
+                serde_json::from_value(document).expect("lenient multicamSources must parse");
+            assert!(parsed.multicam_sources.is_empty(), "bad value {bad} must read empty");
+            assert!(!parsed.extra.contains_key("multicamSources"), "bad value {bad}");
+            let out = serde_json::to_value(&parsed).expect("serialize parsed");
+            assert!(
+                out.as_object().expect("project object").get("multicamSources").is_none(),
+                "bad value {bad} must not re-invent the key: {out}"
+            );
+        }
     }
 
     #[test]

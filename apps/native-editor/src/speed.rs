@@ -34,9 +34,10 @@
 //! Speed-curve drawing (T1065) adds [`curve_points`] (pure sampled
 //! polyline data over a clip's duration) and [`paint_speed_curve`]
 //! (the egui painter for it, with a solid `1×` baseline). The speed
-//! panel previews the state's constant rate under the preset row;
-//! callers holding a real ramp pass their keys and clip duration to
-//! [`paint_speed_curve`] directly.
+//! panel previews the state's ramp keys under the preset row when it
+//! has any, and its constant rate otherwise; callers holding a real
+//! ramp pass their keys and clip duration to [`paint_speed_curve`]
+//! directly.
 //!
 //! Export-side helpers (T1217) add [`atempo_decompose`] /
 //! [`atempo_filter_chain`] (splitting a requested rate into ffmpeg
@@ -81,6 +82,23 @@
 //! output order — and [`active_speed_key_in_original`], the same
 //! lookup returning a position in the caller's original slice.
 //!
+//! Ramp-key editing (T2429, migration 3.4.10 remainder) adds the
+//! [`SpeedState::keyframes`] field (empty by default, so an empty ramp
+//! is exactly the previous constant-rate state), the pure helpers
+//! [`add_speed_key`] / [`delete_speed_key`] / [`next_speed_key_time`],
+//! and a "Speed ramp" section in [`render_speed_panel`] listing the
+//! keys (time + rate `DragValue`s, per-row Delete) with a manual
+//! new-key time/rate draft and Add button. The panel signature has no
+//! playhead or clip-duration parameter, so there is deliberately no
+//! "add at playhead" (its draft defaults to one second past the last
+//! key instead) and the curve preview keeps its arbitrary `1s`
+//! normalization. Seeding `keyframes` from a model clip's
+//! `speed_keyframes` and writing edits back is the app/integrator's
+//! job via `crate::inspector::speed_keyframes_from_model` /
+//! `apply_speed_keyframes_to_model` (T1665), which map the model
+//! `SpeedKeyframe { time, speed }` onto this module's [`SpeedKey`]
+//! `{ time_sec, rate }` — this module still holds no model converters.
+//!
 //! Wire-up in the app crate: hold a [`SpeedState`] field and, inside any
 //! panel/window, call [`render_speed_panel`]:
 //!
@@ -90,7 +108,7 @@
 //! });
 //! ```
 
-use egui::{Slider, Ui};
+use egui::{DragValue, Slider, Ui};
 use std::cmp::Ordering;
 
 /// Minimum playback rate offered by the panel (`0.1×`).
@@ -1238,11 +1256,19 @@ pub fn ramp_export_blockers(keys: &[SpeedKey], duration_sec: f64) -> Vec<String>
 /// after any untrusted edit (the panel does this before and after its
 /// widgets run, and [`Self::effective_duration`] clamps on the fly
 /// without mutating). [`Self::default`] is normal forward playback:
-/// `1.0×`, not reversed, pitch-corrected.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `1.0×`, not reversed, pitch-corrected, with no ramp keys.
+///
+/// The state is `Clone` but no longer `Copy` (T2429): [`Self::keyframes`]
+/// is a `Vec`, so a plain assignment of a `SpeedState` moves it —
+/// holders that previously copied the state (the app's speed
+/// write-back snapshot) must `.clone()` it instead.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpeedState {
     /// Playback rate multiplier, `0.1..=4.0` after sanitising
-    /// (`1.0` = normal speed; above `1.0` is faster/shorter).
+    /// (`1.0` = normal speed; above `1.0` is faster/shorter). With a
+    /// non-empty [`Self::keyframes`] ramp this is the clip's base
+    /// (constant-rate) speed; the ramp keys govern playback-rate
+    /// variation over time (see [`rate_at_time`]).
     pub rate: f64,
     /// Play backwards. Direction only — does not change the effective
     /// duration produced by [`Self::effective_duration`].
@@ -1254,6 +1280,18 @@ pub struct SpeedState {
     /// pitch-shifting `asetrate`/`aresample` chain in
     /// [`pitch_correction_filter`].
     pub pitch_correction: bool,
+    /// Speed-ramp keys (T2429): clip-relative piecewise-linear rate
+    /// keys ([`SpeedKey`], this module's spelling of the model
+    /// `SpeedKeyframe`'s `time`/`speed` pair — the model's `id` /
+    /// `easing` / `extra` are mapped positionally by the inspector
+    /// seed/write-back helpers, not held here). Empty (the default)
+    /// means no ramp: the constant [`Self::rate`] applies. After
+    /// [`Self::sanitize`] the keys are sanitized via
+    /// [`sanitize_speed_keys`] (invalid times dropped, rates clamped
+    /// to `0.1..=4.0`, sorted ascending, exact duplicate times
+    /// keep-first); edit them via [`add_speed_key`] /
+    /// [`delete_speed_key`] or the panel's "Speed ramp" section.
+    pub keyframes: Vec<SpeedKey>,
 }
 
 impl Default for SpeedState {
@@ -1262,35 +1300,45 @@ impl Default for SpeedState {
             rate: DEFAULT_RATE,
             reverse: false,
             pitch_correction: true,
+            keyframes: Vec::new(),
         }
     }
 }
 
 impl SpeedState {
     /// Create a state, clamping `rate` into `0.1..=4.0` (non-finite
-    /// falls back to [`DEFAULT_RATE`]); the toggles are taken as given.
-    /// For the neutral state use [`Self::default`].
+    /// falls back to [`DEFAULT_RATE`]); the toggles are taken as given
+    /// and the ramp starts empty (assign [`Self::keyframes`] after
+    /// construction to seed a ramp — the signature is unchanged from
+    /// before ramp keys existed, so existing `::new` call sites keep
+    /// compiling). For the neutral state use [`Self::default`].
     pub fn new(rate: f64, reverse: bool, pitch_correction: bool) -> Self {
         Self {
             rate: clamp_rate(rate),
             reverse,
             pitch_correction,
+            keyframes: Vec::new(),
         }
     }
 
     /// Create a forward, pitch-corrected state at `rate` (clamped via
-    /// [`Self::new`]).
+    /// [`Self::new`]), with no ramp keys.
     pub fn with_rate(rate: f64) -> Self {
         Self::new(rate, false, true)
     }
 
-    /// Clamp `rate` into `0.1..=4.0` in place (non-finite -> `1.0`);
+    /// Clamp `rate` into `0.1..=4.0` in place (non-finite -> `1.0`)
+    /// and sanitize the ramp keys in place via [`sanitize_speed_keys`]
+    /// (invalid times dropped, rates clamped, sorted ascending,
+    /// exact duplicate times keep-first);
     /// `reverse`/`pitch_correction` are left untouched.
     pub fn sanitize(&mut self) {
         self.rate = clamp_rate(self.rate);
+        self.keyframes = sanitize_speed_keys(&self.keyframes);
     }
 
-    /// Restore the defaults: `1.0×`, forward, pitch-corrected.
+    /// Restore the defaults: `1.0×`, forward, pitch-corrected, and
+    /// no ramp keys.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -1319,21 +1367,121 @@ impl SpeedState {
     ///
     /// Pure: `self` is not mutated (the rate is clamped on the fly, so
     /// an unsanitised `rate` of `100.0` behaves as `4.0×`).
-    /// `reverse` and `pitch_correction` do not affect the result.
+    /// `reverse`, `pitch_correction` and any ramp [`Self::keyframes`]
+    /// do not affect the result — this stays the constant-rate
+    /// duration; ramped durations use
+    /// [`ramp_effective_duration_sec`] over the keys.
     pub fn effective_duration(&self, source_duration_sec: f64) -> f64 {
         effective_duration(source_duration_sec, self.rate)
     }
 }
 
+/// Suggested time for a newly added ramp key (T2429): one second past
+/// the last sanitized key's time — so repeated adds step forward one
+/// key per second — or `0.0` (the clip start) when the ramp is empty
+/// or every stored key is invalid.
+///
+/// The keys are sanitized first (see [`sanitize_speed_keys`]), so an
+/// unsorted or partly-invalid stored ramp still suggests past its
+/// last *valid* key. Pure: neither the slice nor any state is mutated.
+pub fn next_speed_key_time(keys: &[SpeedKey]) -> f64 {
+    match sanitize_speed_keys(keys).last() {
+        Some(last) => last.time_sec + 1.0,
+        None => 0.0,
+    }
+}
+
+/// Add a ramp key at (`time_sec`, `rate`) to `state` (T2429; pure
+/// state edit, no egui): the key is built with [`SpeedKey::new`] —
+/// `rate` clamped via [`clamp_rate`] (non-finite -> `1.0×`,
+/// out-of-range -> `0.1..=4.0`) — appended, and the whole ramp is
+/// then sanitized in place via [`sanitize_speed_keys`] (sorted
+/// ascending, invalid times dropped, exact duplicate times
+/// keep-first), which also normalizes any previously stored raw keys.
+///
+/// Returns `true` iff the key was accepted and inserted before
+/// sanitizing. Two consequences are pinned by tests:
+///
+/// * an invalid time (negative or non-finite) returns `false` and
+///   leaves `state` completely untouched — not even sanitized;
+/// * adding a key at a time that already has one returns `true`,
+///   but the newcomer is appended last, so the stable sort +
+///   keep-first dedupe keeps the *existing* key and drops the new
+///   one at that exact time. Edit the existing row's rate instead
+///   of re-adding.
+///
+/// `rate`/`reverse`/`pitch_correction` are never touched.
+pub fn add_speed_key(state: &mut SpeedState, time_sec: f64, rate: f64) -> bool {
+    let Some(key) = SpeedKey::new(time_sec, rate) else {
+        return false;
+    };
+    state.keyframes.push(key);
+    state.keyframes = sanitize_speed_keys(&state.keyframes);
+    true
+}
+
+/// Delete the ramp key at `index` from `state` (T2429; pure state
+/// edit, no egui): the key is removed and the remainder sanitized in
+/// place via [`sanitize_speed_keys`], so the stored ramp stays sorted
+/// and clamped afterwards.
+///
+/// `index` is a position in the **stored** `state.keyframes` vec as
+/// passed. The panel sanitizes the state before rendering its rows,
+/// so during a panel render the row index and the stored index
+/// coincide; a caller holding a raw, unsanitized vec gets raw-index
+/// deletion followed by sanitizing of whatever remains.
+///
+/// Returns `true` iff a key was removed. An out-of-range `index`
+/// (`index >= state.keyframes.len()`, including any index into an
+/// empty ramp) returns `false` and leaves `state` completely
+/// untouched. `rate`/`reverse`/`pitch_correction` are never touched.
+pub fn delete_speed_key(state: &mut SpeedState, index: usize) -> bool {
+    if index >= state.keyframes.len() {
+        return false;
+    }
+    state.keyframes.remove(index);
+    state.keyframes = sanitize_speed_keys(&state.keyframes);
+    true
+}
+
+/// egui temp-data id of the speed-ramp panel's new-key draft time
+/// (T2429): the stateless panel signature `(ui, state)` has nowhere
+/// else to keep a half-typed draft across frames, so the draft lives
+/// in session-only temp data (the `settings.rs` tab pattern). It is
+/// *not* part of [`SpeedState`], so drafting never dirties the clip —
+/// only the Add button's [`add_speed_key`] does.
+const SPEED_RAMP_NEW_TIME_TEMP_ID: &str = "openeditor.speed_ramp.new_key_time";
+
+/// egui temp-data id of the speed-ramp panel's new-key draft rate
+/// (T2429); see [`SPEED_RAMP_NEW_TIME_TEMP_ID`].
+const SPEED_RAMP_NEW_RATE_TEMP_ID: &str = "openeditor.speed_ramp.new_key_rate";
+
 /// Render the speed controls into an existing `ui`: a rate slider
 /// (`0.1..=4.0`, value shown), one button per entry of
 /// [`SPEED_PRESETS`] (its `label` shown, highlighted while its rate
 /// is active, applied after the preset row on click), a speed-curve
-/// preview of the current constant rate, Reverse and Pitch correction
-/// checkboxes, and a Reset button restoring the defaults.
+/// preview (the ramp keys when the ramp is non-empty, otherwise the
+/// current constant rate as a one-key ramp), a "Speed ramp" section
+/// (T2429: one row per key — time and rate `DragValue`s plus a Delete
+/// button — and a manual new-key time/rate draft with an Add key
+/// button), Reverse and Pitch correction checkboxes, and a Reset
+/// button restoring the defaults (which also clears the ramp).
 ///
-/// Mutates `state` in place (state only, no side effects); the rate is
-/// sanitized before and after the widgets run.
+/// Mutates `state` in place (state only, no side effects); the rate
+/// and ramp keys are sanitized before and after the widgets run, so
+/// time edits re-sort the rows for the next frame and out-of-range
+/// rates cannot survive a render.
+///
+/// Honest scope: this signature carries no playhead and no clip
+/// duration, so there is no "add key at playhead" and the preview
+/// keeps its arbitrary `1s` normalization (keys past `1s` sit in the
+/// constant tail of the preview). The new-key draft defaults to
+/// [`next_speed_key_time`] at the state's clamped rate and, after
+/// a successful add, advances to the next suggested time; it is kept
+/// in egui temp data (see [`SPEED_RAMP_NEW_TIME_TEMP_ID`]), is clamped
+/// defensively on every read, and resets when temp data is dropped.
+/// Persisting `state.keyframes` to/from a model clip is the caller's
+/// seed/write-back job (see the module docs), not done here.
 pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
     state.sanitize();
 
@@ -1371,23 +1519,110 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
         state.set_rate(preset.rate);
     }
 
-    // Speed-curve preview (T1065): `SpeedState` holds a single
-    // constant rate (no ramp keys or clip duration), so preview that
-    // rate as a one-key ramp; the normalization makes the arbitrary
-    // 1s duration invisible (a flat line at the current rate against
-    // the 1x baseline). Real ramps call `paint_speed_curve` with
-    // their keys and clip duration (see its docs).
+    // Speed-curve preview (T1065, ramp-aware T2429): a non-empty
+    // ramp previews its own keys; an empty ramp previews the single
+    // constant rate as a one-key ramp. Either way the arbitrary 1s
+    // duration normalizes away (a flat line at the current rate for
+    // the constant case) and keys past 1s sit in the preview's
+    // constant tail — the panel has no clip duration of its own.
+    // Callers holding a clip duration call `paint_speed_curve` with
+    // their keys and duration directly (see its docs).
     ui.label("Speed curve");
-    let preview_keys = [SpeedKey {
-        time_sec: 0.0,
-        rate: state.rate,
-    }];
+    let preview_keys: Vec<SpeedKey> = if state.keyframes.is_empty() {
+        vec![SpeedKey {
+            time_sec: 0.0,
+            rate: state.rate,
+        }]
+    } else {
+        state.keyframes.clone()
+    };
     paint_speed_curve(
         ui,
         &preview_keys,
         1.0,
         egui::vec2(ui.available_width(), SPEED_CURVE_PREVIEW_HEIGHT),
     );
+
+    // Speed-ramp editing (T2429): one row per key (time + rate
+    // DragValues, Delete deferred until after the rows render so
+    // remaining rows do not shift mid-frame — the mixer automation
+    // lane pattern), then a manual new-key draft (time + rate
+    // DragValues + Add key). Row rates clamp in-widget via the
+    // DragValue range and again in the sanitize after the widgets.
+    ui.label("Speed ramp");
+    if state.keyframes.is_empty() {
+        ui.label("No ramp keys — constant rate applies.");
+    }
+    let mut delete_index: Option<usize> = None;
+    for index in 0..state.keyframes.len() {
+        ui.horizontal(|ui| {
+            ui.label(format!("#{}", index + 1));
+            ui.add(
+                DragValue::new(&mut state.keyframes[index].time_sec)
+                    .speed(0.1)
+                    .suffix("s")
+                    .range(0.0..=f64::MAX),
+            );
+            ui.add(
+                DragValue::new(&mut state.keyframes[index].rate)
+                    .speed(0.05)
+                    .suffix("×")
+                    .range(MIN_RATE..=MAX_RATE),
+            );
+            if ui.button("Delete").clicked() {
+                delete_index = Some(index);
+            }
+        });
+    }
+    if let Some(index) = delete_index {
+        delete_speed_key(state, index);
+    }
+
+    // New-key draft from egui temp data, clamped defensively on read
+    // (a raw temp written by other code cannot seed an invalid key:
+    // a negative/non-finite time falls back to the suggested time,
+    // the rate goes through `clamp_rate`). The temps are written
+    // back every frame so drags/edits survive across frames.
+    let mut new_time = ui
+        .ctx()
+        .data(|data| {
+            data.get_temp::<f64>(egui::Id::new(SPEED_RAMP_NEW_TIME_TEMP_ID))
+        })
+        .filter(|time| time.is_finite() && *time >= 0.0)
+        .unwrap_or_else(|| next_speed_key_time(&state.keyframes));
+    let mut new_rate = clamp_rate(
+        ui.ctx()
+            .data(|data| data.get_temp::<f64>(egui::Id::new(SPEED_RAMP_NEW_RATE_TEMP_ID)))
+            .unwrap_or(state.rate),
+    );
+    let mut add_clicked = false;
+    ui.horizontal(|ui| {
+        ui.label("New key");
+        ui.add(
+            DragValue::new(&mut new_time)
+                .speed(0.1)
+                .suffix("s")
+                .range(0.0..=f64::MAX),
+        );
+        ui.add(
+            DragValue::new(&mut new_rate)
+                .speed(0.05)
+                .suffix("×")
+                .range(MIN_RATE..=MAX_RATE),
+        );
+        if ui.button("Add key").clicked() {
+            add_clicked = true;
+        }
+    });
+    if add_clicked && add_speed_key(state, new_time, new_rate) {
+        // Advance the draft to the next suggested slot so repeated
+        // adds step forward without re-dragging the time.
+        new_time = next_speed_key_time(&state.keyframes);
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::new(SPEED_RAMP_NEW_TIME_TEMP_ID), new_time);
+        data.insert_temp(egui::Id::new(SPEED_RAMP_NEW_RATE_TEMP_ID), new_rate);
+    });
 
     ui.checkbox(&mut state.reverse, "Reverse");
     ui.checkbox(&mut state.pitch_correction, "Pitch correction");
@@ -1409,6 +1644,22 @@ mod tests {
             rate,
             reverse,
             pitch_correction,
+            keyframes: Vec::new(),
+        }
+    }
+
+    /// State with the given (raw, possibly unsanitized) ramp keys.
+    fn state_with_keys(
+        rate: f64,
+        reverse: bool,
+        pitch_correction: bool,
+        keyframes: Vec<SpeedKey>,
+    ) -> SpeedState {
+        SpeedState {
+            rate,
+            reverse,
+            pitch_correction,
+            keyframes,
         }
     }
 
@@ -1428,6 +1679,7 @@ mod tests {
         assert_eq!(s.rate, DEFAULT_RATE);
         assert!(!s.reverse);
         assert!(s.pitch_correction);
+        assert!(s.keyframes.is_empty(), "default has no ramp keys (T2429)");
         const { assert!(MIN_RATE < DEFAULT_RATE && DEFAULT_RATE < MAX_RATE) };
         assert_eq!(s.selected_preset(), Some(1.0));
     }
@@ -1493,6 +1745,219 @@ mod tests {
             assert!(!s.pitch_correction, "pitch_correction {bad}");
             assert_eq!(clamp_rate(bad), DEFAULT_RATE, "clamp {bad}");
         }
+    }
+
+    // --- state ramp keys (T2429) -------------------------------------------
+
+    #[test]
+    fn keyframes_default_empty_new_with_rate_empty_and_reset_clears() {
+        assert!(SpeedState::default().keyframes.is_empty());
+        assert!(SpeedState::new(2.0, true, false).keyframes.is_empty());
+        assert!(SpeedState::with_rate(0.5).keyframes.is_empty());
+        // `new` still equals the literal-built test state (empty ramp).
+        assert_eq!(SpeedState::new(2.0, true, false), state(2.0, true, false));
+
+        let mut s = state_with_keys(0.25, true, false, vec![sk(0.0, 1.0), sk(2.0, 3.0)]);
+        s.reset();
+        assert_eq!(s, SpeedState::default(), "reset clears ramp keys too");
+        assert!(s.keyframes.is_empty());
+    }
+
+    #[test]
+    fn sanitize_also_sanitizes_keyframes_and_keeps_other_fields() {
+        let mut s = state_with_keys(
+            99.0,
+            true,
+            false,
+            vec![
+                sk(2.0, 2.0),
+                sk(0.0, 1.0),
+                sk(1.0, 0.5),
+                sk(1.0, 3.0), // duplicate time: first (0.5) wins
+                sk(f64::NAN, 2.0),
+                sk(-1.0, 2.0),
+                sk(3.0, 99.0),     // rate clamps to MAX_RATE
+                sk(4.0, f64::NAN), // rate falls back to DEFAULT_RATE
+            ],
+        );
+        s.sanitize();
+        assert_eq!(s.rate, MAX_RATE);
+        assert!(s.reverse && !s.pitch_correction, "toggles untouched");
+        assert_eq!(
+            s.keyframes,
+            vec![
+                sk(0.0, 1.0),
+                sk(1.0, 0.5),
+                sk(2.0, 2.0),
+                sk(3.0, MAX_RATE),
+                sk(4.0, DEFAULT_RATE),
+            ]
+        );
+        // Sanitizing an already-clean state is a fixed point.
+        let clean = s.clone();
+        s.sanitize();
+        assert_eq!(s, clean);
+    }
+
+    #[test]
+    fn add_speed_key_table_inserts_sorts_clamps_and_dedupes() {
+        // (initial keys, time, rate, expected return, expected keys)
+        let cases: Vec<(Vec<SpeedKey>, f64, f64, bool, Vec<SpeedKey>)> = vec![
+            // Into an empty ramp.
+            (vec![], 0.0, 1.0, true, vec![sk(0.0, 1.0)]),
+            (vec![], 1.5, 2.0, true, vec![sk(1.5, 2.0)]),
+            // Rate clamped via clamp_rate (SpeedKey::new).
+            (vec![], 2.0, 99.0, true, vec![sk(2.0, MAX_RATE)]),
+            (vec![], 2.0, 0.0, true, vec![sk(2.0, MIN_RATE)]),
+            (vec![], 2.0, f64::NAN, true, vec![sk(2.0, DEFAULT_RATE)]),
+            // Inserted out of order -> stored sorted ascending.
+            (
+                vec![sk(2.0, 2.0)],
+                0.0,
+                0.5,
+                true,
+                vec![sk(0.0, 0.5), sk(2.0, 2.0)],
+            ),
+            (
+                vec![sk(0.0, 1.0), sk(4.0, 0.5)],
+                2.0,
+                3.0,
+                true,
+                vec![sk(0.0, 1.0), sk(2.0, 3.0), sk(4.0, 0.5)],
+            ),
+            // -0.0 time normalizes to +0.0.
+            (vec![], -0.0, 2.0, true, vec![sk(0.0, 2.0)]),
+            // Duplicate time: accepted (true) but the existing
+            // keep-first key wins; the newcomer is dropped.
+            (
+                vec![sk(1.0, 0.5)],
+                1.0,
+                3.0,
+                true,
+                vec![sk(1.0, 0.5)],
+            ),
+            // A successful add also sanitizes previously raw keys
+            // (invalid dropped, rates clamped, sorted).
+            (
+                vec![sk(2.0, 99.0), sk(-1.0, 2.0), sk(f64::NAN, 1.0)],
+                0.0,
+                1.0,
+                true,
+                vec![sk(0.0, 1.0), sk(2.0, MAX_RATE)],
+            ),
+            // Invalid times: rejected, state untouched.
+            (vec![sk(1.0, 2.0)], -1.0, 3.0, false, vec![sk(1.0, 2.0)]),
+            (vec![sk(1.0, 2.0)], f64::NAN, 3.0, false, vec![sk(1.0, 2.0)]),
+            (
+                vec![sk(1.0, 2.0)],
+                f64::INFINITY,
+                3.0,
+                false,
+                vec![sk(1.0, 2.0)],
+            ),
+            (
+                vec![sk(1.0, 2.0)],
+                f64::NEG_INFINITY,
+                3.0,
+                false,
+                vec![sk(1.0, 2.0)],
+            ),
+            (vec![], -0.5, 1.0, false, vec![]),
+        ];
+        for (initial, time, rate, expected_ok, expected_keys) in cases {
+            let mut s = state_with_keys(1.75, true, false, initial);
+            assert_eq!(
+                add_speed_key(&mut s, time, rate),
+                expected_ok,
+                "add ({time}, {rate})"
+            );
+            assert_eq!(s.keyframes, expected_keys, "add ({time}, {rate})");
+            // Base fields are never touched by ramp edits.
+            assert_eq!(s.rate, 1.75);
+            assert!(s.reverse && !s.pitch_correction);
+        }
+        // Rejected add leaves even a raw stored ramp unsanitized.
+        let mut s = state_with_keys(1.0, false, true, vec![sk(2.0, 99.0), sk(-1.0, 1.0)]);
+        assert!(!add_speed_key(&mut s, f64::NAN, 1.0));
+        assert_eq!(s.keyframes, vec![sk(2.0, 99.0), sk(-1.0, 1.0)]);
+    }
+
+    #[test]
+    fn delete_speed_key_table_removes_and_rejects_out_of_range() {
+        // (initial keys, index, expected return, expected keys)
+        let cases: Vec<(Vec<SpeedKey>, usize, bool, Vec<SpeedKey>)> = vec![
+            // Only key -> empty ramp (constant rate applies again).
+            (vec![sk(1.0, 2.0)], 0, true, vec![]),
+            // First / middle / last of three.
+            (
+                vec![sk(0.0, 1.0), sk(2.0, 2.0), sk(4.0, 0.5)],
+                0,
+                true,
+                vec![sk(2.0, 2.0), sk(4.0, 0.5)],
+            ),
+            (
+                vec![sk(0.0, 1.0), sk(2.0, 2.0), sk(4.0, 0.5)],
+                1,
+                true,
+                vec![sk(0.0, 1.0), sk(4.0, 0.5)],
+            ),
+            (
+                vec![sk(0.0, 1.0), sk(2.0, 2.0), sk(4.0, 0.5)],
+                2,
+                true,
+                vec![sk(0.0, 1.0), sk(2.0, 2.0)],
+            ),
+            // Index is into the stored vec; the remainder is
+            // sanitized after removal (raw (2, 99) removed here,
+            // the invalid (-1, 5) then drops and (0, 1) remains).
+            (
+                vec![sk(2.0, 99.0), sk(0.0, 1.0), sk(-1.0, 5.0)],
+                0,
+                true,
+                vec![sk(0.0, 1.0)],
+            ),
+            // Out of range (== len, far beyond, empty ramp): no-op.
+            (vec![sk(0.0, 1.0)], 1, false, vec![sk(0.0, 1.0)]),
+            (vec![sk(0.0, 1.0)], 99, false, vec![sk(0.0, 1.0)]),
+            (vec![], 0, false, vec![]),
+            (vec![], 3, false, vec![]),
+        ];
+        for (initial, index, expected_ok, expected_keys) in cases {
+            let mut s = state_with_keys(0.5, false, true, initial);
+            assert_eq!(delete_speed_key(&mut s, index), expected_ok, "delete {index}");
+            assert_eq!(s.keyframes, expected_keys, "delete {index}");
+            assert_eq!(s.rate, 0.5, "base fields untouched by delete {index}");
+            assert!(!s.reverse && s.pitch_correction);
+        }
+        // Sequential deletes walk the ramp down to empty.
+        let mut s = state_with_keys(
+            1.0,
+            false,
+            true,
+            vec![sk(0.0, 1.0), sk(1.0, 2.0), sk(2.0, 3.0)],
+        );
+        assert!(delete_speed_key(&mut s, 1));
+        assert_eq!(s.keyframes, vec![sk(0.0, 1.0), sk(2.0, 3.0)]);
+        assert!(delete_speed_key(&mut s, 0));
+        assert!(delete_speed_key(&mut s, 0));
+        assert!(s.keyframes.is_empty());
+        assert!(!delete_speed_key(&mut s, 0), "empty ramp: nothing to delete");
+    }
+
+    #[test]
+    fn next_speed_key_time_is_last_valid_key_plus_one_or_zero() {
+        assert_eq!(next_speed_key_time(&[]), 0.0);
+        assert_eq!(next_speed_key_time(&[sk(0.0, 1.0)]), 1.0);
+        assert_eq!(next_speed_key_time(&[sk(2.5, 2.0)]), 3.5);
+        // Unsorted input suggests past the last *sanitized* key.
+        assert_eq!(next_speed_key_time(&[sk(5.0, 1.0), sk(1.0, 2.0)]), 6.0);
+        // All-invalid input sanitizes to empty -> clip start.
+        assert_eq!(
+            next_speed_key_time(&[sk(-1.0, 1.0), sk(f64::NAN, 2.0)]),
+            0.0
+        );
+        // Rates (valid or clamped) do not affect the suggestion.
+        assert_eq!(next_speed_key_time(&[sk(1.0, 99.0), sk(3.0, f64::NAN)]), 4.0);
     }
 
     #[test]
@@ -2566,8 +3031,36 @@ mod tests {
                 let mut raw_state = state(99.0, true, false);
                 render_speed_panel(ui, &mut raw_state);
                 assert_eq!(raw_state.rate, MAX_RATE, "panel sanitizes its state");
+                // Ramp panel (T2429): rows + new-key draft render
+                // without clicks; raw keys are sanitized in place by
+                // the render and none are added/removed without input.
+                let mut ramp_state = state_with_keys(
+                    1.5,
+                    false,
+                    true,
+                    vec![sk(2.0, 99.0), sk(0.0, 0.5), sk(1.0, f64::NAN), sk(-1.0, 2.0)],
+                );
+                render_speed_panel(ui, &mut ramp_state);
+                assert_eq!(
+                    ramp_state.keyframes,
+                    vec![sk(0.0, 0.5), sk(1.0, DEFAULT_RATE), sk(2.0, MAX_RATE)],
+                    "panel sanitizes ramp keys on render"
+                );
             });
         });
+        // Second frame on the same Context: the egui temp-data draft
+        // round-trips (read + write-back) without panicking and
+        // still adds nothing without a click.
+        let ctx = egui::Context::default();
+        let mut ramp_state = state_with_keys(1.0, false, true, vec![sk(0.0, 1.0)]);
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_speed_panel(ui, &mut ramp_state);
+                });
+            });
+        }
+        assert_eq!(ramp_state.keyframes, vec![sk(0.0, 1.0)]);
     }
 
     // --- export helpers: atempo decomposition / chain (T1217) ------------

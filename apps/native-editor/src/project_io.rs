@@ -2289,6 +2289,7 @@ fn unix_secs_from_system_time(time: SystemTime) -> i64 {
 pub fn default_project_file(spec: NewProjectSpec) -> model::ProjectFile {
     let now_ms = epoch_millis_now();
     let project = model::Project {
+        multicam_sources: Vec::new(),
         id: fresh_id("project"),
         name: "Untitled Project".to_string(),
         created_at: now_ms,
