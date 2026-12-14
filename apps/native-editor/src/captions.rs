@@ -2703,25 +2703,21 @@ pub fn write_cues_file(path: &Path, cues: &[CaptionCueView]) -> Result<(), Strin
 /// as an ambiguous `Speaker: ` prefix — lossy and ambiguous to read
 /// back without inventing end times and guessing cue boundaries and
 /// speakers. A `.txt` path is therefore rejected (even though
-/// [`write_cues_file`] accepts `.txt` for writing) with
-/// `unsupported caption file extension: {ext}` plus that write-only
-/// explanation. Any other unknown or missing extension is rejected
-/// with exactly
+/// [`write_cues_file`] accepts `.txt` for writing), on the same terms
+/// as any other unknown or missing extension: exactly
 /// `Err(format!("unsupported caption file extension: {}", ext))`
-/// (empty `ext` when the path has none), before any file access.
+/// (empty `ext` when the path has none), before any file access. The
+/// rationale above — not the error string — is where the lossy /
+/// ambiguous write-only status of TXT is documented.
 pub fn cues_from_file(path: &Path) -> Result<Vec<CaptionCueView>, String> {
     let ext = caption_file_extension(path);
+    // No "txt" arm: TXT is write-only (lossy/ambiguous to read back —
+    // see the docs above and `write_txt_file`), so it falls through to
+    // the same unsupported-extension error as unknown extensions.
     match ext.to_ascii_lowercase().as_str() {
         "srt" => cues_from_srt_file(path),
         "vtt" => cues_from_vtt_file(path),
         "ass" => cues_from_ass_file(path),
-        "txt" => Err(format!(
-            "unsupported caption file extension: {} (TXT is write-only: \
-             whole-second starts only, no end times, and multiline cue \
-             text as untimestamped continuation lines make it \
-             lossy/ambiguous to read back; see `write_txt_file`)",
-            ext
-        )),
         _ => Err(format!("unsupported caption file extension: {}", ext)),
     }
 }
@@ -6110,12 +6106,10 @@ mod tests {
         let txt_path = dir.join("captions.txt");
         write_cues_file(&txt_path, &cues).expect("dispatch TXT write");
         assert!(txt_path.is_file());
-        let err = cues_from_file(&txt_path).unwrap_err();
-        assert!(
-            err.starts_with("unsupported caption file extension: txt"),
-            "{err:?}"
+        assert_eq!(
+            cues_from_file(&txt_path).unwrap_err(),
+            "unsupported caption file extension: txt"
         );
-        assert!(err.contains("write-only"), "{err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
