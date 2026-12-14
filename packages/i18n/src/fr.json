@@ -7313,5 +7313,22 @@
   "Reset Zoom": "Reset Zoom",
   "Shortcut": "Shortcut",
   "The current project has unsaved changes. Save before closing?": "The current project has unsaved changes. Save before closing?",
-  "Save As...": "Save As…"
+  "Save As...": "Save As…",
+  "Autosave interval (s)": "Autosave interval (s)",
+  "Chosen in the export dialog": "Chosen in the export dialog",
+  "Chosen in the open dialog": "Chosen in the open dialog",
+  "Chosen in the Voiceover panel": "Chosen in the Voiceover panel",
+  "Use file": "Use file",
+  "MCP": "MCP",
+  "MCP allowed roots": "MCP allowed roots",
+  "Require confirmation for mutating MCP tools": "Require confirmation for mutating MCP tools",
+  "MCP clients must confirm delete/trim/split/seek/select calls": "MCP clients must confirm delete/trim/split/seek/select calls",
+  "Fonts": "Fonts",
+  "User fonts folder": "User fonts folder",
+  "Install font…": "Install font…",
+  "Installed fonts are picked up automatically": "Installed fonts are picked up automatically",
+  "Changes are saved automatically": "Changes are saved automatically",
+  "AI": "AI",
+  "Import Media Folder…": "Import Media Folder…",
+  "Switch to Welcome screen…": "Switch to Welcome screen…"
 }

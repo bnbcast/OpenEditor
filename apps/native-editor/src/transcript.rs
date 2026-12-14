@@ -122,24 +122,35 @@
 //! sharing the same sanitized speaker (`None`/empty/blank speakers group
 //! together as `None`) into [`SpeakerRun`]s carrying the cue range,
 //! sanitized span, and word count, for display/search grouping. The
-//! panel render lists cues flat (T2059) but adds a small weak speaker
-//! label above the first cue of each run whose speaker sanitizes to
-//! `Some(..)`; `None` runs get no such label (no fallback label), and
-//! the label is non-interactive — it never selects or seeks.
+//! panel render lists cues flat (T2059, deduped in T2339) but adds a
+//! small weak speaker label only when [`speaker_label_for`] reports a
+//! change from the previous *visible* cue's speaker — so the label
+//! appears once per visible speaker run, and the per-cue header is
+//! timecode-only (it no longer repeats the speaker on every cue);
+//! `None`/blank speakers get no such label (no fallback label; there is
+//! nothing to dedupe), and the label is non-interactive — it never
+//! selects or seeks.
 //!
-//! Playhead sync (T1732, AUDIT-TRANSCRIPT-38 §3.8.1): the pure helpers
-//! [`cue_index_at_playhead`] / [`word_index_at_playhead`] locate the cue /
-//! word whose half-open `[start, end)` span contains a playhead time
-//! (sanitized cue/word times; non-finite playheads match nothing; the
-//! first match in slice order wins when spans overlap). The app calls
-//! [`render_transcript_panel_with_playhead`] with the transport playhead
-//! ([`render_transcript_panel`] is the `None` delegate, signature kept
-//! for older callers): the active cue's header and the active word render
-//! strong (words are individual `selectable_label`s in a wrapped row, so
-//! the current word gets strong text rather than a chip background), and
-//! the list scrolls the active cue's header to center only when the
-//! active cue changes (`last_sync_cue` on the state; no scroll while the
-//! active cue is filtered out by search).
+//! Playhead sync (T1732, AUDIT-TRANSCRIPT-38 §3.8.1; word-level in
+//! T2339): the pure helpers [`cue_index_at_playhead`] /
+//! [`word_index_at_playhead`] locate the cue / word whose half-open
+//! `[start, end)` span contains a playhead time (sanitized cue/word
+//! times; non-finite playheads match nothing; the first match in slice
+//! order wins when spans overlap), and [`active_word_index`] is the
+//! render's karaoke variant (a containing word wins, otherwise the most
+//! recently started word stays active in a gap until the next word
+//! ends). The app calls [`render_transcript_panel_with_playhead`] with
+//! the transport playhead ([`render_transcript_panel`] is the `None`
+//! delegate, signature kept for older callers): when the active cue
+//! carries measured word timings (`has_word_timing`), only the active
+//! word renders strong (words are individual `selectable_label`s in a
+//! wrapped row, so the current word gets strong text rather than a chip
+//! background) and the header stays plain; with no timed active word
+//! (synthetic/empty words, or the playhead before the first/after the
+//! last word) the cue header renders strong as the segment-level
+//! fallback. The list scrolls the active cue's header to center only
+//! when the active cue changes (`last_sync_cue` on the state; no scroll
+//! while the active cue is filtered out by search).
 //!
 //! Measured word timings (T1732 follow-up, T1833): the sidecar can
 //! return them (`whisper_sidecar::SegmentWithWords` via
@@ -794,6 +805,51 @@ pub fn word_index_at_playhead(words: &[TranscriptWordView], playhead_sec: f64) -
         let end_sec = sanitize_sec(word.end_sec);
         start_sec <= playhead_sec && playhead_sec < end_sec
     })
+}
+
+/// Index of the word the panel highlights strong at `playhead_sec`
+/// (T2339), or `None` when no word is active.
+///
+/// A word is active when its (sanitized) start is `<= playhead_sec` and
+/// the playhead is before the next word's end — `start <= playhead <
+/// next.end` (for the last word, before its own end). Concretely: a word
+/// whose half-open `[start, end)` span contains the playhead wins first
+/// (so exact boundaries belong to the next word and overlapping spans
+/// resolve to the first match in slice order, exactly like
+/// [`word_index_at_playhead`]); in a gap between words the most recently
+/// started word stays active until the next word ends, instead of the
+/// highlight dropping out between measured words. The playhead itself
+/// is **not** sanitized: before the first word, at/after the last word's
+/// end, and non-finite playheads (`NaN`/±∞) yield `None`, as does an
+/// empty slice. Degenerate (zero-duration) words never contain a
+/// playhead in the first step, though a later word starting at the same
+/// instant can. This is purely a function of the handed-in word timings
+/// — callers gate it on [`TranscriptCueView::has_word_timing`] so
+/// synthetic evenly-spaced words are never highlighted as measured sync
+/// (the render falls back to the strong cue header for those). Pure.
+pub fn active_word_index(words: &[TranscriptWordView], playhead_sec: f64) -> Option<usize> {
+    if !playhead_sec.is_finite() || words.is_empty() {
+        return None;
+    }
+    if let Some(index) = word_index_at_playhead(words, playhead_sec) {
+        return Some(index);
+    }
+    // Gap carry-over: the most recently started word (greatest sanitized
+    // start `<= playhead_sec`) stays active while the playhead is before
+    // the next word's end. No next word means the playhead is past the
+    // last word's end (the containing check above already failed).
+    let mut candidate: Option<(usize, f64)> = None;
+    for (index, word) in words.iter().enumerate() {
+        let start_sec = sanitize_sec(word.start_sec);
+        if start_sec <= playhead_sec
+            && candidate.map_or(true, |(_, best_start)| start_sec >= best_start)
+        {
+            candidate = Some((index, start_sec));
+        }
+    }
+    let (index, _) = candidate?;
+    let next_end_sec = sanitize_sec(words.get(index + 1)?.end_sec);
+    (playhead_sec < next_end_sec).then_some(index)
 }
 
 /// Index of the cue whose span contains `playhead_sec`, or `None` when
@@ -2291,6 +2347,39 @@ pub fn cue_speaker_label(cue: &TranscriptCueView) -> String {
 /// sanitized form should use [`cue_speaker_label`]. Pure.
 pub fn cue_speaker_if_present(cue: &TranscriptCueView) -> Option<&str> {
     cue.speaker.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Speaker label to render for a cue, given the previous visible cue's
+/// speaker (T2339): `Some(current)` only when the speaker *changes* —
+/// i.e. the current speaker sanitizes to `Some(..)` and differs from
+/// the previous speaker — so a run of same-speaker cues renders the
+/// label once, above its first visible cue, instead of repeating it on
+/// every cue/word.
+///
+/// Both sides are compared after [`sanitized_speaker_name`] (trimmed,
+/// `\r`/`\n` flattened; case-sensitive, like [`speaker_runs`]), and a
+/// `None`/blank speaker on either side sanitizes to `None`: an unknown
+/// current speaker yields `None` (no label at all — deliberately no
+/// [`FALLBACK_SPEAKER_LABEL`], matching the panel's existing
+/// `None`-run behaviour; there is nothing to dedupe for anonymous
+/// speech, and the cue's own timecode header still renders per cue),
+/// while a blank previous speaker counts as "no previous speaker", so
+/// the next named speaker always labels. A speaker returning after a
+/// different (or anonymous) cue labels again — runs are maximal, not
+/// global. The returned slice is `current_speaker` unchanged (pass
+/// already-sanitized speakers, e.g. from `cue_sanitized_speaker` /
+/// [`speaker_runs`], when the slice is shown verbatim). Pure.
+pub fn speaker_label_for<'a>(
+    prev_speaker: Option<&'a str>,
+    current_speaker: Option<&'a str>,
+) -> Option<&'a str> {
+    let current = current_speaker.and_then(sanitized_speaker_name)?;
+    let prev = prev_speaker.and_then(sanitized_speaker_name);
+    if prev.as_deref() == Some(current.as_str()) {
+        None
+    } else {
+        Some(current_speaker?)
+    }
 }
 
 /// Group `cues` into maximal consecutive same-speaker [`SpeakerRun`]s,
@@ -4182,8 +4271,9 @@ pub fn render_transcript_panel(ui: &mut Ui, state: &mut TranscriptPanelState) ->
 }
 
 /// Render the transcript panel: a search field with a matching-cue count,
-/// then a scrollable list of cues (timecode range + speaker header, words
-/// below as clickable labels). The search field accepts a `speaker:`
+/// then a scrollable list of cues (once-per-run weak speaker label +
+/// timecode-only header, words below as clickable labels). The search
+/// field accepts a `speaker:`
 /// prefix (see [`parse_speaker_query`]) restricting the panel to one
 /// speaker's cues. While the search is non-empty only matching
 /// cues are shown, matching words and cue headers are highlighted, and the
@@ -4208,32 +4298,41 @@ pub fn render_transcript_panel(ui: &mut Ui, state: &mut TranscriptPanelState) ->
 /// by the app's poll is shown below the button; the render itself
 /// never runs a backend or fabricates cues.
 ///
-/// Playhead sync (T1732): when `playhead_sec` is `Some(t)`, the cue
-/// containing `t` ([`cue_index_at_playhead`]) renders its header strong
-/// and, within it, the active word ([`word_index_at_playhead`]) renders
-/// strong — words are individual `selectable_label`s in a wrapped row,
-/// not chips, so there is no chip background to tint; strong text is
-/// what the render structure supports. When the active cue changes
-/// (tracked in [`TranscriptPanelState::last_sync_cue`]) and that cue is
-/// currently visible, its header is scrolled to the center of the list
-/// (`scroll_to_me`, the same egui 0.29 call the match-jump uses below).
-/// `None`, a playhead in a gap between cues, or a non-finite playhead
-/// highlights nothing extra and clears `last_sync_cue`. Search/click
-/// highlighting is unchanged and composes with sync highlighting.
+/// Playhead sync (T1732, word-level T2339): when `playhead_sec` is
+/// `Some(t)`, the cue containing `t` ([`cue_index_at_playhead`]) is the
+/// active cue. When that cue carries measured word timings
+/// ([`TranscriptCueView::has_word_timing`]) and a word is active
+/// ([`active_word_index`]), only that word renders strong — words are
+/// individual `selectable_label`s in a wrapped row, not chips, so there
+/// is no chip background to tint; strong text (the file's only sync
+/// style — there is no highlight colour constant) is what the render
+/// structure supports — and the header stays plain. With no timed
+/// active word (synthetic/empty words, or the playhead before the
+/// first/after the last word) the active cue's header renders strong
+/// instead: the segment-level fallback. Search/click highlighting is
+/// unchanged and composes with either sync form. When the active cue
+/// changes (tracked in [`TranscriptPanelState::last_sync_cue`]) and that
+/// cue is currently visible, its header is scrolled to the center of
+/// the list (`scroll_to_me`, the same egui 0.29 call the match-jump
+/// uses below). `None`, a playhead in a gap between cues, or a
+/// non-finite playhead highlights nothing extra and clears
+/// `last_sync_cue`.
 ///
-/// Speaker-run headers (T2059): [`TranscriptPanelState::runs`] is
-/// computed once before the cue loop; when a visible cue's absolute
-/// index equals a run's `cue_range.start` and that run's speaker
-/// sanitizes to `Some(..)` (non-blank), a small weak speaker label
-/// renders above the cue's existing (clickable) header. `None`/blank
-/// runs render no label — deliberately no
-/// [`FALLBACK_SPEAKER_LABEL`] fallback here, unlike
-/// [`cue_speaker_label`]. The label is a plain `ui.label`
-/// (non-interactive: it never selects, seeks, or highlights), and the
-/// existing per-cue header/word click, seek, and highlight behaviour
-/// is unchanged. Grouping is over all cues (the search filter does
-/// not re-group), so under a filter the label shows only when the
-/// run's absolute first cue is itself visible.
+/// Speaker-run headers (T2059, deduped T2339): the loop tracks the
+/// previous *visible* cue's sanitized speaker and, when
+/// [`speaker_label_for`] reports a change to a named (`Some(..)`)
+/// speaker, renders a small weak label above that cue — once per
+/// visible speaker run, not on every cue. The cue header itself is now
+/// timecode-only: it previously repeated the raw speaker on every cue
+/// on top of the run-start label. `None`/blank speakers render no
+/// label — deliberately no [`FALLBACK_SPEAKER_LABEL`] fallback here,
+/// unlike [`cue_speaker_label`] — and reset the tracked speaker, so a
+/// named speaker after an anonymous cue labels again. The label is a
+/// plain `ui.label` (non-interactive: it never selects, seeks, or
+/// highlights), and the existing per-cue header/word click, seek, and
+/// highlight behaviour is unchanged. Supersedes T2059's "only when the
+/// run's absolute first cue is itself visible" rule: under a search
+/// filter the first *visible* cue of a speaker sequence now labels.
 ///
 /// Selected-word ops (T1982): when a word is selected, a small row
 /// under the cue list edits its `words` vec via the T1730 ops
@@ -4421,22 +4520,30 @@ pub fn render_transcript_panel_with_playhead(
         Some(t) => cue_index_at_playhead(&state.cues, t),
         None => None,
     };
+    // T2339: only *measured* word timings drive word-level sync — a cue
+    // whose words are synthetic evenly-spaced guesses
+    // (`has_word_timing: false`) or absent leaves `sync_word_index`
+    // `None`, so its header renders strong as the segment fallback.
     let sync_word_index = match (sync_cue_index, playhead_sec) {
-        (Some(cue_index), Some(t)) => state
-            .cues
-            .get(cue_index)
-            .and_then(|cue| word_index_at_playhead(&cue.words, t)),
+        (Some(cue_index), Some(t)) => state.cues.get(cue_index).and_then(|cue| {
+            if cue.has_word_timing {
+                active_word_index(&cue.words, t)
+            } else {
+                None
+            }
+        }),
         _ => None,
     };
     let scroll_to_sync_cue = sync_cue_index
         .is_some_and(|index| state.last_sync_cue != Some(index) && visible.contains(&index));
     state.last_sync_cue = sync_cue_index;
 
-    // Speaker runs (T2059/T774): computed once before the cue loop
-    // (`state.runs()` = `speaker_runs(&state.cues)` over *all* cues;
-    // the search filter does not re-group). The loop below renders a
-    // run label only at a run's absolute `cue_range.start`.
-    let runs = state.runs();
+    // Speaker-run labels (T2059/T774, deduped T2339): the loop below
+    // tracks the previous *visible* cue's sanitized speaker and labels
+    // a cue only when `speaker_label_for` reports a change to a named
+    // speaker — once per visible speaker run. (`state.runs()` /
+    // `speaker_runs` over all cues remains the grouping API; the render
+    // no longer keys labels off absolute run starts.)
 
     egui::ScrollArea::vertical()
         .max_height(220.0)
@@ -4449,40 +4556,44 @@ pub fn render_transcript_panel_with_playhead(
                 ui.label("No cues match the search");
                 return;
             }
+            let mut prev_visible_speaker: Option<String> = None;
             for cue_index in &visible {
                 let cue = &state.cues[*cue_index];
-                // Speaker-run header (T2059): at a named run's first
-                // cue only, a small weak label above the cue. Run
-                // speakers from `speaker_runs` are already sanitized;
-                // re-sanitizing keeps the `Some(non-blank)` guard (and
-                // CR/LF flattening) if a run ever carries raw text.
-                // `None` runs render nothing — no fallback label. A
-                // plain `ui.label`: non-interactive, so it cannot
-                // select, seek, or steal the header/word clicks below.
-                if let Some(run) = runs.iter().find(|run| run.cue_range.start == *cue_index) {
-                    if let Some(speaker) =
-                        run.speaker.as_deref().and_then(sanitized_speaker_name)
-                    {
-                        ui.label(egui::RichText::new(speaker).small().weak());
-                    }
+                // Speaker-run header (T2059, deduped T2339): a small
+                // weak label above the cue only when the sanitized
+                // speaker changes from the previous visible cue to a
+                // named one (`speaker_label_for`); same-speaker cues
+                // render no label. `None`/blank speakers render
+                // nothing — no fallback label. A plain `ui.label`:
+                // non-interactive, so it cannot select, seek, or steal
+                // the header/word clicks below.
+                let current_speaker = cue_sanitized_speaker(cue);
+                if let Some(speaker) = speaker_label_for(
+                    prev_visible_speaker.as_deref(),
+                    current_speaker.as_deref(),
+                ) {
+                    ui.label(egui::RichText::new(speaker).small().weak());
                 }
-                let header = match cue
-                    .speaker
-                    .as_deref()
-                    .filter(|speaker| !speaker.trim().is_empty())
-                {
-                    Some(speaker) => format!("{}  {speaker}", cue.timecode_range()),
-                    None => cue.timecode_range(),
-                };
+                prev_visible_speaker = current_speaker;
+                // Timecode-only header (T2339): the speaker used to be
+                // repeated here (raw) on *every* cue on top of the
+                // run-start label. The run label above is now the only
+                // speaker text in the list.
+                let header = cue.timecode_range();
                 // Highlight the header on a text/speaker-name match, or
                 // whenever a speaker filter selected this cue. Playhead
-                // sync (T1732) additionally strong-renders the active
-                // cue's header (composed with the search highlight).
+                // sync (T1732/T2339) strong-renders the active cue's
+                // header only as the segment-level *fallback* — when no
+                // timed word is active to strong-render instead
+                // (`sync_word_index` is `Some` only for the sync cue, so
+                // the `is_sync_cue` guard scopes it to this cue). With
+                // an active timed word the header stays plain (unless a
+                // search highlight applies) and only that word is strong.
                 let is_sync_cue = sync_cue_index == Some(*cue_index);
                 let header_highlighted = cue_is_highlighted(cue, &query)
                     || (speaker_filter.is_some()
                         && cue_speaker_matches(cue, speaker_filter.as_deref()))
-                    || is_sync_cue;
+                    || (is_sync_cue && sync_word_index.is_none());
                 let header_response = if header_highlighted {
                     ui.selectable_label(false, egui::RichText::new(header).strong())
                 } else {
@@ -4514,11 +4625,13 @@ pub fn render_transcript_panel_with_playhead(
                         let highlighted = word.matches(&query)
                             || state.selected_word == Some((*cue_index, word_index))
                             || in_phrase_match;
-                        // Playhead sync (T1732): the active word renders
-                        // strong. Words are plain `selectable_label`s
-                        // (no chip background in this structure), so
-                        // strong text is the granular highlight available;
-                        // it composes with the selected-label background
+                        // Playhead sync (T1732/T2339): the single active
+                        // timed word renders strong; every other word is
+                        // plain (apart from search/selection highlight).
+                        // Words are plain `selectable_label`s (no chip
+                        // background in this structure), so strong text
+                        // is the granular highlight available; it
+                        // composes with the selected-label background
                         // above when both apply.
                         let is_sync_word = is_sync_cue && sync_word_index == Some(word_index);
                         let word_response = if is_sync_word {
@@ -7177,6 +7290,57 @@ mod tests {
     }
 
     #[test]
+    fn active_word_index_table() {
+        // T2339: the render's word-level sync helper — a containing word
+        // wins (exact boundaries belong to the next word), and in a gap
+        // the most recently started word stays active until the next
+        // word ends (`start <= playhead < next.end`). Before the first
+        // word, at/after the last word's end, for an empty slice, and
+        // for non-finite playheads there is no active word (the render
+        // then falls back to the strong cue header). Table rows:
+        // (playhead, expected active word index).
+        let words = vec![
+            view_word("one", 1.0, 2.0),
+            view_word("two", 2.0, 3.0),
+            view_word("three", 4.0, 5.0),
+        ];
+        let cases: [(f64, Option<usize>); 11] = [
+            (-1.0, None),       // before first (playhead not sanitized)
+            (0.999, None),      // still before first word
+            (1.0, Some(0)),     // first word start is inclusive
+            (1.5, Some(0)),     // first word interior
+            (2.0, Some(1)),     // exact boundary -> next word
+            (2.999, Some(1)),   // second word interior
+            (3.0, Some(1)),     // gap after "two": carries to next end (5.0)
+            (3.5, Some(1)),     // mid-gap: still "two" (before next end)
+            (4.0, Some(2)),     // third word start is inclusive
+            (5.0, None),        // last word end is exclusive, no next word
+            (5.5, None),        // after last word
+        ];
+        for (playhead, expected) in cases {
+            assert_eq!(
+                active_word_index(&words, playhead),
+                expected,
+                "active word at playhead {playhead}"
+            );
+        }
+        assert_eq!(active_word_index(&[], 1.0), None, "empty words");
+        assert_eq!(active_word_index(&words, f64::NAN), None);
+        assert_eq!(active_word_index(&words, f64::INFINITY), None);
+        assert_eq!(active_word_index(&words, f64::NEG_INFINITY), None);
+        // The strict containment helper is unchanged: the same gap that
+        // carries over above matches nothing there.
+        assert_eq!(word_index_at_playhead(&words, 3.5), None);
+        // Degenerate word: a zero-duration word never contains the
+        // playhead, but the word starting at the same instant does.
+        let degenerate = vec![view_word("flat", 1.0, 1.0), view_word("next", 1.0, 2.0)];
+        assert_eq!(active_word_index(&degenerate, 0.999), None);
+        assert_eq!(active_word_index(&degenerate, 1.0), Some(1));
+        assert_eq!(active_word_index(&degenerate, 1.5), Some(1));
+        assert_eq!(active_word_index(&degenerate, 2.0), None);
+    }
+
+    #[test]
     fn apply_transcription_appends_sorts_and_resets_selection_safely() {
         let mut state = TranscriptPanelState::new(search_fixture());
         assert_eq!(state.click_word(0, 0), Some(0.0));
@@ -7880,13 +8044,15 @@ mod tests {
 
     #[test]
     fn render_transcript_panel_speaker_run_headers_headless_smoke() {
-        // T2059 render smoke (logical): the headless harness cannot
-        // extract rendered text or pixels, so it pins (a) the run
-        // grouping the new weak run-start label keys off
-        // (`state.runs()`: start indices + sanitized `Some` speakers,
-        // or `None` for anonymous runs) and (b) the state-unchanged
-        // invariant of a no-click render — cues, selection, and the
-        // T1982 selected-word draft all survive (the label is a plain
+        // T2059 render smoke (logical; label deduped in T2339): the
+        // headless harness cannot extract rendered text or pixels, so
+        // it pins (a) the run grouping (`state.runs()`: start indices +
+        // sanitized `Some` speakers, or `None` for anonymous runs —
+        // the render's run label itself now keys off the previous
+        // *visible* cue's speaker via `speaker_label_for`, table-tested
+        // separately) and (b) the state-unchanged invariant of a
+        // no-click render — cues, selection, and the T1982
+        // selected-word draft all survive (the label is a plain
         // non-interactive `ui.label`; only a real header/word click
         // could change them). The all-`None` case therefore asserts
         // "no header" only indirectly, via that `None` run plus the
@@ -8367,6 +8533,41 @@ mod tests {
                 .map(|(index, text)| view_word(text, start_sec + index as f64, end_sec))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn speaker_label_for_table() {
+        // T2339: a label only on a change to a named speaker (once per
+        // run); same-speaker continuation and unknown/blank current
+        // speakers label nothing. Comparison is sanitized
+        // (trim/CR-LF-flattened) and case-sensitive, like
+        // `speaker_runs`; the returned slice is the current input
+        // unchanged. Table rows: (prev, current, expected label).
+        let cases: [(Option<&str>, Option<&str>, Option<&str>); 12] = [
+            (None, Some("Ada"), Some("Ada")), // first visible cue labels
+            (Some("Ada"), Some("Ada"), None), // same run: deduped
+            (Some("Ada"), Some("Bob"), Some("Bob")), // speaker change labels
+            (Some("Ada"), None, None),        // unknown current: no label
+            (None, None, None),               // anonymous run: no label
+            (Some("Ada"), Some(" Ada "), None), // padded current dedupes
+            (Some(" Ada "), Some("Ada"), None), // padded prev dedupes
+            (Some("Ada"), Some(" "), None),   // blank current labels nothing
+            (Some(""), Some("Ada"), Some("Ada")), // blank prev = no prev
+            (None, Some("  "), None),         // blank current, no prev
+            (Some("ada"), Some("Ada"), Some("Ada")), // case-sensitive
+            (Some("Bob"), Some("Ada"), Some("Ada")), // returning speaker labels again
+        ];
+        for (prev, current, expected) in cases {
+            assert_eq!(
+                speaker_label_for(prev, current),
+                expected,
+                "speaker label for prev={prev:?} current={current:?}"
+            );
+        }
+        // The returned slice borrows the current input verbatim (the
+        // render passes already-sanitized speakers).
+        let padded = " Ada ";
+        assert_eq!(speaker_label_for(None, Some(padded)), Some(padded));
     }
 
     #[test]

@@ -662,23 +662,31 @@ pub fn render_new_project_form(ui: &mut egui::Ui, spec: &mut NewProjectSpec) -> 
             .changed();
     });
 
-    // Frame-rate combo over the presets. The popup's own responses
-    // do not propagate to the closed combo button's response, so
-    // the change is detected by comparing fps bits before/after
-    // (bit comparison also treats NaN -> preset as the change it
-    // is, where `!=` would report NaN != NaN every frame).
+    // Frame-rate combo over the presets, label-first like the
+    // name/width/height rows: `ComboBox::from_label` paints its
+    // label after the combo button, so paint the label here and
+    // use `from_id_salt` with the label text — the same salt
+    // `from_label` derives via `Id::new(label.text())`. The
+    // popup's own responses do not propagate to the closed combo
+    // button's response, so the change is detected by comparing
+    // fps bits before/after (bit comparison also treats
+    // NaN -> preset as the change it is, where `!=` would report
+    // NaN != NaN every frame).
     let fps_before_bits = spec.fps.to_bits();
-    egui::ComboBox::from_label("Frame rate")
-        .selected_text(new_project_fps_label(spec.fps))
-        .show_ui(ui, |ui| {
-            for preset in NEW_PROJECT_FPS_PRESETS {
-                ui.selectable_value(
-                    &mut spec.fps,
-                    *preset,
-                    new_project_fps_label(*preset),
-                );
-            }
-        });
+    ui.horizontal(|ui| {
+        ui.label("Frame rate");
+        egui::ComboBox::from_id_salt("Frame rate")
+            .selected_text(new_project_fps_label(spec.fps))
+            .show_ui(ui, |ui| {
+                for preset in NEW_PROJECT_FPS_PRESETS {
+                    ui.selectable_value(
+                        &mut spec.fps,
+                        *preset,
+                        new_project_fps_label(*preset),
+                    );
+                }
+            });
+    });
     changed |= spec.fps.to_bits() != fps_before_bits;
 
     ui.horizontal(|ui| {
