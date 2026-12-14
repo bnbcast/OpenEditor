@@ -153,11 +153,15 @@
 //! through [`move_recent_selection`] (CLAMP, no wrap; from no
 //! selection Down picks the first row, Up the last) and `Enter`
 //! opens the selected project (the row Open button's deferred flag
-//! -> [`WelcomeAction::OpenProject`]). Keys are read only while
-//! `wants_keyboard_input` is false, so arrows / Enter typed into
-//! the focused recents search field (T875) are never hijacked;
-//! navigation still indexes the full list when a filter hides the
-//! selected row.
+//! -> [`WelcomeAction::OpenProject`]). Keys are read only while no
+//! *text edit* holds focus
+//! (`crate::shortcuts_help::focused_widget_is_text_edit`, T2282 —
+//! egui's `wants_keyboard_input` is any-focus, not text-only, so it
+//! also killed nav whenever any button held focus), so arrows /
+//! Enter typed into the focused recents search field (T875) are
+//! never hijacked, while a focused button (e.g. after clicking a
+//! recents row) no longer blocks navigation; navigation still
+//! indexes the full list when a filter hides the selected row.
 //!
 //! Recent-project thumbnails (T566) use a sidecar convention: for a
 //! project at `<dir>/foo.oreel` the cached thumbnail is
@@ -175,9 +179,12 @@
 //!
 //! This module depends only on `std`, `eframe::egui` (which is
 //! present under both the 0.29 and 0.30 scaffold dependency sets),
-//! the sibling [`crate::templates`] gallery, and [`crate::model`]
+//! the sibling [`crate::templates`] gallery, [`crate::model`]
 //! (only for [`recovery_summary`]'s [`model::ProjectFile`]
-//! parameter), and deliberately avoids version-specific egui APIs.
+//! parameter), and [`crate::shortcuts_help`]'s text-edit focus
+//! probe (`focused_widget_is_text_edit`, T2282; that module imports
+//! only egui, so this stays acyclic), and deliberately avoids
+//! version-specific egui APIs.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -188,6 +195,7 @@ use eframe::egui;
 use crate::autosave;
 use crate::model;
 use crate::project_io;
+use crate::shortcuts_help;
 use crate::templates;
 
 /// Templates gallery types used by the welcome screen's Templates
@@ -2785,8 +2793,9 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// non-empty list with no matches shows
 /// [`NO_MATCHING_RECENT_TEXT`] instead of the rows. Keyboard
 /// navigation (T989) runs alongside the mouse flags: while no
-/// widget wants keyboard input (so the focused search field keeps
-/// its arrows / Enter), `ArrowDown` / `ArrowUp` key events move
+/// text edit holds focus (so the focused search field keeps its
+/// arrows / Enter; a focused button no longer blocks nav, T2282),
+/// `ArrowDown` / `ArrowUp` key events move
 /// [`WelcomeState::selected`] by one row over the full list via
 /// [`move_recent_selection`] (applied after the layout closure,
 /// after any refresh / remove / row-click selection), and
@@ -2851,14 +2860,17 @@ pub fn show_welcome_with_thumb_loader(
     // key events before the layout closure (so no widget below
     // can consume them first), recording only deferred flags like
     // the mouse clicks below — applied to `state.selected` /
-    // `action` after the closure. The `wants_keyboard_input`
-    // guard keeps the keys away from a focused text field: the
-    // T875 recents search field (and egui's in-field editing)
-    // keeps its arrows / Enter. Key-repeat presses count, so a
+    // `action` after the closure. The text-edit guard keeps the
+    // keys away from a focused text field: the T875 recents search
+    // field (and egui's in-field editing) keeps its arrows / Enter.
+    // T2282: the probe is `shortcuts_help`'s text-edit-only check,
+    // not egui 0.29's `wants_keyboard_input` (any focused widget),
+    // which also blocked nav whenever any button held focus — e.g.
+    // after clicking a recents row. Key-repeat presses count, so a
     // held arrow moves one row per repeat event; Ctrl/Alt/Cmd-
     // modified presses are left alone (app-level chords, not
     // list navigation).
-    if !ctx.wants_keyboard_input() {
+    if !shortcuts_help::focused_widget_is_text_edit(&ctx) {
         let (delta, enter) = ui.input(|input| {
             let mut delta: i32 = 0;
             let mut enter = false;
@@ -5214,6 +5226,135 @@ mod tests {
             WelcomeAction::None
         );
         assert_eq!(state.selected, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_smoke_recents_keyboard_navigation_blocks_only_text_edit_focus() {
+        use egui::{Event, Modifiers, RawInput};
+
+        // One synthetic key tap per `ctx.run` frame (release then
+        // press, as in `render_smoke_recents_keyboard_navigation_moves_and_opens`),
+        // capturing the focus at the top of the frame, before
+        // `show_welcome_panel` renders (the gate reads it there).
+        fn run_key_probe(
+            ctx: &egui::Context,
+            state: &mut WelcomeState,
+            key: egui::Key,
+            focused_at_gate: &mut Option<egui::Id>,
+            wants_any_focus: &mut bool,
+        ) -> WelcomeAction {
+            let mut action = WelcomeAction::NewProject(NewProjectSpec::vertical());
+            let ev = |pressed: bool| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![ev(false), ev(true)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    *focused_at_gate = ctx.memory(|m| m.focused());
+                    *wants_any_focus = ctx.wants_keyboard_input();
+                    action = show_welcome_panel(ctx, &mut *state);
+                },
+            );
+            action
+        }
+
+        let dir = temp_fixture_dir("keyboard-nav-focus-gate");
+        let mut state = WelcomeState::with_dir(&dir);
+        // T1132: settle the async scan before hand-assigning the
+        // fixture (see `render_smoke_recents_keyboard_navigation_moves_and_opens`).
+        poll_until_scanned(&mut state);
+        let fixture = filter_fixture();
+        state.recent = fixture.clone();
+        state.selected = Some(0);
+        let ctx = egui::Context::default();
+        let mut focused_at_gate: Option<egui::Id> = None;
+        let mut wants_any_focus = false;
+
+        // T2282: a focused button must not block nav. There is no
+        // welcome-side focus harness that can focus a widget inside
+        // `show_welcome_panel` (it returns no response handles), so
+        // mirror the T2272 poll-level harness (`shortcuts_help` /
+        // `app`): `request_focus()` on a stand-in button in one
+        // frame, keys in the next. The probe is id-agnostic — any
+        // non-text focused id reads the same.
+        let mut button_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        assert_eq!(
+            run_key_probe(
+                &ctx,
+                &mut state,
+                egui::Key::ArrowDown,
+                &mut focused_at_gate,
+                &mut wants_any_focus,
+            ),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            focused_at_gate, button_id,
+            "harness: button must hold focus at the gate"
+        );
+        assert!(
+            wants_any_focus,
+            "harness: a focused button makes egui 0.29 wants_keyboard_input true (the old gate would have blocked)"
+        );
+        assert_eq!(
+            state.selected,
+            Some(1),
+            "T2282: ArrowDown must move with a button focused"
+        );
+
+        // A focused text edit still blocks: this stands in for the
+        // recents search field, whose response `show_welcome_panel`
+        // does not return (see above) — the probe only asks whether
+        // the focused id carries a `TextEditState`. Enter shares
+        // the same gate block, so one arrow proves both keys.
+        let mut text = String::from("hi");
+        let mut text_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        assert_eq!(
+            run_key_probe(
+                &ctx,
+                &mut state,
+                egui::Key::ArrowDown,
+                &mut focused_at_gate,
+                &mut wants_any_focus,
+            ),
+            WelcomeAction::None
+        );
+        assert_eq!(
+            focused_at_gate, text_id,
+            "harness: text edit must hold focus at the gate"
+        );
+        assert!(
+            wants_any_focus,
+            "harness: a focused text edit makes egui 0.29 wants_keyboard_input true"
+        );
+        assert_eq!(
+            state.selected,
+            Some(1),
+            "focused text edit keeps its arrows: no nav move"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
