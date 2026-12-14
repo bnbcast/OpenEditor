@@ -3285,6 +3285,15 @@ pub const GRID_LARGE_CELL_SIZE: f32 = 160.0;
 /// see [`GRID_LARGE_CELL_SIZE`].
 pub const GRID_SMALL_CELL_SIZE: f32 = 96.0;
 
+/// Spacing (points) between grid cells in [`MediaPool::show_panel`]'s
+/// egui grid, on both axes (T2354, T2206 finding 3): the single
+/// source for the `.spacing([GRID_SPACING, GRID_SPACING])` layout
+/// below and for the spacing term in [`grid_columns_for_width`], so
+/// the column count can never drift from the gap the grid actually
+/// lays out. N columns need `N * cell + (N - 1) * GRID_SPACING`
+/// points of width.
+pub const GRID_SPACING: f32 = 8.0;
+
 impl MediaPoolViewMode {
     /// Every [`MediaPoolViewMode`] variant, in declaration order, for
     /// building a view selector (the panel's toggle iterates the
@@ -3322,22 +3331,55 @@ pub fn cell_size(mode: MediaPoolViewMode) -> f32 {
     }
 }
 
-/// Number of grid columns that fit in `view_width` points at
-/// `mode`'s [`cell_size`]: `floor(view_width / cell_size)`, clamped
-/// to a minimum of 1 so a narrow panel still shows one column. Pure
-/// and total: a non-finite or non-positive `view_width`, and list
-/// mode (which has no cells), all yield the minimum of 1.
+/// Number of columns of `cell_width`-point cells (separated by
+/// `spacing`-point gaps, as in the egui grid's
+/// `.spacing([GRID_SPACING, GRID_SPACING])`) that fit in
+/// `available_width` points: `max(1, floor((available_width +
+/// spacing) / (cell_width + spacing)))` (T2354, T2206 finding 3).
+/// N such columns occupy `N * cell_width + (N - 1) * spacing`
+/// points, so this is exactly the largest N that fits; the
+/// `+ spacing` on both sides is the usual "trailing gap does not
+/// count after the last column" accounting, not a phantom column.
 ///
-/// Cell spacing in the actual egui grid is on top of this estimate,
-/// so a panel exactly N cells wide lays its last column slightly
-/// past the edge and the grid scrolls/clips it; [`cell_size`] alone
-/// is the documented column unit.
-pub fn grid_columns(view_width: f32, mode: MediaPoolViewMode) -> usize {
-    let cell = cell_size(mode);
-    if !view_width.is_finite() || view_width <= 0.0 || cell <= 0.0 {
+/// Pure and total, clamped to a minimum of 1 so a narrow panel
+/// still shows one column. Degenerate inputs all yield 1: a
+/// non-finite or non-positive `available_width`, a non-finite or
+/// non-positive `cell_width` (the explicit zero-cell guard), and a
+/// non-finite or negative `spacing`.
+///
+/// `available_width < cell_width` also yields 1 (the `max(1, …)`
+/// clamp): a single fixed-width cell is then wider than the
+/// panel, so that one column unavoidably overflows/clips at the
+/// panel edge -- cell sizes are fixed (see [`cell_size`]), and
+/// there is no sub-cell column count to fall back to.
+pub fn grid_columns_for_width(
+    available_width: f32,
+    cell_width: f32,
+    spacing: f32,
+) -> usize {
+    if !available_width.is_finite()
+        || available_width <= 0.0
+        || !cell_width.is_finite()
+        || cell_width <= 0.0
+        || !spacing.is_finite()
+        || spacing < 0.0
+    {
         return 1;
     }
-    ((view_width / cell).floor() as usize).max(1)
+    (((available_width + spacing) / (cell_width + spacing)).floor() as usize).max(1)
+}
+
+/// Number of grid columns that fit in `view_width` points at
+/// `mode`'s [`cell_size`], accounting for the egui grid's
+/// [`GRID_SPACING`] gaps via [`grid_columns_for_width`]: the
+/// largest N with `N * cell_size + (N - 1) * GRID_SPACING <=
+/// view_width`, clamped to a minimum of 1. Pure and total: list
+/// mode (whose [`cell_size`] is `0.0`, caught by that fn's
+/// zero-cell guard) and non-finite/non-positive widths all yield
+/// the minimum of 1. Thin wrapper kept for existing callers/tests;
+/// `show_panel` calls [`grid_columns_for_width`] directly.
+pub fn grid_columns(view_width: f32, mode: MediaPoolViewMode) -> usize {
+    grid_columns_for_width(view_width, cell_size(mode), GRID_SPACING)
 }
 
 /// Panel bin filter for [`MediaPool::show_panel`] (T1816, wiring the
@@ -4899,7 +4941,8 @@ impl MediaPool {
             );
         });
         ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Sort")
+            ui.label("Sort");
+            egui::ComboBox::from_id_salt("Sort")
                 .selected_text(self.sort.label())
                 .show_ui(ui, |ui| {
                     for sort in MediaSort::ALL {
@@ -5083,7 +5126,14 @@ impl MediaPool {
         // identical either way.
         let mode = self.view_mode;
         let cell = cell_size(mode);
-        let columns = grid_columns(ui.available_width(), mode);
+        // T2354 (T2206 finding 3): spacing-aware column count --
+        // both grid modes share this one computation (and the one
+        // `egui::Grid` below), so the last column is no longer
+        // laid slightly past the edge. The width source is
+        // unchanged: `ui.available_width()` here, before the
+        // scroll area (the inner width minus any scrollbar is a
+        // separate refinement, not this fix).
+        let columns = grid_columns_for_width(ui.available_width(), cell, GRID_SPACING);
         let grid_id = match mode {
             MediaPoolViewMode::GridLarge => "media_pool_grid_large",
             _ => "media_pool_grid_small",
@@ -5271,7 +5321,7 @@ impl MediaPool {
                             let (grid_actions, grid_removals, grid_reveals) =
                                 egui::Grid::new(grid_id)
                                     .num_columns(columns)
-                                    .spacing([8.0, 8.0])
+                                    .spacing([GRID_SPACING, GRID_SPACING])
                                     .show(ui, |ui| {
                                         let mut grid_actions: Vec<MediaPoolAction> =
                                             Vec::new();
@@ -9861,7 +9911,17 @@ mod tests {
     #[test]
     fn grid_columns_table_clamps_to_minimum_one() {
         use MediaPoolViewMode::{GridLarge, GridSmall, List};
-        // Large cells are 160 wide: floor(view_width / 160), min 1.
+        // T2354 (T2206 finding 3): expectations are now spacing-aware,
+        // `max(1, floor((width + 8) / (cell + 8)))` with the grid's
+        // 8pt gaps -- N columns need N*cell + (N-1)*8 points. Rows
+        // whose expected value changed from the old spacing-blind
+        // `floor(width / cell)` table are exactly the widths that
+        // fit N cells but not N cells plus their gaps: 320 (was 2
+        // large), 480 (was 3 large, 5 small), 192 (was 2 small) and
+        // 960 (was 10 small). Exact-fit rows (328 = 2*160+8,
+        // 496 = 3*160+16, 200 = 2*96+8) and one-less rows (327, 495,
+        // 199) pin both sides of each boundary.
+        // Large cells are 160 wide, gap 8 (stride 168).
         for (width, expected) in [
             (0.0_f32, 1_usize),
             (-160.0, 1),
@@ -9869,22 +9929,28 @@ mod tests {
             (159.0, 1),
             (160.0, 1),
             (319.0, 1),
-            (320.0, 2),
+            (320.0, 1),
+            (327.0, 1),
+            (328.0, 2),
             (479.0, 2),
-            (480.0, 3),
+            (480.0, 2),
+            (495.0, 2),
+            (496.0, 3),
             (1000.0, 6),
         ] {
             assert_eq!(grid_columns(width, GridLarge), expected, "width {width}");
         }
-        // Small cells are 96 wide: floor(view_width / 96), min 1.
+        // Small cells are 96 wide, gap 8 (stride 104).
         for (width, expected) in [
             (0.0_f32, 1_usize),
             (95.0, 1),
             (96.0, 1),
             (191.0, 1),
-            (192.0, 2),
-            (480.0, 5),
-            (960.0, 10),
+            (192.0, 1),
+            (199.0, 1),
+            (200.0, 2),
+            (480.0, 4),
+            (960.0, 9),
         ] {
             assert_eq!(grid_columns(width, GridSmall), expected, "width {width}");
         }
@@ -9893,6 +9959,70 @@ mod tests {
         assert_eq!(grid_columns(f32::NAN, GridLarge), 1);
         assert_eq!(grid_columns(f32::INFINITY, GridSmall), 1);
         assert_eq!(grid_columns(f32::NEG_INFINITY, GridLarge), 1);
+    }
+
+    #[test]
+    fn grid_columns_for_width_table_spacing_aware() {
+        // T2354 (T2206 finding 3): `grid_columns_for_width` is
+        // `max(1, floor((available + spacing) / (cell + spacing)))`
+        // -- N columns need N*cell + (N-1)*spacing points.
+        // (available_width, cell_width, spacing, expected)
+        for (available, cell, spacing, expected) in [
+            // Exact fits (the trailing gap after the last column
+            // does not count): 1, 2 and 3 columns at spacing 8.
+            (160.0_f32, 160.0_f32, 8.0_f32, 1_usize),
+            (328.0, 160.0, 8.0, 2),
+            (496.0, 160.0, 8.0, 3),
+            (200.0, 96.0, 8.0, 2),
+            (304.0, 96.0, 8.0, 3),
+            // One point less than an exact fit drops a column.
+            (327.0, 160.0, 8.0, 1),
+            (495.0, 160.0, 8.0, 2),
+            (199.0, 96.0, 8.0, 1),
+            (303.0, 96.0, 8.0, 2),
+            // Spacing edges: widths the old spacing-blind
+            // `floor(available / cell)` counted as 2 columns fit
+            // only 1 once the inter-column gap is charged, and
+            // `available == cell + spacing` is still 1 column
+            // (the numerator's `+ spacing` alone creates none).
+            (320.0, 160.0, 8.0, 1),
+            (192.0, 96.0, 8.0, 1),
+            (168.0, 160.0, 8.0, 1),
+            (336.0, 160.0, 8.0, 2),
+            // Zero spacing reduces to the old cell-only division.
+            (319.0, 160.0, 0.0, 1),
+            (320.0, 160.0, 0.0, 2),
+            // Spacing larger than the cell: the exact 2-column fit
+            // is 2*96 + 200 = 392, and one less fits only 1.
+            (391.0, 96.0, 200.0, 1),
+            (392.0, 96.0, 200.0, 2),
+            // Tiny widths and `available < cell`: clamped to the
+            // single (possibly overflowing) column -- see the
+            // fn docs; there is no sub-cell column count.
+            (1.0, 160.0, 8.0, 1),
+            (80.0, 160.0, 8.0, 1),
+            (50.0, 96.0, 8.0, 1),
+            (0.0, 160.0, 8.0, 1),
+            // Non-finite / negative available widths yield 1.
+            (f32::NAN, 160.0, 8.0, 1),
+            (f32::INFINITY, 160.0, 8.0, 1),
+            (f32::NEG_INFINITY, 96.0, 8.0, 1),
+            (-10.0, 160.0, 8.0, 1),
+            // Zero-cell guard (and other degenerate cells / spacings).
+            (1000.0, 0.0, 8.0, 1),
+            (1000.0, -160.0, 8.0, 1),
+            (1000.0, f32::NAN, 8.0, 1),
+            (1000.0, f32::INFINITY, 8.0, 1),
+            (1000.0, 160.0, f32::NAN, 1),
+            (1000.0, 160.0, f32::INFINITY, 1),
+            (1000.0, 160.0, -8.0, 1),
+        ] {
+            assert_eq!(
+                grid_columns_for_width(available, cell, spacing),
+                expected,
+                "available {available} cell {cell} spacing {spacing}"
+            );
+        }
     }
 
     #[test]

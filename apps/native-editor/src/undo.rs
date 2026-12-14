@@ -2423,6 +2423,108 @@ mod tests {
     }
 
     #[test]
+    fn peek_moved_clip_index_cross_track_move_targeted_sync_restores_track() {
+        // T2220 added `from_track`/`to_track` to `MoveClipCommand`: a
+        // cross-track move changes the clip's track as well as its
+        // start, but `moved_clip_index` (and the stack peeks over it)
+        // remain index-only dispatch — the caller syncs the ONE
+        // peeked clip whole from the mirror, which carries the track
+        // along. The demo `Clip` has no track field (see
+        // `apply_clip_move`), so exercise this with the same local
+        // marker type as `generic_with_apply_supports_custom_clip_type`,
+        // recording clips under their decimal index ids.
+        #[derive(Debug, Clone)]
+        struct Marker {
+            name: String,
+            pos: f64,
+            track: usize,
+        }
+        fn apply_marker(markers: &mut Vec<Marker>, name: &str, start: f64, track: usize) {
+            if let Some(marker) = markers.iter_mut().find(|m| m.name == name) {
+                marker.pos = start;
+                marker.track = track;
+            }
+        }
+
+        let mirror: SharedClips<Marker> = Rc::new(RefCell::new(vec![
+            Marker {
+                name: "0".to_string(),
+                pos: 0.0,
+                track: 0,
+            },
+            Marker {
+                name: "1".to_string(),
+                pos: 10.0,
+                track: 1,
+            },
+        ]));
+        let mut live = mirror.borrow().clone();
+        let mut stack = CommandStack::new();
+
+        // Cross-track move of clip 1: (pos 10, track 1) -> (pos 20, track 4).
+        stack.execute(Box::new(MoveClipCommand::with_apply(
+            mirror.clone(),
+            "1",
+            10.0,
+            20.0,
+            1,
+            4,
+            apply_marker,
+        )));
+        assert_eq!(mirror.borrow()[1].pos, 20.0, "execute applies `to_start`");
+        assert_eq!(mirror.borrow()[1].track, 4, "execute applies `to_track`");
+        // Bring live to the post-move state, then diverge live-only at
+        // index 0: a targeted sync must leave that divergence alone,
+        // where a wholesale mirror clone would clobber it.
+        live[1] = mirror.borrow()[1].clone();
+        live[0].pos = 999.0;
+
+        // Peek (before the pop) still dispatches by index alone after
+        // T2220, for both the moved index and the label.
+        assert_eq!(stack.peek_undo_moved_clip_index(), Some(1));
+        assert_eq!(stack.peek_redo_moved_clip_index(), None);
+        assert_eq!(stack.peek_undo_label(), Some("Move clip 1"));
+
+        let idx = stack.peek_undo_moved_clip_index().unwrap();
+        assert!(stack.undo());
+        assert_eq!(mirror.borrow()[1].track, 1, "undo restores `from_track`");
+        let mirror_now = mirror.borrow().clone();
+        assert!(sync_clip_from_timeline(&mut live, &mirror_now, idx));
+        assert_eq!(live[1].pos, 10.0, "targeted sync restores start");
+        assert_eq!(live[1].track, 1, "targeted sync restores track too");
+        assert_eq!(live[0].pos, 999.0, "only the peeked index was synced");
+
+        // Redo peek mirrors it, and redo re-applies the cross-track move.
+        assert_eq!(stack.peek_redo_moved_clip_index(), Some(1));
+        assert_eq!(stack.peek_undo_moved_clip_index(), None);
+        assert!(stack.redo());
+        assert_eq!(mirror.borrow()[1].track, 4, "redo re-applies `to_track`");
+        let mirror_now = mirror.borrow().clone();
+        assert!(sync_clip_from_timeline(&mut live, &mirror_now, 1));
+        assert_eq!((live[1].pos, live[1].track), (20.0, 4));
+        assert_eq!(live[0].pos, 999.0);
+
+        // A track-only move (start unchanged) peeks identically: the
+        // peek is index dispatch, independent of which fields changed.
+        stack.execute(Box::new(MoveClipCommand::with_apply(
+            mirror.clone(),
+            "1",
+            20.0,
+            20.0,
+            4,
+            2,
+            apply_marker,
+        )));
+        assert_eq!(mirror.borrow()[1].track, 2);
+        assert_eq!(stack.peek_undo_moved_clip_index(), Some(1));
+        assert!(stack.undo());
+        assert_eq!(mirror.borrow()[1].pos, 20.0);
+        assert_eq!(mirror.borrow()[1].track, 4, "undo of track-only move");
+        assert!(stack.redo());
+        assert_eq!(mirror.borrow()[1].track, 2);
+    }
+
+    #[test]
     fn sync_clip_from_timeline_changes_only_that_index() {
         let timeline = vec![
             Clip::new("a", 1.0),

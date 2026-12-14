@@ -1878,6 +1878,49 @@ fn extract_body_error(body: &str) -> Option<String> {
     }
 }
 
+/// Format the [`AiError::Transport`] message for a non-2xx response.
+/// Pure (factored out of `stream_reply` so every case is table-testable
+/// without network I/O).
+///
+/// - Body present: via [`extract_body_error`] (provider
+///   `{error:{message}}` when present, else the trimmed plain-text
+///   body, truncated to [`ERROR_MESSAGE_MAX_CHARS`] chars), as
+///   `HTTP {status}: {detail}` — the server's own message is never
+///   discarded. A detail already starting with `HTTP {status}` (` `
+///   or `:` following) is not prefixed a second time, but a detail
+///   merely starting with the letters `HTTP ` still gets the numeric
+///   status, so the status can never be lost.
+/// - Body absent/whitespace-only (no server message to show): the
+///   reason phrase when one was sent, plus an actionable hint
+///   mirroring the web BYOK path (`direct-llm-transport.ts`: "Check
+///   the key, model ID and provider settings") — never the bare
+///   `HTTP {status}` this used to degrade to, and never the
+///   duplicative `HTTP {status}: {reason}`.
+fn response_error_message(status: u16, reason: &str, body: &str) -> String {
+    if let Some(detail) = extract_body_error(body) {
+        let prefix = format!("HTTP {status}");
+        if detail == prefix
+            || detail.starts_with(&format!("{prefix} "))
+            || detail.starts_with(&format!("{prefix}:"))
+        {
+            detail
+        } else {
+            format!("HTTP {status}: {detail}")
+        }
+    } else {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            format!(
+                "HTTP {status}: check the API key, model ID and provider settings"
+            )
+        } else {
+            format!(
+                "HTTP {status} {reason}: check the API key, model ID and provider settings"
+            )
+        }
+    }
+}
+
 impl AiBackend for HttpAiBackend {
     fn name(&self) -> &str {
         match self.provider_kind {
@@ -2094,19 +2137,9 @@ impl AiBackend for HttpAiBackend {
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
         if !(200..300).contains(&status) {
-            let detail = extract_body_error(&body).unwrap_or_else(|| {
-                if reason.is_empty() {
-                    format!("HTTP {status}")
-                } else {
-                    reason.clone()
-                }
-            });
-            let message = if detail.starts_with("HTTP ") {
-                detail
-            } else {
-                format!("HTTP {status}: {detail}")
-            };
-            return Err(AiError::Transport(message));
+            return Err(AiError::Transport(response_error_message(
+                status, &reason, &body,
+            )));
         }
 
         let text = match self.provider_kind {
@@ -4038,6 +4071,87 @@ data: {"type":"message_stop"}
         );
         assert!(request.contains("\"max_tokens\":4096"), "{request}");
         assert!(request.contains("\"type\":\"text\""), "{request}");
+    }
+
+    #[test]
+    fn response_error_message_table_body_present_and_absent() {
+        // (status, reason phrase, body, expected message). Body-present
+        // rows pin the pre-existing surfacing (provider message or
+        // trimmed plain text, never discarded); body-absent rows pin
+        // the fix: no bare `HTTP {status}` — the reason phrase (when
+        // sent) plus the web-mirrored actionable hint.
+        let hint = "check the API key, model ID and provider settings";
+        let cases: &[(u16, &str, &str, String)] = &[
+            (
+                401,
+                "Unauthorized",
+                r#"{"error":{"message":"bad key"}}"#,
+                "HTTP 401: bad key".to_string(),
+            ),
+            (
+                429,
+                "Too Many Requests",
+                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                "HTTP 429: slow down".to_string(),
+            ),
+            (
+                401,
+                "Unauthorized",
+                "  plain text failure  ",
+                "HTTP 401: plain text failure".to_string(),
+            ),
+            // JSON with an empty provider message falls back to the
+            // trimmed raw body (existing extract_body_error rule).
+            (
+                400,
+                "Bad Request",
+                r#"{"error":{"message":""}}"#,
+                r#"HTTP 400: {"error":{"message":""}}"#.to_string(),
+            ),
+            // Body already carrying the numeric status: no double
+            // prefix; merely starting with `HTTP ` keeps the status.
+            (
+                401,
+                "",
+                "HTTP 401: bad key",
+                "HTTP 401: bad key".to_string(),
+            ),
+            (
+                503,
+                "Service Unavailable",
+                "HTTP backend down",
+                "HTTP 503: HTTP backend down".to_string(),
+            ),
+            // Absent/whitespace body: reason phrase + hint.
+            (
+                500,
+                "Internal Server Error",
+                "",
+                format!("HTTP 500 Internal Server Error: {hint}"),
+            ),
+            (
+                502,
+                "Bad Gateway",
+                "   \n ",
+                format!("HTTP 502 Bad Gateway: {hint}"),
+            ),
+            // Absent body and reason: was the bare `HTTP 401`.
+            (401, "", "", format!("HTTP 401: {hint}")),
+            (404, "  ", "   ", format!("HTTP 404: {hint}")),
+        ];
+        for &(status, reason, body, ref expected) in cases {
+            assert_eq!(
+                response_error_message(status, reason, body),
+                *expected,
+                "status {status} reason {reason:?} body {body:?}"
+            );
+        }
+        // Long plain-text bodies truncate the detail to
+        // ERROR_MESSAGE_MAX_CHARS chars (multi-byte safe).
+        let long = "é".repeat(300);
+        let message = response_error_message(401, "Unauthorized", &long);
+        assert_eq!(message, format!("HTTP 401: {}", "é".repeat(200)));
+        assert_eq!(message.chars().count(), "HTTP 401: ".len() + 200);
     }
 
     #[test]

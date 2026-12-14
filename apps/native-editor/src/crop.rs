@@ -229,7 +229,7 @@ impl CropRect {
     /// mutated.
     pub fn to_model_crop(&self) -> model::Crop {
         let clean = self.sanitized();
-        model::Crop {
+        model::Crop { extra: std::collections::BTreeMap::new(),
             x: clean.left as f64,
             y: clean.top as f64,
             width: (1.0 - clean.left - clean.right) as f64,
@@ -1782,7 +1782,7 @@ mod tests {
     #[test]
     fn to_model_crop_maps_edges_to_xywh_fractions() {
         let model = CropRect::default().to_model_crop();
-        assert_eq!(model, model::Crop { x: 0.0, y: 0.0, width: 1.0, height: 1.0 });
+        assert_eq!(model, model::Crop { extra: std::collections::BTreeMap::new(), x: 0.0, y: 0.0, width: 1.0, height: 1.0 });
 
         let rect = CropRect::new(0.1, 0.2, 0.3, 0.05);
         let model = rect.to_model_crop();
@@ -1827,7 +1827,7 @@ mod tests {
 
     #[test]
     fn from_model_crop_maps_xywh_back_to_edges() {
-        let rect = CropRect::from_model_crop(&model::Crop {
+        let rect = CropRect::from_model_crop(&model::Crop { extra: std::collections::BTreeMap::new(),
             x: 0.25,
             y: 0.1,
             width: 0.5,
@@ -1856,9 +1856,9 @@ mod tests {
 
         // Model -> rect -> model (representable crops only).
         for crop in [
-            model::Crop { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
-            model::Crop { x: 0.2, y: 0.25, width: 0.6, height: 0.5 },
-            model::Crop { x: 0.1, y: 0.0, width: 0.8, height: 0.9 },
+            model::Crop { extra: std::collections::BTreeMap::new(), x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
+            model::Crop { extra: std::collections::BTreeMap::new(), x: 0.2, y: 0.25, width: 0.6, height: 0.5 },
+            model::Crop { extra: std::collections::BTreeMap::new(), x: 0.1, y: 0.0, width: 0.8, height: 0.9 },
         ] {
             let back = CropRect::from_model_crop(&crop).to_model_crop();
             assert!((back.x - crop.x).abs() < 1e-6, "x {} vs {}", back.x, crop.x);
@@ -1872,7 +1872,7 @@ mod tests {
     fn from_model_crop_sanitizes_invalid_model_values() {
         // x=-0.5 -> left 0; width=2 -> right = 1-(-0.5)-2 < 0 -> 0;
         // y=NaN -> top 0; height=0 -> bottom = 1 -> clamped 0.9.
-        let rect = CropRect::from_model_crop(&model::Crop {
+        let rect = CropRect::from_model_crop(&model::Crop { extra: std::collections::BTreeMap::new(),
             x: -0.5,
             y: f64::NAN,
             width: 2.0,
@@ -1881,7 +1881,7 @@ mod tests {
         assert_eq!(rect, CropRect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.9 });
 
         // Non-finite width/height fall back to the full texture.
-        let rect = CropRect::from_model_crop(&model::Crop {
+        let rect = CropRect::from_model_crop(&model::Crop { extra: std::collections::BTreeMap::new(),
             x: 0.1,
             y: 0.2,
             width: f64::INFINITY,

@@ -2169,6 +2169,59 @@ pub fn pick_input_device(
         })
 }
 
+/// Options for the voiceover panel's device picker (T2362): the
+/// `System default` entry (`None`) plus one entry per usable
+/// enumerated input device, mirroring the settings Audio-tab
+/// output-device picker (T2303 in `settings.rs`). Pure: `current`
+/// is the panel's current selection (`None`/blank/the
+/// [`DEFAULT_DEVICE_NAME`] placeholder all mean the system default,
+/// via `sanitized_device_name`) and `enumerated` is the backend
+/// list as stored by [`VoiceoverPanelState::refresh_devices`]
+/// (kept in backend order).
+///
+/// - The first entry is always `("System default", None)` -- the
+///   option the previous name-only picker lacked, so returning to
+///   the system default is an explicit pick instead of picking the
+///   default-marked device by name.
+/// - Each enumerated device with a usable (non-blank, trimmed)
+///   name follows as `(name, Some(name))`; the entry marked
+///   `is_default` is labelled `"{name} (default)"` (the panel's
+///   existing wording). Blank names are skipped, as the cpal
+///   enumeration already skips them.
+/// - A remembered `current` device that enumeration does not
+///   currently offer (unplugged) is inserted right after System
+///   default as `(name, Some(name))`, so the draft still matches an
+///   entry and the selection is kept verbatim until the user picks
+///   another (the T2303 settings-picker rule). A `current` that is
+///   enumerated adds no duplicate entry.
+pub fn device_options(
+    current: Option<&str>,
+    enumerated: &[CaptureDevice],
+) -> Vec<(String, Option<String>)> {
+    let current = sanitized_device_name(current);
+    let mut options = vec![("System default".to_string(), None)];
+    if let Some(name) = &current {
+        let enumerated_names: Vec<String> = enumerated
+            .iter()
+            .filter_map(|device| trimmed_nonempty(&device.name))
+            .collect();
+        if !enumerated_names.contains(name) {
+            options.push((name.clone(), Some(name.clone())));
+        }
+    }
+    for device in enumerated {
+        if let Some(name) = trimmed_nonempty(&device.name) {
+            let label = if device.is_default {
+                format!("{name} (default)")
+            } else {
+                name.clone()
+            };
+            options.push((label, Some(name)));
+        }
+    }
+    options
+}
+
 /// Backend-agnostic capture seam (shapes per the capture audit §4 so
 /// either a cpal backend or an ffmpeg `-f dshow` backend can implement
 /// it). The app owns the (boxed) backend and drives it against the
@@ -4065,8 +4118,9 @@ pub struct VoiceoverPanelState {
     /// Input device name. Blank/whitespace means "system default"
     /// (see [`Self::effective_device_name`]). Free text until a
     /// backend enumerates devices ([`Self::refresh_devices`]): once
-    /// `devices` is non-empty the panel picks from that list instead
-    /// (selection writes back here via [`Self::set_device_name`]);
+    /// `devices` is non-empty the panel picks from that list plus a
+    /// System default (`None`) entry instead (selection writes back
+    /// here via [`Self::set_device_name_option`]);
     /// kept in sync into `prefs.device_name` by [`Self::sanitize`].
     pub device_name: String,
     /// Input devices from the last successful [`Self::refresh_devices`],
@@ -4192,6 +4246,23 @@ impl VoiceoverPanelState {
             name.trim().to_string()
         };
         self.sync_prefs_device();
+    }
+
+    /// Set the input device from the picker draft (T2362): the
+    /// `Option` form of [`Self::set_device_name`], mirroring the
+    /// settings setters (`set_audio_output_device` /
+    /// `set_voiceover_device`). `None` -- and likewise a blank or
+    /// [`DEFAULT_DEVICE_NAME`] placeholder value, via
+    /// `sanitized_device_name` -- selects the system default: the
+    /// panel stores [`DEFAULT_DEVICE_NAME`] and `prefs.device_name`
+    /// becomes `None`, which is the field the recording start paths
+    /// read (`prefs.device_name` handed to
+    /// `CaptureBackend::start_monitor` / `start_recording`).
+    pub fn set_device_name_option(&mut self, device: Option<&str>) {
+        match sanitized_device_name(device) {
+            Some(name) => self.set_device_name(name),
+            None => self.set_device_name(DEFAULT_DEVICE_NAME),
+        }
     }
 
     /// Mirror the (possibly directly edited) `device_name` field into
@@ -4506,8 +4577,9 @@ impl VoiceoverPanelState {
 /// Per frame this advances the countdown/recording clocks (egui
 /// predicted dt), re-samples the meter through `mic_level_sampler`
 /// (called while meter-live: monitoring/countdown/recording), shows
-/// the device name in a picker when [`VoiceoverPanelState::devices`]
-/// is non-empty (populated by an integrator calling
+/// the device in a picker when [`VoiceoverPanelState::devices`]
+/// is non-empty (System default `None` plus the enumerated devices,
+/// see [`device_options`]; populated by an integrator calling
 /// [`VoiceoverPanelState::refresh_devices`]) and otherwise in the
 /// free-text field, the countdown slider, and Record / Stop / Cancel /
 /// Reset buttons plus a Check level toggle, enabled per phase. Esc
@@ -4566,14 +4638,27 @@ pub fn render_voiceover_panel(
             ui.label(format!("{} device(s)", state.devices.len()));
         });
     } else {
-        // Collect the pick in a local while the combo iterates the
-        // device list, then apply it via `set_device_name` (which
-        // also mirrors into prefs) once that borrow is over. While
-        // busy the choice is locked, shown as a plain label instead.
+        // Collect the pick in a local `Option<String>` draft while
+        // the combo iterates the options, then apply it via
+        // `set_device_name_option` (which also mirrors into prefs)
+        // once that borrow is over -- the T2303 settings-picker
+        // pattern: a no-input frame leaves the stored selection
+        // untouched, including a remembered device enumeration does
+        // not currently offer. While busy the choice is locked,
+        // shown as a plain label instead.
         let device_count = state.devices.len();
-        let mut chosen_name = state.effective_device_name().to_string();
-        let previous_name = chosen_name.clone();
-        let selected_text = chosen_name.clone();
+        let current = state.take_device();
+        let options = device_options(current.as_deref(), &state.devices);
+        let mut draft = current.clone();
+        let previous = current;
+        let selected_text = options
+            .iter()
+            .find(|(_, value)| value == &draft)
+            .map(|(label, _)| label.clone())
+            .unwrap_or_else(|| match &draft {
+                Some(name) => name.clone(),
+                None => "System default".to_string(),
+            });
         ui.horizontal(|ui| {
             if busy {
                 ui.label(format!("Microphone: {selected_text}"));
@@ -4581,20 +4666,15 @@ pub fn render_voiceover_panel(
                 egui::ComboBox::from_label("Microphone:")
                     .selected_text(selected_text)
                     .show_ui(ui, |ui| {
-                        for device in &state.devices {
-                            let text = if device.is_default {
-                                format!("{} (default)", device.name)
-                            } else {
-                                device.name.clone()
-                            };
-                            ui.selectable_value(&mut chosen_name, device.name.clone(), text);
+                        for (label, value) in &options {
+                            ui.selectable_value(&mut draft, value.clone(), label.clone());
                         }
                     });
             }
             ui.label(format!("{device_count} device(s)"));
         });
-        if chosen_name != previous_name {
-            state.set_device_name(chosen_name);
+        if draft != previous {
+            state.set_device_name_option(draft.as_deref());
         }
     }
     if let Some(error) = &state.devices_error {
@@ -6788,6 +6868,131 @@ mod tests {
         assert_eq!(panel.devices.len(), 2);
         assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
         assert_eq!(panel.devices_error, None);
+    }
+
+    // --- T2362: device picker options (System default entry) -------------
+
+    #[test]
+    fn device_options_table_system_default_current_and_enumerated() {
+        // Pure helper table: no cpal, deliberately NOT ignored.
+        fn option(label: &str, value: Option<&str>) -> (String, Option<String>) {
+            (label.to_string(), value.map(|value| value.to_string()))
+        }
+
+        let enumerated = vec![
+            capture_device("USB Mic", false),
+            CaptureDevice::new("  Built-in Microphone  ", true),
+            capture_device("   ", false),
+        ];
+        let enumerated_options = vec![
+            option("System default", None),
+            option("USB Mic", Some("USB Mic")),
+            option(
+                "Built-in Microphone (default)",
+                Some("Built-in Microphone"),
+            ),
+        ];
+        // No current selection, blank currents, and the panel's
+        // default placeholder all mean System default (`None`);
+        // blank enumerated names are skipped (third entry above).
+        for current in [None, Some(""), Some("   "), Some(DEFAULT_DEVICE_NAME)] {
+            assert_eq!(
+                device_options(current, &enumerated),
+                enumerated_options,
+                "current {current:?}"
+            );
+        }
+        // An enumerated current (even padded) adds no duplicate.
+        assert_eq!(
+            device_options(Some("  USB Mic  "), &enumerated),
+            enumerated_options,
+            "enumerated current adds no entry"
+        );
+        // A remembered device enumeration does not offer is kept
+        // verbatim right after System default (the T2303 rule).
+        assert_eq!(
+            device_options(Some("Gone Mic"), &enumerated),
+            vec![
+                option("System default", None),
+                option("Gone Mic", Some("Gone Mic")),
+                option("USB Mic", Some("USB Mic")),
+                option(
+                    "Built-in Microphone (default)",
+                    Some("Built-in Microphone"),
+                ),
+            ],
+            "unplugged remembered device is preserved"
+        );
+        // Empty enumeration: only System default (plus a remembered
+        // current, if any).
+        assert_eq!(
+            device_options(None, &[]),
+            vec![option("System default", None)],
+            "empty enumeration, no current"
+        );
+        assert_eq!(
+            device_options(Some("Gone Mic"), &[]),
+            vec![
+                option("System default", None),
+                option("Gone Mic", Some("Gone Mic")),
+            ],
+            "empty enumeration, remembered current"
+        );
+    }
+
+    #[test]
+    fn device_picker_commit_writes_prefs_device_name_backend_reads() {
+        // T2362: the monitor/recording starts read
+        // `prefs.device_name` (handed to the backend's
+        // `start_monitor`/`start_recording`), so picker commits
+        // must land there -- the System default (`None`) entry
+        // included. No cpal involved.
+        let mut panel = VoiceoverPanelState::default();
+        assert_eq!(panel.prefs.device_name, None);
+
+        panel.set_device_name_option(Some("  USB Mic  "));
+        assert_eq!(panel.device_name, "USB Mic");
+        assert_eq!(panel.prefs.device_name.as_deref(), Some("USB Mic"));
+
+        panel.set_device_name_option(None);
+        assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+        assert_eq!(panel.prefs.device_name, None);
+
+        for current in [Some("   "), Some(DEFAULT_DEVICE_NAME)] {
+            panel.set_device_name_option(Some("USB Mic"));
+            panel.set_device_name_option(current);
+            assert_eq!(panel.prefs.device_name, None, "current {current:?}");
+            assert_eq!(panel.device_name, DEFAULT_DEVICE_NAME);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs audio device: manual only (cpal input enumeration crashes device-less CI runners; see TEST-CRASH-HUNT); manual run: cargo test -p openreel-native-editor -- --ignored device_picker_render_preserves_selection_over_real_enumeration"]
+    fn device_picker_render_preserves_selection_over_real_enumeration() {
+        // T2362 mirror of the T2303 settings-picker smoke: render
+        // over a REAL cpal input enumeration
+        // (`CpalCaptureBackend::enumerate_devices`, the in-file
+        // input enumerator -- `audio_preview` only enumerates
+        // outputs); a no-input frame must leave the stored
+        // selection untouched, in particular a remembered device
+        // enumeration does not offer. Quarantined like the settings
+        // smoke: cpal enumeration crashes device-less CI runners.
+        // (The fake-backend picker render above is not ignored: it
+        // never touches cpal.)
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let mut panel = VoiceoverPanelState::new("USB Mic");
+        let backend = CpalCaptureBackend::new();
+        let _ = panel.refresh_devices(&backend);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
+            });
+        });
+        assert_eq!(panel.state, VoiceoverState::Idle);
+        assert_eq!(panel.device_name, "USB Mic");
+        assert_eq!(panel.prefs.device_name.as_deref(), Some("USB Mic"));
     }
 
     // --- T657: takes list + panel flows ------------------------------------

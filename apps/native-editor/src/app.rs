@@ -617,6 +617,67 @@ fn run_transcribe_job(
     result
 }
 
+/// One captions-translate job, run entirely off the UI thread
+/// (T2328): batches `texts` in groups of 20, builds each batch's
+/// prompt via `crate::captions::build_translation_prompt`, streams
+/// one reply per batch through `backend`, and parses each reply
+/// with `parse_translation_reply` (strict length; its `Err`
+/// propagates verbatim). Returns the concatenated translations in
+/// input order; an empty input returns an empty vec with no calls.
+///
+/// The prompt's `(system, user)` pair is folded into a single
+/// `ChatMsg::user("{system}\n\n{user}")`:
+/// `crate::ai_chat::ChatRole` has no `System` variant
+/// (User/Assistant/Error only), so a separate system message
+/// cannot be represented. Chunk accumulation mirrors the private
+/// `collect_backend_reply` (ai_chat.rs) read-only: `AiChunk::Text`
+/// appends in order, chunks after the first terminal
+/// (`Done`/`Error`) are ignored, `AiChunk::ToolCall` is ignored
+/// (not terminal), a returned `Err` is authoritative, and a
+/// terminal `AiChunk::Error` with an `Ok` return yields
+/// `Err(message)` verbatim.
+fn run_captions_translate_job(
+    texts: Vec<String>,
+    target: String,
+    backend: Box<dyn crate::ai_chat::AiBackend>,
+) -> Result<Vec<String>, String> {
+    let mut translated = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(20) {
+        let (system, user) = crate::captions::build_translation_prompt(batch, &target);
+        let msg = crate::ai_chat::ChatMsg::user(format!("{system}\n\n{user}"));
+        let mut reply = String::new();
+        let mut saw_terminal = false;
+        let mut chunk_error: Option<String> = None;
+        let mut on_chunk = |chunk: crate::ai_chat::AiChunk| {
+            if saw_terminal {
+                return;
+            }
+            match chunk {
+                crate::ai_chat::AiChunk::Text(part) => reply.push_str(&part),
+                crate::ai_chat::AiChunk::Done => {
+                    saw_terminal = true;
+                }
+                crate::ai_chat::AiChunk::Error(message) => {
+                    saw_terminal = true;
+                    chunk_error = Some(message);
+                }
+                crate::ai_chat::AiChunk::ToolCall { .. } => {}
+            }
+        };
+        match backend.stream_reply(&[msg], &mut on_chunk) {
+            Err(error) => return Err(error.to_string()),
+            Ok(()) => {
+                if let Some(message) = chunk_error {
+                    return Err(message);
+                }
+            }
+        }
+        let mut parsed = crate::captions::parse_translation_reply(&reply, batch.len())?;
+        translated.append(&mut parsed);
+    }
+    Ok(translated)
+}
+
 /// Source-media time for export frame `frame_index` (T709):
 /// `in_point + (frame_index / fps - clip_start)`, clamped at the
 /// in-point so frames before the clip's timeline start hold its first
@@ -1366,10 +1427,10 @@ fn empty_track(id: String, track_type: model::TrackType, name: String) -> model:
 
 fn default_transform() -> model::Transform {
     model::Transform {
-        position: model::Point { x: 0.5, y: 0.5 },
-        scale: model::Point { x: 1.0, y: 1.0 },
+        position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+        scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
         rotation: 0.0,
-        anchor: model::Point { x: 0.5, y: 0.5 },
+        anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         opacity: 1.0,
         border_radius: None,
         fit_mode: None,
@@ -1917,6 +1978,15 @@ const COACH_PANEL_INSET: f32 = 8.0;
 /// Top offset (px) below a side panel's top edge: places the card
 /// below the panel heading-row area instead of covering it.
 const COACH_PANEL_TOP_OFFSET: f32 = 48.0;
+/// Top offset (px) below the screen top for `"preview_intro"`
+/// (T2388): below the menu bar, at the top of the centre preview
+/// area, instead of screen-centred over its empty-state content.
+const COACH_PREVIEW_TOP_OFFSET: f32 = 56.0;
+/// Top offset (px) below the screen top for the menu/window marks
+/// (`"export_intro"`, `"export_cuts_only"`, `"templates_intro"`,
+/// `"keyboard_shortcuts_intro"`, T2388): just below the menu bar
+/// the mark's lesson names, reading as pointing up at it.
+const COACH_MENU_TOP_OFFSET: f32 = 40.0;
 
 /// Panel rects the coach tour can anchor to (T2296): the persisted
 /// editor panels behind the Welcome marks in
@@ -2013,29 +2083,51 @@ fn coach_clamp_axis(desired: f32, low: f32, high: f32) -> f32 {
     }
 }
 
-/// Coach-card top-left for mark `mark_id` (T2296): anchored to the
-/// panel it describes instead of floating centred over the preview
-/// (screenshot evidence: "Media Pool — Step 1 of 6" covered the
-/// preview empty-state text while describing the left panel).
-/// Mark -> panel mapping (ids read from
+/// Coach-card top-left for mark `mark_id` (T2296; fallback anchors
+/// T2388): anchored to the panel it describes instead of floating
+/// centred over the preview (screenshot evidence: "Media Pool —
+/// Step 1 of 6" covered the preview empty-state text while
+/// describing the left panel).
+/// Mark -> anchor mapping (ids + bodies read from
 /// `crate::onboarding::COACH_MARKS`):
 ///
 /// - `"media_pool_intro"` -> media-pool panel: card inside the
 ///   panel at `x = panel.min.x + 8`, `y = panel.min.y + 48`
-///   (below the panel heading; the ~280px card extends past the
-///   260px-default pool into the preview, which is fine — it does
-///   not cover the pool heading or the preview centre).
+///   (below the panel heading). Width tradeoff (T2388, kept from
+///   T2296): the card is `COACH_TOOLTIP_WIDTH` (280px, read-only
+///   `onboarding.rs` — shrinking it would affect every mark)
+///   against the pool's 260px default, so left-anchoring inside
+///   the panel overflows its right edge by 28px into the preview
+///   edge — an acceptable float, short of the preview centre. The
+///   right-aligned alternative (`x = panel.max.x - card_w - 8`)
+///   is worse: with the rail before the pool (e.g. pool spanning
+///   ~60..320) it would sit at x=32, sticking left over the rail
+///   (and off-screen on the synthesized 260px fallback rect).
 /// - `"inspector_intro"` -> inspector panel, mirrored:
 ///   `x = panel.max.x - card_w - 8`, `y = panel.min.y + 48`.
 /// - `"timeline_intro"` -> timeline panel, above it:
 ///   `x = panel.min.x + 8`, `y = panel.min.y - card_h - 8`
 ///   (never covering timeline content).
-/// - `"preview_intro"` and every other mark (`"export_intro"`,
-///   `"export_cuts_only"`, `"templates_intro"`,
-///   `"keyboard_shortcuts_intro"`, unknown ids): centred on the
-///   screen, the pre-T2296 placement — preview is the centre pane,
-///   and the export/templates/shortcuts targets are menu items /
-///   on-demand windows with no persistent panel rect to load.
+/// - `"preview_intro"` -> top-centre of the screen (centre pane,
+///   top area): `x = screen centre x - card_w / 2`,
+///   `y = screen.min.y + 56` ([`COACH_PREVIEW_TOP_OFFSET`],
+///   T2388). Screen-centring covered the preview empty-state
+///   text; at +56 the card sits below the menu bar at the preview
+///   content's top edge. Screen rect only — no panel rect needed.
+/// - `"export_intro"` / `"export_cuts_only"` / `"templates_intro"` /
+///   `"keyboard_shortcuts_intro"` -> top-centre below the menu
+///   bar (T2388): same x as preview, `y = screen.min.y + 40`
+///   ([`COACH_MENU_TOP_OFFSET`]). Per the mark bodies these name
+///   menu-bar entries / on-demand windows with no persistent
+///   panel rect to load — File > Export MP4... (export_intro,
+///   target "Export MP4..."), the export limits follow-on
+///   (export_cuts_only, target "Export"), View > Templates
+///   (templates_intro), Help > Keyboard Shortcuts
+///   (keyboard_shortcuts_intro) — so top-centre reads as pointing
+///   at the menu bar instead of covering the preview centre.
+/// - Unknown ids: centred on the screen, the pre-T2296 placement
+///   (no panel/menu semantics are known for a future mark, so the
+///   neutral centre stays the fallback).
 ///
 /// Missing/invalid loaded rects fall back to default-sized
 /// synthesized rects at the screen edges (see the `COACH_*_DEFAULT_*`
@@ -2101,6 +2193,18 @@ pub(crate) fn coach_anchor_pos(
         "timeline_intro" => egui::Pos2::new(
             timeline.min.x + COACH_PANEL_INSET,
             timeline.min.y - card_size.y - COACH_PANEL_INSET,
+        ),
+        // T2388: preview = top-centre of the centre pane (+56);
+        // export/templates/shortcuts = top-centre below the menu
+        // bar they name (+40). Screen rect only (see doc mapping).
+        "preview_intro" => egui::Pos2::new(
+            (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
+            screen.min.y + COACH_PREVIEW_TOP_OFFSET,
+        ),
+        "export_intro" | "export_cuts_only" | "templates_intro"
+        | "keyboard_shortcuts_intro" => egui::Pos2::new(
+            (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
+            screen.min.y + COACH_MENU_TOP_OFFSET,
         ),
         _ => egui::Pos2::new(
             (screen.min.x + screen.max.x) * 0.5 - card_size.x * 0.5,
@@ -2721,6 +2825,11 @@ pub struct NativeEditorApp {
     /// its clipboard row), so the choice lives app-side; SRT by
     /// default in `blank`.
     captions_export_format: crate::captions::CaptionFileFormat,
+    /// Caption translation target language code picked in
+    /// `captions_window`'s translate row (T2328): a
+    /// `TRANSLATION_LANGUAGES` code, seeded
+    /// `DEFAULT_TRANSLATION_LANGUAGE` in `blank`.
+    captions_translate_target: String,
     transcript_panel: crate::transcript::TranscriptPanelState,
     transcript_open: bool,
     /// Result channel of the in-flight transcription worker (T1293
@@ -2735,6 +2844,12 @@ pub struct NativeEditorApp {
             crate::transcript::TranscribeError,
         >,
     >>,
+    /// Result channel of the in-flight captions-translate worker
+    /// (T2328): `Some` while a job runs (single-flight), drained by
+    /// `poll_captions_translate` in `update()`. Same `mpsc::Receiver`
+    /// type as `transcribe_rx` above.
+    captions_translate_rx:
+        Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// Measured word timings of the last successful transcription
     /// whose generated captions have not been written back yet
     /// (T2179, path (b)): set by `poll_transcribe` alongside the
@@ -2850,6 +2965,14 @@ pub struct NativeEditorApp {
     /// Last presence push (100 ms trailing throttle gate, T1263 §A7).
     collab_last_presence_at: Option<Instant>,
     collab_last_sent_playhead: f64,
+    /// Latest smoothed remote-playhead snapshot (T2378, gap 3.12.1
+    /// remainder): `(name, current_sec)` pairs refreshed by
+    /// `poll_collab` every frame from
+    /// `CollabSession::peer_playheads_snapshot` after
+    /// `tick_peer_playheads` advances them. State only — painting
+    /// these in the timeline is the follow-up ticket in
+    /// `timeline.rs`, not done here.
+    pub peer_playheads: Vec<(String, f64)>,
     /// Share panel state (T757): last generated link for the current
     /// project id (the panel clears stale-project links itself).
     share_state: crate::share::ShareState,
@@ -3030,6 +3153,8 @@ impl NativeEditorApp {
             captions_panel: crate::captions::CaptionsPanelState::default(),
             captions_open: false,
             captions_export_format: crate::captions::CaptionFileFormat::Srt,
+            captions_translate_target:
+                crate::captions::DEFAULT_TRANSLATION_LANGUAGE.to_string(),
             transcript_panel: {
                 let mut panel = crate::transcript::TranscriptPanelState::default();
                 panel.set_whisper_model_path(whisper_model_path);
@@ -3038,6 +3163,7 @@ impl NativeEditorApp {
             },
             transcript_open: false,
             transcribe_rx: None,
+            captions_translate_rx: None,
             pending_word_segments: None,
             markers_panel: crate::markers::MarkersPanelState::default(),
             markers_open: false,
@@ -3074,6 +3200,7 @@ impl NativeEditorApp {
             collab_client_id: collab_client_id(),
             collab_last_presence_at: None,
             collab_last_sent_playhead: 0.0,
+            peer_playheads: Vec::new(),
             share_state: crate::share::ShareState::default(),
             share_open: false,
             share_upload_path: None,
@@ -4162,12 +4289,38 @@ impl NativeEditorApp {
                 // T2245: `status_line` moved out of the menu bar into
                 // the bottom status bar in `editor_ui` (audit finding
                 // (d)) — rendering it here too would duplicate it.
-                ui.separator();
-                // T1403: pump stats as its own label beside the status
-                // line (never overwriting `status_line`, which carries
-                // transient action messages) — `Pump N.N fps` while the
-                // pump is active, else `Grab`.
-                ui.label(self.preview.pump_status_text());
+                // T2386 (screenshot-diff R6): the T1403 pump readout
+                // rendered here as a lone `Grab` after Help — preview.rs
+                // `pump_status_text`'s inactive wording — which reads as
+                // a dead menu item, and it also showed on Welcome (this
+                // bar is shared) where there is no preview at all. It
+                // is neither a menu item nor a toggle: a passive label
+                // reporting preview delivery — live-pump fps while the
+                // pump supplies frames, else a grabbed still (paused,
+                // no source, or pump stopped). Show it only in the
+                // Editor, `Preview:`-prefixed with the meaning as a
+                // tooltip, still never overwriting `status_line`
+                // (T1403/T2245). `pump_is_active` is sampled once and
+                // fed to `pump_status_text_for` so the label and the
+                // tooltip branch cannot disagree within a frame.
+                if !self.screen.is_welcome() {
+                    let active = self.preview.pump_is_active();
+                    let status = crate::preview::pump_status_text_for(
+                        active,
+                        self.preview.pump_frames_per_second(),
+                    );
+                    let text = if active {
+                        format!("Preview: {status}")
+                    } else {
+                        "Preview: still frame".to_string()
+                    };
+                    ui.separator();
+                    ui.label(text).on_hover_text(if active {
+                        "Live preview: the preview pump is supplying frames at this rate"
+                    } else {
+                        "Preview is showing a single grabbed still frame, not live playback (paused, no source loaded, or the live pump is not running)"
+                    });
+                }
                 // T2289 (parity audit #4, top-bar identity cluster):
                 // right-aligned project identity + Undo/Redo in this
                 // same single menu row (no extra panel). The RTL
@@ -5541,6 +5694,95 @@ impl NativeEditorApp {
         Ok(())
     }
 
+    /// Replace caption texts with `translations` positionally
+    /// (T2328): `translated_cues_with_fallback` over the live panel
+    /// cues (blank/missing entries keep the original text; times
+    /// and speakers are preserved by the helper), assigned back to
+    /// `captions_panel.cues` like `import_captions_from_path`, with
+    /// `changed` latched for `captions_window`'s `take_changed`
+    /// write-back and retained transcription words cleared (they no
+    /// longer match the cue texts). The status line counts only
+    /// cues whose text actually changed (zip-diff against the
+    /// pre-apply cues, so a blank or identical translation does not
+    /// count). The selection is left in place: indices, times and
+    /// order are unchanged by a positional replace.
+    fn apply_captions_translations(&mut self, translations: &[String]) {
+        let translated = crate::captions::translated_cues_with_fallback(
+            &self.captions_panel.cues,
+            translations,
+        );
+        let total = translated.len();
+        let changed = self
+            .captions_panel
+            .cues
+            .iter()
+            .zip(translated.iter())
+            .filter(|(old, new)| old.text != new.text)
+            .count();
+        self.captions_panel.cues = translated;
+        self.captions_panel.changed = true;
+        self.pending_word_segments = None;
+        let code = self.captions_translate_target.clone();
+        let label = match crate::captions::TRANSLATION_LANGUAGES
+            .iter()
+            .find(|(language_code, _)| *language_code == code.as_str())
+        {
+            Some((_, language_label)) => (*language_label).to_string(),
+            None => code.clone(),
+        };
+        self.status_line = format!("Translated {changed}/{total} captions to {label} ({code})");
+    }
+
+    /// Start the single-flight captions-translate worker (T2328):
+    /// the keychain key is fetched fresh on the UI thread exactly
+    /// as in `spawn_ai_send_from_draft` (`load_ai_key` `Err` lands
+    /// verbatim in `status_line` with nothing spawned), the backend
+    /// is built from `ai_settings` + that key, and the current cue
+    /// texts + chosen target are snapshotted by value into a
+    /// detached thread named `"captions-translate"` running
+    /// [`run_captions_translate_job`]. Results are polled in
+    /// `update()` (`poll_captions_translate`). A spawn failure
+    /// surfaces in `status_line` and leaves `captions_translate_rx`
+    /// `None` (the `start_transcribe_worker` pattern).
+    fn start_captions_translate(&mut self) {
+        if self.captions_panel.cues.is_empty() {
+            self.status_line = "No captions to translate".to_string();
+            return;
+        }
+        if self.captions_translate_rx.is_some() {
+            return; // single-flight
+        }
+        let key = match crate::ai_keychain::load_ai_key(&self.ai_keychain) {
+            Ok(key) => key,
+            Err(message) => {
+                self.status_line = message;
+                return;
+            }
+        };
+        let backend: Box<dyn crate::ai_chat::AiBackend> = Box::new(
+            crate::ai_http::HttpAiBackend::from_settings(&self.ai_settings, key),
+        );
+        let texts: Vec<String> = self
+            .captions_panel
+            .cues
+            .iter()
+            .map(|cue| cue.text.clone())
+            .collect();
+        let target = self.captions_translate_target.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("captions-translate".to_string())
+            .spawn(move || {
+                let _ = tx.send(run_captions_translate_job(texts, target, backend));
+            });
+        match spawned {
+            Ok(_detached) => self.captions_translate_rx = Some(rx), // handle dropped, pool-style
+            Err(e) => {
+                self.status_line = format!("could not start captions translate thread: {e}");
+            }
+        }
+    }
+
     /// Import… dialog (T2250): the native open picker over caption
     /// files (SRT/VTT/ASS), seeded from `settings.last_open_dir`
     /// (the welcome Browse pattern at the
@@ -5697,6 +5939,7 @@ impl NativeEditorApp {
         let mut seek_target: Option<f64> = None;
         let mut import_captions = false;
         let mut export_captions = false;
+        let mut translate_captions = false;
         egui::Window::new(self.i18n.t("Captions", &[]))
             .id(egui::Id::new("openeditor.captions"))
             .open(&mut open)
@@ -5705,7 +5948,8 @@ impl NativeEditorApp {
                     if ui.button("Import…").clicked() {
                         import_captions = true;
                     }
-                    egui::ComboBox::from_label("Caption format")
+                    ui.label("Caption format");
+                    egui::ComboBox::from_id_salt("Caption format")
                         .selected_text(Self::captions_export_label(
                             self.captions_export_format,
                         ))
@@ -5733,6 +5977,47 @@ impl NativeEditorApp {
                         export_captions = true;
                     }
                 });
+                // T2328: translate row under the import/export row.
+                // The ComboBox writes `captions_translate_target`
+                // directly (a `TRANSLATION_LANGUAGES` code); the
+                // button only latches `translate_captions`, consumed
+                // after the render closure beside the import/export
+                // latches, so the worker spawns via
+                // `start_captions_translate` outside the closure.
+                ui.horizontal(|ui| {
+                    let selected_text = crate::captions::TRANSLATION_LANGUAGES
+                        .iter()
+                        .find(|(code, _)| *code == self.captions_translate_target.as_str())
+                        .map(|(_, label)| *label)
+                        .unwrap_or(&self.captions_translate_target)
+                        .to_string();
+                    ui.label("Translate to");
+                    egui::ComboBox::from_id_salt("Translate to")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for (code, label) in crate::captions::TRANSLATION_LANGUAGES {
+                                ui.selectable_value(
+                                    &mut self.captions_translate_target,
+                                    (*code).to_string(),
+                                    format!("{label} ({code})"),
+                                );
+                            }
+                        });
+                    let pending = self.captions_translate_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            !self.captions_panel.cues.is_empty() && !pending,
+                            egui::Button::new(if pending {
+                                "Translating…"
+                            } else {
+                                "Translate…"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        translate_captions = true;
+                    }
+                });
                 seek_target = crate::captions::render_captions_panel(
                     ui,
                     &mut self.captions_panel,
@@ -5748,6 +6033,9 @@ impl NativeEditorApp {
         }
         if export_captions {
             self.pick_and_export_captions();
+        }
+        if translate_captions {
+            self.start_captions_translate();
         }
         // T1248 §1.3 primary: `take_changed()` (verified present).
         // Apply BEFORE `mark_dirty()` (§0.2); with no typed project,
@@ -6164,6 +6452,16 @@ impl NativeEditorApp {
     /// typed track after the render via
     /// `write_back_transition_edits_if_changed` (the T2228
     /// snapshot-compare pattern; the render returns `()`).
+    ///
+    /// T2367 (MIGRATION 3.6.4 remainder): below the panel, a preset
+    /// row applies the per-user global presets
+    /// (`transitions::load_presets` at
+    /// `transitions::transition_presets_path()` — the lib has no
+    /// built-in preset list) to the currently selected cut via
+    /// `apply_transition_preset_to_state`. The click mutates only
+    /// the panel state, inside the same render the T2303 snapshot
+    /// already brackets, so the existing write-back diff persists
+    /// it with unchanged dirty semantics.
     fn transitions_window(&mut self, ctx: &egui::Context) {
         if !self.transitions_open {
             return;
@@ -6232,6 +6530,47 @@ impl NativeEditorApp {
                     &mut self.transitions_state,
                     cut_count,
                 );
+                // T2367: global-preset row (MIGRATION 3.6.4). The
+                // lib defines no built-in preset list — presets are
+                // the per-user config file's named kind+duration
+                // combos — so load them here (missing file loads as
+                // empty) and render one button per preset, labelled
+                // by its sanitised name. Loaded per frame while the
+                // panel is open (small JSON), so external edits to
+                // the global file appear without a restart. A click
+                // applies to the panel's currently selected cut
+                // (already clamped by the panel render above) by
+                // mutating panel state only; persistence is the
+                // T2303 snapshot diff after this closure, unchanged.
+                if cut_count > 0 {
+                    ui.separator();
+                    ui.label("Presets");
+                    match crate::transitions::load_presets(
+                        crate::transitions::transition_presets_path(),
+                    ) {
+                        Ok(presets) if presets.is_empty() => {
+                            ui.label("No saved transition presets");
+                        }
+                        Ok(presets) => {
+                            ui.horizontal_wrapped(|ui| {
+                                for preset in &presets {
+                                    let clean = preset.clone().sanitized();
+                                    if ui.button(clean.name).clicked() {
+                                        let cut_index = self.transitions_state.selected_cut;
+                                        Self::apply_transition_preset_to_state(
+                                            &mut self.transitions_state,
+                                            preset,
+                                            cut_index,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            ui.label(format!("Transition presets unavailable: {err}"));
+                        }
+                    }
+                }
             });
         self.transitions_open = open;
         // T2303: persist any edit made during the render above.
@@ -6308,6 +6647,31 @@ impl NativeEditorApp {
         } else {
             false
         }
+    }
+
+    /// Apply a lib transition preset to one panel cut (T2367):
+    /// points `state`'s selection at `cut_index`, then delegates to
+    /// the lib's `transitions::apply_preset_to_state` (T1743), which
+    /// sets that cut's kind and per-kind-clamped duration from the
+    /// preset (sanitised on a copy, so unknown kinds fall back to
+    /// crossfade and out-of-range durations clamp in range; the
+    /// preset is not mutated and no other cut is touched). Mutates
+    /// panel state only — persistence is the caller's existing
+    /// T2303 snapshot-diff write-back, so dirty/undo semantics are
+    /// unchanged. Returns `true` iff the cut's stored transition
+    /// changed (re-applying the preset already stored is a no-op).
+    /// `cut_index` is the caller's edited cut — the window passes
+    /// the panel's `selected_cut`, already clamped into range by
+    /// the panel render's `sync_cut_count`.
+    fn apply_transition_preset_to_state(
+        state: &mut crate::transitions::TransitionsState,
+        preset: &crate::transitions::TransitionPreset,
+        cut_index: usize,
+    ) -> bool {
+        let before = state.get(cut_index);
+        state.selected_cut = cut_index;
+        crate::transitions::apply_preset_to_state(state, preset);
+        state.get(cut_index) != before
     }
 
     /// Effects panel (T757): toggled window hosting
@@ -6733,6 +7097,30 @@ impl NativeEditorApp {
         }
     }
 
+    /// Drain a finished AI connection test (T2334, Gap 3.11.4): the
+    /// panel's "Test connection" click already spawned the lib's
+    /// `openreel-ai-test` worker (`start_connection_test` ->
+    /// `probe_connection` ping via `HttpAiBackend::stream_reply`);
+    /// this `poll_connection_test` drain was the missing app-side
+    /// consumer, so results never landed (`Testing…` stuck forever,
+    /// `test_connection_requested` never cleared). Called from
+    /// `update()` beside `poll_transcribe`/`poll_collab` so the
+    /// result lands even while the AI window is closed; the outcome
+    /// is applied via the lib's `apply_test_result` and mirrored to
+    /// `status_line`.
+    fn poll_ai_connection_test(&mut self, ctx: &egui::Context) {
+        if self.ai_panel.poll_connection_test() {
+            if let Some(result) = &self.ai_panel.test_result {
+                self.status_line = result.clone();
+            }
+            ctx.request_repaint();
+        } else if self.ai_panel.is_connection_test_pending() {
+            // Window closed: no panel repaint loop, so keep frames
+            // coming until the worker reports.
+            ctx.request_repaint();
+        }
+    }
+
     /// Build a backend from a fresh keychain fetch and spawn the
     /// pending chat send (T1490 drain step): on the UI thread at
     /// construction only — the backend (owning the key) moves to the
@@ -6948,11 +7336,35 @@ impl NativeEditorApp {
         }
 
         self.collab_presence_tick();
+        // T2378 (gap 3.12.1 remainder): advance the smoothed remote
+        // playheads once per frame — `pump()` above already observed
+        // new targets from `PresenceUpdated`. `dt_sec` mirrors the
+        // other per-frame ticks in this file (transport at
+        // `ctx.input(|i| i.predicted_dt) as f64`, mixer meters the
+        // same source). Painting the snapshot in `timeline.rs` is a
+        // follow-up ticket; here we only advance + store it.
+        let dt_sec = ctx.input(|i| i.predicted_dt) as f64;
+        self.collab_peer_playheads_tick(dt_sec);
         if self.collab_active {
             // While connecting/live, keep frames coming even when idle
             // (paused playhead, closed panel) so welcome/errors land.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    /// Advance smoothed remote playheads by `dt_sec` and mirror the
+    /// session snapshot into [`Self::peer_playheads`] (T2378, gap
+    /// 3.12.1 remainder; split from `poll_collab` so tests can drive
+    /// an explicit dt without an `egui::Context`, mirroring
+    /// `poll_mixer_meters`/`apply_collab_remote_events`). An invalid
+    /// `dt_sec` leaves the smoothed values unchanged (session
+    /// semantics) but the snapshot still mirrors the tracked peers'
+    /// current values; after a disconnect the cleared session maps
+    /// make the next call store an empty snapshot. Painting the
+    /// snapshot lives in `timeline.rs` (follow-up ticket).
+    fn collab_peer_playheads_tick(&mut self, dt_sec: f64) {
+        let _ = self.collab_session.tick_peer_playheads(dt_sec);
+        self.peer_playheads = self.collab_session.peer_playheads_snapshot();
     }
 
     /// Slice-1 inbound doc-sync intercept (spec §3.2, split from
@@ -8119,6 +8531,34 @@ impl NativeEditorApp {
         }
     }
 
+    /// Drain the captions-translate worker result (T2328): mirrors
+    /// `poll_transcribe`'s arms (success applies on the UI thread,
+    /// `Err` surfaces verbatim in `status_line`, `Empty` restores
+    /// the receiver and requests a repaint in 50 ms, `Disconnected`
+    /// surfaces honestly and leaves the receiver cleared). Called
+    /// from `update()` beside `poll_transcribe`, so results land
+    /// even while the captions window is closed; pending is derived
+    /// from `captions_translate_rx.is_some()` (no panel flag).
+    fn poll_captions_translate(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.captions_translate_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(translations)) => self.apply_captions_translations(&translations),
+            Ok(Err(error)) => {
+                self.status_line = error;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.captions_translate_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_line =
+                    "Captions translate worker exited without reporting".to_string();
+            }
+        }
+    }
+
     /// Start the export the dialog just confirmed (T709): with a
     /// typed project present, native-direct via
     /// [`Self::start_native_export`] (T1561, spec §12 Phase 2);
@@ -9202,6 +9642,17 @@ impl NativeEditorApp {
                     crate::export_dialog::render_queue_section(ui, &queue, &mut |id| {
                         queue_cancel_id = Some(id);
                     });
+                    // T2377: summary line under the queue rows, from
+                    // the existing `queue_stats` snapshot (no new
+                    // tracking), shown only for a non-empty queue.
+                    // Running progress needs no extra line here: the
+                    // section rows already render `Running {pct}%`
+                    // per job and `poll_export_job` mirrors
+                    // `Exporting… {pct}%` on the status line.
+                    let stats = crate::export_queue::queue_stats(&queue);
+                    if stats.total > 0 {
+                        ui.label(crate::export_queue::queue_summary_line(stats));
+                    }
                 }
             });
         self.export_open = open;
@@ -9455,19 +9906,40 @@ impl NativeEditorApp {
     /// rendered (and consumed its one-shot latch) on the Welcome
     /// screen, describing editor panels that do not exist there;
     /// while gated off it does not start at all. (b) The card is
-    /// rendered app-side in an explicit foreground [`egui::Area`]
-    /// (`Order::Foreground`, interactable, immovable) instead of
+    /// rendered app-side in an explicit [`egui::Area`] instead of
     /// the `egui::Window` inside
-    /// [`crate::onboarding::show_coach_mark`], so Next/Dismiss are
-    /// registered in the topmost interactable layer with no
-    /// window move/resize widgets competing in that layer — in the
+    /// [`crate::onboarding::show_coach_mark`], so no window
+    /// move/resize widgets compete with the buttons — in the
     /// live app the window form's buttons never fired (clicks on
     /// the centred card changed nothing, same-session panel
     /// buttons worked). The [`coach_action_advance`] state machine
     /// is unchanged by T2296 (placement only).
-    fn coach_overlay_ui(&mut self, ctx: &egui::Context) {
+    ///
+    /// T2317: the Area order is `Order::Debug`, not the
+    /// `Order::Foreground` T2200 used — the T2200 form was still
+    /// dead live (verified cursor on the button centres, no
+    /// hover, no advance). egui 0.29.1 hit-testing
+    /// (`hit_test.rs`) retains only the single topmost layer
+    /// under the pointer, layers are sequenced by `Order` with
+    /// `Tooltip` above `Foreground`, and `allow_interaction` is
+    /// true for every order — so any `Tooltip`-order widget over
+    /// the card (an underlying panel widget's hover tooltip,
+    /// kept open while the pointer rests inside that widget's
+    /// rect, which the floating card covers) excluded the whole
+    /// coach layer from hits: no hover and no click, in both
+    /// the old Window form and the T2200 Foreground Area form.
+    /// `Debug` is the only order above `Tooltip`, keeping the
+    /// tour card clickable over hover tooltips. The Area
+    /// background (move) widget also gets an explicit hover-only
+    /// sense so it can never itself be the hit-click widget.
+    /// Returns the `(primary, dismiss)` button rects (for the
+    /// headless click tests), or `None` when no card rendered.
+    fn coach_overlay_ui(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(egui::Rect, egui::Rect)> {
         if !coach_visible_on_screen(self.screen) {
-            return;
+            return None;
         }
         if !self.coach_started && self.settings.onboarding_state.is_complete() {
             self.coach_started = true;
@@ -9482,7 +9954,7 @@ impl NativeEditorApp {
             }
         }
         let Some(active) = self.active_coach else {
-            return;
+            return None;
         };
         let marks = crate::onboarding::unseen_coach_marks(
             &self.settings.onboarding_state,
@@ -9490,16 +9962,17 @@ impl NativeEditorApp {
         );
         if active >= marks.len() {
             self.active_coach = None;
-            return;
+            return None;
         }
         let mark = marks[active];
         let mark_id = mark.id;
         let total = marks.len();
-        // T2200: render the card app-side in a foreground Area
+        // T2200: render the card app-side in an explicit Area
         // (same content/progress/primary-button semantics as
-        // `crate::onboarding::render_coach_mark_overlay`) so the
-        // buttons sit in the topmost interactable layer — see the
-        // fn doc above. T2296: placement anchored per mark below.
+        // `crate::onboarding::render_coach_mark_overlay`).
+        // T2317: `Order::Debug` + hover-only Area sense — see
+        // the fn doc above. T2296: placement anchored per mark
+        // below.
         let primary_is_finish = total > 0 && active + 1 >= total;
         let screen = ctx.screen_rect();
         let size = egui::vec2(
@@ -9514,8 +9987,11 @@ impl NativeEditorApp {
         let pos = coach_anchor_pos(mark_id, coach_panel_rects(ctx), size, screen);
         let style = ctx.style();
         let mut action = crate::onboarding::CoachOverlayAction::None;
+        let mut primary_rect = egui::Rect::NOTHING;
+        let mut dismiss_rect = egui::Rect::NOTHING;
         egui::Area::new(egui::Id::new("openeditor.coach-mark"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Debug)
+            .sense(egui::Sense::hover())
             .interactable(true)
             .default_width(crate::onboarding::COACH_TOOLTIP_WIDTH)
             .fixed_pos(pos)
@@ -9528,14 +10004,18 @@ impl NativeEditorApp {
                     ui.label(format!("Step {} of {}", active + 1, total));
                     ui.horizontal(|ui| {
                         let primary_label = if primary_is_finish { "Finish" } else { "Next" };
-                        if ui.button(primary_label).clicked() {
+                        let primary = ui.button(primary_label);
+                        primary_rect = primary.rect;
+                        if primary.clicked() {
                             action = if primary_is_finish {
                                 crate::onboarding::CoachOverlayAction::Finish
                             } else {
                                 crate::onboarding::CoachOverlayAction::Next
                             };
                         }
-                        if ui.button("Dismiss").clicked() {
+                        let dismiss = ui.button("Dismiss");
+                        dismiss_rect = dismiss.rect;
+                        if dismiss.clicked() {
                             action = crate::onboarding::CoachOverlayAction::Dismiss;
                         }
                     });
@@ -9549,6 +10029,7 @@ impl NativeEditorApp {
             self.settings.onboarding_state.mark_seen(mark_id);
         }
         self.active_coach = coach_action_advance(Some(active), total, action);
+        Some((primary_rect, dismiss_rect))
     }
 
     /// Welcome screen composition with the mounted new-project form
@@ -9588,8 +10069,15 @@ impl NativeEditorApp {
                     egui::vec2(420.0, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        // T2384 (R1): heading renamed from "New project
+                        // details" — it duplicated the preset cards'
+                        // "New project" heading below, making the two
+                        // create paths read as the same action. The
+                        // cards are the presets; this form (name /
+                        // frame rate / width / height) is the custom
+                        // size. Both paths still create (T2189/T1815).
                         ui.label(
-                            egui::RichText::new("New project details")
+                            egui::RichText::new("Custom size")
                                 .size(18.0)
                                 .strong(),
                         );
@@ -9906,6 +10394,7 @@ impl NativeEditorApp {
         // measured words — they belong to the replaced project's
         // generated captions, whose panel was just reset above.
         self.transcribe_rx = None;
+        self.captions_translate_rx = None;
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -12920,7 +13409,6 @@ impl NativeEditorApp {
                     {
                         self.add_track_from_header();
                     }
-                    ui.label(format!("{} clips", self.timeline_clips.len()));
                 });
                 // T2318: floor the painted row count at the typed
                 // model's track count so a just-added clip-less track
@@ -12933,6 +13421,65 @@ impl NativeEditorApp {
                     .as_ref()
                     .map(|p| p.project.timeline.tracks.len())
                     .unwrap_or(0);
+                // T2383: pass the smoothed peer playheads (T2378)
+                // into the widget so each peer paints a coloured
+                // line + ruler triangle (see
+                // `timeline::TimelineState::peer_playheads`).
+                self.timeline.peer_playheads = self.peer_playheads.clone();
+                // T2329 (MIGRATION 3.6.4): pass the seeded track's
+                // transition zones into the widget so they paint on
+                // the timeline instead of being invisible between
+                // clips. `transitions.rs` has no spans-from-state
+                // helper; its centred-window semantics
+                // (`transition_handles`, `cut_transition_progress_at`
+                // and the timeline-overlay helper
+                // `transition_pixel_rects` all define a cut's span as
+                // `[cut_time - duration / 2, cut_time + duration / 2]`,
+                // and `transitions_at_time` takes `cut_times[i]` from
+                // the clip ends) give each span here: stored cut `i`
+                // of `transitions_state` (seeded from
+                // `transitions_track`, T2303) sits between clips
+                // `i`/`i + 1` on that track in `timeline_clips` order
+                // — the same filter `transitions_window` uses for its
+                // cut count — so the cut time is the previous clip's
+                // painted end (`end_sec()`: painting/trim math use
+                // the raw span, see `TimelineClip::effective_end`),
+                // sanitized like `transitions_at_time` (non-finite /
+                // `<= 0.0` durations and non-finite cut times skip).
+                // No seeded track (`None`) reads as empty, leaving
+                // the widget's painting exactly as before.
+                let transition_spans = match self.transitions_track {
+                    Some(track) => {
+                        let track_clips: Vec<&timeline::TimelineClip> = self
+                            .timeline_clips
+                            .iter()
+                            .filter(|clip| clip.track == track)
+                            .collect();
+                        track_clips
+                            .windows(2)
+                            .enumerate()
+                            .filter_map(|(index, pair)| {
+                                let cut = self.transitions_state.get(index)?;
+                                let duration_sec = cut.duration_sec;
+                                if !duration_sec.is_finite() || duration_sec <= 0.0 {
+                                    return None;
+                                }
+                                let cut_time_sec = f64::from(pair[0].end_sec());
+                                if !cut_time_sec.is_finite() {
+                                    return None;
+                                }
+                                let half_sec = duration_sec / 2.0;
+                                Some((
+                                    (cut_time_sec - half_sec) as f32,
+                                    (cut_time_sec + half_sec) as f32,
+                                    track,
+                                ))
+                            })
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
+                self.timeline.transition_spans = transition_spans;
                 outcome =
                     timeline::timeline_ui(ui, &mut self.timeline, &mut self.timeline_clips);
             });
@@ -13339,7 +13886,8 @@ impl NativeEditorApp {
                         .on_hover_text("Select a video or image clip to view its source");
                 }
                 ui.checkbox(&mut self.preview_guides, "Guides");
-                egui::ComboBox::from_label("Quality")
+                ui.label("Quality");
+                egui::ComboBox::from_id_salt("Quality")
                     .selected_text(self.preview_quality.label())
                     .show_ui(ui, |ui| {
                         for quality in [
@@ -13366,7 +13914,8 @@ impl NativeEditorApp {
                 let current_zoom = self.preview.zoom_percent();
                 let current_zoom_label = preview_zoom_label(current_zoom);
                 let mut zoom_choice: Option<f32> = None;
-                egui::ComboBox::from_label("Zoom")
+                ui.label("Zoom");
+                egui::ComboBox::from_id_salt("Zoom")
                     .selected_text(current_zoom_label.as_str())
                     .show_ui(ui, |ui| {
                         for (label, value) in preview_zoom_options() {
@@ -13891,6 +14440,10 @@ impl eframe::App for NativeEditorApp {
         // `transcript_window`) so they land while that window is
         // closed; the worker itself starts after the panel render.
         self.poll_transcribe(ctx);
+        // T2328: captions-translate results poll beside the
+        // transcription poll, so they land while the captions
+        // window is closed too.
+        self.poll_captions_translate(ctx);
         // T2043: thumbnail drain+spawn polls here too, so pool
         // thumbnails land regardless of which panels are open.
         self.poll_thumbnails(ctx);
@@ -13898,6 +14451,10 @@ impl eframe::App for NativeEditorApp {
         // fns) so updates land while those windows are closed.
         self.poll_collab(ctx);
         self.poll_share_upload(ctx);
+        // T2334 (Gap 3.11.4): AI connection-test drain here too, so
+        // a "Test connection" result lands (and `status_line`
+        // updates) even while the AI Chat window is closed.
+        self.poll_ai_connection_test(ctx);
         // T1250 §5/§7: coalesced autosave snapshot flush + settings
         // live-toggle (one `Option<bool>` compare per frame;
         // `set_enabled` runs only on delta).
@@ -13997,10 +14554,31 @@ impl eframe::App for NativeEditorApp {
 
         // T2200: coach-mark tour mounted last in the frame (after
         // the screen dispatch, the export window and the
-        // close-confirm dialog) so its foreground Area registers
-        // topmost; it self-gates to the editor screen.
-        self.coach_overlay_ui(ctx);
+        // close-confirm dialog); T2317: its Area is
+        // `Order::Debug` (above tooltips) — see
+        // `coach_overlay_ui`. It self-gates to the editor screen.
+        let _ = self.coach_overlay_ui(ctx);
     }
+}
+
+/// Desktop window geometry from persisted settings (T2343): inner
+/// size in pixels plus the maximized flag for the viewport builders
+/// below (`LaunchAttempt::options`, `run_native_with_app`).
+///
+/// Delegates the per-dimension sanitizing to the T1513 settings
+/// helpers: usable values are preserved (clamped to the
+/// `640..=7680` / `480..=4320` bounds, fractional pixels truncated),
+/// while unset (`0`), sub-minimum, negative, or non-finite
+/// dimensions fall back independently to the `1440.0` / `900.0`
+/// defaults. `window_maximized` passes through as-is. Pure: no I/O,
+/// no mutation of `settings`.
+fn window_size_from_settings(settings: &settings::Settings) -> (f32, f32, bool) {
+    let (width, height) = settings::initial_window_size(settings);
+    (
+        width as f32,
+        height as f32,
+        settings::initial_window_maximized(settings),
+    )
 }
 
 /// One launch attempt in [`run_native_with_fallback`]'s chain.
@@ -14015,8 +14593,9 @@ impl LaunchAttempt {
     /// Full window/renderer options for this attempt (built fresh per
     /// attempt, like the app creator closure in [`launch_native`]).
     ///
-    /// Window size/maximized come from the persisted settings via the
-    /// T1513 helpers (`initial_window_size` / `initial_window_maximized`).
+    /// Window size/maximized come from the persisted settings via
+    /// [`window_size_from_settings`] (T2343, over the T1513 helpers
+    /// `initial_window_size` / `initial_window_maximized`).
     /// Plumbing note: `options()` takes no `&Settings` (the public
     /// launch chain's signatures live in `main.rs`), so it loads the
     /// same settings file [`NativeEditorApp::new`] loads — one extra
@@ -14027,12 +14606,18 @@ impl LaunchAttempt {
             Self::Glow => eframe::Renderer::Glow,
         };
         let loaded = settings::Settings::load();
-        let (initial_w, initial_h) = settings::initial_window_size(&loaded);
-        let initial_maximized = settings::initial_window_maximized(&loaded);
+        let (initial_w, initial_h, initial_maximized) =
+            window_size_from_settings(&loaded);
         let mut options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([initial_w as f32, initial_h as f32])
-                .with_maximized(initial_maximized),
+                .with_inner_size([initial_w, initial_h])
+                .with_maximized(initial_maximized)
+                .with_icon(
+                    eframe::icon_data::from_png_bytes(include_bytes!(
+                        "../../desktop-tauri/src-tauri/icons/128x128@2x.png"
+                    ))
+                    .unwrap_or_default(),
+                ),
             renderer,
             ..Default::default()
         };
@@ -14222,14 +14807,20 @@ pub fn run_native_android(
 
 /// Run an already-constructed app (preview-spike CLI path in `main.rs`).
 pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
-    // T1513: initial size/maximized from the app's already-loaded
+    // T2343: initial size/maximized from the app's already-loaded
     // settings (read before `app` moves into the creator closure).
-    let (initial_w, initial_h) = settings::initial_window_size(&app.settings);
-    let initial_maximized = settings::initial_window_maximized(&app.settings);
+    let (initial_w, initial_h, initial_maximized) =
+        window_size_from_settings(&app.settings);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([initial_w as f32, initial_h as f32])
-            .with_maximized(initial_maximized),
+            .with_inner_size([initial_w, initial_h])
+            .with_maximized(initial_maximized)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../desktop-tauri/src-tauri/icons/128x128@2x.png"
+                ))
+                .unwrap_or_default(),
+            ),
         ..Default::default()
     };
     eframe::run_native(
@@ -14242,6 +14833,55 @@ pub fn run_native_with_app(app: NativeEditorApp) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_size_from_settings_table() {
+        // T2343: pure geometry fn feeding both desktop viewport
+        // builders. Defaults come straight from `Settings::default()`.
+        assert_eq!(
+            window_size_from_settings(&settings::Settings::default()),
+            (1440.0, 900.0, false)
+        );
+        // Table: (stored width, stored height, stored maximized) ->
+        // expected (inner width, inner height, maximized). Stored
+        // values are assigned directly (bypassing the setters and
+        // `sanitize_all`) so this fn's own per-dimension fallback is
+        // what is tested: unset (0), negative, sub-minimum, and
+        // non-finite dimensions fall back independently to
+        // 1440x900; usable values are preserved; over-maximum clamps
+        // to 7680x4320; fractional pixels truncate; maximized passes
+        // through unchanged.
+        let cases: [(f32, f32, bool, (f32, f32, bool)); 12] = [
+            (0.0, 0.0, true, (1440.0, 900.0, true)),
+            (-1.0, -720.0, false, (1440.0, 900.0, false)),
+            (1280.0, 0.0, true, (1280.0, 900.0, true)),
+            (0.0, 720.0, false, (1440.0, 720.0, false)),
+            (500.0, 400.0, false, (1440.0, 900.0, false)),
+            (-100.0, 720.0, true, (1440.0, 720.0, true)),
+            (1280.0, 720.0, true, (1280.0, 720.0, true)),
+            (1280.0, 720.0, false, (1280.0, 720.0, false)),
+            (640.0, 480.0, false, (640.0, 480.0, false)),
+            (20_000.0, 999_999.0, true, (7680.0, 4320.0, true)),
+            (f32::NAN, f32::INFINITY, false, (1440.0, 900.0, false)),
+            (1600.5, 950.25, false, (1600.0, 950.0, false)),
+        ];
+        for (width, height, maximized, expected) in cases {
+            let mut settings = settings::Settings::default();
+            settings.window_width = width;
+            settings.window_height = height;
+            settings.window_maximized = maximized;
+            assert_eq!(
+                window_size_from_settings(&settings),
+                expected,
+                "stored ({width}, {height}, maximized={maximized})"
+            );
+            // Pure: the input is not mutated (bitwise, so the NaN
+            // case above compares equal to itself).
+            assert_eq!(settings.window_width.to_bits(), width.to_bits());
+            assert_eq!(settings.window_height.to_bits(), height.to_bits());
+            assert_eq!(settings.window_maximized, maximized);
+        }
+    }
 
     #[test]
     fn timeline_focus_lock_ids_and_filter_table() {
@@ -17465,9 +18105,9 @@ mod tests {
         };
         let mut shape = crate::shapes::overlay_clip_to_model(&overlay, "track-1");
         // Legacy panel defaults: unit scale centred on the frame.
-        shape.transform.position = model::Point { x: 0.5, y: 0.5 };
-        shape.transform.scale = model::Point { x: 1.0, y: 1.0 };
-        shape.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+        shape.transform.position = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 };
+        shape.transform.scale = model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 };
+        shape.transform.anchor = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 };
         file.project.shape_clips = Some(vec![shape]);
         app.project_file = Some(file);
         app.rebuild_from_project();
@@ -17753,6 +18393,49 @@ mod tests {
         );
         // T2179: an error retains no measured words.
         assert!(app.pending_word_segments.is_none());
+    }
+
+    #[test]
+    fn poll_ai_connection_test_applies_ok_and_mirrors_status_line() {
+        // T2334 (Gap 3.11.4): mirror the `poll_transcribe` channel
+        // injection — a finished lib worker result drains into
+        // `test_result` via `apply_test_result` (flag cleared,
+        // receiver dropped) and mirrors to `status_line`.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        tx.send(Ok("pong".to_string())).expect("send result");
+        app.ai_panel.test_rx = Some(rx);
+        app.ai_panel.test_connection_requested = true;
+        app.poll_ai_connection_test(&egui::Context::default());
+        assert_eq!(app.ai_panel.test_result.as_deref(), Some("Connected: pong"));
+        assert!(!app.ai_panel.test_connection_requested);
+        assert!(!app.ai_panel.is_connection_test_pending());
+        assert_eq!(app.status_line, "Connected: pong");
+    }
+
+    #[test]
+    fn poll_ai_connection_test_applies_err_and_clears_flag() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        tx.send(Err("boom".to_string())).expect("send result");
+        app.ai_panel.test_rx = Some(rx);
+        app.ai_panel.test_connection_requested = true;
+        app.poll_ai_connection_test(&egui::Context::default());
+        assert_eq!(app.ai_panel.test_result.as_deref(), Some("Failed: boom"));
+        assert!(!app.ai_panel.test_connection_requested);
+        assert!(!app.ai_panel.is_connection_test_pending());
+        assert_eq!(app.status_line, "Failed: boom");
+    }
+
+    #[test]
+    fn poll_ai_connection_test_without_pending_test_is_noop() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.ai_panel.test_result = Some("keep me".to_string());
+        app.status_line = "previous status".to_string();
+        app.poll_ai_connection_test(&egui::Context::default());
+        assert_eq!(app.ai_panel.test_result.as_deref(), Some("keep me"));
+        assert!(!app.ai_panel.test_connection_requested);
+        assert_eq!(app.status_line, "previous status");
     }
 
     #[test]
@@ -18176,6 +18859,293 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // -- T2328 captions translate -------------------------------------
+    //
+    // Scripted backend stub for `run_captions_translate_job`: records
+    // every call's history text and replies with the next queued reply
+    // via `on_chunk(Text)` then `Done` + `Ok`. The shared state sits
+    // behind `Arc<Mutex<..>>` because the backend must be `Send` to
+    // move into `Box<dyn AiBackend>` while the test keeps inspecting
+    // the recorded prompts after the job returns.
+    struct ScriptedTranslateBackend {
+        state: Arc<Mutex<(std::collections::VecDeque<String>, Vec<String>)>>,
+    }
+
+    impl crate::ai_chat::AiBackend for ScriptedTranslateBackend {
+        fn name(&self) -> &str {
+            "scripted translate (test)"
+        }
+
+        fn stream_reply(
+            &self,
+            history: &[crate::ai_chat::ChatMsg],
+            on_chunk: &mut dyn FnMut(crate::ai_chat::AiChunk),
+        ) -> Result<(), crate::ai_chat::AiError> {
+            let reply = {
+                let mut state = self.state.lock().expect("scripted backend state");
+                state.1.push(
+                    history
+                        .first()
+                        .map(|msg| msg.text.clone())
+                        .unwrap_or_default(),
+                );
+                state.0.pop_front().expect("scripted reply queued")
+            };
+            on_chunk(crate::ai_chat::AiChunk::Text(reply));
+            on_chunk(crate::ai_chat::AiChunk::Done);
+            Ok(())
+        }
+    }
+
+    fn scripted_translate_backend(
+        replies: Vec<String>,
+    ) -> (
+        Box<dyn crate::ai_chat::AiBackend>,
+        Arc<Mutex<(std::collections::VecDeque<String>, Vec<String>)>>,
+    ) {
+        let state = Arc::new(Mutex::new((replies.into_iter().collect(), Vec::new())));
+        (
+            Box::new(ScriptedTranslateBackend {
+                state: Arc::clone(&state),
+            }),
+            state,
+        )
+    }
+
+    #[test]
+    fn apply_captions_translations_replaces_texts_and_writes_back_to_model() {
+        // T2328: the apply helper replaces cue texts positionally
+        // (times + speakers preserved, a blank translation keeps the
+        // original), latches `changed`, clears retained transcription
+        // words, and counts only actually-changed cues in the status
+        // line; the existing `captions_window` write-back then lands
+        // the translated cues in the typed model and dirties, exactly
+        // like the T2250 import path above.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(
+            app.captions_translate_target,
+            crate::captions::DEFAULT_TRANSLATION_LANGUAGE
+        );
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        app.project_file = Some(minimal_project_file(&state));
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(1.0, 2.0, "Hello", Some("Ada".to_string())),
+            crate::captions::CaptionCueView::new(3.0, 4.5, "Second", None),
+            crate::captions::CaptionCueView::new(5.0, 6.0, "Third", Some("Ben".to_string())),
+        ];
+        app.pending_word_segments = Some(vec![
+            crate::whisper_sidecar::SegmentWithWords::new(
+                crate::transcript::TranscriptSegment::new(1.0, 2.0, "Hello", None)
+                    .expect("valid segment"),
+                vec![("Hello".to_string(), 1.0, 1.5)],
+            ),
+        ]);
+        assert!(!app.captions_panel.changed);
+
+        app.apply_captions_translations(&[
+            "Hola".to_string(),
+            "  ".to_string(),
+            "Tercero".to_string(),
+        ]);
+
+        assert_eq!(app.captions_panel.cues.len(), 3);
+        assert_eq!(app.captions_panel.cues[0].text, "Hola");
+        assert_eq!(app.captions_panel.cues[0].start_sec, 1.0);
+        assert_eq!(app.captions_panel.cues[0].end_sec, 2.0);
+        assert_eq!(app.captions_panel.cues[0].speaker, Some("Ada".to_string()));
+        assert_eq!(app.captions_panel.cues[1].text, "Second", "blank keeps original");
+        assert_eq!(app.captions_panel.cues[1].start_sec, 3.0);
+        assert_eq!(app.captions_panel.cues[1].end_sec, 4.5);
+        assert_eq!(app.captions_panel.cues[1].speaker, None);
+        assert_eq!(app.captions_panel.cues[2].text, "Tercero");
+        assert_eq!(app.captions_panel.cues[2].speaker, Some("Ben".to_string()));
+        assert!(app.captions_panel.changed, "write-back signal latched");
+        assert!(
+            app.pending_word_segments.is_none(),
+            "stale transcription words must not attach to translated cues"
+        );
+        assert_eq!(
+            app.status_line,
+            "Translated 2/3 captions to Spanish (es)"
+        );
+
+        // Existing window write-back applies the translated cues to
+        // the typed model (and consumes the latched signal).
+        app.captions_open = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.captions_window(ctx),
+        );
+        assert!(app.dirty, "caption write-back must dirty");
+        assert!(
+            !app.captions_panel.changed,
+            "changed consumed by write-back"
+        );
+        assert!(app.pending_word_segments.is_none());
+        let file = app.project_file.as_ref().expect("typed project");
+        let subtitles = &file.project.timeline.subtitles;
+        assert_eq!(subtitles.len(), 3);
+        assert_eq!(subtitles[0].text, "Hola");
+        assert_eq!(subtitles[0].start_time, 1.0);
+        assert_eq!(subtitles[0].end_time, 2.0);
+        assert_eq!(subtitles[1].text, "Second");
+        assert_eq!(subtitles[2].text, "Tercero");
+    }
+
+    #[test]
+    fn apply_captions_translations_blank_keeps_original_and_counts_only_changed() {
+        // T2328: a blank translation keeps the cue's original text
+        // (via `translated_cues_with_fallback`) and does not count as
+        // changed in the status line.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![
+            crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
+            crate::captions::CaptionCueView::new(2.0, 3.0, "Second", None),
+        ];
+        app.apply_captions_translations(&[String::new(), "Dos".to_string()]);
+        assert_eq!(app.captions_panel.cues[0].text, "Hello");
+        assert_eq!(app.captions_panel.cues[1].text, "Dos");
+        assert!(app.captions_panel.changed);
+        assert_eq!(
+            app.status_line,
+            "Translated 1/2 captions to Spanish (es)"
+        );
+    }
+
+    #[test]
+    fn poll_captions_translate_error_preserves_cues_and_surfaces_verbatim() {
+        // T2328: an `Err` worker result preserves the cues (and the
+        // latched state) and surfaces the error verbatim in the
+        // status line; the receiver is consumed.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "keep me",
+            None,
+        )];
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+        tx.send(Err("backend exploded".to_string()))
+            .expect("send result");
+        app.captions_translate_rx = Some(rx);
+        app.poll_captions_translate(&egui::Context::default());
+        assert!(app.captions_translate_rx.is_none());
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "keep me");
+        assert!(!app.captions_panel.changed);
+        assert_eq!(app.status_line, "backend exploded");
+    }
+
+    #[test]
+    fn poll_captions_translate_disconnected_surfaces_and_clears() {
+        // T2328: a worker that exits without reporting (sender dropped
+        // with nothing sent) surfaces the pinned message and clears
+        // the receiver; cues are preserved.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            9.0,
+            10.0,
+            "keep me",
+            None,
+        )];
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+        drop(tx);
+        app.captions_translate_rx = Some(rx);
+        app.poll_captions_translate(&egui::Context::default());
+        assert!(app.captions_translate_rx.is_none());
+        assert_eq!(app.captions_panel.cues.len(), 1);
+        assert_eq!(app.captions_panel.cues[0].text, "keep me");
+        assert_eq!(
+            app.status_line,
+            "Captions translate worker exited without reporting"
+        );
+    }
+
+    #[test]
+    fn run_captions_translate_job_batches_twenty_and_parses_replies() {
+        // T2328: 21 texts batch as 20 + 1 (two backend calls, each
+        // prompt carrying only its batch), replies parse strictly
+        // and concatenate in input order.
+        let texts: Vec<String> = (0..21).map(|i| format!("src{i}")).collect();
+        let first: Vec<String> = (0..20).map(|i| format!("dst{i}")).collect();
+        let replies = vec![
+            serde_json::to_string(&first).expect("first reply JSON"),
+            "[\"dst20\"]".to_string(),
+        ];
+        let (backend, state) = scripted_translate_backend(replies);
+        let translated = run_captions_translate_job(texts, "es".to_string(), backend)
+            .expect("job succeeds");
+        assert_eq!(translated.len(), 21);
+        assert_eq!(translated[0], "dst0");
+        assert_eq!(translated[19], "dst19");
+        assert_eq!(translated[20], "dst20");
+
+        let prompts = {
+            let state = state.lock().expect("scripted backend state");
+            state.1.clone()
+        };
+        assert_eq!(prompts.len(), 2, "21 texts must batch as 20 + 1");
+        // The (system, user) pair is folded into the single user
+        // message, system first (no System role exists).
+        assert!(prompts[0].starts_with("You translate video captions."));
+        assert!(prompts[0].contains("src0"));
+        assert!(!prompts[0].contains("src20"), "only the first batch");
+        assert!(prompts[1].contains("src20"));
+        assert!(!prompts[1].contains("src19"), "only the second batch");
+    }
+
+    #[test]
+    fn run_captions_translate_job_non_json_reply_errors_verbatim() {
+        // T2328: a reply with no JSON array fails with the parser's
+        // message verbatim (`parse_translation_reply` Err propagates).
+        let (backend, _state) =
+            scripted_translate_backend(vec!["no json here".to_string()]);
+        let err = run_captions_translate_job(
+            vec!["Hello".to_string()],
+            "es".to_string(),
+            backend,
+        )
+        .expect_err("non-JSON reply must fail");
+        assert_eq!(err, "The model did not return a translation.");
+    }
+
+    #[test]
+    fn start_captions_translate_guards_empty_cues_and_in_flight() {
+        // T2328: with no cues the start guard says so honestly and
+        // spawns nothing (no receiver, keychain untouched); while a
+        // job is already in flight the guard returns without
+        // disturbing the running worker or the status line.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert!(app.captions_panel.cues.is_empty());
+        app.start_captions_translate();
+        assert!(app.captions_translate_rx.is_none(), "guard must not spawn");
+        assert_eq!(app.status_line, "No captions to translate");
+
+        app.captions_panel.cues = vec![crate::captions::CaptionCueView::new(
+            0.0,
+            1.0,
+            "Hello",
+            None,
+        )];
+        app.status_line = "previous status".to_string();
+        let (_tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+        app.captions_translate_rx = Some(rx);
+        app.start_captions_translate();
+        assert!(
+            app.captions_translate_rx.is_some(),
+            "in-flight guard must not replace the running worker"
+        );
+        assert_eq!(app.status_line, "previous status");
+    }
+
     #[test]
     fn captions_export_path_and_default_name_follow_format() {
         // T2250 pure seams: label/extension/default-name per format,
@@ -18488,6 +19458,137 @@ mod tests {
         assert!(!app.write_back_transition_edits_if_changed(&before, Some(0)));
         assert!(!app.dirty);
         assert_eq!(app.status_line, "keep me");
+    }
+
+    #[test]
+    fn apply_transition_preset_to_state_targets_indexed_cut() {
+        // T2367: the preset-row helper applies the lib preset to
+        // the indexed cut (not whichever cut was selected),
+        // per-kind-clamping its duration, moving the selection to
+        // that cut and leaving every other cut untouched. Applying
+        // the already-stored preset again reports no change.
+        let mut state = crate::transitions::TransitionsState::default();
+        state.set_cut(
+            0,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Wipe,
+                0.75,
+            ),
+        );
+        state.set_cut(
+            1,
+            crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Zoom,
+                0.5,
+            ),
+        );
+        state.selected_cut = 1;
+        // Unsanitised on purpose: Flash caps at 1.0s (T1743 ranges).
+        let preset = crate::transitions::TransitionPreset {
+            name: "Punch".to_string(),
+            kind: "flash".to_string(),
+            duration_sec: 99.0,
+        };
+        assert!(NativeEditorApp::apply_transition_preset_to_state(
+            &mut state,
+            &preset,
+            0
+        ));
+        assert_eq!(state.selected_cut, 0);
+        assert_eq!(
+            state.get(0),
+            Some(crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Flash,
+                1.0
+            )),
+            "preset kind + per-kind-clamped duration land on cut 0"
+        );
+        assert_eq!(
+            state.get(1),
+            Some(crate::transitions::CutTransition::new(
+                crate::transitions::TransitionKind::Zoom,
+                0.5
+            )),
+            "other cuts untouched"
+        );
+        assert!(
+            !NativeEditorApp::apply_transition_preset_to_state(
+                &mut state,
+                &preset,
+                0
+            ),
+            "re-applying the stored preset changes nothing"
+        );
+    }
+
+    #[test]
+    fn transitions_preset_applies_to_cut_and_writes_back() {
+        // T2367 (MIGRATION 3.6.4): a preset-row click (the helper,
+        // called with the panel's selected cut) mutates only panel
+        // state inside the T2303 render bracket; the existing
+        // snapshot-diff write-back then persists it to the typed
+        // track and dirties, while the render's materialized
+        // default for the other cut is not written — exactly the
+        // T2303 edit path, with preset kind+duration.
+        fn clip_with_id(id: &str) -> model::Clip {
+            let mut clip: model::Clip = serde_json::from_str(
+                r#"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":0,"inPoint":0,"outPoint":0,"transform":{"position":{"x":0.5,"y":0.5},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1}}"#,
+            )
+            .expect("minimal clip JSON must parse");
+            clip.id = id.to_string();
+            clip
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state =
+            welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        file.project.timeline.tracks[0].clips = vec![
+            clip_with_id("a"),
+            clip_with_id("b"),
+            clip_with_id("c"),
+        ];
+        crate::transitions::apply_transition_cuts_to_track(
+            &mut file.project.timeline.tracks[0],
+            &[(0, crate::transitions::TransitionKind::Wipe, 0.75)],
+        );
+        app.project_file = Some(file);
+        let seeded = {
+            let f = app.project_file.as_ref().expect("typed project");
+            crate::transitions::seed_transitions_state_from_track_cuts(
+                &crate::transitions::transition_cuts_from_track(
+                    &f.project.timeline.tracks[0],
+                ),
+            )
+        };
+        app.transitions_state = seeded;
+        app.transitions_track = Some(0);
+
+        // Open-panel simulation: snapshot (as in transitions_window),
+        // render materializes the cut-1 default, preset click
+        // applies to the selected cut 0.
+        let before = app.transitions_state.cuts.clone();
+        app.transitions_state.sync_cut_count(2);
+        let preset = crate::transitions::TransitionPreset::new(
+            "Punch",
+            crate::transitions::TransitionKind::Flash,
+            0.3,
+        );
+        let cut_index = app.transitions_state.selected_cut;
+        assert!(NativeEditorApp::apply_transition_preset_to_state(
+            &mut app.transitions_state,
+            &preset,
+            cut_index
+        ));
+        assert!(app.write_back_transition_edits_if_changed(&before, Some(0)));
+        assert!(app.dirty, "preset write-back must dirty");
+        let cuts = crate::transitions::transition_cuts_from_track(
+            &app.project_file.as_ref().expect("typed").project.timeline.tracks[0],
+        );
+        assert_eq!(
+            cuts,
+            vec![(0, crate::transitions::TransitionKind::Flash, 0.3)],
+            "preset upserted; materialized cut-1 default not written"
+        );
     }
 
     #[test]
@@ -22077,6 +23178,86 @@ mod tests {
         app.collab_disconnect(false);
     }
 
+    #[test]
+    fn poll_collab_advances_smoothed_peer_playheads_into_app_snapshot() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        app.collab_session =
+            crate::collab::CollabSession::loopback_session("t2378-peer-playheads");
+        app.collab_session.state.add_participant(
+            crate::collab::Participant::with_default_color("Unknown", true),
+        );
+        app.collab_active = true;
+        assert!(app.peer_playheads.is_empty(), "blank seed: no peers tracked");
+
+        // Peer session in the same loopback room announces at 2 s.
+        let mut peer =
+            crate::collab::CollabSession::loopback_session("t2378-peer-playheads");
+        peer.state.add_participant(
+            crate::collab::Participant::with_default_color("Ada Lovelace", true),
+        );
+        peer.sync_from_state_with_playhead(2.0);
+
+        // `poll_collab` pumps (first observation seeds the smoothed
+        // current at the target), ticks with the frame dt, and
+        // stores the snapshot on the app field.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.poll_collab(ctx),
+        );
+        assert_eq!(
+            app.peer_playheads,
+            vec![("Ada Lovelace".to_string(), 2.0)],
+            "first observe seeds the smoothed snapshot"
+        );
+
+        // Peer jumps to 12 s: the raw target moves on pump, but the
+        // app snapshot only refreshes on the tick step.
+        peer.sync_from_state_with_playhead(12.0);
+        app.collab_session.pump();
+        assert_eq!(
+            app.collab_session.peer_playhead_sec("Ada Lovelace"),
+            Some(12.0),
+            "raw target moved"
+        );
+        assert_eq!(
+            app.peer_playheads,
+            vec![("Ada Lovelace".to_string(), 2.0)],
+            "smoothed snapshot unchanged until ticked"
+        );
+
+        // One-tau tick via the ctx-free step (`poll_collab`'s own dt
+        // is the headless-nondeterministic `predicted_dt`):
+        // 2 + (12 - 2) * (1 - exp(-1)) = 8.321205588285576.
+        app.collab_peer_playheads_tick(crate::collab::SMOOTH_TAU_SEC);
+        assert_eq!(app.peer_playheads.len(), 1);
+        assert_eq!(app.peer_playheads[0].0, "Ada Lovelace");
+        assert!(
+            (app.peer_playheads[0].1 - 8.321205588285576).abs() < 1e-9,
+            "got {}",
+            app.peer_playheads[0].1
+        );
+        assert_eq!(
+            app.peer_playheads,
+            app.collab_session.peer_playheads_snapshot(),
+            "field mirrors the session snapshot after ticking"
+        );
+        assert_eq!(
+            app.collab_session.smoothed_peer_playhead_sec("Ada Lovelace"),
+            app.peer_playheads.first().map(|(_, v)| *v),
+            "session smoothed value advanced with the field"
+        );
+
+        app.collab_disconnect(false);
+        peer.disconnect();
+    }
+
     // -- slice-1 inbound doc-sync intercept (T2234) -------------------
 
     fn remote_snapshot_project_json() -> Value {
@@ -22665,7 +23846,9 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| app.coach_overlay_ui(ctx),
+            |ctx| {
+                let _ = app.coach_overlay_ui(ctx);
+            },
         );
         assert!(app.coach_started);
         assert_eq!(app.active_coach, Some(0));
@@ -22679,10 +23862,160 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| app.coach_overlay_ui(ctx),
+            |ctx| {
+                let _ = app.coach_overlay_ui(ctx);
+            },
         );
         assert!(app.coach_started, "latch stays set");
         assert_eq!(app.active_coach, Some(0), "no click: tour holds at mark 0");
+    }
+
+    #[test]
+    fn coach_buttons_clickable_under_tooltip_layer() {
+        // T2317 headless click harness (no OS clicks): drives
+        // `coach_overlay_ui` through real egui passes with
+        // synthetic `RawInput` pointer events at the button
+        // rects the overlay returns. The covered arms also render
+        // a `Tooltip`-order stand-in Area over the target button
+        // during the hover/press/release frames — the live
+        // shape of an underlying panel widget's open hover
+        // tooltip (egui keeps it open while the pointer rests
+        // inside that widget's rect, which the floating card
+        // covers) sitting over the card. Pre-T2317 the coach
+        // Area was `Order::Foreground`: egui 0.29.1 hit-testing
+        // retains only the topmost layer under the pointer and
+        // `Tooltip` sorts above `Foreground`, so the covered
+        // press/release missed the buttons entirely (no
+        // potential-click was ever recorded) and these asserts
+        // fail. Post-T2317 (`Order::Debug`) the coach layer wins
+        // the hit test and the clicks land. The uncovered
+        // control arm passes either way and guards the harness.
+        fn run_coach_frame(
+            app: &mut NativeEditorApp,
+            ctx: &egui::Context,
+            time: f64,
+            events: Vec<egui::Event>,
+            tooltip_rect: Option<egui::Rect>,
+        ) -> Option<(egui::Rect, egui::Rect)> {
+            let mut rects = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    rects = app.coach_overlay_ui(ctx);
+                    if let Some(rect) = tooltip_rect {
+                        egui::Area::new(egui::Id::new("coach-test-tooltip"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(rect.min)
+                            .sense(egui::Sense::hover())
+                            .show(ctx, |ui| {
+                                ui.allocate_space(egui::vec2(rect.width(), rect.height()));
+                            });
+                    }
+                },
+            );
+            rects
+        }
+
+        fn coach_test_app() -> NativeEditorApp {
+            let mut settings = settings::Settings::default();
+            settings.onboarding_state.skip();
+            let mut app = NativeEditorApp::blank(settings);
+            app.screen = crate::welcome::AppScreen::Editor;
+            app
+        }
+
+        fn drive_click(
+            app: &mut NativeEditorApp,
+            ctx: &egui::Context,
+            primary: bool,
+            covered: bool,
+        ) {
+            let mut time = 0.0;
+            // Settle frames: Area sizing pass + fade-in run their
+            // course; button rects are stable from here on.
+            let mut rects = None;
+            for _ in 0..3 {
+                time += 0.05;
+                rects = run_coach_frame(app, ctx, time, vec![], None);
+            }
+            let (primary_rect, dismiss_rect) = rects.expect("coach card rendered");
+            let target_rect = if primary { primary_rect } else { dismiss_rect };
+            assert!(
+                target_rect.width() > 0.0 && target_rect.height() > 0.0,
+                "button rect settled: {target_rect:?}"
+            );
+            let center = target_rect.center();
+            let cover = covered.then(|| {
+                egui::Rect::from_min_size(
+                    center - egui::vec2(120.0, 60.0),
+                    egui::vec2(320.0, 180.0),
+                )
+            });
+            // Hover frames: the tooltip stand-in (when covered)
+            // registers in the previous pass the press reads.
+            for _ in 0..3 {
+                time += 0.05;
+                let _ = run_coach_frame(
+                    app,
+                    ctx,
+                    time,
+                    vec![egui::Event::PointerMoved(center)],
+                    cover,
+                );
+            }
+            // Press and release on separate passes, at the
+            // verified button centre.
+            let button = |pressed: bool| {
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            time += 0.05;
+            let _ = run_coach_frame(app, ctx, time, button(true), cover);
+            time += 0.05;
+            let _ = run_coach_frame(app, ctx, time, button(false), cover);
+        }
+
+        // Control: uncovered Next advances mark 0 -> 1 (and, per
+        // the T1968 semantics, records nothing seen).
+        let mut app = coach_test_app();
+        let ctx = egui::Context::default();
+        drive_click(&mut app, &ctx, true, false);
+        assert_eq!(app.active_coach, Some(1), "uncovered Next must land");
+        assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
+
+        // Covered Next: a Tooltip-order widget over the button
+        // must not eat the click (the T2317 live bug).
+        let mut app = coach_test_app();
+        let ctx = egui::Context::default();
+        drive_click(&mut app, &ctx, true, true);
+        assert_eq!(
+            app.active_coach,
+            Some(1),
+            "Next under a tooltip layer must land"
+        );
+        assert!(!app.settings.onboarding_state.has_seen("media_pool_intro"));
+
+        // Covered Dismiss: ends the tour and records mark 0 seen.
+        let mut app = coach_test_app();
+        let ctx = egui::Context::default();
+        drive_click(&mut app, &ctx, false, true);
+        assert_eq!(app.active_coach, None, "covered Dismiss must end the tour");
+        assert!(app.settings.onboarding_state.has_seen("media_pool_intro"));
     }
 
     #[test]
@@ -22708,7 +24041,9 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| app.coach_overlay_ui(ctx),
+            |ctx| {
+                let _ = app.coach_overlay_ui(ctx);
+            },
         );
         assert!(app.coach_started);
         assert_eq!(app.active_coach, None);
@@ -22726,11 +24061,14 @@ mod tests {
     fn coach_anchor_pos_table() {
         // T2296 pure placement: each mark anchors to the panel it
         // describes (media pool/inspector inside the panel below
-        // its heading, timeline card above its panel) and the
-        // preview/export/menu marks stay centred. Loaded rects are
-        // used verbatim (the pool below is resized to 300px wide,
-        // not the 260px default). Card size is the overlay's
-        // COACH_TOOLTIP_WIDTH x COACH_TOOLTIP_ESTIMATED_HEIGHT.
+        // its heading, timeline card above its panel). T2388: the
+        // preview mark anchors top-centre (+56) and the
+        // export/templates/shortcuts menu marks top-centre (+40)
+        // instead of screen-centred; only unknown ids stay
+        // centred. Loaded rects are used verbatim (the pool below
+        // is resized to 300px wide, not the 260px default). Card
+        // size is the overlay's COACH_TOOLTIP_WIDTH x
+        // COACH_TOOLTIP_ESTIMATED_HEIGHT.
         let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
             egui::Rect::from_min_max(egui::Pos2::new(x0, y0), egui::Pos2::new(x1, y1))
         };
@@ -22752,12 +24090,13 @@ mod tests {
             ("inspector_intro", egui::Pos2::new(992.0, 78.0)),
             // timeline: above panel -> 580-176-8
             ("timeline_intro", egui::Pos2::new(8.0, 396.0)),
-            // everything else: centred (1280/2-140, 800/2-88)
-            ("preview_intro", egui::Pos2::new(500.0, 312.0)),
-            ("export_intro", egui::Pos2::new(500.0, 312.0)),
-            ("export_cuts_only", egui::Pos2::new(500.0, 312.0)),
-            ("templates_intro", egui::Pos2::new(500.0, 312.0)),
-            ("keyboard_shortcuts_intro", egui::Pos2::new(500.0, 312.0)),
+            // T2388 top-centre: x = 1280/2-140, y = screen top + offset
+            ("preview_intro", egui::Pos2::new(500.0, 56.0)),
+            ("export_intro", egui::Pos2::new(500.0, 40.0)),
+            ("export_cuts_only", egui::Pos2::new(500.0, 40.0)),
+            ("templates_intro", egui::Pos2::new(500.0, 40.0)),
+            ("keyboard_shortcuts_intro", egui::Pos2::new(500.0, 40.0)),
+            // unknown ids only: centred (1280/2-140, 800/2-88)
             ("not_a_coach_mark", egui::Pos2::new(500.0, 312.0)),
         ] {
             assert_eq!(
@@ -22777,7 +24116,10 @@ mod tests {
             ("inspector_intro", egui::Pos2::new(712.0, 48.0)),
             // timeline top = 600-220=380 -> 380-176-8
             ("timeline_intro", egui::Pos2::new(8.0, 196.0)),
-            ("preview_intro", egui::Pos2::new(360.0, 212.0)),
+            // T2388 screen-only anchors: x = 1000/2-140
+            ("preview_intro", egui::Pos2::new(360.0, 56.0)),
+            ("export_intro", egui::Pos2::new(360.0, 40.0)),
+            ("templates_intro", egui::Pos2::new(360.0, 40.0)),
         ] {
             assert_eq!(
                 coach_anchor_pos(mark, none, card, screen),
@@ -22811,13 +24153,16 @@ mod tests {
             "inverted timeline rect -> fallback (top = 800-220)"
         );
         // Non-zero screen origin: anchors follow the screen/panel
-        // mins, and the centre is the rect centre.
+        // mins, the centre/centre-x is the rect centre, and the
+        // T2388 top offsets are relative to screen.min.y (50).
         let screen = rect(100.0, 50.0, 1100.0, 650.0);
         for (mark, expected) in [
             ("media_pool_intro", egui::Pos2::new(108.0, 98.0)),
             ("inspector_intro", egui::Pos2::new(812.0, 98.0)),
             ("timeline_intro", egui::Pos2::new(108.0, 246.0)),
-            ("preview_intro", egui::Pos2::new(460.0, 262.0)),
+            ("preview_intro", egui::Pos2::new(460.0, 106.0)),
+            ("export_cuts_only", egui::Pos2::new(460.0, 90.0)),
+            ("keyboard_shortcuts_intro", egui::Pos2::new(460.0, 90.0)),
         ] {
             assert_eq!(
                 coach_anchor_pos(mark, none, card, screen),
@@ -22892,7 +24237,9 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| app.coach_overlay_ui(ctx),
+            |ctx| {
+                let _ = app.coach_overlay_ui(ctx);
+            },
         );
         assert!(!app.coach_started, "latch not consumed on Welcome");
         assert_eq!(app.active_coach, None, "no tour on Welcome");
@@ -22906,7 +24253,9 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| app.coach_overlay_ui(ctx),
+            |ctx| {
+                let _ = app.coach_overlay_ui(ctx);
+            },
         );
         assert!(app.coach_started, "tour starts on the editor screen");
         assert_eq!(app.active_coach, Some(0));

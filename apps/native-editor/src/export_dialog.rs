@@ -135,7 +135,8 @@ const PATH_DISPLAY_MAX_CHARS: usize = 48;
 /// `apply_named_preset_from` / `save_current_preset_to` cores): longer
 /// errors are middle-ellipsized via [`ellipsize_middle`] to exactly
 /// this many characters, keeping both the wording prefix and the
-/// underlying parse/IO tail visible in the dialog's weak status label.
+/// underlying parse/IO tail visible in the dialog's (red, error-kind)
+/// status label.
 const PRESET_STATUS_MAX_CHARS: usize = 160;
 
 // ---------------------------------------------------------------------------
@@ -1245,6 +1246,29 @@ pub fn hdr_ctx_json_fields(state: &ExportDialogState) -> Vec<(String, String)> {
 // Dialog state + egui window
 // ---------------------------------------------------------------------------
 
+/// Kind of [`ExportDialogState::preset_status`]: whether the latest
+/// named-preset operation succeeded ([`PresetStatusKind::Info`]) or
+/// failed ([`PresetStatusKind::Error`], e.g. a file IO/parse error
+/// from the presets file, a not-found name, an out-of-range index, or
+/// an empty save name). The picker renders `Info` as the small weak
+/// label and `Error` in red (see `render_presets_section`), so a
+/// failure is never mistaken for a success.
+///
+/// Meaningful only while `preset_status` is `Some(..)`: a cleared
+/// status resets it to the default `Info`. Dialog-state only, like
+/// the status it qualifies -- not persisted/restored (see
+/// [`ExportDialogState::preset_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresetStatusKind {
+    /// The preset operation succeeded (e.g. `"Loaded preset {name}"`,
+    /// `"Saved preset {name}"`); rendered as a small weak label.
+    #[default]
+    Info,
+    /// The preset operation failed (a truncated file error, or a
+    /// not-found / out-of-range / empty-name outcome); rendered in red.
+    Error,
+}
+
 /// State for the export dialog window: the settings being edited, the
 /// dialog-only caption burn-in and loudness-normalize toggles, the
 /// dialog-only export-range fields, the dialog-only HDR colour
@@ -1389,7 +1413,7 @@ pub struct ExportDialogState {
     /// persisted/restored (see [`Self::preset_names`]).
     pub preset_name_draft: String,
     /// Latest named-preset operation status shown as the picker
-    /// section's weak label (default `None`; [`Self::new`] also
+    /// section's status label (default `None`; [`Self::new`] also
     /// starts `None`, and [`Self::reset`] clears it back to `None`).
     ///
     /// Set exactly by [`Self::apply_named_preset`]
@@ -1403,7 +1427,22 @@ pub struct ExportDialogState {
     /// cores (cleared on success, the possibly truncated file error
     /// on failure; see [`truncate_preset_status`]). Dialog-state only
     /// and not persisted/restored (see [`Self::preset_names`]).
+    ///
+    /// Written together with [`Self::preset_status_kind`] by
+    /// [`Self::set_preset_status_info`] / [`Self::set_preset_status_error`]
+    /// (and cleared together on refresh success / [`Self::reset`]);
+    /// assign through those setters rather than to this field
+    /// directly, so the kind never lags the message.
     pub preset_status: Option<String>,
+    /// Kind of [`Self::preset_status`] (see [`PresetStatusKind`]):
+    /// `Info` for a success message, `Error` for a failure (file
+    /// IO/parse error, not-found, out-of-range, or empty name), so
+    /// the picker can render failures in red instead of as the weak
+    /// success label. Default `Info`; meaningful only while
+    /// `preset_status` is `Some(..)` -- clearing the status resets
+    /// it to `Info`. Dialog-state only and not persisted/restored,
+    /// exactly like [`Self::preset_status`].
+    pub preset_status_kind: PresetStatusKind,
     /// `true` once Export has been clicked / [`Self::run`] started, until
     /// [`Self::reset`]. While `started && result.is_none()` an export is
     /// considered in flight (the Export button is disabled).
@@ -1445,6 +1484,7 @@ impl ExportDialogState {
             preset_names: Vec::new(),
             preset_name_draft: String::new(),
             preset_status: None,
+            preset_status_kind: PresetStatusKind::Info,
             started: false,
             progress: None,
             result: None,
@@ -1504,7 +1544,8 @@ impl ExportDialogState {
     /// doc), re-supplied via [`Self::set_source_dimensions`] on the
     /// next open rather than restored from a snapshot. The
     /// named-preset UI fields (`preset_names` / `preset_name_draft` /
-    /// `preset_status`) are likewise deliberately *not* included:
+    /// `preset_status` / `preset_status_kind`) are likewise
+    /// deliberately *not* included:
     /// they are picker state over the separate named-presets file
     /// (see [`Self::preset_names`]), re-populated via
     /// [`Self::refresh_presets`] on the next open. The dialog-only HDR
@@ -1525,7 +1566,8 @@ impl ExportDialogState {
     /// `range_in_sec`/`range_out_sec`, the HDR choices
     /// (`hdr_color_primaries`/`hdr_color_transfer`/`hdr_color_space`),
     /// `source_dimensions`, the named-preset fields
-    /// (`preset_names`/`preset_name_draft`/`preset_status`), and
+    /// (`preset_names`/`preset_name_draft`/`preset_status`/
+    /// `preset_status_kind`), and
     /// `started`/`progress`/`result` are left untouched (restoring
     /// neither starts nor clears an export, nor toggles burn-in/loudnorm,
     /// nor touches the export range, the HDR choices, the source
@@ -1536,6 +1578,38 @@ impl ExportDialogState {
         let settings = settings_from_json_value(value)?;
         self.settings = settings;
         Ok(())
+    }
+
+    /// Set [`Self::preset_status`] to a success/info `message` and
+    /// [`Self::preset_status_kind`] to [`PresetStatusKind::Info`]
+    /// together, so the picker renders it as the small weak label.
+    /// The single write path for success outcomes (e.g.
+    /// `"Loaded preset {name}"`, `"Saved preset {name}"`); prefer it
+    /// over assigning the two fields directly.
+    pub fn set_preset_status_info(&mut self, message: impl Into<String>) {
+        self.preset_status = Some(message.into());
+        self.preset_status_kind = PresetStatusKind::Info;
+    }
+
+    /// Set [`Self::preset_status`] to a failure `message` and
+    /// [`Self::preset_status_kind`] to [`PresetStatusKind::Error`]
+    /// together, so the picker renders it in red rather than as a
+    /// success. The single write path for failure outcomes (truncated
+    /// file errors via [`truncate_preset_status`], not-found,
+    /// out-of-range, and empty-name messages); prefer it over
+    /// assigning the two fields directly.
+    pub fn set_preset_status_error(&mut self, message: impl Into<String>) {
+        self.preset_status = Some(message.into());
+        self.preset_status_kind = PresetStatusKind::Error;
+    }
+
+    /// Clear [`Self::preset_status`] back to `None` and
+    /// [`Self::preset_status_kind`] back to the default
+    /// [`PresetStatusKind::Info`] (meaningless while no status is
+    /// shown). Used by the refresh-success arm and [`Self::reset`].
+    fn clear_preset_status(&mut self) {
+        self.preset_status = None;
+        self.preset_status_kind = PresetStatusKind::Info;
     }
 
     /// Refresh [`Self::preset_names`] from the default named-presets
@@ -1580,11 +1654,11 @@ impl ExportDialogState {
         match list_named_export_presets(path) {
             Ok(names) => {
                 self.preset_names = names;
-                self.preset_status = None;
+                self.clear_preset_status();
             }
             Err(err) => {
                 self.preset_names.clear();
-                self.preset_status = Some(truncate_preset_status(&err));
+                self.set_preset_status_error(truncate_preset_status(&err));
             }
         }
     }
@@ -1619,15 +1693,15 @@ impl ExportDialogState {
         match load_named_export_preset(path, name) {
             Ok(Some(settings)) => {
                 self.settings = settings;
-                self.preset_status = Some(format!("Loaded preset {name}"));
+                self.set_preset_status_info(format!("Loaded preset {name}"));
                 true
             }
             Ok(None) => {
-                self.preset_status = Some(format!("Preset not found: {name}"));
+                self.set_preset_status_error(format!("Preset not found: {name}"));
                 false
             }
             Err(err) => {
-                self.preset_status = Some(truncate_preset_status(&err));
+                self.set_preset_status_error(truncate_preset_status(&err));
                 false
             }
         }
@@ -1657,7 +1731,7 @@ impl ExportDialogState {
     /// of the dialog state untouched.
     pub fn apply_named_preset_at(&mut self, index: usize) -> bool {
         let Some(name) = self.preset_names.get(index).cloned() else {
-            self.preset_status = Some(format!("Preset index out of range: {index}"));
+            self.set_preset_status_error(format!("Preset index out of range: {index}"));
             return false;
         };
         self.apply_named_preset(&name)
@@ -1674,7 +1748,7 @@ impl ExportDialogState {
     /// outcomes are [`Self::apply_named_preset_from`]'s verbatim.
     pub fn apply_named_preset_at_from(&mut self, path: &Path, index: usize) -> bool {
         let Some(name) = self.preset_names.get(index).cloned() else {
-            self.preset_status = Some(format!("Preset index out of range: {index}"));
+            self.set_preset_status_error(format!("Preset index out of range: {index}"));
             return false;
         };
         self.apply_named_preset_from(path, &name)
@@ -1713,17 +1787,17 @@ impl ExportDialogState {
     pub fn save_current_preset_to(&mut self, path: &Path, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
-            self.preset_status = Some("Preset name must not be empty".to_string());
+            self.set_preset_status_error("Preset name must not be empty");
             return false;
         }
         match save_named_export_preset(path, name, self) {
             Ok(()) => {
                 self.refresh_presets_from(path);
-                self.preset_status = Some(format!("Saved preset {name}"));
+                self.set_preset_status_info(format!("Saved preset {name}"));
                 true
             }
             Err(err) => {
-                self.preset_status = Some(truncate_preset_status(&err));
+                self.set_preset_status_error(truncate_preset_status(&err));
                 false
             }
         }
@@ -1786,7 +1860,7 @@ impl ExportDialogState {
         self.hdr_color_transfer = None;
         self.hdr_color_space = None;
         self.preset_name_draft.clear();
-        self.preset_status = None;
+        self.clear_preset_status();
     }
 
     /// Effective export range `(start_sec, end_sec)` for a timeline of
@@ -2506,8 +2580,11 @@ fn render_hdr_combo(
 
 /// Named-presets picker row (T1820): a `"Preset"` combo-box over
 /// `state.preset_names`, a name draft field with a `"Save preset"`
-/// button, and the weak status label for `state.preset_status` when
-/// set. Free function in the crate's `render_*_section(ui, state)`
+/// button, and the status label for `state.preset_status` when set
+/// (small and weak for [`PresetStatusKind::Info`], small and red --
+/// [`egui::Color32::LIGHT_RED`], as for the settings validation error
+/// in [`ExportDialogState::ui`] -- for [`PresetStatusKind::Error`]).
+/// Free function in the crate's `render_*_section(ui, state)`
 /// convention (cf. `render_color_panel`); [`ExportDialogState::ui`]
 /// calls it at the top of the dialog, and other hosts may embed it
 /// directly.
@@ -2519,7 +2596,10 @@ fn render_hdr_combo(
 /// persistent selection field -- and clicking `"Save preset"` saves
 /// the current settings under `state.preset_name_draft` via
 /// [`ExportDialogState::save_current_preset`]; both report through
-/// `preset_status`, rendered below the row as a small weak label.
+/// `preset_status`, rendered below the row as a small label whose
+/// styling follows `preset_status_kind` (weak for
+/// [`PresetStatusKind::Info`], LIGHT_RED for
+/// [`PresetStatusKind::Error`]).
 /// This function never refreshes the list itself (no per-frame
 /// filesystem access): the caller populates `preset_names` with
 /// [`ExportDialogState::refresh_presets`] on open (see that method's
@@ -2573,7 +2653,18 @@ pub fn render_presets_section(ui: &mut Ui, state: &mut ExportDialogState) {
         state.save_current_preset(&draft);
     }
     if let Some(status) = &state.preset_status {
-        ui.label(egui::RichText::new(status.as_str()).small().weak());
+        match state.preset_status_kind {
+            PresetStatusKind::Info => {
+                ui.label(egui::RichText::new(status.as_str()).small().weak());
+            }
+            PresetStatusKind::Error => {
+                ui.label(
+                    egui::RichText::new(status.as_str())
+                        .small()
+                        .color(egui::Color32::LIGHT_RED),
+                );
+            }
+        }
     }
 }
 
@@ -4928,6 +5019,11 @@ mod tests {
         assert!(state.preset_names.is_empty(), "new() starts with no names");
         assert!(state.preset_name_draft.is_empty(), "new() starts empty draft");
         assert_eq!(state.preset_status, None, "new() starts with no status");
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "new() starts with the default (Info) status kind"
+        );
 
         // Save (name trimmed, as the file helper also trims): status
         // is the exact Saved string, the list is refreshed, and the
@@ -4937,6 +5033,11 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Saved preset web"),
             "save success status uses the trimmed name"
+        );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "save success is an Info status"
         );
         assert_eq!(state.preset_names, vec!["web".to_string()]);
         assert_eq!(
@@ -4968,6 +5069,11 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Loaded preset web")
         );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "apply success is an Info status"
+        );
         assert_eq!(state.preset_name_draft, "keep me");
         assert_eq!(
             state.preset_names,
@@ -4981,6 +5087,11 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Preset not found: nope")
         );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Error,
+            "a missing preset is an Error status"
+        );
         assert_eq!(state.settings, before);
 
         // Blank save names: exact empty-name status, nothing written.
@@ -4990,6 +5101,11 @@ mod tests {
                 state.preset_status.as_deref(),
                 Some("Preset name must not be empty"),
                 "{blank:?}",
+            );
+            assert_eq!(
+                state.preset_status_kind,
+                PresetStatusKind::Error,
+                "{blank:?} blank save is an Error status"
             );
         }
         assert_eq!(
@@ -5003,6 +5119,11 @@ mod tests {
         state.refresh_presets_from(&dir.join("missing.json"));
         assert!(state.preset_names.is_empty());
         assert_eq!(state.preset_status, None);
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "clearing the status resets its kind to the default Info"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5036,6 +5157,11 @@ mod tests {
             status.starts_with("invalid named export presets in "),
             "truncation keeps the error head: {status:?}"
         );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Error,
+            "a failed refresh is an Error status"
+        );
         assert_eq!(state.settings, settings_before);
 
         // Apply over the malformed file: false, truncated status,
@@ -5047,6 +5173,11 @@ mod tests {
             status.starts_with("invalid named export presets in "),
             "apply reports the file error: {status:?}"
         );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Error,
+            "a failed apply is an Error status"
+        );
 
         // Save over the malformed file: false, truncated status, and
         // the (unrefreshed) name list is left untouched.
@@ -5057,6 +5188,11 @@ mod tests {
         assert!(
             status.starts_with("invalid named export presets in "),
             "save reports the file error: {status:?}"
+        );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Error,
+            "a failed save is an Error status"
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -5077,12 +5213,13 @@ mod tests {
             assert!(state.preset_names.is_empty());
             assert!(state.preset_name_draft.is_empty());
             assert_eq!(state.preset_status, None);
+            assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
         }
 
         let mut state = ExportDialogState::default();
         state.preset_names = vec!["web".to_string()];
         state.preset_name_draft = "draft".to_string();
-        state.preset_status = Some("Saved preset web".to_string());
+        state.set_preset_status_info("Saved preset web");
 
         // The preset fields are dialog UI state over the separate
         // named-presets file: a settings snapshot holds exactly the
@@ -5090,7 +5227,12 @@ mod tests {
         let snapshot = state.snapshot_settings_json();
         let object = snapshot.as_object().expect("snapshot is an object");
         assert_eq!(object.len(), 7);
-        for field in ["preset_names", "preset_name_draft", "preset_status"] {
+        for field in [
+            "preset_names",
+            "preset_name_draft",
+            "preset_status",
+            "preset_status_kind",
+        ] {
             assert!(!object.contains_key(field), "{field} leaked");
         }
 
@@ -5105,6 +5247,7 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Saved preset web")
         );
+        assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
 
         // Reset clears draft + status but keeps the name list (and,
         // as always, the settings).
@@ -5112,6 +5255,11 @@ mod tests {
         state.reset();
         assert!(state.preset_name_draft.is_empty());
         assert_eq!(state.preset_status, None);
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "reset clears the status kind back to the default Info"
+        );
         assert_eq!(
             state.preset_names,
             vec!["web".to_string()],
@@ -5130,7 +5278,7 @@ mod tests {
         let mut state = ExportDialogState::default();
         state.preset_names = vec!["archive".to_string(), "web".to_string()];
         state.preset_name_draft = "my-draft".to_string();
-        state.preset_status = Some("Saved preset web".to_string());
+        state.set_preset_status_info("Saved preset web");
         let before = state.clone();
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -5148,6 +5296,20 @@ mod tests {
         });
         assert!(!clicked, "no click in a headless pass");
         assert_eq!(state, before, "dialog render must not mutate on no-click");
+
+        // An Error-kind status takes the red branch of the section
+        // render; a no-click pass still mutates nothing.
+        state.set_preset_status_error("Preset not found: web");
+        let before_error = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_presets_section(ui, &mut state);
+            });
+        });
+        assert_eq!(
+            state, before_error,
+            "error-status render must not mutate on no-click"
+        );
     }
 
     #[test]
@@ -5198,6 +5360,11 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Loaded preset web")
         );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Info,
+            "apply success is an Info status"
+        );
         assert_eq!(state.preset_name_draft, "keep me");
         assert_eq!(
             state.preset_names,
@@ -5210,6 +5377,7 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Loaded preset archive")
         );
+        assert_eq!(state.preset_status_kind, PresetStatusKind::Info);
 
         // Out-of-range index: exact status, `false`, and settings /
         // draft / names untouched (resolved before any file access).
@@ -5218,6 +5386,11 @@ mod tests {
         assert_eq!(
             state.preset_status.as_deref(),
             Some("Preset index out of range: 2")
+        );
+        assert_eq!(
+            state.preset_status_kind,
+            PresetStatusKind::Error,
+            "an out-of-range index is an Error status"
         );
         assert_eq!(state.settings, before);
         assert_eq!(state.preset_name_draft, "keep me");
@@ -5234,6 +5407,7 @@ mod tests {
             state.preset_status.as_deref(),
             Some("Preset not found: nope")
         );
+        assert_eq!(state.preset_status_kind, PresetStatusKind::Error);
         assert_eq!(state.settings, before);
 
         // A malformed file at a valid index delegates to the file
@@ -5253,6 +5427,7 @@ mod tests {
             status.starts_with("invalid named export presets in "),
             "apply-at reports the file error: {status:?}"
         );
+        assert_eq!(state.preset_status_kind, PresetStatusKind::Error);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5267,7 +5442,7 @@ mod tests {
         // `apply_named_preset_at_from` above.
         let mut state = ExportDialogState::new(ExportSettings::new("keep.mp4"));
         state.preset_names = vec!["web".to_string()];
-        state.preset_status = Some("stale status".to_string());
+        state.set_preset_status_info("stale status");
         let settings_before = state.settings.clone();
 
         for index in [1usize, 99] {
@@ -5276,6 +5451,11 @@ mod tests {
                 state.preset_status,
                 Some(format!("Preset index out of range: {index}")),
                 "{index}"
+            );
+            assert_eq!(
+                state.preset_status_kind,
+                PresetStatusKind::Error,
+                "{index} out-of-range overwrites the stale Info status as Error"
             );
             assert_eq!(state.settings, settings_before, "{index}");
             assert_eq!(state.preset_names, vec!["web".to_string()], "{index}");
@@ -5286,6 +5466,7 @@ mod tests {
             state.preset_status,
             Some(format!("Preset index out of range: {}", usize::MAX))
         );
+        assert_eq!(state.preset_status_kind, PresetStatusKind::Error);
         assert_eq!(state.settings, settings_before);
 
         // An empty list makes even index 0 out of range.
@@ -5296,6 +5477,7 @@ mod tests {
             empty.preset_status.as_deref(),
             Some("Preset index out of range: 0")
         );
+        assert_eq!(empty.preset_status_kind, PresetStatusKind::Error);
         assert_eq!(empty.settings, empty_settings);
         assert!(empty.preset_names.is_empty());
     }

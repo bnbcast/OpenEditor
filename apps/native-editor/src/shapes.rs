@@ -453,14 +453,14 @@ fn default_shape_style() -> Value {
 /// web panel's `rotate3d` tilt added for `mesh-*` kinds.
 fn default_transform(kind: ShapeKind) -> model::Transform {
     model::Transform {
-        position: model::Point { x: 0.5, y: 0.5 },
-        scale: model::Point { x: 1.0, y: 1.0 },
+        position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+        scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
         rotation: 0.0,
-        anchor: model::Point { x: 0.5, y: 0.5 },
+        anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         opacity: 1.0,
         border_radius: None,
         fit_mode: None,
-        rotate_3d: kind.is_mesh().then_some(model::Point3 {
+        rotate_3d: kind.is_mesh().then_some(model::Point3 { extra: std::collections::BTreeMap::new(),
             x: -18.0,
             y: 28.0,
             z: 0.0,
@@ -966,6 +966,55 @@ pub fn zorder_new_index(op: ZOrderOp, len: usize, idx: usize) -> Option<usize> {
     })
 }
 
+/// Guidance for the empty shape list (T2359, mirroring
+/// `media_pool::empty_pool_guidance`): names the shapes panel's real
+/// insert affordance -- the catalog buttons above the list -- rather
+/// than a bare heading over nothing. Pure.
+fn empty_shape_list_guidance() -> &'static str {
+    "No shapes yet — click a shape above to insert one at the playhead."
+}
+
+/// One [`render_shape_list`] row label: the 1-based position in slice
+/// (paint) order plus the kind's button label, e.g. `"3. Circle"`.
+/// Pure.
+pub fn shape_list_label(clip: &ShapeOverlayClip, index: usize) -> String {
+    format!("{}. {}", index.saturating_add(1), clip.kind.label())
+}
+
+/// Render the selectable list of the caller-owned `clips` (T2359):
+/// one [`shape_list_label`] row per clip, in slice order (the paint
+/// order [`render_shape_overlay`] uses, so the front/top layer is
+/// the last row, matching the caption in
+/// [`render_shape_zorder_controls`]).
+///
+/// Clicking a row sets `*selected = Some(index)`; with no click
+/// `selected` is left exactly as passed (including `None` or an
+/// out-of-range index, which simply highlight no row until a click).
+/// An empty `clips` renders [`empty_shape_list_guidance`] instead of
+/// rows. `selected` stays caller-owned (same convention as the
+/// z-order row): this fn is the in-panel way to set it, so the
+/// z-order controls rendered after it are reachable for every clip,
+/// not only the most recently inserted one.
+pub fn render_shape_list(
+    ui: &mut Ui,
+    clips: &[ShapeOverlayClip],
+    selected: &mut Option<usize>,
+) {
+    ui.label("Timeline shapes");
+    if clips.is_empty() {
+        ui.add(egui::Label::new(empty_shape_list_guidance()).wrap());
+        return;
+    }
+    for (index, clip) in clips.iter().enumerate() {
+        if ui
+            .selectable_label(*selected == Some(index), shape_list_label(clip, index))
+            .clicked()
+        {
+            *selected = Some(index);
+        }
+    }
+}
+
 /// Render the per-selected-shape z-order buttons row
 /// (`"Bring to front"`, `"Send to back"`, `"Forward"`, `"Back"`)
 /// over the caller-owned `clips` and `selected` index.
@@ -979,9 +1028,10 @@ pub fn zorder_new_index(op: ZOrderOp, len: usize, idx: usize) -> Option<usize> {
 /// [`zorder_new_index`]`(op, clips.len(), idx)`; on `false` (or no
 /// valid selection / no click) `selected` is left unchanged.
 ///
-/// There is no shapes list in this panel to select from, so
-/// `selected` stays caller-owned; the caption states the paint
-/// order the ops act on: [`render_shape_overlay`] paints the
+/// `selected` stays caller-owned; [`render_shape_list`] (called by
+/// [`render_shapes_panel_with_zorder`] before this row) is the
+/// in-panel way to set it from the clip rows. The caption states the
+/// paint order the ops act on: [`render_shape_overlay`] paints the
 /// visible clips in slice order, later clips over earlier ones, so
 /// the front is the last entry (the top layer).
 pub fn render_shape_zorder_controls(
@@ -1023,13 +1073,15 @@ pub fn render_shape_zorder_controls(
     }
 }
 
-/// [`render_shapes_panel`] followed by
-/// [`render_shape_zorder_controls`]: the insert catalog plus the
+/// [`render_shapes_panel`] followed by [`render_shape_list`] and
+/// [`render_shape_zorder_controls`]: the insert catalog, a
+/// selectable list of the clips already inserted, and the
 /// per-selected-shape z-order row. Returns the catalog's
-/// [`ShapesAction`] unchanged; `clips`/`selected` are mutated in
-/// place only by the z-order row. The stateless
-/// [`render_shapes_panel`] signature is unchanged for existing
-/// callers.
+/// [`ShapesAction`] unchanged; `selected` is mutated in place by
+/// the list (and follows the moved shape in the z-order row);
+/// `clips` are mutated in place only by the z-order row. The
+/// stateless [`render_shapes_panel`] signature is unchanged for
+/// existing callers.
 pub fn render_shapes_panel_with_zorder(
     ui: &mut Ui,
     clips: &mut Vec<ShapeOverlayClip>,
@@ -1038,6 +1090,8 @@ pub fn render_shapes_panel_with_zorder(
     let action = render_shapes_panel(ui);
     ui.add_space(8.0);
     ui.separator();
+    render_shape_list(ui, clips, selected);
+    ui.add_space(4.0);
     render_shape_zorder_controls(ui, clips, selected);
     action
 }
@@ -1399,15 +1453,15 @@ pub fn overlay_clip_to_model(clip: &ShapeOverlayClip, track_id: &str) -> model::
             .to_model(&clip.id, track_id);
     model.style = overlay_style_value(clip);
     let rect = sanitize_rect_frac(clip.rect_frac);
-    model.transform.position = model::Point {
+    model.transform.position = model::Point { extra: std::collections::BTreeMap::new(),
         x: f64::from(rect[0]) + f64::from(rect[2]) / 2.0,
         y: f64::from(rect[1]) + f64::from(rect[3]) / 2.0,
     };
-    model.transform.scale = model::Point {
+    model.transform.scale = model::Point { extra: std::collections::BTreeMap::new(),
         x: f64::from(rect[2]),
         y: f64::from(rect[3]),
     };
-    model.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+    model.transform.anchor = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 };
     model
 }
 
@@ -3466,9 +3520,9 @@ mod tests {
         assert_eq!(model.style["stroke"]["opacity"], serde_json::json!(1));
 
         // Core DEFAULT_GRAPHIC_TRANSFORM.
-        assert_eq!(model.transform.position, model::Point { x: 0.5, y: 0.5 });
-        assert_eq!(model.transform.scale, model::Point { x: 1.0, y: 1.0 });
-        assert_eq!(model.transform.anchor, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(model.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
+        assert_eq!(model.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 });
+        assert_eq!(model.transform.anchor, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
         assert_eq!(model.transform.rotation, 0.0);
         assert_eq!(model.transform.opacity, 1.0);
         assert_eq!(model.transform.rotate_3d, None);
@@ -3488,7 +3542,7 @@ mod tests {
             assert_eq!(model.shape_type, kind.as_str(), "{kind:?}");
             assert_eq!(
                 model.transform.rotate_3d,
-                Some(model::Point3 {
+                Some(model::Point3 { extra: std::collections::BTreeMap::new(),
                     x: -18.0,
                     y: 28.0,
                     z: 0.0
@@ -4503,9 +4557,9 @@ mod tests {
             );
             assert_eq!(model.style["stroke"]["width"].as_f64(), Some(2.0), "{kind:?}");
             // Bridge transform semantics: centre + size + anchor.
-            assert_eq!(model.transform.position, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
-            assert_eq!(model.transform.scale, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
-            assert_eq!(model.transform.anchor, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(model.transform.anchor, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 }, "{kind:?}");
             assert_eq!(model.extent, None, "{kind:?}");
 
             // Delegated creation defaults survive the bridge write.
@@ -4528,7 +4582,7 @@ mod tests {
                 _ if kind.is_mesh() => {
                     assert_eq!(
                         model.transform.rotate_3d,
-                        Some(model::Point3 { x: -18.0, y: 28.0, z: 0.0 }),
+                        Some(model::Point3 { extra: std::collections::BTreeMap::new(), x: -18.0, y: 28.0, z: 0.0 }),
                         "{kind:?}"
                     );
                 }
@@ -4560,8 +4614,8 @@ mod tests {
         );
         let model = overlay_clip_to_model(&overlay, "track-gfx");
         // Centre (0.125 + 0.25/2, 0.375 + 0.5/2), size (0.25, 0.5).
-        assert_eq!(model.transform.position, model::Point { x: 0.25, y: 0.625 });
-        assert_eq!(model.transform.scale, model::Point { x: 0.25, y: 0.5 });
+        assert_eq!(model.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.25, y: 0.625 });
+        assert_eq!(model.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 0.25, y: 0.5 });
         assert_eq!(model.style["fill"]["color"], serde_json::json!("#ff0000"));
         assert_eq!(model.style["fill"]["opacity"].as_f64(), Some(0.5));
         assert_eq!(model.style["stroke"]["color"], serde_json::json!("#00ff00"));
@@ -4573,7 +4627,7 @@ mod tests {
         let mut offscreen = overlay.clone();
         offscreen.rect_frac = [-0.25, 0.75, 0.5, 0.5];
         let model = overlay_clip_to_model(&offscreen, "track-gfx");
-        assert_eq!(model.transform.position, model::Point { x: 0.0, y: 1.0 });
+        assert_eq!(model.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.0, y: 1.0 });
         assert_eq!(model_to_overlay_clip(&model).rect_frac, offscreen.rect_frac);
     }
 
@@ -4599,9 +4653,9 @@ mod tests {
         let mut model = make_shape_clip(ShapeKind::Triangle, 0.0).to_model("bad", "track-gfx");
         model.start_time = -2.0;
         model.duration = f64::NAN;
-        model.transform.position = model::Point { x: f64::NAN, y: f64::INFINITY };
-        model.transform.scale = model::Point { x: 0.0, y: -1.0 };
-        model.transform.anchor = model::Point { x: f64::NAN, y: f64::INFINITY };
+        model.transform.position = model::Point { extra: std::collections::BTreeMap::new(), x: f64::NAN, y: f64::INFINITY };
+        model.transform.scale = model::Point { extra: std::collections::BTreeMap::new(), x: 0.0, y: -1.0 };
+        model.transform.anchor = model::Point { extra: std::collections::BTreeMap::new(), x: f64::NAN, y: f64::INFINITY };
         model.style = serde_json::json!({
             "fill": {"type": "gradient", "color": "#gggggg"},
             "stroke": {"color": "not-a-color", "width": 0},
@@ -4625,9 +4679,9 @@ mod tests {
             "fill": {"type": "solid", "color": "#ff8000", "opacity": 0.5},
             "stroke": {"color": "00ff00", "width": 4, "opacity": 0.25},
         });
-        model.transform.position = model::Point { x: 0.25, y: 0.75 };
-        model.transform.scale = model::Point { x: 0.5, y: 0.25 };
-        model.transform.anchor = model::Point { x: 0.5, y: 0.5 };
+        model.transform.position = model::Point { extra: std::collections::BTreeMap::new(), x: 0.25, y: 0.75 };
+        model.transform.scale = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.25 };
+        model.transform.anchor = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 };
         let overlay = model_to_overlay_clip(&model);
         assert_eq!(overlay.rect_frac, [0.0, 0.625, 0.5, 0.25]);
         assert_eq!(overlay.fill_rgba, [1.0, 128.0 / 255.0, 0.0, 0.5]);
@@ -4635,7 +4689,7 @@ mod tests {
         assert_eq!(overlay.stroke_width_px, 4.0);
 
         // Non-centred anchor: the box origin is position - anchor * size.
-        model.transform.anchor = model::Point { x: 0.0, y: 0.0 };
+        model.transform.anchor = model::Point { extra: std::collections::BTreeMap::new(), x: 0.0, y: 0.0 };
         assert_eq!(model_to_overlay_clip(&model).rect_frac, [0.25, 0.75, 0.5, 0.25]);
     }
 
@@ -4695,8 +4749,8 @@ mod tests {
         assert_eq!(model.duration, DEFAULT_DURATION_SEC);
         // Rect sanitized: x -> default 0.25, w -> default 0.5; centre
         // (0.25 + 0.5/2, 0.875 + 0.25/2), size (0.5, 0.25).
-        assert_eq!(model.transform.position, model::Point { x: 0.5, y: 1.0 });
-        assert_eq!(model.transform.scale, model::Point { x: 0.5, y: 0.25 });
+        assert_eq!(model.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 1.0 });
+        assert_eq!(model.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.25 });
         // Channels clamped (2 -> ff, -1 -> 00, 0.5 -> 80); NaN alpha opaque.
         assert_eq!(model.style["fill"]["color"], serde_json::json!("#ff0080"));
         assert_eq!(model.style["fill"]["opacity"].as_f64(), Some(1.0));
@@ -5132,6 +5186,74 @@ mod tests {
         assert_eq!(selected, Some(0));
     }
 
+    // --- shape list / selection (T2359) ---------------------------------------
+
+    #[test]
+    fn shape_list_label_numbers_rows_and_names_kind() {
+        let mut circle = clip_with_id("c");
+        circle.kind = ShapeKind::Circle;
+        assert_eq!(shape_list_label(&circle, 0), "1. Circle");
+        assert_eq!(shape_list_label(&circle, 2), "3. Circle");
+        let rect = clip_with_id("r");
+        assert_eq!(shape_list_label(&rect, 0), "1. Rectangle");
+        assert_eq!(
+            shape_list_label(&ShapeOverlayClip::default(), 0),
+            "1. Rectangle"
+        );
+    }
+
+    #[test]
+    fn empty_shape_list_guidance_names_insert_affordance() {
+        // Mirrors media_pool's t2231 empty-pool guidance test: the
+        // empty state names the real insert affordance.
+        let guidance = empty_shape_list_guidance();
+        assert!(
+            guidance.contains("No shapes yet"),
+            "names the empty list: {guidance}"
+        );
+        assert!(
+            guidance.contains("click a shape above"),
+            "names the catalog buttons above the list: {guidance}"
+        );
+        assert!(
+            guidance.contains("playhead"),
+            "names where the shape is inserted: {guidance}"
+        );
+    }
+
+    #[test]
+    fn shape_list_render_without_click_leaves_selection_unchanged() {
+        // Headless smoke (same harness as
+        // `zorder_controls_render_without_click_leave_state_unchanged`):
+        // with no pointer input a valid, missing and out-of-range
+        // selection, and an empty clip list (guidance row), all
+        // leave the selection untouched. The click path is the
+        // row's `*selected = Some(index)` assignment on
+        // `selectable_label(...).clicked()`, as in the inspector's
+        // segmented buttons; headless egui has no simulated click.
+        let clips = abcd_clips();
+        let ctx = egui::Context::default();
+
+        for initial in [Some(1), None, Some(usize::MAX)] {
+            let mut selected = initial;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_shape_list(ui, &clips, &mut selected);
+                });
+            });
+            assert_eq!(selected, initial, "no click, no reselection");
+        }
+
+        let empty: Vec<ShapeOverlayClip> = Vec::new();
+        let mut selected = Some(0);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_shape_list(ui, &empty, &mut selected);
+            });
+        });
+        assert_eq!(selected, Some(0), "empty-list guidance mutates nothing");
+    }
+
     // --- project-level helpers (T987) ----------------------------------------
 
     /// Minimal `Project` (no `Default` impl): only the serde-required
@@ -5287,9 +5409,9 @@ mod tests {
         // written through this bridge round-trip their rect.
         for kind in [ShapeKind::Rect, ShapeKind::Circle, ShapeKind::Star, ShapeKind::MeshCube] {
             let legacy = make_shape_clip(kind, 1.0).to_model("legacy-1", "track-gfx");
-            assert_eq!(legacy.transform.position, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
-            assert_eq!(legacy.transform.scale, model::Point { x: 1.0, y: 1.0 }, "{kind:?}");
-            assert_eq!(legacy.transform.anchor, model::Point { x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(legacy.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 }, "{kind:?}");
+            assert_eq!(legacy.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 }, "{kind:?}");
+            assert_eq!(legacy.transform.anchor, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 }, "{kind:?}");
             assert_eq!(legacy.extent, None, "{kind:?}");
 
             let overlays = overlay_clips_from_model(std::slice::from_ref(&legacy));
@@ -5343,7 +5465,7 @@ mod tests {
             clip.metadata = Some(serde_json::json!({"sentinel": true}));
             clip.blend_mode = Some("multiply".to_string());
             clip.emphasis_animation = Some(serde_json::json!("sentinel-emphasis"));
-            clip.extent = Some(model::Extent { width: 640.0, height: 360.0 });
+            clip.extent = Some(model::Extent { extra: std::collections::BTreeMap::new(), width: 640.0, height: 360.0 });
             clip.points = Some(serde_json::json!([{"x": 0.0, "y": 0.0}]));
             clip.transform.rotation = 0.7;
             clip.transform.opacity = 0.5;
@@ -5370,7 +5492,7 @@ mod tests {
         );
         assert_eq!(
             clips[0].extent,
-            Some(model::Extent { width: 640.0, height: 360.0 })
+            Some(model::Extent { extra: std::collections::BTreeMap::new(), width: 640.0, height: 360.0 })
         );
         assert_eq!(clips[0].points, Some(serde_json::json!([{"x": 0.0, "y": 0.0}])));
         assert_eq!(clips[0].transform.rotation, 0.7);
@@ -5391,8 +5513,8 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].extra["sentinel"], serde_json::json!("keep-me"));
         assert_eq!(clips[0].start_time, 9.0);
-        assert_eq!(clips[0].transform.position, model::Point { x: 0.25, y: 0.625 });
-        assert_eq!(clips[0].transform.scale, model::Point { x: 0.25, y: 0.5 });
+        assert_eq!(clips[0].transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.25, y: 0.625 });
+        assert_eq!(clips[0].transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 0.25, y: 0.5 });
         assert_eq!(model_to_overlay_clip(&clips[0]), edited);
     }
 

@@ -16,29 +16,39 @@
 //!
 //! 1. `$OPENREEL_FONT_PATH` ([`FONT_PATH_ENV`]), if set and non-blank —
 //!    the explicit override always wins.
-//! 2. Platform guesses (`cfg`-gated lists, see `SYSTEM_FONT_PATHS`):
+//! 2. User-installed fonts from [`user_fonts_dir`] (see
+//!    [`user_font_paths`]): `.ttf`/`.otf`/`.ttc` files there, sorted
+//!    by path. They rank *ahead* of the system guesses below —
+//!    including a real system font found at a guessed path (e.g.
+//!    `msyh.ttc` on Windows) — because only one font is ever loaded:
+//!    the loader reads the first readable candidate and registers
+//!    just that one font (see Loading), so ranking the system guesses
+//!    first meant an installed user font could never take effect on
+//!    a stock install (and a T2323 watcher reload re-registered the
+//!    system font). Installing a font into the user directory is an
+//!    explicit request to use it. Trade-off: the loader performs no
+//!    glyph-coverage or validity check beyond "readable and
+//!    non-empty", so a user file covering no CJK (or corrupt bytes in
+//!    a font-named file, sorted first) shadows the system CJK guesses
+//!    until it is removed or renamed.
+//! 3. Platform guesses (`cfg`-gated lists, see `SYSTEM_FONT_PATHS`):
 //!    - Windows: `C:\Windows\Fonts\msyh.ttc` (Microsoft YaHei),
 //!      `msjh.ttc` (Microsoft JhengHei), `simsun.ttc`, `simhei.ttf`, and
 //!      finally `seguiemj.ttf` (Segoe UI Emoji — emoji-only and no CJK
-//!      glyphs, so only ever a last-resort entry shadowed by the CJK
-//!      fonts ahead of it on any stock Windows install).
+//!      glyphs, so it stays the final last-resort entry behind both
+//!      the user fonts and the CJK guesses ahead of it).
 //!    - macOS: `/System/Library/Fonts/PingFang.ttc`,
 //!      `Hiragino Sans GB.ttc`, `STHeiti Medium.ttc`/`STHeiti Light.ttc`.
 //!    - Linux: `NotoSansCJK-Regular.ttc` under the common distro
 //!      locations (`opentype/noto`, `noto-cjk`, `truetype/noto`), then
 //!      `NotoSerifCJK-Regular.ttc`, then WenQuanYi Micro Hei/Zen Hei.
-//!    - Other platforms: no guesses (the env override still applies).
-//! 3. User-installed fonts from [`user_fonts_dir`] (see
-//!    [`user_font_paths`]): `.ttf`/`.otf`/`.ttc` files there, sorted
-//!    by path. They rank *after* the system CJK guesses — system fonts
-//!    win, because only one font is ever loaded (see Loading) and the
-//!    system guesses are known CJK coverage whereas an installed file
-//!    may cover no CJK at all — with one exception: on Windows they
-//!    rank ahead of the final `seguiemj.ttf` emoji-only last resort,
-//!    which has no CJK glyphs to protect. On other platforms they are
-//!    simply appended after the system guesses. Duplicates (against
-//!    the override, the system guesses, or each other) collapse to
-//!    their first occurrence.
+//!    - Other platforms: no guesses (the env override and any user
+//!      fonts still apply).
+//!
+//!    Duplicates (against the override, each other, or the system
+//!    guesses) collapse to their first occurrence — so for an
+//!    identical path the user-fonts occurrence now wins over the
+//!    system-guess occurrence.
 //!
 //! # Loading
 //!
@@ -237,17 +247,17 @@ pub const MAX_INSTALLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// File name (compared case-insensitively) of the compiled-in
 /// emoji-only Windows last resort (see `SYSTEM_FONT_PATHS` on
-/// Windows). User-installed fonts rank ahead of this one entry —
-/// and only this entry — because it supplies no CJK glyphs.
+/// Windows). This entry stays behind the override, the user fonts,
+/// and every other system guess because it supplies no CJK glyphs.
 const LAST_RESORT_FONT_NAME: &str = "seguiemj.ttf";
 
 /// Font files tried, in order: `$OPENREEL_FONT_PATH` first (when set and
-/// non-blank), then the platform guesses from `SYSTEM_FONT_PATHS`, then
-/// the user-installed fonts from [`user_font_paths`] — except that the
+/// non-blank), then the user-installed fonts from [`user_font_paths`],
+/// then the platform guesses from `SYSTEM_FONT_PATHS` — except that the
 /// Windows emoji-only last resort (`seguiemj.ttf`, when it is the final
-/// system guess) stays behind the user-installed fonts. See the module
-/// docs ("Candidate order") for the rationale. Duplicates are removed,
-/// keeping the first occurrence.
+/// system guess) stays behind everything else, including the user
+/// fonts. See the module docs ("Candidate order") for the rationale.
+/// Duplicates are removed, keeping the first occurrence.
 pub fn candidate_font_paths() -> Vec<PathBuf> {
     candidate_font_paths_with_user(
         std::env::var(FONT_PATH_ENV).ok().as_deref(),
@@ -270,12 +280,13 @@ fn candidate_font_paths_with(
 }
 
 /// Pure core of [`candidate_font_paths`] including user-installed
-/// fonts: non-blank override first, then `system_paths` in order, then
-/// `user_paths` in order — unless the final system entry is the
-/// emoji-only last resort ([`LAST_RESORT_FONT_NAME`]), in which case
-/// `user_paths` are inserted just *before* it (still after every
-/// system CJK guess). Duplicates collapse to their first occurrence
-/// across all three groups.
+/// fonts: non-blank override first, then `user_paths` in order, then
+/// `system_paths` in order — except that a final system entry that is
+/// the emoji-only last resort ([`LAST_RESORT_FONT_NAME`]) is moved
+/// behind everything else (including the user fonts), remaining the
+/// final entry. Duplicates collapse to their first occurrence across
+/// all three groups, so a user path wins over an identical system
+/// path.
 fn candidate_font_paths_with_user(
     override_path: Option<&str>,
     system_paths: &[PathBuf],
@@ -292,10 +303,10 @@ fn candidate_font_paths_with_user(
         push(PathBuf::from(override_path));
     }
     let (main_paths, last_resort_paths) = split_last_resort(system_paths);
-    for path in main_paths {
+    for path in user_paths {
         push(path.clone());
     }
-    for path in user_paths {
+    for path in main_paths {
         push(path.clone());
     }
     for path in last_resort_paths {
@@ -640,10 +651,10 @@ fn has_supported_font_extension(path: &Path) -> bool {
 /// `.ttf`/`.otf`/`.ttc` extension (case-insensitive), sorted ascending
 /// by path (read order is OS-dependent; the sort makes candidate
 /// order deterministic). A missing or unreadable directory yields an
-/// empty list. These are included in [`candidate_font_paths`] after
-/// the system guesses (ahead of the Windows emoji last resort; see
-/// the module docs), so they surface in that listing and in
-/// [`available_system_fonts`] automatically.
+/// empty list. These are included in [`candidate_font_paths`] ahead
+/// of the system guesses (after the env override, and ahead of the
+/// Windows emoji last resort; see the module docs), so they surface
+/// in that listing and in [`available_system_fonts`] automatically.
 pub fn user_font_paths() -> Vec<PathBuf> {
     user_font_paths_in(&user_fonts_dir())
 }
@@ -1296,9 +1307,10 @@ pub fn first_available_font() -> Option<PathBuf> {
 /// listed in `user_dir` (`user_font_paths_in`), and what exists on
 /// disk), followed by `available_system_fonts_with` over the
 /// result, exactly as [`first_available_font`] filters
-/// [`candidate_font_paths`]. User fonts therefore rank after the
+/// [`candidate_font_paths`]. User fonts therefore rank ahead of the
 /// system CJK guesses and ahead of the Windows emoji-only last
-/// resort, as in [`candidate_font_paths`]. An empty or missing
+/// resort (behind only the env override, which this helper does not
+/// read), as in [`candidate_font_paths`]. An empty or missing
 /// `user_dir` contributes no user fonts, so the result is then the
 /// system-only fallback: the first non-empty system candidate, or
 /// `None` when no system candidate exists on this machine.
@@ -1935,13 +1947,12 @@ mod tests {
 
     #[test]
     fn first_available_font_in_temp_user_dir_with_fake_font() {
-        // Fake (non-font) bytes count: existence-level only. Which
-        // font comes first is candidate order — a non-empty system
-        // CJK guess outranks the user font (and a user font outranks
-        // the seguiemj last resort), so the winner is machine
-        // dependent; assert agreement with the candidate core over
-        // the injected dir, as in
-        // `available_describe_and_first_agree_with_candidates_on_disk`.
+        // Fake (non-font) bytes count: existence-level only. T2365:
+        // user fonts now rank ahead of every system guess, and this
+        // helper reads no env override, so the (sole) non-empty user
+        // font deterministically comes first on any machine —
+        // assert both the candidate-core agreement and that exact
+        // user-dir-first winner.
         let root = temp_install_root("firstfontin");
         let fonts_dir = root.join("userfonts");
         std::fs::create_dir_all(&fonts_dir).unwrap();
@@ -1962,9 +1973,9 @@ mod tests {
 
         let result = first_available_font_in(&fonts_dir);
         assert_eq!(result, expected);
-        // The fake guarantees a hit: itself, unless an earlier
-        // system candidate already exists on this machine.
-        assert!(result.is_some());
+        // User-dir-first: the fake outranks any system candidate
+        // present on this machine.
+        assert_eq!(result, Some(fake));
         assert!(result.as_deref().is_some_and(is_nonempty_file));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2562,42 +2573,50 @@ mod tests {
     }
 
     #[test]
-    fn candidate_user_fonts_rank_after_system_cjk_before_last_resort() {
-        // Windows shape: system CJK guesses, then user fonts, then
-        // the emoji-only seguiemj last resort.
+    fn candidate_user_fonts_rank_before_system_cjk_and_emoji_last_resort() {
+        // T2365: the loader reads only the first readable candidate
+        // and registers that single font, so user fonts must outrank
+        // the system guesses or an install (incl. a T2323 reload)
+        // could never take effect where a guessed system font exists.
+        // Order: override, user fonts, system CJK guesses, emoji
+        // last resort (Windows shape).
         let system = paths(&["/fonts/msyh.ttc", "/fonts/seguiemj.ttf"]);
         let user = paths(&["/user/u1.ttf", "/user/u2.otf"]);
         assert_eq!(
             candidate_font_paths_with_user(Some("/custom/o.ttc"), &system, &user),
             paths(&[
                 "/custom/o.ttc",
-                "/fonts/msyh.ttc",
                 "/user/u1.ttf",
                 "/user/u2.otf",
+                "/fonts/msyh.ttc",
                 "/fonts/seguiemj.ttf",
             ])
         );
-        // The last-resort match is case-insensitive.
+        // The last-resort match is case-insensitive; seguiemj still
+        // trails the system guesses it follows.
         let system = paths(&["/fonts/msyh.ttc", "/fonts/SeguiEmj.TTF"]);
         assert_eq!(
             candidate_font_paths_with_user(None, &system, &user),
             paths(&[
-                "/fonts/msyh.ttc",
                 "/user/u1.ttf",
                 "/user/u2.otf",
+                "/fonts/msyh.ttc",
                 "/fonts/SeguiEmj.TTF",
             ])
         );
         // Without a seguiemj tail (macOS/Linux shapes), user fonts
-        // are appended after all system guesses.
+        // still precede all system guesses.
         let system = paths(&["/fonts/a.ttc", "/fonts/b.ttc"]);
         assert_eq!(
             candidate_font_paths_with_user(None, &system, &user),
-            paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/user/u1.ttf", "/user/u2.otf"])
+            paths(&["/user/u1.ttf", "/user/u2.otf", "/fonts/a.ttc", "/fonts/b.ttc"])
         );
-        // Duplicates across override/system/user collapse to the
-        // first occurrence; empty system list leaves just the user
-        // fonts (after any override).
+        // Duplicates across override/user/system collapse to the
+        // first occurrence in the new order — here the user's
+        // `/fonts/b.ttc` (second) wins its slot over the later
+        // identical system entry, and the override still wins
+        // overall. Empty system list leaves just the user fonts
+        // (after any override).
         assert_eq!(
             candidate_font_paths_with_user(
                 Some("/fonts/a.ttc"),
@@ -2605,6 +2624,16 @@ mod tests {
                 &paths(&["/fonts/b.ttc", "/user/u1.ttf", "/fonts/a.ttc"]),
             ),
             paths(&["/fonts/a.ttc", "/fonts/b.ttc", "/user/u1.ttf"])
+        );
+        // Without an override, a path present in both lists takes
+        // the user-fonts slot (ahead of the system-only entries).
+        assert_eq!(
+            candidate_font_paths_with_user(
+                None,
+                &system,
+                &paths(&["/fonts/b.ttc", "/user/u1.ttf"]),
+            ),
+            paths(&["/fonts/b.ttc", "/user/u1.ttf", "/fonts/a.ttc"])
         );
         assert_eq!(
             candidate_font_paths_with_user(None, &[], &user),

@@ -77,6 +77,12 @@ pub const DEFAULT_TEXT: &str = "New Title";
 /// Font size (px) for a new clip; matches web `DEFAULT_TEXT_STYLE.fontSize`.
 pub const DEFAULT_FONT_SIZE_PX: f32 = 48.0;
 
+/// Default font family for a new clip; mirrors the model
+/// `TextStyle` default (`default_text_font_family` in `model.rs`,
+/// itself private to that module: `"Inter"`, web
+/// `DEFAULT_TEXT_STYLE.fontFamily`) and `inspector::DEFAULT_FONT_FAMILY`.
+pub const DEFAULT_FONT_FAMILY: &str = "Inter";
+
 /// Minimum font size (px) applied by [`TextClipStyle::font_id`]/layout.
 /// Parity with `inspector::MIN_FONT_SIZE` (8px; the inspector slider's
 /// lower bound).
@@ -152,6 +158,20 @@ fn sanitize_font_size_px(size: f32) -> f32 {
         size.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX)
     } else {
         DEFAULT_FONT_SIZE_PX
+    }
+}
+
+/// Sanitize a font-family string (T2360): surrounding whitespace is
+/// trimmed and case is preserved (catalog families keep their
+/// file-name casing); an empty/whitespace-only value falls back to
+/// [`DEFAULT_FONT_FAMILY`] (`"Inter"`, the model `TextStyle` default).
+/// Same rule as `inspector::sanitize_font_family`.
+fn sanitize_font_family(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_FONT_FAMILY.to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -252,6 +272,10 @@ fn default_font_size_px() -> f32 {
     DEFAULT_FONT_SIZE_PX
 }
 
+fn default_font_family() -> String {
+    DEFAULT_FONT_FAMILY.to_string()
+}
+
 fn default_style_color() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
@@ -268,10 +292,10 @@ fn default_animation_edge_sec() -> f64 {
     DEFAULT_ANIMATION_EDGE_SEC
 }
 
-/// Visual style of a text clip: the string, its font size/color/alignment,
-/// an optional background-box color, an optional outline (stroke)
-/// width/color, and a per-clip entrance/exit animation (T995). Colors are
-/// RGBA `[f32; 4]` with linear 0..=1 channels (straight alpha).
+/// Visual style of a text clip: the string, its font family/size,
+/// color/alignment, an optional background-box color, an optional outline
+/// (stroke) width/color, and a per-clip entrance/exit animation (T995).
+/// Colors are RGBA `[f32; 4]` with linear 0..=1 channels (straight alpha).
 ///
 /// Serde: every field has a default (the [`Default`] impl's values), so
 /// partial/legacy JSON missing individual fields still loads; an
@@ -284,6 +308,21 @@ pub struct TextClipStyle {
     pub text: String,
     #[serde(default = "default_font_size_px")]
     pub font_size_px: f32,
+    /// Font family name (e.g. `"Inter"`), mirroring
+    /// `model::TextStyle::font_family` (T2360). Default
+    /// [`DEFAULT_FONT_FAMILY`] (`"Inter"`), so legacy JSON without this
+    /// field loads with the model default. Stored verbatim on load and
+    /// sanitized at the model-conversion boundaries via
+    /// [`Self::sanitized_font_family`] (trimmed; blank ->
+    /// [`DEFAULT_FONT_FAMILY`]). Preview painting still uses egui's
+    /// proportional font stack ([`Self::font_id`]) — resolving this
+    /// family to a loaded font for preview text rendering is a
+    /// follow-up in `app`/`preview` (out of scope here); model
+    /// persistence of the family likewise still flows through the
+    /// app-side direct-to-model sync (T2311) plus the matched-apply
+    /// preservation in [`apply_text_clips_to_project`].
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
     #[serde(default = "default_style_color")]
     pub color: [f32; 4],
     #[serde(default)]
@@ -318,14 +357,15 @@ pub struct TextClipStyle {
 }
 
 impl Default for TextClipStyle {
-    /// `"New Title"`, 48px white, centered, no background, no outline
-    /// (width `0.0`, opaque black), no animation (`TextAnimation::None`,
-    /// 1.0s edge) — the web title defaults, narrowed to this native style
-    /// struct.
+    /// `"New Title"`, `"Inter"` 48px white, centered, no background, no
+    /// outline (width `0.0`, opaque black), no animation
+    /// (`TextAnimation::None`, 1.0s edge) — the web title defaults,
+    /// narrowed to this native style struct.
     fn default() -> Self {
         Self {
             text: DEFAULT_TEXT.to_string(),
             font_size_px: DEFAULT_FONT_SIZE_PX,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
             color: [1.0, 1.0, 1.0, 1.0],
             align: TextAlign::Center,
             bg: None,
@@ -358,6 +398,13 @@ impl TextClipStyle {
 
     pub fn bg_color32(&self) -> Option<Color32> {
         self.bg.map(color32_from_rgba)
+    }
+
+    /// Sanitized font family (T2360): `font_family` trimmed (case
+    /// preserved); empty/whitespace-only falls back to
+    /// [`DEFAULT_FONT_FAMILY`] (`"Inter"`). See `sanitize_font_family`.
+    pub fn sanitized_font_family(&self) -> String {
+        sanitize_font_family(&self.font_family)
     }
 
     /// Sanitized outline width: `outline_width_px` clamped to
@@ -1545,13 +1592,17 @@ pub fn preview_overlay_for(
 //
 // Mirrors the shapes bridge (shapes.rs §Persistence bridge): pure per-clip
 // mappers plus Project.text_clips helpers. Everything the native view
-// cannot represent (whole transform, font family/weight/style, vertical
+// cannot represent (whole transform, font weight/style, vertical
 // align, line height, letter spacing, shadow, decoration, fill/strokes/
 // background_box/shader, animation, keyframes, effects, blend, emphasis,
 // behind_subject, metadata, text3d, scroll, runs, extras) is dropped on
 // import and — on a matched apply — carried over from the existing model
 // clip verbatim; fresh clips get the web defaults (DEFAULT_TEXT_STYLE /
-// DEFAULT_TEXT_TRANSFORM in core text/types.ts). Text colours quantise to
+// DEFAULT_TEXT_TRANSFORM in core text/types.ts). Font family is
+// represented (T2360): seeded sanitized from the model on import and
+// written sanitized by `text_clip_to_model`, so appends carry the mirror
+// family; a matched apply still preserves the existing model family
+// verbatim (see `apply_text_clips_to_project`). Text colours quantise to
 // #rrggbb (alpha dropped, read back as 1.0). "justify" imports as Center.
 // The per-channel quantiser is the existing `channel_to_u8` above (same
 // rule the shapes copy uses), so it is not redefined here.
@@ -1589,10 +1640,10 @@ fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
 /// `rect_frac_from_transform` semantics here.
 fn default_text_transform() -> model::Transform {
     model::Transform {
-        position: model::Point { x: 0.5, y: 0.5 },
-        scale: model::Point { x: 1.0, y: 1.0 },
+        position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+        scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
         rotation: 0.0,
-        anchor: model::Point { x: 0.5, y: 0.5 },
+        anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         opacity: 1.0,
         border_radius: None,
         fit_mode: None,
@@ -1622,9 +1673,10 @@ impl TextClip {
 /// Convert a native [`TextClip`] to a project-file [`model::TextClip`]
 /// (`Project.text_clips` entry) on track `track_id`. Pure. Mapping per
 /// the module's bridge table: view-owned fields fresh (id, sanitised
-/// times, top-level `text`, font size, colours, align, single stroke);
-/// everything else takes the web defaults (`None`/empty) — matched-clip
-/// preservation lives in [`apply_text_clips_to_project`], not here.
+/// times, top-level `text`, sanitised font family, font size, colours,
+/// align, single stroke); everything else takes the web defaults
+/// (`None`/empty) — matched-clip preservation lives in
+/// [`apply_text_clips_to_project`], not here.
 pub fn text_clip_to_model(clip: &TextClip, track_id: &str) -> model::TextClip {
     let clean = TextClip::new(
         clip.id.clone(),
@@ -1640,7 +1692,7 @@ pub fn text_clip_to_model(clip: &TextClip, track_id: &str) -> model::TextClip {
         duration: clean.duration,
         text: clean.style.text.clone(),
         style: model::TextStyle {
-            font_family: "Inter".to_string(),
+            font_family: clean.style.sanitized_font_family(),
             font_size: f64::from(sanitize_font_size_px(clean.style.font_size_px)),
             font_weight: serde_json::json!("bold"),
             font_style: "normal".to_string(),
@@ -1685,19 +1737,20 @@ pub fn text_clip_to_model(clip: &TextClip, track_id: &str) -> model::TextClip {
 
 /// Convert a project-file [`model::TextClip`] back to the native preview
 /// clip. Pure; sanitised on import via [`TextClip::new`] plus the seeded
-/// outline pair. Dropped (no view counterpart; preserved on matched
-/// apply): `track_id`, whole `transform`, font family/weight/style,
-/// shadow fields, vertical align, line height, letter spacing,
-/// decoration, fill/strokes/background_box/shader, web `animation`,
-/// keyframes, effects, blend fields, emphasis, behind_subject, metadata,
-/// text3d, scroll, runs, extras. `"justify"` imports as
-/// [`TextAlign::Center`] (the view has no Justify variant).
+/// outline pair and the sanitised font family (T2360). Dropped (no view
+/// counterpart; preserved on matched apply): `track_id`, whole
+/// `transform`, font weight/style, shadow fields, vertical align, line
+/// height, letter spacing, decoration, fill/strokes/background_box/
+/// shader, web `animation`, keyframes, effects, blend fields, emphasis,
+/// behind_subject, metadata, text3d, scroll, runs, extras. `"justify"`
+/// imports as [`TextAlign::Center`] (the view has no Justify variant).
 pub fn model_to_text_clip(clip: &model::TextClip) -> TextClip {
     let mut style = TextClipStyle::default();
     style.text = clip.text.clone();
     if clip.style.font_size.is_finite() && clip.style.font_size > 0.0 {
         style.font_size_px = clip.style.font_size as f32;
     }
+    style.font_family = sanitize_font_family(&clip.style.font_family);
     if let Some(color) = parse_hex_color(&clip.style.color) {
         style.color = color;
     }
@@ -1774,9 +1827,11 @@ pub fn remove_text_from_project(project: &mut model::Project, id: &str) -> bool 
 /// returning how many were written. Preferred write-back (over any
 /// replace-all sync): never deletes a model clip. Matched clips (first
 /// id match, non-empty id) update in place; model-only fields carry
-/// over from the matched clip — including its `track_id` and whole
-/// `transform` — except `runs`, which is dropped when the text changed
-/// (stale runs would override the edit in web rich-text rendering).
+/// over from the matched clip — including its `track_id`, whole
+/// `transform`, and `style.font_family` — except `runs`, which is dropped
+/// when the text changed (stale runs would override the edit in web
+/// rich-text rendering). Appended clips instead carry the mirror's
+/// sanitised font family via [`text_clip_to_model`] (T2360).
 /// Unmatched model clips survive untouched; empty input is a no-op.
 /// New clips (no match) append on `track_id`; an empty-id new clip
 /// first gets an id minted by [`next_text_clip_id`] over the project's
@@ -1806,6 +1861,13 @@ pub fn apply_text_clips_to_project(
                     .clone();
                 let mut fresh = text_clip_to_model(clip, track_id);
                 // Model-only fields: carry over from the matched clip.
+                // `font_family` is carried over too (below): the mirror
+                // now seeds/writes it (T2360), but on a matched apply the
+                // existing model family stays authoritative until the
+                // app-side sync sites (T2311 direct-to-model write, out
+                // of scope here) move to the mirror — appends, having no
+                // existing clip, use the mirror family from
+                // `text_clip_to_model`.
                 fresh.track_id = existing.track_id;
                 fresh.transform = existing.transform;
                 fresh.animation = existing.animation;
@@ -2861,6 +2923,9 @@ mod tests {
         let style = TextClipStyle::default();
         assert_eq!(style.text, "New Title");
         assert_eq!(style.font_size_px, 48.0);
+        assert_eq!(style.font_family, "Inter");
+        assert_eq!(style.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(style.sanitized_font_family(), "Inter");
         assert_eq!(style.color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(style.align, TextAlign::Center);
         assert_eq!(style.bg, None);
@@ -2903,6 +2968,33 @@ mod tests {
             ..TextClipStyle::default()
         };
         assert_eq!(style.font_id(), FontId::proportional(24.0));
+    }
+
+    #[test]
+    fn font_family_sanitize_trims_and_defaults_blank() {
+        // T2360: trim, preserve case, blank -> model default ("Inter").
+        assert_eq!(DEFAULT_FONT_FAMILY, "Inter");
+        for (input, expected) in [
+            ("Inter", "Inter"),
+            ("Lora", "Lora"),
+            ("  Lora ", "Lora"),
+            ("\tRoboto\n", "Roboto"),
+            ("", "Inter"),
+            ("   ", "Inter"),
+            (" \t\n ", "Inter"),
+        ] {
+            assert_eq!(sanitize_font_family(input), expected, "input = {input:?}");
+            let style = TextClipStyle {
+                font_family: input.to_string(),
+                ..TextClipStyle::default()
+            };
+            assert_eq!(style.sanitized_font_family(), expected, "style = {input:?}");
+        }
+        // The default matches the model `TextStyle` default.
+        assert_eq!(
+            TextClipStyle::default().font_family,
+            crate::model::TextStyle::default().font_family
+        );
     }
 
     #[test]
@@ -3723,6 +3815,7 @@ mod tests {
         TextClipStyle {
             text: "Lower third".to_string(),
             font_size_px: 32.0,
+            font_family: "Inter".to_string(),
             color: [1.0, 0.8, 0.0, 1.0],
             align: TextAlign::Left,
             bg: Some([0.0, 0.0, 0.0, 0.5]),
@@ -3864,6 +3957,7 @@ mod tests {
             serde_json::from_str(r#"{"text":"Hi"}"#).expect("partial style");
         assert_eq!(style.text, "Hi");
         assert_eq!(style.font_size_px, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(style.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(style.color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(style.align, TextAlign::Center);
         assert_eq!(style.bg, None);
@@ -3887,6 +3981,9 @@ mod tests {
         assert_eq!(legacy.animation, TextAnimation::None);
         assert_eq!(legacy.animation_edge_sec, 1.0);
         assert!(outline_offsets(legacy.outline_width_px).is_empty());
+        // Legacy JSON also predates `font_family` (T2360): loads with
+        // the model default family.
+        assert_eq!(legacy.font_family, DEFAULT_FONT_FAMILY);
 
         // New JSON carrying outline fields round-trips them verbatim
         // (sanitizing happens at paint time, not on load).
@@ -3907,6 +4004,19 @@ mod tests {
         assert_eq!(animated.animation, TextAnimation::FadeInOut);
         assert_eq!(animated.animation_edge_sec, 2.5);
         assert_eq!(animated.sanitized_animation_edge_sec(), 2.5);
+
+        // JSON carrying `font_family` round-trips it verbatim on load
+        // (sanitizing happens at conversion/paint time, not on load).
+        let familial: TextClipStyle =
+            serde_json::from_str(r#"{"text":"Hi","font_family":"Lora"}"#)
+                .expect("style with font_family");
+        assert_eq!(familial.font_family, "Lora");
+        assert_eq!(familial.sanitized_font_family(), "Lora");
+        let blank_family: TextClipStyle =
+            serde_json::from_str(r#"{"text":"Hi","font_family":"  "}"#)
+                .expect("style with blank font_family");
+        assert_eq!(blank_family.font_family, "  ", "stored verbatim on load");
+        assert_eq!(blank_family.sanitized_font_family(), DEFAULT_FONT_FAMILY);
         // An over-cap stored edge is kept verbatim on load, then clamped
         // to the 10s cap by the style sanitize path.
         let over_cap: TextClipStyle = serde_json::from_str(
@@ -4452,7 +4562,9 @@ mod tests {
             },
         );
         let mut m = text_clip_to_model(&view, "track-video");
-        // Style fields with no view counterpart.
+        // Style fields with sentinel values. `font_family` now has a
+        // mirror counterpart (seeded on import, T2360); the rest have
+        // no view counterpart and survive only via matched apply.
         m.style.font_family = "Lora".to_string();
         m.style.font_weight = serde_json::json!(700);
         m.style.font_style = "italic".to_string();
@@ -4472,8 +4584,8 @@ mod tests {
             .extra
             .insert("style_sentinel".to_string(), serde_json::json!("keep-style"));
         // Whole transform (position/rotation/opacity not editable in P0).
-        m.transform.position = model::Point { x: 0.5, y: 0.8 };
-        m.transform.scale = model::Point { x: 1.2, y: 1.2 };
+        m.transform.position = model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.8 };
+        m.transform.scale = model::Point { extra: std::collections::BTreeMap::new(), x: 1.2, y: 1.2 };
         m.transform.rotation = 15.0;
         m.transform.opacity = 0.4;
         m.transform
@@ -4550,10 +4662,10 @@ mod tests {
         assert_eq!(m.style.background_box, None);
         assert_eq!(m.style.shader, None);
         assert!(m.style.extra.is_empty());
-        assert_eq!(m.transform.position, model::Point { x: 0.5, y: 0.5 });
-        assert_eq!(m.transform.scale, model::Point { x: 1.0, y: 1.0 });
+        assert_eq!(m.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
+        assert_eq!(m.transform.scale, model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 });
         assert_eq!(m.transform.rotation, 0.0);
-        assert_eq!(m.transform.anchor, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(m.transform.anchor, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
         assert_eq!(m.transform.opacity, 1.0);
         assert_eq!(m.transform.border_radius, None);
         assert_eq!(m.transform.fit_mode, None);
@@ -4588,6 +4700,7 @@ mod tests {
         assert_eq!(view.duration, 5.0);
         assert_eq!(view.style.text, "Compat title");
         assert_eq!(view.style.font_size_px, 64.0);
+        assert_eq!(view.style.font_family, "Lora", "seeded from the model (T2360)");
         assert_eq!(view.style.color, [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0]);
         assert_eq!(view.style.bg, Some([0.0, 0.0, 0.0, 1.0]));
         assert_eq!(view.style.align, TextAlign::Left);
@@ -4597,11 +4710,14 @@ mod tests {
             [17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, 1.0]
         );
 
-        // `to_model` alone stamps the fresh defaults — sentinel
-        // preservation is the matched apply's job, not the mapper's.
+        // `to_model` alone stamps the fresh defaults for fields with
+        // no view counterpart — sentinel preservation is the matched
+        // apply's job, not the mapper's. `font_family` is view-owned
+        // now (T2360), so the direct mapper carries the seeded mirror
+        // family instead of the former hardcoded `"Inter"`.
         let direct = view.to_model("track-other");
-        assert_eq!(direct.transform.position, model::Point { x: 0.5, y: 0.5 });
-        assert_eq!(direct.style.font_family, "Inter");
+        assert_eq!(direct.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
+        assert_eq!(direct.style.font_family, "Lora");
         assert_eq!(direct.runs, None);
 
         // Edit view-owned fields only (text unchanged, so runs survive).
@@ -4731,7 +4847,7 @@ mod tests {
         assert_eq!(clips[2].id, "text-9");
         assert_eq!(clips[2].track_id, "track-text");
         assert_eq!(clips[2].text, "Fresh");
-        assert_eq!(clips[2].transform.position, model::Point { x: 0.5, y: 0.5 });
+        assert_eq!(clips[2].transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 });
         // Empty ids are minted on the apply-add path only: smallest
         // unused "text-N" over the project ("text-2", then "text-3" once
         // the first mint has landed in the project).
@@ -4747,6 +4863,90 @@ mod tests {
         let bare = TextClip::new("", 0.0, 5.0, TextClipStyle::default());
         assert_eq!(add_text_to_project(&mut project2, &bare, "track-text"), 0);
         assert_eq!(project2.text_clips.as_ref().expect("present")[0].id, "");
+    }
+
+    #[test]
+    fn bridge_font_family_roundtrip_model_mirror_model_preserved() {
+        // T2360: model -> mirror -> model preserves the family
+        // (sanitized: trimmed, blank -> default), in both the free-fn
+        // and method conversion forms.
+        for (model_family, expected) in [
+            ("Lora", "Lora"),
+            ("  Roboto ", "Roboto"),
+            ("", "Inter"),
+            ("   ", "Inter"),
+        ] {
+            let mut model = sentinel_model_clip();
+            model.style.font_family = model_family.to_string();
+            let view = model_to_text_clip(&model);
+            assert_eq!(view.style.font_family, expected, "seed {model_family:?}");
+            assert_eq!(view.to_model("track-x").style.font_family, expected);
+            assert_eq!(
+                text_clip_to_model(&view, "track-x").style.font_family,
+                expected,
+                "roundtrip {model_family:?}"
+            );
+            assert_eq!(TextClip::from_model(&model).style.font_family, expected);
+        }
+        // Mirror -> model: a chosen family flows (trimmed); blank
+        // falls back to the default.
+        let mut chosen = clip("t", 0.0, 5.0);
+        chosen.style.font_family = "  Montserrat ".to_string();
+        assert_eq!(chosen.to_model("track-x").style.font_family, "Montserrat");
+        let mut blank = clip("t", 0.0, 5.0);
+        blank.style.font_family = "   ".to_string();
+        assert_eq!(
+            blank.to_model("track-x").style.font_family,
+            DEFAULT_FONT_FAMILY
+        );
+    }
+
+    #[test]
+    fn bridge_apply_append_uses_mirror_font_family() {
+        // T2360: appends (no existing model clip to preserve) carry the
+        // mirror's sanitized family instead of the former hardcoded
+        // `"Inter"` in `text_clip_to_model`.
+        let mut project = bridge_test_project();
+        let roboto = TextClip::new(
+            "text-9",
+            10.0,
+            2.0,
+            TextClipStyle {
+                text: "Fresh".to_string(),
+                font_family: "Roboto".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let blank = TextClip::new(
+            "",
+            0.0,
+            5.0,
+            TextClipStyle {
+                text: "Blank family".to_string(),
+                font_family: "   ".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        let padded = TextClip::new(
+            "text-10",
+            20.0,
+            2.0,
+            TextClipStyle {
+                text: "Padded".to_string(),
+                font_family: "  Lora ".to_string(),
+                ..TextClipStyle::default()
+            },
+        );
+        assert_eq!(
+            apply_text_clips_to_project(&mut project, &[roboto, blank, padded], "track-text"),
+            3
+        );
+        let clips = project.text_clips.as_ref().expect("present");
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[0].style.font_family, "Roboto");
+        assert_eq!(clips[1].id, "text-1", "empty id minted on append");
+        assert_eq!(clips[1].style.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(clips[2].style.font_family, "Lora");
     }
 
     #[test]

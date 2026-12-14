@@ -1167,10 +1167,10 @@ impl Default for Transform {
     /// `TextClip.transform` key is absent entirely (legacy clips).
     fn default() -> Self {
         Self {
-            position: Point { x: 0.5, y: 0.5 },
-            scale: Point { x: 1.0, y: 1.0 },
+            position: Point { x: 0.5, y: 0.5, extra: BTreeMap::new() },
+            scale: Point { x: 1.0, y: 1.0, extra: BTreeMap::new() },
             rotation: 0.0,
-            anchor: Point { x: 0.5, y: 0.5 },
+            anchor: Point { x: 0.5, y: 0.5, extra: BTreeMap::new() },
             opacity: 1.0,
             border_radius: None,
             fit_mode: None,
@@ -1183,31 +1183,42 @@ impl Default for Transform {
     }
 }
 
-/// `{x, y}` point from `Transform` / keyframe handles.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// `{x, y}` point from `Transform` / keyframe handles. Carries a
+/// flattened `extra` like every other leaf struct (`Rgb`, `ViewBox`)
+/// so unknown keys written by newer web writers survive a round-trip
+/// instead of being dropped; that is why this type is not `Copy`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Point {
     pub x: f64,
     pub y: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
-/// `{x, y, z}` from `Transform.rotate3d`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// `{x, y, z}` from `Transform.rotate3d`. See `Point` on the
+/// flattened `extra` (and why this type is not `Copy`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Point3 {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
-/// `Transform.crop` from `types/timeline.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// `Transform.crop` from `types/timeline.ts`. See `Point` on the
+/// flattened `extra` (and why this type is not `Copy`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Crop {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// `Keyframe` from `types/timeline.ts`.
@@ -2038,12 +2049,15 @@ pub struct ViewBox {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// `{width, height}` authored size from `ShapeClip.extent`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// `{width, height}` authored size from `ShapeClip.extent`. See
+/// `Point` on the flattened `extra` (and why this type is not `Copy`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Extent {
     pub width: f64,
     pub height: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[cfg(test)]
@@ -2859,10 +2873,10 @@ mod tests {
         assert_eq!(clip.style.vertical_align, "middle");
         assert_eq!(clip.style.line_height, 1.2);
         assert_eq!(clip.style.letter_spacing, 0.0);
-        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5 });
-        assert_eq!(clip.transform.scale, Point { x: 1.0, y: 1.0 });
+        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5, extra: BTreeMap::new() });
+        assert_eq!(clip.transform.scale, Point { x: 1.0, y: 1.0, extra: BTreeMap::new() });
         assert_eq!(clip.transform.rotation, 0.0);
-        assert_eq!(clip.transform.anchor, Point { x: 0.5, y: 0.5 });
+        assert_eq!(clip.transform.anchor, Point { x: 0.5, y: 0.5, extra: BTreeMap::new() });
         assert_eq!(clip.transform.opacity, 1.0);
     }
 
@@ -2885,7 +2899,7 @@ mod tests {
         assert_eq!(clip.style.letter_spacing, 0.0);
         // Absent transform still defaults as a whole.
         assert_eq!(clip.transform.opacity, 1.0);
-        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5 });
+        assert_eq!(clip.transform.position, Point { x: 0.5, y: 0.5, extra: BTreeMap::new() });
     }
 
     #[test]
@@ -3007,6 +3021,88 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&plain).expect("plain view box to value"),
             serde_json::json!({"minX": 0.0, "minY": 0.0, "width": 100.0, "height": 50.0})
+        );
+    }
+
+    #[test]
+    fn leaf_value_objects_preserve_unknown_keys() {
+        // `Point`/`Point3`/`Crop`/`Extent` are leaf value objects like
+        // `Rgb`/`ViewBox` above: unknown keys written by newer web
+        // writers must land in `extra`, not be dropped on save. They
+        // previously had no `extra` (and were `Copy`), so e.g. a future
+        // key inside `transform.position` was silently lost.
+        let point: Point = serde_json::from_str(r#"{"x":0.5,"y":0.25,"futurePointField":1}"#)
+            .expect("point with unknown key must parse");
+        assert_eq!(point.extra.get("futurePointField"), Some(&serde_json::json!(1)));
+        let json = serde_json::to_string(&point).expect("serialize point");
+        assert!(json.contains("futurePointField"), "serialized Point dropped unknown key: {json}");
+        let reparsed: Point = serde_json::from_str(&json).expect("re-parse point");
+        assert_eq!(reparsed, point);
+
+        let point3: Point3 =
+            serde_json::from_str(r#"{"x":1,"y":2,"z":3,"futurePoint3Field":true}"#)
+                .expect("point3 with unknown key must parse");
+        assert_eq!(point3.extra.get("futurePoint3Field"), Some(&serde_json::json!(true)));
+        let json = serde_json::to_string(&point3).expect("serialize point3");
+        assert!(json.contains("futurePoint3Field"), "serialized Point3 dropped unknown key: {json}");
+        let reparsed: Point3 = serde_json::from_str(&json).expect("re-parse point3");
+        assert_eq!(reparsed, point3);
+
+        let crop: Crop = serde_json::from_str(
+            r#"{"x":0,"y":0,"width":1,"height":1,"futureCropField":"feather"}"#,
+        )
+        .expect("crop with unknown key must parse");
+        assert_eq!(crop.extra.get("futureCropField"), Some(&serde_json::json!("feather")));
+        let json = serde_json::to_string(&crop).expect("serialize crop");
+        assert!(json.contains("futureCropField"), "serialized Crop dropped unknown key: {json}");
+        let reparsed: Crop = serde_json::from_str(&json).expect("re-parse crop");
+        assert_eq!(reparsed, crop);
+
+        let extent: Extent =
+            serde_json::from_str(r#"{"width":640,"height":360,"futureExtentField":2}"#)
+                .expect("extent with unknown key must parse");
+        assert_eq!(extent.extra.get("futureExtentField"), Some(&serde_json::json!(2)));
+        let json = serde_json::to_string(&extent).expect("serialize extent");
+        assert!(
+            json.contains("futureExtentField"),
+            "serialized Extent dropped unknown key: {json}"
+        );
+        let reparsed: Extent = serde_json::from_str(&json).expect("re-parse extent");
+        assert_eq!(reparsed, extent);
+
+        // Nested in a real transform: unknown keys inside the inline
+        // position/crop/rotate3d objects survive a Clip round-trip.
+        let clip: Clip = serde_json::from_str(
+            r##"{"id":"clip-test","mediaId":"media-test","trackId":"track-test","startTime":0,"duration":1,"inPoint":0,"outPoint":1,"transform":{"position":{"x":0.5,"y":0.5,"futurePointField":1},"scale":{"x":1,"y":1},"rotation":0,"anchor":{"x":0.5,"y":0.5},"opacity":1,"rotate3d":{"x":0,"y":0,"z":0,"futurePoint3Field":true},"crop":{"x":0,"y":0,"width":1,"height":1,"futureCropField":"feather"}}}"##,
+        )
+        .expect("clip with nested unknown leaf keys must parse");
+        assert_eq!(
+            clip.transform.position.extra.get("futurePointField"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(
+            clip.transform.rotate_3d.as_ref().unwrap().extra.get("futurePoint3Field"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            clip.transform.crop.as_ref().unwrap().extra.get("futureCropField"),
+            Some(&serde_json::json!("feather"))
+        );
+        let json = serde_json::to_string(&clip).expect("serialize clip");
+        for key in ["futurePointField", "futurePoint3Field", "futureCropField"] {
+            assert!(json.contains(key), "serialized Clip dropped nested unknown key {key}: {json}");
+        }
+        let reparsed: Clip = serde_json::from_str(&json).expect("re-parse clip");
+        assert_eq!(reparsed, clip);
+
+        // Known-only input (existing fixtures) still parses with an
+        // empty `extra`.
+        let plain: Point =
+            serde_json::from_str(r#"{"x":0.5,"y":0.5}"#).expect("plain point must parse");
+        assert!(plain.extra.is_empty());
+        assert_eq!(
+            serde_json::to_value(&plain).expect("plain point to value"),
+            serde_json::json!({"x": 0.5, "y": 0.5})
         );
     }
 }

@@ -115,7 +115,7 @@ use crate::export::{
     ExportProgress, ExportSettings, StageObserver, VideoInputSpec,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
@@ -650,6 +650,23 @@ pub fn queue_stats_label(queue: &ExportQueue) -> String {
         label.push_str(&format!(" · {} cancelled", stats.cancelled));
     }
     label
+}
+
+/// One-line summary for a [`QueueStats`] snapshot, composed exactly
+/// as `{queued} queued · {done} done · {failed} failed` (segments
+/// joined by ` · `, space U+00B7 MIDDLE DOT space). All three
+/// segments are always present, even at zero -- unlike
+/// [`queue_stats_label`], which also carries running/cancelled and
+/// omits failed/cancelled at zero -- so callers gate on
+/// `stats.total > 0` when an empty queue should show nothing. The
+/// `running`, `cancelled` and `total` fields are ignored: this is a
+/// pure projection of the three fields it prints, over data
+/// [`queue_stats`] already computed (no new tracking).
+pub fn queue_summary_line(stats: QueueStats) -> String {
+    format!(
+        "{} queued · {} done · {} failed",
+        stats.queued, stats.done, stats.failed
+    )
 }
 
 /// Number of jobs in `queue` currently in [`JobState::Queued`]
@@ -1201,7 +1218,9 @@ fn lock_queue(queue: &Mutex<ExportQueue>) -> MutexGuard<'_, ExportQueue> {
 /// it does not bump this version. The T1451 `warning` field is the
 /// same kind of compatible extension (older snapshots load it as
 /// `None` via `#[serde(default)]`), so it does not bump this
-/// version either.
+/// version either. The T2330 `sei_embed` field on
+/// [`ExportSettingsSnapshot`] is the same kind of compatible
+/// extension (`#[serde(default)]` restores `false`).
 pub const EXPORT_QUEUE_SNAPSHOT_VERSION: u32 = 1;
 
 /// Persisted shadow of [`ExportSettings`]: every field copied verbatim,
@@ -1225,6 +1244,12 @@ pub struct ExportSettingsSnapshot {
     pub audio_bitrate_kbps: u32,
     /// Container name ([`ExportFormat::as_str`]: `"mp4"` or `"mkv"`).
     pub format: String,
+    /// Whether stage `'sei'` embeds draft CEA-608 SEI captions
+    /// (T2330; see [`ExportSettings::sei_embed`]). Compatible
+    /// extension: snapshots written before this field existed
+    /// restore as `false`.
+    #[serde(default)]
+    pub sei_embed: bool,
 }
 
 impl ExportSettingsSnapshot {
@@ -1239,6 +1264,7 @@ impl ExportSettingsSnapshot {
             video_bitrate_kbps: settings.video_bitrate_kbps,
             audio_bitrate_kbps: settings.audio_bitrate_kbps,
             format: settings.format.as_str().to_string(),
+            sei_embed: settings.sei_embed,
         }
     }
 
@@ -1264,6 +1290,7 @@ impl ExportSettingsSnapshot {
             video_bitrate_kbps: self.video_bitrate_kbps,
             audio_bitrate_kbps: self.audio_bitrate_kbps,
             format,
+            sei_embed: self.sei_embed,
         })
     }
 }
@@ -2774,8 +2801,12 @@ impl ExportRunner {
     /// `'mixdown'`
     /// (only for a non-empty `plan.audio_clips`), optional stage
     /// `'loudness'` (only when the runner's loudnorm toggle is on and
-    /// a mixdown WAV was produced), stage `'video'`, stage `'mux'`, then
-    /// stage `'finish'` -- under one job-unique
+    /// a mixdown WAV was produced), stage `'video'`, stage `'mux'`,
+    /// optional stage `'sei'` (T2330 M2+M3; only when the plan
+    /// carries a non-empty `sei_schedule`: the blocking
+    /// `embed_sei_into_mp4_file` pass over the mux partial, whose
+    /// report warnings join the runner warning slot below and whose
+    /// errors hard-fail), then stage `'finish'` -- under one job-unique
     /// [`crate::export::TempExportDir`] whose `Drop` removes the
     /// scratch tree on every terminal path (spec §5), and return
     /// `settings.output_path`. `settings` is the claimed job's own:
@@ -2893,6 +2924,11 @@ impl ExportRunner {
             .iter()
             .position(|stage| *stage == NativeExportStage::Mux)
             .expect("mux stage always runs (plan::stages_run)");
+        // Stage 'sei' runs iff the plan carries a non-empty schedule
+        // (plan::stages_run); absent otherwise (no embed call at all).
+        let sei_index = stages_run
+            .iter()
+            .position(|stage| *stage == NativeExportStage::Sei);
         // Shared progress sink: every per-stage observer and every
         // endpoint floor below forwards through this one monotonic
         // guard into `on_progress` (which, on the background path,
@@ -3077,12 +3113,60 @@ impl ExportRunner {
         .map_err(stage_error_or_cancelled)?;
         forward_sink_progress(&progress_sink, &stages_run, mux_index, 1.0);
 
+        // Stage 'sei' (T2330 M2+M3) -- between 'mux' and 'finish',
+        // only when the plan carries a non-empty schedule. The embed
+        // is a blocking file pass (no spawn, no observer reports
+        // beyond the endpoint floors below; cancel is honoured
+        // before/after it, like loudness between its passes). Its
+        // errors are already `stage 'sei': `-prefixed by
+        // `embed_sei_into_mp4_file` and hard-fail the job (the web
+        // embed errors are hard errors, never a fallback). Report
+        // warnings join the runner warning slot (appended after any
+        // loudness notice), which `run_next_in_background_native`
+        // copies onto the job -- the loudnorm-fallback surfacing
+        // precedent.
+        let mut finish_source = partial;
+        if let Some(index) = sei_index {
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            forward_sink_progress(&progress_sink, &stages_run, index, 0.0);
+            let schedule = plan
+                .sei_schedule
+                .as_ref()
+                .expect("sei stage runs only with a non-empty schedule (plan::stages_run)");
+            let captioned = temp.captioned_partial_path();
+            let report = crate::export::embed_sei_into_mp4_file(
+                &finish_source,
+                &captioned,
+                schedule,
+                settings.fps,
+            )
+            .map_err(stage_error_or_cancelled)?;
+            if self.is_cancelled() {
+                return Err(EXPORT_CANCELLED_ERROR.to_string());
+            }
+            if !report.warnings.is_empty() {
+                let joined = report.warnings.join("; ");
+                let combined = {
+                    let mut slot = self.warning_slot_lock();
+                    match slot.take() {
+                        Some(previous) => format!("{previous}; {joined}"),
+                        None => joined,
+                    }
+                };
+                self.set_runner_warning(Some(combined));
+            }
+            finish_source = captioned;
+            forward_sink_progress(&progress_sink, &stages_run, index, 1.0);
+        }
+
         // Stage 'finish' -- promote the partial; the user's previous
         // output stayed untouched until this rename/copy.
         if self.is_cancelled() {
             return Err(EXPORT_CANCELLED_ERROR.to_string());
         }
-        crate::export::TempExportDir::finish(&partial, &settings.output_path)?;
+        crate::export::TempExportDir::finish(&finish_source, &settings.output_path)?;
         Ok(settings.output_path.clone())
     }
 
@@ -3589,6 +3673,13 @@ pub enum NativeExportStage {
     /// Stage `'mux'`: video intermediate (+ optional WAV) muxed to
     /// the scratch partial (`crate::export::run_final_mux_stage_observed`).
     Mux,
+    /// Stage `'sei'` (T2330 M2+M3): in-stream CEA-608 embed over the
+    /// mux partial (`crate::export::embed_sei_into_mp4_file` into
+    /// the captioned partial; no ffmpeg spawn, no observer reports
+    /// beyond the stage-endpoint floors). Runs only when the plan
+    /// carries a non-empty `sei_schedule`; skipped entirely
+    /// otherwise.
+    Sei,
 }
 
 /// Spec progress weight of one native stage (EXPORT §6, with the
@@ -3599,12 +3690,19 @@ pub enum NativeExportStage {
 /// `'stabilize'` stage runs it takes 10% from `'video'` (70% + 10%
 /// stabilize), so every pre-existing row is byte-identical:
 /// stabilization is the only conditional slice that renormalises
-/// the already-pinned weights.
+/// the already-pinned weights. When the `'sei'` stage runs (T2330)
+/// it takes half of the mux slice -- carved from `'mux'` only, the
+/// vidstab precedent -- so mux and sei each carry half of what mux
+/// alone would carry (5% + 5% without loudness, 2.5% + 2.5% with),
+/// and every row without `'sei'` is byte-identical.
 fn native_stage_weight(
     stage: NativeExportStage,
     loudness_runs: bool,
     stabilization_runs: bool,
+    sei_runs: bool,
 ) -> f32 {
+    // The mux slice before any sei carve.
+    let mux_slice = if loudness_runs { 0.05 } else { 0.10 };
     match stage {
         NativeExportStage::Stabilize => 0.10,
         NativeExportStage::Mixdown => 0.10,
@@ -3617,12 +3715,13 @@ fn native_stage_weight(
             }
         }
         NativeExportStage::Mux => {
-            if loudness_runs {
-                0.05
+            if sei_runs {
+                mux_slice / 2.0
             } else {
-                0.10
+                mux_slice
             }
         }
+        NativeExportStage::Sei => mux_slice / 2.0,
     }
 }
 
@@ -3656,19 +3755,29 @@ pub fn stage_progress01(
     }
     let loudness_runs = stages_run.contains(&NativeExportStage::Loudness);
     let stabilization_runs = stages_run.contains(&NativeExportStage::Stabilize);
+    let sei_runs = stages_run.contains(&NativeExportStage::Sei);
     let total: f32 = stages_run
         .iter()
-        .map(|stage| native_stage_weight(*stage, loudness_runs, stabilization_runs))
+        .map(|stage| {
+            native_stage_weight(*stage, loudness_runs, stabilization_runs, sei_runs)
+        })
         .sum();
     if !(total > 0.0) {
         return 0.0;
     }
     let mut completed: f32 = stages_run[..stage_index]
         .iter()
-        .map(|stage| native_stage_weight(*stage, loudness_runs, stabilization_runs))
+        .map(|stage| {
+            native_stage_weight(*stage, loudness_runs, stabilization_runs, sei_runs)
+        })
         .sum();
     completed += clamp_progress01(stage_fraction)
-        * native_stage_weight(stages_run[stage_index], loudness_runs, stabilization_runs);
+        * native_stage_weight(
+            stages_run[stage_index],
+            loudness_runs,
+            stabilization_runs,
+            sei_runs,
+        );
     clamp_progress01(completed / total)
 }
 
@@ -3815,7 +3924,10 @@ fn native_loudness_fallback_warning(stage_error: &str) -> String {
 /// started, never a queue concern). [`run_next_in_background_native`]
 /// carries it onto the worker thread; the job itself still supplies
 /// the [`ExportSettings`] (output path/format/audio bitrate) at
-/// claim time, exactly like the legacy runners.
+/// claim time, exactly like the legacy runners. The T2330
+/// `sei_schedule` carrier rides the same struct (populated app-side
+/// after the `From` tuple conversion, which yields `None` -- see
+/// the field docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeExportPlan {
     /// Video clips for stage `'video'`, in concat (slice) order.
@@ -3830,6 +3942,21 @@ pub struct NativeExportPlan {
     /// observed mixdown runner derives its own denominator from its
     /// clips, and loudness reports coarse internal fractions.
     pub duration_sec: f64,
+    /// Per-frame CEA-608 schedule for stage `'sei'` (T2330 M2+M3):
+    /// `Some` of a non-empty map runs the embed between `'mux'` and
+    /// `'finish'`; `None` (the [`Self::new`] / `From`-tuple default)
+    /// or `Some` of an empty map skips the stage entirely. App
+    /// wiring follow-up (exact hunks in the T2330 report): the app
+    /// extractor path builds the plan via `NativeExportPlan::from`
+    /// (tuple), which yields `None` here, so until the app computes
+    /// `crate::captions::caption_frame_schedule(cues, settings.fps)`
+    /// from the project subtitles when
+    /// `ExportSettings::sei_embed` is set and assigns it (directly
+    /// or via [`Self::with_sei_schedule`]) before
+    /// `run_next_in_background_native`, this stage is dormant on the
+    /// queue path. (The `crate::export` one-call orchestrator
+    /// already populates its twin carrier from the same flag.)
+    pub sei_schedule: Option<BTreeMap<u64, crate::captions::Cc608Pair>>,
 }
 
 impl NativeExportPlan {
@@ -3845,16 +3972,38 @@ impl NativeExportPlan {
             video_clips,
             audio_clips,
             duration_sec,
+            sei_schedule: None,
         }
+    }
+
+    /// Attach the stage `'sei'` schedule (T2330 M2+M3), builder form
+    /// of assigning [`Self::sei_schedule`] directly (the existing
+    /// `with_*` precedent on [`ExportRunner`]). `None` and empty
+    /// schedules both skip the stage (see [`Self::stages_run`]).
+    pub fn with_sei_schedule(
+        mut self,
+        sei_schedule: Option<BTreeMap<u64, crate::captions::Cc608Pair>>,
+    ) -> Self {
+        self.sei_schedule = sei_schedule;
+        self
+    }
+
+    /// Whether stage `'sei'` runs for this plan: the schedule is
+    /// present and non-empty (the stage gate; the embed fn itself
+    /// errors on an empty schedule, so this predicate is what makes
+    /// empty a no-op rather than a failure).
+    fn sei_runs(&self) -> bool {
+        self.sei_schedule.as_ref().is_some_and(|schedule| !schedule.is_empty())
     }
 
     /// The stages this plan runs, in order, for a loudnorm toggle:
     /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
     /// toggle is on *and* there are audio clips to measure,
-    /// `'video'` and `'mux'` always.
+    /// `'video'` and `'mux'` always, `'sei'` iff
+    /// [`Self::sei_runs`] (after `'mux'`, before `'finish'`).
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
-        let mut stages = Vec::with_capacity(5);
+        let mut stages = Vec::with_capacity(6);
         if self
             .video_clips
             .iter()
@@ -3870,6 +4019,9 @@ impl NativeExportPlan {
         }
         stages.push(NativeExportStage::Video);
         stages.push(NativeExportStage::Mux);
+        if self.sei_runs() {
+            stages.push(NativeExportStage::Sei);
+        }
         stages
     }
 }
@@ -3905,9 +4057,10 @@ impl From<(Vec<crate::export::ExportClipSpec>, Vec<crate::audio_mixdown::Mixdown
 /// outcome writes back as `Done` / `Failed` (stage-named) /
 /// `Cancelled` when the runner's cancel flag stopped the run
 /// ([`EXPORT_CANCELLED_ERROR`] is never recorded as `Failed`). A
-/// loudness degradation recorded in the runner's warning slot is
-/// copied onto the job via [`ExportQueue::set_warning`] (T1451)
-/// before that write-back, so it survives on the terminal job. The
+/// loudness degradation (or stage `'sei'` embed warnings, T2330)
+/// recorded in the runner's warning slot is copied onto the job via
+/// [`ExportQueue::set_warning`] (T1451) before that write-back, so
+/// it survives on the terminal job. The
 /// returned handle yields the claimed job's id; `None` (a job
 /// already running, an empty queue, or a thread-spawn failure with
 /// the claim restored to `Queued`) drops `plan` uncalled and spawns
@@ -7600,6 +7753,104 @@ mod tests {
     }
 
     #[test]
+    fn native_sei_stage_selection_and_weights() {
+        use NativeExportStage::{Loudness, Mixdown, Mux, Sei, Video};
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        let schedule = |pairs: &[(u64, crate::captions::Cc608Pair)]| {
+            Some(pairs.iter().copied().collect::<BTreeMap<_, _>>())
+        };
+
+        // The From-tuple conversion yields no schedule (stage
+        // dormant until the app threads one in -- the documented
+        // follow-up), and `new` agrees.
+        let from_tuple: NativeExportPlan = (
+            vec![native_video_clip()],
+            vec![native_audio_clip()],
+            2.0,
+        )
+            .into();
+        assert_eq!(from_tuple.sei_schedule, None);
+        assert!(!from_tuple.sei_runs());
+        assert_eq!(
+            from_tuple.stages_run(true),
+            vec![Mixdown, Loudness, Video, Mux]
+        );
+
+        // 'sei' runs after 'mux' iff the schedule is non-empty;
+        // None and empty are both the byte-identical no-op gate.
+        let with = |sei_schedule| {
+            native_plan(true).with_sei_schedule(sei_schedule)
+        };
+        assert_eq!(
+            with(schedule(&[(0, (0x94, 0x2c))])).stages_run(true),
+            vec![Mixdown, Loudness, Video, Mux, Sei]
+        );
+        assert_eq!(
+            with(Some(BTreeMap::new())).stages_run(true),
+            vec![Mixdown, Loudness, Video, Mux]
+        );
+        assert_eq!(with(None).stages_run(true), vec![Mixdown, Loudness, Video, Mux]);
+        // Video-only plans thread it the same way.
+        assert_eq!(
+            native_plan(false)
+                .with_sei_schedule(schedule(&[(3, (0x94, 0x2c))]))
+                .stages_run(false),
+            vec![Video, Mux, Sei]
+        );
+
+        // Weights: sei takes half the mux slice (carved from mux
+        // only). Video-only with sei, no loudness: video .80 /
+        // mux .05 / sei .05, renormalised over .90 -- the video
+        // boundary is unchanged from the no-sei row.
+        let run = [Video, Mux, Sei];
+        assert!(approx(stage_progress01(0, &run, 1.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 0.0), 0.80 / 0.90));
+        assert!(approx(stage_progress01(1, &run, 1.0), 0.85 / 0.90));
+        assert!(approx(stage_progress01(2, &run, 0.0), 0.85 / 0.90));
+        assert!(approx(stage_progress01(2, &run, 1.0), 1.0));
+        // Loudness row with sei: mux slice is 5%, so mux/sei carry
+        // 2.5% each and the row still sums to exactly 100%:
+        // .10 / .05 / .80 / .025 / .025.
+        let run = [Mixdown, Loudness, Video, Mux, Sei];
+        assert!(approx(stage_progress01(3, &run, 1.0), 0.975));
+        assert!(approx(stage_progress01(4, &run, 0.0), 0.975));
+        assert!(approx(stage_progress01(4, &run, 1.0), 1.0));
+        // Monotonic across the mux -> sei boundary.
+        let mut last = 0.0_f32;
+        let mut seen: Vec<f32> = Vec::new();
+        for index in 0..run.len() {
+            forward_native_progress(&mut last, &run, index, 1.0, &mut |value: f32| {
+                seen.push(value);
+            });
+        }
+        assert!(
+            seen.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{seen:?}"
+        );
+        assert!(approx(*seen.last().expect("reports"), 1.0));
+    }
+
+    #[test]
+    fn export_settings_snapshot_carries_sei_embed_and_defaults_old_json() {
+        // The flag round-trips through the persisted shadow DTO.
+        let mut settings = settings("out.mp4");
+        settings.sei_embed = true;
+        let snapshot = ExportSettingsSnapshot::from_settings(&settings);
+        assert!(snapshot.sei_embed);
+        assert!(snapshot.to_settings().expect("round trip").sei_embed);
+
+        // Snapshots written before the field existed load as false
+        // (compatible `#[serde(default)]` extension).
+        let old: ExportSettingsSnapshot = serde_json::from_str(
+            "{\"output_path\":\"x.mp4\",\"width\":1280,\"height\":720,\"fps\":30.0,\
+             \"video_bitrate_kbps\":5000,\"audio_bitrate_kbps\":192,\"format\":\"mp4\"}",
+        )
+        .expect("old snapshot loads");
+        assert!(!old.sei_embed);
+        assert!(!old.to_settings().expect("old converts").sei_embed);
+    }
+
+    #[test]
     fn native_loudness_fallback_warning_names_stage_once_and_raw_mixdown() {
         let warning = native_loudness_fallback_warning(
             "stage 'loudness': measure failed: ffmpeg not found: /nope/ffmpeg",
@@ -7715,6 +7966,61 @@ mod tests {
         let label = queue_stats_label(&queue);
         assert_eq!(label, "0 queued · 0 running · 0 done · 1 cancelled");
         assert!(!label.contains("failed"), "{label}");
+    }
+
+    #[test]
+    fn queue_summary_line_is_exact_three_segment_projection() {
+        // `QueueStats` fields are pub (cf. the `queue_stats` literal
+        // assertions above), so cases are built directly. All three
+        // segments always render; running/cancelled/total are ignored.
+        for (stats, expected) in [
+            (
+                QueueStats {
+                    queued: 0,
+                    running: 0,
+                    done: 0,
+                    failed: 0,
+                    cancelled: 0,
+                    total: 0,
+                },
+                "0 queued · 0 done · 0 failed",
+            ),
+            (
+                QueueStats {
+                    queued: 2,
+                    running: 1,
+                    done: 3,
+                    failed: 1,
+                    cancelled: 2,
+                    total: 9,
+                },
+                "2 queued · 3 done · 1 failed",
+            ),
+            (
+                QueueStats {
+                    queued: 0,
+                    running: 0,
+                    done: 0,
+                    failed: 4,
+                    cancelled: 0,
+                    total: 4,
+                },
+                "0 queued · 0 done · 4 failed",
+            ),
+            (
+                QueueStats {
+                    queued: 7,
+                    running: 3,
+                    done: 0,
+                    failed: 0,
+                    cancelled: 1,
+                    total: 11,
+                },
+                "7 queued · 0 done · 0 failed",
+            ),
+        ] {
+            assert_eq!(queue_summary_line(stats), expected, "{stats:?}");
+        }
     }
 
     #[test]

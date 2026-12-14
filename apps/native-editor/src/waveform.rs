@@ -116,12 +116,14 @@ pub const METER_HEIGHT: f32 = 12.0;
 /// (T2257, theme audit finding 3): the meter track and the waveform
 /// scope background — the two full-rect fills that used to hardcode
 /// the dark slate [`METER_BACKGROUND_COLOR`] /
-/// [`WAVEFORM_SCOPE_BACKGROUND_COLOR`] in both themes.
+/// [`WAVEFORM_SCOPE_BACKGROUND_COLOR`] in both themes. T2355 adds
+/// the overview minimap's min/max spans (and its center axis, which
+/// shares the min colour): [`OVERVIEW_MIN_COLOR`] likewise stayed a
+/// dark slate in the light theme.
 /// Semantic/data colours are deliberately NOT in here: the played /
 /// unplayed bars, the meter green/yellow/red zones, the overview
-/// min/max spans and viewport stroke, and the scope's pure RGB
-/// channel paints keep their hues in both themes (see
-/// [`waveform_slab_colors`]).
+/// viewport stroke, and the scope's pure RGB channel paints keep
+/// their hues in both themes (see [`waveform_slab_colors`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WaveformSlabColors {
     /// Meter track behind the filled portion ([`render_meter`]).
@@ -129,6 +131,14 @@ pub(crate) struct WaveformSlabColors {
     /// Background slab behind the waveform-scope bins
     /// ([`paint_waveform_scope`]).
     pub(crate) scope_background: egui::Color32,
+    /// Overview minimap inner `min` span and center axis (dark
+    /// branch: the legacy [`OVERVIEW_MIN_COLOR`]; see
+    /// [`paint_waveform_overview`]).
+    pub(crate) overview_min: egui::Color32,
+    /// Overview minimap full `max` span (dark branch:
+    /// [`OVERVIEW_MAX_COLOR`], i.e. [`UNPLAYED_COLOR`]; see
+    /// [`paint_waveform_overview`]).
+    pub(crate) overview_max: egui::Color32,
 }
 
 /// Blend `color` toward black by `amount` (0 = unchanged, 1 = black);
@@ -147,19 +157,29 @@ fn slab_darken(color: egui::Color32, amount: f32) -> egui::Color32 {
 /// light branch seeds from [`egui::Visuals::light`] fields the way
 /// `timeline_palette` (T2235) seeds its light surfaces —
 /// `code_bg_color` darkened for the inset meter track,
-/// `panel_fill` darkened for the large scope slab. Callers thread
-/// `ui.visuals().dark_mode` at paint entry. Pure.
+/// `panel_fill` darkened for the large scope slab. T2355: the
+/// overview fields follow the same pattern — dark branch the legacy
+/// [`OVERVIEW_MIN_COLOR`] / [`OVERVIEW_MAX_COLOR`] (the latter being
+/// [`UNPLAYED_COLOR`]), light branch `code_bg_color` darkened more
+/// strongly (`0.30` for the lighter `max` reach, `0.50` for the
+/// darker `min` core, so the min/max hierarchy is preserved) because
+/// those 1px spans paint on the light ruler background. Callers
+/// thread `ui.visuals().dark_mode` at paint entry. Pure.
 pub(crate) fn waveform_slab_colors(dark: bool) -> WaveformSlabColors {
     if dark {
         WaveformSlabColors {
             meter_background: METER_BACKGROUND_COLOR,
             scope_background: WAVEFORM_SCOPE_BACKGROUND_COLOR,
+            overview_min: OVERVIEW_MIN_COLOR,
+            overview_max: OVERVIEW_MAX_COLOR,
         }
     } else {
         let visuals = egui::Visuals::light();
         WaveformSlabColors {
             meter_background: slab_darken(visuals.code_bg_color, 0.10),
             scope_background: slab_darken(visuals.panel_fill, 0.07),
+            overview_min: slab_darken(visuals.code_bg_color, 0.50),
+            overview_max: slab_darken(visuals.code_bg_color, 0.30),
         }
     }
 }
@@ -675,13 +695,18 @@ pub fn overview_peaks_from_spans(
 /// Minimap column color for the full mirrored `max` span of a column
 /// (see [`paint_waveform_overview`]): reuses [`UNPLAYED_COLOR`], the
 /// not-yet-played bar color, so the overview matches the main waveform
-/// palette.
+/// palette. Legacy dark value (T2355); paint actually uses
+/// [`WaveformSlabColors::overview_max`] from [`waveform_slab_colors`],
+/// which equals this in the dark branch.
 pub const OVERVIEW_MAX_COLOR: egui::Color32 = UNPLAYED_COLOR;
 
 /// Minimap column color for the inner mirrored `min` span of a column
-/// (see [`paint_waveform_overview`]): a darker slate than
-/// [`OVERVIEW_MAX_COLOR`], so the guaranteed minimum magnitude reads as
-/// a darker core inside the lighter peak reach.
+/// (and the center axis; see [`paint_waveform_overview`]): a darker
+/// slate than [`OVERVIEW_MAX_COLOR`], so the guaranteed minimum
+/// magnitude reads as a darker core inside the lighter peak reach.
+/// Legacy dark value (T2355); paint actually uses
+/// [`WaveformSlabColors::overview_min`] from [`waveform_slab_colors`],
+/// which equals this in the dark branch.
 pub const OVERVIEW_MIN_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4b, 0x55, 0x63);
 
 /// Minimap viewport overlay color (see [`paint_waveform_overview`]):
@@ -738,13 +763,17 @@ pub(crate) fn overview_viewport_rect(
 /// to `rect`). The viewport offsets come from
 /// `overview_viewport_rect(rect.size(), ..)`, i.e. adapted to the
 /// rect's own width. A degenerate rect (non-finite or non-positive
-/// width/height) paints nothing.
+/// width/height) paints nothing. The axis/`min`/`max` spans use
+/// `colors.overview_min` / `colors.overview_max` (T2355; entry points
+/// thread `waveform_slab_colors(ui.visuals().dark_mode)`); the
+/// viewport stroke keeps [`OVERVIEW_VIEWPORT_COLOR`] in both themes.
 fn paint_waveform_overview_painter(
     painter: &egui::Painter,
     rect: egui::Rect,
     peaks: &[f32],
     view_start01: f32,
     view_end01: f32,
+    colors: WaveformSlabColors,
 ) {
     if !rect.width().is_finite()
         || !rect.height().is_finite()
@@ -763,7 +792,7 @@ fn paint_waveform_overview_painter(
             egui::pos2(rect.left(), center_y),
             egui::pos2(rect.right(), center_y),
         ],
-        egui::Stroke::new(1.0, OVERVIEW_MIN_COLOR),
+        egui::Stroke::new(1.0, colors.overview_min),
     );
 
     // One overview column per pixel across the width, capped exactly
@@ -784,7 +813,7 @@ fn paint_waveform_overview_painter(
                     egui::pos2(x, center_y - hi * half_height),
                     egui::pos2(x, center_y + hi * half_height),
                 ],
-                egui::Stroke::new(1.0, OVERVIEW_MAX_COLOR),
+                egui::Stroke::new(1.0, colors.overview_max),
             );
             if lo > 0.0 {
                 painter.line_segment(
@@ -792,7 +821,7 @@ fn paint_waveform_overview_painter(
                         egui::pos2(x, center_y - lo * half_height),
                         egui::pos2(x, center_y + lo * half_height),
                     ],
-                    egui::Stroke::new(1.0, OVERVIEW_MIN_COLOR),
+                    egui::Stroke::new(1.0, colors.overview_min),
                 );
             }
         }
@@ -836,18 +865,21 @@ fn paint_waveform_overview_painter(
 /// `0.0..=1.0` (sanitized by `overview_columns`), with no sign to
 /// preserve, so each column is drawn symmetrically about the
 /// horizontal center line (`center_y = rect.center().y`, spanning the
-/// full width, painted first in [`OVERVIEW_MIN_COLOR`] so silent
-/// columns still sit on the axis). For column `i` at
-/// `x = rect.left() + (i + 0.5) * rect.width() / columns`, with
-/// `half = rect.height() / 2`:
+/// full width, painted first in the theme-aware
+/// [`WaveformSlabColors::overview_min`] (dark branch:
+/// [`OVERVIEW_MIN_COLOR`]) so silent columns still sit on the axis).
+/// For column `i` at `x = rect.left() + (i + 0.5) * rect.width() /
+/// columns`, with `half = rect.height() / 2`:
 ///
 /// - the `max` span is a vertical `line_segment` from
 ///   `(x, center_y - max * half)` to `(x, center_y + max * half)` in
-///   [`OVERVIEW_MAX_COLOR`] — the mirrored peak reach;
+///   [`WaveformSlabColors::overview_max`] (dark branch:
+///   [`OVERVIEW_MAX_COLOR`]) — the mirrored peak reach;
 /// - the `min` span is then drawn on top as a vertical
 ///   `line_segment` from `(x, center_y - min * half)` to
 ///   `(x, center_y + min * half)` in the darker
-///   [`OVERVIEW_MIN_COLOR`]. Since `min <= max`, this inner segment
+///   [`WaveformSlabColors::overview_min`] (dark branch:
+///   [`OVERVIEW_MIN_COLOR`]). Since `min <= max`, this inner segment
 ///   is a subset of the `max` span: a darker core of guaranteed
 ///   magnitude inside the lighter reach (when `min == max` it
 ///   coincides with the `max` span; when `min == 0` it is a point on
@@ -886,7 +918,15 @@ pub fn paint_waveform_overview(
     // Delegate to the shared painter (also behind
     // `paint_waveform_overview_in_rect`) with the allocated rect.
     let painter = ui.painter().with_clip_rect(rect);
-    paint_waveform_overview_painter(&painter, rect, peaks, view_start01, view_end01);
+    let slab_colors = waveform_slab_colors(ui.visuals().dark_mode);
+    paint_waveform_overview_painter(
+        &painter,
+        rect,
+        peaks,
+        view_start01,
+        view_end01,
+        slab_colors,
+    );
     response
 }
 
@@ -899,7 +939,9 @@ pub fn paint_waveform_overview(
 /// if the surrounding layout needs it.
 ///
 /// Geometry, colors, and clipping mirror `paint_waveform_overview`
-/// exactly (shared `paint_waveform_overview_painter`): drawing goes
+/// exactly (shared `paint_waveform_overview_painter`, with the
+/// theme-aware overview colours threaded from
+/// `ui.visuals().dark_mode` at this entry): drawing goes
 /// through `ui.painter().with_clip_rect(rect)` — the center axis,
 /// one mirrored min/max `line_segment` column per pixel across the
 /// width (column count `ceil(rect.width())` capped at
@@ -918,7 +960,15 @@ pub fn paint_waveform_overview_in_rect(
     view_end01: f32,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
-    paint_waveform_overview_painter(&painter, rect, peaks, view_start01, view_end01);
+    let slab_colors = waveform_slab_colors(ui.visuals().dark_mode);
+    paint_waveform_overview_painter(
+        &painter,
+        rect,
+        peaks,
+        view_start01,
+        view_end01,
+        slab_colors,
+    );
 }
 
 // --- video waveform scope (MIGRATION 3.3.8) --------------------------------
@@ -4998,7 +5048,7 @@ mod tests {
         }
     }
 
-    // -- theme slab colours (T2257) --------------------------------------
+    // -- theme slab colours (T2257, overview T2355) -----------------------
     // Dark branch = the exact legacy hardcoded slab fills, so dark
     // rendering is pixel-identical; light branch is seeded from
     // `Visuals::light()` fields like `timeline_palette` (T2235).
@@ -5016,6 +5066,20 @@ mod tests {
             colors.scope_background,
             egui::Color32::from_rgb(0x33, 0x3a, 0x45)
         );
+        // T2355 overview fields: dark branch is the exact legacy
+        // constants (`max` reuses the unplayed bar colour).
+        assert_eq!(colors.overview_min, OVERVIEW_MIN_COLOR);
+        assert_eq!(
+            colors.overview_min,
+            egui::Color32::from_rgb(0x4b, 0x55, 0x63)
+        );
+        assert_eq!(colors.overview_max, OVERVIEW_MAX_COLOR);
+        assert_eq!(colors.overview_max, UNPLAYED_COLOR);
+        assert_eq!(
+            colors.overview_max,
+            egui::Color32::from_rgb(0x8a, 0x94, 0xa6)
+        );
+        assert_ne!(colors.overview_min, colors.overview_max);
     }
 
     #[test]
@@ -5025,6 +5089,8 @@ mod tests {
         assert_ne!(light, dark);
         assert_ne!(light.meter_background, dark.meter_background);
         assert_ne!(light.scope_background, dark.scope_background);
+        assert_ne!(light.overview_min, dark.overview_min);
+        assert_ne!(light.overview_max, dark.overview_max);
         // Seeded from the stock light visuals (timeline_palette-style
         // panel/code_bg darkening), not fixed constants.
         let visuals = egui::Visuals::light();
@@ -5036,6 +5102,17 @@ mod tests {
             light.scope_background,
             slab_darken(visuals.panel_fill, 0.07)
         );
+        // T2355 overview fields: `code_bg_color` darkened for the
+        // light ruler background — stronger than the slab amounts
+        // above, since these are 1px spans, not slab fills.
+        assert_eq!(
+            light.overview_max,
+            slab_darken(visuals.code_bg_color, 0.30)
+        );
+        assert_eq!(
+            light.overview_min,
+            slab_darken(visuals.code_bg_color, 0.50)
+        );
         // Light slabs stay light: every channel sits above the legacy
         // dark slate instead of staying a dark island in the light theme.
         assert!(light.meter_background.r() > dark.meter_background.r());
@@ -5044,6 +5121,16 @@ mod tests {
         assert!(light.scope_background.r() > dark.scope_background.r());
         assert!(light.scope_background.g() > dark.scope_background.g());
         assert!(light.scope_background.b() > dark.scope_background.b());
+        // T2355: the light min core no longer stays the legacy dark
+        // slate (every channel above it), yet the min/max hierarchy
+        // is preserved — min stays the darker core inside max.
+        assert!(light.overview_min.r() > dark.overview_min.r());
+        assert!(light.overview_min.g() > dark.overview_min.g());
+        assert!(light.overview_min.b() > dark.overview_min.b());
+        assert_ne!(light.overview_min, light.overview_max);
+        assert!(light.overview_min.r() < light.overview_max.r());
+        assert!(light.overview_min.g() < light.overview_max.g());
+        assert!(light.overview_min.b() < light.overview_max.b());
     }
 
     #[test]

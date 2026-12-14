@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Launch window background (T2375): shown by the Android window
+         before the first NativeActivity/eframe frame is presented.
+         Must match the colour that first frame paints, otherwise the
+         pre-frame window flashes light against the dark app.
+
+         Source: egui 0.29 `Visuals::dark()` (`settings::apply_theme`,
+         apps/native-editor/src/settings.rs:1944-1949) sets
+         `panel_fill`/`window_fill` to `Color32::from_gray(27)`; the
+         app's single `CentralPanel` (src/app.rs) fills with
+         `panel_fill`. 27 decimal = 0x1B, so opaque #1B1B1B.
+         Dark is also the app default: `Settings::theme_dark` defaults
+         to `true` (src/settings.rs:369-373) and `theme_auto` to
+         `false`. The app does not override eframe's `clear_color`, so
+         the pre-panel clear is dark too — no light colour precedes
+         #1B1B1B in the first presented frame. -->
+    <color name="launch_window_background">#FF1B1B1B</color>
+
+</resources>

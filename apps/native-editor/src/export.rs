@@ -90,6 +90,21 @@
 //! `NativeExportStage::Stabilize`); clips with stabilization
 //! disabled/absent take no stage and spawn no probe.
 //!
+//! In-stream CEA-608 caption embed (T2330 M2+M3, stage `'sei'`):
+//! [`embed_sei_into_mp4_file`] is the file-level port of web
+//! `caption-sei-embed.ts` -- it grows the captioned samples of a
+//! finished MP4 with A/53 SEI NALs (built by
+//! `crate::captions::build_cea608_sei_nal` /
+//! `insert_sei_into_avcc_sample_with_length_size`) and patches the
+//! sample tables in place, re-encoding nothing.
+//! [`run_native_export_stages`] runs it between `'mux'` and
+//! `'finish'` when [`NativeExportStages::sei_schedule`] is
+//! non-empty (from [`ExportSettings::sei_embed`] via
+//! `crate::captions::caption_frame_schedule` in
+//! [`run_native_export_with_options`]); the queue runner mirrors it
+//! as `NativeExportStage::Sei` off
+//! `crate::export_queue::NativeExportPlan::sei_schedule`.
+//!
 //! Future-compositing pure builders (no wiring in this change):
 //! [`concat_filter_complex`] and [`audio_mixdown_filter_complex`] build
 //! exact `-filter_complex` strings, and [`build_mixdown_args`] builds the
@@ -172,7 +187,7 @@
 //! for PNG files a caller has already rendered; this module does not
 //! render frames or write those files.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -269,6 +284,24 @@ pub struct ExportSettings {
     pub audio_bitrate_kbps: u32,
     /// Output container (MP4 by default; see [`ExportFormat`]).
     pub format: ExportFormat,
+    /// Embed CEA-608 captions in-stream as A/53 SEI (T2330 M2+M3):
+    /// the post-mux stage `'sei'` ([`embed_sei_into_mp4_file`]) writes
+    /// one cc_data SEI NAL into every captioned video sample of the
+    /// muxed MP4 without re-encoding. `false` (the [`Default`]) skips
+    /// the stage entirely. When `true`, the one-call orchestrators
+    /// ([`run_native_export_with_options`]) build the per-frame
+    /// schedule from the project's subtitles at [`Self::fps`] via
+    /// `crate::captions::caption_frame_schedule` (an empty schedule
+    /// errors there -- nothing to embed -- rather than shipping
+    /// silently uncaptioned); the queue path carries the schedule on
+    /// `crate::export_queue::NativeExportPlan::sei_schedule` instead
+    /// (app wiring is a follow-up, see that field). Only 29.97/30 fps
+    /// and MP4 outputs can embed; anything else fails named at stage
+    /// `'sei'`. The export dialog toggle is app-layer follow-up (the
+    /// dialog is outside this module's change); the flag exists here
+    /// so settings/snapshots carry the intent. No ffmpeg argv reads
+    /// this field.
+    pub sei_embed: bool,
 }
 
 impl Default for ExportSettings {
@@ -281,6 +314,7 @@ impl Default for ExportSettings {
             video_bitrate_kbps: 5000,
             audio_bitrate_kbps: 192,
             format: ExportFormat::Mp4,
+            sei_embed: false,
         }
     }
 }
@@ -3915,6 +3949,7 @@ fn sanitize_temp_label(label: &str) -> String {
 /// loudnorm.wav     stage 'loudness' output (when loudnorm runs)
 /// video.mp4|mkv    stage 'video' output (extension from the format)
 /// final.partial    stage 'mux' output, promoted by `finish`
+/// captioned.partial stage 'sei' output (only when it runs)
 /// captions.ass     Phase 3 only (§10)
 /// ```
 ///
@@ -4012,6 +4047,17 @@ impl TempExportDir {
     /// directory.
     pub fn stabilized_clip_path(&self, clip_index: usize) -> PathBuf {
         self.path.join(format!("stabilized-{clip_index}.mp4"))
+    }
+
+    /// Stage `'sei'` output (T2330 M2+M3): the captioned copy of
+    /// stage `'mux'`'s [`Self::partial_output_path`] after
+    /// [`embed_sei_into_mp4_file`] grows the captioned samples
+    /// (`captioned.partial`, always inside this temp dir). Only
+    /// produced when the sei stage runs (a non-empty schedule); the
+    /// `'finish'` promotion then consumes this path instead of the
+    /// mux partial. Dies with the directory.
+    pub fn captioned_partial_path(&self) -> PathBuf {
+        self.path.join("captioned.partial")
     }
 
     /// Stage `'mux'` scratch output: always `final.partial` *inside*
@@ -4136,6 +4182,20 @@ pub struct NativeExportStages {
     /// happen here: [`run_native_export_with_options`] gates it, and
     /// the dialog gate remains the app-level double-gate.
     pub burn_in_ass: Option<PathBuf>,
+    /// Per-frame CEA-608 schedule for stage `'sei'` (T2330 M2+M3,
+    /// between `'mux'` and `'finish'`): `Some(schedule)` with a
+    /// non-empty schedule runs [`embed_sei_into_mp4_file`] over the
+    /// mux partial into [`TempExportDir::captioned_partial_path`],
+    /// which `'finish'` then promotes. `None` (the [`Default`]) or
+    /// `Some` of an empty map skips the stage entirely (byte-identical
+    /// mux output -- the stage gate, not the embed fn, owns the
+    /// empty-schedule no-op, because the embed fn itself errors on an
+    /// empty schedule exactly like web). Build schedules with
+    /// `crate::captions::caption_frame_schedule` (parity-applied
+    /// pairs, frame index from time 0). The schedule is borrowed by
+    /// value into this struct, so callers must not mutate it while
+    /// the orchestration runs.
+    pub sei_schedule: Option<BTreeMap<u64, crate::captions::Cc608Pair>>,
 }
 
 /// Run the native export pipeline end to end into a caller-owned
@@ -4160,7 +4220,18 @@ pub struct NativeExportStages {
 /// stage 'mux'       run_final_mux_stage(video, wav_opt, partial)
 ///                   wav_opt = loudnorm WAV if the loudness stage ran,
 ///                   else the mixdown WAV if produced, else None
-/// stage 'finish'    TempExportDir::finish(partial, output)
+/// stage 'sei'       (only when `stages.sei_schedule` is a non-empty
+///                   schedule) embed_sei_into_mp4_file(partial,
+///                   temp.captioned_partial_path(), schedule,
+///                   settings.fps) -- T2330 M2+M3, in-stream CEA-608
+///                   SEI written into the muxed MP4 with no re-encode;
+///                   its errors are already `stage 'sei': `-prefixed
+///                   by the embed fn and propagate verbatim, and its
+///                   report warnings have no channel at this layer
+///                   (the queue integrator owns the job warning slot,
+///                   like the loudness fallback)
+/// stage 'finish'    TempExportDir::finish(partial or the captioned
+///                   partial when stage 'sei' ran, output)
 /// ```
 ///
 /// Error naming (spec §8: every failure prefixed `stage '{name}': `
@@ -4278,8 +4349,23 @@ pub fn run_native_export_stages(
     let partial = temp.partial_output_path(output);
     run_final_mux_stage(ffmpeg, &video_path, wav_opt, &partial, settings)?;
 
+    // Stage 'sei' (T2330 M2+M3) -- only for a non-empty schedule;
+    // `None`/empty is a byte-identical no-op clone of the mux
+    // partial (the embed fn itself would error on an empty
+    // schedule; the gate owns the no-op). Its errors are already
+    // `stage 'sei': `-prefixed by the embed fn. Report warnings are
+    // dropped at this layer (no warning channel here -- see docs).
+    let mut finish_source = partial;
+    if let Some(schedule) = &stages.sei_schedule {
+        if !schedule.is_empty() {
+            let captioned = temp.captioned_partial_path();
+            embed_sei_into_mp4_file(&finish_source, &captioned, schedule, settings.fps)?;
+            finish_source = captioned;
+        }
+    }
+
     // Stage 'finish' -- promote the partial over the user's output.
-    TempExportDir::finish(&partial, output)
+    TempExportDir::finish(&finish_source, output)
 }
 
 /// Run a native timeline export end to end for `project`
@@ -4386,6 +4472,33 @@ pub fn run_native_export_with_options(
         settings.width,
         settings.height,
     )?;
+    // Stage 'sei' schedule (T2330 M2+M3): computed purely from the
+    // project's subtitles at `settings.fps` when the settings flag
+    // is on, before any probe/spawn (validation-before-spawn). The
+    // schedule builder's web-verbatim rate error and the
+    // nothing-to-embed error are named `stage 'extract': ` here,
+    // like the extraction failures above; a request that cannot
+    // embed is never silently dropped. `CaptionCueView::from_model`
+    // drops model-only fields (words/style/track) the SCC encoder
+    // does not read.
+    let sei_schedule = if settings.sei_embed {
+        let cues: Vec<crate::captions::CaptionCueView> = project
+            .timeline
+            .subtitles
+            .iter()
+            .map(crate::captions::CaptionCueView::from_model)
+            .collect();
+        let schedule = crate::captions::caption_frame_schedule(&cues, settings.fps)
+            .map_err(|error| format!("stage 'extract': {error}"))?;
+        if schedule.is_empty() {
+            return Err(
+                "stage 'extract': The caption track has no CEA-608 data to embed.".to_string(),
+            );
+        }
+        Some(schedule)
+    } else {
+        None
+    };
     if burn_in_ass.is_some() {
         let subtitles_available = editor_core::ffmpeg::probe_filter_names(ffmpeg)
             .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
@@ -4407,9 +4520,861 @@ pub fn run_native_export_with_options(
         &NativeExportStages {
             loudness_two_pass,
             burn_in_ass: burn_in_ass.map(Path::to_path_buf),
+            sei_schedule,
         },
     )?;
     Ok(())
+}
+
+/// Outcome of [`embed_sei_into_mp4_file`] (stage `'sei'`, T2330
+/// M2+M3): the native mirror of web `EmbedCea608Result`
+/// (`caption-sei-embed.ts:34-40`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeiEmbedReport {
+    /// Video samples whose presentation frame carried a schedule
+    /// pair (the pair lookup hit, before the sample-insert attempt;
+    /// a sample the AVCC inserter declines -- already carrying an
+    /// A/53 SEI, or no VCL NAL -- counts here but not in
+    /// [`Self::inserted_frames`]).
+    pub matched_frames: usize,
+    /// Video samples that now carry the inserted cc_data SEI (web's
+    /// `framesWithCaptions`): a matched sample whose insert
+    /// succeeded. Zero is an error (web: no matched frame matches),
+    /// never a successful empty embed.
+    pub inserted_frames: usize,
+    /// Total video samples in the input video track (web's
+    /// `videoFrames`).
+    pub video_frames: usize,
+    /// Non-fatal notices (web's `warnings[]`): schedule pairs that
+    /// fell outside the video. The queue integrator surfaces these
+    /// on the job warning (the loudnorm-fallback precedent); this
+    /// orchestrator layer has no warning channel (see
+    /// [`run_native_export_stages`]).
+    pub warnings: Vec<String>,
+}
+
+/// The AVCC NAL length-prefix size of an `avcC` decoder
+/// configuration record, ported from web `avcLengthSize`
+/// (`cea608-sei.ts:199-205`): `lengthSizeMinusOne + 1` when the
+/// record is a version-1 record with a fifth byte, else the 4-byte
+/// fallback. Pure.
+fn sei_avc_length_size(description: &[u8]) -> usize {
+    if description.len() > 4 && description[0] == 1 {
+        (description[4] & 0x03) as usize + 1
+    } else {
+        4
+    }
+}
+
+/// One parsed MP4 box (web `Box`, `caption-sei-embed.ts:49-54`):
+/// byte ranges are absolute in the slice the box was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeiMp4Box {
+    box_type: [u8; 4],
+    start: usize,
+    header_size: usize,
+    end: usize,
+}
+
+impl SeiMp4Box {
+    /// The box type as a string (web `ascii(...)` over the raw bytes;
+    /// non-ASCII bytes map through latin-1 `char` conversion, exactly
+    /// as `String.fromCharCode` does).
+    fn type_string(&self) -> String {
+        self.box_type.iter().map(|byte| *byte as char).collect()
+    }
+}
+
+/// Big-endian readers mirroring web's `DataView` reads. `None` when
+/// the range leaves the slice (web throws a `RangeError` there);
+/// callers map `None` onto the named corrupt/truncated errors below
+/// instead of panicking on hostile input.
+fn sei_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn sei_be_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    let slice = bytes.get(at..at.checked_add(8)?)?;
+    Some(u64::from_be_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn sei_be_i32(bytes: &[u8], at: usize) -> Option<i32> {
+    sei_be_u32(bytes, at).map(|value| value as i32)
+}
+
+fn sei_be_i64(bytes: &[u8], at: usize) -> Option<i64> {
+    sei_be_u64(bytes, at).map(|value| value as i64)
+}
+
+fn sei_set_u32(bytes: &mut [u8], at: usize, value: u32) {
+    if let Some(slice) = bytes.get_mut(at..at.saturating_add(4)) {
+        slice.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn sei_set_u64(bytes: &mut [u8], at: usize, value: u64) {
+    if let Some(slice) = bytes.get_mut(at..at.saturating_add(8)) {
+        slice.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Parse the box sequence in `bytes[start..end]` (web `readBoxes`,
+/// `caption-sei-embed.ts:58-76`), returning the bare (unprefixed)
+/// web error messages; the public embed fn prefixes every error
+/// with `stage 'sei': ` exactly once. A trailing run of fewer than
+/// 8 bytes is left unparsed, exactly as web leaves it.
+fn sei_read_boxes(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<Vec<SeiMp4Box>, String> {
+    let mut boxes = Vec::new();
+    let mut at = start;
+    while at.saturating_add(8) <= end {
+        let size32 = sei_be_u32(bytes, at)
+            .ok_or_else(|| "The MP4 file is truncated.".to_string())?;
+        let Some(type_bytes) = bytes.get(at + 4..at + 8) else {
+            return Err("The MP4 file is truncated.".to_string());
+        };
+        let box_type = [type_bytes[0], type_bytes[1], type_bytes[2], type_bytes[3]];
+        let mut header_size = 8usize;
+        let size_u64: u64 = if size32 == 1 {
+            if at.saturating_add(16) > end {
+                return Err("The MP4 file is truncated.".to_string());
+            }
+            header_size = 16;
+            sei_be_u64(bytes, at + 8)
+                .ok_or_else(|| "The MP4 file is truncated.".to_string())?
+        } else if size32 == 0 {
+            (end - at) as u64
+        } else {
+            size32 as u64
+        };
+        if size_u64 < header_size as u64
+            || (at as u64).saturating_add(size_u64) > end as u64
+        {
+            return Err("The MP4 file has an invalid box size.".to_string());
+        }
+        // `size_u64 <= end <= bytes.len()` here, so the cast is exact.
+        let size = size_u64 as usize;
+        boxes.push(SeiMp4Box {
+            box_type,
+            start: at,
+            header_size,
+            end: at + size,
+        });
+        at += size;
+    }
+    Ok(boxes)
+}
+
+/// First child box of `parent` with type `box_type` (web `child`,
+/// `caption-sei-embed.ts:78-79`).
+fn sei_child(
+    bytes: &[u8],
+    parent: &SeiMp4Box,
+    box_type: &[u8; 4],
+) -> Result<Option<SeiMp4Box>, String> {
+    Ok(sei_read_boxes(bytes, parent.start + parent.header_size, parent.end)?
+        .into_iter()
+        .find(|child| &child.box_type == box_type))
+}
+
+/// Web `within` (`caption-sei-embed.ts:128-132`): a table's declared
+/// count must fit inside its own box. Bare corrupt-tables error.
+fn sei_within(
+    mp4_box: &SeiMp4Box,
+    header_bytes: usize,
+    count: usize,
+    entry_bytes: usize,
+) -> Result<(), String> {
+    let needed = (count as u128)
+        .checked_mul(entry_bytes as u128)
+        .and_then(|entries| entries.checked_add(header_bytes as u128));
+    let fits = needed.is_some_and(|needed| {
+        (mp4_box.start as u128)
+            .saturating_add(mp4_box.header_size as u128)
+            .saturating_add(needed)
+            <= mp4_box.end as u128
+    });
+    if fits {
+        Ok(())
+    } else {
+        Err("The MP4 sample tables are corrupt (a table is larger than its box).".to_string())
+    }
+}
+
+/// Expand `stts` entries `(sample_count, sample_delta)` into decode
+/// times in media-timescale units (web `caption-sei-embed.ts:190-199`),
+/// clamped to `sample_count` samples exactly as web clamps.
+fn sei_decode_times(entries: &[(u32, u32)], sample_count: usize) -> Vec<u64> {
+    let mut dts = Vec::new();
+    let mut t: u64 = 0;
+    for &(count_entry, delta) in entries {
+        let count = (count_entry as usize).min(sample_count.saturating_sub(dts.len()));
+        for _ in 0..count {
+            dts.push(t);
+            t = t.saturating_add(delta as u64);
+        }
+    }
+    dts
+}
+
+/// Expand `ctts` entries `(sample_count, composition_offset)` into
+/// per-sample offsets (web `caption-sei-embed.ts:200-212`), zero
+/// filled past the last entry. Offsets are signed (version-1 `ctts`
+/// carries signed offsets; version-0 is widened from `u32`).
+fn sei_composition_offsets(entries: &[(u32, i64)], sample_len: usize) -> Vec<i64> {
+    let mut offsets = vec![0i64; sample_len];
+    let mut at = 0usize;
+    for &(count, offset) in entries {
+        for _ in 0..count {
+            if at >= offsets.len() {
+                return offsets;
+            }
+            offsets[at] = offset;
+            at += 1;
+        }
+    }
+    offsets
+}
+
+/// Presentation seconds per sample (web
+/// `caption-sei-embed.ts:234`): `(decode_time + composition_offset)
+/// / media_timescale - media_start + delay`, where `media_start`
+/// is the edit list's first media time and `delay` its leading
+/// empty edits (both already resolved by the caller). Pure.
+fn sei_presentation_seconds(
+    decode_times: &[u64],
+    composition_offsets: &[i64],
+    media_timescale: u32,
+    media_start_sec: f64,
+    delay_sec: f64,
+) -> Vec<f64> {
+    decode_times
+        .iter()
+        .enumerate()
+        .map(|(index, dts)| {
+            let cto = composition_offsets.get(index).copied().unwrap_or(0);
+            (*dts as f64 + cto as f64) / media_timescale as f64 - media_start_sec + delay_sec
+        })
+        .collect()
+}
+
+/// Schedule frame index per sample: `round(presentation_seconds *
+/// fps)` (web `caption-sei-embed.ts:267`, `Math.round`). Negative
+/// indexes (a sample presenting before the edit-list start) stay
+/// negative and simply never match a schedule key, exactly as a
+/// negative `Map` lookup misses in web. Pure.
+fn sei_frame_indexes(presentation_sec: &[f64], fps: f64) -> Vec<i64> {
+    presentation_sec
+        .iter()
+        .map(|seconds| {
+            let frame = (seconds * fps).round();
+            // `NaN` (a zero media timescale over a zero decode time)
+            // must miss every schedule key, as web's `Map.get(NaN)`
+            // does; Rust's float-to-int cast would otherwise yield 0.
+            if frame.is_finite() {
+                frame as i64
+            } else {
+                i64::MIN
+            }
+        })
+        .collect()
+}
+
+/// Per-track sample tables parsed from one `trak` (web
+/// `TrackTables`, `caption-sei-embed.ts:81-97`).
+struct SeiTrackTables {
+    handler: [u8; 4],
+    stsz: SeiMp4Box,
+    stco: Option<SeiMp4Box>,
+    co64: Option<SeiMp4Box>,
+    sample_count: usize,
+    #[allow(dead_code)]
+    sample_sizes: Vec<u32>,
+    chunk_offsets: Vec<usize>,
+    sample_offsets: Vec<usize>,
+    presentation_sec: Vec<f64>,
+    length_size: usize,
+}
+
+/// Parse one track's sample tables from the `moov` bytes (web
+/// `parseTrack`, `caption-sei-embed.ts:99-237`). Bare web error
+/// messages; bounds the web `DataView` reads would throw on become
+/// the named corrupt/truncated errors instead of panics.
+fn sei_parse_track(
+    moov: &[u8],
+    trak: &SeiMp4Box,
+    movie_timescale: u32,
+) -> Result<SeiTrackTables, String> {
+    let corrupt = || "The MP4 sample tables are corrupt (a table is larger than its box).".to_string();
+    let mdia = sei_child(moov, trak, b"mdia")?;
+    let hdlr = mdia
+        .as_ref()
+        .map(|parent| sei_child(moov, parent, b"hdlr"))
+        .transpose()?
+        .flatten();
+    let mdhd = mdia
+        .as_ref()
+        .map(|parent| sei_child(moov, parent, b"mdhd"))
+        .transpose()?
+        .flatten();
+    let minf = mdia
+        .as_ref()
+        .map(|parent| sei_child(moov, parent, b"minf"))
+        .transpose()?
+        .flatten();
+    let stbl = minf
+        .as_ref()
+        .map(|parent| sei_child(moov, parent, b"stbl"))
+        .transpose()?
+        .flatten();
+    let (Some(_mdia), Some(hdlr), Some(mdhd), Some(stbl)) = (mdia, hdlr, mdhd, stbl) else {
+        return Err("The MP4 file has an incomplete track.".to_string());
+    };
+    // Handler type at body + 8 (web `caption-sei-embed.ts:107`); a
+    // short `hdlr` zero-pads, as web's clamping `subarray` shortens.
+    let mut handler = [0u8; 4];
+    let handler_at = hdlr.start + hdlr.header_size + 8;
+    if let Some(available) = moov.get(handler_at..handler_at.saturating_add(4)) {
+        handler.copy_from_slice(available);
+    }
+    let is_video = &handler == b"vide";
+    let mdhd_body = mdhd.start + mdhd.header_size;
+    let mdhd_version = *moov.get(mdhd_body).ok_or_else(corrupt)?;
+    let media_timescale = sei_be_u32(moov, mdhd_body + if mdhd_version == 1 { 20 } else { 12 })
+        .ok_or_else(corrupt)?;
+
+    let stbl_children = sei_read_boxes(moov, stbl.start + stbl.header_size, stbl.end)?;
+    let find = |box_type: &[u8; 4]| {
+        stbl_children
+            .iter()
+            .find(|child| &child.box_type == box_type)
+            .copied()
+    };
+    let stsz = find(b"stsz");
+    let stco = find(b"stco");
+    let co64 = find(b"co64");
+    let stsc = find(b"stsc");
+    let stts = find(b"stts");
+    let ctts = find(b"ctts");
+    let stsd = find(b"stsd");
+    let (Some(stsz), Some(stsc), Some(stts)) = (stsz, stsc, stts) else {
+        return Err(
+            "The MP4 file has no sample tables (fragmented files are not supported)."
+                .to_string(),
+        );
+    };
+    if stco.is_none() && co64.is_none() {
+        return Err(
+            "The MP4 file has no sample tables (fragmented files are not supported)."
+                .to_string(),
+        );
+    }
+
+    // Sample sizes (web `:135-143`).
+    let max_samples = moov.len().saturating_mul(64).saturating_add(1_000_000);
+    let sz_body = stsz.start + stsz.header_size;
+    let constant = sei_be_u32(moov, sz_body + 4).ok_or_else(corrupt)?;
+    let sample_count = sei_be_u32(moov, sz_body + 8).ok_or_else(corrupt)? as usize;
+    if constant == 0 {
+        sei_within(&stsz, 12, sample_count, 4)?;
+    } else if sample_count > max_samples {
+        return Err(
+            "The MP4 sample tables are corrupt (implausible sample count).".to_string(),
+        );
+    }
+    if is_video && constant != 0 {
+        return Err(
+            "The video track uses a constant sample size and cannot hold captions."
+                .to_string(),
+        );
+    }
+    let mut sample_sizes = Vec::with_capacity(sample_count.min(max_samples));
+    for index in 0..sample_count {
+        let size = if constant != 0 {
+            constant
+        } else {
+            sei_be_u32(moov, sz_body + 12 + index * 4).ok_or_else(corrupt)?
+        };
+        sample_sizes.push(size);
+    }
+
+    // Chunk offsets (web `:145-152`).
+    let (chunk_box, chunk_is_stco) = match (stco, co64) {
+        (Some(stco), _) => (stco, true),
+        (None, Some(co64)) => (co64, false),
+        (None, None) => unreachable!("rejected above"),
+    };
+    let c_body = chunk_box.start + chunk_box.header_size;
+    let chunk_count =
+        sei_be_u32(moov, c_body + 4).ok_or_else(corrupt)? as usize;
+    sei_within(&chunk_box, 8, chunk_count, if chunk_is_stco { 4 } else { 8 })?;
+    let mut chunk_offsets = Vec::with_capacity(chunk_count);
+    for index in 0..chunk_count {
+        let offset = if chunk_is_stco {
+            sei_be_u32(moov, c_body + 8 + index * 4).ok_or_else(corrupt)? as usize
+        } else {
+            sei_be_u64(moov, c_body + 8 + index * 8).ok_or_else(corrupt)? as usize
+        };
+        chunk_offsets.push(offset);
+    }
+
+    // Samples per chunk (web `:154-172`).
+    let sc_body = stsc.start + stsc.header_size;
+    let runs = sei_be_u32(moov, sc_body + 4).ok_or_else(corrupt)? as usize;
+    sei_within(&stsc, 8, runs, 12)?;
+    let mut run_list: Vec<(u32, u32)> = Vec::with_capacity(runs);
+    for index in 0..runs {
+        let first = sei_be_u32(moov, sc_body + 8 + index * 12).ok_or_else(corrupt)?;
+        let per = sei_be_u32(moov, sc_body + 12 + index * 12).ok_or_else(corrupt)?;
+        run_list.push((first, per));
+    }
+    let mut samples_per_chunk: Vec<usize> = Vec::with_capacity(chunk_count);
+    for chunk in 1..=chunk_count {
+        let mut per = 0usize;
+        for &(first, run_per) in &run_list {
+            if (first as usize) <= chunk {
+                per = run_per as usize;
+            }
+        }
+        samples_per_chunk.push(per);
+    }
+    let mut sample_offsets: Vec<usize> = Vec::new();
+    let mut sample = 0usize;
+    for chunk in 0..chunk_count {
+        let mut at = chunk_offsets[chunk];
+        for _ in 0..samples_per_chunk[chunk] {
+            if sample >= sample_count {
+                break;
+            }
+            sample_offsets.push(at);
+            at = at.saturating_add(sample_sizes[sample] as usize);
+            sample += 1;
+        }
+    }
+    if sample_offsets.len() != sample_count {
+        return Err("The MP4 sample tables are inconsistent.".to_string());
+    }
+
+    // Presentation times are only needed for the video track (web
+    // `:175-235`).
+    let mut presentation_sec: Vec<f64> = Vec::new();
+    let mut length_size = 4usize;
+    if is_video {
+        let Some(stsd) = stsd else {
+            return Err("The video track has no sample description.".to_string());
+        };
+        let entry = sei_read_boxes(moov, stsd.start + stsd.header_size + 8, stsd.end)?
+            .into_iter()
+            .next();
+        match entry {
+            Some(entry) if &entry.box_type == b"avc1" || &entry.box_type == b"avc3" => {
+                let avc_c = sei_read_boxes(moov, entry.start + entry.header_size + 78, entry.end)?
+                    .into_iter()
+                    .find(|child| &child.box_type == b"avcC");
+                let Some(avc_c) = avc_c else {
+                    return Err("The H.264 configuration (avcC) is missing.".to_string());
+                };
+                let avc_body = avc_c.start + avc_c.header_size;
+                length_size = sei_avc_length_size(&moov[avc_body..avc_c.end]);
+            }
+            other => {
+                let entry_type = other
+                    .map(|entry| entry.type_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(format!(
+                    "CEA-608 in the video stream needs H.264 (AVC) video; this file's video is \"{entry_type}\"."
+                ));
+            }
+        }
+
+        // Decode times (web `:186-199`).
+        let stts_body = stts.start + stts.header_size;
+        let stts_count =
+            sei_be_u32(moov, stts_body + 4).ok_or_else(corrupt)? as usize;
+        sei_within(&stts, 8, stts_count, 8)?;
+        let mut stts_entries: Vec<(u32, u32)> = Vec::with_capacity(stts_count);
+        for index in 0..stts_count {
+            let count = sei_be_u32(moov, stts_body + 8 + index * 8).ok_or_else(corrupt)?;
+            let delta = sei_be_u32(moov, stts_body + 12 + index * 8).ok_or_else(corrupt)?;
+            stts_entries.push((count, delta));
+        }
+        let decode_times = sei_decode_times(&stts_entries, sample_count);
+
+        // Composition offsets (web `:200-212`).
+        let mut composition_offsets = vec![0i64; decode_times.len()];
+        if let Some(ctts) = ctts {
+            let body = ctts.start + ctts.header_size;
+            let signed = moov.get(body).copied().unwrap_or(0) == 1;
+            let count = sei_be_u32(moov, body + 4).ok_or_else(corrupt)? as usize;
+            sei_within(&ctts, 8, count, 8)?;
+            let mut ctts_entries: Vec<(u32, i64)> = Vec::with_capacity(count);
+            for index in 0..count {
+                let n = sei_be_u32(moov, body + 8 + index * 8).ok_or_else(corrupt)?;
+                let offset = if signed {
+                    sei_be_i32(moov, body + 12 + index * 8).ok_or_else(corrupt)? as i64
+                } else {
+                    sei_be_u32(moov, body + 12 + index * 8).ok_or_else(corrupt)? as i64
+                };
+                ctts_entries.push((n, offset));
+            }
+            composition_offsets = sei_composition_offsets(&ctts_entries, decode_times.len());
+        }
+
+        // Edit list (web `:213-234`): leading empty edits delay the
+        // track; the first real edit starts the media at its media
+        // time. Entry reads are clamped to the `elst` box (web's
+        // `DataView` would throw past it; native stops the walk).
+        let mut media_start_sec = 0.0f64;
+        let mut delay_sec = 0.0f64;
+        let edts = sei_child(moov, trak, b"edts")?;
+        let elst = edts
+            .as_ref()
+            .map(|parent| sei_child(moov, parent, b"elst"))
+            .transpose()?
+            .flatten();
+        if let Some(elst) = elst {
+            let body = elst.start + elst.header_size;
+            if body < elst.end {
+                let version1 = moov.get(body).copied().unwrap_or(0) == 1;
+                let entries = sei_be_u32(moov, body + 4).unwrap_or(0) as usize;
+                let stride = if version1 { 20 } else { 12 };
+                for index in 0..entries {
+                    let base = body + 8 + index * stride;
+                    let Some(entry_end) = base.checked_add(stride) else {
+                        break;
+                    };
+                    if entry_end > elst.end {
+                        break;
+                    }
+                    let (duration, media_time) = if version1 {
+                        (
+                            sei_be_u64(moov, base).unwrap_or(0) as f64,
+                            sei_be_i64(moov, base + 8).unwrap_or(0) as f64,
+                        )
+                    } else {
+                        (
+                            sei_be_u32(moov, base).unwrap_or(0) as f64,
+                            sei_be_i32(moov, base + 4).unwrap_or(0) as f64,
+                        )
+                    };
+                    if media_time == -1.0 {
+                        if movie_timescale != 0 {
+                            delay_sec += duration / movie_timescale as f64;
+                        }
+                    } else {
+                        if media_timescale != 0 {
+                            media_start_sec = media_time / media_timescale as f64;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        presentation_sec = sei_presentation_seconds(
+            &decode_times,
+            &composition_offsets,
+            media_timescale,
+            media_start_sec,
+            delay_sec,
+        );
+    }
+
+    Ok(SeiTrackTables {
+        handler,
+        stsz,
+        stco,
+        co64,
+        sample_count,
+        sample_sizes,
+        chunk_offsets,
+        sample_offsets,
+        presentation_sec,
+        length_size,
+    })
+}
+
+/// One grown sample: replacement bytes plus where growth happens.
+struct SeiEdit {
+    offset: usize,
+    old_length: usize,
+    bytes: Vec<u8>,
+    sample: usize,
+}
+
+/// File-level CEA-608 SEI embed (stage `'sei'`, T2330 M2+M3): port of
+/// web `embedCea608Sei` (`packages/core/src/export/caption-sei-embed.ts`)
+/// from `Blob` to files. Reads the finished MP4 at `input`, inserts
+/// one A/53 cc_data SEI NAL (via `crate::captions::build_cea608_sei_nal`
+/// + `crate::captions::insert_sei_into_avcc_sample_with_length_size`)
+/// into every video sample whose presentation frame (decode time +
+/// composition offset - edit-list start, at the resolved rate) is in
+/// `schedule`, patches the `stsz`/`stco`/`co64` tables and the `mdat`
+/// size, and writes the result to `output`. Nothing is re-encoded or
+/// re-muxed: audio, other tracks, metadata and the picture bytes are
+/// copied verbatim; only captioned samples grow.
+///
+/// Hard errors (web `CaptionSeiError` messages verbatim, prefixed
+/// `stage 'sei': ` exactly once): an unsupported resolved rate
+/// (29.97/30 only -- revalidated here via
+/// `crate::captions::resolve_caption_frame_rate` even though
+/// `caption_frame_schedule` already validates, because `schedule`
+/// may come from any caller), an empty schedule, a fragmented or
+/// non-MP4 input, not exactly one video track, a non-avc1/avc3 video
+/// track, corrupt sample tables, the 4 GB `stco`/`mdat` overflows,
+/// a missing input read, an unwritable output, and zero inserted
+/// frames. Sample ranges pointing outside the file (web clamps them
+/// via `subarray`) are skipped instead; everything else follows web
+/// step for step. The input is read fully before the output is
+/// written (the two may even alias, though the stage runners always
+/// pass distinct temp paths).
+pub fn embed_sei_into_mp4_file(
+    input: &Path,
+    output: &Path,
+    schedule: &BTreeMap<u64, crate::captions::Cc608Pair>,
+    fps: f64,
+) -> Result<SeiEmbedReport, String> {
+    embed_sei_into_mp4_file_inner(input, output, schedule, fps)
+        .map_err(|error| format!("stage 'sei': {error}"))
+}
+
+fn embed_sei_into_mp4_file_inner(
+    input: &Path,
+    output: &Path,
+    schedule: &BTreeMap<u64, crate::captions::Cc608Pair>,
+    fps: f64,
+) -> Result<SeiEmbedReport, String> {
+    // Rate first (web validates the schedule before touching the
+    // file), resolved exactly as the schedule builder resolves it.
+    let rate = crate::captions::resolve_caption_frame_rate(fps, None);
+    if !crate::captions::is_supported_cea608_rate(rate.fps) {
+        return Err(format!(
+            "CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is {} fps.",
+            rate.fps
+        ));
+    }
+    if schedule.is_empty() {
+        return Err("The caption track has no CEA-608 data to embed.".to_string());
+    }
+    let file = fs::read(input).map_err(|error| {
+        format!("failed to read input MP4 '{}': {error}", input.display())
+    })?;
+
+    let top = sei_read_boxes(&file, 0, file.len())?;
+    if top.iter().any(|b| &b.box_type == b"moof") {
+        return Err(
+            "Fragmented MP4 files are not supported; export a regular MP4 or MOV.".to_string(),
+        );
+    }
+    let moov_box = top.iter().find(|b| &b.box_type == b"moov").copied();
+    if moov_box.is_none() || !top.iter().any(|b| &b.box_type == b"mdat") {
+        return Err(
+            "This is not an MP4 / MOV file with a movie header and media data.".to_string(),
+        );
+    }
+    let moov_box = moov_box.expect("checked above");
+    let mut moov = file[moov_box.start..moov_box.end].to_vec();
+    let moov_root = SeiMp4Box {
+        box_type: *b"moov",
+        start: 0,
+        header_size: moov_box.header_size,
+        end: moov.len(),
+    };
+    let corrupt = || "The MP4 sample tables are corrupt (a table is larger than its box).".to_string();
+    let Some(mvhd) = sei_child(&moov, &moov_root, b"mvhd")? else {
+        return Err("The movie header (mvhd) is missing.".to_string());
+    };
+    let mvhd_body = mvhd.start + mvhd.header_size;
+    let mvhd_version = *moov.get(mvhd_body).ok_or_else(corrupt)?;
+    let movie_timescale =
+        sei_be_u32(&moov, mvhd_body + if mvhd_version == 1 { 20 } else { 12 })
+            .ok_or_else(corrupt)?;
+
+    let traks: Vec<SeiMp4Box> = sei_read_boxes(&moov, moov_root.start + moov_root.header_size, moov_root.end)?
+        .into_iter()
+        .filter(|b| &b.box_type == b"trak")
+        .collect();
+    let mut tracks: Vec<SeiTrackTables> = Vec::with_capacity(traks.len());
+    for trak in &traks {
+        tracks.push(sei_parse_track(&moov, trak, movie_timescale)?);
+    }
+    let video_positions: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, tables)| &tables.handler == b"vide")
+        .map(|(index, _)| index)
+        .collect();
+    if video_positions.len() != 1 {
+        return Err(format!(
+            "Expected one video track, found {}.",
+            video_positions.len()
+        ));
+    }
+    let video_index = video_positions[0];
+    let frame_indexes = sei_frame_indexes(&tracks[video_index].presentation_sec, rate.fps);
+
+    // 1. New bytes for every captioned video sample (web step 1).
+    let mut edits: Vec<SeiEdit> = Vec::new();
+    let mut matched_frames = 0usize;
+    {
+        let video = &tracks[video_index];
+        for index in 0..video.sample_count {
+            let Some(&frame) = frame_indexes.get(index) else {
+                continue;
+            };
+            if frame < 0 {
+                continue;
+            }
+            let Some(pair) = schedule.get(frame as u64) else {
+                continue;
+            };
+            let offset = video.sample_offsets[index];
+            let old_length = video.sample_sizes[index] as usize;
+            let Some(old) = file.get(offset..offset.saturating_add(old_length)) else {
+                continue;
+            };
+            matched_frames += 1;
+            let nal = crate::captions::build_cea608_sei_nal(&[*pair]);
+            let Some(next) = crate::captions::insert_sei_into_avcc_sample_with_length_size(
+                old,
+                video.length_size,
+                &nal,
+            ) else {
+                continue;
+            };
+            edits.push(SeiEdit {
+                offset,
+                old_length: old.len(),
+                bytes: next,
+                sample: index,
+            });
+        }
+    }
+    if edits.is_empty() {
+        return Err(
+            "No video frame matched a caption byte pair; the captions start after the end of the video."
+                .to_string(),
+        );
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if edits.len() < schedule.len() {
+        warnings.push(format!(
+            "{} caption byte pair(s) fall outside the video and were not embedded.",
+            schedule.len() - edits.len()
+        ));
+    }
+    edits.sort_by_key(|edit| edit.offset);
+
+    // 2. Absolute offset mapping (web step 2): every byte after an
+    // edit moves by the bytes added before it.
+    let starts: Vec<usize> = edits.iter().map(|edit| edit.offset).collect();
+    let mut cumulative: Vec<usize> = Vec::with_capacity(edits.len());
+    let mut added = 0usize;
+    for edit in &edits {
+        added = added.saturating_add(edit.bytes.len().saturating_sub(edit.old_length));
+        cumulative.push(added);
+    }
+    let map_offset = |offset: usize| -> usize {
+        let before = starts.partition_point(|start| *start < offset);
+        offset.saturating_add(if before == 0 { 0 } else { cumulative[before - 1] })
+    };
+
+    // 3. Patch the moov copy (web step 3): video sample sizes, then
+    // every track's chunk offsets.
+    {
+        let video = &tracks[video_index];
+        let size_body = video.stsz.start + video.stsz.header_size;
+        for edit in &edits {
+            let new_size = u32::try_from(edit.bytes.len()).map_err(|_| {
+                "The captioned file would exceed 4 GB; use a 64-bit (co64) MP4.".to_string()
+            })?;
+            sei_set_u32(&mut moov, size_body + 12 + edit.sample * 4, new_size);
+        }
+    }
+    for tables in &tracks {
+        let (chunk_box, is_stco) = match (tables.stco, tables.co64) {
+            (Some(stco), _) => (stco, true),
+            (None, Some(co64)) => (co64, false),
+            (None, None) => unreachable!("parse_track requires one"),
+        };
+        let body = chunk_box.start + chunk_box.header_size;
+        for (index, &offset) in tables.chunk_offsets.iter().enumerate() {
+            let mapped = map_offset(offset);
+            if is_stco {
+                if mapped > u32::MAX as usize {
+                    return Err(
+                        "The captioned file would exceed 4 GB; use a 64-bit (co64) MP4."
+                            .to_string(),
+                    );
+                }
+                sei_set_u32(&mut moov, body + 8 + index * 4, mapped as u32);
+            } else {
+                sei_set_u64(&mut moov, body + 8 + index * 8, mapped as u64);
+            }
+        }
+    }
+
+    // 4. Write the file (web step 4): boxes in order, mdat payloads
+    // with the edits applied.
+    let total = file.len().saturating_add(added);
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let mut edit_index = 0usize;
+    for b in &top {
+        if &b.box_type == b"moov" {
+            out.extend_from_slice(&moov);
+            continue;
+        }
+        if &b.box_type != b"mdat" {
+            out.extend_from_slice(&file[b.start..b.end]);
+            continue;
+        }
+        let box_start = out.len();
+        let mut source = b.start;
+        while edit_index < edits.len() && edits[edit_index].offset < b.end {
+            let edit = &edits[edit_index];
+            edit_index += 1;
+            // Overlapping hostile sample ranges (impossible from a
+            // real muxer) clamp like web's `subarray`; the length
+            // check below then rejects the result instead of
+            // panicking on a reversed slice.
+            if edit.offset >= source {
+                out.extend_from_slice(&file[source..edit.offset]);
+            }
+            out.extend_from_slice(&edit.bytes);
+            source = edit.offset.saturating_add(edit.old_length);
+        }
+        if source < b.end {
+            out.extend_from_slice(&file[source..b.end]);
+        }
+        let size = out.len() - box_start;
+        if b.header_size == 16 {
+            sei_set_u64(&mut out, box_start + 8, size as u64);
+        } else if size > u32::MAX as usize {
+            return Err("The captioned media data would exceed 4 GB.".to_string());
+        } else {
+            sei_set_u32(&mut out, box_start, size as u32);
+        }
+    }
+    if out.len() != total {
+        return Err(
+            "Internal error: the captioned file length does not add up.".to_string(),
+        );
+    }
+
+    fs::write(output, &out).map_err(|error| {
+        format!("failed to write output MP4 '{}': {error}", output.display())
+    })?;
+    Ok(SeiEmbedReport {
+        matched_frames,
+        inserted_frames: edits.len(),
+        video_frames: tracks[video_index].sample_count,
+        warnings,
+    })
 }
 
 /// Whether a [`model::Transform`] is the identity (no-op) transform the
@@ -5895,6 +6860,7 @@ mod tests {
             video_bitrate_kbps: 5000,
             audio_bitrate_kbps: 192,
             format: ExportFormat::Mp4,
+            sei_embed: false,
         }
     }
 
@@ -8036,6 +9002,459 @@ mod tests {
             .expect_err("pre-set cancel must fail before any probe/spawn");
         assert_eq!(err, STAGE_CANCELLED_ERROR);
         assert!(!temp.stabilized_clip_path(0).exists());
+    }
+
+    // --- stage 'sei': CEA-608 SEI embed (T2330 M2+M3) ------------------
+    // Unit-level: the web integration test encodes real lavfi MP4s
+    // with ffmpeg (out of this crate's unit reach), so the native
+    // golden case hand-builds a minimal valid MP4 box tree below and
+    // verifies the embed by re-parsing the output with the same
+    // (internal) table parser; error paths use tiny byte fixtures.
+
+    #[test]
+    fn sei_presentation_mapping_stts_ctts_elst_cases() {
+        // stts: three samples of delta 100 at timescale 3000 (30 fps).
+        let decode_times = sei_decode_times(&[(3, 100)], 3);
+        assert_eq!(decode_times, vec![0, 100, 200]);
+        // stts counts clamp to the sample count (web `Math.min`).
+        assert_eq!(sei_decode_times(&[(10, 100)], 2), vec![0, 100]);
+        // ctts version-0 (unsigned) offsets, zero-filled past entries.
+        let composition = sei_composition_offsets(&[(1, 200), (2, 0)], 3);
+        assert_eq!(composition, vec![200, 0, 0]);
+        // Sample 0 presents two frames late (B-frame reorder): its
+        // caption pair must land on frame 2, not its decode frame 0.
+        let presentation =
+            sei_presentation_seconds(&decode_times, &composition, 3000, 0.0, 0.0);
+        assert_eq!(sei_frame_indexes(&presentation, 30.0), vec![2, 1, 2]);
+        // Signed (version-1) negative composition offset.
+        let negative = sei_composition_offsets(&[(1, -100), (2, 0)], 3);
+        let presentation =
+            sei_presentation_seconds(&decode_times, &negative, 3000, 0.0, 0.0);
+        assert_eq!(sei_frame_indexes(&presentation, 30.0), vec![-1, 1, 2]);
+        // Edit list: media start 0.4s subtracted, leading empty-edit
+        // delay 0.1s added (the elst walk in the parser resolves
+        // these two numbers from the entries; here the arithmetic).
+        let presentation =
+            sei_presentation_seconds(&decode_times, &[0, 0, 0], 3000, 0.4, 0.1);
+        assert_eq!(sei_frame_indexes(&presentation, 30.0), vec![-9, -8, -7]);
+        // A NaN presentation (zero timescale over zero decode time)
+        // must miss every schedule key, never alias frame 0.
+        assert_eq!(sei_frame_indexes(&[f64::NAN], 30.0), vec![i64::MIN]);
+    }
+
+    #[test]
+    fn sei_avc_length_size_mirrors_web() {
+        assert_eq!(sei_avc_length_size(&[1, 100, 0, 30, 0xff, 0xe1]), 4);
+        assert_eq!(sei_avc_length_size(&[1, 100, 0, 30, 0xfd, 0xe1]), 2);
+        assert_eq!(sei_avc_length_size(&[]), 4);
+        assert_eq!(sei_avc_length_size(&[0, 100, 0, 30, 0xff, 0xe1]), 4);
+    }
+
+    #[test]
+    fn temp_export_dir_captioned_partial_path_names_captioned_partial() {
+        let temp = TempExportDir::create("sei-path").expect("temp dir");
+        assert_eq!(
+            temp.captioned_partial_path(),
+            temp.path().join("captioned.partial")
+        );
+        assert!(!temp.captioned_partial_path().exists());
+    }
+
+    fn temp_out_path(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "openreel-t2330-out-{label}-{}.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn sei_fx_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn sei_fx_u32s(values: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        out
+    }
+
+    fn sei_fx_sample(slice_type: u8, slice_len: u32) -> Vec<u8> {
+        // AVCC sample: one SPS NAL (type 7, 3 bytes) then one VCL NAL.
+        let mut out = sei_fx_u32s(&[3]);
+        out.extend_from_slice(&[0x67, 0x55, 0x55]);
+        out.extend_from_slice(&slice_len.to_be_bytes());
+        out.push(slice_type);
+        out.extend(std::iter::repeat(0x55u8).take((slice_len - 1) as usize));
+        out
+    }
+
+    /// Minimal valid MP4 (ftyp + moov + mdat): one video track, two
+    /// samples in two chunks, stts delta 1 at timescale 30 (frames
+    /// 0 and 1), no ctts/elst. Sample sizes 16 and 15 bytes.
+    fn sei_fx_mp4() -> Vec<u8> {
+        let sample0 = sei_fx_sample(0x65, 5);
+        let sample1 = sei_fx_sample(0x41, 4);
+        let build = |chunk_offsets: [u32; 2]| -> Vec<u8> {
+            let avc_c = sei_fx_box(b"avcC", &[1, 100, 0, 30, 0xff, 0xe1, 0, 0]);
+            let mut avc1_payload = vec![0u8; 78];
+            avc1_payload.extend_from_slice(&avc_c);
+            let avc1 = sei_fx_box(b"avc1", &avc1_payload);
+            let mut stsd_payload = sei_fx_u32s(&[0, 1]);
+            stsd_payload.extend_from_slice(&avc1);
+            let stsd = sei_fx_box(b"stsd", &stsd_payload);
+            let stts = sei_fx_box(b"stts", &sei_fx_u32s(&[0, 1, 2, 1]));
+            let stsc = sei_fx_box(b"stsc", &sei_fx_u32s(&[0, 1, 1, 1, 1]));
+            let stsz = sei_fx_box(
+                b"stsz",
+                &sei_fx_u32s(&[
+                    0,
+                    0,
+                    2,
+                    sample0.len() as u32,
+                    sample1.len() as u32,
+                ]),
+            );
+            let stco = sei_fx_box(
+                b"stco",
+                &sei_fx_u32s(&[0, 2, chunk_offsets[0], chunk_offsets[1]]),
+            );
+            let mut stbl_payload = Vec::new();
+            for child in [&stsd, &stts, &stsc, &stsz, &stco] {
+                stbl_payload.extend_from_slice(child);
+            }
+            let stbl = sei_fx_box(b"stbl", &stbl_payload);
+            let minf = sei_fx_box(b"minf", &stbl);
+            let mdhd = sei_fx_box(b"mdhd", &sei_fx_u32s(&[0, 0, 0, 30, 2]));
+            let mut hdlr_payload = sei_fx_u32s(&[0, 0]);
+            hdlr_payload.extend_from_slice(b"vide");
+            hdlr_payload.extend_from_slice(&sei_fx_u32s(&[0, 0, 0]));
+            let hdlr = sei_fx_box(b"hdlr", &hdlr_payload);
+            let mut mdia_payload = Vec::new();
+            for child in [&mdhd, &hdlr, &minf] {
+                mdia_payload.extend_from_slice(child);
+            }
+            let mdia = sei_fx_box(b"mdia", &mdia_payload);
+            let trak = sei_fx_box(b"trak", &mdia);
+            let mvhd = sei_fx_box(b"mvhd", &sei_fx_u32s(&[0, 0, 0, 30, 2]));
+            let mut moov_payload = Vec::new();
+            moov_payload.extend_from_slice(&mvhd);
+            moov_payload.extend_from_slice(&trak);
+            let moov = sei_fx_box(b"moov", &moov_payload);
+            let ftyp = sei_fx_box(b"ftyp", b"isom\0\0\0\0isomisom");
+            let mut mdat_payload = sample0.clone();
+            mdat_payload.extend_from_slice(&sample1);
+            let mdat = sei_fx_box(b"mdat", &mdat_payload);
+            let mut file = ftyp;
+            file.extend_from_slice(&moov);
+            file.extend_from_slice(&mdat);
+            file
+        };
+        // stco values are fixed-width, so the probe build's layout is
+        // the real layout; read the mdat payload start off it.
+        let probe = build([0, 0]);
+        let mdat = sei_read_boxes(&probe, 0, probe.len())
+            .expect("probe boxes parse")
+            .into_iter()
+            .find(|b| &b.box_type == b"mdat")
+            .expect("probe has mdat");
+        let payload_start = (mdat.start + mdat.header_size) as u32;
+        build([
+            payload_start,
+            payload_start + sample0.len() as u32,
+        ])
+    }
+
+    fn sei_fx_video_tables(file: &[u8]) -> SeiTrackTables {
+        let moov_box = sei_read_boxes(file, 0, file.len())
+            .expect("boxes parse")
+            .into_iter()
+            .find(|b| &b.box_type == b"moov")
+            .expect("moov present");
+        let moov = &file[moov_box.start..moov_box.end];
+        let root = SeiMp4Box {
+            box_type: *b"moov",
+            start: 0,
+            header_size: moov_box.header_size,
+            end: moov.len(),
+        };
+        let trak = sei_child(moov, &root, b"trak")
+            .expect("moov children parse")
+            .expect("trak present");
+        sei_parse_track(moov, &trak, 30).expect("track parses")
+    }
+
+    fn sei_fx_schedule(frames: &[(u64, crate::captions::Cc608Pair)]) -> BTreeMap<u64, crate::captions::Cc608Pair> {
+        frames.iter().copied().collect()
+    }
+
+    #[test]
+    fn embed_sei_into_mp4_file_golden_synthetic_two_chunks() {
+        let temp = TempExportDir::create("sei-golden").expect("temp dir");
+        let input_bytes = sei_fx_mp4();
+        let input = temp.path().join("in.mp4");
+        std::fs::write(&input, &input_bytes).expect("write fixture");
+        let before = sei_fx_video_tables(&input_bytes);
+        assert_eq!(before.sample_count, 2);
+        assert_eq!(before.presentation_sec, vec![0.0, 1.0 / 30.0]);
+
+        let schedule = sei_fx_schedule(&[(0, (0x94, 0x2c)), (1, (0xc8, 0xc5))]);
+        let output = temp.path().join("out.mp4");
+        let report = embed_sei_into_mp4_file(&input, &output, &schedule, 30.0)
+            .expect("embed succeeds");
+        assert_eq!(report.matched_frames, 2);
+        assert_eq!(report.inserted_frames, 2);
+        assert_eq!(report.video_frames, 2);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let growth0 = 4 + crate::captions::build_cea608_sei_nal(&[(0x94, 0x2c)]).len();
+        let growth1 = 4 + crate::captions::build_cea608_sei_nal(&[(0xc8, 0xc5)]).len();
+        let out_bytes = std::fs::read(&output).expect("output readable");
+        assert_eq!(out_bytes.len(), input_bytes.len() + growth0 + growth1);
+
+        let after = sei_fx_video_tables(&out_bytes);
+        assert_eq!(after.sample_sizes[0], before.sample_sizes[0] + growth0 as u32);
+        assert_eq!(after.sample_sizes[1], before.sample_sizes[1] + growth1 as u32);
+        // Chunk 0 is untouched; chunk 1 shifts by sample 0's growth.
+        assert_eq!(after.chunk_offsets[0], before.chunk_offsets[0]);
+        assert_eq!(after.chunk_offsets[1], before.chunk_offsets[1] + growth0);
+        assert_eq!(after.sample_offsets[1], before.sample_offsets[1] + growth0);
+        // Each output sample is SPS, SEI (0x06), slice.
+        for &(offset, size) in &[
+            (after.sample_offsets[0], after.sample_sizes[0]),
+            (after.sample_offsets[1], after.sample_sizes[1]),
+        ] {
+            let sample = &out_bytes[offset..offset + size as usize];
+            let first_len =
+                u32::from_be_bytes(sample[0..4].try_into().expect("len prefix")) as usize;
+            // SPS length prefix + SPS payload + SEI length prefix,
+            // then the SEI NAL header byte (0x06).
+            assert_eq!(sample[4 + first_len + 4], 0x06, "second NAL must be the SEI");
+        }
+        // The input file is untouched, and re-embedding the output
+        // inserts nothing (both samples already carry A/53 SEI), so
+        // the zero-inserted error fires.
+        assert_eq!(std::fs::read(&input).expect("input readable"), input_bytes);
+        let err = embed_sei_into_mp4_file(
+            &output,
+            &temp.path().join("out2.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect_err("already-captioned samples must not re-insert");
+        assert_eq!(
+            err,
+            "stage 'sei': No video frame matched a caption byte pair; \
+             the captions start after the end of the video."
+        );
+    }
+
+    #[test]
+    fn embed_sei_into_mp4_file_warns_for_pairs_outside_video() {
+        let temp = TempExportDir::create("sei-warn").expect("temp dir");
+        let input = temp.path().join("in.mp4");
+        std::fs::write(&input, sei_fx_mp4()).expect("write fixture");
+        let schedule = sei_fx_schedule(&[(0, (0x94, 0x2c)), (99, (0x94, 0x2c))]);
+        let report = embed_sei_into_mp4_file(
+            &input,
+            &temp.path().join("out.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect("one pair inside the video embeds");
+        assert_eq!(report.matched_frames, 1);
+        assert_eq!(report.inserted_frames, 1);
+        assert_eq!(
+            report.warnings,
+            vec!["1 caption byte pair(s) fall outside the video and were not embedded."]
+        );
+    }
+
+    #[test]
+    fn embed_sei_into_mp4_file_error_paths_are_stage_named_once() {
+        let temp = TempExportDir::create("sei-errors").expect("temp dir");
+        let schedule = sei_fx_schedule(&[(0, (0x94, 0x2c))]);
+
+        // fps 25: resolved-rate validation fires before the file is read.
+        let err = embed_sei_into_mp4_file(
+            &temp.path().join("missing.mp4"),
+            &temp.path().join("out.mp4"),
+            &schedule,
+            25.0,
+        )
+        .expect_err("25 fps must be refused");
+        assert_eq!(
+            err,
+            "stage 'sei': CEA-608 in the video stream supports 29.97 and 30 fps \
+             (SCC timing); this project is 25 fps."
+        );
+        assert_eq!(err.matches("stage 'sei':").count(), 1, "{err}");
+
+        // Empty schedule (the stage gate owns this no-op in the
+        // orchestrators; the embed fn itself mirrors web's error).
+        let err = embed_sei_into_mp4_file(
+            &temp.path().join("missing.mp4"),
+            &temp.path().join("out.mp4"),
+            &BTreeMap::new(),
+            30.0,
+        )
+        .expect_err("empty schedule must be refused");
+        assert_eq!(
+            err,
+            "stage 'sei': The caption track has no CEA-608 data to embed."
+        );
+
+        // Missing input file.
+        let missing = temp.path().join("missing.mp4");
+        let err = embed_sei_into_mp4_file(
+            &missing,
+            &temp.path().join("out.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect_err("missing input must be refused");
+        assert!(err.starts_with("stage 'sei': failed to read input MP4 '"), "{err}");
+        assert!(err.contains("missing.mp4"), "{err}");
+        assert_eq!(err.matches("stage 'sei':").count(), 1, "{err}");
+
+        // Corrupt box size (7 < 8-byte header).
+        let corrupt = temp.path().join("corrupt.mp4");
+        std::fs::write(&corrupt, [0, 0, 0, 7, b'f', b'r', b'e', b'e', 0, 0, 0, 0])
+            .expect("write corrupt fixture");
+        let err = embed_sei_into_mp4_file(
+            &corrupt,
+            &temp.path().join("out.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect_err("corrupt box size must be refused");
+        assert_eq!(err, "stage 'sei': The MP4 file has an invalid box size.");
+
+        // Well-formed boxes but no moov/mdat.
+        let not_mp4 = temp.path().join("not-mp4.mp4");
+        std::fs::write(&not_mp4, sei_fx_box(b"free", &[0, 0, 0, 0]))
+            .expect("write fixture");
+        let err = embed_sei_into_mp4_file(
+            &not_mp4,
+            &temp.path().join("out.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect_err("missing moov/mdat must be refused");
+        assert_eq!(
+            err,
+            "stage 'sei': This is not an MP4 / MOV file with a movie header and media data."
+        );
+
+        // Fragmented (moof present) is refused before moov parsing.
+        let fragmented = temp.path().join("fragmented.mp4");
+        let mut frag = sei_fx_box(b"moof", &[]);
+        frag.extend_from_slice(&sei_fx_box(b"mdat", &[0x55]));
+        std::fs::write(&fragmented, frag).expect("write fixture");
+        let err = embed_sei_into_mp4_file(
+            &fragmented,
+            &temp.path().join("out.mp4"),
+            &schedule,
+            30.0,
+        )
+        .expect_err("fragmented MP4 must be refused");
+        assert_eq!(
+            err,
+            "stage 'sei': Fragmented MP4 files are not supported; export a regular MP4 or MOV."
+        );
+    }
+
+    #[test]
+    fn run_native_export_with_options_sei_embed_gates_at_extract() {
+        // sei_embed on + 25 fps: the schedule builder's rate error is
+        // named stage 'extract' before any spawn (missing ffmpeg
+        // would otherwise fail at 'mixdown' first).
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let mut settings = settings();
+        settings.sei_embed = true;
+        settings.fps = 25.0;
+        let output = temp_out_path("sei-fps25");
+        let err = run_native_export_with_options(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            None,
+            false,
+        )
+        .expect_err("25 fps sei_embed must fail at extract");
+        assert_eq!(
+            err,
+            "stage 'extract': CEA-608 in the video stream supports 29.97 and 30 \
+             fps (SCC timing); this project is 25 fps."
+        );
+        assert!(!output.exists(), "a failed export must not create output");
+
+        // sei_embed on + supported fps + no subtitles: nothing to
+        // embed is an extract error, never a silent uncaptioned ship.
+        let mut settings = settings();
+        settings.sei_embed = true;
+        let err = run_native_export_with_options(
+            &ffmpeg,
+            &project,
+            &export_spec_fx_paths,
+            &settings,
+            &output,
+            None,
+            false,
+        )
+        .expect_err("sei_embed with no captions must fail at extract");
+        assert_eq!(
+            err,
+            "stage 'extract': The caption track has no CEA-608 data to embed."
+        );
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+    }
+
+    #[test]
+    fn run_native_export_stages_sei_empty_schedule_never_reaches_embed() {
+        // The stage gate owns the empty-schedule no-op: with a
+        // missing ffmpeg the failure surfaces at 'video' (the first
+        // spawning stage) exactly as without a schedule -- never as
+        // a stage 'sei' error from the embed fn.
+        let ffmpeg = native_stages_missing_ffmpeg_path();
+        let _ = std::fs::remove_file(&ffmpeg);
+        let temp = TempExportDir::create("sei-gate").expect("temp dir");
+        let specs = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1920, 1080)];
+        for sei_schedule in [
+            None,
+            Some(BTreeMap::new()),
+            Some(sei_fx_schedule(&[(0, (0x94, 0x2c))])),
+        ] {
+            let stages = NativeExportStages {
+                sei_schedule,
+                ..NativeExportStages::default()
+            };
+            let err = run_native_export_stages(
+                &ffmpeg,
+                &specs,
+                &[],
+                &settings(),
+                &temp.path().join("delivered.mp4"),
+                &temp,
+                &stages,
+            )
+            .expect_err("missing ffmpeg must be rejected at the video stage");
+            assert_eq!(
+                err,
+                format!("stage 'video': ffmpeg not found: {}", ffmpeg.display())
+            );
+        }
+        assert!(!temp.captioned_partial_path().exists());
     }
 
     #[test]

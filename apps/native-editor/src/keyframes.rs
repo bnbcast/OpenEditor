@@ -3560,8 +3560,8 @@ mod tests {
             interpolation_in: Some("auto-bezier".to_string()),
             interpolation_out: Some("continuous-bezier".to_string()),
             spatial_mode: Some("bezier".to_string()),
-            spatial_in: Some(model::Point { x: -1.0, y: 2.0 }),
-            spatial_out: Some(model::Point { x: 3.0, y: -4.0 }),
+            spatial_in: Some(model::Point { extra: std::collections::BTreeMap::new(), x: -1.0, y: 2.0 }),
+            spatial_out: Some(model::Point { extra: std::collections::BTreeMap::new(), x: 3.0, y: -4.0 }),
             extra,
         }
     }
@@ -3581,10 +3581,10 @@ mod tests {
             effects: Vec::new(),
             audio_effects: Vec::new(),
             transform: model::Transform {
-                position: model::Point { x: 12.5, y: -7.25 },
-                scale: model::Point { x: 1.5, y: 2.0 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 12.5, y: -7.25 },
+                scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.5, y: 2.0 },
                 rotation: -30.0,
-                anchor: model::Point { x: 0.5, y: 0.5 },
+                anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 opacity: 0.8,
                 border_radius: None,
                 fit_mode: None,

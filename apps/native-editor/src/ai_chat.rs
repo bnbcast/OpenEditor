@@ -162,6 +162,17 @@
 //! also creates/refreshes a `Running` card from streamed
 //! [`AiChunk::ToolCall`] deltas.
 //!
+//! Per-message copy (additive): [`message_copy_text`] is the pure
+//! copyable-text seam for one message — verbatim text for user /
+//! assistant turns, the single-line `Tool: {name} ({status}): ...`
+//! form (tool name + args summary, plus the message text when
+//! present) for a tool-card message, and `None` (no button) for
+//! blank text/cards and for error turns without a card. The panel
+//! header row of every copyable message carries a small `"Copy"`
+//! button (tooltip `"Copy message"`) that copies that text via
+//! `ui.ctx().copy_text` on click; a clickless render mutates
+//! nothing.
+//!
 //! This module depends only on `eframe::egui` (plus `std`) and avoids
 //! version-specific APIs (the crate targets egui 0.29; see
 //! `Cargo.toml`).
@@ -428,6 +439,69 @@ impl ToolCallCard {
 /// The [`ToolCallCard`] attached to `msg`, if any.
 pub fn tool_card_for_message(msg: &ChatMsg) -> Option<&ToolCallCard> {
     msg.tool_card.as_ref()
+}
+
+/// Single-line rendering of a tool-card message:
+/// `"Tool: {name} ({status})"` (status via
+/// [`ToolCallStatus::label`]), followed by `": "` and the non-empty
+/// parts among the card's `args_summary` and `msg_text`, joined with
+/// `" — "`; with neither part it is just the `Tool:` prefix. Shared
+/// by [`export_chat_text`] (which appends the terminating newline)
+/// and [`message_copy_text`] so the two formats cannot drift.
+fn tool_card_single_line(card: &ToolCallCard, msg_text: &str) -> String {
+    let mut out = format!("Tool: {} ({})", card.name, card.status.label());
+    let mut parts: Vec<&str> = Vec::new();
+    if !card.args_summary.is_empty() {
+        parts.push(card.args_summary.as_str());
+    }
+    if !msg_text.is_empty() {
+        parts.push(msg_text);
+    }
+    if !parts.is_empty() {
+        out.push_str(&format!(": {}", parts.join(" — ")));
+    }
+    out
+}
+
+/// Text to put on the clipboard for `msg`'s per-message `"Copy"`
+/// button, or `None` when there is nothing worth copying (the panel
+/// then renders no button for that message). Pure: never mutates
+/// `msg` and performs no I/O — the clipboard write itself is the
+/// caller's (`ui.ctx().copy_text`, as in the panel header's
+/// `"Export MD"` button).
+///
+/// - A message carrying a [`ToolCallCard`] copies as the
+///   single-line `tool_card_single_line` form — tool name, status,
+///   and args summary (plus the message text when present) —
+///   regardless of role, since the card is the message's content;
+///   the panel renders the card instead of the text bubble, so the
+///   copy includes both. `None` only when the card name, args
+///   summary, and message text are all blank/whitespace.
+/// - Otherwise user and assistant turns copy their text verbatim
+///   (no trimming or escaping) when it has non-whitespace content;
+///   empty/whitespace-only text is `None`.
+/// - Error turns without a card are `None`: per-message copy is for
+///   the user's own prompts and the assistant's replies (the
+///   whole-conversation `"Export MD"` export still includes error
+///   messages, verbatim).
+pub fn message_copy_text(msg: &ChatMsg) -> Option<String> {
+    if let Some(card) = tool_card_for_message(msg) {
+        if card.name.trim().is_empty()
+            && card.args_summary.trim().is_empty()
+            && msg.text.trim().is_empty()
+        {
+            return None;
+        }
+        return Some(tool_card_single_line(card, &msg.text));
+    }
+    if !msg.is_user() && !msg.is_assistant() {
+        return None;
+    }
+    if msg.text.trim().is_empty() {
+        None
+    } else {
+        Some(msg.text.clone())
+    }
 }
 
 /// Attach (or replace) the [`ToolCallCard`] on
@@ -1377,21 +1451,7 @@ pub fn export_chat_text(state: &ChatState) -> String {
     let mut out = String::new();
     for message in &state.messages {
         if let Some(card) = tool_card_for_message(message) {
-            out.push_str(&format!(
-                "Tool: {} ({})",
-                card.name,
-                card.status.label()
-            ));
-            let mut parts: Vec<&str> = Vec::new();
-            if !card.args_summary.is_empty() {
-                parts.push(card.args_summary.as_str());
-            }
-            if !message.text.is_empty() {
-                parts.push(message.text.as_str());
-            }
-            if !parts.is_empty() {
-                out.push_str(&format!(": {}", parts.join(" — ")));
-            }
+            out.push_str(&tool_card_single_line(card, &message.text));
             out.push('\n');
         } else {
             out.push_str(&format!("{}: {}\n", message.role.label(), message.text));
@@ -2227,6 +2287,15 @@ pub fn poll_reply(state: &mut ChatState, rx: &mut Option<Receiver<BackendReply>>
 /// backend — the panel has no `AiBackend` wired yet (none is stored
 /// in `ChatState`).
 ///
+/// Every message for which [`message_copy_text`] is `Some` also
+/// carries a small `Copy` button (tooltip `"Copy message"`) in its
+/// header row: user/assistant turns copy their verbatim text and a
+/// tool-card message copies its single-line tool form (name +
+/// args summary, plus text when present). The clipboard write
+/// (`ui.ctx().copy_text`) happens on click with no state mutation,
+/// so — unlike Edit/Regenerate — it needs no deferred apply;
+/// blank and error (card-less) turns render no button.
+///
 /// The header's `"Manual"` | `"AI"` selectable labels are bound to
 /// `state.mode` (see [`ChatMode`]): clicking one only records that
 /// selection (applied after the widgets below, like the other
@@ -2361,6 +2430,20 @@ pub fn show_ai_chat(ui: &mut Ui, state: &mut ChatState) {
                         && ui.button("Regenerate").clicked()
                     {
                         regenerate_requested = true;
+                    }
+                    // Per-message copy: rendered only when
+                    // `message_copy_text` has something to copy
+                    // (blank / card-less error turns get no button).
+                    // The clipboard write mutates no state, so it
+                    // needs no deferred apply like Edit/Regenerate.
+                    if let Some(copy_text) = message_copy_text(message) {
+                        if ui
+                            .small_button("Copy")
+                            .on_hover_text("Copy message")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(copy_text);
+                        }
                     }
                 });
                 if let Some(card) = tool_card_for_message(message) {
@@ -4889,6 +4972,123 @@ mod tests {
         assert_eq!(state.export_chat_markdown(), export_chat_markdown(&state));
         assert_eq!(state.export_chat_text(), export_chat_text(&state));
         assert_eq!(state, before, "export is pure");
+    }
+
+    // -- per-message copy: message_copy_text --------------------------------
+
+    #[test]
+    fn message_copy_text_table() {
+        let crop = ToolCallCard::new(
+            "apply_vertical_crop",
+            "crop to 9:16",
+            ToolCallStatus::Done,
+        );
+        let cases: Vec<(ChatMsg, Option<String>)> = vec![
+            // Assistant and user turns copy their text verbatim.
+            (
+                ChatMsg::assistant("Done — 9:16 with title."),
+                Some("Done — 9:16 with title.".to_string()),
+            ),
+            (
+                ChatMsg::user("Make it vertical"),
+                Some("Make it vertical".to_string()),
+            ),
+            // Verbatim: surrounding whitespace on real content is kept.
+            (
+                ChatMsg::assistant("  padded  "),
+                Some("  padded  ".to_string()),
+            ),
+            // Empty / whitespace-only plain turns: no button.
+            (ChatMsg::assistant(""), None),
+            (ChatMsg::user("   "), None),
+            // Error turns without a card: no per-message button
+            // (the whole-conversation exports still include them).
+            (ChatMsg::error("boom"), None),
+            (ChatMsg::error(""), None),
+            // Tool card with empty text: name + status + args summary,
+            // in the same single-line form as `export_chat_text`.
+            (
+                ChatMsg::assistant("").with_tool_card(crop.clone()),
+                Some("Tool: apply_vertical_crop (Done): crop to 9:16".to_string()),
+            ),
+            // Card with empty args and body text: text is the part.
+            (
+                ChatMsg::assistant("Cropped.").with_tool_card(ToolCallCard::new(
+                    "resize_frame",
+                    "",
+                    ToolCallStatus::Running,
+                )),
+                Some("Tool: resize_frame (Running): Cropped.".to_string()),
+            ),
+            // Card with both args summary and text: joined with " — ".
+            (
+                ChatMsg::assistant("Trimmed.").with_tool_card(ToolCallCard::new(
+                    "trim_timeline",
+                    "0-5s",
+                    ToolCallStatus::Pending,
+                )),
+                Some("Tool: trim_timeline (Pending): 0-5s — Trimmed.".to_string()),
+            ),
+            // Name-only card: bare `Tool:` prefix, no trailing colon.
+            (
+                ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                    "trim_timeline",
+                    "",
+                    ToolCallStatus::Pending,
+                )),
+                Some("Tool: trim_timeline (Pending)".to_string()),
+            ),
+            // A card is the content, so it copies regardless of role.
+            (
+                ChatMsg::error("").with_tool_card(crop.clone()),
+                Some("Tool: apply_vertical_crop (Done): crop to 9:16".to_string()),
+            ),
+            // Fully blank cards: nothing worth copying, no button.
+            (
+                ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                    "",
+                    "",
+                    ToolCallStatus::Pending,
+                )),
+                None,
+            ),
+            (
+                ChatMsg::assistant("  ").with_tool_card(ToolCallCard::new(
+                    "  ",
+                    "  ",
+                    ToolCallStatus::Pending,
+                )),
+                None,
+            ),
+        ];
+        for (msg, expected) in cases {
+            assert_eq!(message_copy_text(&msg), expected, "msg: {msg:?}");
+        }
+    }
+
+    #[test]
+    fn message_copy_render_without_clicks_mutates_nothing() {
+        // The Copy buttons (present on the user/assistant/tool-card
+        // rows, absent on the blank/error rows) are pure widgets: a
+        // clickless render through the panel entry point must not
+        // mutate state, exactly like the pre-existing render smokes.
+        let ctx = Context::default();
+        let mut state = state_with(vec![
+            ChatMsg::user("Make it vertical"),
+            ChatMsg::assistant("Done — 9:16 with title."),
+            ChatMsg::assistant("").with_tool_card(ToolCallCard::new(
+                "apply_vertical_crop",
+                "crop to 9:16",
+                ToolCallStatus::Done,
+            )),
+            ChatMsg::assistant(""),
+            ChatMsg::error(MISSING_API_KEY_MESSAGE),
+        ]);
+        let before = state.clone();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_ai_chat_panel(ctx, &mut state);
+        });
+        assert_eq!(state, before, "clickless Copy render must be pure");
     }
 
     // -- non-blocking worker: spawn + poll -----------------------------------

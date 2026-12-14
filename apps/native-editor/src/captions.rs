@@ -186,14 +186,21 @@
 //! [`sei_payload_hex`]) mirror web `buildCcDataPayload` /
 //! `buildCea608SeiNal` in `packages/core/src/captions/cea608-sei.ts`
 //! (ATSC A/53 `cc_data` in a `user_data_registered_itu_t_t35` SEI, the
-//! x264 `-a53cc` shape; goldens from `cea608-sei.test.ts`). Adaptation:
-//! the web input is CEA-608 byte pairs ([`Cc608Pair`]), not a cue —
-//! web derives pairs from cue text via its SCC encoder
-//! (`captions/scc.ts`, scheduled per frame by `sccToFrameSchedule`),
-//! which has no native port yet, and [`CaptionCueView`] carries only
-//! text/times/speaker, so these builders take pairs exactly as web
-//! does. Invalid pair counts (0 or > [`CEA608_SEI_MAX_PAIRS`]) yield
-//! an empty payload/NAL/hex instead of web's throw. Inserting a
+//! x264 `-a53cc` shape; goldens from `cea608-sei.test.ts`). The web
+//! input is CEA-608 byte pairs ([`Cc608Pair`]), not a cue: the SCC
+//! encoder port ([`encode_scc`] / [`caption_frame_schedule`], mirroring
+//! `captions/scc.ts` + `sccToFrameSchedule` in `cea608-sei.ts`, over
+//! the CEA-608 byte tables in `cea608-tables.ts` and the timecode
+//! helpers in `caption-timecode.ts`) derives parity-applied pairs
+//! from cue text/times and schedules one pair per frame, matching
+//! web's `encodeScc` slot map. Adaptations: [`CaptionCueView`] has no
+//! caption-track id (pick = all cues, see [`pick_caption_track`]) and
+//! no cue id (issues carry a 0-based input `cue_index`), cue selection
+//! reuses the native sanitized-time rule of `exportable_cues`, and
+//! the speaker field is not written into SCC text (web's encoder
+//! likewise encodes `text` only). Invalid pair counts (0 or >
+//! [`CEA608_SEI_MAX_PAIRS`]) yield an empty payload/NAL/hex instead
+//! of web's throw. Inserting a
 //! built SEI NAL into an AVCC sample is ported as
 //! [`insert_sei_into_avcc_sample`] (4-byte length prefixes) /
 //! [`insert_sei_into_avcc_sample_with_length_size`] (web's avcC
@@ -3622,10 +3629,10 @@ pub const CEA608_SEI_MAX_PAIRS: usize = 31;
 /// * Input is byte pairs, not a [`CaptionCueView`]: web derives the
 ///   pairs from cue text through its SCC encoder and schedules one
 ///   pair per frame (`sccToFrameSchedule`, `cea608-sei.ts:39-76`);
-///   native has no SCC encoder yet and the view carries only
-///   text/times/speaker, so — like web — this builder takes the
-///   pairs directly. Callers embedding into video send one pair per
-///   frame as its own payload (see [`build_cea608_sei_nal`]).
+///   native now does the same via [`caption_frame_schedule`], and —
+///   like web — this builder takes the resulting pairs directly.
+///   Callers embedding into video send one pair per frame as its own
+///   payload (see [`build_cea608_sei_nal`]).
 /// * Invalid counts (0 pairs, or more than [`CEA608_SEI_MAX_PAIRS`])
 ///   yield an empty vec: web throws `"cc_data carries 1 to 31 byte
 ///   pairs."` (`cea608-sei.ts:80`); this module's pure builders
@@ -3914,6 +3921,1728 @@ pub fn insert_sei_into_avcc_sample_with_length_size(
 /// would misparse them. Pure.
 pub fn insert_sei_into_avcc_sample(sample: &[u8], sei_nal: &[u8]) -> Option<Vec<u8>> {
     insert_sei_into_avcc_sample_with_length_size(sample, 4, sei_nal)
+}
+
+// ---------------------------------------------------------------------------
+// CEA-608 byte tables + parity (web cea608-tables.ts)
+// ---------------------------------------------------------------------------
+
+/// Basic-set bytes that are not ASCII: byte -> character. Port of web
+/// `BASIC_OVERRIDES` (`cea608-tables.ts:21-24`) as a const slice of
+/// `(byte, char)` pairs (web: `ReadonlyMap<number, string>`). The
+/// ASCII symbols at these bytes (`*`, `\`, `^`, `_`, `` ` ``, `{`,
+/// `|`, `}`, `~`) are reachable through the extended sets instead.
+pub const CEA608_BASIC_OVERRIDES: &[(u8, char)] = &[
+    (0x2a, 'á'),
+    (0x5c, 'é'),
+    (0x5e, 'í'),
+    (0x5f, 'ó'),
+    (0x60, 'ú'),
+    (0x7b, 'ç'),
+    (0x7c, '÷'),
+    (0x7d, 'Ñ'),
+    (0x7e, 'ñ'),
+    (0x7f, '█'),
+];
+
+/// Special characters at bytes `0x11, 0x30..0x3F`, in index order.
+/// Port of web `SPECIAL` (`cea608-tables.ts:27`); index 9 is the
+/// transparent space, kept for index fidelity (the SCC encoder skips
+/// it, exactly as web's `ENCODE` build skips `i === 9`).
+pub const CEA608_SPECIAL_CHARS: [char; 16] = [
+    '®', '°', '½', '¿', '™', '¢', '£', '♪', 'à', ' ', 'è', 'â', 'ê', 'î', 'ô', 'û',
+];
+
+/// Extended set 1 (`0x12, 0x20..0x3F`, Spanish/French/misc), in index
+/// order. Port of web `EXTENDED_12` (`cea608-tables.ts:30-33`).
+pub const CEA608_EXTENDED_12_CHARS: [char; 32] = [
+    'Á', 'É', 'Ó', 'Ú', 'Ü', 'ü', '‘', '¡', '*', '’', '—', '©', '℠', '•', '“', '”', 'À', 'Â', 'Ç',
+    'È', 'Ê', 'Ë', 'ë', 'Î', 'Ï', 'ï', 'Ô', 'Ù', 'ù', 'Û', '«', '»',
+];
+
+/// Extended set 2 (`0x13, 0x20..0x3F`, Portuguese/German), in index
+/// order. Port of web `EXTENDED_13` (`cea608-tables.ts:34-37`).
+pub const CEA608_EXTENDED_13_CHARS: [char; 32] = [
+    'Ã', 'ã', 'Í', 'Ì', 'ì', 'Ò', 'ò', 'Õ', 'õ', '{', '}', '\\', '^', '_', '|', '~', 'Ä', 'ä', 'Ö',
+    'ö', 'ß', '¥', '¤', '│', 'Å', 'å', 'Ø', 'ø', '┌', '┐', '└', '┘',
+];
+
+/// CEA-608 picture rows (`ROWS`, `cea608-tables.ts:39`).
+pub const CEA608_ROWS: u32 = 15;
+
+/// CEA-608 caption columns (`COLS`, `cea608-tables.ts:40`).
+pub const CEA608_COLS: u32 = 32;
+
+/// First PAC row for each PAC first byte (channel 1):
+/// `(first_byte, first_row)`. Port of web `PAC_FIRST_ROW`
+/// (`cea608-tables.ts:41`; the encoder below uses the fuller
+/// row-by-row table web keeps in `scc.ts:181-185`).
+pub const CEA608_PAC_FIRST_ROW: &[(u8, u8)] = &[
+    (0x11, 1),
+    (0x12, 3),
+    (0x15, 5),
+    (0x16, 7),
+    (0x17, 9),
+    (0x10, 11),
+    (0x13, 12),
+    (0x14, 14),
+];
+
+/// Add the odd-parity bit (bit 7) to a 7-bit CEA-608 byte exactly as
+/// web `withOddParity` (`cea608-tables.ts:3-10`, re-exported from
+/// `scc.ts`): the bit is set iff the 7-bit value has an even popcount.
+pub fn with_odd_parity(byte: u8) -> u8 {
+    let b = byte & 0x7f;
+    let mut p = b;
+    p ^= p >> 4;
+    p ^= p >> 2;
+    p ^= p >> 1;
+    if p & 1 == 1 {
+        b
+    } else {
+        b | 0x80
+    }
+}
+
+/// True when `byte` carries odd parity, mirroring web
+/// `hasOddParity` (`cea608-tables.ts:12-18`). Pure.
+pub fn has_odd_parity(byte: u8) -> bool {
+    let mut p = byte;
+    p ^= p >> 4;
+    p ^= p >> 2;
+    p ^= p >> 1;
+    p & 1 == 1
+}
+
+// ---------------------------------------------------------------------------
+// Caption frame-rate / timecode helpers (web caption-timecode.ts)
+// ---------------------------------------------------------------------------
+
+/// NTSC colour frame rate `30000 / 1001` (`caption-timecode.ts:9`).
+pub const NTSC_FPS: f64 = 30000.0 / 1001.0;
+
+/// Resolved caption frame rate: real `fps`, timecode-base `nominal`,
+/// and the `drop_frame` label mode. Port of web `CaptionFrameRate`
+/// (`caption-timecode.ts:11-17`); fields keep the web names in
+/// snake_case (`dropFrame` -> `drop_frame`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptionFrameRate {
+    pub fps: f64,
+    pub nominal: u32,
+    pub drop_frame: bool,
+}
+
+/// Resolve a frame rate into timecode parameters, mirroring web
+/// `resolveCaptionFrameRate` (`caption-timecode.ts:20-30`):
+///
+/// * a non-finite or non-positive `fps` (web's `undefined`) falls
+///   back to NTSC (`30000/1001`);
+/// * rates above 30.5 are halved until they are not (50/59.94/60 fps
+///   timelines use half rate, since broadcast caption timecode tops
+///   out at a 30-frame base);
+/// * a rate within 0.01 of NTSC snaps to the exact NTSC value and
+///   defaults to drop-frame (`drop_frame.unwrap_or(true)`); every
+///   other rate is non-drop. `nominal` is `fps.round()`.
+pub fn resolve_caption_frame_rate(fps: f64, drop_frame: Option<bool>) -> CaptionFrameRate {
+    let mut rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        NTSC_FPS
+    };
+    while rate > 30.5 {
+        rate /= 2.0;
+    }
+    let ntsc = (rate - NTSC_FPS).abs() < 0.01;
+    CaptionFrameRate {
+        fps: if ntsc { NTSC_FPS } else { rate },
+        nominal: rate.round() as u32,
+        drop_frame: if ntsc { drop_frame.unwrap_or(true) } else { false },
+    }
+}
+
+/// Labels skipped per minute (except every tenth) by drop-frame:
+/// 2 at 29.97, 4 at 59.94. Port of `dropLabelsPerMinute`
+/// (`caption-timecode.ts:33`). Pure.
+pub fn drop_labels_per_minute(rate: &CaptionFrameRate) -> u32 {
+    if rate.nominal >= 60 {
+        4
+    } else {
+        2
+    }
+}
+
+/// Scan 1..=`max` ASCII digits starting at `start`, returning the
+/// value and the index just past them (the caller then checks the
+/// following byte, so over-long fields fail there, as the web regex
+/// `^(\d{1,2}):(\d{2}):(\d{2})([:;.,])(\d{2})$` anchors require).
+fn scan_timecode_digits(bytes: &[u8], start: usize, min: usize, max: usize) -> Option<(u32, usize)> {
+    let mut value = 0u32;
+    let mut i = start;
+    let mut count = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() && count < max {
+        value = value * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+        count += 1;
+    }
+    if count < min {
+        None
+    } else {
+        Some((value, i))
+    }
+}
+
+/// Scan a timecode *prefix* `H:MM:SS<sep>FF` (hour 1-2 digits, the
+/// rest exactly 2, separator one of `: ; . ,`) at the start of `s`,
+/// returning `((hh, mm, ss, ff), separator, byte index just past
+/// the frame digits)`. ASCII digits only, like JS `\d`. Pure.
+fn scan_timecode_prefix(s: &str) -> Option<((u32, u32, u32, u32), char, usize)> {
+    let bytes = s.as_bytes();
+    let (hh, i) = scan_timecode_digits(bytes, 0, 1, 2)?;
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    let (mm, i) = scan_timecode_digits(bytes, i + 1, 2, 2)?;
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    let (ss, i) = scan_timecode_digits(bytes, i + 1, 2, 2)?;
+    let sep = *bytes.get(i)?;
+    if !(sep == b':' || sep == b';' || sep == b'.' || sep == b',') {
+        return None;
+    }
+    let (ff, i) = scan_timecode_digits(bytes, i + 1, 2, 2)?;
+    Some(((hh, mm, ss, ff), sep as char, i))
+}
+
+/// Parse a whole (trimmed) timecode string: the prefix scan plus
+/// end-of-string, mirroring the anchored web regex. Pure.
+fn parse_timecode_exact(s: &str) -> Option<((u32, u32, u32, u32), char)> {
+    let trimmed = s.trim();
+    let (parts, sep, end) = scan_timecode_prefix(trimmed)?;
+    if end != trimmed.len() {
+        return None;
+    }
+    Some((parts, sep))
+}
+
+/// Convert `(hh, mm, ss, ff)` parts to a frame count at `rate`,
+/// mirroring the range/drop checks and drop-frame subtraction of
+/// web `timecodeToFrames` (`caption-timecode.ts:75-88`). Pure.
+fn timecode_parts_to_frames(parts: (u32, u32, u32, u32), rate: &CaptionFrameRate) -> Option<i64> {
+    let (hh, mm, ss, ff) = parts;
+    if mm > 59 || ss > 59 || ff >= rate.nominal {
+        return None;
+    }
+    if is_dropped_label(mm, ss, ff, rate) {
+        return None;
+    }
+    let base = rate.nominal as i64;
+    let mut frames = ((hh as i64 * 60 + mm as i64) * 60 + ss as i64) * base + ff as i64;
+    if rate.drop_frame {
+        let total_minutes = hh as i64 * 60 + mm as i64;
+        frames -=
+            drop_labels_per_minute(rate) as i64 * (total_minutes - total_minutes / 10);
+    }
+    Some(frames)
+}
+
+/// Frame count -> `"HH:MM:SS:FF"` (`"HH:MM:SS;FF"` when drop-frame),
+/// mirroring web `framesToTimecode` (`caption-timecode.ts:38-54`):
+/// negative counts clamp to 0, and drop-frame adds back the skipped
+/// labels (2 per minute, none in every tenth). Native guard: a
+/// degenerate `nominal` of 0 (only from a sub-0.5 fps resolve, where
+/// web divides by zero) uses base 30 instead of panicking. Pure.
+pub fn frames_to_timecode(frames: i64, rate: &CaptionFrameRate) -> String {
+    let mut f = frames.max(0);
+    let base = if rate.nominal == 0 {
+        30
+    } else {
+        rate.nominal as i64
+    };
+    if rate.drop_frame {
+        let drop = drop_labels_per_minute(rate) as i64;
+        let per10 = base * 600 - 9 * drop;
+        let per_min = base * 60 - drop;
+        let tens = f / per10;
+        let rem = f % per10;
+        f += 9 * drop * tens
+            + if rem < drop {
+                0
+            } else {
+                drop * ((rem - drop) / per_min)
+            };
+    }
+    let ff = f % base;
+    let ss = (f / base) % 60;
+    let mm = (f / (base * 60)) % 60;
+    let hh = f / (base * 3600);
+    format!(
+        "{hh:02}:{mm:02}:{ss:02}{}{ff:02}",
+        if rate.drop_frame { ';' } else { ':' }
+    )
+}
+
+/// True for a label drop-frame skips: frames 00-01 (00-03 at 59.94)
+/// of second 0 in every minute but each tenth. Port of
+/// `isDroppedLabel` (`caption-timecode.ts:57-59`). Pure.
+pub fn is_dropped_label(mm: u32, ss: u32, ff: u32, rate: &CaptionFrameRate) -> bool {
+    rate.drop_frame && ss == 0 && mm % 10 != 0 && ff < drop_labels_per_minute(rate)
+}
+
+/// Why a timecode label cannot be read at `rate`, or `None` when it
+/// is valid. Port of `timecodeProblem`
+/// (`caption-timecode.ts:62-70`); messages are verbatim (including
+/// the untrimmed input) and the dropped-label check precedes the
+/// range check, exactly as web. Pure.
+pub fn timecode_problem(timecode: &str, rate: &CaptionFrameRate) -> Option<String> {
+    let Some(((_, mm, ss, ff), _sep)) = parse_timecode_exact(timecode) else {
+        return Some(format!("\"{timecode}\" is not a timecode."));
+    };
+    if is_dropped_label(mm, ss, ff, rate) {
+        return Some(format!(
+            "\"{timecode}\" is a dropped drop-frame label: frames 0-{} do not exist at the start of a minute that is not a multiple of ten.",
+            drop_labels_per_minute(rate) - 1
+        ));
+    }
+    if mm > 59 || ss > 59 || ff >= rate.nominal {
+        return Some(format!(
+            "\"{timecode}\" is out of range for {} fps.",
+            rate.nominal
+        ));
+    }
+    None
+}
+
+/// `"HH:MM:SS:FF"` / `"HH:MM:SS;FF"` -> frame count, or `None` when
+/// malformed, out of range, or a dropped drop-frame label. Port of
+/// `timecodeToFrames` (`caption-timecode.ts:75-88`). Pure.
+pub fn timecode_to_frames(timecode: &str, rate: &CaptionFrameRate) -> Option<i64> {
+    let (parts, _sep) = parse_timecode_exact(timecode)?;
+    timecode_parts_to_frames(parts, rate)
+}
+
+/// Seconds -> frame count at `rate.fps`, using JS `Math.round`
+/// semantics (`floor(x + 0.5)`, web `secondsToFrames`,
+/// `caption-timecode.ts:90-91`) so half-frame ties match web even
+/// for negative inputs. Native guard: non-finite seconds yield 0
+/// (web propagates `NaN`). Pure.
+pub fn seconds_to_frames(seconds: f64, rate: &CaptionFrameRate) -> i64 {
+    if !seconds.is_finite() {
+        return 0;
+    }
+    (seconds * rate.fps + 0.5).floor() as i64
+}
+
+/// Frame count -> seconds at `rate.fps` (web `framesToSeconds`,
+/// `caption-timecode.ts:93`). Pure.
+pub fn frames_to_seconds(frames: i64, rate: &CaptionFrameRate) -> f64 {
+    frames as f64 / rate.fps
+}
+
+// ---------------------------------------------------------------------------
+// SCC encoding options / issues (web scc.ts types)
+// ---------------------------------------------------------------------------
+
+/// Where captions sit vertically (`SccOptions.position`,
+/// `scc.ts:62`): web `"top" | "bottom"`, default bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SccPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+impl SccPosition {
+    /// Web string value (`"top"` / `"bottom"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SccPosition::Top => "top",
+            SccPosition::Bottom => "bottom",
+        }
+    }
+}
+
+/// Line alignment inside the safe area (`SccOptions.align`,
+/// `scc.ts:64`): web `"center" | "left"`, default center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SccAlign {
+    #[default]
+    Center,
+    Left,
+}
+
+impl SccAlign {
+    /// Web string value (`"center"` / `"left"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SccAlign::Center => "center",
+            SccAlign::Left => "left",
+        }
+    }
+}
+
+/// Issue severity (`CaptionFormatIssue.severity`, `scc.ts:42`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionFormatSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl CaptionFormatSeverity {
+    /// Web string value (`"error"` / `"warning"` / `"info"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptionFormatSeverity::Error => "error",
+            CaptionFormatSeverity::Warning => "warning",
+            CaptionFormatSeverity::Info => "info",
+        }
+    }
+}
+
+/// One SCC encode issue. Port of web `CaptionFormatIssue`
+/// (`scc.ts:41-46`) with one adaptation: web carries `cueId`, native
+/// cues have no id, so the issue carries a 0-based `cue_index` into
+/// the caller's input slice instead (the same adaptation the QC port
+/// in this module uses). `code`/`message` are verbatim web strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionFormatIssue {
+    pub severity: CaptionFormatSeverity,
+    pub code: String,
+    pub message: String,
+    pub cue_index: Option<usize>,
+}
+
+fn scc_issue(
+    severity: CaptionFormatSeverity,
+    code: &str,
+    message: String,
+    cue_index: usize,
+) -> CaptionFormatIssue {
+    CaptionFormatIssue {
+        severity,
+        code: code.to_string(),
+        message,
+        cue_index: Some(cue_index),
+    }
+}
+
+/// SCC export options. Port of web `SccOptions` (`scc.ts:48-65`) with
+/// native field types: `caption_track_id` (`string | undefined` ->
+/// `Option<String>`; see [`pick_caption_track`] for why it currently
+/// selects every cue), `frame_rate`/`drop_frame` optional like web,
+/// `offset_seconds` defaulting to 0, and `max_columns`/`max_rows`
+/// as the web-clamped integers (32 / 4 by default; [`encode_scc`]
+/// clamps into web's 8..=32 and 1..=4 ranges).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SccOptions {
+    pub caption_track_id: Option<String>,
+    pub frame_rate: Option<f64>,
+    pub drop_frame: Option<bool>,
+    pub offset_seconds: f64,
+    pub max_columns: usize,
+    pub max_rows: usize,
+    pub position: SccPosition,
+    pub align: SccAlign,
+}
+
+impl Default for SccOptions {
+    fn default() -> Self {
+        Self {
+            caption_track_id: None,
+            frame_rate: None,
+            drop_frame: None,
+            offset_seconds: 0.0,
+            max_columns: 32,
+            max_rows: 4,
+            position: SccPosition::Bottom,
+            align: SccAlign::Center,
+        }
+    }
+}
+
+/// Result of [`encode_scc`]. Port of web `SccExportResult`
+/// (`scc.ts:67-77`) with snake_case fields; `dropped_count` counts
+/// cues that passed selection but whose text has no encodable lines
+/// (web's `droppedCount`), and cues failing selection never enter
+/// either count — exactly as web.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SccExportResult {
+    pub content: String,
+    pub issues: Vec<CaptionFormatIssue>,
+    pub cue_count: usize,
+    pub dropped_count: usize,
+    pub max_row_width: usize,
+    pub delayed_cues: usize,
+}
+
+/// Pick the cues of one caption track. Web has no standalone pick
+/// function: `encodeScc` filters inline on
+/// `(c.captionTrackId ?? "") === options.captionTrackId`
+/// (`scc.ts:459`), with `undefined` selecting all cues and `""` the
+/// default track. Native [`CaptionCueView`] has no `caption_track_id`
+/// — a cue slice is a single track already — so this helper returns
+/// every cue in input order for any `caption_track_id`, and callers
+/// must pass only the desired track's cues. The parameter is kept
+/// for call-site parity with web's option. Pure.
+pub fn pick_caption_track<'a>(
+    cues: &'a [CaptionCueView],
+    caption_track_id: Option<&str>,
+) -> Vec<&'a CaptionCueView> {
+    let _ = caption_track_id;
+    cues.iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// SCC character encoding (web scc.ts character sets)
+// ---------------------------------------------------------------------------
+
+/// Which CEA-608 character set a char code came from (web
+/// `CharCode.kind`, `scc.ts:95-99`). Private: byte emission is the
+/// only consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharKind {
+    Basic,
+    Special,
+    Extended,
+}
+
+/// One encodable CEA-608 code: a single basic byte, or a two-byte
+/// special/extended pair (web `CharCode.bytes`).
+#[derive(Debug, Clone, Copy)]
+struct SccCharCode {
+    kind: CharKind,
+    bytes: [u8; 2],
+}
+
+impl SccCharCode {
+    fn basic(byte: u8) -> Self {
+        Self {
+            kind: CharKind::Basic,
+            bytes: [byte, 0],
+        }
+    }
+
+    fn pair(first: u8, second: u8, kind: CharKind) -> Self {
+        Self {
+            kind,
+            bytes: [first, second],
+        }
+    }
+}
+
+/// Direct `ENCODE` lookup for one char, mirroring web's map build
+/// (`scc.ts:101-112`): basic bytes `0x20..=0x7F` (with
+/// [`CEA608_BASIC_OVERRIDES`] replacing the ASCII char at each byte),
+/// then special (skipping the transparent space at index 9), then
+/// extended 0x12, then extended 0x13 — later sets overwrite earlier
+/// ones in web's map, so this searches in reverse insertion order.
+/// Pure.
+fn direct_scc_char_code(ch: char) -> Option<SccCharCode> {
+    for (i, &c) in CEA608_EXTENDED_13_CHARS.iter().enumerate() {
+        if c == ch {
+            return Some(SccCharCode::pair(0x13, 0x20 + i as u8, CharKind::Extended));
+        }
+    }
+    for (i, &c) in CEA608_EXTENDED_12_CHARS.iter().enumerate() {
+        if c == ch {
+            return Some(SccCharCode::pair(0x12, 0x20 + i as u8, CharKind::Extended));
+        }
+    }
+    for (i, &c) in CEA608_SPECIAL_CHARS.iter().enumerate() {
+        if i == 9 {
+            continue; // transparent space is not text (scc.ts:108)
+        }
+        if c == ch {
+            return Some(SccCharCode::pair(0x11, 0x30 + i as u8, CharKind::Special));
+        }
+    }
+    for byte in 0x20..=0x7f {
+        let c = CEA608_BASIC_OVERRIDES
+            .iter()
+            .find(|&&(b, _)| b == byte)
+            .map(|&(_, ch)| ch)
+            .unwrap_or(byte as char);
+        if c == ch {
+            return Some(SccCharCode::basic(byte));
+        }
+    }
+    None
+}
+
+/// Stand-ins for characters 608 cannot show directly (web
+/// `SUBSTITUTES`, `scc.ts:115-120`): `None` when `ch` has none.
+/// Pure.
+fn scc_substitute(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '`' => "'",
+        '\u{a0}' => " ",
+        '\t' => " ",
+        '\u{2013}' | '\u{2010}' | '\u{2011}' => "-",
+        '\u{2026}' => "...",
+        '\u{2032}' | '\u{201a}' | '\u{b4}' => "'",
+        '\u{2033}' | '\u{201e}' => "\"",
+        '\u{20ac}' => "E",
+        '\u{153}' => "oe",
+        '\u{152}' => "OE",
+        '\u{e6}' => "ae",
+        '\u{c6}' => "AE",
+        '\u{f0}' => "d",
+        '\u{d0}' => "D",
+        '\u{fe}' => "th",
+        '\u{de}' => "Th",
+        '\u{d7}' => "x",
+        '\u{a9}' => "(c)",
+        '\u{2028}' => " ",
+        _ => return None,
+    })
+}
+
+/// Base ASCII letter of a precomposed Latin letter: the single char
+/// left after NFD decomposition and removal of combining marks in
+/// `U+0300..=U+036F`, for the Latin-1 / Latin Extended-A ranges web's
+/// strip-diacritics fallback (`scc.ts:154`) can land on an encodable
+/// base. This is std's stand-in for JS `String.normalize("NFD")`
+/// (no Unicode-normalization dependency is available): characters
+/// outside `U+00C0..=U+017F`, and precomposed chars whose stripped
+/// base is a non-ASCII letter (e.g. Vietnamese `ề` -> `ê`), yield
+/// `None` where web would compute a base — documented deviation;
+/// every such base is either unencodable in CEA-608 anyway or a
+/// rare multi-mark letter. Pure.
+fn decomposed_ascii_base(ch: char) -> Option<char> {
+    let base = match ch {
+        '\u{c0}'..='\u{c5}' | '\u{100}' | '\u{102}' | '\u{104}' => 'A',
+        '\u{e0}'..='\u{e5}' | '\u{101}' | '\u{103}' | '\u{105}' => 'a',
+        '\u{c7}' | '\u{106}' | '\u{108}' | '\u{10a}' | '\u{10c}' => 'C',
+        '\u{e7}' | '\u{107}' | '\u{109}' | '\u{10b}' | '\u{10d}' => 'c',
+        '\u{10e}' => 'D',
+        '\u{10f}' => 'd',
+        '\u{c8}'..='\u{cb}' | '\u{112}' | '\u{114}' | '\u{116}' | '\u{118}' | '\u{11a}' => 'E',
+        '\u{e8}'..='\u{eb}' | '\u{113}' | '\u{115}' | '\u{117}' | '\u{119}' | '\u{11b}' => 'e',
+        '\u{11c}' | '\u{11e}' | '\u{120}' | '\u{122}' => 'G',
+        '\u{11d}' | '\u{11f}' | '\u{121}' | '\u{123}' => 'g',
+        '\u{124}' => 'H',
+        '\u{125}' => 'h',
+        '\u{cc}'..='\u{cf}' | '\u{128}' | '\u{12a}' | '\u{12c}' | '\u{12e}' | '\u{130}' => 'I',
+        '\u{ec}'..='\u{ef}' | '\u{129}' | '\u{12b}' | '\u{12d}' | '\u{12f}' => 'i',
+        '\u{134}' => 'J',
+        '\u{135}' => 'j',
+        '\u{136}' => 'K',
+        '\u{137}' => 'k',
+        '\u{139}' | '\u{13b}' | '\u{13d}' => 'L',
+        '\u{13a}' | '\u{13c}' | '\u{13e}' => 'l',
+        '\u{d1}' | '\u{143}' | '\u{145}' | '\u{147}' => 'N',
+        '\u{f1}' | '\u{144}' | '\u{146}' | '\u{148}' => 'n',
+        '\u{d2}'..='\u{d6}' | '\u{14c}' | '\u{14e}' | '\u{150}' => 'O',
+        '\u{f2}'..='\u{f6}' | '\u{14d}' | '\u{14f}' | '\u{151}' => 'o',
+        '\u{154}' | '\u{156}' | '\u{158}' => 'R',
+        '\u{155}' | '\u{157}' | '\u{159}' => 'r',
+        '\u{15a}' | '\u{15c}' | '\u{15e}' | '\u{160}' => 'S',
+        '\u{15b}' | '\u{15d}' | '\u{15f}' | '\u{161}' => 's',
+        '\u{162}' | '\u{164}' => 'T',
+        '\u{163}' | '\u{165}' => 't',
+        '\u{d9}'..='\u{dc}' | '\u{168}' | '\u{16a}' | '\u{16c}' | '\u{16e}' | '\u{170}' | '\u{172}' => 'U',
+        '\u{f9}'..='\u{fc}' | '\u{169}' | '\u{16b}' | '\u{16d}' | '\u{16f}' | '\u{171}' | '\u{173}' => 'u',
+        '\u{174}' => 'W',
+        '\u{175}' => 'w',
+        '\u{dd}' | '\u{176}' | '\u{178}' => 'Y',
+        '\u{fd}' | '\u{ff}' | '\u{177}' => 'y',
+        '\u{179}' | '\u{17b}' | '\u{17d}' => 'Z',
+        '\u{17a}' | '\u{17c}' | '\u{17e}' => 'z',
+        _ => return None,
+    };
+    Some(base)
+}
+
+/// First char of the NFD decomposition of `ch` (web
+/// `ch.normalize("NFD").charAt(0)` in `extendedFallback`,
+/// `scc.ts:129`), via [`decomposed_ascii_base`]; undecomposed chars
+/// return themselves. Pure.
+fn nfd_first_char(ch: char) -> char {
+    decomposed_ascii_base(ch).unwrap_or(ch)
+}
+
+/// Fallback cell shown by receivers that do not know an extended
+/// character (web `extendedFallback`, `scc.ts:127-137`): the fixed
+/// ASCII stand-ins first, then the NFD base letter when it is
+/// ASCII-alphabetic, then the quote/dash/chevron stand-ins, else
+/// `"?"`. Pure.
+fn scc_extended_fallback(ch: char) -> char {
+    match ch {
+        '*' => '+',
+        '\\' => '/',
+        '^' => '\'',
+        '_' => '-',
+        '|' => '/',
+        '{' => '(',
+        '}' => ')',
+        '~' => '-',
+        _ => {
+            let base = nfd_first_char(ch);
+            if base.is_ascii_alphabetic() {
+                return base;
+            }
+            match ch {
+                '\u{2018}' | '\u{2019}' => '\'',
+                '\u{201c}' | '\u{201d}' => '"',
+                '\u{2014}' => '-',
+                '\u{a1}' => '!',
+                '\u{ab}' | '\u{bb}' => '"',
+                _ => '?',
+            }
+        }
+    }
+}
+
+/// Map one input char to the SCC char code(s) that carry it, with a
+/// `substituted` flag per code (web `encodeChar`, `scc.ts:140-160`):
+/// direct `ENCODE` hit first, then the [`scc_substitute`] stand-ins
+/// (every char of the stand-in must encode directly, else `None`),
+/// then the strip-diacritics fallback. JS iterates UTF-16 code units
+/// and requires the stripped base to have `length === 1`, so only
+/// BMP chars take the strip branch; native `char`s are scalar
+/// values (lone surrogates cannot occur — documented deviation, no
+/// observable difference for BMP text), and the same BMP guard is
+/// applied. `None` means nothing sensible exists (caller emits `?`
+/// and warns). Pure.
+fn encode_scc_char(ch: char) -> Option<Vec<(SccCharCode, bool)>> {
+    if let Some(code) = direct_scc_char_code(ch) {
+        return Some(vec![(code, false)]);
+    }
+    if let Some(sub) = scc_substitute(ch) {
+        let mut out = Vec::with_capacity(sub.len());
+        for c in sub.chars() {
+            out.push((direct_scc_char_code(c)?, true));
+        }
+        return Some(out);
+    }
+    if (ch as u32) <= 0xffff {
+        if let Some(base) = decomposed_ascii_base(ch) {
+            if base != ch {
+                if let Some(code) = direct_scc_char_code(base) {
+                    return Some(vec![(code, true)]);
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Styled text -> row items -> tokens -> byte pairs (web scc.ts)
+// ---------------------------------------------------------------------------
+
+/// One styled character of cue text (web `Cell`, `scc.ts:199-203`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StyledCell {
+    ch: char,
+    italic: bool,
+    underline: bool,
+}
+
+/// Style tag recognised by [`parse_styled_lines`] (web's regex
+/// `<\/?(i|u|b|em|strong)\s*>`, `scc.ts:210`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleTag {
+    Italic,
+    Underline,
+    Other,
+}
+
+/// Try to scan a style tag at `chars[start] == '<'`, returning
+/// `(tag, is_open, chars_consumed)`. Mirrors the regex token:
+/// optional `/`, a tag name, whitespace, `>`. `<em>` counts as
+/// italic; `<b>`/`<strong>` are consumed but change no state (web
+/// sets only `i`/`em`/`u`). `None` means the `<` is literal text.
+/// Pure.
+fn scan_style_tag(chars: &[char], start: usize) -> Option<(StyleTag, bool, usize)> {
+    let mut i = start + 1;
+    let mut open = true;
+    if chars.get(i) == Some(&'/') {
+        open = false;
+        i += 1;
+    }
+    let name_start = i;
+    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name: String = chars[name_start..i].iter().collect::<String>().to_ascii_lowercase();
+    let tag = match name.as_str() {
+        "i" | "em" => StyleTag::Italic,
+        "u" => StyleTag::Underline,
+        "b" | "strong" => StyleTag::Other,
+        _ => return None,
+    };
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if chars.get(i) != Some(&'>') {
+        return None;
+    }
+    Some((tag, open, i + 1 - start))
+}
+
+/// Split cue text into lines of styled cells: `<i>`/`<u>` (and
+/// `<em>`) toggle style state, `<b>`/`<strong>` tags are dropped,
+/// newlines start a new line, and a lone `<` is literal text (web
+/// `parseStyledLines`, `scc.ts:206-226`). A lone `\r` matches no
+/// regex alternative in web and is skipped without a line break;
+/// `\r\n` is a single break. Pure.
+fn parse_styled_lines(text: &str) -> Vec<Vec<StyledCell>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines: Vec<Vec<StyledCell>> = vec![Vec::new()];
+    let mut italic = false;
+    let mut underline = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '<' {
+            if let Some((tag, open, consumed)) = scan_style_tag(&chars, i) {
+                match tag {
+                    StyleTag::Italic => italic = open,
+                    StyleTag::Underline => underline = open,
+                    StyleTag::Other => {}
+                }
+                i += consumed;
+                continue;
+            }
+            if let Some(current) = lines.last_mut() {
+                current.push(StyledCell {
+                    ch: '<',
+                    italic,
+                    underline,
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\r' {
+            if chars.get(i + 1) == Some(&'\n') {
+                lines.push(Vec::new());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\n' {
+            lines.push(Vec::new());
+            i += 1;
+            continue;
+        }
+        if let Some(current) = lines.last_mut() {
+            current.push(StyledCell {
+                ch,
+                italic,
+                underline,
+            });
+        }
+        i += 1;
+    }
+    lines
+}
+
+/// One row item to pack into tokens (web `Item`, `scc.ts:228`):
+/// either a display character or a mid-row style code. A mid-row
+/// code occupies one cell (displays as a space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowItem {
+    Char(char),
+    Mid { italic: bool, underline: bool },
+}
+
+/// Fold styled cells into row items, inserting mid-row codes at
+/// style changes (web `buildRowItems`, `scc.ts:232-257`): an
+/// underline-only run at the very start of a row rides the PAC
+/// instead (caller passes `starts_underlined`), a mid-row code
+/// replaces a preceding space cell, and a space that opens a style
+/// change is consumed when items already exist. Pure.
+fn build_row_items(cells: &[StyledCell]) -> Vec<RowItem> {
+    let mut items: Vec<RowItem> = Vec::new();
+    let mut italic = false;
+    let mut underline = false;
+    let mut first = true;
+    for cell in cells {
+        if cell.italic != italic || cell.underline != underline {
+            let pac_carries = first && !cell.italic && cell.underline;
+            if !pac_carries {
+                if matches!(items.last(), Some(&RowItem::Char(' '))) {
+                    items.pop();
+                }
+                items.push(RowItem::Mid {
+                    italic: cell.italic,
+                    underline: cell.underline,
+                });
+            }
+            italic = cell.italic;
+            underline = cell.underline;
+            first = false;
+            // Web: `cell.ch === " " && !pacCarriesFlag(items)` where
+            // pacCarriesFlag is `items.length === 0` (`scc.ts:230,251`).
+            if cell.ch == ' ' && !items.is_empty() {
+                continue;
+            }
+        }
+        items.push(RowItem::Char(cell.ch));
+        first = false;
+    }
+    items
+}
+
+/// Row width in cells: every item (mid-row codes included) is one
+/// cell (web `itemWidth`, `scc.ts:259`). Pure.
+fn item_width(items: &[RowItem]) -> usize {
+    items.len()
+}
+
+/// Whether the row opens underline-only, so its PAC can carry the
+/// underline flag (web `startsUnderlined`, `scc.ts:261-263`).
+/// Pure.
+fn starts_underlined(cells: &[StyledCell]) -> bool {
+    cells.first().map_or(false, |c| !c.italic && c.underline)
+}
+
+/// Side-channel from [`wrap_cells`] (web's optional `flags` object,
+/// `scc.ts:266`).
+#[derive(Debug, Default)]
+struct WrapFlags {
+    hard_split: bool,
+}
+
+/// Wrap a cell run into rows no wider than `max` columns, greedy at
+/// spaces (web `wrapCells`, `scc.ts:266-291`): repeatedly take the
+/// longest fitting prefix, back up to its last space when there is
+/// one (else flag a hard split), and trim trailing spaces. Leading
+/// spaces of each continuation are dropped. Pure (given `flags`).
+fn wrap_cells(cells: &[StyledCell], max: usize, flags: &mut WrapFlags) -> Vec<Vec<StyledCell>> {
+    let mut rows: Vec<Vec<StyledCell>> = Vec::new();
+    let mut rest: Vec<StyledCell> = cells.to_vec();
+    loop {
+        while rest.first().map_or(false, |c| c.ch == ' ') {
+            rest.remove(0);
+        }
+        if rest.is_empty() {
+            break;
+        }
+        if item_width(&build_row_items(&rest)) <= max {
+            rows.push(rest);
+            break;
+        }
+        let mut end = rest.len();
+        while end > 1 && item_width(&build_row_items(&rest[..end])) > max {
+            end -= 1;
+        }
+        let mut cut = end;
+        if end < rest.len() {
+            let space = rest[..=end].iter().rposition(|c| c.ch == ' ');
+            match space {
+                Some(idx) if idx > 0 => cut = idx,
+                _ => flags.hard_split = true,
+            }
+        }
+        let mut row: Vec<StyledCell> = rest[..cut].to_vec();
+        while row.last().map_or(false, |c| c.ch == ' ') {
+            row.pop();
+        }
+        rows.push(row);
+        rest = rest[cut..].to_vec();
+    }
+    rows
+}
+
+/// One packing token (web `Token`, `scc.ts:296-298`): a single
+/// display byte, or a two-byte control/special/extended code that
+/// must stay together on a pair boundary.
+#[derive(Debug, Clone, Copy)]
+enum Token {
+    Ch(u8),
+    Code(u8, u8),
+}
+
+/// Push a control pair twice, as CEA-608 requires for control codes
+/// (web `pushControl`, `scc.ts:300-302`). Pure (given `tokens`).
+fn push_control(tokens: &mut Vec<Token>, pair: (u8, u8)) {
+    tokens.push(Token::Code(pair.0, pair.1));
+    tokens.push(Token::Code(pair.0, pair.1));
+}
+
+/// Pack tokens into byte pairs, keeping every two-byte code on a
+/// pair boundary (web `packPairs`, `scc.ts:310-330`): a lone char
+/// before a code is padded with a null in the *second* byte (a null
+/// first byte is invalid field data), and a trailing lone char gets
+/// the same pad. Returned bytes carry no parity yet (web applies
+/// parity only when formatting SCC hex words). Pure.
+fn pack_pairs(tokens: &[Token]) -> Vec<Cc608Pair> {
+    let mut pairs: Vec<Cc608Pair> = Vec::new();
+    let mut pending: Option<u8> = None;
+    for token in tokens {
+        match *token {
+            Token::Ch(b) => {
+                if let Some(first) = pending.take() {
+                    pairs.push((first, b));
+                } else {
+                    pending = Some(b);
+                }
+            }
+            Token::Code(a, b) => {
+                if let Some(first) = pending.take() {
+                    pairs.push((first, 0x00));
+                }
+                pairs.push((a, b));
+            }
+        }
+    }
+    if let Some(first) = pending.take() {
+        pairs.push((first, 0x00));
+    }
+    pairs
+}
+
+/// PAC first bytes (channel 1) per row 1..=15 with whether the row
+/// uses the upper (`0x60`) or lower (`0x40`) half (web `PAC_ROW`,
+/// `scc.ts:181-185`).
+const SCC_PAC_ROW: [(u8, bool); 15] = [
+    (0x11, false),
+    (0x11, true),
+    (0x12, false),
+    (0x12, true),
+    (0x15, false),
+    (0x15, true),
+    (0x16, false),
+    (0x16, true),
+    (0x17, false),
+    (0x17, true),
+    (0x10, false),
+    (0x13, false),
+    (0x13, true),
+    (0x14, false),
+    (0x14, true),
+];
+
+/// PAC bytes for `row` (1..=15) at an indent multiple of 4 (web
+/// `pacBytes`, `scc.ts:187-190`). Pure.
+fn pac_bytes(row: usize, indent: usize, underline: bool) -> (u8, u8) {
+    let (b1, upper) = SCC_PAC_ROW[row - 1];
+    (
+        b1,
+        (if upper { 0x60 } else { 0x40 })
+            | (((8 + indent / 4) << 1) as u8)
+            | if underline { 1 } else { 0 },
+    )
+}
+
+/// Mid-row code second byte (first byte `0x11`): white/italic x
+/// underline/none = `0x20`/`0x21`/`0x2E`/`0x2F` (web `midRowByte`,
+/// `scc.ts:193-194`). Pure.
+fn mid_row_byte(italic: bool, underline: bool) -> u8 {
+    if italic {
+        if underline {
+            0x2f
+        } else {
+            0x2e
+        }
+    } else if underline {
+        0x21
+    } else {
+        0x20
+    }
+}
+
+/// Channel-1 misc control codes used here (web `MISC`,
+/// `scc.ts:166-178`): Resume Caption Loading, Erase Non-Displayed
+/// Memory, End Of Caption, Erase Displayed Memory.
+const SCC_RCL: (u8, u8) = (0x14, 0x20);
+const SCC_ENM: (u8, u8) = (0x14, 0x2e);
+const SCC_EOC: (u8, u8) = (0x14, 0x2f);
+const SCC_EDM: (u8, u8) = (0x14, 0x2c);
+
+/// Resolved (clamped) encode options (web's inline `opts` object,
+/// `scc.ts:451-456`). Private.
+struct ResolvedSccOptions {
+    rate: CaptionFrameRate,
+    offset_seconds: f64,
+    max_columns: usize,
+    max_rows: usize,
+    position: SccPosition,
+    align: SccAlign,
+}
+
+fn resolve_scc_options(options: &SccOptions) -> ResolvedSccOptions {
+    ResolvedSccOptions {
+        rate: resolve_caption_frame_rate(options.frame_rate.unwrap_or(0.0), options.drop_frame),
+        // Web: `offsetSeconds ?? 0`; a non-finite offset would poison
+        // every frame number, so native treats it as 0 (documented).
+        offset_seconds: if options.offset_seconds.is_finite() {
+            options.offset_seconds
+        } else {
+            0.0
+        },
+        max_columns: options.max_columns.clamp(8, 32),
+        max_rows: options.max_rows.clamp(1, 4),
+        position: options.position,
+        align: options.align,
+    }
+}
+
+/// One encoded caption before scheduling (web `EncodedCaption`
+/// minus its unused `rows` count, `scc.ts:332-336`). Pairs carry no
+/// parity yet.
+struct EncodedCaption {
+    pairs: Vec<Cc608Pair>,
+    max_width: usize,
+}
+
+/// Encode one cue's text into loading byte pairs (web
+/// `encodeCaption`, `scc.ts:338-443`): styled lines are trimmed of
+/// spaces/tabs, wrapped to `max_columns`, re-flowed as one paragraph
+/// when explicit breaks push past `max_rows`, and truncated to
+/// `max_rows` with an error issue (web's overflow behaviour).
+/// Rows are pop-on: `RCL`, `ENM`, one PAC (plus tab offset for the
+/// centring remainder) per row, then the row items; extended chars
+/// are preceded by their fallback char token. `None` when the text
+/// has no non-blank styled line. Issue `code`/`message` strings are
+/// verbatim web; `cue_index` is the 0-based input-slice index.
+fn encode_caption(
+    text: &str,
+    opts: &ResolvedSccOptions,
+    issues: &mut Vec<CaptionFormatIssue>,
+    cue_index: usize,
+) -> Option<EncodedCaption> {
+    let lines = parse_styled_lines(text);
+    let mut trimmed: Vec<Vec<StyledCell>> = Vec::new();
+    for line in &lines {
+        let mut a = 0;
+        let mut b = line.len();
+        while a < b && (line[a].ch == ' ' || line[a].ch == '\t') {
+            a += 1;
+        }
+        while b > a && (line[b - 1].ch == ' ' || line[b - 1].ch == '\t') {
+            b -= 1;
+        }
+        if b > a {
+            trimmed.push(line[a..b].to_vec());
+        }
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut flags = WrapFlags::default();
+    let mut rows: Vec<Vec<StyledCell>> = Vec::new();
+    for line in &trimmed {
+        rows.extend(wrap_cells(line, opts.max_columns, &mut flags));
+    }
+    let wrapped = rows.len() > trimmed.len();
+    if rows.len() > opts.max_rows && trimmed.len() > 1 {
+        // Re-flow the whole caption: explicit breaks may be what
+        // pushed it over (scc.ts:357-363).
+        let mut joined: Vec<StyledCell> = Vec::new();
+        for (n, line) in trimmed.iter().enumerate() {
+            if n > 0 {
+                joined.push(StyledCell {
+                    ch: ' ',
+                    italic: line[0].italic,
+                    underline: line[0].underline,
+                });
+            }
+            joined.extend(line.iter().copied());
+        }
+        rows = wrap_cells(&joined, opts.max_columns, &mut flags);
+    }
+    if rows.len() > opts.max_rows {
+        issues.push(scc_issue(
+            CaptionFormatSeverity::Error,
+            "scc-too-many-lines",
+            format!(
+                "Caption needs {} rows but CEA-608 allows {}; the extra {} row(s) were dropped.",
+                rows.len(),
+                opts.max_rows,
+                rows.len() - opts.max_rows
+            ),
+            cue_index,
+        ));
+        rows.truncate(opts.max_rows);
+    } else if wrapped {
+        issues.push(scc_issue(
+            CaptionFormatSeverity::Warning,
+            "scc-line-wrapped",
+            format!(
+                "A line was longer than {} characters and was wrapped.",
+                opts.max_columns
+            ),
+            cue_index,
+        ));
+    }
+    if flags.hard_split {
+        issues.push(scc_issue(
+            CaptionFormatSeverity::Warning,
+            "scc-word-split",
+            format!(
+                "A word is longer than {} columns and was split.",
+                opts.max_columns
+            ),
+            cue_index,
+        ));
+    }
+
+    let first_row: i64 = if opts.position == SccPosition::Top {
+        1
+    } else {
+        15 - rows.len() as i64 + 1
+    };
+    let mut tokens: Vec<Token> = Vec::new();
+    push_control(&mut tokens, SCC_RCL);
+    push_control(&mut tokens, SCC_ENM);
+    let mut max_width = 0usize;
+    // Ordered-unique char lists, matching JS `Set` iteration order
+    // in the issue messages (scc.ts:393-395, 433, 440).
+    let mut substituted: Vec<char> = Vec::new();
+    let mut unsupported: Vec<char> = Vec::new();
+
+    for (index, row) in rows.iter().enumerate() {
+        let items = build_row_items(row);
+        let width = item_width(&items);
+        max_width = max_width.max(width);
+        let col: i64 = if opts.align == SccAlign::Left {
+            0
+        } else {
+            // Web: `Math.max(0, Math.floor((32 - width) / 2))`;
+            // div_euclid is floor division for the negative case.
+            ((32 - width as i64).div_euclid(2)).max(0)
+        };
+        let indent = ((col / 4) * 4) as usize;
+        push_control(
+            &mut tokens,
+            pac_bytes(first_row as usize + index, indent, starts_underlined(row)),
+        );
+        if col - indent as i64 > 0 {
+            push_control(&mut tokens, (0x17, 0x20 + (col - indent as i64) as u8));
+        }
+        for item in &items {
+            match *item {
+                RowItem::Mid {
+                    italic,
+                    underline,
+                } => tokens.push(Token::Code(0x11, mid_row_byte(italic, underline))),
+                RowItem::Char(ch) => {
+                    let Some(mapped) = encode_scc_char(ch) else {
+                        if !unsupported.contains(&ch) {
+                            unsupported.push(ch);
+                        }
+                        tokens.push(Token::Ch(0x3f)); // '?'
+                        continue;
+                    };
+                    for (code, was_substituted) in mapped {
+                        if was_substituted && !substituted.contains(&ch) {
+                            substituted.push(ch);
+                        }
+                        match code.kind {
+                            CharKind::Basic => tokens.push(Token::Ch(code.bytes[0])),
+                            CharKind::Special => {
+                                tokens.push(Token::Code(code.bytes[0], code.bytes[1]))
+                            }
+                            CharKind::Extended => {
+                                // The extended code overwrites the
+                                // previous cell, so a fallback char
+                                // precedes it (scc.ts:420-424).
+                                let fallback_byte = match encode_scc_char(scc_extended_fallback(ch))
+                                    .and_then(|mapped| mapped.into_iter().next())
+                                {
+                                    Some((fallback_code, _))
+                                        if fallback_code.kind == CharKind::Basic =>
+                                    {
+                                        fallback_code.bytes[0]
+                                    }
+                                    _ => 0x3f,
+                                };
+                                tokens.push(Token::Ch(fallback_byte));
+                                tokens.push(Token::Code(code.bytes[0], code.bytes[1]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !unsupported.is_empty() {
+        issues.push(scc_issue(
+            CaptionFormatSeverity::Warning,
+            "scc-unsupported-char",
+            format!(
+                "Characters not available in CEA-608 were replaced with \"?\": {}",
+                unsupported
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            cue_index,
+        ));
+    }
+    if !substituted.is_empty() {
+        issues.push(scc_issue(
+            CaptionFormatSeverity::Info,
+            "scc-substituted-char",
+            format!(
+                "Characters replaced by CEA-608 equivalents: {}",
+                substituted
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            cue_index,
+        ));
+    }
+    Some(EncodedCaption {
+        pairs: pack_pairs(&tokens),
+        max_width,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SCC frame scheduling (web encodeScc slots) + SCC text formatting
+// ---------------------------------------------------------------------------
+
+/// Core of [`encode_scc`]: the pre-parity frame slots plus encode
+/// statistics (web `encodeScc`'s `slots` map, `scc.ts:463`). Both
+/// the SCC text formatter and [`caption_frame_schedule`] consume
+/// this one scheduling implementation. Private.
+struct SccSlotEncoding {
+    slots: BTreeMap<i64, Cc608Pair>,
+    rate: CaptionFrameRate,
+    issues: Vec<CaptionFormatIssue>,
+    cue_count: usize,
+    dropped_count: usize,
+    max_row_width: usize,
+    delayed_cues: usize,
+}
+
+/// Schedule encoded captions onto frames (web `encodeScc`,
+/// `scc.ts:448-538`, minus SCC text formatting): the loading pairs
+/// are pre-rolled one pair per frame so the `EOC` lands on the cue
+/// start frame, delaying the EOC (`scc-delayed`) when the channel
+/// is still busy; the previous caption's `EDM` is interleaved only
+/// when it fits before this EOC; a final `EDM` closes the last
+/// caption. Selection adaptation: web filters raw `end > start`
+/// times after the track filter and sorts by raw start/end; native
+/// reuses `exportable_cues`' sanitized rule (see the module docs),
+/// stable-sorted by (sanitized start, end). Pair bytes in `slots`
+/// carry no parity yet (web applies it in `hex4` at output).
+fn encode_scc_slots(cues: &[CaptionCueView], options: &SccOptions) -> SccSlotEncoding {
+    let opts = resolve_scc_options(options);
+    let rate = opts.rate;
+    let offset = opts.offset_seconds;
+    let picked = pick_caption_track(cues, options.caption_track_id.as_deref());
+    let mut selected: Vec<(usize, &CaptionCueView)> = Vec::new();
+    for (index, cue) in picked.into_iter().enumerate() {
+        if !cue.text.trim().is_empty()
+            && sanitize_sec(cue.end_sec) > sanitize_sec(cue.start_sec)
+        {
+            selected.push((index, cue));
+        }
+    }
+    selected.sort_by(|a, b| {
+        sanitize_sec(a.1.start_sec)
+            .partial_cmp(&sanitize_sec(b.1.start_sec))
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                sanitize_sec(a.1.end_sec)
+                    .partial_cmp(&sanitize_sec(b.1.end_sec))
+                    .unwrap_or(Ordering::Equal)
+            })
+    });
+
+    let mut slots: BTreeMap<i64, Cc608Pair> = BTreeMap::new();
+    let mut issues: Vec<CaptionFormatIssue> = Vec::new();
+    // Previous written caption as (end_frame, eoc_frame); web also
+    // stores its start, which the scheduling never reads.
+    let mut prev: Option<(i64, i64)> = None;
+    let mut max_row_width = 0usize;
+    let mut written = 0usize;
+    let mut dropped = 0usize;
+    let mut delayed_cues = 0usize;
+
+    for &(cue_index, cue) in &selected {
+        let Some(caption) = encode_caption(&cue.text, &opts, &mut issues, cue_index) else {
+            dropped += 1;
+            continue;
+        };
+        max_row_width = max_row_width.max(caption.max_width);
+        let n = caption.pairs.len() as i64;
+        let wanted = seconds_to_frames(sanitize_sec(cue.start_sec) + offset, &rate);
+        let end_frame =
+            (wanted + 2).max(seconds_to_frames(sanitize_sec(cue.end_sec) + offset, &rate));
+        if let Some((prev_end, _)) = prev {
+            if wanted < prev_end {
+                issues.push(scc_issue(
+                    CaptionFormatSeverity::Warning,
+                    "scc-overlap",
+                    "Captions overlap; pop-on captions cannot be shown together.".to_string(),
+                    cue_index,
+                ));
+            }
+        }
+
+        let mut eoc = wanted.max(prev.map_or(0, |(_, prev_eoc)| prev_eoc + 2));
+        loop {
+            // The previous caption's EDM, if it still fits before
+            // this EOC (scc.ts:490-492).
+            let edm_frame = match prev {
+                Some((prev_end, prev_eoc))
+                    if prev_end >= prev_eoc + 2 && prev_end + 1 < eoc =>
+                {
+                    Some(prev_end)
+                }
+                _ => None,
+            };
+            let floor = prev.map_or(0, |(_, prev_eoc)| prev_eoc + 2);
+            let mut need = n;
+            let mut load_frames: Vec<i64> = Vec::new();
+            let mut f = eoc - 1;
+            while need > 0 && f >= floor {
+                // Web sentinel: `f !== (edmFrame ?? -9) + 1`, i.e.
+                // -8 when there is no EDM (scc.ts:498).
+                let edm_plus_one = edm_frame.map_or(-8, |e| e + 1);
+                if Some(f) != edm_frame && f != edm_plus_one {
+                    load_frames.push(f);
+                    need -= 1;
+                }
+                f -= 1;
+            }
+            if need == 0 {
+                load_frames.reverse();
+                if let Some(edm_at) = edm_frame {
+                    slots.insert(edm_at, SCC_EDM);
+                    slots.insert(edm_at + 1, SCC_EDM);
+                }
+                for (idx, pair) in caption.pairs.iter().enumerate() {
+                    slots.insert(load_frames[idx], *pair);
+                }
+                break;
+            }
+            eoc += 1;
+        }
+        slots.insert(eoc, SCC_EOC);
+        slots.insert(eoc + 1, SCC_EOC);
+        if eoc != wanted {
+            delayed_cues += 1;
+            issues.push(scc_issue(
+                CaptionFormatSeverity::Warning,
+                "scc-delayed",
+                format!(
+                    "Caption appears {} frame(s) late: the CEA-608 channel was still busy loading text (each byte pair takes one frame).",
+                    eoc - wanted
+                ),
+                cue_index,
+            ));
+        }
+        prev = Some((end_frame, eoc));
+        written += 1;
+    }
+    // Final EDM for the last caption (scc.ts:531-538).
+    if let Some((prev_end, prev_eoc)) = prev {
+        if prev_end >= prev_eoc + 2 {
+            let mut at = prev_end;
+            while slots.contains_key(&at) || slots.contains_key(&(at + 1)) {
+                at += 1;
+            }
+            slots.insert(at, SCC_EDM);
+            slots.insert(at + 1, SCC_EDM);
+        }
+    }
+
+    SccSlotEncoding {
+        slots,
+        rate,
+        issues,
+        cue_count: written,
+        dropped_count: dropped,
+        max_row_width,
+        delayed_cues,
+    }
+}
+
+/// One SCC hex word: both bytes with odd parity, lowercase
+/// 4-hex (web `hex4`, `scc.ts:89-90`). Pure.
+fn scc_hex4(a: u8, b: u8) -> String {
+    format!(
+        "{:04x}",
+        ((with_odd_parity(a) as u16) << 8) | (with_odd_parity(b) as u16)
+    )
+}
+
+/// Encode `cues` as an SCC (`Scenarist_SCC V1.0`) document, port of
+/// web `encodeScc` (`scc.ts:448-557`): consecutive scheduled frames
+/// are grouped into runs under their drop/non-drop timecode, pairs
+/// rendered as parity-applied hex words. Empty string when nothing
+/// was written. The speaker field is not emitted (web encodes
+/// subtitle `text` only). Pure; writes no files.
+pub fn encode_scc(cues: &[CaptionCueView], options: &SccOptions) -> SccExportResult {
+    let enc = encode_scc_slots(cues, options);
+    let frames: Vec<i64> = enc.slots.keys().copied().collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < frames.len() {
+        let start = frames[i];
+        let mut words: Vec<String> = Vec::new();
+        let mut j = i;
+        while j < frames.len() && frames[j] == start + (j - i) as i64 {
+            let (a, b) = enc.slots[&frames[j]];
+            words.push(scc_hex4(a, b));
+            j += 1;
+        }
+        lines.push(format!(
+            "{}\t{}",
+            frames_to_timecode(start, &enc.rate),
+            words.join(" ")
+        ));
+        i = j;
+    }
+    let content = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("Scenarist_SCC V1.0\n\n{}\n", lines.join("\n\n"))
+    };
+    SccExportResult {
+        content,
+        issues: enc.issues,
+        cue_count: enc.cue_count,
+        dropped_count: enc.dropped_count,
+        max_row_width: enc.max_row_width,
+        delayed_cues: enc.delayed_cues,
+    }
+}
+
+/// The SCC document for `cues` under `options` (web `exportScc`,
+/// `scc.ts:561-563`). Pure; writes no files.
+pub fn export_scc(cues: &[CaptionCueView], options: &SccOptions) -> String {
+    encode_scc(cues, options).content
+}
+
+// ---------------------------------------------------------------------------
+// CEA-608 frame schedules (web cea608-sei.ts schedule parts)
+// ---------------------------------------------------------------------------
+
+/// Frame rates the in-stream CEA-608 SEI supports (web
+/// `CEA608_SEI_FRAME_RATES`, `cea608-sei.ts:18`): SCC timing is
+/// defined at 29.97 / 30 fps, one byte pair per frame.
+pub const CEA608_SEI_FRAME_RATES: [f64; 2] = [29.97, 30.0];
+
+/// True when `fps` is within 0.02 of a supported CEA-608 SEI frame
+/// rate (web `isSupportedCea608Rate`, `cea608-sei.ts:32`). Pure.
+pub fn is_supported_cea608_rate(fps: f64) -> bool {
+    CEA608_SEI_FRAME_RATES
+        .iter()
+        .any(|rate| (rate - fps).abs() < 0.02)
+}
+
+/// Per-frame CEA-608 schedule. Port of web `Cc608FrameSchedule`
+/// (`cea608-sei.ts:22-30`): `pairs` mirrors web's
+/// `ReadonlyMap<number, Cc608Pair>` (frame index -> field-1 pair)
+/// as a `BTreeMap<u64, Cc608Pair>` — sorted by frame (web maps keep
+/// insertion/run order, which is chronological for SCC input),
+/// with `u64` keys because negative frames are dropped (see
+/// [`scc_to_frame_schedule`]). Pair bytes carry odd parity, exactly
+/// as parsed from SCC hex words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cc608FrameSchedule {
+    pub pairs: BTreeMap<u64, Cc608Pair>,
+    pub rate: CaptionFrameRate,
+    pub pair_count: usize,
+    pub last_frame: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Options for [`scc_to_frame_schedule`], mirroring web's inline
+/// `{ frameRate: number; offsetSeconds?: number }`
+/// (`cea608-sei.ts:41`). `Default` is NTSC at offset 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SccFrameScheduleOptions {
+    pub frame_rate: f64,
+    pub offset_seconds: f64,
+}
+
+impl Default for SccFrameScheduleOptions {
+    fn default() -> Self {
+        Self {
+            frame_rate: NTSC_FPS,
+            offset_seconds: 0.0,
+        }
+    }
+}
+
+/// True when a (trimmed) SCC line starts with a drop-frame
+/// timecode followed by whitespace (web's `hasDrop` scan,
+/// `cea608-sei.ts:47`). Pure.
+fn scc_line_has_drop(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some((_parts, sep, end)) = scan_timecode_prefix(trimmed) else {
+        return false;
+    };
+    sep == ';'
+        && trimmed[end..]
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_whitespace())
+}
+
+/// Read an SCC document's byte pairs as a frame schedule. Port of
+/// web `sccToFrameSchedule` (`cea608-sei.ts:39-76`): each timecode
+/// line starts a run whose n-th 4-hex word lands on frame
+/// `start + n - offset_frames`; `offset_seconds` is subtracted (an
+/// SCC starting at `01:00:00;00` with offset 3600 maps to frame 0);
+/// drop-frame is detected from `;` separators in the file, then the
+/// rate is resolved with that flag. Error texts are web's verbatim
+/// throws: the missing-header error, and
+/// `"CEA-608 in the video stream supports 29.97 and 30 fps (SCC
+/// timing); this project is {fps} fps."` for unsupported rates
+/// (checked on the *resolved* rate, so 59.94 halved/snapped to NTSC
+/// is supported, exactly as web). Unreadable timecode lines and
+/// overlapping runs become `warnings` (web strings verbatim), and
+/// pairs at negative frames are skipped.
+pub fn scc_to_frame_schedule(
+    scc: &str,
+    options: &SccFrameScheduleOptions,
+) -> Result<Cc608FrameSchedule, String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let text = scc.strip_prefix('\u{feff}').unwrap_or(scc);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let first = lines.first().copied().unwrap_or("");
+    if !first
+        .trim_start()
+        .to_lowercase()
+        .starts_with("scenarist_scc")
+    {
+        return Err(
+            "Not an SCC file: the \"Scenarist_SCC V1.0\" header is missing.".to_string(),
+        );
+    }
+    let has_drop = lines.iter().any(|line| scc_line_has_drop(line));
+    let rate = resolve_caption_frame_rate(options.frame_rate, Some(has_drop));
+    if !is_supported_cea608_rate(rate.fps) {
+        return Err(format!(
+            "CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is {} fps.",
+            rate.fps
+        ));
+    }
+    let offset_frames = seconds_to_frames(options.offset_seconds, &rate);
+    let mut pairs: BTreeMap<u64, Cc608Pair> = BTreeMap::new();
+    let mut last_frame: u64 = 0;
+    let mut overlaps = 0usize;
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        let trimmed = line.trim();
+        let Some((parts, _sep, end)) = scan_timecode_prefix(trimmed) else {
+            continue;
+        };
+        let rest = &trimmed[end..];
+        if !rest.chars().next().map_or(false, |c| c.is_whitespace()) {
+            continue;
+        }
+        let tc_str = &trimmed[..end];
+        let Some(start) = timecode_parts_to_frames(parts, &rate) else {
+            warnings.push(format!(
+                "Line {}: unreadable timecode \"{}\" skipped.",
+                idx + 1,
+                tc_str
+            ));
+            continue;
+        };
+        let words: Vec<&str> = rest
+            .split_whitespace()
+            .filter(|word| {
+                word.len() == 4 && word.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .collect();
+        for (n, word) in words.iter().enumerate() {
+            let frame = start + n as i64 - offset_frames;
+            if frame < 0 {
+                continue;
+            }
+            let pair = (
+                u8::from_str_radix(&word[..2], 16).expect("filtered hex word"),
+                u8::from_str_radix(&word[2..], 16).expect("filtered hex word"),
+            );
+            let frame_u64 = frame as u64;
+            if pairs.contains_key(&frame_u64) {
+                overlaps += 1;
+            }
+            pairs.insert(frame_u64, pair);
+            if frame_u64 > last_frame {
+                last_frame = frame_u64;
+            }
+        }
+    }
+    if overlaps > 0 {
+        warnings.push(format!(
+            "{overlaps} byte pair(s) overlapped a later run and were replaced."
+        ));
+    }
+    Ok(Cc608FrameSchedule {
+        pair_count: pairs.len(),
+        pairs,
+        rate,
+        last_frame,
+        warnings,
+    })
+}
+
+/// Schedule `cues` as a per-frame CEA-608 pair map at `fps`: the
+/// cue-direct equivalent of web's `encodeScc` -> `sccToFrameSchedule`
+/// pipeline (`cea608-sei.ts:39-76` as used by the file-level embed).
+/// The returned `BTreeMap<u64, Cc608Pair>` mirrors web's
+/// `Map<number, Cc608Pair>` schedule (frame index from time 0 ->
+/// parity-applied field-1 pair), sorted by frame; feeding each
+/// frame's pair to [`build_cea608_sei_nal`] reproduces the web
+/// in-stream captions byte for byte.
+///
+/// fps handling mirrors `sccToFrameSchedule` exactly: the rate is
+/// resolved via [`resolve_caption_frame_rate`] with web's defaults
+/// (non-finite/non-positive -> NTSC 29.97 drop-frame; >30.5 halved;
+/// near-NTSC snapped), and unsupported resolved rates fail with
+/// web's verbatim error (`"CEA-608 in the video stream supports
+/// 29.97 and 30 fps (SCC timing); this project is {fps} fps."`) —
+/// checked before encoding, so even an empty cue list errors at an
+/// unsupported rate. At 29.97 drop-frame labels are used
+/// internally; at 30 fps the schedule is non-drop (frame counts are
+/// identical either way — drop-frame only relabels). All cues are
+/// taken as the single caption track (see [`pick_caption_track`]);
+/// cue selection, wrapping/overflow truncation, EOC pre-roll and
+/// delays follow [`encode_scc`] (whose issues this entry does not
+/// return). Empty/blank/degenerate cues simply contribute no pairs.
+pub fn caption_frame_schedule(
+    cues: &[CaptionCueView],
+    fps: f64,
+) -> Result<BTreeMap<u64, Cc608Pair>, String> {
+    let rate = resolve_caption_frame_rate(fps, None);
+    if !is_supported_cea608_rate(rate.fps) {
+        return Err(format!(
+            "CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is {} fps.",
+            rate.fps
+        ));
+    }
+    let options = SccOptions {
+        frame_rate: Some(fps),
+        ..SccOptions::default()
+    };
+    let enc = encode_scc_slots(cues, &options);
+    let mut schedule: BTreeMap<u64, Cc608Pair> = BTreeMap::new();
+    for (frame, (a, b)) in &enc.slots {
+        // Sanitized cues at offset 0 keep frames >= 0; the guard
+        // mirrors sccToFrameSchedule's `frame < 0` skip.
+        if *frame < 0 {
+            continue;
+        }
+        schedule.insert(
+            *frame as u64,
+            (with_odd_parity(*a), with_odd_parity(*b)),
+        );
+    }
+    Ok(schedule)
 }
 
 // ---------------------------------------------------------------------------
@@ -7490,6 +9219,449 @@ mod tests {
     }
 
     // -- cue timing: shift ----------------------------------------------------
+
+    // -- CEA-608 tables / parity + caption timecode (web goldens) ------------
+
+    fn scc_ndf_options() -> SccOptions {
+        // Web tests' NDF: 29.97 non-drop (scc.test.ts:21).
+        SccOptions {
+            frame_rate: Some(29.97),
+            drop_frame: Some(false),
+            ..SccOptions::default()
+        }
+    }
+
+    #[test]
+    fn cea608_parity_and_tables_match_web() {
+        // Golden from scc.test.ts:24-32 (odd parity).
+        assert_eq!(with_odd_parity(0x14), 0x94);
+        assert_eq!(with_odd_parity(0x20), 0x20);
+        assert_eq!(with_odd_parity(0x2f), 0x2f);
+        assert_eq!(with_odd_parity(0x2c), 0x2c);
+        assert_eq!(with_odd_parity(0x48), 0xc8);
+        assert_eq!(with_odd_parity(0x00), 0x80);
+        for b in 0..128u8 {
+            assert!(has_odd_parity(with_odd_parity(b)), "byte {b:#x}");
+        }
+        // Table shapes from cea608-tables.ts:21-41.
+        assert_eq!(CEA608_BASIC_OVERRIDES.len(), 10);
+        assert!(CEA608_BASIC_OVERRIDES.contains(&(0x2a, 'á')));
+        assert!(CEA608_BASIC_OVERRIDES.contains(&(0x7e, 'ñ')));
+        assert_eq!(CEA608_SPECIAL_CHARS.len(), 16);
+        assert_eq!(CEA608_SPECIAL_CHARS[9], ' ', "transparent space index");
+        assert_eq!(CEA608_EXTENDED_12_CHARS.len(), 32);
+        assert_eq!(CEA608_EXTENDED_13_CHARS.len(), 32);
+        assert_eq!(CEA608_ROWS, 15);
+        assert_eq!(CEA608_COLS, 32);
+        assert!(CEA608_PAC_FIRST_ROW.contains(&(0x11, 1)));
+        assert!(CEA608_PAC_FIRST_ROW.contains(&(0x14, 14)));
+    }
+
+    #[test]
+    fn caption_timecode_drop_frame_boundaries_match_web() {
+        // Goldens from scc.test.ts:35-55 + caption-timecode.test.ts:9-67.
+        let df = resolve_caption_frame_rate(29.97, Some(true));
+        assert!(df.drop_frame);
+        assert_eq!(df.nominal, 30);
+        assert_eq!(frames_to_timecode(0, &df), "00:00:00;00");
+        assert_eq!(frames_to_timecode(1799, &df), "00:00:59;29");
+        assert_eq!(frames_to_timecode(1800, &df), "00:01:00;02");
+        assert_eq!(frames_to_timecode(1800 + 1798, &df), "00:02:00;02");
+        assert_eq!(frames_to_timecode(17982, &df), "00:10:00;00");
+        assert_eq!(frames_to_timecode(107892, &df), "01:00:00;00");
+        assert_eq!(timecode_to_frames("00:10:00;00", &df), Some(17982));
+        assert_eq!(timecode_to_frames("01:00:00;00", &df), Some(107892));
+        for f in (0..18000).step_by(7) {
+            assert_eq!(timecode_to_frames(&frames_to_timecode(f, &df), &df), Some(f));
+        }
+        // Dropped labels are rejected, with web's verbatim problem text.
+        assert_eq!(timecode_to_frames("00:01:00;00", &df), None);
+        assert_eq!(timecode_to_frames("00:01:00;01", &df), None);
+        assert_eq!(
+            timecode_problem("00:01:00;01", &df),
+            Some(
+                "\"00:01:00;01\" is a dropped drop-frame label: frames 0-1 do not exist at the start of a minute that is not a multiple of ten."
+                    .to_string()
+            )
+        );
+        assert_eq!(timecode_problem("00:01:00;02", &df), None);
+        assert_eq!(
+            timecode_problem("nope", &df),
+            Some("\"nope\" is not a timecode.".to_string())
+        );
+        // Non-drop + halved rates (caption-timecode.test.ts:53-63).
+        let ndf = resolve_caption_frame_rate(29.97, Some(false));
+        assert!(!ndf.drop_frame);
+        assert_eq!(frames_to_timecode(1800, &ndf), "00:01:00:00");
+        assert_eq!(timecode_to_frames("00:00:03:00", &ndf), Some(90));
+        assert_eq!(timecode_to_frames("00:00:00:30", &ndf), None);
+        assert_eq!(timecode_to_frames("nope", &ndf), None);
+        let at30 = resolve_caption_frame_rate(30.0, None);
+        assert!(!at30.drop_frame);
+        assert_eq!(frames_to_timecode(1800, &at30), "00:01:00:00");
+        let halved = resolve_caption_frame_rate(59.94, Some(true));
+        assert_eq!(halved.nominal, 30);
+        assert!(halved.drop_frame);
+        assert_eq!(resolve_caption_frame_rate(50.0, None).nominal, 25);
+        assert_eq!(drop_labels_per_minute(&df), 2);
+    }
+
+    #[test]
+    fn caption_frame_schedule_basic_cue_matches_web_golden() {
+        // Web fixture (scc.test.ts:63-76): "Hello" 1.00-3.00s renders
+        // as the loading pairs below (first pair at frame 19 =
+        // 30 - 11 pre-roll), EOC on frames 30-31, EDM on 90-91.
+        let cues = [cue(1.0, 3.0, "Hello")];
+        let expected_words: [(u64, (u8, u8)); 15] = [
+            (19, (0x94, 0x20)),
+            (20, (0x94, 0x20)),
+            (21, (0x94, 0xae)),
+            (22, (0x94, 0xae)),
+            (23, (0x94, 0x76)),
+            (24, (0x94, 0x76)),
+            (25, (0x97, 0xa1)),
+            (26, (0x97, 0xa1)),
+            (27, (0xc8, 0xe5)),
+            (28, (0xec, 0xec)),
+            (29, (0xef, 0x80)),
+            (30, (0x94, 0x2f)),
+            (31, (0x94, 0x2f)),
+            (90, (0x94, 0x2c)),
+            (91, (0x94, 0x2c)),
+        ];
+        let mut expected: Map<u64, Cc608Pair> = Map::new();
+        for (frame, pair) in expected_words {
+            expected.insert(frame, pair);
+        }
+        // 29.97 drop-frame (web default) and the direct schedule entry.
+        let schedule = caption_frame_schedule(&cues, 29.97).expect("29.97 schedule");
+        assert_eq!(schedule, expected);
+        assert_eq!(schedule.get(&19), Some(&(0x94, 0x20)), "golden first pair");
+        // The SCC text form is byte-identical to the web fixture (NDF).
+        let result = encode_scc(&cues, &scc_ndf_options());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(result.cue_count, 1);
+        assert_eq!(result.dropped_count, 0);
+        assert_eq!(result.delayed_cues, 0);
+        assert_eq!(result.max_row_width, 5);
+        assert_eq!(
+            result.content,
+            "Scenarist_SCC V1.0\n\n00:00:00:19\t9420 9420 94ae 94ae 9476 9476 97a1 97a1 c8e5 ecec ef80 942f 942f\n\n00:00:03:00\t942c 942c\n"
+        );
+        // Parsing that SCC text back yields the same schedule
+        // (cea608-sei.test.ts:76-84 shape).
+        let parsed = scc_to_frame_schedule(
+            &result.content,
+            &SccFrameScheduleOptions {
+                frame_rate: 29.97,
+                offset_seconds: 0.0,
+            },
+        )
+        .expect("schedule from SCC text");
+        assert_eq!(parsed.pairs, expected);
+        assert_eq!(parsed.pair_count, 15);
+        assert_eq!(parsed.last_frame, 91);
+        assert!(parsed.warnings.is_empty());
+        assert!(!parsed.rate.drop_frame);
+    }
+
+    #[test]
+    fn caption_frame_schedule_drop_frame_and_30fps() {
+        // Drop-frame minute rollover: cue at 61s (scc.test.ts:78-81
+        // uses the `;` separator). Frame counts stay continuous
+        // (wanted = round(61 * 30000/1001) = 1828) while labels skip
+        // ;00/;01, so the first loading frame 1819 labels 00:01:00;21.
+        let cues = [cue(61.0, 63.0, "Hi")];
+        let schedule = caption_frame_schedule(&cues, 29.97).expect("drop-frame schedule");
+        assert_eq!(schedule.get(&1828), Some(&(0x94, 0x2f)), "EOC on start frame");
+        assert_eq!(schedule.get(&1829), Some(&(0x94, 0x2f)));
+        assert_eq!(schedule.get(&1888), Some(&(0x94, 0x2c)), "EDM at end frame");
+        let content = export_scc(
+            &cues,
+            &SccOptions {
+                frame_rate: Some(29.97),
+                ..SccOptions::default()
+            },
+        );
+        assert!(
+            content.contains("\n00:01:00;21\t"),
+            "drop-frame label: {content}"
+        );
+        // 30 fps non-drop: same frame counts for whole-second cues,
+        // `:` labels.
+        let schedule30 = caption_frame_schedule(&[cue(1.0, 3.0, "Hello")], 30.0)
+            .expect("30 fps schedule");
+        assert_eq!(schedule30.len(), 15);
+        assert_eq!(schedule30.get(&19), Some(&(0x94, 0x20)));
+        assert_eq!(schedule30.get(&30), Some(&(0x94, 0x2f)));
+        let content30 = export_scc(
+            &[cue(1.0, 3.0, "Hello")],
+            &SccOptions {
+                frame_rate: Some(30.0),
+                ..SccOptions::default()
+            },
+        );
+        assert!(content30.contains("\n00:00:00:19\t"), "{content30}");
+    }
+
+    #[test]
+    fn caption_frame_schedule_empty_blank_and_speaker_ignored() {
+        assert!(caption_frame_schedule(&[], 29.97)
+            .expect("empty schedule")
+            .is_empty());
+        let cues = vec![
+            cue(1.0, 2.0, "   "),  // blank text: not selected
+            cue(3.0, 3.0, "x"),    // zero duration: not selected
+            cue(5.0, 4.0, "y"),    // backwards: not selected
+        ];
+        assert!(caption_frame_schedule(&cues, 29.97)
+            .expect("blank schedule")
+            .is_empty());
+        // Pick = all cues (native single track; see pick_caption_track).
+        assert_eq!(pick_caption_track(&cues, Some("es")).len(), 3);
+        assert_eq!(pick_caption_track(&cues, None).len(), 3);
+        // Speaker is never written into SCC (web encodes text only).
+        let with_speaker = vec![CaptionCueView::new(1.0, 3.0, "Hello", Some("Ada".to_string()))];
+        assert_eq!(
+            caption_frame_schedule(&with_speaker, 29.97).unwrap(),
+            caption_frame_schedule(&[cue(1.0, 3.0, "Hello")], 29.97).unwrap()
+        );
+        // Text with no encodable styled line drops like web (scc.ts:472).
+        let dropped = encode_scc(&[cue(1.0, 2.0, "<i></i>")], &scc_ndf_options());
+        assert_eq!(dropped.cue_count, 0);
+        assert_eq!(dropped.dropped_count, 1);
+        assert_eq!(dropped.content, "");
+    }
+
+    #[test]
+    fn caption_frame_schedule_invalid_fps_errors_verbatim_and_nan_defaults() {
+        // Web throws (cea608-sei.test.ts:86): rate check precedes cues.
+        let cues = [cue(1.0, 3.0, "Hello")];
+        assert_eq!(
+            caption_frame_schedule(&cues, 25.0),
+            Err("CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is 25 fps.".to_string())
+        );
+        assert_eq!(
+            caption_frame_schedule(&cues, 24.0),
+            Err("CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is 24 fps.".to_string())
+        );
+        assert!(caption_frame_schedule(&[], 24.0).is_err());
+        assert!(is_supported_cea608_rate(29.97));
+        assert!(is_supported_cea608_rate(30.0));
+        assert!(!is_supported_cea608_rate(25.0));
+        // Web resolveCaptionFrameRate treats non-finite as undefined
+        // -> NTSC default, so NaN mirrors 29.97 rather than erroring.
+        assert_eq!(
+            caption_frame_schedule(&cues, f64::NAN).unwrap(),
+            caption_frame_schedule(&cues, 29.97).unwrap()
+        );
+    }
+
+    #[test]
+    fn scc_encode_goldens_for_extended_special_and_styled_text() {
+        // Goldens from scc.test.ts:83-135 (all at 29.97 non-drop).
+        let content_for = |text: &str| encode_scc(&[cue(2.0, 4.0, text)], &scc_ndf_options()).content;
+        // Extended char after fallback cell, never doubled (Á).
+        let content = content_for("\u{c1}");
+        assert!(content.contains("c180 9220"), "{content}");
+        assert!(!content.contains("9220 9220"), "{content}");
+        assert!(!content.contains(" 80"), "{content}");
+        // ASCII '*' goes through the extended set (fallback cell).
+        let content = content_for("a*b");
+        assert!(content.contains("92a8"), "{content}");
+        assert!(
+            content.split_whitespace().all(|w| !w.starts_with("2a")),
+            "{content}"
+        );
+        // Special character as a standalone 0x11 pair (♪).
+        assert!(content_for("\u{266a} ok").contains("9137"));
+        // Basic-set letter ñ as a plain parity byte (0xfe).
+        assert!(content_for("ni\u{f1}o").contains("fe"));
+        // Italics mid-row code replaces the preceding space.
+        assert!(content_for("a <i>b</i>").contains("6180 91ae 6280"));
+        // Underline at line start rides the PAC; later change is mid-row.
+        let content = content_for("<u>ab</u> c");
+        assert!(content.contains("94f7 94f7"), "{content}");
+        assert!(content.contains("9120"), "{content}");
+        // Two lines on rows 14/15 with their own PACs.
+        let content = encode_scc(&[cue(5.0, 7.0, "AB\nCD")], &scc_ndf_options()).content;
+        assert!(content.contains("9476 9476 9723 9723"), "{content}");
+        assert!(
+            content.split_whitespace().any(|w| w == "94d6"),
+            "{content}"
+        );
+        // Unsupported characters warn (scc-unsupported-char).
+        let result = encode_scc(&[cue(2.0, 4.0, "x \u{4e2d}")], &scc_ndf_options());
+        assert!(result.issues.iter().any(|i| {
+            i.code == "scc-unsupported-char" && i.severity == CaptionFormatSeverity::Warning
+        }));
+    }
+
+    #[test]
+    fn scc_encode_wraps_overflows_and_delays_like_web() {
+        // Wrap: >32-column line wraps at spaces and warns
+        // (scc.test.ts:139-147).
+        let text = "This line is clearly longer than thirty two characters wide";
+        let result = encode_scc(&[cue(2.0, 6.0, text)], &scc_ndf_options());
+        assert!(result.max_row_width <= 32, "{}", result.max_row_width);
+        assert!(result.issues.iter().any(|i| {
+            i.code == "scc-line-wrapped" && i.severity == CaptionFormatSeverity::Warning
+        }));
+        // Overflow: six explicit lines re-flow to 6 rows > 4 allowed;
+        // extras dropped with web's exact error (scc.ts:365-371).
+        let text = (0..6)
+            .map(|i| format!("abcdefghij abcdefghij {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = encode_scc(&[cue(2.0, 6.0, &text)], &scc_ndf_options());
+        let issue = result
+            .issues
+            .iter()
+            .find(|i| i.code == "scc-too-many-lines")
+            .expect("too-many-lines issue");
+        assert_eq!(issue.severity, CaptionFormatSeverity::Error);
+        assert_eq!(issue.cue_index, Some(0));
+        assert_eq!(
+            issue.message,
+            "Caption needs 6 rows but CEA-608 allows 4; the extra 2 row(s) were dropped."
+        );
+        // Hard split: a word longer than the row is cut mid-word.
+        let result = encode_scc(&[cue(2.0, 6.0, &"a".repeat(40))], &scc_ndf_options());
+        assert!(result.max_row_width <= 32);
+        assert!(result
+            .issues
+            .iter()
+            .any(|i| i.code == "scc-word-split" && i.severity == CaptionFormatSeverity::Warning));
+        // Delay: no room to pre-roll at 0.2s; with a 3600s offset it fits
+        // (scc.test.ts:155-164). 14 loading pairs push the EOC 6 -> 14.
+        let delayed = encode_scc(&[cue(0.2, 2.0, "Hello there")], &scc_ndf_options());
+        assert_eq!(delayed.delayed_cues, 1);
+        assert!(delayed
+            .issues
+            .iter()
+            .any(|i| i.code == "scc-delayed" && i.severity == CaptionFormatSeverity::Warning));
+        let mut offset_options = scc_ndf_options();
+        offset_options.offset_seconds = 3600.0;
+        assert_eq!(
+            encode_scc(&[cue(0.2, 2.0, "Hello there")], &offset_options).delayed_cues,
+            0
+        );
+        let schedule = caption_frame_schedule(&[cue(0.2, 2.0, "Hello there")], 29.97).unwrap();
+        assert_eq!(schedule.get(&14), Some(&(0x94, 0x2f)), "delayed EOC frame");
+    }
+
+    #[test]
+    fn scc_schedule_skips_edm_when_next_caption_replaces() {
+        // scc.test.ts:166-170: back-to-back cues show only the final EDM.
+        let cues = [cue(5.0, 7.0, "one"), cue(7.0, 9.0, "two")];
+        let result = encode_scc(&cues, &scc_ndf_options());
+        assert_eq!(result.content.matches("942c 942c").count(), 1, "{}", result.content);
+        let schedule = caption_frame_schedule(&cues, 29.97).unwrap();
+        assert_eq!(
+            schedule.values().filter(|&&p| p == (0x94, 0x2c)).count(),
+            2,
+            "only the final EDM pair of frames: {schedule:?}"
+        );
+    }
+
+    #[test]
+    fn scc_to_frame_schedule_offset_roundtrip_and_warnings() {
+        // cea608-sei.test.ts:76-89 shape, via the native encoder.
+        let cues = [
+            cue(1.0, 2.5, "HELLO WORLD"),
+            cue(3.0, 3.8, "SECOND CAPTION"),
+        ];
+        let plain_scc = export_scc(
+            &cues,
+            &SccOptions {
+                frame_rate: Some(29.97),
+                ..SccOptions::default()
+            },
+        );
+        let plain = scc_to_frame_schedule(
+            &plain_scc,
+            &SccFrameScheduleOptions {
+                frame_rate: 29.97,
+                offset_seconds: 0.0,
+            },
+        )
+        .expect("plain schedule");
+        assert!(plain.pair_count > 20, "{}", plain.pair_count);
+        assert_eq!(plain.pair_count, plain.pairs.len());
+        assert!((plain.rate.fps - 29.97).abs() < 0.01);
+        assert!(plain.rate.drop_frame);
+        // The cue-direct entry agrees with the SCC-text route exactly.
+        assert_eq!(caption_frame_schedule(&cues, 29.97).unwrap(), plain.pairs);
+        // A 3600s-shifted SCC schedules identically after offset removal.
+        let shifted_scc = export_scc(
+            &cues,
+            &SccOptions {
+                frame_rate: Some(29.97),
+                offset_seconds: 3600.0,
+                ..SccOptions::default()
+            },
+        );
+        let back = scc_to_frame_schedule(
+            &shifted_scc,
+            &SccFrameScheduleOptions {
+                frame_rate: 29.97,
+                offset_seconds: 3600.0,
+            },
+        )
+        .expect("shifted schedule");
+        assert_eq!(back.pairs, plain.pairs);
+        // Verbatim web throws.
+        assert_eq!(
+            scc_to_frame_schedule(
+                "nope",
+                &SccFrameScheduleOptions {
+                    frame_rate: 29.97,
+                    offset_seconds: 0.0,
+                }
+            ),
+            Err("Not an SCC file: the \"Scenarist_SCC V1.0\" header is missing.".to_string())
+        );
+        assert_eq!(
+            scc_to_frame_schedule(
+                &plain_scc,
+                &SccFrameScheduleOptions {
+                    frame_rate: 24.0,
+                    offset_seconds: 0.0,
+                }
+            ),
+            Err("CEA-608 in the video stream supports 29.97 and 30 fps (SCC timing); this project is 24 fps.".to_string())
+        );
+        // Unreadable (dropped-label) lines warn instead of throwing.
+        let sched = scc_to_frame_schedule(
+            "Scenarist_SCC V1.0\n\n00:01:00;01\t9420 9420\n\n00:01:00;02\t9420 9420\n",
+            &SccFrameScheduleOptions {
+                frame_rate: 29.97,
+                offset_seconds: 0.0,
+            },
+        )
+        .expect("warning schedule");
+        assert_eq!(
+            sched.warnings,
+            vec!["Line 3: unreadable timecode \"00:01:00;01\" skipped.".to_string()]
+        );
+        assert_eq!(sched.pair_count, 2);
+        assert_eq!(sched.pairs.get(&1800), Some(&(0x94, 0x20)));
+        assert_eq!(sched.last_frame, 1801);
+        // Overlapping runs: the later pair replaces the earlier (web).
+        let sched = scc_to_frame_schedule(
+            "Scenarist_SCC V1.0\n\n00:00:01:00\t9420 9420\n\n00:00:01:01\t94ae\n",
+            &SccFrameScheduleOptions {
+                frame_rate: 29.97,
+                offset_seconds: 0.0,
+            },
+        )
+        .expect("overlap schedule");
+        assert_eq!(
+            sched.warnings,
+            vec!["1 byte pair(s) overlapped a later run and were replaced.".to_string()]
+        );
+        assert_eq!(sched.pairs.get(&31), Some(&(0x94, 0xae)));
+    }
 
     #[test]
     fn shift_moves_both_times_preserves_duration_and_order() {

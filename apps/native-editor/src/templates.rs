@@ -223,7 +223,7 @@ pub fn gallery_category_for_source(source_category: &str) -> TemplateCategory {
 /// and hashing compare their bit patterns, so the struct can stay
 /// `Eq` + `Hash` (`NaN` slots would compare equal to themselves; the
 /// built-in slots are all finite).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TemplateTextSlot {
     /// Web placeholder id, e.g. `"channel-name"`, `"hook-text"`.
     pub placeholder_id: &'static str,
@@ -440,7 +440,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             default_text: "Your Channel",
             start_time: 1.0,
             duration: 8.0,
-            position: model::Point { x: 0.5, y: 0.5 },
+            position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         }],
         tags: &["youtube", "intro", "animated"],
         // hsl(8 68% 44%) -> hsl(113 72% 30%)
@@ -463,7 +463,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             default_text: "Swipe Up!",
             start_time: 10.0,
             duration: 5.0,
-            position: model::Point { x: 0.5, y: 0.85 },
+            position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
         }],
         tags: &["tiktok", "vertical", "promo"],
         // hsl(173 68% 44%) -> hsl(233 72% 30%)
@@ -487,7 +487,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "John Smith",
                 start_time: 0.5,
                 duration: 4.0,
-                position: model::Point { x: 0.15, y: 0.82 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.82 },
             },
             TemplateTextSlot {
                 placeholder_id: "title",
@@ -495,7 +495,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "CEO, Company Inc.",
                 start_time: 0.7,
                 duration: 3.8,
-                position: model::Point { x: 0.15, y: 0.88 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.88 },
             },
         ],
         tags: &["lower-third", "name", "title", "interview"],
@@ -520,7 +520,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
             default_text: "My Photo Album",
             start_time: 2.0,
             duration: 26.0,
-            position: model::Point { x: 0.5, y: 0.9 },
+            position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
         }],
         tags: &["slideshow", "photos", "memories"],
         // hsl(24 68% 44%) -> hsl(133 72% 30%)
@@ -544,7 +544,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Wait for it...",
                 start_time: 0.5,
                 duration: 4.0,
-                position: model::Point { x: 0.5, y: 0.15 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.15 },
             },
             TemplateTextSlot {
                 placeholder_id: "cta-text",
@@ -552,7 +552,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Follow for more!",
                 start_time: 25.0,
                 duration: 5.0,
-                position: model::Point { x: 0.5, y: 0.85 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.85 },
             },
         ],
         tags: &["instagram", "reel", "vertical", "hook"],
@@ -577,7 +577,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Did You Know?",
                 start_time: 0.0,
                 duration: 5.0,
-                position: model::Point { x: 0.5, y: 0.1 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.1 },
             },
             TemplateTextSlot {
                 placeholder_id: "subscribe-cta",
@@ -585,7 +585,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Subscribe for more!",
                 start_time: 50.0,
                 duration: 10.0,
-                position: model::Point { x: 0.5, y: 0.9 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
             },
         ],
         tags: &["youtube", "shorts", "vertical", "subscribe"],
@@ -610,7 +610,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "The only way to do great work is to love what you do.",
                 start_time: 0.5,
                 duration: 9.0,
-                position: model::Point { x: 0.5, y: 0.45 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.45 },
             },
             TemplateTextSlot {
                 placeholder_id: "author",
@@ -618,7 +618,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "- Steve Jobs",
                 start_time: 1.5,
                 duration: 8.0,
-                position: model::Point { x: 0.5, y: 0.7 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.7 },
             },
         ],
         tags: &["instagram", "quote", "inspiration", "square"],
@@ -643,7 +643,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "NEW ARRIVAL",
                 start_time: 0.0,
                 duration: 5.0,
-                position: model::Point { x: 0.5, y: 0.12 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.12 },
             },
             TemplateTextSlot {
                 placeholder_id: "price",
@@ -651,7 +651,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "$29.99",
                 start_time: 5.0,
                 duration: 10.0,
-                position: model::Point { x: 0.5, y: 0.75 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.75 },
             },
             TemplateTextSlot {
                 placeholder_id: "cta",
@@ -659,7 +659,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Shop Now - Link in Bio!",
                 start_time: 10.0,
                 duration: 5.0,
-                position: model::Point { x: 0.5, y: 0.88 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.88 },
             },
         ],
         tags: &["tiktok", "product", "promo", "ecommerce"],
@@ -684,7 +684,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "LAUNCH DAY",
                 start_time: 0.0,
                 duration: 10.0,
-                position: model::Point { x: 0.5, y: 0.25 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.25 },
             },
             TemplateTextSlot {
                 placeholder_id: "event-date",
@@ -692,7 +692,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "January 20th",
                 start_time: 1.0,
                 duration: 9.0,
-                position: model::Point { x: 0.5, y: 0.6 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.6 },
             },
             TemplateTextSlot {
                 placeholder_id: "swipe-cta",
@@ -700,7 +700,7 @@ pub static BUILTIN_TEMPLATES: &'static [TemplateSpec] = &[
                 default_text: "Swipe Up for Details",
                 start_time: 5.0,
                 duration: 5.0,
-                position: model::Point { x: 0.5, y: 0.9 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.9 },
             },
         ],
         tags: &["instagram", "stories", "countdown", "event"],
@@ -1217,7 +1217,7 @@ fn placeholder_name(spec: &TemplateSpec, index: usize) -> String {
 /// fully opaque), mirroring the app shell's default clip transform.
 #[allow(dead_code)]
 fn placeholder_transform() -> model::Transform {
-    transform_at(model::Point { x: 0.5, y: 0.5 })
+    transform_at(model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 })
 }
 
 /// Identity transform at `position` (unscaled, fully opaque), the
@@ -1225,9 +1225,9 @@ fn placeholder_transform() -> model::Transform {
 fn transform_at(position: model::Point) -> model::Transform {
     model::Transform {
         position,
-        scale: model::Point { x: 1.0, y: 1.0 },
+        scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
         rotation: 0.0,
-        anchor: model::Point { x: 0.5, y: 0.5 },
+        anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         opacity: 1.0,
         border_radius: None,
         fit_mode: None,
@@ -1294,7 +1294,7 @@ fn template_text_clips(spec: &TemplateSpec, track_id: &str) -> Vec<model::TextCl
                 shader: None,
                 extra: BTreeMap::new(),
             },
-            transform: transform_at(slot.position),
+            transform: transform_at(slot.position.clone()),
             animation: None,
             keyframes: Vec::new(),
             effects: None,
@@ -2143,6 +2143,23 @@ pub fn paint_diagonal_gradient(
 // Gallery UI
 // ---------------------------------------------------------------------------
 
+/// Empty-search label for the gallery: `Some` exactly when `query`
+/// is non-blank after trimming (the same trim [`filter_templates`]
+/// applies), with the exact text `No templates match "<query>"`
+/// using the trimmed query verbatim (case and internal spacing
+/// preserved). A blank query yields `None`: it matches everything,
+/// so an empty grid under a blank query is a category case, not a
+/// search case (unreachable for the built-ins — every pill counts
+/// > 0 templates; see [`category_counts`]).
+pub fn gallery_empty_search_label(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("No templates match \"{trimmed}\""))
+    }
+}
+
 /// Render the templates gallery into `ui`: a heading, the category
 /// pill row (All/TikTok/Instagram/YouTube/General with template
 /// counts from the data), and a grid of cards under the active pill.
@@ -2167,6 +2184,9 @@ pub fn show_templates_gallery(ui: &mut Ui, state: &mut TemplatesState) -> Templa
 /// active pill (`state.filter`) and `search_query` (see
 /// [`filter_templates`] for the matching rules, applied this
 /// frame, including a "Clear" button that empties the query).
+/// When a non-blank query matches nothing, the grid area instead
+/// shows a centred weak [`gallery_empty_search_label`] with a
+/// "Clear search" button that empties the query.
 ///
 /// The query is a caller-owned `String` held next to
 /// `state` (persists across frames, survives pill changes), not a
@@ -2240,11 +2260,21 @@ fn show_templates_gallery_inner(
     }
 
     let filtered = filter_templates(BUILTIN_TEMPLATES, &query_string, Some(state.filter));
+    let mut clear_search = false;
     if filtered.is_empty() {
-        if query_string.trim().is_empty() {
-            ui.label("No templates in this category.");
+        if let Some(label) = gallery_empty_search_label(&query_string) {
+            // Zero search matches: name the query and offer the way
+            // out in place; the clear is deferred like
+            // `pending_filter` below (applied at the end).
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(label).weak());
+                ui.add_space(4.0);
+                if ui.button("Clear search").clicked() {
+                    clear_search = true;
+                }
+            });
         } else {
-            ui.label("No templates match your search.");
+            ui.label("No templates in this category.");
         }
     } else {
         let available_width = ui.available_width().max(180.0);
@@ -2381,6 +2411,11 @@ fn show_templates_gallery_inner(
             });
     }
 
+    if clear_search {
+        if let Some(query) = &mut search_query {
+            query.clear();
+        }
+    }
     if let Some(filter) = pending_filter {
         state.select(filter);
     }
@@ -2478,7 +2513,7 @@ pub fn apply_placeholder_values(
         .text_slots
         .iter()
         .map(|slot| {
-            let mut slot = *slot;
+            let mut slot = slot.clone();
             if let Some(value) = values.get(slot.placeholder_id) {
                 if value != slot.default_text {
                     slot.default_text = if value.is_empty() {
@@ -3644,7 +3679,7 @@ mod tests {
                     default_text: "Late",
                     start_time: 2.5,
                     duration: 4.0,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
                 TemplateTextSlot {
                     placeholder_id: "early",
@@ -3652,7 +3687,7 @@ mod tests {
                     default_text: "Early",
                     start_time: 0.0,
                     duration: 1.0,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
             ])
             .into_boxed_slice(),
@@ -3681,7 +3716,7 @@ mod tests {
                     default_text: "x",
                     start_time: f64::NAN,
                     duration: 2.0,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
                 TemplateTextSlot {
                     placeholder_id: "neg-start",
@@ -3689,7 +3724,7 @@ mod tests {
                     default_text: "x",
                     start_time: -3.0,
                     duration: 4.0,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
                 TemplateTextSlot {
                     placeholder_id: "neg-duration",
@@ -3697,7 +3732,7 @@ mod tests {
                     default_text: "x",
                     start_time: 3.0,
                     duration: -5.0,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
                 TemplateTextSlot {
                     placeholder_id: "inf-duration",
@@ -3705,7 +3740,7 @@ mod tests {
                     default_text: "x",
                     start_time: 2.0,
                     duration: f64::INFINITY,
-                    position: model::Point { x: 0.5, y: 0.5 },
+                    position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 },
             ])
             .into_boxed_slice(),
@@ -3738,7 +3773,7 @@ mod tests {
                 default_text: "Late",
                 start_time: 2.5,
                 duration: 4.0,
-                position: model::Point { x: 0.5, y: 0.5 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
             }])
             .into_boxed_slice(),
         );
@@ -4010,6 +4045,60 @@ mod tests {
 
         assert_eq!(action, TemplatesAction::None);
         assert_eq!(gallery.query, "promo");
+        assert_eq!(gallery.state.filter, TemplateCategory::TikTok);
+    }
+
+    #[test]
+    fn gallery_empty_search_label_table() {
+        let cases: [(&str, Option<&str>); 7] = [
+            ("", None),
+            ("   \t\n  ", None),
+            ("zzz-no-match", Some("No templates match \"zzz-no-match\"")),
+            // Trimmed for display; case and internal spacing preserved.
+            ("  Promo XYZ  ", Some("No templates match \"Promo XYZ\"")),
+            ("you tube", Some("No templates match \"you tube\"")),
+            ("café ☕", Some("No templates match \"café ☕\"")),
+            ("a\"b", Some("No templates match \"a\"b\"")),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                gallery_empty_search_label(query).as_deref(),
+                expected,
+                "{query:?}"
+            );
+        }
+        // The table's no-match query really matches nothing.
+        assert!(filter_templates(BUILTIN_TEMPLATES, "zzz-no-match", Some(TemplateCategory::All)).is_empty());
+    }
+
+    #[test]
+    fn gallery_stateful_render_with_no_matches_preserves_query_and_filter() {
+        // Headless smoke for the empty-search branch: with no input
+        // events nothing is clicked, so "Clear search" does not
+        // fire and the held query/filter must survive untouched.
+        let ctx = egui::Context::default();
+        let mut gallery = TemplatesGalleryState::new();
+        gallery.query = "zzz-no-match-xyz".to_string();
+        gallery.state.select(TemplateCategory::TikTok);
+        assert!(
+            filter_templates(BUILTIN_TEMPLATES, &gallery.query, Some(gallery.state.filter))
+                .is_empty()
+        );
+        assert_eq!(
+            gallery_empty_search_label(&gallery.query).as_deref(),
+            Some("No templates match \"zzz-no-match-xyz\"")
+        );
+
+        // Sentinel proves the frame actually assigned the action.
+        let mut action = TemplatesAction::UseTemplate("builtin-sentinel");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = show_templates_gallery_stateful(ui, &mut gallery);
+            });
+        });
+
+        assert_eq!(action, TemplatesAction::None);
+        assert_eq!(gallery.query, "zzz-no-match-xyz");
         assert_eq!(gallery.state.filter, TemplateCategory::TikTok);
     }
 
@@ -4502,13 +4591,13 @@ mod tests {
         assert_eq!(name.text, "John Smith");
         assert_eq!((name.start_time, name.duration), (0.5, 4.0));
         assert_eq!(name.track_id, "video-1");
-        assert_eq!(name.transform.position, model::Point { x: 0.15, y: 0.82 });
+        assert_eq!(name.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.82 });
 
         assert_eq!(title.id, "builtin-lower-third-text-title");
         assert_eq!(title.text, "CEO, Company Inc.");
         assert_eq!((title.start_time, title.duration), (0.7, 3.8));
         assert_eq!(title.track_id, "video-1");
-        assert_eq!(title.transform.position, model::Point { x: 0.15, y: 0.88 });
+        assert_eq!(title.transform.position, model::Point { extra: std::collections::BTreeMap::new(), x: 0.15, y: 0.88 });
 
         // Style mirrors the web `materializeTemplateText` defaults,
         // including its title-label font-size rule (32 vs 48).
@@ -4609,7 +4698,7 @@ mod tests {
             default_text: "   ",
             start_time: 0.0,
             duration: 1.0,
-            position: model::Point { x: 0.5, y: 0.5 },
+            position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
         }
     }
 
@@ -5155,7 +5244,7 @@ mod tests {
                 default_text: "",
                 start_time: 0.0,
                 duration: 1.0,
-                position: model::Point { x: 0.5, y: 0.5 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
             }])
             .into_boxed_slice(),
         );

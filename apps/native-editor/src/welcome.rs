@@ -2940,6 +2940,22 @@ pub fn show_welcome_with_thumb_loader(
         ui.label(egui::RichText::new("New project").size(18.0).strong());
         ui.add_space(8.0);
         ui.horizontal(|ui| {
+            // T2384 (R1): centre the card row under its centred
+            // heading. The outer `vertical_centered` centres each
+            // widget, but this `horizontal` row takes the full
+            // width and left-packs its cards, so the heading
+            // floated centred over a left-aligned row (and off
+            // the centred 420 px form column above in the app
+            // shell). Lead with half the slack: the row's width
+            // is the cards' min size plus the inter-card item
+            // spacing; when the panel is narrower than the row
+            // the lead is 0 and the layout is exactly as before.
+            let card_min_size = egui::vec2(190.0, 140.0);
+            let card_count = ProjectFormat::ALL.len() as f32;
+            let cards_width = card_min_size.x * card_count
+                + ui.ctx().style().spacing.item_spacing.x * (card_count - 1.0);
+            let leading_space = ((ui.available_width() - cards_width) / 2.0).max(0.0);
+            ui.add_space(leading_space);
             for format in ProjectFormat::ALL {
                 let spec = format.spec();
                 let card_text = format!(
@@ -2950,8 +2966,8 @@ pub fn show_welcome_with_thumb_loader(
                     spec.fps,
                     format.description(),
                 );
-                let card = egui::Button::new(egui::RichText::new(card_text))
-                    .min_size(egui::vec2(190.0, 140.0));
+                let card =
+                    egui::Button::new(egui::RichText::new(card_text)).min_size(card_min_size);
                 if ui.add(card).clicked() {
                     action = WelcomeAction::NewProject(spec);
                 }
@@ -2977,10 +2993,38 @@ pub fn show_welcome_with_thumb_loader(
         // gallery keeps a usable viewport at small heights) keeps
         // the gallery from painting over the fold.
         ui.add_space(24.0);
-        const GALLERY_RECENTS_RESERVE_HEIGHT: f32 = 200.0;
+        // T2384 (R1): the reserve below the gallery is measured
+        // from the recents section that actually follows (see the
+        // layout after the `ScrollArea`) instead of the flat
+        // 200 px T2202 used. The flat reserve over-estimated the
+        // empty-list section (the first-run screenshot case: its
+        // true height is ~120 px, so the cap landed on the
+        // 240 px floor and cut the first template row after its
+        // title line) and under-estimated a populated list
+        // (each row is a [`THUMB_SLOT_HEIGHT`] thumbnail), which
+        // pushed recents past the fold. Pieces, top to bottom:
+        // the 24 px space above "Recent projects", its header
+        // row, the 8 px space, the rows (or the single
+        // loading/empty/no-match label), the 16 px space and
+        // the Open/Browse actions row; the 28 px figures cover
+        // the tallest widget in each horizontal row (18 pt
+        // heading / buttons), and the final term covers the
+        // inter-widget item spacing between those blocks. The
+        // visible-row count is the same query the rows below
+        // render through, read before the gallery paints.
         const GALLERY_MIN_HEIGHT: f32 = 240.0;
+        let visible_recent_rows = state.visible_ordered_recent_indices().len();
+        let recents_rows_height = if visible_recent_rows > 0 {
+            visible_recent_rows as f32 * THUMB_SLOT_HEIGHT
+                + (visible_recent_rows - 1) as f32 * ui.ctx().style().spacing.item_spacing.y
+        } else {
+            // One status label line (loading / empty / no-match).
+            24.0
+        };
+        let gallery_recents_reserve_height =
+            24.0 + 28.0 + 8.0 + recents_rows_height + 16.0 + 28.0 + 12.0;
         let gallery_max_height =
-            (ui.available_height() - GALLERY_RECENTS_RESERVE_HEIGHT).max(GALLERY_MIN_HEIGHT);
+            (ui.available_height() - gallery_recents_reserve_height).max(GALLERY_MIN_HEIGHT);
         let templates_action = egui::ScrollArea::both()
             .auto_shrink([false, true])
             .max_height(gallery_max_height)

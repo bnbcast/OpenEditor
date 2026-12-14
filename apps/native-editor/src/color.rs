@@ -120,6 +120,34 @@
 //!     ui, &mut effects, &mut wb, frame_rgba.as_deref(), width, height);
 //! ```
 //!
+//! Scopes cache + downscale (T2356, perf audit #1 residual): the
+//! panel wrappers keep the last computed histogram+vectorscope in
+//! [`ColorPanelState::scope_cache`] (a [`ScopeCache`]) keyed by
+//! (fingerprint, width, height), so repainting the Color window
+//! over an unchanged frame reuses the cached bins instead of
+//! rescanning the frame (painting still happens per repaint). The
+//! fingerprint is `crate::preview::frame_fingerprint` over the
+//! *downscaled compute input* (see below), collision-accepting
+//! like that helper: equal keys reuse the cached scopes, which is
+//! sound because the cached scopes are a deterministic function of
+//! exactly those compute bytes and dimensions — fingerprinting the
+//! full frame instead would re-hash every source byte per repaint
+//! (the cost `preview.rs` warns against) to guard a scan over at
+//! most [`crate::preview::SCOPES_MAX_DIMENSION`]-sized input.
+//! Frames with either axis above that cap (320) are
+//! centre-sampled down to it before any builder runs, once per
+//! miss, mirroring `preview.rs`'s `paint_scopes` (T2268); its
+//! downscale helpers are crate-private, so the small pure
+//! downscaler is duplicated locally with a cross-reference (the
+//! cap constant itself is shared). Within the cap the frame is
+//! borrowed byte-for-byte, so small frames keep exact counts;
+//! above it, totals count sampled pixels (painters normalise by
+//! their maxima, so shapes are unaffected). The cache is
+//! best-effort and transient: it is excluded from
+//! [`ColorPanelState`]'s `PartialEq`, an unavailable/short frame
+//! paints the placeholder without consulting or clearing it, and
+//! a failed compute is never stored.
+//!
 //! 3D LUT scope (T1215): [`Lut3d`] is a CPU-sampled 3D colour lattice
 //! (preview design option D input) holding `size^3` interleaved RGB
 //! entries with red varying fastest; [`Lut3d::sample`] trilinearly
@@ -1688,6 +1716,118 @@ pub fn apply_white_balance(rgba: &mut [u8], kelvin: f64, tint: f32) {
     }
 }
 
+/// Best-effort cache of the last computed scopes (T2356): the most
+/// recent histogram+vectorscope pair, keyed by (fingerprint,
+/// width, height) — see the module docs for the fingerprint
+/// definition. One entry only, overwritten on every miss; empty
+/// ([`Self::default`]) until the first successful compute. The
+/// fields are private: integrators go through
+/// [`Self::is_populated`], [`Self::clear`] and
+/// [`render_scopes_section_with_dimensions_cached`]. Transient by
+/// design — it is not persisted and it does not participate in
+/// [`ColorPanelState`]'s `PartialEq` (cloning a panel state does
+/// copy it, vectorscope bins included).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScopeCache {
+    /// Key of the stored entry: `crate::preview::frame_fingerprint`
+    /// over the downscaled compute input (collision-accepting).
+    fingerprint: u64,
+    /// Original frame width of the stored entry.
+    width: u32,
+    /// Original frame height of the stored entry.
+    height: u32,
+    /// Histogram computed from the keyed compute input.
+    histogram: RgbaHistogram,
+    /// Vectorscope (at [`SCOPES_VECTORSCOPE_GRID`]) computed from
+    /// the same input.
+    vectorscope: VectorscopeData,
+    /// Whether the fields above hold a computed entry (`false`
+    /// distinguishes "never computed" from a computed entry whose
+    /// fingerprint happens to be `0`).
+    populated: bool,
+}
+
+impl ScopeCache {
+    /// Create an empty cache (same as [`Self::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop any stored entry; the next lookup is a miss. Pure.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether an entry is stored (see the struct docs).
+    pub fn is_populated(&self) -> bool {
+        self.populated
+    }
+
+    /// The stored entry's fingerprint, when populated.
+    pub fn cached_fingerprint(&self) -> Option<u64> {
+        self.populated.then_some(self.fingerprint)
+    }
+
+    /// The stored pair when its key equals
+    /// (`fingerprint`, `width`, `height`), else `None`.
+    fn get(
+        &self,
+        fingerprint: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<(&RgbaHistogram, &VectorscopeData)> {
+        if self.populated
+            && self.fingerprint == fingerprint
+            && self.width == width
+            && self.height == height
+        {
+            Some((&self.histogram, &self.vectorscope))
+        } else {
+            None
+        }
+    }
+
+    /// Store `pair` under (`fingerprint`, `width`, `height`),
+    /// replacing any previous entry.
+    fn store(
+        &mut self,
+        fingerprint: u64,
+        width: u32,
+        height: u32,
+        histogram: RgbaHistogram,
+        vectorscope: VectorscopeData,
+    ) {
+        self.fingerprint = fingerprint;
+        self.width = width;
+        self.height = height;
+        self.histogram = histogram;
+        self.vectorscope = vectorscope;
+        self.populated = true;
+    }
+}
+
+/// The cached scopes for (`fingerprint`, `width`, `height`) in
+/// `cache`, computing and storing them on a miss (T2356): `compute`
+/// runs only when [`ScopeCache::get`] misses, and a `None` from it
+/// stores nothing (the next call recomputes). The returned pair
+/// borrows `cache`. Pure apart from the one `compute` call on a
+/// miss — factored this way so the hit/miss policy is testable
+/// without any rendering.
+fn scopes_for_frame<'a>(
+    cache: &'a mut ScopeCache,
+    fingerprint: u64,
+    width: u32,
+    height: u32,
+    compute: impl FnOnce() -> Option<(RgbaHistogram, VectorscopeData)>,
+) -> Option<(&'a RgbaHistogram, &'a VectorscopeData)> {
+    if let Some(hit) = cache.get(fingerprint, width, height) {
+        return Some(hit);
+    }
+    let (histogram, vectorscope) = compute()?;
+    cache.store(fingerprint, width, height, histogram, vectorscope);
+    cache.get(fingerprint, width, height)
+}
+
 /// White-balance panel state (T1280): the kelvin/tint held by the
 /// color panel between frames.
 ///
@@ -1699,8 +1839,18 @@ pub fn apply_white_balance(rgba: &mut [u8], kelvin: f64, tint: f32) {
 /// the values to preview-frame RGBA bytes with
 /// [`apply_white_balance_to_frame`]. [`Self::default`] is
 /// daylight-neutral: `kelvin` 6500 ([`WHITE_BALANCE_DEFAULT_KELVIN`])
-/// and `tint` 0.0.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// and `tint` 0.0, with an empty [`scope_cache`](Self::scope_cache)
+/// (T2356).
+///
+/// Equality covers only `kelvin`/`tint` (the manual `PartialEq`
+/// below): the scope cache is a transient, best-effort repaint
+/// optimisation, so a state whose cache was populated by rendering
+/// scopes still equals a pristine daylight-neutral one. Adding the
+/// cache field dropped the former derived `Copy` (the vectorscope
+/// bins are a `Vec`); construction stays via [`Self::default`] /
+/// [`Self::new`] or struct-update syntax over them
+/// (`ColorPanelState { kelvin, tint, ..Default::default() }`).
+#[derive(Debug, Clone)]
 pub struct ColorPanelState {
     /// Colour temperature in kelvin, `1000.0..=40000.0` (default
     /// 6500.0 daylight; see [`WHITE_BALANCE_DEFAULT_KELVIN`]).
@@ -1708,6 +1858,18 @@ pub struct ColorPanelState {
     /// Green/magenta tint, `-1.0..=1.0` (default 0.0 neutral; see
     /// [`kelvin_to_rgb_gains`] for the exact model).
     pub tint: f32,
+    /// Last computed scopes kept beside the white balance so the
+    /// panel wrappers can reuse them across repaints of an
+    /// unchanged frame (T2356; see [`ScopeCache`]). Empty until
+    /// scopes are rendered through this state.
+    pub scope_cache: ScopeCache,
+}
+
+impl PartialEq for ColorPanelState {
+    /// `kelvin`/`tint` only — see the struct docs.
+    fn eq(&self, other: &Self) -> bool {
+        self.kelvin == other.kelvin && self.tint == other.tint
+    }
 }
 
 impl Default for ColorPanelState {
@@ -1715,6 +1877,7 @@ impl Default for ColorPanelState {
         Self {
             kelvin: WHITE_BALANCE_DEFAULT_KELVIN,
             tint: 0.0,
+            scope_cache: ScopeCache::default(),
         }
     }
 }
@@ -1911,6 +2074,168 @@ fn render_scopes_unavailable(ui: &mut Ui) {
     ui.label(SCOPES_UNAVAILABLE_LABEL);
 }
 
+/// Exact byte length of a `width` x `height` packed RGBA frame
+/// (`width * height * 4`, checked); `None` for a zero dimension or
+/// on overflow — the degenerate-input gate shared by the downscale
+/// helpers below (mirroring `preview.rs`'s `expected_rgba_bytes` /
+/// `scopes_input_usable`).
+fn scopes_expected_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// Downscaled dimensions for a `width` x `height` frame capped so
+/// neither axis exceeds `max_dimension`, preserving aspect ratio
+/// (integer floor per axis, each axis at least 1 for a nonzero
+/// input axis): `1920x1080` at cap 320 is `320x180`. A frame
+/// already within the cap — or a zero dimension, or a zero cap —
+/// is returned unchanged. Pure. Local mirror of the crate-private
+/// `preview::scopes_downscaled_dimensions` (T2268); only the cap
+/// constant ([`crate::preview::SCOPES_MAX_DIMENSION`]) is shared,
+/// so the two panels can never drift on the cap itself.
+fn scopes_downscaled_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_dimension == 0 {
+        return (width, height);
+    }
+    if width <= max_dimension && height <= max_dimension {
+        return (width, height);
+    }
+    let longest = u64::from(width.max(height));
+    let cap = u64::from(max_dimension);
+    let scaled = |axis: u32| -> u32 { ((u64::from(axis) * cap) / longest).max(1) as u32 };
+    (scaled(width), scaled(height))
+}
+
+/// Centre-sampled nearest-neighbour downscale of the `width` x
+/// `height` packed RGBA frame in `rgba` to
+/// [`scopes_downscaled_dimensions`] at `max_dimension`: output
+/// pixel `(dx, dy)` copies the source pixel nearest its cell
+/// centre, `src = ((2*d + 1) * src_dim) / (2 * dst_dim)` per axis
+/// (clamped to the last source pixel), so only one source pixel
+/// per output pixel is read — O(dst pixels), not O(src pixels).
+/// Colour values are copied verbatim (alpha included, though the
+/// scope builders ignore it); the result is exactly
+/// `dst_width * dst_height * 4` bytes (trailing input bytes beyond
+/// one frame are dropped, matching the builders). Returns `None`
+/// for a zero dimension, a zero cap, a short buffer
+/// ([`scopes_expected_bytes`]) or an overflowing output; a frame
+/// already within the cap returns an owned copy at its original
+/// dimensions (callers wanting the zero-copy path use
+/// [`scopes_compute_frame`]). Pure. Local mirror of the
+/// crate-private `preview::scopes_downscale_nearest` (T2268) —
+/// duplicated because that helper is not crate-visible.
+fn scopes_downscale_nearest(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if max_dimension == 0 {
+        return None;
+    }
+    let expected = scopes_expected_bytes(width, height)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let (dst_width, dst_height) = scopes_downscaled_dimensions(width, height, max_dimension);
+    let byte_len = scopes_expected_bytes(dst_width, dst_height)?;
+    let mut out = vec![0u8; byte_len];
+    for dy in 0..dst_height {
+        let src_y = (((2 * u64::from(dy) + 1) * u64::from(height)) / (2 * u64::from(dst_height)))
+            .min(u64::from(height - 1)) as u32;
+        for dx in 0..dst_width {
+            let src_x =
+                (((2 * u64::from(dx) + 1) * u64::from(width)) / (2 * u64::from(dst_width)))
+                    .min(u64::from(width - 1)) as u32;
+            let src = (u64::from(src_y) * u64::from(width) + u64::from(src_x)) as usize * 4;
+            let dst = (dy as usize * dst_width as usize + dx as usize) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    Some((out, dst_width, dst_height))
+}
+
+/// The frame the combined scopes sections actually feed the
+/// builders: the caller's bytes borrowed when the frame fits
+/// [`crate::preview::SCOPES_MAX_DIMENSION`] (exact, zero-copy),
+/// otherwise one shared [`scopes_downscale_nearest`] copy. Local
+/// mirror of the crate-private `preview::ScopeComputeFrame`
+/// (T2268).
+enum ScopesComputeFrame<'a> {
+    /// Original frame, within the cap: borrowed, truncated to
+    /// exactly `width * height * 4` bytes.
+    Borrowed(&'a [u8], u32, u32),
+    /// Downscaled copy above the cap.
+    Owned(Vec<u8>, u32, u32),
+}
+
+impl ScopesComputeFrame<'_> {
+    fn rgba(&self) -> &[u8] {
+        match self {
+            ScopesComputeFrame::Borrowed(rgba, ..) => rgba,
+            ScopesComputeFrame::Owned(rgba, ..) => rgba,
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            ScopesComputeFrame::Borrowed(_, width, _) => *width,
+            ScopesComputeFrame::Owned(_, width, _) => *width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            ScopesComputeFrame::Borrowed(_, _, height) => *height,
+            ScopesComputeFrame::Owned(_, _, height) => *height,
+        }
+    }
+}
+
+/// Builds the [`ScopesComputeFrame`] for the combined scopes
+/// sections from the `width` x `height` packed RGBA frame in
+/// `rgba`, or `None` for the degenerate inputs the sections
+/// reject (zero/overflowing dimensions, short buffer). Pure apart
+/// from the one downscale allocation above the cap.
+fn scopes_compute_frame(rgba: &[u8], width: u32, height: u32) -> Option<ScopesComputeFrame<'_>> {
+    let expected = scopes_expected_bytes(width, height)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let (dst_width, dst_height) =
+        scopes_downscaled_dimensions(width, height, crate::preview::SCOPES_MAX_DIMENSION);
+    if dst_width == width && dst_height == height {
+        Some(ScopesComputeFrame::Borrowed(
+            &rgba[..expected],
+            width,
+            height,
+        ))
+    } else {
+        scopes_downscale_nearest(rgba, width, height, crate::preview::SCOPES_MAX_DIMENSION)
+            .map(|(bytes, w, h)| ScopesComputeFrame::Owned(bytes, w, h))
+    }
+}
+
+/// Both scopes of the combined section from one compute frame:
+/// the histogram plus the vectorscope at
+/// [`SCOPES_VECTORSCOPE_GRID`], via [`histogram_from_rgba`] /
+/// [`vectorscope_from_rgba`]. `None` exactly when either builder
+/// rejects the input.
+fn compute_scopes(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<(RgbaHistogram, VectorscopeData)> {
+    Some((
+        histogram_from_rgba(rgba, width, height)?,
+        vectorscope_from_rgba(rgba, width, height, SCOPES_VECTORSCOPE_GRID)?,
+    ))
+}
+
 /// The combined scopes section for the color panel layout: a "Scopes"
 /// heading under which the histogram section
 /// ([`render_histogram_section`], painting [`paint_histogram`]) and
@@ -1922,6 +2247,16 @@ fn render_scopes_unavailable(ui: &mut Ui) {
 /// per-pixel formulas and the "bytes beyond the first
 /// `width * height` pixels are ignored" rule).
 ///
+/// Compute input is downscaled first (T2356, mirroring
+/// `preview::paint_scopes` at [`crate::preview::SCOPES_MAX_DIMENSION`]):
+/// a frame with either axis above the cap is centre-sampled down
+/// to it once and the one shared copy feeds both builders, so a
+/// 1080p/4K frame costs a ~320px scan instead of a full-resolution
+/// one per repaint; frames within the cap are borrowed
+/// byte-for-byte (exact counts). Only builder totals/bin counts
+/// scale with the sample count — the painters normalise by their
+/// maxima, so shapes are unaffected.
+///
 /// When `rgba` is `None`/empty, either dimension is `0`, or `rgba`
 /// holds fewer than `width * height * 4` bytes, no scope is painted:
 /// the section shows [`SCOPES_UNAVAILABLE_LABEL`] instead, so a
@@ -1929,7 +2264,11 @@ fn render_scopes_unavailable(ui: &mut Ui) {
 /// inside the same panel as [`render_color_panel`] (or use
 /// [`render_color_panel_with_scopes_and_dimensions`]); the frame
 /// bytes/dimensions are integrator-supplied (see the module docs for
-/// the current preview-pane seam).
+/// the current preview-pane seam). This stateless form recomputes
+/// the (downscaled) scopes on every call; prefer
+/// [`render_scopes_section_with_dimensions_cached`] — as the panel
+/// wrappers do through [`ColorPanelState::scope_cache`] — to reuse
+/// them across repaints of an unchanged frame.
 pub fn render_scopes_section_with_dimensions(
     ui: &mut Ui,
     rgba: Option<&[u8]>,
@@ -1940,14 +2279,55 @@ pub fn render_scopes_section_with_dimensions(
         render_scopes_unavailable(ui);
         return;
     };
-    if let (Some(hist), Some(scope)) = (
-        histogram_from_rgba(bytes, width, height),
-        vectorscope_from_rgba(bytes, width, height, SCOPES_VECTORSCOPE_GRID),
-    ) {
+    let Some(frame) = scopes_compute_frame(bytes, width, height) else {
+        render_scopes_unavailable(ui);
+        return;
+    };
+    if let Some((hist, scope)) = compute_scopes(frame.rgba(), frame.width(), frame.height()) {
         ui.label("Scopes");
         render_histogram_section(ui, &hist);
         ui.add_space(4.0);
         render_vectorscope_section(ui, &scope);
+    } else {
+        render_scopes_unavailable(ui);
+    }
+}
+
+/// [`render_scopes_section_with_dimensions`] with a [`ScopeCache`]
+/// (T2356): when (`fingerprint`, `width`, `height`) already keys an
+/// entry in `cache` — the fingerprint being
+/// `crate::preview::frame_fingerprint` over the downscaled compute
+/// input, collision-accepting — the cached histogram/vectorscope
+/// are repainted and no builder runs; otherwise both are computed
+/// from the (downscaled) frame, stored, and painted. Painting
+/// itself is per call either way. Placeholder rules are exactly
+/// [`render_scopes_section_with_dimensions`]'s, and an
+/// unavailable/short frame neither consults nor clears `cache`.
+pub fn render_scopes_section_with_dimensions_cached(
+    ui: &mut Ui,
+    cache: &mut ScopeCache,
+    rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+) {
+    let Some(bytes) = rgba.filter(|bytes| !bytes.is_empty()) else {
+        render_scopes_unavailable(ui);
+        return;
+    };
+    let Some(frame) = scopes_compute_frame(bytes, width, height) else {
+        render_scopes_unavailable(ui);
+        return;
+    };
+    let fingerprint =
+        crate::preview::frame_fingerprint(frame.rgba(), frame.width(), frame.height());
+    let computed = scopes_for_frame(cache, fingerprint, width, height, || {
+        compute_scopes(frame.rgba(), frame.width(), frame.height())
+    });
+    if let Some((hist, scope)) = computed {
+        ui.label("Scopes");
+        render_histogram_section(ui, hist);
+        ui.add_space(4.0);
+        render_vectorscope_section(ui, scope);
     } else {
         render_scopes_unavailable(ui);
     }
@@ -1961,7 +2341,10 @@ pub fn render_scopes_section_with_dimensions(
 /// `chunks_exact(4)` sequence with no per-row logic, so for an
 /// exact-frame buffer any `(width, height)` factoring with the same
 /// pixel count yields identical counts; this function expresses that
-/// as a `pixels x 1` shape instead of inventing frame dimensions. An
+/// as a `pixels x 1` shape instead of inventing frame dimensions
+/// (so a flat buffer longer than the
+/// [`crate::preview::SCOPES_MAX_DIMENSION`] cap is sampled down
+/// exactly as in [`render_scopes_section_with_dimensions`]). An
 /// empty/partial-pixel buffer shows [`SCOPES_UNAVAILABLE_LABEL`]. If
 /// `rgba` may carry bytes beyond the frame (a prefix/suffix of a
 /// larger buffer), prefer [`render_scopes_section_with_dimensions`],
@@ -1994,7 +2377,24 @@ pub fn render_color_panel_with_scopes(
     render_color_panel_with_white_balance(ui, effects, white_balance);
     ui.add_space(4.0);
     match rgba {
-        Some(bytes) => render_scopes_section(ui, bytes),
+        // Cached form (T2356): same `pixels x 1` factoring as
+        // [`render_scopes_section`], keyed in the panel state's
+        // scope cache.
+        Some(bytes) => {
+            let pixels = bytes.len() / 4;
+            let width = if pixels > u32::MAX as usize {
+                0
+            } else {
+                pixels as u32
+            };
+            render_scopes_section_with_dimensions_cached(
+                ui,
+                &mut white_balance.scope_cache,
+                Some(bytes),
+                width,
+                1,
+            );
+        }
         None => render_scopes_unavailable(ui),
     }
 }
@@ -2017,7 +2417,16 @@ pub fn render_color_panel_with_scopes_and_dimensions(
 ) {
     render_color_panel_with_white_balance(ui, effects, white_balance);
     ui.add_space(4.0);
-    render_scopes_section_with_dimensions(ui, rgba, width, height);
+    // Cached form (T2356): reuses `white_balance`'s scope cache
+    // across repaints of an unchanged frame (see
+    // [`render_scopes_section_with_dimensions_cached`]).
+    render_scopes_section_with_dimensions_cached(
+        ui,
+        &mut white_balance.scope_cache,
+        rgba,
+        width,
+        height,
+    );
 }
 
 // --- 3D LUT scope ----------------------------------------------------------
@@ -4919,6 +5328,7 @@ mod tests {
         let mut state = ColorPanelState {
             kelvin: 3200.0,
             tint: -0.75,
+            ..ColorPanelState::default()
         };
         reset_white_balance(&mut state);
         assert_eq!(state.kelvin, 6500.0);
@@ -4929,6 +5339,7 @@ mod tests {
         let mut state = ColorPanelState {
             kelvin: 9000.0,
             tint: 1.0,
+            ..ColorPanelState::default()
         };
         state.reset();
         assert_eq!(state, ColorPanelState::default());
@@ -4941,6 +5352,7 @@ mod tests {
         let mut state = ColorPanelState {
             kelvin: 500.0,
             tint: 2.0,
+            ..ColorPanelState::default()
         };
         state.sanitize();
         assert_eq!(state.kelvin, WHITE_BALANCE_MIN_KELVIN);
@@ -4949,6 +5361,7 @@ mod tests {
         let mut state = ColorPanelState {
             kelvin: 1.0e9,
             tint: -5.0,
+            ..ColorPanelState::default()
         };
         state.sanitize();
         assert_eq!(state.kelvin, WHITE_BALANCE_MAX_KELVIN);
@@ -4960,7 +5373,11 @@ mod tests {
             (f64::INFINITY, f32::INFINITY),
             (f64::NEG_INFINITY, f32::NEG_INFINITY),
         ] {
-            let mut state = ColorPanelState { kelvin, tint };
+            let mut state = ColorPanelState {
+                kelvin,
+                tint,
+                ..ColorPanelState::default()
+            };
             state.sanitize();
             assert_eq!(state, ColorPanelState::default(), "{kelvin}/{tint}");
         }
@@ -4972,6 +5389,7 @@ mod tests {
         let warm = ColorPanelState {
             kelvin: 3200.0,
             tint: 0.0,
+            ..ColorPanelState::default()
         };
         let mut frame = [128_u8, 128, 128, 255];
         apply_white_balance_to_frame(&warm, &mut frame);
@@ -4980,6 +5398,7 @@ mod tests {
         let magenta = ColorPanelState {
             kelvin: 6500.0,
             tint: 1.0,
+            ..ColorPanelState::default()
         };
         let mut frame = [128_u8, 128, 128, 255];
         apply_white_balance_to_frame(&magenta, &mut frame);
@@ -4995,6 +5414,7 @@ mod tests {
         let state = ColorPanelState {
             kelvin: 9000.0,
             tint: -0.5,
+            ..ColorPanelState::default()
         };
         let source: [u8; 11] = [10, 20, 30, 40, 250, 240, 230, 220, 7, 8, 9];
         let mut via_state = source;
@@ -5261,6 +5681,263 @@ mod tests {
         });
         assert_eq!(effects, EffectState::default());
         assert_eq!(wb, ColorPanelState::default());
+    }
+
+    // --- scopes cache + downscale (T2356) ----------------------------------
+
+    #[test]
+    fn scopes_for_frame_reuses_cache_on_same_key_and_recomputes_on_miss() {
+        use std::cell::Cell;
+        let calls = Cell::new(0_usize);
+        // Marker pair: `total_pixels` records which compute produced
+        // the returned histogram, so a hit is distinguishable from a
+        // recompute even before counting invocations.
+        let marked = |total: u64| {
+            let mut hist = hist_2x2();
+            hist.total_pixels = total;
+            (hist, VectorscopeData::default())
+        };
+        let mut cache = ScopeCache::default();
+        assert!(!cache.is_populated());
+        assert_eq!(cache.cached_fingerprint(), None);
+        let fp = crate::preview::frame_fingerprint(&hist_2x2_rgba(), 2, 2);
+
+        // Miss: compute runs once and stores under the key.
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp, 2, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(111))
+            })
+            .expect("first compute succeeds");
+            assert_eq!(hist.total_pixels, 111);
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(cache.is_populated());
+        assert_eq!(cache.cached_fingerprint(), Some(fp));
+
+        // Hit (same fingerprint + dims): cached pair returned, the
+        // compute closure is not invoked again.
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp, 2, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(222))
+            })
+            .expect("cache hit");
+            assert_eq!(hist.total_pixels, 111, "hit reuses the stored pair");
+        }
+        assert_eq!(calls.get(), 1, "hit must not recompute");
+
+        // Miss (different fingerprint): recomputes and replaces.
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp + 1, 2, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(222))
+            })
+            .expect("miss computes");
+            assert_eq!(hist.total_pixels, 222);
+        }
+        assert_eq!(calls.get(), 2);
+
+        // Miss (same fingerprint, different dims): keys include dims.
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp + 1, 4, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(333))
+            })
+            .expect("dims miss computes");
+            assert_eq!(hist.total_pixels, 333);
+        }
+        assert_eq!(calls.get(), 3);
+
+        // A failed compute stores nothing and evicts nothing: it
+        // recomputes on every attempt, and the previous entry hits.
+        for _ in 0..2 {
+            assert!(
+                scopes_for_frame(&mut cache, 9, 9, 9, || {
+                    calls.set(calls.get() + 1);
+                    None
+                })
+                .is_none()
+            );
+        }
+        assert_eq!(calls.get(), 5);
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp + 1, 4, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(444))
+            })
+            .expect("previous entry still cached");
+            assert_eq!(hist.total_pixels, 333);
+        }
+        assert_eq!(calls.get(), 5);
+
+        // Clear drops the entry: the same key computes again.
+        cache.clear();
+        assert!(!cache.is_populated());
+        {
+            let (hist, _scope) = scopes_for_frame(&mut cache, fp + 1, 4, 2, || {
+                calls.set(calls.get() + 1);
+                Some(marked(444))
+            })
+            .expect("compute after clear");
+            assert_eq!(hist.total_pixels, 444);
+        }
+        assert_eq!(calls.get(), 6);
+    }
+
+    #[test]
+    fn color_panel_state_equality_ignores_scope_cache() {
+        let mut state = ColorPanelState::default();
+        state
+            .scope_cache
+            .store(42, 2, 2, hist_2x2(), VectorscopeData::default());
+        assert!(state.scope_cache.is_populated());
+        // The cache is transient: populated == pristine for equality.
+        assert_eq!(state, ColorPanelState::default());
+        let mut tinted = ColorPanelState::default();
+        tinted.tint = 0.5;
+        assert_ne!(state, tinted);
+    }
+
+    #[test]
+    fn scopes_downscaled_dimensions_mirror_preview_table() {
+        // Same table as `preview.rs`'s T2268 tests (local mirror;
+        // the cap itself is the shared preview constant).
+        assert_eq!(scopes_downscaled_dimensions(320, 180, 320), (320, 180));
+        assert_eq!(scopes_downscaled_dimensions(100, 50, 320), (100, 50));
+        assert_eq!(scopes_downscaled_dimensions(0, 100, 320), (0, 100));
+        assert_eq!(scopes_downscaled_dimensions(100, 0, 320), (100, 0));
+        assert_eq!(scopes_downscaled_dimensions(1920, 1080, 0), (1920, 1080));
+        assert_eq!(scopes_downscaled_dimensions(1920, 1080, 320), (320, 180));
+        assert_eq!(scopes_downscaled_dimensions(1080, 1920, 320), (180, 320));
+        assert_eq!(scopes_downscaled_dimensions(321, 100, 320), (320, 99));
+        assert_eq!(scopes_downscaled_dimensions(1, 10000, 320), (1, 320));
+        assert_eq!(scopes_downscaled_dimensions(10000, 1, 320), (320, 1));
+        assert_eq!(crate::preview::SCOPES_MAX_DIMENSION, 320);
+    }
+
+    #[test]
+    fn scopes_downscale_nearest_centre_samples_and_copies_verbatim() {
+        // 4x4 frame whose R channel encodes the source pixel index.
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for i in 0..16 {
+            rgba[i * 4] = i as u8;
+            rgba[i * 4 + 3] = 255;
+        }
+        // Cap 2 -> 2x2; cell centres pick source (1,1),(3,1),(1,3),(3,3).
+        let (out, w, h) = scopes_downscale_nearest(&rgba, 4, 4, 2).expect("4x4 downscales");
+        assert_eq!((w, h), (2, 2));
+        let picked: Vec<u8> = out.iter().skip(3).step_by(4).copied().collect();
+        assert_eq!(picked, vec![255, 255, 255, 255], "alpha copied verbatim");
+        let reds: Vec<u8> = out.iter().step_by(4).copied().collect();
+        assert_eq!(reds, vec![5, 7, 13, 15]);
+        // 4x1 to cap 2 -> 2x1 picking source x=1 and x=3.
+        let (out, w, h) = scopes_downscale_nearest(&rgba[..16], 4, 1, 2).expect("4x1 downscales");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, vec![1, 0, 0, 255, 3, 0, 0, 255]);
+        // Already within the cap: identity content at original
+        // dims, trailing bytes beyond one frame dropped.
+        let mut with_tail = rgba.clone();
+        with_tail.extend_from_slice(&[9, 9, 9, 9]);
+        let (out, w, h) = scopes_downscale_nearest(&with_tail, 4, 4, 320).expect("identity");
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(out, rgba);
+        // Degenerate inputs are rejected.
+        assert!(scopes_downscale_nearest(&[], 0, 0, 320).is_none());
+        assert!(scopes_downscale_nearest(&[0u8; 16], 0, 2, 320).is_none());
+        assert!(scopes_downscale_nearest(&[0u8; 15], 2, 2, 320).is_none(), "short buffer");
+        assert!(scopes_downscale_nearest(&[0u8; 16], 2, 2, 0).is_none(), "zero cap");
+        assert!(
+            scopes_downscale_nearest(&[0u8; 16], u32::MAX, u32::MAX, 320).is_none(),
+            "overflowing dims"
+        );
+    }
+
+    #[test]
+    fn scopes_compute_frame_borrows_small_frames_and_downscales_large_ones() {
+        // Within the cap: borrowed, exact bytes/dims.
+        let small = [7u8; 16];
+        let frame = scopes_compute_frame(&small, 2, 2).expect("small frame usable");
+        assert!(matches!(frame, ScopesComputeFrame::Borrowed(..)));
+        assert_eq!(frame.rgba(), &small);
+        assert_eq!((frame.width(), frame.height()), (2, 2));
+
+        // Above the cap: one owned downscale to 320x240; builders
+        // over it count sampled pixels (painters normalise, so
+        // shapes are unaffected).
+        let big = vec![200u8; 640 * 480 * 4];
+        let frame = scopes_compute_frame(&big, 640, 480).expect("large frame usable");
+        assert!(matches!(frame, ScopesComputeFrame::Owned(..)));
+        assert_eq!((frame.width(), frame.height()), (320, 240));
+        assert_eq!(frame.rgba().len(), 320 * 240 * 4);
+        let (hist, scope) =
+            compute_scopes(frame.rgba(), frame.width(), frame.height()).expect("scopes build");
+        assert_eq!(hist.total_pixels, 320 * 240);
+        assert_eq!(hist.red[200], 320 * 240);
+        assert_eq!(scope.total, 320 * 240);
+        assert_eq!(scope.grid, SCOPES_VECTORSCOPE_GRID);
+
+        // Degenerate inputs stay `None`.
+        assert!(scopes_compute_frame(&[], 0, 0).is_none());
+        assert!(scopes_compute_frame(&small[..15], 2, 2).is_none());
+        assert!(scopes_compute_frame(&small, u32::MAX, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn scopes_panel_wrappers_populate_cache_and_placeholder_does_not() {
+        let ctx = egui::Context::default();
+        let rgba = hist_2x2_rgba();
+        let mut effects = EffectState::default();
+        let mut wb = ColorPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Twice over the same frame: the second repaint is
+                // the cache-hit path (painters still run per call).
+                render_color_panel_with_scopes_and_dimensions(
+                    ui,
+                    &mut effects,
+                    &mut wb,
+                    Some(&rgba),
+                    2,
+                    2,
+                );
+                render_color_panel_with_scopes_and_dimensions(
+                    ui,
+                    &mut effects,
+                    &mut wb,
+                    Some(&rgba),
+                    2,
+                    2,
+                );
+            });
+        });
+        assert!(wb.scope_cache.is_populated(), "frame render populates the cache");
+        // At/under the cap the compute input is the frame itself,
+        // so the key is its full-frame fingerprint.
+        assert_eq!(
+            wb.scope_cache.cached_fingerprint(),
+            Some(crate::preview::frame_fingerprint(&rgba, 2, 2))
+        );
+        // White-balance equality is unaffected by the populated cache.
+        assert_eq!(wb, ColorPanelState::default());
+
+        // Placeholder and short-buffer paths neither populate nor
+        // consult the cache.
+        let mut wb = ColorPanelState::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_color_panel_with_scopes_and_dimensions(ui, &mut effects, &mut wb, None, 0, 0);
+                render_color_panel_with_scopes_and_dimensions(
+                    ui,
+                    &mut effects,
+                    &mut wb,
+                    Some(&rgba[..15]),
+                    2,
+                    2,
+                );
+            });
+        });
+        assert!(!wb.scope_cache.is_populated());
     }
 
     // --- 3D LUT ------------------------------------------------------------

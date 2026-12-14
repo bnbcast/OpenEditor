@@ -25,8 +25,11 @@
 //! - `-m <model> -f <wav>`: model and input file.
 //! - `-l <lang>`: `req.language` when set, else `-l auto` — required
 //!   because whisper-cli *defaults to `en`* (research §3.2 / gap G4); the
-//!   language string is passed through trimmed (ISO-639-1 expected by the
-//!   CLI; see gap G4 for the BCP-47 caveat).
+//!   language is normalized for the CLI (see `normalized_cli_language`):
+//!   trimmed, lowercased, and reduced to its primary BCP-47 subtag
+//!   (`en-US` -> `en`, `DE` -> `de`), with a blank/empty primary falling
+//!   back to `auto` — whisper-cli only accepts its ISO-639-1 codes
+//!   (gap G4) and rejects regional tags as unknown languages.
 //! - `-oj`: JSON output; offsets are integer milliseconds in the
 //!   `transcription[].offsets` `{from,to}` fields (research §3.2). This
 //!   is the default (`word_timings: false`), byte-identical to the
@@ -768,6 +771,34 @@ impl Default for WhisperSidecarBackend {
     }
 }
 
+/// Normalize a request language for the whisper-cli `-l` flag
+/// (T2371): `TranscribeRequest::language` is a BCP-47 override and
+/// the settings/panel layers preserve case verbatim, but whisper-cli
+/// only accepts its ISO-639-1 codes (`en`, `de`, …) plus `auto` and
+/// rejects anything else (e.g. a regional tag) as an unknown
+/// language, failing the whole spawn. So: trim, take the primary
+/// subtag before the first `-`/`_` (`en-US` -> `en`, `pt_BR` -> `pt`,
+/// `zh-Hans-CN` -> `zh`), and lowercase it (`DE` -> `de`, `AUTO` ->
+/// `auto`). `None`, blank, and an empty primary (`-US`) become
+/// `"auto"`. Plain codes (`de`, `auto`) pass through unchanged
+/// (modulo case). Pure.
+fn normalized_cli_language(language: Option<&str>) -> String {
+    let Some(language) = language else {
+        return "auto".to_string();
+    };
+    let primary = language
+        .trim()
+        .split(|c| c == '-' || c == '_')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if primary.is_empty() {
+        "auto".to_string()
+    } else {
+        primary.to_ascii_lowercase()
+    }
+}
+
 /// Shared core of the `build_whisper_args*` builders: `-m <model> -f
 /// <wav> -l <lang|auto>` plus an optional `-t <n>` (only when
 /// `normalized_threads(threads)` is `Some`, T1685 — immediately after
@@ -783,12 +814,7 @@ fn build_whisper_args_inner(
     threads: Option<u32>,
 ) -> Vec<OsString> {
     let req = req.sanitized();
-    let language = req
-        .language
-        .as_deref()
-        .map(str::trim)
-        .filter(|language| !language.is_empty())
-        .unwrap_or("auto");
+    let language = normalized_cli_language(req.language.as_deref());
     let mut args = vec![
         OsString::from("-m"),
         model.as_os_str().to_os_string(),
@@ -2146,6 +2172,60 @@ mod tests {
         assert_eq!(
             args,
             os_args(&["-m", "ggml-tiny.bin", "-f", "clip.wav", "-l", "auto", "-oj"])
+        );
+    }
+
+    #[test]
+    fn build_args_language_bcp47_and_case_normalize_for_cli() {
+        // T2371: `TranscribeRequest.language` is BCP-47 and the
+        // settings/panel layers preserve case verbatim, but
+        // whisper-cli only accepts its lowercase ISO-639-1 codes (plus
+        // `auto`) and rejects regional tags as unknown languages. The
+        // shared builder core emits the lowercased primary subtag in
+        // every builder shape; a blank/empty primary is `auto`.
+        for (language, expected) in [
+            ("en-US", "en"),
+            ("pt-BR", "pt"),
+            ("zh-Hans-CN", "zh"),
+            ("DE", "de"),
+            ("AUTO", "auto"),
+            ("  fr-FR  ", "fr"),
+            ("-US", "auto"),
+        ] {
+            let req = TranscribeRequest::new("clip.wav", Some(language.to_string()), None);
+            assert_eq!(
+                build_whisper_args_with_output(
+                    &req,
+                    Path::new("ggml-base.bin"),
+                    Path::new("out-prefix"),
+                ),
+                os_args(&[
+                    "-m", "ggml-base.bin", "-f", "clip.wav", "-l", expected, "-oj", "-of",
+                    "out-prefix"
+                ]),
+                "language: {language:?}"
+            );
+        }
+
+        // A padded struct-literal BCP-47 value normalizes the same
+        // way in the full spawn shape (`-t`/`-ojf` unaffected).
+        let req = TranscribeRequest {
+            wav_path: "clip.wav".to_string(),
+            language: Some(" ES-es ".to_string()),
+            model_path: None,
+        };
+        assert_eq!(
+            build_whisper_args_with_output_and_word_timings_and_threads(
+                &req,
+                Path::new("ggml-base.bin"),
+                Path::new("out-prefix"),
+                true,
+                Some(2),
+            ),
+            os_args(&[
+                "-m", "ggml-base.bin", "-f", "clip.wav", "-l", "es", "-t", "2", "-ojf", "-of",
+                "out-prefix"
+            ])
         );
     }
 

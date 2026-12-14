@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Launch theme for .MainActivity (T2375): pins `windowBackground`
+         to the app's dark first-frame colour (see colors.xml) so the
+         window does not flash the platform default light background
+         before NativeActivity presents its first frame.
+
+         Deliberately parented on the platform `@android:style/Theme`
+         with that single item overridden: this P0 skeleton is the
+         zero-Java path with NO AppCompat / core-splashscreen
+         dependency (app/build.gradle: kotlin-stdlib only), so
+         `Theme.AppCompat.*` / `Theme.SplashScreen` parents would not
+         resolve without adding a dependency. The activity theme is
+         applied by the system before the NativeActivity window is
+         created, which is exactly the pre-first-frame interval this
+         item covers. -->
+    <style name="Theme.OpenEditor.Launch" parent="@android:style/Theme">
+        <item name="android:windowBackground">@color/launch_window_background</item>
+    </style>
+
+</resources>

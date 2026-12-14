@@ -25,8 +25,12 @@
          (${applicationId}.fileprovider), RECORD_AUDIO +
          MODIFY_AUDIO_SETTINGS, and POST_NOTIFICATIONS /
          FOREGROUND_SERVICE* if/when the phase-2 export service lands.
-         A literal android:label is used (no @string resource) because
-         this skeleton intentionally ships no res/ files yet. -->
+         A literal android:label is used (no @string resource). The
+         only res/ files shipped so far are the T2375 launch theme
+         (res/values/themes.xml + colors.xml): activity android:theme
+         pins windowBackground to the app's dark first-frame colour
+         (#1B1B1B) so the pre-first-frame window does not flash the
+         platform default light background. -->
 
     <application
         android:allowBackup="false"
@@ -39,6 +43,7 @@
             android:name=".MainActivity"
             android:label="OpenEditor"
             android:exported="true"
+            android:theme="@style/Theme.OpenEditor.Launch"
             android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density">
 

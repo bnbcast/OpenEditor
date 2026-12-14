@@ -118,6 +118,14 @@
 //! plain read-only checks on the stored entries -- no link deduping
 //! or blank-link filtering -- and neither mutates state.
 //!
+//! Upload-in-progress panel status (T2363): while an upload is in
+//! flight ([`ShareState::is_upload_pending`]) the panel renders an
+//! indeterminate spinner plus `"Uploading…"`
+//! ([`ShareState::upload_pending_label`]) above the link area and
+//! suppresses the idle `"No link generated yet."` hint. The upload
+//! channel reports only completion (no byte fraction), so there is
+//! deliberately no determinate progress bar.
+//!
 //! Expiry preset picker (T1822): [`EXPIRY_PRESET_OPTIONS`] pins the
 //! panel's selectable next-upload lifetimes in hours -- the same
 //! units as the `expires_hours` field of [`ShareUploadRequest`]
@@ -2559,6 +2567,21 @@ impl ShareState {
         self.upload_rx.is_some()
     }
 
+    /// Panel status label while a cloud upload is in flight (T2363):
+    /// `Some("Uploading…")` exactly when [`Self::is_upload_pending`]
+    /// holds, `None` when idle (never started, drained by
+    /// [`Self::poll_upload`], or dropped by [`Self::reset`]). Pure
+    /// read of `upload_rx` presence -- the upload channel carries no
+    /// byte fraction, so the panel renders this as an indeterminate
+    /// spinner rather than a determinate progress bar.
+    pub fn upload_pending_label(&self) -> Option<&'static str> {
+        if self.is_upload_pending() {
+            Some("Uploading…")
+        } else {
+            None
+        }
+    }
+
     /// Start a cloud upload on the worker thread (T1130, design
     /// §5.2's async path): spawns [`spawn_share_upload`], stores the
     /// receiver in [`Self::upload_rx`], detaches the worker (the
@@ -2809,6 +2832,12 @@ impl ShareState {
     /// programmatically) displays as `"Custom"` and is kept until
     /// an option is picked.
     ///
+    /// T2363: while an upload is pending
+    /// ([`Self::upload_pending_label`] is `Some`), an indeterminate
+    /// spinner + `"Uploading…"` row is shown above the link area and
+    /// the idle `"No link generated yet."` hint is suppressed;
+    /// rendering drains nothing (`poll_upload` stays app-side).
+    ///
     /// T1077: below the current link, a "Recent links" list shows
     /// each [`Self::history`] entry (link truncated for display,
     /// role label, generation date via [`format_unix_date`]) with a
@@ -2875,6 +2904,21 @@ impl ShareState {
             ui.label("No project selected");
         }
 
+        // Upload in progress (T2363): an indeterminate spinner +
+        // status label while `upload_rx` is pending, so an upload
+        // started via `generate_async` is visible in the panel itself
+        // instead of looking idle ("No link generated yet."). The
+        // channel reports only completion -- there is no fraction
+        // state for a determinate bar -- and `Spinner` requests its
+        // own repaint while visible, so no polling happens here
+        // (`poll_upload` stays the app-side drain).
+        if let Some(status) = self.upload_pending_label() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(status);
+            });
+        }
+
         match self.link.clone() {
             Some(link) if !link.trim().is_empty() => {
                 // Read-only in effect, but selectable: `shown` is a
@@ -2908,7 +2952,12 @@ impl ShareState {
                 });
             }
             _ => {
-                ui.label("No link generated yet.");
+                // T2363: while an upload is pending the spinner row
+                // above already says what is happening; the idle
+                // "No link generated yet." hint would contradict it.
+                if self.upload_pending_label().is_none() {
+                    ui.label("No link generated yet.");
+                }
             }
         }
 
@@ -5681,6 +5730,53 @@ mod tests {
         });
         assert_eq!(state, before, "panel render must keep the expired link");
         assert_eq!(state.link.as_deref(), Some("https://example.test/p/proj1"));
+    }
+
+    #[test]
+    fn upload_pending_label_is_some_only_while_pending() {
+        // T2363: the pending label mirrors `is_upload_pending`
+        // exactly -- idle states label `None`, a live receiver
+        // labels `"Uploading…"`, and draining the channel (here via
+        // disconnect -> `poll_upload`) returns to `None`.
+        let mut state = ShareState::default();
+        assert_eq!(state.upload_pending_label(), None, "idle default");
+
+        let (tx, rx) = mpsc::channel::<Result<ShareUploadSuccess, String>>();
+        state.upload_rx = Some(rx);
+        assert!(state.is_upload_pending());
+        assert_eq!(state.upload_pending_label(), Some("Uploading…"));
+
+        drop(tx);
+        assert_eq!(state.poll_upload(), None, "disconnected worker yields no link");
+        assert!(!state.is_upload_pending());
+        assert_eq!(state.upload_pending_label(), None, "drained upload is idle again");
+    }
+
+    #[test]
+    fn panel_renders_uploading_spinner_without_draining_or_mutating() {
+        // T2363 headless smoke: with an upload in flight (receiver
+        // installed, sender alive but silent) the panel renders the
+        // spinner row without crashing, and rendering neither drains
+        // the channel nor mutates logical state -- `poll_upload`
+        // remains the only drain (app-side).
+        let ctx = Context::default();
+        let mut state = ShareState::default();
+        let (tx, rx) = mpsc::channel::<Result<ShareUploadSuccess, String>>();
+        state.upload_rx = Some(rx);
+        assert_eq!(state.upload_pending_label(), Some("Uploading…"));
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_share_panel(ui, &mut state, "proj1");
+            });
+        });
+
+        assert!(state.is_upload_pending(), "render must not drain the upload");
+        assert_eq!(state.upload_pending_label(), Some("Uploading…"));
+        assert_eq!(state.link, None, "no link appears before the worker reports");
+        assert_eq!(state.last_error, None, "render reports no error en route");
+        assert!(!state.copied);
+        drop(tx);
     }
 
     // -- expiry preset picker (T1822) ----------------------------------------

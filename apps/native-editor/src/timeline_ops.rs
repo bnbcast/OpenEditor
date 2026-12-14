@@ -705,21 +705,27 @@ pub fn ripple_delete_selected_opt_ops(
 ///
 /// Neighbours are defined by sorting the same-track clips by
 /// sanitized start (ties broken by sanitized end, then slice index):
-/// the *prev* is the same-track clip immediately before the subject in
-/// that order, the *next* the one immediately after, regardless of
-/// slice order. Other-track clips never constrain the move. Stored
-/// starts/durations are sanitized as in [`nudge_clip`]
-/// (non-finite/negative counts as `0.0`) and all math is done in
-/// `f64`. The subject's own duration is its sanitized `duration_sec`.
+/// clips sorting before the subject form its *prefix*, clips sorting
+/// after it its *suffix*, regardless of slice order. Other-track
+/// clips never constrain the move. Stored starts/durations are
+/// sanitized as in [`nudge_clip`] (non-finite/negative counts as
+/// `0.0`) and all math is done in `f64`. The subject's own duration
+/// is its sanitized `duration_sec`.
 ///
 /// Clamp interval `[lower, upper]` for the resolved start:
 ///
-/// - `lower` is the prev clip's end (`prev.start + prev.duration`),
-///   guaranteeing `prev.end <= start`; with no prev, `lower = 0.0`
-///   (the timeline start).
-/// - `upper` is `next.start - duration`, guaranteeing
-///   `start + duration <= next.start`; with no next there is no upper
-///   bound (`+inf`).
+/// - `lower` is the maximum end over the whole prefix (`0.0` for an
+///   empty prefix — the timeline start), guaranteeing no
+///   earlier-starting clip overlaps the resolved position. The
+///   immediate prev clip's end is the usual maximum, but on an
+///   already-overlapping timeline (reachable via the permissive
+///   same-track drag/nudge paths) an earlier long clip may extend
+///   past it, and the resolved start must clear that clip too.
+/// - `upper` is `next.start - duration`, where *next* is the first
+///   clip of the suffix — its start is the suffix minimum by the
+///   sort, so this guarantees `start + duration <= next.start` and
+///   hence no later-starting clip overlaps either; with no next
+///   there is no upper bound (`+inf`).
 ///
 /// A finite target is clamped into `[lower, upper]` (so in a middle
 /// gap a too-far target lands on the nearest gap edge). If the
@@ -769,11 +775,14 @@ pub fn move_clip_clamped(clips: &[TimelineClip], index: usize, target_start: f32
     let Some(position) = ordered.iter().position(|entry| entry.2 == index) else {
         return clamp_non_negative_to_f32(original_start_sec);
     };
-    let lower = if position == 0 {
-        0.0
-    } else {
-        ordered[position - 1].1
-    };
+    // Prefix max end, not just the immediate prev clip's end: sorted
+    // by start, an earlier clip may extend past prev.end on an
+    // already-overlapping timeline, and the resolved start must
+    // clear it too (a zero-length prefix folds to the timeline start).
+    let lower = ordered[..position]
+        .iter()
+        .map(|entry| entry.1)
+        .fold(0.0, |acc, end_sec| acc.max(end_sec));
     let upper = match ordered.get(position + 1) {
         Some(next) => next.0 - duration_sec,
         None => f64::INFINITY,
@@ -3378,6 +3387,58 @@ mod tests {
         assert_eq!(clips[0].start_sec, 0.0);
         approx(clips[0].duration_sec, 2.0);
         approx(clips[1].start_sec, 10.0);
+    }
+
+    #[test]
+    fn move_clip_clamped_clears_long_earlier_clip_past_immediate_prev() {
+        // L 0..10 overlaps P 4..5 (such overlaps are reachable via
+        // the permissive same-track drag/nudge paths); the subject
+        // S 6..8 sits after P in sorted order but inside L. Its
+        // immediate prev is P (end 5), yet a resolved start of 5 or
+        // 6 would still overlap L, so the lower bound is the prefix
+        // max end (10), not prev.end. Slice order is scrambled
+        // (subject is index 0).
+        let clips = vec![
+            clip_on(0, 6.0, 2.0),  // S (subject)
+            clip_on(0, 0.0, 10.0), // L
+            clip_on(0, 4.0, 1.0),  // P
+        ];
+        approx(move_clip_clamped(&clips, 0, 6.0), 10.0);
+        approx(move_clip_clamped(&clips, 0, 5.0), 10.0);
+        approx(move_clip_clamped(&clips, 0, 20.0), 20.0);
+
+        // With a next at 9..11 the prefix-max lower bound (10) makes
+        // the interval [10, 9 - 2] empty, so every target falls back
+        // to the subject's original start (the documented
+        // empty-interval rule).
+        let clips = vec![
+            clip_on(0, 6.0, 2.0),  // S (subject)
+            clip_on(0, 0.0, 10.0), // L
+            clip_on(0, 4.0, 1.0),  // P
+            clip_on(0, 9.0, 2.0),  // N
+        ];
+        for target in [-100.0, 6.0, 100.0] {
+            approx(move_clip_clamped(&clips, 0, target), 6.0);
+        }
+    }
+
+    #[test]
+    fn apply_move_clamped_clears_long_earlier_clip_past_immediate_prev() {
+        // Mutating counterpart of the test above: target 5 would
+        // resolve to the immediate prev's end under the old bound;
+        // the prefix max (L's end, 10) is the collision-free start.
+        let mut clips = vec![
+            clip_on(0, 6.0, 2.0),  // S (subject)
+            clip_on(0, 0.0, 10.0), // L
+            clip_on(0, 4.0, 1.0),  // P
+        ];
+        let long = clips[1].clone();
+        let prev = clips[2].clone();
+        assert!(apply_move_clamped(&mut clips, 0, 5.0));
+        approx(clips[0].start_sec, 10.0);
+        approx(clips[0].duration_sec, 2.0);
+        assert_eq!(clips[1], long);
+        assert_eq!(clips[2], prev);
     }
 
     // --- T880: group move -----------------------------------------------------

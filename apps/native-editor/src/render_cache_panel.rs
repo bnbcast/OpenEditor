@@ -34,7 +34,10 @@
 //! [`cache_stats_label`]): top-level `.json` entry sidecars in a cache
 //! directory, counting each sidecar and summing the lengths of the
 //! payload files their `payload_path`s name (best-effort), formatted
-//! against a caller-supplied limit with [`format_cache_bytes`].
+//! against a caller-supplied limit with [`format_cache_bytes`]. The
+//! panel caches this snapshot alongside the size snapshot (see
+//! `RenderCachePanelState::entry_stats`) and paints it under the size
+//! line via `entry_stats_label`.
 //!
 //! Clearing ([`clear_cache_contents`]): removes the *contents* of the
 //! cache directory (files and subdirectories), keeping the directory
@@ -1788,7 +1791,10 @@ pub fn reveal_in_file_explorer(path: &Path) -> Result<(), String> {
 /// extension breakdown (`extension_stats`) follows the same
 /// snapshot lifecycle, so the panel UI labels from it instead of
 /// walking per frame; [`extension_breakdown`](Self::extension_breakdown)
-/// bypasses the snapshot with an explicit walk.
+/// bypasses the snapshot with an explicit walk. The cache-entry
+/// snapshot (`entry_stats`, from [`cache_stats_for_dir`]) follows the
+/// same lifecycle and is painted by [`entry_stats_label`](Self::entry_stats_label)
+/// under the size line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderCachePanelState {
     /// Directory whose contents the Clear button removes.
@@ -1819,6 +1825,17 @@ pub struct RenderCachePanelState {
     /// [`extension_breakdown`](Self::extension_breakdown) does not
     /// read or populate this cache — it always walks explicitly.
     pub extension_stats: Option<Vec<ExtensionStats>>,
+    /// Cached [`cache_stats_for_dir`] snapshot matching
+    /// [`size_bytes`](Self::size_bytes): top-level `.json` entry count
+    /// and the payload total they name, against
+    /// [`limit_bytes`](Self::limit_bytes) at scan time (kept current
+    /// thereafter by [`set_limit_bytes`](Self::set_limit_bytes)).
+    /// Shown by the panel's entries label
+    /// ([`entry_stats_label`](Self::entry_stats_label)); `None` until
+    /// the first scan, stale thereafter until
+    /// [`refresh_size`](Self::refresh_size) runs (a successful clear
+    /// resets it to zeroed stats with the current limit).
+    pub entry_stats: Option<RenderCacheStats>,
     /// Confirmation of the last successful clear, eviction, or reveal.
     pub last_message: Option<String>,
     /// Error of the last failed clear, eviction, or reveal, if any.
@@ -1846,6 +1863,7 @@ impl RenderCachePanelState {
             size_bytes: None,
             file_count: None,
             extension_stats: None,
+            entry_stats: None,
             last_message: None,
             last_error: None,
         }
@@ -1896,10 +1914,13 @@ impl RenderCachePanelState {
     /// button — deliberately not once per frame. Also refreshes the
     /// cached extension-breakdown snapshot (one extra walk, on
     /// refresh only) so the panel's breakdown labels never walk per
-    /// frame either.
+    /// frame either, and the cache-entry snapshot
+    /// ([`cache_stats_for_dir`] against the current limit) behind the
+    /// panel's entries label.
     pub fn refresh_size(&mut self) -> u64 {
         let stats = dir_stats(&self.dir);
         self.extension_stats = Some(extension_breakdown(&self.dir));
+        self.entry_stats = Some(cache_stats_for_dir(&self.dir, self.limit_bytes));
         self.size_bytes = Some(stats.bytes);
         self.file_count = Some(stats.files);
         stats.bytes
@@ -1937,10 +1958,33 @@ impl RenderCachePanelState {
         }
     }
 
+    /// Entries-label text, e.g. `"2 entries · 1.5 KiB of 20 GiB"`:
+    /// [`cache_stats_label`] over the cached
+    /// [`entry_stats`](Self::entry_stats) snapshot (top-level `.json`
+    /// entry count and the payload total they name, measured against
+    /// the limit — the `of {limit}` segment follows
+    /// [`set_limit_bytes`](Self::set_limit_bytes) edits without a
+    /// rescan). Like [`size_label`](Self::size_label) it takes
+    /// `&self`, so it cannot scan: before the first scan (or on a
+    /// hand-populated size snapshot with no entry cache) it honestly
+    /// reports `"unknown"` rather than fake zeros. The panel render
+    /// path scans first, so panel users never see the unknown state.
+    pub fn entry_stats_label(&self) -> String {
+        match &self.entry_stats {
+            Some(stats) => cache_stats_label(stats),
+            None => "unknown".to_string(),
+        }
+    }
+
     /// Store `limit_bytes` clamped to the shared range and return
-    /// the stored value.
+    /// the stored value. A cached entry-stats snapshot's limit
+    /// segment is updated to match, so its label never measures the
+    /// payload total against a superseded limit.
     pub fn set_limit_bytes(&mut self, limit_bytes: u64) -> u64 {
         self.limit_bytes = clamp_limit_bytes(limit_bytes);
+        if let Some(stats) = &mut self.entry_stats {
+            stats.limit_bytes = self.limit_bytes;
+        }
         self.limit_bytes
     }
 
@@ -1980,6 +2024,11 @@ impl RenderCachePanelState {
                 self.size_bytes = Some(0);
                 self.file_count = Some(0);
                 self.extension_stats = Some(Vec::new());
+                self.entry_stats = Some(RenderCacheStats {
+                    entry_count: 0,
+                    total_bytes: 0,
+                    limit_bytes: self.limit_bytes,
+                });
                 self.last_error = None;
                 self.last_message = Some(format!(
                     "Cleared {} from the render cache.",
@@ -2105,7 +2154,7 @@ impl Default for RenderCachePanelState {
 /// default root, not strand it on a stale custom path. When the
 /// resolved directory differs from the current one, the cached
 /// size snapshots (`size_bytes` / `file_count` /
-/// `extension_stats`) are reset to `None` (unknown, lazy as at
+/// `extension_stats` / `entry_stats`) are reset to `None` (unknown, lazy as at
 /// construction) so the panel rescans the new directory instead
 /// of showing the old one's size under the new location; an
 /// unchanged directory keeps its snapshot, so repeated syncs
@@ -2143,6 +2192,7 @@ pub fn sync_from_settings(
         state.size_bytes = None;
         state.file_count = None;
         state.extension_stats = None;
+        state.entry_stats = None;
     }
     state.set_limit_bytes(max_bytes);
     state.enabled = enabled;
@@ -2181,6 +2231,9 @@ pub fn settings_values_for_sync(state: &RenderCachePanelState) -> (Option<String
 
 /// Render the render-cache panel into `ui`: location, size label
 /// (with a Refresh button, since the snapshot is cached), the
+/// cache-entries line (entry count and payload total against the
+/// limit, from the cached [`RenderCachePanelState::entry_stats`]
+/// snapshot refreshed with the size), the
 /// largest-extensions breakdown lines under the size (when scanned;
 /// top five, via [`largest_extensions_label`] over the cached
 /// breakdown snapshot `extension_stats`, refreshed with the size
@@ -2211,6 +2264,13 @@ pub fn render_cache_panel(ui: &mut Ui, state: &mut RenderCachePanelState) {
             state.refresh_size();
         }
     });
+
+    // Cache entries under the size, from the cached entry-stats
+    // snapshot refreshed alongside the size snapshot — no per-frame
+    // walk. `unknown` only on a hand-populated size snapshot with
+    // no entry cache (the ensure_scanned above normally populates
+    // it via refresh_size, missing/empty dirs scanning as zeros).
+    ui.label(format!("Entries: {}", state.entry_stats_label()));
 
     // Largest extensions under the size, only once scanned (the
     // ensure_scanned above makes that the usual case here), from
@@ -4141,6 +4201,170 @@ mod tests {
         let empty = base.join("empty");
         std::fs::create_dir_all(&empty).expect("create empty cache dir");
         assert_eq!(cache_stats_for_dir(&empty, 2048), missing);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn entry_stats_snapshot_paints_counts_payload_total_and_limit() {
+        // T2368: the entry stats were computed/formatted by
+        // cache_stats_for_dir/cache_stats_label but never cached or
+        // painted by the panel state. The snapshot now follows the
+        // size/extension lifecycle: unknown pre-scan, populated by
+        // refresh_size, limit edits update its `of {limit}` segment,
+        // a clear zeroes it, and a dir-changing settings sync drops it.
+        let base = temp_dir("entry-stats-panel");
+        let cache = base.join("cache");
+        let payload_a = cache.join("a.frame");
+        let payload_b = cache.join("b.frame");
+        write_file(&payload_a, &vec![0_u8; 1024]);
+        write_file(&payload_b, &vec![0_u8; 512]);
+        for (key, payload) in [(1_u64, &payload_a), (2, &payload_b)] {
+            let entry = preview_frame_cache_path(&cache, key);
+            let json = format!(
+                "{{\"payload_path\":{}}}\n",
+                serde_json::to_string(payload).expect("serialize payload path")
+            );
+            write_file(&entry, json.as_bytes());
+        }
+        // Corrupt sidecar counts as an entry with 0 payload bytes;
+        // the stray text file counts in the dir size/file count
+        // but in neither entry count nor payload total.
+        write_file(&cache.join("corrupt.json"), b"not json");
+        write_file(&cache.join("notes.txt"), b"abc");
+
+        let mut state = RenderCachePanelState::new(&cache);
+        assert_eq!(state.entry_stats, None, "lazy: no entry scan at construction");
+        assert_eq!(state.entry_stats_label(), "unknown", "unscanned is unknown, not fake zeros");
+        assert!(!state.is_scanned());
+
+        state.refresh_size();
+        assert_eq!(
+            state.entry_stats,
+            Some(RenderCacheStats {
+                entry_count: 3,
+                total_bytes: 1536,
+                limit_bytes: DEFAULT_LIMIT_BYTES,
+            })
+        );
+        assert_eq!(
+            state.entry_stats,
+            Some(cache_stats_for_dir(&cache, DEFAULT_LIMIT_BYTES))
+        );
+        assert_eq!(state.entry_stats_label(), "3 entries · 1.5 KiB of 20 GiB");
+        assert_eq!(
+            state.entry_stats_label(),
+            cache_stats_label(state.entry_stats.as_ref().expect("scanned"))
+        );
+        // Contrast with the painted dir stats: 6 regular files in
+        // the tree (2 payloads + 2 sidecars + corrupt + notes), and
+        // the tree total exceeds the payload-only total.
+        assert_eq!(state.file_count, Some(6));
+        assert!(state.size_bytes.expect("scanned") > 1536);
+
+        // A limit edit through the setter updates the snapshot's
+        // `of {limit}` segment without a rescan.
+        assert_eq!(state.set_limit_bytes(GIB_BYTES), GIB_BYTES);
+        assert_eq!(
+            state.entry_stats.as_ref().expect("scanned").limit_bytes,
+            GIB_BYTES
+        );
+        assert_eq!(state.entry_stats_label(), "3 entries · 1.5 KiB of 1 GiB");
+
+        // The snapshot is cached: a new sidecar (counted, payload
+        // missing so still 0 bytes) stays invisible until refresh.
+        let gone = cache.join("gone.frame");
+        let json = format!(
+            "{{\"payload_path\":{}}}\n",
+            serde_json::to_string(&gone).expect("serialize payload path")
+        );
+        write_file(&preview_frame_cache_path(&cache, 3), json.as_bytes());
+        state.ensure_scanned();
+        assert_eq!(state.entry_stats_label(), "3 entries · 1.5 KiB of 1 GiB", "stale snapshot");
+        state.refresh_size();
+        assert_eq!(state.entry_stats_label(), "4 entries · 1.5 KiB of 1 GiB");
+
+        // A successful clear zeroes the snapshot at the current limit.
+        state.clear().expect("clear entry-stats cache");
+        assert_eq!(
+            state.entry_stats,
+            Some(RenderCacheStats {
+                entry_count: 0,
+                total_bytes: 0,
+                limit_bytes: GIB_BYTES,
+            })
+        );
+        assert_eq!(state.entry_stats_label(), "0 entries · 0 B of 1 GiB");
+        assert_eq!(state.size_label(), "0 B (0 files)");
+
+        // A dir-changing settings sync invalidates the snapshot
+        // (mirroring sync_from_settings_sets_..._and_enabled); the
+        // same-dir case is covered by the setter/sync limit path
+        // above. The new (missing) dir then scans as real zeros.
+        state.entry_stats = Some(RenderCacheStats {
+            entry_count: 9,
+            total_bytes: 9,
+            limit_bytes: GIB_BYTES,
+        });
+        let other = base.join("other-cache");
+        let other_str = other.display().to_string();
+        sync_from_settings(&mut state, Some(&other_str), GIB_BYTES, true);
+        assert_eq!(state.entry_stats, None, "snapshot invalidated on dir change");
+        assert_eq!(state.entry_stats_label(), "unknown");
+        assert_eq!(state.ensure_scanned(), 0);
+        assert_eq!(
+            state.entry_stats,
+            Some(RenderCacheStats {
+                entry_count: 0,
+                total_bytes: 0,
+                limit_bytes: GIB_BYTES,
+            }),
+            "missing dir scans as zeros, distinct from unknown"
+        );
+        assert_eq!(state.entry_stats_label(), "0 entries · 0 B of 1 GiB");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panel_render_populates_entry_stats_snapshot() {
+        // Mirror panel_renders_size_limit_and_clear_without_panicking:
+        // the first render's lazy scan populates the entry snapshot
+        // the painted Entries line labels from, and rendering alone
+        // never clears anything.
+        let base = temp_dir("entry-stats-render");
+        let cache = base.join("cache");
+        let payload = cache.join("a.frame");
+        write_file(&payload, &vec![0_u8; 100]);
+        let entry = preview_frame_cache_path(&cache, 1);
+        let json = format!(
+            "{{\"payload_path\":{}}}\n",
+            serde_json::to_string(&payload).expect("serialize payload path")
+        );
+        write_file(&entry, json.as_bytes());
+
+        let mut state = RenderCachePanelState::new(&cache);
+        assert_eq!(state.entry_stats, None);
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_cache_panel(ui, &mut state);
+                render_render_cache_panel(ui, &mut state);
+            });
+        });
+
+        assert!(state.is_scanned());
+        assert_eq!(
+            state.entry_stats,
+            Some(RenderCacheStats {
+                entry_count: 1,
+                total_bytes: 100,
+                limit_bytes: DEFAULT_LIMIT_BYTES,
+            })
+        );
+        assert_eq!(state.entry_stats_label(), "1 entries · 100 B of 20 GiB");
+        assert!(payload.exists() && entry.exists(), "rendering never clears");
 
         let _ = std::fs::remove_dir_all(&base);
     }

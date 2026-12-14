@@ -129,6 +129,15 @@
 //!   [`transition_span_rect`]). The caller derives the spans, e.g.
 //!   the centred window `[cut - duration / 2, cut + duration / 2]`
 //!   of `crate::transitions`; empty (the default) paints nothing.
+//! - Peer playheads (T2383): `(name, sec)` entries in
+//!   [`TimelineState::peer_playheads`] paint as a 1.5px coloured line
+//!   down the track rows (below the ruler) plus a playhead-sized
+//!   triangle on the ruler, after the clips/transition spans and
+//!   before the overview/headers and the local playhead (which still
+//!   paints last); colour is a deterministic name hash into
+//!   [`PEER_PLAYHEAD_COLORS`] (see [`peer_color_index`]). The caller
+//!   mirrors its smoothed collab snapshot (`f64` seconds) in each
+//!   frame; empty (the default) paints nothing.
 //! - Viewport culling (painting since PERF-AUDIT-T742 §1, clip
 //!   interaction since T1210/INTERACTION-CULL-DESIGN Option A):
 //!   ticks, markers and clips outside the visible time range
@@ -1331,6 +1340,24 @@ pub struct TimelineState {
     /// painted rect is clipped to the widget canvas — so no
     /// invariant is required of the caller.
     pub transition_spans: Vec<(f32, f32, usize)>,
+    /// Remote peers' playheads to paint on the timeline (T2383):
+    /// `(name, current_sec)` pairs (the collab convention: `f64`
+    /// seconds, e.g. the smoothed snapshot `app.rs` ticks into its
+    /// own `peer_playheads` field every frame). Each entry paints as
+    /// a 1.5px line in that peer's deterministic palette colour
+    /// ([`peer_playhead_color`]) down the track rows below the ruler
+    /// plus a [`PLAYHEAD_TRIANGLE_HALF_WIDTH_PX`] ×
+    /// [`PLAYHEAD_TRIANGLE_HEIGHT_PX`] triangle at the top of the
+    /// ruler, after the clips and before the local playhead (see
+    /// [`peer_playhead_x`]); the peer's name paints in 9px at
+    /// `x + 3.0` next to the triangle when that x is inside the
+    /// canvas. Empty by default (nothing painted, exactly the
+    /// pre-T2383 behaviour); the caller owns the list and may
+    /// set/replace it between frames. Entries are sanitized when
+    /// painted: a non-finite/negative second, or a second whose x
+    /// lands left of the frozen header gutter or outside the canvas,
+    /// is skipped — so no invariant is required of the caller.
+    pub peer_playheads: Vec<(String, f64)>,
     /// Selected clip as an index into the clips slice, if any.
     /// This remains the primary/anchor selection: the widget's
     /// drags, trims, delete/duplicate/split keys, context menu and
@@ -1437,6 +1464,7 @@ impl Default for TimelineState {
             snap_enabled: true,
             markers: Vec::new(),
             transition_spans: Vec::new(),
+            peer_playheads: Vec::new(),
             selected: None,
             selection_set: SelectionSet::default(),
             tool: TimelineTool::Select,
@@ -5862,6 +5890,115 @@ pub fn transition_span_rect(
 }
 
 // ---------------------------------------------------------------------------
+// Peer playheads on the timeline (T2383; pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Deterministic paint palette for remote peers' playheads (T2383):
+/// six hues chosen to read on the dark canvas/ruler and to stay
+/// distinct from the local playhead red (`255, 64, 64`) and the
+/// transition-span amber ([`transition_span_edge_color`]). Indexed
+/// by [`peer_color_index`]; the index is stable for a given name
+/// across frames/runs (a pure name hash, no per-session salt), so a
+/// peer keeps their colour for the whole session. `#38BDF8` sky,
+/// `#34D399` emerald, `#A78BFA` violet, `#FB923C` orange, `#F472B6`
+/// pink, `#A3E635` lime.
+pub const PEER_PLAYHEAD_COLORS: [Color32; 6] = [
+    Color32::from_rgb(56, 189, 248),
+    Color32::from_rgb(52, 211, 153),
+    Color32::from_rgb(167, 139, 250),
+    Color32::from_rgb(251, 146, 60),
+    Color32::from_rgb(244, 114, 182),
+    Color32::from_rgb(163, 230, 53),
+];
+
+/// Palette index for a peer playhead paint colour (T2383):
+/// FNV-1a (32-bit) over the peer name's UTF-8 bytes (offset basis
+/// `2166136261`, prime `16777619`, multiply after each xor-step),
+/// modulo [`PEER_PLAYHEAD_COLORS`]' length. Pure and deterministic:
+/// the same name always yields the same index (case-sensitive —
+/// `"Bob"` and `"bob"` differ), and the empty name hashes to the
+/// bare offset basis (`1` with the current 6-colour palette).
+pub fn peer_color_index(name: &str) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash as usize % PEER_PLAYHEAD_COLORS.len()
+}
+
+/// Paint colour for a peer playhead: [`PEER_PLAYHEAD_COLORS`] at
+/// [`peer_color_index`]. Pure.
+pub fn peer_playhead_color(name: &str) -> Color32 {
+    PEER_PLAYHEAD_COLORS[peer_color_index(name)]
+}
+
+/// Screen x at which a peer playhead at `sec` (T2383, `f64` collab
+/// seconds) paints: `origin_x + sec * px_per_sec` via [`x_at_sec`].
+/// Pure.
+///
+/// `None` — the peer paints nothing — when `sec` is non-finite or
+/// negative, the zoom is invalid (see `px_per_sec_is_valid`), any
+/// geometry input (`origin_x`, `canvas` corners,
+/// `frozen_header_right_x`) is non-finite, the resulting x is
+/// non-finite (a huge finite `sec` saturating the `f32` cast lands
+/// here via overflow), `x` is left of the frozen header gutter's
+/// right edge `frozen_header_right_x` (the T2246 skip rule the ruler
+/// tick labels and the local playhead use), or `x` is outside
+/// `canvas` horizontally. A peer exactly at time zero sits on
+/// `origin_x`, which at zero scroll is the gutter edge itself, and
+/// still paints (inclusive bound, like the local playhead).
+pub fn peer_playhead_x(
+    sec: f64,
+    origin_x: f32,
+    px_per_sec: f32,
+    canvas: Rect,
+    frozen_header_right_x: f32,
+) -> Option<f32> {
+    if !sec.is_finite()
+        || sec < 0.0
+        || !px_per_sec_is_valid(px_per_sec)
+        || !origin_x.is_finite()
+        || !frozen_header_right_x.is_finite()
+        || !canvas.min.x.is_finite()
+        || !canvas.min.y.is_finite()
+        || !canvas.max.x.is_finite()
+        || !canvas.max.y.is_finite()
+    {
+        return None;
+    }
+    // Saturate like `marker_time_sec`: a huge finite time becomes
+    // `f32::MAX` here and overflows to a non-finite x below (skipped)
+    // instead of wrapping.
+    let sec = if sec >= f32::MAX as f64 { f32::MAX } else { sec as f32 };
+    let x = x_at_sec(sec, origin_x, px_per_sec);
+    if !x.is_finite() || x < frozen_header_right_x || x < canvas.min.x || x > canvas.max.x {
+        None
+    } else {
+        Some(x)
+    }
+}
+
+/// X at which a peer playhead's name label paints next to its ruler
+/// triangle (T2383): `x + 3.0` (the same inset ruler tick labels use,
+/// see [`ruler_tick_label_x`]) when that point is finite and strictly
+/// inside `canvas` horizontally, else `None` (no label — the line
+/// and triangle still paint). Pure.
+pub fn peer_playhead_label_x(x: f32, canvas: Rect) -> Option<f32> {
+    let label_x = x + 3.0;
+    if label_x.is_finite()
+        && canvas.min.x.is_finite()
+        && canvas.max.x.is_finite()
+        && label_x >= canvas.min.x
+        && label_x < canvas.max.x
+    {
+        Some(label_x)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Waveform strips (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
@@ -7561,6 +7698,74 @@ pub fn timeline_ui_readonly(
                 );
             }
 
+            // Peer playheads (T2383): one 1.5px line per
+            // `state.peer_playheads` entry down the track rows (from
+            // the ruler baseline to the canvas bottom) in the peer's
+            // deterministic palette colour ([`peer_playhead_color`]),
+            // plus a triangle on the ruler reusing the local
+            // playhead's dimensions
+            // ([`PLAYHEAD_TRIANGLE_HALF_WIDTH_PX`] /
+            // [`PLAYHEAD_TRIANGLE_HEIGHT_PX`], apex down from the
+            // ruler's top edge exactly like the local marker below)
+            // and the peer's name in 9px just right of the triangle
+            // (`x + 3.0`, see [`peer_playhead_label_x`]) when it fits
+            // inside the canvas. Painted here — after the clips and
+            // transition spans above, before the overview strip and
+            // track headers (disjoint areas: the line is below the
+            // ruler, the triangle/name in it, and under-gutter x is
+            // skipped), and before the local playhead below, which
+            // still paints last on top. Entries whose second is
+            // non-finite/negative or whose x lands left of the frozen
+            // header gutter or outside the canvas are skipped by
+            // `peer_playhead_x`; an empty `peer_playheads` (the
+            // default) iterates zero times and paints exactly as
+            // before T2383.
+            for (peer_name, peer_sec) in &state.peer_playheads {
+                let Some(peer_x) = peer_playhead_x(
+                    *peer_sec,
+                    origin_x,
+                    px_per_sec,
+                    canvas,
+                    frozen_header_right_x,
+                ) else {
+                    continue;
+                };
+                let peer_color = peer_playhead_color(peer_name);
+                painter.line_segment(
+                    [
+                        Pos2::new(peer_x, ruler_rect.max.y),
+                        Pos2::new(peer_x, canvas.max.y),
+                    ],
+                    Stroke::new(1.5_f32, peer_color),
+                );
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(
+                            peer_x - PLAYHEAD_TRIANGLE_HALF_WIDTH_PX,
+                            ruler_rect.min.y,
+                        ),
+                        Pos2::new(
+                            peer_x + PLAYHEAD_TRIANGLE_HALF_WIDTH_PX,
+                            ruler_rect.min.y,
+                        ),
+                        Pos2::new(peer_x, ruler_rect.min.y + PLAYHEAD_TRIANGLE_HEIGHT_PX),
+                    ],
+                    peer_color,
+                    Stroke::NONE,
+                ));
+                if !peer_name.is_empty() {
+                    if let Some(label_x) = peer_playhead_label_x(peer_x, canvas) {
+                        painter.text(
+                            Pos2::new(label_x, ruler_rect.min.y + 1.0),
+                            Align2::LEFT_TOP,
+                            peer_name.as_str(),
+                            FontId::proportional(9.0),
+                            peer_color,
+                        );
+                    }
+                }
+            }
+
             // Waveform overview strip (T1487): paint-only mirrored
             // minimap merged from every clip's precomputed peaks (raw
             // `(start_sec, duration_sec)` spans, as clip painting uses),
@@ -8883,6 +9088,126 @@ mod tests {
     }
 
     #[test]
+    fn peer_color_index_hashes_names_into_the_palette() {
+        // T2383: FNV-1a-32 over the name's UTF-8 bytes, modulo the
+        // 6-colour palette. The default state paints no peers.
+        assert!(
+            TimelineState::default().peer_playheads.is_empty(),
+            "default state paints no peer playheads (pre-T2383 behaviour)"
+        );
+        assert_eq!(PEER_PLAYHEAD_COLORS.len(), 6);
+        // (name, expected palette index) — computed from the FNV-1a
+        // definition in `peer_color_index`'s docs (offset basis
+        // 2166136261, prime 16777619).
+        let cases: [(&str, usize); 6] = [
+            ("", 1),
+            ("Ada Lovelace", 0),
+            ("Bob", 4),
+            ("Dave", 5),
+            ("bob", 2),
+            ("Grace Hopper", 1),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(peer_color_index(name), expected, "name {name:?}");
+            assert_eq!(
+                peer_playhead_color(name),
+                PEER_PLAYHEAD_COLORS[expected],
+                "name {name:?}"
+            );
+            // Deterministic: a second lookup yields the same index.
+            assert_eq!(peer_color_index(name), expected, "name {name:?} (repeat)");
+        }
+        // Case-sensitive: differing only in case changes the colour.
+        assert_ne!(peer_color_index("Bob"), peer_color_index("bob"));
+        // The palette itself is six distinct hues.
+        for (i, color) in PEER_PLAYHEAD_COLORS.iter().enumerate() {
+            assert!(
+                !PEER_PLAYHEAD_COLORS[..i].contains(color),
+                "palette colour {i} repeats an earlier entry"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_playhead_x_skips_out_of_range_seconds() {
+        // T2383: baseline geometry origin_x=100 (the frozen gutter
+        // edge at zero scroll), 10px/s, canvas 500x200.
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 200.0));
+        assert_eq!(peer_playhead_x(0.0, 100.0, 10.0, canvas, 100.0), Some(100.0));
+        assert_eq!(peer_playhead_x(1.5, 100.0, 10.0, canvas, 100.0), Some(115.0));
+        assert_eq!(peer_playhead_x(40.0, 100.0, 10.0, canvas, 100.0), Some(500.0));
+        // Past the canvas right edge paints nothing.
+        assert_eq!(peer_playhead_x(41.0, 100.0, 10.0, canvas, 100.0), None);
+        assert_eq!(peer_playhead_x(9_999.0, 100.0, 10.0, canvas, 100.0), None);
+        // Negative and non-finite seconds paint nothing.
+        for bad_sec in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                peer_playhead_x(bad_sec, 100.0, 10.0, canvas, 100.0),
+                None,
+                "sec {bad_sec}"
+            );
+        }
+        // Left of the frozen header gutter (T2246 rule) paints nothing.
+        assert_eq!(peer_playhead_x(1.5, 100.0, 10.0, canvas, 150.0), None);
+        // Invalid zoom and non-finite geometry paint nothing.
+        for bad_zoom in [0.0, -10.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                peer_playhead_x(1.5, 100.0, bad_zoom, canvas, 100.0),
+                None,
+                "bad zoom {bad_zoom}"
+            );
+        }
+        assert_eq!(peer_playhead_x(1.5, f32::NAN, 10.0, canvas, 100.0), None);
+        assert_eq!(peer_playhead_x(1.5, 100.0, 10.0, canvas, f32::NAN), None);
+        // Name-label x: `x + 3.0`, only when strictly inside the canvas.
+        assert_eq!(peer_playhead_label_x(110.0, canvas), Some(113.0));
+        assert_eq!(peer_playhead_label_x(496.0, canvas), Some(499.0));
+        assert_eq!(peer_playhead_label_x(497.0, canvas), None);
+        assert_eq!(peer_playhead_label_x(498.5, canvas), None);
+        assert_eq!(peer_playhead_label_x(f32::NAN, canvas), None);
+    }
+
+    #[test]
+    fn timeline_widget_paints_peer_playheads_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // Two adjacent clips plus peer entries covering an in-range
+        // peer (sharing the local playhead second), a peer past the
+        // timeline end, a NaN-second peer and a negative-second peer
+        // — the out-of-range entries must be skipped, not panic.
+        let clips = vec![clip(0, 0.0, 4.0), clip(0, 4.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.playhead_sec = 2.0;
+        state.peer_playheads = vec![
+            ("Ada Lovelace".to_string(), 2.0),
+            ("Far Away".to_string(), 9_999.0),
+            ("No Time".to_string(), f64::NAN),
+            ("Backwards".to_string(), -3.0),
+            (String::new(), 1.0),
+        ];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        // The widget ran its paint pass (one row sized the headers)
+        // and left the caller's peer list untouched.
+        assert_eq!(state.track_mixer.len(), 1);
+        assert_eq!(state.peer_playheads.len(), 5);
+        assert_eq!(state.peer_playheads[0], ("Ada Lovelace".to_string(), 2.0));
+    }
+
+    #[test]
     fn clip_new_sanitizes_and_end_contains_account_for_duration() {
         let normal = clip(1, 2.0, 3.0);
         approx(normal.end_sec(), 5.0);
@@ -9396,10 +9721,10 @@ mod tests {
             effects: Vec::new(),
             audio_effects: Vec::new(),
             transform: crate::model::Transform {
-                position: crate::model::Point { x: 0.5, y: 0.5 },
-                scale: crate::model::Point { x: 1.0, y: 1.0 },
+                position: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                scale: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
                 rotation: 0.0,
-                anchor: crate::model::Point { x: 0.5, y: 0.5 },
+                anchor: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 opacity: 1.0,
                 border_radius: None,
                 fit_mode: None,

@@ -3465,10 +3465,10 @@ mod tests {
             effects: Vec::new(),
             audio_effects: Vec::new(),
             transform: model::Transform {
-                position: model::Point { x: 0.5, y: 0.5 },
-                scale: model::Point { x: 1.0, y: 1.0 },
+                position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
+                scale: model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 },
                 rotation: 0.0,
-                anchor: model::Point { x: 0.5, y: 0.5 },
+                anchor: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 opacity: 1.0,
                 border_radius: None,
                 fit_mode: None,

@@ -63,11 +63,22 @@
 //! The panel itself renders no heading: the host supplies one (the
 //! inspector's "Audio effects" section is the only compiled caller),
 //! so a hosted view shows a single heading, not two.
+//!
+//! Chain presets: the panel's Presets section saves/loads/deletes
+//! named racks via [`save_rack_preset`] / [`load_rack_preset`] /
+//! [`delete_rack_preset`] at [`rack_presets_path`]. The render path
+//! shows only the cached [`AudioRackPanelState::preset_names`] list
+//! (it never hits the filesystem per frame, and a no-click render
+//! mutates nothing), so the host must call
+//! [`AudioRackPanelState::refresh_presets`] when it opens the
+//! panel — an app follow-up outside this module, exactly like
+//! `export_dialog`'s preset picker. Saves/deletes made from the
+//! panel refresh the cache themselves.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use egui::{Button, Ui};
+use egui::{Button, RichText, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -790,24 +801,90 @@ pub fn rack_master_volume_db(rack: &AudioRackView) -> f32 {
 // Panel state (rack + add-effect menu)
 // ---------------------------------------------------------------------------
 
+/// Kind of [`AudioRackPanelState::preset_status`]: whether the
+/// latest rack-preset operation succeeded ([`Self::Info`]) or
+/// failed ([`Self::Error`] — a file IO/parse error, a not-found
+/// name, or a blank save name). The Presets section renders `Info`
+/// as the small weak label and `Error` in red (the
+/// `export_dialog::PresetStatusKind` pattern), so a failure is
+/// never mistaken for a success.
+///
+/// Meaningful only while `preset_status` is `Some(..)`: clearing
+/// the status resets it to the default `Info`. Panel-state only,
+/// like the status it qualifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RackPresetStatusKind {
+    /// The preset operation succeeded (e.g. `"Loaded preset
+    /// {name}"`, `"Saved preset {name}"`); rendered as a small
+    /// weak label.
+    #[default]
+    Info,
+    /// The preset operation failed (a file error, or a
+    /// not-found / blank-name outcome); rendered in red.
+    Error,
+}
+
 /// State for the audio rack panel prototype: the rack being edited
 /// and whether the add-effect menu (the known-kind list) is open.
 /// Menu state lives here — not in egui temporaries — so the list
 /// stays open across frames until the panel closes it.
+///
+/// The preset fields are panel-state only (never part of the rack
+/// or its model conversion): the cached preset-name list, the
+/// name-field draft, and the status line for the Presets section
+/// (see the module docs for the host-refresh follow-up).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioRackPanelState {
     /// Rack under edit.
     pub rack: AudioRackView,
     /// Whether the add-effect menu (known-kind list) is showing.
     pub add_menu_open: bool,
+    /// Sorted names of the saved rack presets offered by the
+    /// Presets section (default empty). Populated only by an
+    /// explicit [`Self::refresh_presets`] call (the render path
+    /// never hits the filesystem per frame) and by the panel's
+    /// own successful saves/deletes; a failed refresh clears it
+    /// and reports the error in [`Self::preset_status`].
+    pub preset_names: Vec<String>,
+    /// Text typed into the Presets section's name field (default
+    /// empty). This is the draft name handed to
+    /// [`Self::save_current_preset`] when "Save preset" is
+    /// clicked, and the Presets list highlights the entry whose
+    /// (trimmed) name equals it; loading a preset overwrites it
+    /// with that preset's name.
+    pub preset_name_draft: String,
+    /// Latest rack-preset operation status shown under the
+    /// Presets row (default `None`). Set exactly by the preset
+    /// methods below (`"Loaded preset {name}"`,
+    /// `"Saved preset {name}"`, `"Deleted preset {name}"`,
+    /// `"Preset not found: {name}"`, `"Preset name must not be
+    /// empty"`, or a file error string), and cleared by a
+    /// successful [`Self::refresh_presets`]. Written together
+    /// with [`Self::preset_status_kind`] by
+    /// [`Self::set_preset_status_info`] /
+    /// [`Self::set_preset_status_error`]; assign through those
+    /// setters rather than directly, so the kind never lags.
+    pub preset_status: Option<String>,
+    /// Kind of [`Self::preset_status`] (see
+    /// [`RackPresetStatusKind`]): `Info` for a success message,
+    /// `Error` for a failure, so the section can render failures
+    /// in red. Default `Info`; meaningful only while
+    /// `preset_status` is `Some(..)`.
+    pub preset_status_kind: RackPresetStatusKind,
 }
 
 impl AudioRackPanelState {
-    /// Panel state over `rack`, add-effect menu closed.
+    /// Panel state over `rack`, add-effect menu closed and the
+    /// Presets section empty (no presets loaded until
+    /// [`Self::refresh_presets`] is called).
     pub fn new(rack: AudioRackView) -> Self {
         Self {
             rack,
             add_menu_open: false,
+            preset_names: Vec::new(),
+            preset_name_draft: String::new(),
+            preset_status: None,
+            preset_status_kind: RackPresetStatusKind::Info,
         }
     }
 
@@ -1269,6 +1346,25 @@ pub fn audio_fx_filter_chain_for_panel_state(state: &AudioRackPanelState) -> Opt
 // Rack preset persistence (file-map JSON, atomic temp + rename)
 // ---------------------------------------------------------------------------
 
+/// File name of the persisted rack-presets JSON inside the config
+/// directory (see [`rack_presets_path`]).
+pub const RACK_PRESETS_FILE_NAME: &str = "audio_rack_presets.json";
+
+/// Default location of the persisted rack presets:
+/// `crate::settings::config_dir()/audio_rack_presets.json` — the
+/// per-user config dir (`$OPENREEL_CONFIG_DIR`, else
+/// `%APPDATA%/OpenEditor`, else `$XDG_CONFIG_HOME/OpenEditor`,
+/// else `$HOME/.config/OpenEditor`), so rack presets are global
+/// to the user, not stored per project. `crate::settings::
+/// config_dir` is `pub`, so this resolves exactly like
+/// `crate::settings::settings_path` and like
+/// `export_dialog::presets_file_path` /
+/// `color::color_grade_presets_path`; the directory is not
+/// created here — [`save_rack_preset`] creates it.
+pub fn rack_presets_path() -> PathBuf {
+    crate::settings::config_dir().join(RACK_PRESETS_FILE_NAME)
+}
+
 /// One named, persisted audio rack preset: a name plus the rack view
 /// to restore (see [`save_rack_preset`]).
 ///
@@ -1462,6 +1558,261 @@ pub fn list_rack_presets(path: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// Delete the rack saved under `name` (trimmed, exactly as
+/// [`save_rack_preset`] stores it) from the rack-presets file at
+/// `path`, atomically rewriting the file without that entry
+/// (temp sibling + rename, see `write_rack_presets_map_atomically`;
+/// every other entry is preserved verbatim). Returns `Ok(true)`
+/// iff an entry was removed. A missing file or a missing name
+/// yields `Ok(false)` and writes nothing — no file is created.
+/// A blank `name` is an `Err` (see `sanitize_rack_preset_name`).
+/// Invalid JSON or a non-object top level is an `Err` naming
+/// `path`, and the file is left in place unmodified.
+pub fn delete_rack_preset(path: &Path, name: &str) -> Result<bool, String> {
+    let name = sanitize_rack_preset_name(path, name)?;
+    let mut map = load_rack_presets_map(path)?;
+    if map.remove(&name).is_none() {
+        return Ok(false);
+    }
+    write_rack_presets_map_atomically(path, &map)?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Panel-state preset operations (the Presets section's actions)
+// ---------------------------------------------------------------------------
+
+impl AudioRackPanelState {
+    /// Set [`Self::preset_status`] to a success/info `message` and
+    /// [`Self::preset_status_kind`] to [`RackPresetStatusKind::Info`]
+    /// together, so the Presets section renders it as the small
+    /// weak label. The single write path for success outcomes
+    /// (e.g. `"Loaded preset {name}"`); prefer it over assigning
+    /// the two fields directly.
+    pub fn set_preset_status_info(&mut self, message: impl Into<String>) {
+        self.preset_status = Some(message.into());
+        self.preset_status_kind = RackPresetStatusKind::Info;
+    }
+
+    /// Set [`Self::preset_status`] to a failure `message` and
+    /// [`Self::preset_status_kind`] to [`RackPresetStatusKind::Error`]
+    /// together, so the Presets section renders it in red rather
+    /// than as a success. The single write path for failure
+    /// outcomes (file errors, not-found and blank-name messages);
+    /// prefer it over assigning the two fields directly.
+    pub fn set_preset_status_error(&mut self, message: impl Into<String>) {
+        self.preset_status = Some(message.into());
+        self.preset_status_kind = RackPresetStatusKind::Error;
+    }
+
+    /// Clear [`Self::preset_status`] back to `None` and
+    /// [`Self::preset_status_kind`] back to the default
+    /// [`RackPresetStatusKind::Info`] (meaningless while no status
+    /// is shown). Used by the refresh-success arm.
+    fn clear_preset_status(&mut self) {
+        self.preset_status = None;
+        self.preset_status_kind = RackPresetStatusKind::Info;
+    }
+
+    /// Refresh [`Self::preset_names`] from the default
+    /// rack-presets file ([`rack_presets_path`]), via
+    /// [`Self::refresh_presets_from`].
+    ///
+    /// App follow-up (not wired in this module): the host calls
+    /// this once when (re)opening the rack panel, e.g.
+    /// `audio_fx.refresh_presets()` before rendering it. The
+    /// render path deliberately never calls this itself (that
+    /// would hit the filesystem every frame and mutate state on
+    /// a no-click render); see the module docs.
+    pub fn refresh_presets(&mut self) {
+        self.refresh_presets_from(&rack_presets_path());
+    }
+
+    /// Path-param core of [`Self::refresh_presets`] (the `*_from`
+    /// cores exist because [`rack_presets_path`] is a fixed
+    /// per-user config location that tests must not touch; the
+    /// explicit-path free functions [`save_rack_preset`] /
+    /// [`load_rack_preset`] / [`list_rack_presets`] are the
+    /// precedent).
+    ///
+    /// On `Ok(names)` from [`list_rack_presets`] (a missing file
+    /// lists empty): `preset_names` is replaced with the sorted
+    /// names and `preset_status` is cleared to `None`, so a stale
+    /// earlier error cannot linger after the file becomes
+    /// readable again. On `Err`: `preset_names` is cleared to
+    /// empty and `preset_status` becomes the error. `rack`,
+    /// `preset_name_draft`, the preset fields' kinds and
+    /// `add_menu_open` are never touched.
+    pub fn refresh_presets_from(&mut self, path: &Path) {
+        match list_rack_presets(path) {
+            Ok(names) => {
+                self.preset_names = names;
+                self.clear_preset_status();
+            }
+            Err(err) => {
+                self.preset_names.clear();
+                self.set_preset_status_error(err);
+            }
+        }
+    }
+
+    /// Load the rack preset `name` from the default rack-presets
+    /// file ([`rack_presets_path`]) into [`Self::rack`], via
+    /// [`Self::apply_rack_preset_from`]. Returns `true` iff a
+    /// preset by that (trimmed) name was loaded.
+    pub fn apply_rack_preset(&mut self, name: &str) -> bool {
+        self.apply_rack_preset_from(&rack_presets_path(), name)
+    }
+
+    /// Path-param core of [`Self::apply_rack_preset`], over
+    /// [`load_rack_preset`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the
+    /// path).
+    ///
+    /// `name` is trimmed (the stored key is trimmed, as in
+    /// [`save_rack_preset`]) and that trimmed name is the one
+    /// interpolated into the status strings below. On
+    /// `Ok(Some(preset))`: only `rack` is replaced,
+    /// `preset_name_draft` becomes the preset's stored name (so
+    /// the Presets list highlights it), and `preset_status`
+    /// becomes exactly `"Loaded preset {name}"`. On `Ok(None)`
+    /// (missing file or missing name): `preset_status` becomes
+    /// exactly `"Preset not found: {name}"`. On `Err` (blank
+    /// name, malformed file, or a bad entry): `preset_status`
+    /// becomes the error. Both failure arms return `false` and
+    /// leave `rack` (and `preset_name_draft`) untouched, as do
+    /// all arms leave `preset_names` and `add_menu_open`
+    /// untouched.
+    pub fn apply_rack_preset_from(&mut self, path: &Path, name: &str) -> bool {
+        let name = name.trim();
+        match load_rack_preset(path, name) {
+            Ok(Some(preset)) => {
+                self.preset_name_draft = preset.name.clone();
+                self.rack = preset.rack;
+                self.set_preset_status_info(format!("Loaded preset {name}"));
+                true
+            }
+            Ok(None) => {
+                self.set_preset_status_error(format!("Preset not found: {name}"));
+                false
+            }
+            Err(err) => {
+                self.set_preset_status_error(err);
+                false
+            }
+        }
+    }
+
+    /// Save the current [`Self::rack`] under `name` in the default
+    /// rack-presets file ([`rack_presets_path`]), via
+    /// [`Self::save_current_preset_to`]. Returns `true` iff the
+    /// preset was written (and the preset list refreshed).
+    pub fn save_current_preset(&mut self, name: &str) -> bool {
+        self.save_current_preset_to(&rack_presets_path(), name)
+    }
+
+    /// Path-param core of [`Self::save_current_preset`], over
+    /// [`save_rack_preset`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the
+    /// path).
+    ///
+    /// `name` is trimmed and the trimmed name is both the stored
+    /// key (handled inside [`save_rack_preset`]) and the name
+    /// interpolated into the success status. A blank (empty or
+    /// whitespace-only) trimmed name returns `false` with
+    /// `preset_status` exactly `"Preset name must not be empty"`
+    /// (distinct from the free function's own blank-name error
+    /// string, which this core intercepts before any file
+    /// access) and writes nothing. On `Err` from the save (e.g.
+    /// a malformed existing presets file, which is never
+    /// clobbered): `preset_status` becomes the error,
+    /// `preset_names` is left untouched, and the result is
+    /// `false`. On `Ok`: [`Self::refresh_presets_from`]
+    /// repopulates `preset_names` from the just-written file,
+    /// then `preset_status` becomes exactly
+    /// `"Saved preset {name}"` (set after the refresh, whose
+    /// success arm would otherwise clear it) and the result is
+    /// `true`. `rack` and `preset_name_draft` are never modified
+    /// (clearing the draft after a save is the render's choice,
+    /// mirroring `export_dialog`).
+    pub fn save_current_preset_to(&mut self, path: &Path, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_preset_status_error("Preset name must not be empty");
+            return false;
+        }
+        match save_rack_preset(path, name, &self.rack) {
+            Ok(()) => {
+                self.refresh_presets_from(path);
+                self.set_preset_status_info(format!("Saved preset {name}"));
+                true
+            }
+            Err(err) => {
+                self.set_preset_status_error(err);
+                false
+            }
+        }
+    }
+
+    /// Delete the rack preset `name` from the default
+    /// rack-presets file ([`rack_presets_path`]), via
+    /// [`Self::delete_preset_from`]. Returns `true` iff a preset
+    /// by that (trimmed) name was removed (and the preset list
+    /// refreshed).
+    pub fn delete_preset(&mut self, name: &str) -> bool {
+        self.delete_preset_from(&rack_presets_path(), name)
+    }
+
+    /// Path-param core of [`Self::delete_preset`], over
+    /// [`delete_rack_preset`] at `path` (see
+    /// [`Self::refresh_presets_from`] for why the cores take the
+    /// path).
+    ///
+    /// `name` is trimmed and the trimmed name is the one
+    /// interpolated into the status strings below. A blank
+    /// (empty or whitespace-only) trimmed name returns `false`
+    /// with `preset_status` exactly `"Preset name must not be
+    /// empty"` and writes nothing. On `Ok(true)`:
+    /// [`Self::refresh_presets_from`] repopulates
+    /// `preset_names` from the just-written file, a
+    /// `preset_name_draft` naming the deleted preset is cleared,
+    /// `preset_status` becomes exactly
+    /// `"Deleted preset {name}"` (set after the refresh), and the
+    /// result is `true`. On `Ok(false)` (missing file or missing
+    /// name): `preset_status` becomes exactly
+    /// `"Preset not found: {name}"`, the list is left untouched,
+    /// and the result is `false`. On `Err` (malformed file):
+    /// `preset_status` becomes the error, the list is left
+    /// untouched, and the result is `false`. The current `rack`
+    /// is never modified — deleting a preset does not unload the
+    /// chain being edited.
+    pub fn delete_preset_from(&mut self, path: &Path, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_preset_status_error("Preset name must not be empty");
+            return false;
+        }
+        match delete_rack_preset(path, name) {
+            Ok(true) => {
+                self.refresh_presets_from(path);
+                if self.preset_name_draft.trim() == name {
+                    self.preset_name_draft.clear();
+                }
+                self.set_preset_status_info(format!("Deleted preset {name}"));
+                true
+            }
+            Ok(false) => {
+                self.set_preset_status_error(format!("Preset not found: {name}"));
+                false
+            }
+            Err(err) => {
+                self.set_preset_status_error(err);
+                false
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Panel rendering (state only — see module docs)
 // ---------------------------------------------------------------------------
@@ -1496,12 +1847,34 @@ pub fn render_audio_rack_effect_row(ui: &mut Ui, effect: &mut AudioRackEffectVie
 
 /// Render the audio rack panel into an existing `ui`: the
 /// state-only note, one row per effect (`No effects` when empty),
-/// stored volume/pan when the model carries them, and the
-/// add-effect menu — an `Add effect` button toggling a list of
-/// every known kind (label + wire string); choosing one appends an
-/// enabled effect and closes the menu. The add button is disabled
-/// at [`MAX_RACK_EFFECTS`]. Mutates `state` in place (state only,
-/// no DSP, no project wiring).
+/// stored volume/pan when the model carries them, the add-effect
+/// menu — an `Add effect` button toggling a list of every known
+/// kind (label + wire string); choosing one appends an enabled
+/// effect and closes the menu (the add button is disabled at
+/// [`MAX_RACK_EFFECTS`]) — and the Presets section (below).
+/// Mutates `state` in place (state only, no DSP, no project
+/// wiring; preset saves touch only the presets file at
+/// [`rack_presets_path`]).
+///
+/// Presets section: a `Presets` label, one row per cached
+/// [`AudioRackPanelState::preset_names`] entry (mirroring
+/// `effects::render_effects_panel`'s picker: a selectable name,
+/// highlighted while it matches the name draft, plus a `Delete`
+/// button), a `No saved presets yet` label when the list is
+/// empty, then the name field + `Save preset` button row
+/// (mirroring `export_dialog::render_presets_section`). Clicks
+/// are captured in locals during the rows and applied afterwards
+/// ([`AudioRackPanelState::apply_rack_preset`] /
+/// [`AudioRackPanelState::delete_preset`] /
+/// [`AudioRackPanelState::save_current_preset`], which therefore
+/// hit [`rack_presets_path`] with their default-path cores), and
+/// the latest [`AudioRackPanelState::preset_status`] shows below
+/// as a small weak label (`Info`) or in red (`Error`). This
+/// section never refreshes the list itself (no per-frame
+/// filesystem access, and a no-click render mutates nothing):
+/// the host populates `preset_names` with
+/// [`AudioRackPanelState::refresh_presets`] on open (see the
+/// module docs).
 ///
 /// No heading is rendered here: the host supplies one (the
 /// inspector's "Audio effects" collapsing section is the only
@@ -1554,6 +1927,81 @@ pub fn render_audio_rack_panel(ui: &mut Ui, state: &mut AudioRackPanelState) {
             if let Some(kind) = chosen {
                 // Closes the menu on success (menu-state rule).
                 state.add_effect(kind);
+            }
+        }
+    }
+
+    // Presets section (see the doc comment): cached names only —
+    // no filesystem access here; clicks are captured in locals
+    // and applied after the rows, like the add-effect menu
+    // above and `effects::render_effects_panel`'s picker.
+    ui.add_space(4.0);
+    ui.label("Presets");
+    let mut chosen_preset: Option<String> = None;
+    let mut delete_preset: Option<String> = None;
+    for name in &state.preset_names {
+        ui.horizontal(|ui| {
+            let is_draft = state.preset_name_draft.trim() == name.as_str();
+            if ui
+                .selectable_label(is_draft, name.as_str())
+                .on_hover_text("Load this preset (replaces the current chain)")
+                .clicked()
+            {
+                chosen_preset = Some(name.clone());
+            }
+            if ui
+                .button("Delete")
+                .on_hover_text("Delete this preset (the current chain is kept)")
+                .clicked()
+            {
+                delete_preset = Some(name.clone());
+            }
+        });
+    }
+    if state.preset_names.is_empty() {
+        ui.label(RichText::new("No saved presets yet").small().weak());
+    }
+    let mut save_clicked = false;
+    ui.horizontal(|ui| {
+        let draft_response = ui.add(
+            TextEdit::singleline(&mut state.preset_name_draft).hint_text("Preset name"),
+        );
+        draft_response.on_hover_text(
+            "Name under which the current chain is saved \
+             (overwrites a preset with the same name)",
+        );
+        if ui
+            .button("Save preset")
+            .on_hover_text("Save the current chain under the typed name")
+            .clicked()
+        {
+            save_clicked = true;
+        }
+    });
+    if let Some(name) = chosen_preset {
+        state.apply_rack_preset(&name);
+    }
+    if let Some(name) = delete_preset {
+        state.delete_preset(&name);
+    }
+    if save_clicked {
+        // Clone the draft first: `save_current_preset` mutably
+        // borrows the whole state, so it cannot take a reference
+        // to the draft field as its argument in the same call.
+        let draft = state.preset_name_draft.clone();
+        state.save_current_preset(&draft);
+    }
+    if let Some(status) = &state.preset_status {
+        match state.preset_status_kind {
+            RackPresetStatusKind::Info => {
+                ui.label(RichText::new(status.as_str()).small().weak());
+            }
+            RackPresetStatusKind::Error => {
+                ui.label(
+                    RichText::new(status.as_str())
+                        .small()
+                        .color(egui::Color32::LIGHT_RED),
+                );
             }
         }
     }
@@ -2741,6 +3189,223 @@ mod tests {
         assert!(err.contains(&path_text), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_preset_delete_removes_only_named_entry_and_reports_missing() {
+        let dir = rack_preset_temp_dir("delete");
+        let path = dir.join("audio-rack-presets.json");
+        let rack = two_effect_preset_rack();
+        save_rack_preset(&path, "My Rack", &rack).expect("save first preset");
+        save_rack_preset(&path, "A Empty", &AudioRackView::default())
+            .expect("save second preset");
+
+        // Deleting one entry leaves the other loadable and intact.
+        assert_eq!(delete_rack_preset(&path, " My Rack "), Ok(true));
+        assert_eq!(list_rack_presets(&path), Ok(vec!["A Empty".to_string()]));
+        assert_eq!(load_rack_preset(&path, "My Rack"), Ok(None));
+        assert_eq!(
+            load_rack_preset(&path, "A Empty"),
+            Ok(Some(AudioRackPreset {
+                name: "A Empty".to_string(),
+                rack: AudioRackView::default(),
+            }))
+        );
+        assert!(!path.with_extension("json.tmp").exists(), "no temp sibling left");
+
+        // A missing name is Ok(false) and rewrites nothing.
+        let before = std::fs::read_to_string(&path).expect("presets file present");
+        assert_eq!(delete_rack_preset(&path, "My Rack"), Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A missing file is Ok(false) and creates nothing.
+        let missing = dir.join("missing").join("audio-rack-presets.json");
+        assert_eq!(delete_rack_preset(&missing, "My Rack"), Ok(false));
+        assert!(!missing.exists(), "failed deletes create no file");
+
+        // Blank names err (like save/load) and write nothing.
+        for blank in ["", "   "] {
+            let err = delete_rack_preset(&path, blank).expect_err("blank delete must fail");
+            assert!(err.contains("blank"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A malformed file errors naming the path and is not clobbered.
+        let path_text = path.display().to_string();
+        std::fs::write(&path, "{ not json !!!").expect("write malformed presets");
+        let err = delete_rack_preset(&path, "A Empty").expect_err("malformed delete must fail");
+        assert!(err.contains(&path_text), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json !!!");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rack_presets_path_uses_config_dir_and_file_name() {
+        // Mirrors color::color_grade_presets_path / export_dialog::
+        // presets_file_path: the default file lives directly in
+        // the per-user config dir under its pinned file name.
+        assert_eq!(RACK_PRESETS_FILE_NAME, "audio_rack_presets.json");
+        let config_dir = crate::settings::config_dir();
+        let path = rack_presets_path();
+        assert!(path.ends_with(RACK_PRESETS_FILE_NAME));
+        assert_eq!(path.parent(), Some(config_dir.as_path()));
+        assert_eq!(path, config_dir.join(RACK_PRESETS_FILE_NAME));
+    }
+
+    // --- panel-state preset operations -------------------------------------
+
+    #[test]
+    fn panel_preset_defaults_are_empty() {
+        for state in [
+            AudioRackPanelState::default(),
+            AudioRackPanelState::new(AudioRackView::default()),
+            AudioRackPanelState::from_model(&model_rack()),
+        ] {
+            assert!(state.preset_names.is_empty(), "starts with no cached names");
+            assert_eq!(state.preset_name_draft, "", "starts with a blank draft");
+            assert_eq!(state.preset_status, None, "starts with no status");
+            assert_eq!(
+                state.preset_status_kind,
+                RackPresetStatusKind::Info,
+                "status kind defaults to Info"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_preset_save_apply_delete_roundtrip_in_temp_dir() {
+        let dir = rack_preset_temp_dir("panel-roundtrip");
+        let path = dir.join("audio-rack-presets.json");
+        let rack = two_effect_preset_rack();
+        let mut state = AudioRackPanelState::new(rack.clone());
+
+        // Save under a padded name: stored trimmed, list refreshed,
+        // status exactly "Saved preset {name}" (export_dialog core).
+        assert!(state.save_current_preset_to(&path, "  My Rack  "));
+        assert_eq!(state.preset_status.as_deref(), Some("Saved preset My Rack"));
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Info);
+        assert_eq!(state.preset_names, vec!["My Rack".to_string()]);
+        assert_eq!(
+            load_rack_preset(&path, "My Rack"),
+            Ok(Some(AudioRackPreset {
+                name: "My Rack".to_string(),
+                rack: rack.clone(),
+            }))
+        );
+
+        // Apply replaces the whole chain and adopts the stored
+        // name as the draft (so the list highlights it).
+        state.rack = AudioRackView::default();
+        state.preset_name_draft = "stale".to_string();
+        assert!(state.apply_rack_preset_from(&path, "My Rack"));
+        assert_eq!(state.rack, rack);
+        assert_eq!(state.preset_name_draft, "My Rack");
+        assert_eq!(state.preset_status.as_deref(), Some("Loaded preset My Rack"));
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Info);
+
+        // Delete refreshes the list, clears a draft naming the
+        // preset, and leaves the loaded chain in place.
+        assert!(state.delete_preset_from(&path, "My Rack"));
+        assert_eq!(state.preset_status.as_deref(), Some("Deleted preset My Rack"));
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Info);
+        assert!(state.preset_names.is_empty());
+        assert_eq!(state.preset_name_draft, "", "draft naming the preset is cleared");
+        assert_eq!(state.rack, rack, "delete does not unload the edited chain");
+        assert_eq!(load_rack_preset(&path, "My Rack"), Ok(None));
+
+        // Deleting again reports not-found as an error status.
+        assert!(!state.delete_preset_from(&path, "My Rack"));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Preset not found: My Rack")
+        );
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Error);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_preset_blank_save_and_missing_apply_report_errors_without_mutating_rack() {
+        let dir = rack_preset_temp_dir("panel-errors");
+        let path = dir.join("audio-rack-presets.json");
+        let mut state = AudioRackPanelState::from_model(&model_rack());
+        state.preset_names = vec!["Keep".to_string()];
+        let rack_before = state.rack.clone();
+
+        // Blank save: intercepted before any file access.
+        for blank in ["", "   "] {
+            assert!(!state.save_current_preset_to(&path, blank));
+            assert_eq!(
+                state.preset_status.as_deref(),
+                Some("Preset name must not be empty")
+            );
+            assert_eq!(state.preset_status_kind, RackPresetStatusKind::Error);
+        }
+        assert!(!path.exists(), "blank saves create no file");
+        assert_eq!(state.preset_names, vec!["Keep".to_string()], "list untouched");
+        assert_eq!(state.rack, rack_before);
+
+        // Missing apply (missing file): error status, chain untouched.
+        assert!(!state.apply_rack_preset_from(&path, "Absent"));
+        assert_eq!(
+            state.preset_status.as_deref(),
+            Some("Preset not found: Absent")
+        );
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Error);
+        assert_eq!(state.rack, rack_before, "failed apply leaves the chain");
+        assert_eq!(state.preset_name_draft, "", "failed apply leaves the draft");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_preset_refresh_from_missing_and_malformed_sets_status() {
+        let dir = rack_preset_temp_dir("panel-refresh");
+        let path = dir.join("audio-rack-presets.json");
+        let mut state = AudioRackPanelState::default();
+        state.preset_names = vec!["Stale".to_string()];
+        state.set_preset_status_error("old error");
+
+        // Missing file lists empty and clears the stale status.
+        state.refresh_presets_from(&path);
+        assert!(state.preset_names.is_empty());
+        assert_eq!(state.preset_status, None, "successful refresh clears status");
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Info);
+
+        // Malformed file clears the list and reports the error
+        // (naming the path) in red.
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&path, "{ not json !!!").expect("write malformed presets");
+        state.preset_names = vec!["Stale".to_string()];
+        state.refresh_presets_from(&path);
+        assert!(state.preset_names.is_empty(), "failed refresh clears the list");
+        let status = state.preset_status.clone().expect("failed refresh sets status");
+        assert!(status.contains(&path.display().to_string()), "{status}");
+        assert_eq!(state.preset_status_kind, RackPresetStatusKind::Error);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_render_with_preset_section_no_click_mutates_nothing() {
+        // Headless render smoke (the inspector audio-section test
+        // pattern): the Presets section shows the cached list
+        // only — no filesystem access and no state change when
+        // nothing is clicked.
+        let mut state = AudioRackPanelState::from_model(&model_rack());
+        state.preset_names = vec!["My Rack".to_string(), "Other".to_string()];
+        state.preset_name_draft = "My Rack".to_string();
+        state.set_preset_status_info("Loaded preset My Rack");
+        let before = state.clone();
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_audio_rack_panel(ui, &mut state);
+            });
+        });
+        assert_eq!(state, before, "no-click render must not mutate state");
     }
 
     // --- rack view / panel state for a track -------------------------------

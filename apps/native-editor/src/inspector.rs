@@ -6051,7 +6051,7 @@ mod tests {
         // Distinct per-axis scales plus a pre-existing (unrelated)
         // extra entry that must survive untouched, like pan's
         // `surround_pan`: the view never guesses a mapping from it.
-        clip.transform.scale = crate::model::Point { x: 1.5, y: 0.75 };
+        clip.transform.scale = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 1.5, y: 0.75 };
         clip.transform.extra.insert(
             "lockAspect".to_string(),
             serde_json::json!(true),
@@ -6878,10 +6878,10 @@ mod tests {
             effects: Vec::new(),
             audio_effects: Vec::new(),
             transform: crate::model::Transform {
-                position: crate::model::Point { x: 12.5, y: -7.25 },
-                scale: crate::model::Point { x: 1.5, y: 1.5 },
+                position: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 12.5, y: -7.25 },
+                scale: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 1.5, y: 1.5 },
                 rotation: -30.0,
-                anchor: crate::model::Point { x: 0.5, y: 0.5 },
+                anchor: crate::model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
                 opacity: 0.8,
                 border_radius: None,
                 fit_mode: None,
@@ -7434,7 +7434,7 @@ mod tests {
         // matching a model clip already holding those values.
         let mut clip = sample_model_clip();
         clip.start_time = 0.0;
-        clip.transform.position = crate::model::Point { x: 0.0, y: 0.0 };
+        clip.transform.position = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 0.0, y: 0.0 };
         clip.transform.rotation = 0.0;
         let mut view = ClipPropsView::from_model_clip(&clip);
         view.start_sec = f64::NAN;
@@ -7447,7 +7447,7 @@ mod tests {
         // neutral model values (1 s, 100%, volume 1, opacity 1).
         let mut clip = sample_model_clip();
         clip.duration = DEFAULT_DURATION_SEC;
-        clip.transform.scale = crate::model::Point { x: 1.0, y: 1.0 };
+        clip.transform.scale = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 };
         clip.transform.opacity = 1.0;
         clip.blend_opacity = None;
         clip.volume = 1.0;
@@ -7464,7 +7464,7 @@ mod tests {
         let mut clip = sample_model_clip();
         clip.start_time = 0.0;
         clip.duration = 0.0; // sanitizes to the 0.1 floor, like the view below
-        clip.transform.scale = crate::model::Point { x: 4.0, y: 0.05 };
+        clip.transform.scale = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 4.0, y: 0.05 };
         clip.transform.rotation = MAX_ROTATION_DEGREES as f64;
         clip.transform.opacity = 1.0;
         clip.blend_opacity = None;
@@ -7485,11 +7485,11 @@ mod tests {
         let mut clip = sample_model_clip();
         clip.start_time = f64::NAN;
         clip.duration = f64::INFINITY;
-        clip.transform.position = crate::model::Point {
+        clip.transform.position = crate::model::Point { extra: std::collections::BTreeMap::new(),
             x: f64::NAN,
             y: f64::INFINITY,
         };
-        clip.transform.scale = crate::model::Point { x: f64::NAN, y: f64::NAN };
+        clip.transform.scale = crate::model::Point { extra: std::collections::BTreeMap::new(), x: f64::NAN, y: f64::NAN };
         clip.transform.rotation = f64::INFINITY;
         clip.transform.opacity = f64::NAN;
         clip.blend_opacity = None;
@@ -7550,8 +7550,8 @@ mod tests {
         let mut clip = sample_model_clip();
         clip.start_time = 0.0;
         clip.duration = DEFAULT_DURATION_SEC;
-        clip.transform.position = crate::model::Point { x: 0.0, y: 0.0 };
-        clip.transform.scale = crate::model::Point { x: 1.0, y: 1.0 };
+        clip.transform.position = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 0.0, y: 0.0 };
+        clip.transform.scale = crate::model::Point { extra: std::collections::BTreeMap::new(), x: 1.0, y: 1.0 };
         clip.transform.rotation = 0.0;
         clip.transform.opacity = 1.0;
         clip.blend_opacity = None;
