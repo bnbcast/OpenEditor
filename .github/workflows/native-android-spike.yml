@@ -305,6 +305,38 @@ jobs:
             cp -v so-sizes.txt spike-artifacts/
             (cd spike-artifacts && sha256sum *.apk > SHA256SUMS.txt && ls -lh)
           fi
+          # Loadability gate (T2152/T2184): libmain.so imports __cxa_*
+          # symbols (e.g. __cxa_pure_virtual) provided by libc++abi, not
+          # bionic libc; without libc++abi in DT_NEEDED, dlopen fails on
+          # device before android_main runs (run 49326857614, R8). Runs
+          # after the size recording + APK staging above so that evidence
+          # is preserved even when this gate fails the step. No readelf
+          # invocation exists elsewhere in this workflow to mirror, so
+          # prefer the pinned NDK's llvm-readelf (ANDROID_NDK_HOME is
+          # exported via GITHUB_ENV by the pin step), falling back to
+          # the runner's binutils readelf on PATH.
+          READELF=""
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" ]; then
+            READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          elif command -v readelf >/dev/null 2>&1; then
+            READELF="$(command -v readelf)"
+          fi
+          loadability_ok=1
+          for so in apps/native-editor/android/app/src/main/jniLibs/*/libmain.so; do
+            [ -e "$so" ] || continue
+            if [ -z "$READELF" ]; then
+              echo "::error::no llvm-readelf/readelf available to check DT_NEEDED of $so"
+              loadability_ok=0
+              continue
+            fi
+            echo "--- readelf -d $so ---"
+            "$READELF" -d "$so"
+            if ! "$READELF" -d "$so" | grep -q "c++abi"; then
+              echo "::error::libmain.so missing libc++abi DT_NEEDED (dlopen would fail: __cxa_pure_virtual)"
+              loadability_ok=0
+            fi
+          done
+          if [ "$loadability_ok" -ne 1 ]; then exit 1; fi
 
       - name: Upload .so sizes artifact
         if: always()

@@ -2350,7 +2350,7 @@ mod tests {
         let up = [sk(0.0, 1.0), sk(2.0, 3.0)];
         approx_tol(
             ramp_effective_duration_sec(&up, 1.0),
-            0.6931471805599453, // ln(2)
+            std::f64::consts::LN_2,
             1e-9,
         );
         approx_tol(

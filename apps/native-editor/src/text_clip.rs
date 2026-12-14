@@ -5056,7 +5056,7 @@ mod tests {
         assert_eq!(
             set_run_style(
                 &mut c,
-                4..1,
+                std::ops::Range { start: 4, end: 1 },
                 RunStylePatch {
                     font_size: Some(Some(10.0)),
                     ..Default::default()
