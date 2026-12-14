@@ -3961,7 +3961,7 @@ mod tests {
         // welcome: snapshot/ops/locks payloads are discarded, the
         // nested PeerInfo flattens, a null playhead maps to 0.0,
         // and fields are sanitized.
-        let welcome = r#"{"type":"welcome","clientId":"c-me","role":"editor","seq":123,"snapshot":{"seq":0,"project":{"title":"discarded"}},"ops":[{"seq":123,"actions":[{"type":"x"}]}],"peers":[{"clientId":"c-me","user":{"id":"u-me","name":"Me Myself","color":"#12a594"},"role":"editor","presence":{"playhead":1.5,"selection":[],"sequenceId":null}},{"clientId":"c-ada","user":{"id":"u-ada","name":"  Ada Lovelace  ","color":"#E5484D"},"role":"viewer","presence":{"playhead":12.5,"selection":["clip-1"],"sequenceId":"seq-9"}},{"clientId":"c-grace","user":{"id":"u-grace","name":"Grace Hopper","color":"junk"},"role":"editor","presence":{"playhead":null,"selection":[],"sequenceId":null}}],"locks":[{"resource":"clip:1"}],"needsInit":false,"futureField":{"ignored":true}}"#;
+        let welcome = r##"{"type":"welcome","clientId":"c-me","role":"editor","seq":123,"snapshot":{"seq":0,"project":{"title":"discarded"}},"ops":[{"seq":123,"actions":[{"type":"x"}]}],"peers":[{"clientId":"c-me","user":{"id":"u-me","name":"Me Myself","color":"#12a594"},"role":"editor","presence":{"playhead":1.5,"selection":[],"sequenceId":null}},{"clientId":"c-ada","user":{"id":"u-ada","name":"  Ada Lovelace  ","color":"#E5484D"},"role":"viewer","presence":{"playhead":12.5,"selection":["clip-1"],"sequenceId":"seq-9"}},{"clientId":"c-grace","user":{"id":"u-grace","name":"Grace Hopper","color":"junk"},"role":"editor","presence":{"playhead":null,"selection":[],"sequenceId":null}}],"locks":[{"resource":"clip:1"}],"needsInit":false,"futureField":{"ignored":true}}"##;
         match parse_wire_message(welcome) {
             CollabWireEvent::Welcome {
                 client_id,
@@ -4019,7 +4019,7 @@ mod tests {
 
         // peers: full list, order preserved as sent; entries
         // without a clientId are skipped, flat aliases accepted.
-        let peers_frame = r#"{"type":"peers","peers":[{"clientId":"c-bob","user":{"id":"u-bob","name":"Bob","color":"#30a46c"},"role":"editor","presence":{"playhead":3.0,"selection":[],"sequenceId":null}},{"user":{"name":"No Id","color":"#000000"},"presence":{}},{"client_id":"c-flat","name":"Flat Peer","color":"#3e63dd","playhead_sec":4.25}]}"#;
+        let peers_frame = r##"{"type":"peers","peers":[{"clientId":"c-bob","user":{"id":"u-bob","name":"Bob","color":"#30a46c"},"role":"editor","presence":{"playhead":3.0,"selection":[],"sequenceId":null}},{"user":{"name":"No Id","color":"#000000"},"presence":{}},{"client_id":"c-flat","name":"Flat Peer","color":"#3e63dd","playhead_sec":4.25}]}"##;
         match parse_wire_message(peers_frame) {
             CollabWireEvent::Peers { peers } => {
                 assert_eq!(

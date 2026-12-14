@@ -1476,7 +1476,7 @@ where
     T: CaptureSampleConvert + cpal::SizedSample,
 {
     let stream = device
-        .build_input_stream::<T>(
+        .build_input_stream(
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
                 let writer_tx = lock_mutex(&writer_slot).clone();
