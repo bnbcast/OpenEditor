@@ -83,6 +83,24 @@
 //! [`track_level_at`] is the single-track selector over a
 //! per-track peaks slice.
 //!
+//! Meter paint (T2277): [`render_track_mixer_row`] paints each
+//! track's held `meter_level` as a horizontal bar (see
+//! [`render_meter_bar`]) with its [`TrackMixerState::meter_db`]
+//! readout, and [`render_mixer_panel`] paints the derived
+//! [`master_peak_label`] (with its bar) in the master section —
+//! both were previously computed but never painted. Paint is pure:
+//! it reads the levels, it never advances them. There is no
+//! separate peak-hold field: `meter_level` itself is the held peak
+//! (instant attack / exponential decay in
+//! [`TrackMixerState::tick_meter`]), so rows pass it as both level
+//! and peak and the bar's peak tick only appears once a distinct
+//! peak source exists. Producer follow-up (app shell, outside this
+//! module): nothing in `app.rs` currently calls
+//! [`MixerState::tick_all_meters`] /
+//! [`MixerState::tick_meters_from_peaks`] per frame, so until the
+//! app feeds playhead peaks (or an audio-engine poll) into those,
+//! the painted bars honestly read silence (`0.0`, `-60` dB).
+//!
 //! Master limiter meter math (T1780): the pure helpers
 //! [`limiter_reduction_db`] / [`limiter_gain_reduction_linear`] /
 //! [`master_peak_after_gain`] quantify how far a master peak sits
@@ -256,6 +274,17 @@ fn clamp_meter_level(level: f32) -> f32 {
             clamped
         }
     }
+}
+
+/// Clamp a meter `(level, peak)` pair into paint fractions
+/// `(level01, peak01)` for [`render_meter_bar`] (T2277): each value
+/// is sanitized independently via `clamp_meter_level` (`NaN` ->
+/// `0.0`, `+inf`/hot -> `1.0`, negative/`-inf` -> `0.0`, `-0.0`
+/// normalised to `0.0`). No ordering is imposed — a peak below the
+/// level is preserved as-is (the tick then sits inside the fill) —
+/// so callers with only a held level pass it twice. Pure.
+pub fn meter_fill_fraction(level: f32, peak: f32) -> (f32, f32) {
+    (clamp_meter_level(level), clamp_meter_level(peak))
 }
 
 /// Sanitized stored playhead for [`MixerState::playhead_sec`]: a
@@ -2257,13 +2286,66 @@ pub fn apply_master_gain_db(timeline: &mut model::Timeline, gain_db: f32) {
     rack.volume = Some(f64::from(gain_db_to_linear(gain_db)));
 }
 
+/// Paint one horizontal meter bar spanning the available width
+/// (T2277), filled to `level` with the zone colours and geometry of
+/// [`crate::waveform::render_meter`] / `crate::waveform::meter_rects`
+/// (green `0.0..0.7`, yellow `0.7..0.9`, red `0.9..=1.0` — the pub
+/// `crate::waveform::METER_*_COLOR` / `METER_*_START` constants — over
+/// the theme slab track from `crate::waveform::waveform_slab_colors`).
+///
+/// `level`/`peak` are sanitized via [`meter_fill_fraction`]. When
+/// the peak fraction is positive and differs from the level
+/// fraction, a 2-point peak tick (white in dark mode, black in
+/// light) is painted at the peak position, clamped inside the
+/// bar; equal level/peak — the current per-track case, where
+/// [`TrackMixerState::meter_level`] is itself the held peak —
+/// draws no separate tick. The bar is [`crate::waveform::METER_HEIGHT`]
+/// points tall, allocates its height even at zero width, and only
+/// reads its inputs: nothing is mutated.
+pub fn render_meter_bar(ui: &mut Ui, level: f32, peak: f32) -> egui::Response {
+    let (level01, peak01) = meter_fill_fraction(level, peak);
+    let width = ui.available_width();
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, crate::waveform::METER_HEIGHT), egui::Sense::hover());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return response;
+    }
+    let painter = ui.painter();
+    let slab_colors = crate::waveform::waveform_slab_colors(ui.visuals().dark_mode);
+    painter.rect_filled(rect, egui::Rounding::ZERO, slab_colors.meter_background);
+    for (segment, color) in crate::waveform::meter_rects(rect, level01) {
+        painter.rect_filled(segment, egui::Rounding::ZERO, color);
+    }
+    if peak01 > 0.0 && peak01 != level01 {
+        let tick_width = 2.0f32.min(rect.width());
+        let tick_x = (rect.left() + rect.width() * peak01 - tick_width / 2.0)
+            .clamp(rect.left(), rect.right() - tick_width);
+        let tick = egui::Rect::from_min_size(
+            egui::pos2(tick_x, rect.top()),
+            egui::vec2(tick_width, rect.height()),
+        );
+        let tick_color = if ui.visuals().dark_mode {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::BLACK
+        };
+        painter.rect_filled(tick, egui::Rounding::ZERO, tick_color);
+    }
+    response
+}
+
 /// Render one track's mixer row: a label, `M` (mute) and `S` (solo)
 /// toggle buttons (highlighted while active), and a dB fader slider
 /// showing its value on the first line, plus a stereo pan slider
 /// (formatted with [`pan_label`]) on a compact second line directly
-/// beneath it. The pan gets its own line because an egui slider
-/// takes the remaining width, so a second slider in the same
-/// horizontal row would squeeze the gain fader. The fader and pan
+/// beneath it, then a meter line (T2277): the held
+/// [`TrackMixerState::meter_level`] painted by [`render_meter_bar`]
+/// beside its [`TrackMixerState::meter_db`] readout. The pan gets
+/// its own line because an egui slider takes the remaining width,
+/// so a second slider in the same horizontal row would squeeze the
+/// gain fader (the meter bar likewise takes the width left after
+/// its labels, so it sits last on its line). The fader and pan
 /// stay editable while muted/soloed — mute/solo only gate
 /// audibility, they do not lock the gain or pan.
 ///
@@ -2302,6 +2384,18 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
             .show_value(true)
             .custom_formatter(|v, _| pan_label(v as f32)),
     );
+    // Meter line (T2277): paint only — `meter_level` is the held
+    // peak (see tick_meter), so it serves as both level and peak;
+    // the bar's peak tick stays hidden while the two are equal.
+    // Until the app feeds tick_meters_from_peaks/tick_all_meters
+    // (producer follow-up, see the module docs) this honestly
+    // reads silence. Labels come first so the bar can claim the
+    // exact remaining width.
+    ui.horizontal(|ui| {
+        ui.label("Meter");
+        ui.label(format!("{:+.1} dB", track.meter_db()));
+        render_meter_bar(ui, track.meter_level, track.meter_level);
+    });
 
     track.sanitize();
 }
@@ -2311,7 +2405,11 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// see [`render_track_mixer_row`]), then a separator and the master
 /// section: the master gain slider with a "Master limiter" checkbox
 /// bound directly to [`MixerState::master_limiter_enabled`] beside
-/// it. Each row's label is
+/// it, and (T2277) a master meter line under it: the
+/// [`master_peak_label`] readout with its bar (the derived peak
+/// converted back to a linear fraction via [`gain_db_to_linear`],
+/// clamped by [`meter_fill_fraction`] inside [`render_meter_bar`]).
+/// Each row's label is
 /// [`MixerState::track_display_name`] over `state.track_names`: the
 /// trimmed stored name when present and non-blank, else the
 /// auto-label `Track 1`, `Track 2`, … — so a shorter/longer
@@ -2400,6 +2498,19 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
                 .show_value(true)
                 .custom_formatter(|v, _| format!("{v:+.1} dB")),
         );
+    });
+
+    // Master meter line (T2277): paint the derived master peak
+    // (loudest audible track meter after faders + master gain).
+    // Resolved to owned values first so the label/bar borrow
+    // nothing from `state`; `-inf` (no audible tracks) converts to
+    // `0.0` via gain_db_to_linear, hot peaks above 0 dBFS clamp to
+    // full scale in meter_fill_fraction.
+    let master_peak = master_peak_label(state);
+    let master_level = gain_db_to_linear(master_peak_dbfs(state));
+    ui.horizontal(|ui| {
+        ui.label(master_peak);
+        render_meter_bar(ui, master_level, master_level);
     });
 
     state.sanitize();
@@ -5620,5 +5731,62 @@ mod tests {
             });
         });
         assert_eq!(row.pan, MIN_PAN);
+    }
+
+    // --- meter paint (T2277) -------------------------------------------
+
+    #[test]
+    fn meter_fill_fraction_clamps_level_and_peak_independently() {
+        // (level, peak, want_level, want_peak): interior values pass
+        // through (including a peak below the level — no ordering is
+        // imposed), out-of-range saturates, NaN/-inf read as silence,
+        // +inf as full scale.
+        let cases: &[(f32, f32, f32, f32)] = &[
+            (0.0, 0.0, 0.0, 0.0),
+            (0.5, 0.8, 0.5, 0.8),
+            (1.0, 1.0, 1.0, 1.0),
+            (0.25, 0.1, 0.25, 0.1),
+            (-0.5, -1.0, 0.0, 0.0),
+            (2.5, 99.0, 1.0, 1.0),
+            (f32::NAN, f32::NAN, 0.0, 0.0),
+            (f32::INFINITY, f32::NEG_INFINITY, 1.0, 0.0),
+            (f32::NEG_INFINITY, f32::INFINITY, 0.0, 1.0),
+            (-0.0, 0.75, 0.0, 0.75),
+        ];
+        for &(level, peak, want_level, want_peak) in cases {
+            assert_eq!(
+                meter_fill_fraction(level, peak),
+                (want_level, want_peak),
+                "level {level}, peak {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_meter_bar_and_hot_row_smoke_paint_is_pure() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        // A hot held level paints without mutating the track beyond
+        // the row's existing sanitize (in-range level preserved).
+        let mut row = track_with_meter(0.85);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_track_mixer_row(ui, "Vocals", &mut row);
+            });
+        });
+        assert_eq!(row.meter_level, 0.85);
+
+        // The bar alone: distinct-peak tick path and fully dirty
+        // inputs (NaN level, infinite peak) render without panicking.
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    render_meter_bar(ui, 0.5, 0.9);
+                    render_meter_bar(ui, f32::NAN, f32::INFINITY);
+                    render_meter_bar(ui, 0.0, 0.0);
+                });
+            });
+        });
     }
 }

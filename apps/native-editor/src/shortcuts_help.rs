@@ -7,8 +7,11 @@
 //!   shuttle reverse/stop/forward, `Left`/`Right` frame step, `Home`/`End`
 //!   seek to start/end, and `=`/`-` timeline zoom (plus the `Shift+=`
 //!   `+` zoom alias); and the Shift-only chords `Shift+L` toggle loop and
-//!   `Shift+Left`/`Shift+Right` seek ∓1s. `Alt`/`Ctrl`/`Cmd` combos never
-//!   match here, so e.g. `Ctrl/Cmd+=` does not zoom.
+//!   `Shift+Left`/`Shift+Right` seek ∓1s. `Alt+[`/`Alt+]` (Alt required,
+//!   `Ctrl`/`Cmd` disqualify; `Shift` multiplies by 10) expand the loop
+//!   in/out point earlier/later by 0.1s/1s (`loop_nudge_key`); other
+//!   `Alt`/`Ctrl`/`Cmd` combos never match here, so e.g. `Ctrl/Cmd+=`
+//!   does not zoom.
 //! - The timeline editing keys dispatched by
 //!   `timeline::apply_timeline_editing_key_presses` from
 //!   `timeline::timeline_ui_readonly` (exact modifiers; only while the
@@ -27,8 +30,12 @@
 //!   describing the transport step/seek), plain `[`/`]` cycle the
 //!   selection to the previous/next clip in temporal order
 //!   (`timeline::keyboard_selection_cycle_target_temporal`, T1067),
-//!   and plain `N` toggles snap (`timeline::snap_toggle_requested`).
-//!   The Alt nudge requires a selection; cycling and snap do not.
+//!   plain `N` toggles snap (`timeline::snap_toggle_requested`), plain
+//!   `B` toggles the Select <-> Blade tool (`blade_toggle_requested` /
+//!   `tool_after_blade_key`), and plain `Escape` returns the tool to
+//!   Select (`select_tool_requested` / `tool_after_escape_key`; the
+//!   `Escape` row below names this scope). The Alt nudge requires a
+//!   selection; cycling, snap and the blade keys do not.
 //! - The app-level chords in `app::NativeEditorApp::handle_app_shortcuts`
 //!   (classified by `app::app_shortcut_for`; ignored while a text field
 //!   wants keyboard input): `Ctrl`/`Cmd+O` open, `Ctrl`/`Cmd+S` save,
@@ -54,13 +61,22 @@
 //!   close reuses the existing `Escape` row's key label (below), so it
 //!   has no separate row — a second `Escape` row would duplicate it.
 //! - Scoped widget-local handlers (listed with their scope): `Escape`
-//!   cancels a voiceover countdown/recording (voiceover panel only),
-//!   `Enter` sends the AI-chat draft (AI chat panel only) and steps to
-//!   the next transcript search match (transcript search field only —
-//!   the two panels share the single `Enter` row, as the help-close
-//!   `Escape` shares the voiceover row), and `Shift+Enter` steps to
-//!   the previous transcript search match (transcript panel only;
-//!   `transcript::render_transcript_panel`).
+//!   cancels a voiceover countdown/recording (voiceover panel only) and
+//!   returns the timeline tool to Select (timeline only, plain
+//!   modifiers), `Enter` sends the AI-chat draft (AI chat panel only),
+//!   steps to the next transcript search match (transcript search field
+//!   only), opens the selected recent project (Welcome screen only),
+//!   starts the export (export dialog output field only, gated like the
+//!   Export button), and creates a new bin (Media Pool new-bin name
+//!   field only) — all five share the single `Enter` row, as the
+//!   help-close and timeline-select `Escape` share the voiceover row —
+//!   `Shift+Enter` steps to the previous transcript search match
+//!   (transcript panel only; `transcript::render_transcript_panel`),
+//!   plain `Backspace` deletes the selected keyframe (Keyframes panel
+//!   only; `keyframes::delete_key_pressed`, plain `Delete` there too
+//!   but that label is the timeline clip row above), and plain
+//!   `Up`/`Down` arrows move the Welcome recents selection (Welcome
+//!   screen only; `welcome::show_welcome_with_thumb_loader`).
 //!
 //! Add entries here only together with the handler that implements them.
 //!
@@ -120,23 +136,31 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 
 /// `(key, action)` rows shown in the help window, in display order.
 ///
-/// Transport rows mirror `transport::handle_shortcuts`, timeline rows
-/// mirror `timeline::apply_timeline_editing_key_presses`, app-level rows
+/// Transport rows mirror `transport::handle_shortcuts` (including the
+/// `Alt+[`/`Alt+]` loop trim), timeline rows mirror
+/// `timeline::apply_timeline_editing_key_presses`, app-level rows
 /// mirror `app::app_shortcut_for`/`handle_app_shortcuts` plus the `?`
 /// help opener ([`help_open_key_pressed`], polled in `app::update`; its
 /// plain-`Escape` close shares the scoped `Escape` row's key label, so
-/// it has no row of its own), and the last three are scoped handlers
-/// whose labels name their panel (the transcript next-match `Enter`
-/// shares the AI-chat `Enter` row). Timeline rows also cover the
-/// Alt-arrow nudge, `[`/`]` selection cycling and `N` snap toggle
-/// dispatched by the same timeline widget key block. See the module
-/// docs for the modifier-exact and gating rules behind these rows.
+/// it has no row of its own), and the last six are scoped handlers
+/// whose labels name their panel/scope (the transcript next-match,
+/// Welcome recents, export-dialog and Media Pool new-bin `Enter`s
+/// share the AI-chat `Enter` row, and the timeline blade-select
+/// `Escape` shares the voiceover row). Timeline rows also cover the
+/// Alt-arrow nudge, `[`/`]` selection cycling, `N` snap toggle and `B`
+/// blade toggle dispatched by the same timeline widget key block. See
+/// the module docs for the modifier-exact and gating rules behind
+/// these rows.
 pub static SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Play / pause"),
     ("J", "Shuttle reverse"),
     ("K", "Shuttle stop"),
     ("L", "Shuttle forward"),
     ("Shift+L", "Toggle loop"),
+    ("Alt+[", "Expand loop in point earlier by 0.1s"),
+    ("Alt+]", "Expand loop out point later by 0.1s"),
+    ("Alt+Shift+[", "Expand loop in point earlier by 1s"),
+    ("Alt+Shift+]", "Expand loop out point later by 1s"),
     ("Left Arrow", "Step one frame back"),
     ("Right Arrow", "Step one frame forward"),
     ("Shift+Left Arrow", "Seek back 1 second and stop"),
@@ -171,6 +195,7 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("[", "Select previous clip in temporal order (timeline only)"),
     ("]", "Select next clip in temporal order (timeline only)"),
     ("N", "Toggle snap (timeline only)"),
+    ("B", "Toggle Blade tool (timeline only)"),
     ("Ctrl/Cmd+O", "Open project"),
     ("Ctrl/Cmd+S", "Save project"),
     ("Ctrl/Cmd+Shift+S", "Save project as..."),
@@ -184,16 +209,22 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("?", "Open shortcuts help"),
     (
         "Escape",
-        "Cancel voiceover countdown/recording (voiceover panel only)",
+        "Cancel voiceover countdown/recording (voiceover panel only); return timeline tool to Select (timeline only)",
+    ),
+    ("Up Arrow", "Move Welcome recents selection up (Welcome screen only)"),
+    (
+        "Down Arrow",
+        "Move Welcome recents selection down (Welcome screen only)",
     ),
     (
         "Enter",
-        "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only)",
+        "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only)",
     ),
     (
         "Shift+Enter",
         "Previous transcript search match (transcript panel only)",
     ),
+    ("Backspace", "Delete selected keyframe (Keyframes panel only)"),
 ];
 
 /// Persistent state for the shortcuts help window (T895): whether the
@@ -453,17 +484,46 @@ pub fn help_close_key_pressed(key: egui::Key, modifiers: egui::Modifiers) -> boo
         && !modifiers.mac_cmd
 }
 
+/// Whether the widget currently holding keyboard focus is a text-editing
+/// widget (T2272): the only focus state that blocks app-level shortcuts.
+///
+/// egui 0.29.1's [`Context::wants_keyboard_input`] is simply
+/// `focused().is_some()` (`egui/src/context.rs`), i.e. *any* focused
+/// widget counts — a button, slider or canvas retaining focus after a
+/// click would therefore suppress every app chord and the `?` help key
+/// until focus cleared. A real `TextEdit` (and anything embedding one,
+/// e.g. `DragValue`) instead stores a persisted `TextEditState` under
+/// its focus id every frame it is created (`text_edit/builder.rs`:
+/// `state.store(...)` in egui 0.29.1), so probing for that state under
+/// the focused id distinguishes text focus from non-text focus — the
+/// same probe as transport's private `focused_is_text_edit`
+/// (`transport.rs`, T962; lifting that probe to `pub(crate)` and sharing
+/// it is a dedupe follow-up). A miss (no such state) safely reads as
+/// non-text. `pub(crate)` for `app::handle_app_shortcuts`, which already
+/// depends on this module; this module stays a leaf (no `app` import),
+/// so there is no cycle.
+pub(crate) fn focused_widget_is_text_edit(ctx: &egui::Context) -> bool {
+    match ctx.memory(|m| m.focused()) {
+        Some(focused_id) => {
+            egui::widgets::text_edit::TextEditState::load(ctx, focused_id).is_some()
+        }
+        None => false,
+    }
+}
+
 /// Whether the `?`/`Escape` help keys must be suppressed for this frame
-/// (T793, D7): exactly [`Context::wants_keyboard_input`].
+/// (T793, D7; T2272): exactly [`focused_widget_is_text_edit`].
 ///
 /// This is the text-field gate the other shortcut handlers apply
 /// (`transport::handle_shortcuts`, `app::handle_app_shortcuts`): while
-/// a text field (or other keyboard-input widget) has focus, `?` is
-/// ordinary typed text and `Escape` belongs to the field, so neither
-/// may open/close this panel. Kept as a named wrapper so the
+/// a *text* field has focus, `?` is ordinary typed text and `Escape`
+/// belongs to the field, so neither may open/close this panel, whereas
+/// a focused button/slider/canvas no longer suppresses `?` (egui 0.29's
+/// [`Context::wants_keyboard_input`] is any-focus, not text-only, so it
+/// cannot serve as this guard). Kept as a named wrapper so the
 /// integrator's `app::update` poll reads as one documented gate.
 pub fn should_block_help_key(ctx: &egui::Context) -> bool {
-    ctx.wants_keyboard_input()
+    focused_widget_is_text_edit(ctx)
 }
 
 /// One step of the guided help tour (Migration 3.12.5, partial).
@@ -833,10 +893,10 @@ fn render_shortcuts_help_inner(
             // Delete/Duplicate); extra modifiers do not fall through to
             // the plain actions above.
             ui.label(t(
-                "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, [ ] and N do not).",
+                "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, [ ], B and N do not).",
             ));
             ui.label(t(
-                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip while other Alt combinations are unbound on the timeline and transport, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
+                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip and Alt+[ / Alt+] (+Shift) expand the loop trim in transport, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
             ));
             ui.label(t(
                 "Shortcuts are ignored while a text field has keyboard focus.",
@@ -877,13 +937,16 @@ mod tests {
     #[test]
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
-        // 13 transport (incl. Shift+L / Shift+arrows) + 11 timeline
-        // (4 editing + 4 Alt-arrow nudges + `[`/`]` cycling + `N` snap,
-        // T1240 audit) + 11 app-level (7 pre-existing file/edit chords
-        // incl. both Redo chords + the 3 T2190 chords N/A/J, + the T793
-        // `?` help opener) + 3 scoped (Escape, Enter incl. the transcript
-        // next-match, Shift+Enter transcript prev).
-        assert_eq!(SHORTCUTS.len(), 38);
+        // 17 transport (13 pre-T2273 incl. Shift+L / Shift+arrows + the
+        // 4 Alt-bracket loop-trim rows) + 12 timeline (4 editing + 4
+        // Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240 audit, +
+        // `B` blade toggle) + 11 app-level (7 pre-existing file/edit
+        // chords incl. both Redo chords + the 3 T2190 chords N/A/J, +
+        // the T793 `?` help opener) + 6 scoped (Escape incl. the
+        // timeline blade-select scope, Up/Down Welcome recents, Enter
+        // incl. the transcript/Welcome/export/Media Pool scopes,
+        // Shift+Enter transcript prev, Backspace keyframes).
+        assert_eq!(SHORTCUTS.len(), 46);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -918,14 +981,20 @@ mod tests {
 
     #[test]
     fn shortcuts_mirror_implemented_keys_only() {
-        // transport::handle_shortcuts: frame step, Home/End, zoom, and
-        // the exact-modifier Shift chords (toggle loop, ±1s seek).
+        // transport::handle_shortcuts: frame step, Home/End, zoom, the
+        // exact-modifier Shift chords (toggle loop, ±1s seek), and the
+        // Alt-bracket loop trim (`loop_nudge_key`: Alt required,
+        // Shift = x10 expand).
         for key in [
             "Left Arrow",
             "Right Arrow",
             "Shift+Left Arrow",
             "Shift+Right Arrow",
             "Shift+L",
+            "Alt+[",
+            "Alt+]",
+            "Alt+Shift+[",
+            "Alt+Shift+]",
             "Home",
             "End",
             "+ / =",
@@ -939,7 +1008,8 @@ mod tests {
         }
         // timeline.rs widget key block (T900/T1044/T1067, T1240 audit):
         // Alt-arrow nudges (Alt+Shift = ±1s), plain `[`/`]` temporal
-        // selection cycling, and plain `N` snap toggle.
+        // selection cycling, plain `N` snap toggle, and plain `B`
+        // blade toggle (`blade_toggle_requested`).
         for key in [
             "Alt+Left Arrow",
             "Alt+Right Arrow",
@@ -948,6 +1018,7 @@ mod tests {
             "[",
             "]",
             "N",
+            "B",
         ] {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
         }
@@ -975,10 +1046,21 @@ mod tests {
             assert!(has_key(key), "missing app shortcut {key:?}");
         }
         // Scoped handlers, labelled with their panel scope. The single
-        // `Enter` row covers both the AI-chat send and (transcript.rs)
-        // the next transcript search match; `Shift+Enter` is the
-        // previous transcript match.
-        for key in ["Escape", "Enter", "Shift+Enter"] {
+        // `Enter` row covers the AI-chat send, (transcript.rs) the next
+        // transcript search match, (welcome.rs) opening the selected
+        // recent, (export_dialog.rs) starting the export from the
+        // output field, and (media_pool.rs) creating a bin from the
+        // new-bin name field; `Shift+Enter` is the previous transcript
+        // match. `Backspace` is the Keyframes-panel keyframe delete and
+        // plain Up/Down are the Welcome recents navigation.
+        for key in [
+            "Escape",
+            "Up Arrow",
+            "Down Arrow",
+            "Enter",
+            "Shift+Enter",
+            "Backspace",
+        ] {
             assert!(has_key(key), "missing scoped shortcut {key:?}");
         }
         let enter_action = SHORTCUTS
@@ -986,14 +1068,30 @@ mod tests {
             .find(|(k, _)| *k == "Enter")
             .map(|(_, action)| *action)
             .expect("missing scoped `Enter` row");
-        assert!(
-            enter_action.contains("transcript"),
-            "Enter row must name the transcript next-match scope: {enter_action:?}"
-        );
+        for scope in [
+            "transcript",
+            "Welcome screen only",
+            "export dialog output field only",
+            "Media Pool new-bin name field only",
+        ] {
+            assert!(
+                enter_action.contains(scope),
+                "Enter row must name scope {scope:?}: {enter_action:?}"
+            );
+        }
         assert_eq!(
             SHORTCUTS.iter().filter(|(k, _)| *k == "Enter").count(),
             1,
             "transcript Enter must share the single scoped Enter row"
+        );
+        let escape_action = SHORTCUTS
+            .iter()
+            .find(|(k, _)| *k == "Escape")
+            .map(|(_, action)| *action)
+            .expect("missing scoped `Escape` row");
+        assert!(
+            escape_action.contains("return timeline tool to Select (timeline only)"),
+            "Escape row must name the timeline blade-select scope: {escape_action:?}"
         );
         // No-op modifier variants must not be advertised as rows; the
         // window's footnotes explain that they do nothing instead.
@@ -1061,11 +1159,61 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_mirror_t2273_audit9_additions_exactly() {
+        // T2273 (ui-audit-keyboard-a11y #9): rows added/verified against
+        // transport::loop_nudge_key (Alt+[ / Alt+] expand the loop
+        // in/out point by 0.1s, Alt+Shift by 1s), timeline plain `B`
+        // (`blade_toggle_requested`), keyframes plain `Backspace`
+        // (`delete_key_pressed`), and welcome Up/Down recents
+        // navigation — pinned label-for-label. The shared `Enter` and
+        // `Escape` rows carry their extra scopes in their text.
+        let action_for = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, action)| *action)
+                .unwrap_or_else(|| panic!("missing shortcut {key:?}"))
+        };
+        assert_eq!(action_for("Alt+["), "Expand loop in point earlier by 0.1s");
+        assert_eq!(action_for("Alt+]"), "Expand loop out point later by 0.1s");
+        assert_eq!(
+            action_for("Alt+Shift+["),
+            "Expand loop in point earlier by 1s"
+        );
+        assert_eq!(
+            action_for("Alt+Shift+]"),
+            "Expand loop out point later by 1s"
+        );
+        assert_eq!(action_for("B"), "Toggle Blade tool (timeline only)");
+        assert_eq!(
+            action_for("Backspace"),
+            "Delete selected keyframe (Keyframes panel only)"
+        );
+        assert_eq!(
+            action_for("Up Arrow"),
+            "Move Welcome recents selection up (Welcome screen only)"
+        );
+        assert_eq!(
+            action_for("Down Arrow"),
+            "Move Welcome recents selection down (Welcome screen only)"
+        );
+        assert_eq!(
+            action_for("Enter"),
+            "Send AI chat message (AI chat panel only); next transcript search match (transcript panel only); open selected recent project (Welcome screen only); start export (export dialog output field only); create new bin (Media Pool new-bin name field only)"
+        );
+        assert!(
+            action_for("Escape").contains("return timeline tool to Select (timeline only)")
+        );
+    }
+
+    #[test]
     fn shortcuts_entries_sorted_or_grouped() {
         // Display order is grouped by scope (transport, then timeline,
         // then app-level chords, then scoped handlers); the T1240
-        // timeline additions sit inside the timeline block, after the
-        // editing keys and before the first app chord.
+        // timeline additions (and the T2273 `B` blade toggle) sit inside
+        // the timeline block, after the editing keys and before the
+        // first app chord, and the T2273 Alt-bracket loop trim sits in
+        // the transport block right after `Shift+L`.
         let index_of = |key: &str| {
             SHORTCUTS
                 .iter()
@@ -1073,6 +1221,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing shortcut entry for {key:?}"))
         };
         assert!(index_of("Space") < index_of("Delete"), "transport before timeline");
+        assert!(
+            index_of("Shift+L") < index_of("Alt+["),
+            "loop toggle before Alt-bracket loop trim"
+        );
+        assert!(index_of("Alt+[") < index_of("Alt+]"), "`Alt+[` before `Alt+]`");
+        assert!(
+            index_of("Alt+]") < index_of("Alt+Shift+["),
+            "Alt brackets before Alt+Shift brackets"
+        );
+        assert!(
+            index_of("Alt+Shift+[") < index_of("Alt+Shift+]"),
+            "`Alt+Shift+[` before `Alt+Shift+]`"
+        );
+        assert!(
+            index_of("Alt+Shift+]") < index_of("Left Arrow"),
+            "loop trim before frame step"
+        );
         assert!(
             index_of("Ctrl/Cmd+B") < index_of("Alt+Left Arrow"),
             "editing keys before Alt nudges"
@@ -1083,8 +1248,9 @@ mod tests {
         );
         assert!(index_of("[") < index_of("]"), "`[` before `]`");
         assert!(index_of("]") < index_of("N"), "cycling before snap toggle");
+        assert!(index_of("N") < index_of("B"), "snap toggle before blade toggle");
         assert!(
-            index_of("N") < index_of("Ctrl/Cmd+O"),
+            index_of("B") < index_of("Ctrl/Cmd+O"),
             "timeline block before app chords"
         );
         assert!(
@@ -1105,22 +1271,38 @@ mod tests {
         );
         assert!(index_of("?") < index_of("Escape"), "opener before scoped rows");
         assert!(
-            index_of("Escape") < index_of("Enter"),
-            "scoped Escape before Enter"
+            index_of("Escape") < index_of("Up Arrow"),
+            "scoped Escape before Welcome Up"
+        );
+        assert!(
+            index_of("Up Arrow") < index_of("Down Arrow"),
+            "Welcome Up before Down"
+        );
+        assert!(
+            index_of("Down Arrow") < index_of("Enter"),
+            "Welcome arrows before Enter"
         );
         assert!(
             index_of("Enter") < index_of("Shift+Enter"),
             "Enter before Shift+Enter"
         );
+        assert!(
+            index_of("Shift+Enter") < index_of("Backspace"),
+            "Shift+Enter before keyframes Backspace"
+        );
         assert_eq!(
-            index_of("Shift+Enter"),
+            index_of("Backspace"),
             SHORTCUTS.len() - 1,
-            "transcript prev-match is the last scoped row"
+            "keyframes Backspace is the last scoped row"
         );
         // Count grew from the pre-audit 27 by the 8 T1240 rows plus
-        // the 3 T2190 app chords (also pinned by the exact-length
-        // assert above).
-        assert!(SHORTCUTS.len() > 27, "T1240 additions must grow the list");
+        // the 3 T2190 app chords plus the 8 T2273 rows (4 Alt-bracket
+        // loop trim, `B`, Backspace, Welcome Up/Down; also pinned by
+        // the exact-length assert above).
+        assert!(
+            SHORTCUTS.len() > 38,
+            "T1240/T2190/T2273 additions must grow the list"
+        );
     }
 
     #[test]
@@ -1198,12 +1380,77 @@ mod tests {
 
     #[test]
     fn should_block_help_key_is_false_without_text_input_focus() {
-        // No widget focused: the gate reports the plain
-        // `wants_keyboard_input` result the integrator polls it for.
+        // No widget focused: the gate is open.
         let ctx = Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert!(!should_block_help_key(ctx));
+            assert!(!focused_widget_is_text_edit(ctx));
         });
+    }
+
+    #[test]
+    fn should_block_help_key_blocks_only_text_edit_focus() {
+        // T2272 poll-level regression harness, mirroring transport's
+        // focused-widget tests (`request_focus()` in one frame, gate
+        // read at the top of the next, before the panel re-renders):
+        // egui 0.29's `wants_keyboard_input` is true for *any* focused
+        // widget, but the help gate must block only for a text edit.
+        let ctx = Context::default();
+
+        // Focused button: any-focus is true, yet `?` is not blocked.
+        let mut button_id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut focused_at_gate = None;
+        let mut wants_any_focus = false;
+        let mut blocked = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            wants_any_focus = ctx.wants_keyboard_input();
+            blocked = should_block_help_key(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.button("Activate");
+            });
+        });
+        assert_eq!(
+            focused_at_gate, button_id,
+            "harness: button must hold focus at the gate"
+        );
+        assert!(
+            wants_any_focus,
+            "harness: a focused button makes egui 0.29 wants_keyboard_input true"
+        );
+        assert!(!blocked, "focused button must not block the help keys");
+
+        // Focused text edit: the gate blocks, exactly as before.
+        let mut text = String::from("hi");
+        let mut text_id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        focused_at_gate = None;
+        blocked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            blocked = should_block_help_key(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.add(TextEdit::singleline(&mut text));
+            });
+        });
+        assert_eq!(
+            focused_at_gate, text_id,
+            "harness: text edit must hold focus at the gate"
+        );
+        assert!(blocked, "focused text edit must block the help keys");
     }
 
     #[test]
@@ -1226,7 +1473,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 38 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 46 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -1660,12 +1907,13 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 38 SHORTCUTS chord labels by hand
-        // (Space, J/K/L, Shift+L, the arrow/Home/End/zoom rows, Delete
-        // vs Shift+Delete, every Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs
-        // Ctrl/Cmd+Shift+Z vs Ctrl/Cmd+Y and the T2190 Ctrl/Cmd+N/A/J,
-        // Alt(+Shift)+arrows, `[`/`]`, N, `?`, Escape, Enter,
-        // Shift+Enter): every label is
+        // T1800: inspected all 46 SHORTCUTS chord labels by hand
+        // (Space, J/K/L, Shift+L, Alt(+Shift)+`[`/`]`, the
+        // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
+        // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
+        // Ctrl/Cmd+Y and the T2190 Ctrl/Cmd+N/A/J, Alt(+Shift)+arrows,
+        // `[`/`]`, N, B, `?`, Escape, Up/Down Arrow, Enter,
+        // Shift+Enter, Backspace): every label is
         // distinct even after trimming/lowercasing — near-misses such
         // as `L`/`Shift+L` and `Ctrl/Cmd+Z`/`Ctrl/Cmd+Shift+Z` differ
         // in the chord itself — so the pinned conflict count is 0.

@@ -159,8 +159,14 @@
 //!   `Ctrl`/`Cmd+D` duplicates it and `Ctrl`/`Cmd+B` splits at the
 //!   playhead, each only while the timeline is hovered or any
 //!   timeline widget (canvas, a clip, the ruler, a track header) is
-//!   focused ([`timeline_keys_allowed`]) and no text field wants
-//!   keyboard input. Modifiers are
+//!   focused ([`timeline_keys_allowed`]) and no *text edit* has
+//!   focus ([`focused_widget_is_text_edit`]; egui's
+//!   `wants_keyboard_input` is any-focus, not text-only, so it must
+//!   not be passed as that gate). `Delete`/`Shift+Delete` are
+//!   additionally scoped to the canvas itself — hovered or focused
+//!   ([`timeline_delete_allowed`]) — so a clip/header/ruler holding
+//!   focus cannot double-fire a delete the keyframes panel also
+//!   answers (T2275, audit P1 #4). Modifiers are
 //!   exact (T749): `Alt`/`Ctrl`/`Cmd`+`Delete`, and `Shift`/`Alt` on
 //!   the `Ctrl`/`Cmd+D`/`B` chords, are no-ops rather than falling
 //!   through to the plain actions. Keyboard move (T900, A11Y P1#2;
@@ -191,7 +197,9 @@
 //!   Plain `N` toggles [`TimelineState::snap_enabled`] (see
 //!   [`snap_toggle_requested`]); `Shift+N`/`Alt+N`/`Ctrl`/`Cmd+N` are
 //!   no-ops (exact modifiers — `Shift+N` is reserved for the deferred
-//!   roll tool mode). Blade tool (MIGRATION 3.4.3 PARTIAL): plain `B`
+//!   roll tool mode). Held-key repeats never re-toggle `N`/`B`/`Esc`
+//!   (T2275: the widget feeds only non-repeat presses to those
+//!   toggles — see [`key_pressed_non_repeat`]). Blade tool (MIGRATION 3.4.3 PARTIAL): plain `B`
 //!   toggles [`TimelineState::tool`] between [`TimelineTool::Select`]
 //!   and [`TimelineTool::Blade`] and plain `Esc` returns to `Select`
 //!   (exact modifiers, mirroring the selection-cycling rows above;
@@ -1963,18 +1971,86 @@ pub fn apply_clip_context_action(
     }
 }
 
+/// Whether the widget currently holding keyboard focus is a
+/// text-editing widget (T2275, audit P0 #2; mirrors transport's
+/// private `focused_is_text_edit`, T962, and `shortcuts_help`'s
+/// `focused_widget_is_text_edit`, T2272).
+///
+/// egui 0.29's [`egui::Context::wants_keyboard_input`] is simply
+/// `focused().is_some()` — *any* focused widget counts — so it can
+/// never serve as the text guard feeding [`timeline_keys_allowed`]:
+/// `any_focused == true` would imply `wants_keyboard_input() ==
+/// true` and the T1039 Tab-focus arm could never pass. A real
+/// [`egui::TextEdit`] (and anything embedding one, e.g. `DragValue`)
+/// instead stores a persisted `TextEditState` under its focus id, so
+/// probing for that state under the focused id distinguishes text
+/// focus from button/slider/canvas/clip focus. A miss (no such
+/// state, or nothing focused) safely reads as non-text.
+pub(crate) fn focused_widget_is_text_edit(ctx: &egui::Context) -> bool {
+    match ctx.memory(|m| m.focused()) {
+        Some(focused_id) => {
+            egui::widgets::text_edit::TextEditState::load(ctx, focused_id).is_some()
+        }
+        None => false,
+    }
+}
+
 /// Pure gate for the timeline editing + nudge keys (T1039,
-/// A11Y-AUDIT §1.1): keys are allowed while the canvas is hovered
-/// *or* any timeline widget holds focus (`any_focused` is the OR of
-/// the canvas, clip, ruler and track-header responses' `has_focus()`
-/// — every one of them is a `Sense::click_and_drag`/`click` widget),
-/// and never while a text field wants keyboard input (`wants_text`,
-/// so `Delete`/arrows still edit text elsewhere). Before T1039 the
-/// gate was `canvas.hovered() || canvas.has_focus()` only, so
-/// Tab-focusing a clip/ruler/header (T962) without the pointer over
-/// the canvas left the keys dead. Pure.
+/// A11Y-AUDIT §1.1; text probe fixed T2275, audit P0 #2): keys are
+/// allowed while the canvas is hovered *or* any timeline widget
+/// holds focus (`any_focused` is the OR of the canvas, clip, ruler
+/// and track-header responses' `has_focus()` — every one of them is
+/// a `Sense::click_and_drag`/`click` widget), and never while a
+/// *text edit* has focus (`wants_text` is
+/// [`focused_widget_is_text_edit`], so `Delete`/arrows still edit
+/// text elsewhere). The caller must not pass egui's
+/// `wants_keyboard_input()` here: that is any-focus, so it would
+/// cancel the `any_focused` arm unconditionally (a timeline widget
+/// holding focus is never a text edit, so in practice the gate
+/// reduces to `hovered || any_focused`). Before T1039 the gate was
+/// `canvas.hovered() || canvas.has_focus()` only, so Tab-focusing a
+/// clip/ruler/header (T962) without the pointer over the canvas
+/// left the keys dead. Pure.
 pub(crate) fn timeline_keys_allowed(hovered: bool, any_focused: bool, wants_text: bool) -> bool {
     (hovered || any_focused) && !wants_text
+}
+
+/// Pure extra scope for the `Delete`/`Shift+Delete` keys only
+/// (T2275, audit P1 #4): a timeline delete may fire only while the
+/// canvas itself is hovered *or* the canvas itself holds focus —
+/// unlike the other editing keys (see [`timeline_keys_allowed`]),
+/// a merely clip/ruler/header-focused timeline does not qualify.
+/// The keyframes panel independently peeks plain `Delete`/
+/// `Backspace` (`keyframes.rs`), so letting any remembered timeline
+/// focus answer `Delete` while the pointer/user is in that panel
+/// double-fired (clip *and* keyframe deleted on one press). Pure.
+pub(crate) fn timeline_delete_allowed(hovered: bool, canvas_focused: bool) -> bool {
+    hovered || canvas_focused
+}
+
+/// Whether `events` contains a non-repeat press of `key`
+/// (T2275, audit P1 #4): read-only scan mirroring the crate's
+/// `Event::Key { pressed: true, repeat: false, .. }` consume
+/// pattern (`transport::take_key_press` with repeats disallowed,
+/// `app::handle_app_shortcuts`). The timeline widget peeks via
+/// `input.key_pressed`, which includes OS repeats, so feeding that
+/// straight to the `N` snap toggle / plain-`B` blade toggle / plain-
+/// `Esc` select-tool made a held key flip-flop on every repeat
+/// event; the widget feeds these toggles only presses this helper
+/// accepts. Other keys keep `key_pressed` (repeat) semantics (held
+/// arrows keep nudging, held `Ctrl`/`Cmd+B` keeps splitting). Pure.
+pub(crate) fn key_pressed_non_repeat(events: &[egui::Event], key: Key) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: ev_key,
+                pressed: true,
+                repeat: false,
+                ..
+            } if *ev_key == key
+        )
+    })
 }
 
 /// Pure exact-modifier dispatch for the canvas editing keys (T749,
@@ -2000,9 +2076,12 @@ pub(crate) fn timeline_keys_allowed(hovered: bool, any_focused: bool, wants_text
 /// `has_selection` (`state.selected.is_some()`); split does not.
 /// Priority when several keys land in one frame is unchanged:
 /// delete-or-ripple > duplicate > split. The caller keeps the
-/// [`timeline_keys_allowed`] hover/any-widget-focus +
-/// `wants_keyboard_input` gate and `key_pressed` (repeat)
-/// semantics; this helper only sees the resulting booleans.
+/// [`timeline_keys_allowed`] hover/any-widget-focus + text-edit
+/// ([`focused_widget_is_text_edit`], T2275 — not egui's any-focus
+/// `wants_keyboard_input`) gate, the extra canvas-only
+/// [`timeline_delete_allowed`] scope on `delete_pressed`, and
+/// `key_pressed` (repeat) semantics for these three keys; this
+/// helper only sees the resulting booleans.
 fn apply_timeline_editing_key_presses(
     delete_pressed: bool,
     d_pressed: bool,
@@ -6708,8 +6787,13 @@ pub fn timeline_ui_readonly(
         // (canvas, a clip, the ruler, a track header) is focused
         // (`any_timeline_widget_focused`, T1039 — previously only the
         // canvas counted, so a Tab-focused clip left the keys dead),
-        // and never while a text field wants keyboard input (so
-        // `Delete` still edits text elsewhere). At most one request
+        // and never while a *text edit* has focus (T2275, audit P0
+        // #2: `focused_widget_is_text_edit`, mirroring transport —
+        // egui's `wants_keyboard_input` is any-focus and cancelled
+        // the T1039 arm). `Delete` alone is further scoped to the
+        // canvas hovered-or-focused (`timeline_delete_allowed`,
+        // T2275 audit P1 #4) so it cannot double-fire with the
+        // keyframes panel's global Delete peek. At most one request
         // fires per frame, in
         // delete > duplicate > split order. This readonly variant only
         // reports them; `timeline_ui_vec` applies them to its `Vec`.
@@ -6748,7 +6832,11 @@ pub fn timeline_ui_readonly(
         // outcome mirror, as `app.rs` already reads `outcome.selected`).
         // Plain `N` flips `state.snap_enabled` (see
         // `snap_toggle_requested`); both are state-only, with no
-        // undo/dirty. Blade tool (MIGRATION 3.4.3): plain `B` toggles
+        // undo/dirty. The `N`/`B`/`Esc` toggles below are fed only
+        // non-repeat presses (`key_pressed_non_repeat`, T2275 audit
+        // P1 #4) so holding a toggle key cannot flip-flop it on OS
+        // repeats; the editing/nudge keys above keep `key_pressed`
+        // repeat semantics. Blade tool (MIGRATION 3.4.3): plain `B` toggles
         // `state.tool` Select <-> Blade and plain `Esc` returns it to
         // Select (see `tool_after_blade_key` / `tool_after_escape_key`,
         // exact modifiers like the cycling rows; `Ctrl`/`Cmd+B`
@@ -6758,13 +6846,14 @@ pub fn timeline_ui_readonly(
         let timeline_keys_active = timeline_keys_allowed(
             canvas_response.hovered(),
             any_timeline_widget_focused,
-            ui.ctx().wants_keyboard_input(),
+            focused_widget_is_text_edit(ui.ctx()),
         );
         if timeline_keys_active {
             let (
                 delete_pressed,
                 d_pressed,
                 b_pressed,
+                b_toggle_pressed,
                 left_pressed,
                 right_pressed,
                 bracket_left_pressed,
@@ -6779,20 +6868,42 @@ pub fn timeline_ui_readonly(
                 (
                     input.key_pressed(Key::Delete),
                     input.key_pressed(Key::D),
+                    // `b_pressed` (repeat-inclusive) feeds only the
+                    // `Ctrl`/`Cmd+B` split dispatch below;
+                    // `b_toggle_pressed` (non-repeat only, T2275)
+                    // feeds the plain-`B` blade toggle, so holding
+                    // `B` toggles once instead of flip-flopping.
                     input.key_pressed(Key::B),
+                    key_pressed_non_repeat(&input.events, Key::B),
                     input.key_pressed(Key::ArrowLeft),
                     input.key_pressed(Key::ArrowRight),
                     // egui 0.29 names: `[` is `OpenBracket`, `]` is
                     // `CloseBracket` (there are no `BracketLeft/Right`).
                     input.key_pressed(Key::OpenBracket),
                     input.key_pressed(Key::CloseBracket),
-                    input.key_pressed(Key::N),
-                    input.key_pressed(Key::Escape),
+                    // T2275 (audit P1 #4): the snap toggle and the
+                    // blade->Select `Esc` are toggles/state flips,
+                    // so OS repeats must not re-fire them.
+                    key_pressed_non_repeat(&input.events, Key::N),
+                    key_pressed_non_repeat(&input.events, Key::Escape),
                     modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
                     modifiers.alt,
                     modifiers.shift,
                 )
             });
+            // T2275 (audit P1 #4): `Delete`/`Shift+Delete` answer
+            // only from the canvas itself (hovered or focused, like
+            // the pre-T1039 gate), not from any remembered
+            // clip/ruler/header focus — otherwise a Delete pressed
+            // while the keyframes panel is in use deletes both the
+            // selected clip and the selected keyframe. Masking here
+            // (before the priority dispatch) leaves duplicate/split
+            // untouched.
+            let delete_pressed = delete_pressed
+                && timeline_delete_allowed(
+                    canvas_response.hovered(),
+                    canvas_response.has_focus(),
+                );
             apply_timeline_editing_key_presses(
                 delete_pressed,
                 d_pressed,
@@ -6910,7 +7021,11 @@ pub fn timeline_ui_readonly(
                     // above; `Ctrl`/`Cmd+B` never reaches here as a
                     // toggle (it sets `split_requested`, excluded by
                     // this guard, and the helpers reject `cmd`).
-                    state.tool = tool_after_blade_key(state.tool, b_pressed, shift, alt, cmd);
+                    // Fed the non-repeat `b_toggle_pressed` (T2275):
+                    // the repeat-inclusive `b_pressed` above is only
+                    // for the split dispatch.
+                    state.tool =
+                        tool_after_blade_key(state.tool, b_toggle_pressed, shift, alt, cmd);
                     state.tool =
                         tool_after_escape_key(state.tool, escape_pressed, shift, alt, cmd);
                 }
@@ -12189,29 +12304,195 @@ mod tests {
     }
 
     #[test]
-    fn timeline_keys_allowed_table_hover_any_focus_and_wants_text() {
-        // (hovered, any_focused, wants_text) -> allowed. Exhaustive:
-        // hover alone (mouse-over, old path) and any-widget focus
-        // alone (Tab to canvas/clip/ruler/header without the
-        // pointer, T1039 widening) both allow; neither denies;
-        // `wants_text` always suppresses (text fields keep
-        // Delete/arrows), hovered or focused.
-        for (hovered, any_focused, wants_text, expected) in [
+    fn timeline_keys_allowed_table_hover_any_focus_and_focused_is_text_edit() {
+        // (hovered, any_focused, focused_is_text_edit) -> allowed.
+        // Exhaustive over the three booleans, with T2275 semantics:
+        // the third argument is now the *text-edit-specific* probe
+        // (`focused_widget_is_text_edit`), NOT egui's any-focus
+        // `wants_keyboard_input`. So: hover alone (mouse-over, old
+        // path) and any-widget (non-text) focus alone — Tab to a
+        // canvas/clip/ruler/header, or a focused button elsewhere
+        // with the pointer not over the canvas, T1039 widening —
+        // both allow; neither hover nor focus denies; a focused
+        // *text edit* always suppresses (text fields keep
+        // Delete/arrows), hovered or focused. The real invariant
+        // the old table missed: `any_focused` from a *timeline*
+        // widget implies `focused_is_text_edit == false` (timeline
+        // widgets are never text edits), which is exactly the
+        // `(false, true, false) -> true` row — with the old
+        // `wants_keyboard_input` argument that row was unreachable
+        // because any-focus made the third boolean true.
+        for (hovered, any_focused, focused_is_text_edit, expected) in [
+            // Other-focus (non-text) allows, hovered or not.
             (true, true, false, true),
             (true, false, false, true),
             (false, true, false, true),
+            // No focus at all (and not hovered): denied by scope.
             (false, false, false, false),
+            // Text-focused blocks, hovered or focused or neither.
             (true, true, true, false),
             (true, false, true, false),
             (false, true, true, false),
             (false, false, true, false),
         ] {
             assert_eq!(
-                timeline_keys_allowed(hovered, any_focused, wants_text),
+                timeline_keys_allowed(hovered, any_focused, focused_is_text_edit),
                 expected,
-                "hovered={hovered} any_focused={any_focused} wants_text={wants_text}"
+                "hovered={hovered} any_focused={any_focused} \
+                 focused_is_text_edit={focused_is_text_edit}"
             );
         }
+    }
+
+    #[test]
+    fn timeline_delete_allowed_table_canvas_hovered_or_focused_only() {
+        // (hovered, canvas_focused) -> delete may fire (T2275,
+        // audit P1 #4). Exhaustive: canvas hovered and/or the
+        // canvas itself focused allow; neither denies — in
+        // particular a clip/ruler/header holding focus (which the
+        // general `timeline_keys_allowed` gate accepts via
+        // `any_focused`) does NOT qualify here, so the timeline
+        // cannot double-fire `Delete` alongside the keyframes
+        // panel while focus sits on one of its widgets.
+        for (hovered, canvas_focused, expected) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                timeline_delete_allowed(hovered, canvas_focused),
+                expected,
+                "hovered={hovered} canvas_focused={canvas_focused}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_pressed_non_repeat_accepts_only_fresh_presses() {
+        // T2275 (audit P1 #4): held-key repeats must not re-fire
+        // the `N`/`B`/`Esc` toggles.
+        let ev = |key: Key, pressed: bool, repeat: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Fresh press counts; OS repeat and release do not.
+        assert!(key_pressed_non_repeat(
+            &[ev(Key::B, true, false)],
+            Key::B
+        ));
+        assert!(!key_pressed_non_repeat(
+            &[ev(Key::B, true, true)],
+            Key::B
+        ));
+        assert!(!key_pressed_non_repeat(
+            &[ev(Key::B, false, false)],
+            Key::B
+        ));
+        // A fresh press of a *different* key does not count, and a
+        // repeat mixed with other keys' fresh presses still does
+        // not count for this key.
+        assert!(!key_pressed_non_repeat(
+            &[ev(Key::N, true, false)],
+            Key::B
+        ));
+        assert!(!key_pressed_non_repeat(
+            &[ev(Key::N, true, false), ev(Key::B, true, true)],
+            Key::B
+        ));
+        assert!(key_pressed_non_repeat(
+            &[ev(Key::B, true, true), ev(Key::B, true, false)],
+            Key::B
+        ));
+        assert!(!key_pressed_non_repeat(&[], Key::Escape));
+    }
+
+    #[test]
+    fn focused_widget_is_text_edit_blocks_only_text_focus() {
+        // T2275 (audit P0 #2) poll-level regression harness,
+        // mirroring `shortcuts_help`'s T2272 tests: request focus in
+        // one frame, read the probe at the top of the next. egui
+        // 0.29's `wants_keyboard_input` is true for *any* focused
+        // widget, but the timeline gate must block only for a text
+        // edit — a focused button (the stand-in for a focused
+        // canvas/clip/ruler/header) must leave the keys allowed.
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+
+        // Nothing focused: probe is false, no block.
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            assert!(!ctx.wants_keyboard_input(), "harness: nothing focused");
+            assert!(!focused_widget_is_text_edit(ctx));
+        });
+
+        // Focused button: any-focus is true, yet the probe is
+        // false and a Tab-focused timeline keeps its keys.
+        let mut button_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("Activate");
+                button_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        let mut focused_at_gate = None;
+        let mut wants_any_focus = false;
+        let mut text_focused = true;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            wants_any_focus = ctx.wants_keyboard_input();
+            text_focused = focused_widget_is_text_edit(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.button("Activate");
+            });
+        });
+        assert_eq!(
+            focused_at_gate, button_id,
+            "harness: button must hold focus at the gate"
+        );
+        assert!(
+            wants_any_focus,
+            "harness: a focused button makes egui 0.29 wants_keyboard_input true"
+        );
+        assert!(!text_focused, "focused button must not read as text focus");
+        assert!(
+            timeline_keys_allowed(false, true, text_focused),
+            "other-focus (non-text) must allow the timeline keys"
+        );
+
+        // Focused text edit: the probe blocks, exactly as intended
+        // (Delete/arrows keep editing the text).
+        let mut text = String::from("hi");
+        let mut text_id = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                text_id = Some(response.id);
+                response.request_focus();
+            });
+        });
+        focused_at_gate = None;
+        text_focused = false;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            focused_at_gate = ctx.memory(|m| m.focused());
+            text_focused = focused_widget_is_text_edit(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.add(egui::TextEdit::singleline(&mut text));
+            });
+        });
+        assert_eq!(
+            focused_at_gate, text_id,
+            "harness: text edit must hold focus at the gate"
+        );
+        assert!(text_focused, "focused text edit must read as text focus");
+        assert!(
+            !timeline_keys_allowed(true, true, text_focused),
+            "text focus must block the timeline keys even when hovered+focused"
+        );
     }
 
     #[test]
