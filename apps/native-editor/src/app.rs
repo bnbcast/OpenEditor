@@ -1530,7 +1530,7 @@ impl NativeEditorApp {
                     | model::TrackType::Graphics
             ),
         };
-        if let Some(i) = f.project.timeline.tracks.iter().position(|t| matches_kind(t)) {
+        if let Some(i) = f.project.timeline.tracks.iter().position(matches_kind) {
             return Some((i, f.project.timeline.tracks[i].id.clone()));
         }
         let idx = f.project.timeline.tracks.len();
@@ -1897,7 +1897,7 @@ impl NativeEditorApp {
             if let Some(entry) = self.clip_media.get(source).cloned() {
                 if idx <= self.clip_media.len() {
                     self.clip_media.insert(idx, entry.clone());
-                    if freeze_inserted > 1 && idx + 1 <= self.clip_media.len() {
+                    if freeze_inserted > 1 && idx < self.clip_media.len() {
                         self.clip_media.insert(idx + 1, entry);
                     }
                 }
@@ -1992,7 +1992,7 @@ impl NativeEditorApp {
             // and shares its media entry. Selection still points at
             // the first piece, matching `split_at_playhead`.
             if let Some(entry) = self.clip_media.get(idx).cloned() {
-                if idx + 1 <= self.clip_media.len() {
+                if idx < self.clip_media.len() {
                     self.clip_media.insert(idx + 1, entry);
                 }
             }

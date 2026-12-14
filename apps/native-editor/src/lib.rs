@@ -31,6 +31,7 @@ pub mod mcp_server;
 pub mod media_pool;
 pub mod mixer;
 pub mod model;
+pub mod playback;
 pub mod preview;
 pub mod project_io;
 pub mod render_cache_panel;

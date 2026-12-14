@@ -744,7 +744,7 @@ mod tests {
         // Empty state with a typed draft: rendering alone changes nothing.
         let mut state = ChatState::new();
         state.draft = "not sent yet".to_string();
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_ai_chat_panel(ctx, &mut state);
         });
         assert_eq!(state.draft, "not sent yet");
@@ -755,7 +755,7 @@ mod tests {
         state.draft = "hello".to_string();
         assert!(state.send());
         let before = state.clone();
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_ai_chat_panel(ctx, &mut state);
             // The Ui-level entry point renders the same content.
             egui::CentralPanel::default().show(ctx, |ui| {

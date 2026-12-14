@@ -332,7 +332,7 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
         }
         ui.add(
             Slider::new(&mut track.gain_db, MIN_GAIN_DB..=MAX_GAIN_DB)
-                .clamp_to_range(true)
+                .clamping(egui::SliderClamping::Always)
                 .show_value(true)
                 .custom_formatter(|v, _| format!("{v:+.1} dB")),
         );
@@ -368,7 +368,7 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
     ui.add(
         Slider::new(&mut state.master_gain_db, MIN_GAIN_DB..=MAX_GAIN_DB)
             .text("Master")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:+.1} dB")),
     );

@@ -139,7 +139,7 @@ impl AutosaveState {
         }
         let remaining_ms = self.interval_ms().saturating_sub(self.elapsed_ms(now_ms));
         // Ceil(ms / 1000) written to avoid overflowing near u64::MAX.
-        Some(remaining_ms / MS_PER_SEC + u64::from(remaining_ms % MS_PER_SEC != 0))
+        Some(remaining_ms / MS_PER_SEC + u64::from(!remaining_ms.is_multiple_of(MS_PER_SEC)))
     }
 
     /// `interval_sec` in milliseconds, saturating at `u64::MAX` instead

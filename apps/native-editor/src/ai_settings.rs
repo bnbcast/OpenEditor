@@ -533,7 +533,7 @@ mod tests {
         let state_before = state.clone();
 
         let mut changed = true;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             // Side panel before the central panel in the same frame.
             show_ai_settings_panel(ctx, &mut settings, &mut state);
             egui::CentralPanel::default().show(ctx, |ui| {

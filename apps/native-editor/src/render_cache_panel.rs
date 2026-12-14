@@ -1014,7 +1014,7 @@ mod tests {
         state.last_message = Some("Cleared 0 B from the render cache.".to_string());
 
         let ctx = egui::Context::default();
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_cache_panel(ui, &mut state);
                 render_render_cache_panel(ui, &mut state);

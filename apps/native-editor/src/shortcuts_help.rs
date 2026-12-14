@@ -168,13 +168,13 @@ mod tests {
         let ctx = Context::default();
 
         let mut open = false;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_shortcuts_help(ctx, &mut open);
         });
         assert!(!open, "closed help window must stay closed");
 
         let mut open = true;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_shortcuts_help_with(ctx, &mut open, &|key: &str| key.to_owned());
         });
         assert!(open, "rendering without a close click keeps the window open");

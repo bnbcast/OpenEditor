@@ -125,6 +125,9 @@ jobs:
       # the exe discovery (recursive search for openeditor-native.exe under
       # target/release, excluding deps/, instead of a flat glob excluding
       # bundle/ and the ffmpeg sidecar) and the summary heading.
+      # Diagnostics: stdout/stderr are redirected to $RUNNER_TEMP logs and
+      # printed (tail) on early exit/at step end with the crash log if
+      # present; an always() upload preserves them even when smoke fails.
       - name: Smoke launch built exe (process/title only, no screenshot)
         shell: powershell
         timeout-minutes: 2
@@ -149,7 +152,10 @@ jobs:
           }
           $exe = $exeItem.FullName
           Write-Host "Smoke launching $exe"
-          $proc = Start-Process -FilePath $exe -PassThru
+          $smokeStdout = "$env:RUNNER_TEMP\smoke-stdout.log"
+          $smokeStderr = "$env:RUNNER_TEMP\smoke-stderr.log"
+          $crashLog = "$env:APPDATA\OpenEditorNative\crashes\crash.log"
+          $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr
           Write-Host "Started process Id=$($proc.Id)"
           $failure = $null
           $sawWindow = $false
@@ -201,11 +207,47 @@ jobs:
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             try { Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
           }
+          # Diagnostics epilogue: runs on early-exit failure and on success
+          # (before the exit 1 below), after the process has stopped so the
+          # redirected logs are flushed and unlocked.
+          foreach ($logSpec in @(
+            @{ Label = "smoke stdout (tail 120)"; Path = $smokeStdout },
+            @{ Label = "smoke stderr (tail 120)"; Path = $smokeStderr }
+          )) {
+            Write-Host "--- $($logSpec.Label): $($logSpec.Path) ---"
+            if (Test-Path $logSpec.Path) {
+              Get-Content -Path $logSpec.Path -Tail 120 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host "no smoke log found at $($logSpec.Path)"
+            }
+          }
+          Write-Host "--- crash log (tail 120): $crashLog ---"
+          if (Test-Path $crashLog) {
+            Get-Content -Path $crashLog -Tail 120 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+          } else {
+            Write-Host "no crash log found (process died without panic hook entry)"
+          }
+          # Copy logs into workspace-relative smoke-diagnostics/ for the
+          # following always() upload step (upload-artifact needs paths).
+          $diagDir = "smoke-diagnostics"
+          New-Item -ItemType Directory -Force -Path $diagDir | Out-Null
+          if (Test-Path $smokeStdout) { Copy-Item -Path $smokeStdout -Destination (Join-Path $diagDir "smoke-stdout.log") -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $smokeStderr) { Copy-Item -Path $smokeStderr -Destination (Join-Path $diagDir "smoke-stderr.log") -Force -ErrorAction SilentlyContinue }
+          if (Test-Path $crashLog) { Copy-Item -Path $crashLog -Destination (Join-Path $diagDir "crash.log") -Force -ErrorAction SilentlyContinue }
           if ($failure) {
             Write-Host "::error::$failure"
             exit 1
           }
           Write-Host "Smoke launch passed: window title '$title', WorkingSet64=$workingSet64 bytes"
+
+      - name: Upload smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-smoke-diagnostics
+          if-no-files-found: warn
+          retention-days: 7
+          path: smoke-diagnostics/
 
       # Stage flat copies + checksums (mirrors tauri-desktop.yml) so the
       # release assets and SHA256SUMS.txt agree on bare filenames.

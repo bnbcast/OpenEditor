@@ -46,9 +46,9 @@ welcome screen.
 Preview, waveform/media probing and export shell out to `ffmpeg`, looked
 up as `OPENREEL_FFMPEG`, then `OPENREEL_FFMPEG_PATH` /
 `OPENEDITOR_FFMPEG_PATH`, then bare `ffmpeg` on `PATH`
-(`src/preview.rs`). There is no committed `Cargo.lock` for this crate
-yet, so builds intentionally use plain `cargo` (no `--locked` /
-`--offline`), matching CI.
+(`src/preview.rs`). This crate's `Cargo.lock` is committed, but
+`apps/editor-core/Cargo.lock` is not yet, so builds intentionally use
+plain `cargo` (no `--locked` / `--offline`), matching CI.
 
 ### CI workflows
 
@@ -172,9 +172,13 @@ the tracking document for what is actually done.
 - **`apps/editor-core`** is a standalone, Tauri-free core crate
   (serde/serde_json + std only: default-path export argv builder and
   ffmpeg-probe stderr parsers) intended to be shared by the desktop
-  shells. **This crate does not depend on it yet** — there is no path
-  dependency in `Cargo.toml`; `native-check.yml` gates `editor-core`
-  alongside this crate now so a future path dependency is covered.
+  shells. **This crate depends on it** via the path dependency
+  `editor-core = { path = "../editor-core" }` in `Cargo.toml` —
+  currently for probe-output parsing only
+  (`editor_core::probe::parse_ffmpeg_probe` in `media_pool.rs`):
+  `editor-core` is pure text (no process spawn / I/O), so spawning
+  `ffprobe`/`ffmpeg` stays in `media_pool`. `native-check.yml` gates
+  `editor-core` alongside this crate.
 
 ## Known limits
 
@@ -183,9 +187,10 @@ the tracking document for what is actually done.
   deliberately installed toolchain — and **CI (`native-check.yml`) is
   the compile/test gate** until then. Nothing here has been verified by
   a local build.
-- **No committed `Cargo.lock`** for this crate yet: CI builds use plain
-  `cargo` (no `--locked`), so dependency resolution can drift between
-  runs.
+- **This crate's `Cargo.lock` is committed; `apps/editor-core`'s is
+  not yet:** CI builds use plain `cargo` (no `--locked`) for both
+  until the `editor-core` lock lands (see `native-check.yml`), so
+  `editor-core` dependency resolution can drift between runs.
 - **Clippy is report-only** in CI (`continue-on-error`, no `-D
   warnings`); `cargo test` is the must-pass gate.
 - **Not at parity — many panels are prototypes/state-only.** As noted

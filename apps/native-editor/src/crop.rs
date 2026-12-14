@@ -75,7 +75,7 @@ pub fn clamp_edge(value: f32) -> f32 {
 /// the pair's ratio; in-range pairs are untouched.
 fn sanitize_pair(low_edge: &mut f32, high_edge: &mut f32) {
     let sum = *low_edge + *high_edge;
-    if sum > MAX_EDGE_PAIR_FRACTION && sum > 0.0 {
+    if sum > MAX_EDGE_PAIR_FRACTION {
         let scale = MAX_EDGE_PAIR_FRACTION / sum;
         *low_edge *= scale;
         *high_edge *= scale;
@@ -491,7 +491,7 @@ pub fn render_crop_panel(
         ui.add(
             Slider::new(value, MIN_EDGE_FRACTION..=max)
                 .text(text)
-                .clamp_to_range(true)
+                .clamping(egui::SliderClamping::Always)
                 .show_value(true)
                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
         );
@@ -668,6 +668,22 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_pair_at_zero_and_at_the_limit_is_untouched() {
+        // Sum exactly 0.0 and exactly `MAX_EDGE_PAIR_FRACTION`
+        // (`MAX / 2 + MAX / 2` is exact in `f32`): the `>` bound
+        // leaves both pairs unchanged.
+        let mut low = 0.0;
+        let mut high = 0.0;
+        sanitize_pair(&mut low, &mut high);
+        assert_eq!((low, high), (0.0, 0.0));
+
+        let half = MAX_EDGE_PAIR_FRACTION / 2.0;
+        let (mut low, mut high) = (half, half);
+        sanitize_pair(&mut low, &mut high);
+        assert_eq!((low, high), (half, half));
+    }
+
+    #[test]
     fn sanitize_pair_just_over_the_limit_lands_on_the_limit() {
         // left + right = 1.0 was all it took to be over-full.
         let rect = CropRect { left: 0.5, top: 0.25, right: 0.5, bottom: 0.25 }.sanitized();
@@ -799,7 +815,7 @@ mod tests {
         let fitted = fit_aspect(CropRect::default(), AspectPreset::Portrait9x16, 1920.0, 1080.0);
         assert_rect_close(
             fitted,
-            CropRect { left: 0.341796875, top: 0.0, right: 0.341796875, bottom: 0.0 },
+            CropRect { left: 0.341_796_88, top: 0.0, right: 0.341_796_88, bottom: 0.0 },
             "9:16 in 1920x1080",
         );
         assert_close(visible_aspect(fitted, 1920.0, 1080.0), 9.0 / 16.0, "pixel aspect");
@@ -827,7 +843,7 @@ mod tests {
         let fitted = fit_aspect(CropRect::default(), AspectPreset::Landscape16x9, 1080.0, 1920.0);
         assert_rect_close(
             fitted,
-            CropRect { left: 0.0, top: 0.341796875, right: 0.0, bottom: 0.341796875 },
+            CropRect { left: 0.0, top: 0.341_796_88, right: 0.0, bottom: 0.341_796_88 },
             "16:9 in 1080x1920",
         );
 
@@ -862,7 +878,7 @@ mod tests {
         let fitted = fit_aspect(rect, AspectPreset::Portrait9x16, 1920.0, 1080.0);
         assert_rect_close(
             fitted,
-            CropRect { left: 0.305078125, top: 0.2, right: 0.505078125, bottom: 0.2 },
+            CropRect { left: 0.305_078_12, top: 0.2, right: 0.505_078_14, bottom: 0.2 },
             "9:16 inside cropped rect",
         );
     }

@@ -246,7 +246,7 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
         enabled,
         Slider::new(&mut state.brightness, MIN_ADJUSTMENT..=MAX_ADJUSTMENT)
             .text("Brightness")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:+.0}")),
     );
@@ -254,7 +254,7 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
         enabled,
         Slider::new(&mut state.contrast, MIN_ADJUSTMENT..=MAX_ADJUSTMENT)
             .text("Contrast")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:+.0}")),
     );
@@ -262,7 +262,7 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
         enabled,
         Slider::new(&mut state.saturation, MIN_ADJUSTMENT..=MAX_ADJUSTMENT)
             .text("Saturation")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:+.0}")),
     );
@@ -270,7 +270,7 @@ pub fn render_effects_panel(ui: &mut Ui, state: &mut EffectState) {
         enabled,
         Slider::new(&mut state.blur_px, MIN_BLUR_PX..=MAX_BLUR_PX)
             .text("Blur")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:.0} px")),
     );

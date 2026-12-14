@@ -732,7 +732,7 @@ mod tests {
         let ctx = Context::default();
         let ada = participant("Ada Lovelace", "#e5484d", true);
         let blank = participant("  ", "", false);
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 paint_avatar(ui.painter(), Pos2::new(20.0, 20.0), 14.0, &ada);
                 paint_avatar_initials(
@@ -760,7 +760,7 @@ mod tests {
         state.add_participant(participant("Grace Hopper", "#30a46c", false));
         let before = state.clone();
 
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_presence_panel(ui, &mut state);
                 render_presence_panel(ui, &mut state);
@@ -773,7 +773,7 @@ mod tests {
         // the empty-list label paths).
         let mut empty = PresenceState::default();
         assert!(!empty.connect());
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_presence_panel(ui, &mut empty);
             });
@@ -788,13 +788,13 @@ mod tests {
         let mut state = PresenceState::default();
 
         let mut open = false;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_presence_window(ctx, &mut open, &mut state);
         });
         assert!(!open, "closed window must stay closed");
 
         let mut open = true;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_presence_window(ctx, &mut open, &mut state);
         });
         assert!(open, "rendering without a close click keeps the window open");

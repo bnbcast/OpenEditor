@@ -621,13 +621,13 @@ pub fn track_display_name(names: &BTreeMap<usize, String>, track: usize) -> Stri
 /// Whether `tracks[track]` is muted. Out-of-range tracks read as
 /// unmuted. Pure.
 pub fn track_is_muted(tracks: &[TrackMixerState], track: usize) -> bool {
-    tracks.get(track).map_or(false, |t| t.muted)
+    tracks.get(track).is_some_and(|t| t.muted)
 }
 
 /// Whether `tracks[track]` is soloed. Out-of-range tracks read as
 /// unsoloed. Pure.
 pub fn track_is_soloed(tracks: &[TrackMixerState], track: usize) -> bool {
-    tracks.get(track).map_or(false, |t| t.soloed)
+    tracks.get(track).is_some_and(|t| t.soloed)
 }
 
 /// Toggle `tracks[track].muted` and return the new value, or `None`
@@ -2864,13 +2864,13 @@ pub const PEAK_STRIP_INSET_PX: f32 = 3.0;
 /// than the slice that is actually audible/visible. The range
 /// parameters are carried now so a future source-offset-aware clip can
 /// crop here without changing callers; today they are unused.
-pub fn peaks_for_clip_range<'a>(
-    peaks: &'a [f32],
+pub fn peaks_for_clip_range(
+    peaks: &[f32],
     _clip_start_sec: f32,
     _clip_duration_sec: f32,
     _view_start_sec: f32,
     _view_end_sec: f32,
-) -> &'a [f32] {
+) -> &[f32] {
     peaks
 }
 
@@ -3482,7 +3482,7 @@ pub fn timeline_ui_readonly(
         );
         painter.line_segment(
             [Pos2::new(ruler_rect.min.x, ruler_rect.max.y), ruler_rect.max],
-            Stroke::new(1.0, Color32::from_rgb(70, 70, 80)),
+            Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
         );
 
         // Track row backgrounds.
@@ -3500,7 +3500,7 @@ pub fn timeline_ui_readonly(
                     Pos2::new(row.min.x, row.max.y),
                     Pos2::new(row.max.x, row.max.y),
                 ],
-                Stroke::new(1.0, Color32::from_rgb(52, 52, 60)),
+                Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 60)),
             );
         }
 
@@ -3526,7 +3526,7 @@ pub fn timeline_ui_readonly(
             painter.rect_stroke(
                 header_rect,
                 Rounding::ZERO,
-                Stroke::new(1.0, Color32::from_black_alpha(90)),
+                Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
             );
             painter.text(
                 Pos2::new(
@@ -3550,7 +3550,7 @@ pub fn timeline_ui_readonly(
                 painter.rect_stroke(
                     button_rect,
                     Rounding::same(2.0),
-                    Stroke::new(1.0, Color32::from_black_alpha(120)),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
                 );
                 painter.text(
                     button_rect.center(),
@@ -3570,7 +3570,7 @@ pub fn timeline_ui_readonly(
                 Pos2::new(origin_x, canvas.min.y),
                 Pos2::new(origin_x, canvas.max.y),
             ],
-            Stroke::new(1.0, Color32::from_rgb(70, 70, 80)),
+            Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80)),
         );
 
         // Ruler ticks + timecode labels.
@@ -3590,7 +3590,7 @@ pub fn timeline_ui_readonly(
                         Pos2::new(x, ruler_rect.max.y),
                         Pos2::new(x, ruler_rect.max.y - 5.0),
                     ],
-                    Stroke::new(1.0, Color32::from_rgb(110, 110, 122)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 122)),
                 );
                 tick += minor_step;
                 count += 1;
@@ -3606,7 +3606,7 @@ pub fn timeline_ui_readonly(
                         Pos2::new(x, ruler_rect.max.y),
                         Pos2::new(x, ruler_rect.max.y - 10.0),
                     ],
-                    Stroke::new(1.0, Color32::from_rgb(170, 170, 182)),
+                    Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 182)),
                 );
                 painter.text(
                     Pos2::new(x + 3.0, ruler_rect.min.y + 3.0),
@@ -3642,12 +3642,12 @@ pub fn timeline_ui_readonly(
                     Pos2::new(x, marker_center_y),
                     Pos2::new(x, ruler_rect.max.y),
                 ],
-                Stroke::new(1.0, fill),
+                Stroke::new(1.0_f32, fill),
             );
             painter.add(Shape::convex_polygon(
                 marker_diamond_points(x, marker_center_y, MARKER_DIAMOND_HALF_SIZE_PX).to_vec(),
                 fill,
-                Stroke::new(1.0, Color32::from_black_alpha(120)),
+                Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
             ));
             let response = ui.interact(
                 marker_hit_rect(x, ruler_rect),
@@ -3729,25 +3729,25 @@ pub fn timeline_ui_readonly(
                 painter.add(Shape::convex_polygon(
                     diamond.to_vec(),
                     Color32::WHITE,
-                    Stroke::new(1.0, Color32::from_black_alpha(160)),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
                 ));
             }
             if is_selected {
                 painter.rect_stroke(
                     rect,
                     Rounding::same(3.0),
-                    Stroke::new(2.0, Color32::WHITE),
+                    Stroke::new(2.0_f32, Color32::WHITE),
                 );
             } else {
                 painter.rect_stroke(
                     rect,
                     Rounding::same(3.0),
-                    Stroke::new(1.0, Color32::from_black_alpha(90)),
+                    Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
                 );
             }
             if is_primary {
                 // Trim grab-zone hints just inside both edges.
-                let handle_stroke = Stroke::new(2.0, Color32::from_white_alpha(160));
+                let handle_stroke = Stroke::new(2.0_f32, Color32::from_white_alpha(160));
                 painter.line_segment(
                     [
                         Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
@@ -3786,7 +3786,7 @@ pub fn timeline_ui_readonly(
                 Pos2::new(playhead_x, canvas.min.y),
                 Pos2::new(playhead_x, canvas.max.y),
             ],
-            Stroke::new(2.0, playhead_color),
+            Stroke::new(2.0_f32, playhead_color),
         );
         let marker = Shape::convex_polygon(
             vec![

@@ -166,7 +166,7 @@ pub fn render_speed_panel(ui: &mut Ui, state: &mut SpeedState) {
     ui.add(
         Slider::new(&mut state.rate, MIN_RATE..=MAX_RATE)
             .text("Speed")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:.2}×")),
     );
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(s.rate, DEFAULT_RATE);
         assert!(!s.reverse);
         assert!(s.pitch_correct);
-        assert!(MIN_RATE < DEFAULT_RATE && DEFAULT_RATE < MAX_RATE);
+        const { assert!(MIN_RATE < DEFAULT_RATE && DEFAULT_RATE < MAX_RATE) };
         assert_eq!(s.selected_preset(), Some(1.0));
     }
 

@@ -434,10 +434,7 @@ pub fn build_srt(cues: &[CaptionCueView]) -> String {
                     // Sanitize like the VTT path: trim padding and replace
                     // CR/LF with spaces so a newline (e.g. "\n\n") in the
                     // speaker name cannot break the SRT block.
-                    let speaker = speaker
-                        .trim()
-                        .replace('\r', " ")
-                        .replace('\n', " ");
+                    let speaker = speaker.trim().replace(['\r', '\n'], " ");
                     format!("{speaker}: {body}")
                 }
                 _ => body,
@@ -474,7 +471,7 @@ pub fn build_vtt(cues: &[CaptionCueView]) -> String {
             let body = escape_vtt_text(&body);
             let payload = match &cue.speaker {
                 Some(speaker) if !speaker.trim().is_empty() => {
-                    let name = escape_vtt_text(&speaker.replace('\r', " ").replace('\n', " "));
+                    let name = escape_vtt_text(&speaker.replace(['\r', '\n'], " "));
                     format!("<v {name}>{body}</v>")
                 }
                 _ => body,

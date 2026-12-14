@@ -703,6 +703,7 @@ fn oversized_frame_error(width: usize, height: usize, max_side: usize) -> Option
 /// worker-thread/channel plumbing. Drive it with [`Self::ui`] each frame;
 /// it polls the frame channel and requests a new frame whenever the
 /// playhead crosses a frame boundary (or the source changes).
+#[derive(Default)]
 pub struct PreviewPane {
     pub transport: TransportState,
     /// Display crop painted as a UV sub-rect of the frame texture in
@@ -735,27 +736,6 @@ pub struct PreviewPane {
     /// for deriving the playback `dt` in [`Self::ui`]. Updated every
     /// `ui` call, playing or not; `None` until the first finite sample.
     prev_input_time: Option<f64>,
-}
-
-impl Default for PreviewPane {
-    fn default() -> Self {
-        Self {
-            transport: TransportState::default(),
-            crop: None,
-            grab_cancel: None,
-            source: None,
-            texture: None,
-            texture_size: [0, 0],
-            rx: None,
-            in_flight: false,
-            pending_seq: None,
-            next_seq: 0,
-            last_attempted_key: None,
-            last_error: None,
-            last_grabbed_frame: None,
-            prev_input_time: None,
-        }
-    }
 }
 
 impl PreviewPane {
@@ -1687,7 +1667,7 @@ mod tests {
             .expect("mm:ss.s shape")
             .parse()
             .expect("seconds field parses");
-        assert!(secs >= 0.0 && secs < 60.0, "{huge}");
+        assert!((0.0..60.0).contains(&secs), "{huge}");
     }
 
     #[test]

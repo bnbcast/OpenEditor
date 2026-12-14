@@ -658,7 +658,7 @@ pub fn delete_keyframe(
 /// [`Self::from_clip`] / [`Self::sync_from_clip`]; the panel does not
 /// re-read the clip every frame, so unapplied adds/deletes/edits here
 /// are not discarded implicitly.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct KeyframesPanelState {
     pub keyframes: Vec<KeyframeView>,
     /// Index into `keyframes` of the selected keyframe, if any (always
@@ -673,17 +673,6 @@ pub struct KeyframesPanelState {
     /// [`KeyframeView::apply_to_model_with_interpolation`] per existing
     /// keyframe to change a stored easing.
     pub interpolation: Interpolation,
-}
-
-impl Default for KeyframesPanelState {
-    fn default() -> Self {
-        Self {
-            keyframes: Vec::new(),
-            selected: None,
-            chosen_property: KeyframeProperty::default(),
-            interpolation: Interpolation::default(),
-        }
-    }
 }
 
 impl KeyframesPanelState {

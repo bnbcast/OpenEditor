@@ -79,9 +79,9 @@ pub fn normalize_locale(input: &str) -> &'static str {
     if normalized.is_empty() {
         return "en";
     }
-    for locale in LOCALES {
+    for &locale in LOCALES {
         if normalized.eq_ignore_ascii_case(locale) {
-            return *locale;
+            return locale;
         }
     }
     let base = normalized
@@ -92,9 +92,9 @@ pub fn normalize_locale(input: &str) -> &'static str {
     if base == "zh" {
         return "zh-CN";
     }
-    for locale in LOCALES {
+    for &locale in LOCALES {
         if base.eq_ignore_ascii_case(locale) {
-            return *locale;
+            return locale;
         }
     }
     "en"
@@ -414,7 +414,7 @@ mod tests {
         let options = i18n.available_languages();
         assert_eq!(options.len(), LOCALES.len());
         for (code, _name) in options {
-            assert!(LOCALES.contains(&code), "unknown locale in select list: {code}");
+            assert!(LOCALES.contains(code), "unknown locale in select list: {code}");
         }
         assert!(options.contains(&("zh-CN", "简体中文")));
         assert_eq!(languages(), LANGUAGE_NAMES);

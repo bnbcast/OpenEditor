@@ -580,7 +580,7 @@ pub fn render_stabilization_section(
                     MIN_SMOOTHNESS..=MAX_SMOOTHNESS,
                 )
                 .text("Smoothness")
-                .clamp_to_range(true)
+                .clamping(egui::SliderClamping::Always)
                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
             ui.label(STABILIZATION_UNAVAILABLE_NOTE);
@@ -649,7 +649,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                         &mut clip.scale_percent,
                                         MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT,
                                     )
-                                    .clamp_to_range(true)
+                                    .clamping(egui::SliderClamping::Always)
                                     .custom_formatter(|v, _| format!("{v:.0}%")),
                                 );
                                 ui.end_row();
@@ -660,7 +660,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                         &mut clip.rotation_degrees,
                                         MIN_ROTATION_DEGREES..=MAX_ROTATION_DEGREES,
                                     )
-                                    .clamp_to_range(true)
+                                    .clamping(egui::SliderClamping::Always)
                                     .custom_formatter(|v, _| format!("{v:.0}°")),
                                 );
                                 ui.end_row();
@@ -671,7 +671,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                         &mut clip.opacity,
                                         MIN_OPACITY..=MAX_OPACITY,
                                     )
-                                    .clamp_to_range(true)
+                                    .clamping(egui::SliderClamping::Always)
                                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                                 );
                                 ui.end_row();
@@ -695,7 +695,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                         ui.add(
                             Slider::new(&mut clip.volume, MIN_VOLUME..=MAX_VOLUME)
                                 .text("Volume")
-                                .clamp_to_range(true)
+                                .clamping(egui::SliderClamping::Always)
                                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                         );
                     });
@@ -722,7 +722,7 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                                 MIN_FONT_SIZE..=MAX_FONT_SIZE,
                             )
                             .text("Font size")
-                            .clamp_to_range(true)
+                            .clamping(egui::SliderClamping::Always)
                             .custom_formatter(|v, _| format!("{v:.0}px")),
                         );
 

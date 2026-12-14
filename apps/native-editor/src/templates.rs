@@ -79,9 +79,10 @@ const GRID_SPACING: f32 = 12.0;
 /// Gallery category: one of the web welcome-screen platform pills
 /// (TikTok / Instagram / YouTube / General), plus [`Self::All`], which
 /// is only a filter value — no template is categorised `All`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TemplateCategory {
     /// Filter matching every template. Never a template's own category.
+    #[default]
     All,
     TikTok,
     Instagram,
@@ -122,12 +123,6 @@ impl TemplateCategory {
     /// `All` matches everything; otherwise an exact match is required.
     pub fn matches(self, category: TemplateCategory) -> bool {
         self.is_all() || self == category
-    }
-}
-
-impl Default for TemplateCategory {
-    fn default() -> Self {
-        Self::All
     }
 }
 

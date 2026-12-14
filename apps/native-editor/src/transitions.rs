@@ -469,7 +469,7 @@ pub fn to_model(
 /// slide-vs-push distinction), `additiveDissolve` (`dissolve` is not
 /// additive blending), `morphCut`, `glitch`, and the mask/iris/checker
 /// families, which have no direct `xfade` equivalent.
-pub const XFADE_TRANSITIONS: [(TransitionKind, &'static str); 10] = [
+pub const XFADE_TRANSITIONS: [(TransitionKind, &str); 10] = [
     (TransitionKind::Crossfade, "fade"),
     (TransitionKind::DipToBlack, "fadeblack"),
     (TransitionKind::DipToWhite, "fadewhite"),
@@ -755,7 +755,7 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
     ui.add(
         Slider::new(&mut state.selected_cut, 0..=(cut_count - 1))
             .text("Cut")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true),
     );
     state.clamp_selected(cut_count);
@@ -791,7 +791,7 @@ pub fn render_transitions_panel(ui: &mut Ui, state: &mut TransitionsState, cut_c
                 MIN_DURATION_SEC..=MAX_DURATION_SEC,
             )
             .text("Duration")
-            .clamp_to_range(true)
+            .clamping(egui::SliderClamping::Always)
             .show_value(true)
             .custom_formatter(|v, _| format!("{v:.2} s")),
         );
@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(cut.kind, TransitionKind::Crossfade);
         assert_eq!(cut.duration_sec, 1.0);
         assert_eq!(cut.duration_sec, DEFAULT_DURATION_SEC);
-        assert!(MIN_DURATION_SEC < DEFAULT_DURATION_SEC && DEFAULT_DURATION_SEC < MAX_DURATION_SEC);
+        const { assert!(MIN_DURATION_SEC < DEFAULT_DURATION_SEC && DEFAULT_DURATION_SEC < MAX_DURATION_SEC) };
     }
 
     #[test]

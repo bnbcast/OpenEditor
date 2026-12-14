@@ -320,7 +320,7 @@ impl MediaItem {
 /// is set and a proxy is present (`item.proxy_path.is_some()`),
 /// otherwise the original `item.path`. Pure: no filesystem access,
 /// and the no-proxy case always falls back to the original path.
-pub fn effective_source_path<'a>(item: &'a MediaItem, use_proxy: bool) -> &'a Path {
+pub fn effective_source_path(item: &MediaItem, use_proxy: bool) -> &Path {
     match (use_proxy, item.proxy_path.as_deref()) {
         (true, Some(proxy_path)) => proxy_path,
         _ => &item.path,

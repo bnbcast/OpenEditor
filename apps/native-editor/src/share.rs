@@ -118,7 +118,7 @@ fn base_has_p_path_segment(base: &str) -> bool {
     let path_start = match authority_start {
         Some(authority_start) => {
             let rest = &base[authority_start..];
-            match rest.find(|c: char| c == '/' || c == '?' || c == '#') {
+            match rest.find(['/', '?', '#']) {
                 Some(offset) if rest[offset..].starts_with('/') => authority_start + offset,
                 _ => return false,
             }
@@ -127,7 +127,7 @@ fn base_has_p_path_segment(base: &str) -> bool {
     };
     let path = &base[path_start..];
     let path_end = path
-        .find(|c: char| c == '?' || c == '#')
+        .find(['?', '#'])
         .unwrap_or(path.len());
     let path = &path[..path_end];
     path == "p" || path.ends_with("/p")
@@ -716,7 +716,7 @@ mod tests {
         let ctx = Context::default();
         let mut state = ShareState::default();
 
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, "proj1");
                 show_share_panel_with(ui, &mut state, "proj1", &|id: &str| {
@@ -730,7 +730,7 @@ mod tests {
         // With an existing link the panel renders the field + Copy
         // button without mutating state.
         state.link = Some("https://example.test/p/proj1".to_string());
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, "proj1");
             });
@@ -746,7 +746,7 @@ mod tests {
         state.generate("proj1");
 
         // Same project: rendering keeps the generated link.
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, "proj1");
             });
@@ -756,7 +756,7 @@ mod tests {
         // Switched project without an explicit reset(): the stale
         // link is cleared by the panel instead of being shown/copied
         // under the new project.
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, "proj2");
             });
@@ -772,7 +772,7 @@ mod tests {
         // Generate is disabled for an empty id (see
         // `can_generate_link`); rendering must not store the bare
         // base URL or otherwise mutate state.
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, " / / ");
             });
@@ -782,7 +782,7 @@ mod tests {
         // A link generated for a real project is also cleared when
         // the panel is rendered with no project selected.
         state.generate("proj1");
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 show_share_panel(ui, &mut state, "");
             });
@@ -796,13 +796,13 @@ mod tests {
         let mut state = ShareState::default();
 
         let mut open = false;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_share_window(ctx, &mut open, &mut state, "proj1");
         });
         assert!(!open, "closed window must stay closed");
 
         let mut open = true;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_share_window_with(ctx, &mut open, &mut state, "proj1", &|id: &str| {
                 format!("https://example.test/{id}")
             });

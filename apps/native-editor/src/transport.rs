@@ -1026,7 +1026,7 @@ mod tests {
 
         // Space toggles play, then — crucially — an OS key-repeat of
         // Space does not toggle it back.
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::Space, false)],
                 ..Default::default()
@@ -1035,7 +1035,7 @@ mod tests {
         );
         assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
         assert!(transport.playing);
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::Space, true)],
                 ..Default::default()
@@ -1046,7 +1046,7 @@ mod tests {
         assert!(transport.playing, "repeat Space must not re-toggle");
 
         // L escalates the shuttle, K stops it.
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::L, false)],
                 ..Default::default()
@@ -1055,7 +1055,7 @@ mod tests {
         );
         assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
         assert_eq!(transport.rate, 2.0);
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::K, false)],
                 ..Default::default()
@@ -1067,7 +1067,7 @@ mod tests {
         assert_eq!(transport.rate, 1.0);
 
         // Arrow steps a frame (and repeats are allowed through).
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::ArrowRight, false)],
                 ..Default::default()
@@ -1078,7 +1078,7 @@ mod tests {
         approx(transport.playhead_sec, 1.0 / 30.0, 1e-9);
 
         // End jumps to the duration, Home back to zero.
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::End, false)],
                 ..Default::default()
@@ -1087,7 +1087,7 @@ mod tests {
         );
         assert!(handle_shortcuts(&ctx, &mut transport, &mut view));
         assert_eq!(transport.playhead_sec, 10.0);
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::Home, false)],
                 ..Default::default()
@@ -1099,7 +1099,7 @@ mod tests {
 
         // `=` zooms the timeline view in.
         let zoom_before = view.px_per_sec;
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::Equals, false)],
                 ..Default::default()
@@ -1110,7 +1110,7 @@ mod tests {
         assert_eq!(view.px_per_sec, zoom_before * ZOOM_FACTOR);
 
         // An unrelated key is not handled.
-        ctx.run(
+        let _ = ctx.run(
             RawInput {
                 events: vec![key_event(Key::A, false)],
                 ..Default::default()

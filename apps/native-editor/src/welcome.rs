@@ -64,7 +64,7 @@
 //! avoids version-specific egui APIs.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
@@ -115,18 +115,13 @@ pub const EMPTY_RECENT_TEXT: &str =
 // ---------------------------------------------------------------------
 
 /// Which top-level screen the app is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AppScreen {
     /// The welcome / project-home screen (shown at launch).
+    #[default]
     Welcome,
     /// The editor (shown once a project is created or opened).
     Editor,
-}
-
-impl Default for AppScreen {
-    fn default() -> Self {
-        Self::Welcome
-    }
 }
 
 impl AppScreen {
@@ -418,7 +413,7 @@ impl DefaultProjectState {
     /// [`Self::for_template`] for a built-in template id, or `None`
     /// when no built-in template has that id.
     pub fn for_template_id(id: &str) -> Option<Self> {
-        templates::template_by_id(id).map(|template| Self::for_template(template))
+        templates::template_by_id(id).map(Self::for_template)
     }
 
     pub fn track_count(&self) -> usize {
@@ -446,7 +441,7 @@ impl From<NewProjectSpec> for DefaultProjectState {
 
 /// Outcome of interacting with the welcome screen, returned by
 /// [`show_welcome`] / [`show_welcome_panel`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum WelcomeAction {
     /// A format card was clicked: create a project with this spec.
     NewProject(NewProjectSpec),
@@ -458,13 +453,8 @@ pub enum WelcomeAction {
     /// [`new_project_spec_for_template_id`]).
     UseTemplate(String),
     /// Nothing was chosen; stay on the welcome screen.
+    #[default]
     None,
-}
-
-impl Default for WelcomeAction {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl WelcomeAction {
@@ -1208,6 +1198,7 @@ pub fn show_welcome_panel_with_thumb_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn recent(name: &str, modified: Option<SystemTime>) -> RecentProject {
         RecentProject {

@@ -509,7 +509,7 @@ impl TextClip {
 }
 
 /// The clips visible at `time_sec`, in slice order. Pure.
-pub fn visible_clips<'a>(clips: &'a [TextClip], time_sec: f64) -> Vec<&'a TextClip> {
+pub fn visible_clips(clips: &[TextClip], time_sec: f64) -> Vec<&TextClip> {
     clips
         .iter()
         .filter(|clip| clip.is_visible_at(time_sec))
@@ -523,10 +523,7 @@ pub fn visible_clips<'a>(clips: &'a [TextClip], time_sec: f64) -> Vec<&'a TextCl
 /// a negative finite start is clamped to 0 as in [`TextClip::new`];
 /// non-finite playhead/clip times and non-positive durations are never
 /// visible).
-pub fn visible_text_clips<'a>(
-    clips: &'a [TextClip],
-    playhead_sec: f64,
-) -> Vec<&'a TextClip> {
+pub fn visible_text_clips(clips: &[TextClip], playhead_sec: f64) -> Vec<&TextClip> {
     visible_clips(clips, playhead_sec)
 }
 
@@ -1112,7 +1109,7 @@ mod tests {
             assert!(!bad.is_visible_at(0.0));
         }
         // And via the filter.
-        assert_eq!(visible_clips(&[raw.clone()], 3.0).len(), 1);
+        assert_eq!(visible_clips(std::slice::from_ref(&raw), 3.0).len(), 1);
         assert!(visible_clips(&[raw], 5.0).is_empty());
     }
 

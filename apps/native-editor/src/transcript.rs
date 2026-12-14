@@ -10,6 +10,19 @@
 //! text and flags the cue with `has_word_timing: false`, so synthetic
 //! timings are never mistaken for measured ones.
 //!
+//! Transcription backend seam (T688): [`Transcriber`] is the object-safe
+//! trait a real Whisper backend will implement, but the only backend
+//! shipped here is [`NotWiredTranscriber`], which always fails honestly
+//! with [`TranscribeError::NotWired`] naming the missing pieces
+//! (whisper.cpp/rten linking + a model file) — it never fabricates
+//! segments. The panel's Transcribe button attempts a transcription
+//! through that backend and surfaces the error in the panel state, so
+//! the UI never pretends audio was transcribed. Pure mapping helpers
+//! ([`segments_to_cues`] / [`apply_transcription`]) already convert real
+//! backend segments into cue views for whenever a backend lands;
+//! remaining real-backend work (linking, model acquisition, and audio
+//! extraction to WAV) is documented on [`Transcriber`].
+//!
 //! The view model is [`TranscriptCueView`] / [`TranscriptWordView`],
 //! projected field-for-field from [`model::Subtitle`] /
 //! [`model::SubtitleWord`] (`text`, `start_time`, `end_time`, plus the
@@ -23,6 +36,7 @@
 //!   word texts, or of its speaker name (case-insensitive);
 //! - the panel shows only matching cues while a query is active and
 //!   highlights matching words (plus the cue header) inside them.
+//!
 //! [`matching_cue_count`] counts the visible set (all cues for an empty
 //! query); [`highlighted_cue_count`] counts only cues highlighted by a
 //! non-empty query, so the two differ exactly for the empty query.
@@ -56,6 +70,7 @@
 //! this view, so VTT cues emit timing + text (+ voice tag) only.
 
 use std::cmp::Ordering;
+use std::fmt;
 
 use egui::Ui;
 
@@ -138,12 +153,28 @@ fn escape_vtt_text(text: &str) -> String {
 /// padding is not emitted raw). Returns `None` when nothing but
 /// whitespace remains, so callers fall back to plain cue text. Pure.
 fn sanitized_speaker_name(speaker: &str) -> Option<String> {
-    let cleaned = speaker.trim().replace('\r', " ").replace('\n', " ");
+    let cleaned = speaker.trim().replace(['\r', '\n'], " ");
     if cleaned.trim().is_empty() {
         None
     } else {
         Some(cleaned)
     }
+}
+
+/// Trim an optional settings-style value (model path, language): blank
+/// after trimming becomes `None`. Pure.
+fn sanitize_optional_setting(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Same as [`sanitize_optional_setting`] for an already-optional value.
+fn sanitize_optional(value: &Option<String>) -> Option<String> {
+    value.as_deref().and_then(sanitize_optional_setting)
 }
 
 // ---------------------------------------------------------------------------
@@ -590,11 +621,355 @@ pub fn build_vtt_from_model(subtitles: &[model::Subtitle]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Transcription backend seam (T688): trait + honest not-wired backend
+// ---------------------------------------------------------------------------
+//
+// A real backend still has to land all of: (a) linking whisper.cpp (or an
+// rten inference lane) and building it behind this trait, (b) model
+// acquisition/management — downloading or locating a Whisper model file
+// and validating it before inference (`model_path` in
+// [`TranscribeRequest`]), and (c) audio extraction — decoding the
+// project's audio to the WAV format the backend consumes (candidate:
+// the export-core decode path) plus threading/cancellation around the
+// potentially long inference. Until then [`NotWiredTranscriber`] is the
+// only implementation and every attempt fails with
+// [`TranscribeError::NotWired`]; no segments are ever synthesized.
+
+/// One transcribed segment as returned by a [`Transcriber`] backend:
+/// a time span plus its text (and speaker, when diarization produced
+/// one). This is the backend's output shape, distinct from the panel's
+/// [`TranscriptCueView`]; use [`segments_to_cues`] to map between them.
+///
+/// Sanitizing rule (see [`TranscriptSegment::sanitized`]): times go
+/// through the module's `sanitize_sec` (negative/non-finite become
+/// `0.0`), text is trimmed, speaker is cleaned via
+/// `sanitized_speaker_name` (blank becomes `None`), and a segment whose
+/// sanitized end is not strictly after its start, or whose text is
+/// blank, is **dropped** (`None`) rather than clamped — clamping would
+/// invent a duration the backend never reported.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TranscriptSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    pub speaker: Option<String>,
+}
+
+impl TranscriptSegment {
+    /// Sanitizing constructor: returns `None` when the segment does not
+    /// survive sanitizing (blank text, or sanitized end <= start; see
+    /// [`Self::sanitized`]).
+    pub fn new(
+        start_sec: f64,
+        end_sec: f64,
+        text: impl Into<String>,
+        speaker: Option<String>,
+    ) -> Option<Self> {
+        Self {
+            start_sec,
+            end_sec,
+            text: text.into(),
+            speaker,
+        }
+        .sanitized()
+    }
+
+    /// A sanitized copy of this segment, or `None` when it must be
+    /// dropped: text blank after trimming, or sanitized end not
+    /// strictly after sanitized start. Times are cleaned with the
+    /// module's `sanitize_sec` rule (negative/non-finite become `0.0`,
+    /// so e.g. a `NaN` start with a valid end becomes `0.0` while a
+    /// `NaN` end becomes `0.0` and then drops the segment). Text is
+    /// trimmed (internal whitespace/newlines preserved); speaker is
+    /// trimmed with `\r`/`\n` flattened to spaces, blank becomes
+    /// `None`. Pure.
+    pub fn sanitized(&self) -> Option<Self> {
+        let start_sec = sanitize_sec(self.start_sec);
+        let end_sec = sanitize_sec(self.end_sec);
+        let text = self.text.trim().to_string();
+        if text.is_empty() || end_sec <= start_sec {
+            return None;
+        }
+        Some(Self {
+            start_sec,
+            end_sec,
+            text,
+            speaker: self
+                .speaker
+                .as_deref()
+                .and_then(sanitized_speaker_name),
+        })
+    }
+
+    /// Whether this segment survives sanitizing (see [`Self::sanitized`]).
+    pub fn is_valid(&self) -> bool {
+        self.sanitized().is_some()
+    }
+}
+
+/// What a transcription attempt needs: the WAV file to transcribe and
+/// the optional language / model overrides. Paths stay plain strings so
+/// the trait stays storage-agnostic (same choice as voiceover's
+/// `RecordedTake.path`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TranscribeRequest {
+    /// WAV file to transcribe (trimmed by [`Self::new`]; `""` when
+    /// unset, which a real backend must report as
+    /// [`TranscribeError::AudioMissing`]).
+    pub wav_path: String,
+    /// BCP-47 language override; `None` = backend auto-detect.
+    pub language: Option<String>,
+    /// Whisper model file; `None` = let the backend pick its default
+    /// model. A configured-but-missing path must surface as
+    /// [`TranscribeError::ModelMissing`].
+    pub model_path: Option<String>,
+}
+
+impl TranscribeRequest {
+    /// Sanitizing constructor: `wav_path` is trimmed, `language` and
+    /// `model_path` are trimmed with blank becoming `None`.
+    pub fn new(
+        wav_path: impl Into<String>,
+        language: Option<String>,
+        model_path: Option<String>,
+    ) -> Self {
+        Self {
+            wav_path: wav_path.into().trim().to_string(),
+            language: sanitize_optional(&language),
+            model_path: sanitize_optional(&model_path),
+        }
+    }
+
+    /// A sanitized copy of this request (see [`Self::new`]); backends
+    /// should work from this so struct-literal requests with padded or
+    /// blank fields behave the same as constructor-built ones. Pure.
+    pub fn sanitized(&self) -> Self {
+        Self::new(
+            self.wav_path.clone(),
+            self.language.clone(),
+            self.model_path.clone(),
+        )
+    }
+}
+
+/// Typed transcription failure. `code()` gives the stable native
+/// machine code for logging/UI branching; the wrapped string is the
+/// human-readable detail (a generic fallback is shown when blank).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscribeError {
+    /// No transcription backend is wired yet (see
+    /// [`NotWiredTranscriber`]); the message names the missing pieces.
+    NotWired(String),
+    /// The configured Whisper model file is missing/unusable.
+    ModelMissing(String),
+    /// The WAV file to transcribe is missing/unusable.
+    AudioMissing(String),
+    /// Any other backend failure (decode, inference, IO, ...).
+    Failed(String),
+}
+
+impl TranscribeError {
+    /// Stable native machine code for logging/UI branching.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotWired(_) => "not-wired",
+            Self::ModelMissing(_) => "model-missing",
+            Self::AudioMissing(_) => "audio-missing",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    /// The wrapped detail message, as stored (may be blank; `Display`
+    /// substitutes a generic fallback for blank messages).
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotWired(message)
+            | Self::ModelMissing(message)
+            | Self::AudioMissing(message)
+            | Self::Failed(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for TranscribeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWired(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "{NOT_WIRED_TRANSCRIBE_MESSAGE}")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::ModelMissing(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "Whisper model file was not found.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::AudioMissing(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "Audio file was not found.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+            Self::Failed(message) => {
+                if message.trim().is_empty() {
+                    write!(f, "Transcription failed.")
+                } else {
+                    write!(f, "{message}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for TranscribeError {}
+
+/// Backend-agnostic transcription seam. Every method is object-safe,
+/// so `Box<dyn Transcriber>` works and the app/panel can hold whichever
+/// backend is wired. Implementations must return sanitized-or-dropped
+/// segments honestly: failing (not fabricating segments) when the
+/// model or audio is missing — see [`TranscribeError`]. Real-backend
+/// follow-ups (whisper.cpp/rten linking, model acquisition, audio
+/// extraction to WAV) are listed at the top of this section.
+pub trait Transcriber: Send + Sync {
+    /// Short backend name for display/logging, e.g. `"whisper (not wired)"`.
+    fn name(&self) -> &str;
+    /// Transcribe `req.wav_path` (ideally via `req.sanitized()`) into
+    /// segments. Err on not-wired, missing model/audio, or failure.
+    fn transcribe(
+        &self,
+        req: &TranscribeRequest,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError>;
+}
+
+/// Honest placeholder message for the not-wired backend: names both
+/// missing pieces (the whisper.cpp/rten lane and a model file) so the
+/// failure is actionable rather than a dead end.
+pub const NOT_WIRED_TRANSCRIBE_MESSAGE: &str = "Whisper transcription is not wired yet: \
+    the whisper.cpp/rten backend lane is not linked and no Whisper model file is \
+    loaded, so no audio was transcribed and no segments were produced.";
+
+/// Placeholder transcriber used until a real (whisper.cpp/rten) backend
+/// lands: every attempt fails honestly with
+/// [`TranscribeError::NotWired`]. Never pretends segments were produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotWiredTranscriber;
+
+impl Transcriber for NotWiredTranscriber {
+    fn name(&self) -> &str {
+        "whisper (not wired)"
+    }
+
+    fn transcribe(
+        &self,
+        _req: &TranscribeRequest,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+        Err(TranscribeError::NotWired(
+            NOT_WIRED_TRANSCRIBE_MESSAGE.to_string(),
+        ))
+    }
+}
+
+/// Map backend segments to panel cue views.
+///
+/// Semantics: each segment is sanitized first (see
+/// [`TranscriptSegment::sanitized`]); segments that do not survive
+/// (blank text, or sanitized end <= start — including `NaN` ends) are
+/// **dropped**. Survivors are sorted by start, then end (stable for
+/// ties). **Overlaps are kept as-is**: a cue is never truncated or
+/// shifted to avoid overlapping its neighbour — the segment timings
+/// are the backend's measured output and downstream exporters already
+/// sort/select independently. Ids are deterministic
+/// `"transcribed-1"`, `"transcribed-2"`, ... in sorted order (callers
+/// appending more than once, e.g. [`apply_transcription`], de-duplicate
+/// against existing cues). Words are the module's synthetic
+/// evenly-spaced words (`has_word_timing: false`) — segments carry no
+/// word timings. Speaker passes through (sanitized); language is
+/// `None` (segments carry none). Pure; never panics on bad input.
+pub fn segments_to_cues(segments: &[TranscriptSegment]) -> Vec<TranscriptCueView> {
+    let mut sanitized: Vec<TranscriptSegment> =
+        segments.iter().filter_map(|segment| segment.sanitized()).collect();
+    sanitized.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                a.end_sec
+                    .partial_cmp(&b.end_sec)
+                    .unwrap_or(Ordering::Equal)
+            })
+    });
+    sanitized
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| TranscriptCueView {
+            id: format!("transcribed-{}", index + 1),
+            start_sec: segment.start_sec,
+            end_sec: segment.end_sec,
+            text: segment.text.clone(),
+            speaker: segment.speaker.clone(),
+            language: None,
+            words: synthetic_words(&segment.text, segment.start_sec, segment.end_sec),
+            has_word_timing: false,
+        })
+        .collect()
+}
+
+/// Append transcribed `segments` to `state`'s cues, then re-sort all
+/// cues by start. Returns the number of cues actually added (segments
+/// dropped by sanitizing do not count).
+///
+/// Selection safety: appending + sorting shifts cue indices, so when
+/// at least one cue is added the word selection is cleared (a stale
+/// `(cue_index, word_index)` could otherwise point at a different
+/// word) and any previous transcribe error is cleared while a
+/// `transcribe_message` records the added count. When nothing is
+/// added, state — including the selection and any status message — is
+/// left untouched. New cue ids are de-duplicated against the cues
+/// already present, so applying the same segments twice does not
+/// produce duplicate ids. Pure state update.
+pub fn apply_transcription(
+    state: &mut TranscriptPanelState,
+    segments: &[TranscriptSegment],
+) -> usize {
+    let mut mapped = segments_to_cues(segments);
+    if mapped.is_empty() {
+        return 0;
+    }
+    for index in 0..mapped.len() {
+        let base = mapped[index].id.clone();
+        let mut suffix = 2;
+        while state.cues.iter().any(|cue| cue.id == mapped[index].id)
+            || mapped[..index].iter().any(|cue| cue.id == mapped[index].id)
+        {
+            mapped[index].id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+    }
+    let added = mapped.len();
+    state.cues.extend(mapped);
+    sort_cues(&mut state.cues);
+    state.selected_word = None;
+    state.transcribe_error = None;
+    state.transcribe_message = Some(format!("Added {added} transcribed cue(s)."));
+    added
+}
+
+// ---------------------------------------------------------------------------
 // Panel state
 // ---------------------------------------------------------------------------
 
 /// State for the transcript panel: the cue views, the raw search text, and
-/// the last clicked word as `(cue_index, word_index)` into `cues`.
+/// the last clicked word as `(cue_index, word_index)` into `cues`, plus
+/// the transcription settings/status from the T688 backend seam
+/// (`whisper_model_path` / `whisper_language` / `transcribe_message` /
+/// `transcribe_error` — added because the panel previously carried no
+/// settings or status fields and the Transcribe button needs somewhere
+/// honest to report its outcome).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TranscriptPanelState {
     pub cues: Vec<TranscriptCueView>,
@@ -604,6 +979,20 @@ pub struct TranscriptPanelState {
     /// The word most recently clicked, if any. Kept across searches; the
     /// panel highlights it whenever its cue is visible.
     pub selected_word: Option<(usize, usize)>,
+    /// Whisper model file for a future wired backend, as configured via
+    /// [`Self::set_whisper_model_path`] (trimmed; blank is `None`).
+    pub whisper_model_path: Option<String>,
+    /// BCP-47 language override for transcription, as configured via
+    /// [`Self::set_whisper_language`] (trimmed; blank is `None` =
+    /// backend auto-detect).
+    pub whisper_language: Option<String>,
+    /// Last successful transcription status (e.g. cues added by
+    /// [`apply_transcription`]); `None` when there is nothing to report.
+    pub transcribe_message: Option<String>,
+    /// Last transcription failure, as displayed (see
+    /// [`TranscribeError`]'s `Display`); `None` when the last attempt
+    /// succeeded or none was made.
+    pub transcribe_error: Option<String>,
 }
 
 impl TranscriptPanelState {
@@ -616,6 +1005,10 @@ impl TranscriptPanelState {
             cues,
             search_text: String::new(),
             selected_word: None,
+            whisper_model_path: None,
+            whisper_language: None,
+            transcribe_message: None,
+            transcribe_error: None,
         }
     }
 
@@ -626,6 +1019,10 @@ impl TranscriptPanelState {
             cues,
             search_text: String::new(),
             selected_word: None,
+            whisper_model_path: None,
+            whisper_language: None,
+            transcribe_message: None,
+            transcribe_error: None,
         }
     }
 
@@ -729,6 +1126,64 @@ impl TranscriptPanelState {
         build_vtt(&self.cues)
     }
 
+    /// Set the Whisper model path setting (trimmed; blank becomes
+    /// `None`). Pure state update.
+    pub fn set_whisper_model_path(&mut self, path: Option<String>) {
+        self.whisper_model_path = sanitize_optional(&path);
+    }
+
+    /// Set the Whisper language setting (trimmed; blank becomes
+    /// `None`, i.e. backend auto-detect). Pure state update.
+    pub fn set_whisper_language(&mut self, language: Option<String>) {
+        self.whisper_language = sanitize_optional(&language);
+    }
+
+    /// Build a [`TranscribeRequest`] from `wav_path` and this state's
+    /// Whisper settings (all sanitized). Pure.
+    pub fn transcribe_request(&self, wav_path: impl Into<String>) -> TranscribeRequest {
+        TranscribeRequest::new(
+            wav_path,
+            self.whisper_language.clone(),
+            self.whisper_model_path.clone(),
+        )
+    }
+
+    /// Clear the last transcription status/error. Pure state update.
+    pub fn clear_transcribe_status(&mut self) {
+        self.transcribe_message = None;
+        self.transcribe_error = None;
+    }
+
+    /// Append `segments` to this state's cues; see the free
+    /// [`apply_transcription`] for the full semantics.
+    pub fn apply_transcription(&mut self, segments: &[TranscriptSegment]) -> usize {
+        apply_transcription(self, segments)
+    }
+
+    /// Attempt a transcription through `transcriber` (any backend,
+    /// including a boxed one). On success the segments are applied via
+    /// [`apply_transcription`] and the added-cue count is returned;
+    /// cues are already sorted and the word selection handled there.
+    /// On failure the cues and selection are left untouched, the
+    /// error's `Display` text is stored in `transcribe_error` (and any
+    /// stale `transcribe_message` cleared), and the typed error is
+    /// returned. With [`NotWiredTranscriber`] this always fails
+    /// honestly — no segments are faked.
+    pub fn attempt_transcription(
+        &mut self,
+        transcriber: &dyn Transcriber,
+        req: &TranscribeRequest,
+    ) -> Result<usize, TranscribeError> {
+        match transcriber.transcribe(req) {
+            Ok(segments) => Ok(apply_transcription(self, &segments)),
+            Err(error) => {
+                self.transcribe_error = Some(error.to_string());
+                self.transcribe_message = None;
+                Err(error)
+            }
+        }
+    }
+
     /// Render the panel into `ui`; see [`render_transcript_panel`].
     pub fn ui(&mut self, ui: &mut Ui) -> Option<f64> {
         render_transcript_panel(ui, self)
@@ -748,7 +1203,9 @@ impl TranscriptPanelState {
 /// header returns the cue's (sanitized) start time (see
 /// [`TranscriptCueView::seek_target`] / [`TranscriptPanelState::click_cue`])
 /// without changing the word selection. Returns `None` when neither a
-/// word nor a cue header was clicked this frame.
+/// word nor a cue header was clicked this frame. The Transcribe button
+/// attempts a transcription through [`NotWiredTranscriber`] and shows
+/// the resulting status/error from state; it never fabricates cues.
 pub fn render_transcript_panel(
     ui: &mut Ui,
     state: &mut TranscriptPanelState,
@@ -776,6 +1233,29 @@ pub fn render_transcript_panel(
             state.highlighted_cue_count(),
             state.cues.len()
         ));
+    }
+
+    // T688: minimal Transcribe row. The panel has no WAV picker yet
+    // (file IO is the integrator's job, per the module docs), so the
+    // request carries no audio path; the only wired backend is
+    // `NotWiredTranscriber`, which honestly reports that the
+    // whisper.cpp/rten lane and a model file are missing. The outcome
+    // is shown from state (never faked segments).
+    let mut transcribe_clicked = false;
+    ui.horizontal(|ui| {
+        if ui.button("Transcribe").clicked() {
+            transcribe_clicked = true;
+        }
+    });
+    if transcribe_clicked {
+        let req = state.transcribe_request("");
+        let _ = state.attempt_transcription(&NotWiredTranscriber, &req);
+    }
+    if let Some(message) = &state.transcribe_message {
+        ui.label(message.as_str());
+    }
+    if let Some(error) = &state.transcribe_error {
+        ui.label(error.as_str());
     }
 
     let query = normalize_search_query(&state.search_text);
@@ -1347,5 +1827,306 @@ mod tests {
         assert_eq!(timecode_range(&cue), cue.timecode_range());
         assert_eq!(cue.seek_target(), 65.5);
         assert_eq!(cue.duration_sec(), 2.5);
+    }
+
+    // -- T688: transcription backend seam ---------------------------------------
+
+    fn segment(
+        start_sec: f64,
+        end_sec: f64,
+        text: &str,
+        speaker: Option<&str>,
+    ) -> TranscriptSegment {
+        TranscriptSegment {
+            start_sec,
+            end_sec,
+            text: text.to_string(),
+            speaker: speaker.map(str::to_string),
+        }
+    }
+
+    /// Test-only backend proving the seam applies real segments; the
+    /// production panel only ever wires `NotWiredTranscriber`.
+    struct StubTranscriber(Vec<TranscriptSegment>);
+
+    impl Transcriber for StubTranscriber {
+        fn name(&self) -> &str {
+            "stub"
+        }
+
+        fn transcribe(
+            &self,
+            _req: &TranscribeRequest,
+        ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn segment_sanitize_drops_end_not_after_start_and_blank_text() {
+        // Drop, never clamp: end <= start is not a segment.
+        assert_eq!(TranscriptSegment::new(2.0, 2.0, "x", None), None);
+        assert_eq!(TranscriptSegment::new(3.0, 1.0, "x", None), None);
+        assert_eq!(TranscriptSegment::new(0.0, 1.0, "   ", None), None);
+        assert_eq!(segment(0.0, 1.0, "  ", None).sanitized(), None);
+        assert!(!segment(1.0, 1.0, "x", None).is_valid());
+        assert!(segment(0.0, 1.0, "x", None).is_valid());
+    }
+
+    #[test]
+    fn segment_sanitize_cleans_nan_negative_and_speaker() {
+        // sanitize_sec rule: negative/non-finite become 0.0 first, then
+        // the end > start check decides validity.
+        let nan_start = segment(f64::NAN, 2.0, " hi ", Some(" Ada\nBob ")).sanitized();
+        assert_eq!(
+            nan_start,
+            Some(TranscriptSegment {
+                start_sec: 0.0,
+                end_sec: 2.0,
+                text: "hi".to_string(),
+                speaker: Some("Ada Bob".to_string()),
+            })
+        );
+        // NaN end -> 0.0 -> end <= start -> dropped.
+        assert_eq!(segment(1.0, f64::NAN, "x", None).sanitized(), None);
+        assert_eq!(segment(0.0, f64::INFINITY, "x", None).sanitized(), None);
+        // Negative start clamps to 0.0 via sanitize_sec.
+        let negative = segment(-5.0, 1.5, "x", Some("  ")).sanitized().unwrap();
+        assert_eq!(negative.start_sec, 0.0);
+        assert_eq!(negative.end_sec, 1.5);
+        // Blank speaker becomes None.
+        assert_eq!(negative.speaker, None);
+    }
+
+    #[test]
+    fn transcribe_request_sanitizes_fields() {
+        let req = TranscribeRequest::new(
+            "  audio.wav ",
+            Some("  en ".to_string()),
+            Some("   ".to_string()),
+        );
+        assert_eq!(req.wav_path, "audio.wav");
+        assert_eq!(req.language, Some("en".to_string()));
+        assert_eq!(req.model_path, None);
+        // Struct literals are cleaned by sanitized() the same way.
+        let raw = TranscribeRequest {
+            wav_path: "  a.wav\t".to_string(),
+            language: Some(" ".to_string()),
+            model_path: Some(" m.bin ".to_string()),
+        };
+        assert_eq!(
+            raw.sanitized(),
+            TranscribeRequest::new("a.wav", None, Some("m.bin".to_string()))
+        );
+    }
+
+    #[test]
+    fn transcribe_error_codes_and_display_fallbacks() {
+        assert_eq!(TranscribeError::NotWired("m".into()).code(), "not-wired");
+        assert_eq!(TranscribeError::ModelMissing("m".into()).code(), "model-missing");
+        assert_eq!(TranscribeError::AudioMissing("m".into()).code(), "audio-missing");
+        assert_eq!(TranscribeError::Failed("m".into()).code(), "failed");
+        assert_eq!(TranscribeError::Failed("boom".into()).message(), "boom");
+        assert_eq!(TranscribeError::Failed("boom".into()).to_string(), "boom");
+        // Blank messages fall back to a generic, specific sentence.
+        assert_eq!(
+            TranscribeError::NotWired(String::new()).to_string(),
+            NOT_WIRED_TRANSCRIBE_MESSAGE
+        );
+        assert!(TranscribeError::ModelMissing(" ".into())
+            .to_string()
+            .contains("model"));
+        assert!(TranscribeError::AudioMissing(String::new())
+            .to_string()
+            .contains("Audio"));
+        assert_eq!(
+            TranscribeError::Failed(String::new()).to_string(),
+            "Transcription failed."
+        );
+    }
+
+    #[test]
+    fn not_wired_transcriber_is_honest_and_object_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NotWiredTranscriber>();
+
+        let backend = NotWiredTranscriber;
+        assert_eq!(backend.name(), "whisper (not wired)");
+        let req = TranscribeRequest::new("audio.wav", None, None);
+        let error = backend.transcribe(&req).unwrap_err();
+        assert_eq!(error.code(), "not-wired");
+        match &error {
+            TranscribeError::NotWired(message) => {
+                assert!(message.contains("whisper.cpp"), "names the lane: {message}");
+                assert!(message.contains("rten"), "names the lane: {message}");
+                assert!(message.contains("model"), "names the model file: {message}");
+            }
+            other => panic!("expected NotWired, got {other:?}"),
+        }
+        let as_error: &dyn std::error::Error = &error;
+        assert_eq!(as_error.to_string(), NOT_WIRED_TRANSCRIBE_MESSAGE);
+
+        // Object safety: usable through Box<dyn Transcriber>.
+        let boxed: Box<dyn Transcriber> = Box::new(NotWiredTranscriber);
+        assert_eq!(boxed.name(), "whisper (not wired)");
+        assert_eq!(boxed.transcribe(&req).unwrap_err(), error);
+    }
+
+    #[test]
+    fn segments_to_cues_sorts_skips_invalid_and_passes_speaker() {
+        let segments = vec![
+            segment(4.0, 6.0, "later", Some("Bob")),
+            segment(0.0, 2.0, " Hello world ", Some(" Ada ")),
+            segment(2.0, 3.0, "   ", None),
+            segment(3.0, 3.0, "nope", None),
+            segment(1.0, f64::NAN, "dropped", None),
+        ];
+        let cues = segments_to_cues(&segments);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].id, "transcribed-1");
+        assert_eq!(cues[0].text, "Hello world");
+        assert_eq!(cues[0].speaker, Some("Ada".to_string()));
+        assert_eq!(cues[0].language, None);
+        assert!(!cues[0].has_word_timing, "segment words are synthetic");
+        assert_eq!(
+            cues[0].words,
+            vec![view_word("Hello", 0.0, 1.0), view_word("world", 1.0, 2.0)]
+        );
+        assert_eq!(cues[1].id, "transcribed-2");
+        assert_eq!(cues[1].start_sec, 4.0);
+        assert_eq!(cues[1].speaker, Some("Bob".to_string()));
+        assert_eq!(segments_to_cues(&[]), Vec::<TranscriptCueView>::new());
+    }
+
+    #[test]
+    fn segments_to_cues_keeps_overlaps_as_reported() {
+        // Defined semantics: overlaps are NOT clamped/truncated away.
+        let cues = segments_to_cues(&[
+            segment(1.0, 2.0, "second", None),
+            segment(0.0, 3.0, "first", None),
+        ]);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "first");
+        assert_eq!((cues[0].start_sec, cues[0].end_sec), (0.0, 3.0));
+        assert_eq!(cues[1].text, "second");
+        assert_eq!((cues[1].start_sec, cues[1].end_sec), (1.0, 2.0));
+    }
+
+    #[test]
+    fn apply_transcription_appends_sorts_and_resets_selection_safely() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 0), Some(0.0));
+        let added = apply_transcription(
+            &mut state,
+            &[
+                segment(1.0, 1.5, "inserted", None),
+                segment(9.0, 9.0, "invalid", None),
+            ],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(state.cues.len(), 4);
+        let starts: Vec<f64> = state.cues.iter().map(|cue| cue.start_sec).collect();
+        assert_eq!(starts, vec![0.0, 1.0, 2.0, 4.0]);
+        assert_eq!(state.cues[1].text, "inserted");
+        // Indices shifted under the sort, so selection must reset.
+        assert_eq!(state.selected_word, None);
+        assert_eq!(state.transcribe_error, None);
+        assert_eq!(
+            state.transcribe_message,
+            Some("Added 1 transcribed cue(s).".to_string())
+        );
+    }
+
+    #[test]
+    fn apply_transcription_with_no_valid_segments_leaves_state_untouched() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 1), Some(1.0));
+        state.transcribe_message = Some("keep".to_string());
+        let added = state.apply_transcription(&[segment(0.0, 1.0, "  ", None)]);
+        assert_eq!(added, 0);
+        assert_eq!(state.cues.len(), 3);
+        assert_eq!(state.selected_word, Some((0, 1)));
+        assert_eq!(state.transcribe_message, Some("keep".to_string()));
+    }
+
+    #[test]
+    fn apply_transcription_twice_deduplicates_ids() {
+        let mut state = TranscriptPanelState::new(vec![]);
+        let segments = vec![
+            segment(0.0, 1.0, "one", None),
+            segment(1.0, 2.0, "two", None),
+        ];
+        assert_eq!(apply_transcription(&mut state, &segments), 2);
+        assert_eq!(apply_transcription(&mut state, &segments), 2);
+        let ids: Vec<&str> = state.cues.iter().map(|cue| cue.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "transcribed-1",
+                "transcribed-1-2",
+                "transcribed-2",
+                "transcribed-2-2"
+            ]
+        );
+    }
+
+    #[test]
+    fn whisper_settings_sanitizers_and_request_builder() {
+        let mut state = TranscriptPanelState::new(vec![]);
+        state.set_whisper_model_path(Some("  models/ggml.bin ".to_string()));
+        assert_eq!(state.whisper_model_path, Some("models/ggml.bin".to_string()));
+        state.set_whisper_model_path(Some("   ".to_string()));
+        assert_eq!(state.whisper_model_path, None);
+        state.set_whisper_language(Some(" de ".to_string()));
+        assert_eq!(state.whisper_language, Some("de".to_string()));
+        state.set_whisper_language(None);
+        assert_eq!(state.whisper_language, None);
+
+        state.set_whisper_language(Some("en".to_string()));
+        state.set_whisper_model_path(Some("m.bin".to_string()));
+        let req = state.transcribe_request("  a.wav ");
+        assert_eq!(
+            req,
+            TranscribeRequest::new("a.wav", Some("en".to_string()), Some("m.bin".to_string()))
+        );
+    }
+
+    #[test]
+    fn attempt_transcription_not_wired_shows_error_and_preserves_cues() {
+        let mut state = TranscriptPanelState::new(search_fixture());
+        assert_eq!(state.click_word(0, 0), Some(0.0));
+        let boxed: Box<dyn Transcriber> = Box::new(NotWiredTranscriber);
+        let req = state.transcribe_request("a.wav");
+        let error = state.attempt_transcription(&*boxed, &req).unwrap_err();
+        assert_eq!(error.code(), "not-wired");
+        assert!(error.to_string().contains("whisper.cpp"));
+        // Nothing faked: cues and selection untouched, error surfaced.
+        assert_eq!(state.cues.len(), 3);
+        assert_eq!(state.selected_word, Some((0, 0)));
+        assert_eq!(state.transcribe_message, None);
+        let shown = state.transcribe_error.clone().expect("error shown in state");
+        assert!(shown.contains("whisper.cpp"), "shown error: {shown}");
+        assert!(shown.contains("model"), "shown error: {shown}");
+        state.clear_transcribe_status();
+        assert_eq!(state.transcribe_error, None);
+    }
+
+    #[test]
+    fn attempt_transcription_success_stub_applies_segments() {
+        let mut state = TranscriptPanelState::new(vec![]);
+        state.transcribe_error = Some("stale".to_string());
+        let boxed: Box<dyn Transcriber> = Box::new(StubTranscriber(vec![
+            segment(0.5, 1.5, "hi there", Some("Ada")),
+        ]));
+        let req = TranscribeRequest::new("a.wav", None, None);
+        assert_eq!(state.attempt_transcription(&*boxed, &req), Ok(1));
+        assert_eq!(state.cues.len(), 1);
+        assert_eq!(state.cues[0].text, "hi there");
+        assert_eq!(state.cues[0].speaker, Some("Ada".to_string()));
+        assert_eq!(state.transcribe_error, None);
+        assert_eq!(
+            state.transcribe_message,
+            Some("Added 1 transcribed cue(s).".to_string())
+        );
     }
 }

@@ -733,9 +733,10 @@ impl CaptureBackend for NotWiredBackend {
 /// Lifecycle of one voiceover take. Direct construction with dirty
 /// values (negative/NaN times, blank message) is tolerated:
 /// [`transition`] and [`VoiceoverState::sanitized`] clean it first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum VoiceoverState {
     /// No take in progress, none recorded.
+    #[default]
     Idle,
     /// Microphone open for level checking ("Check level"); the meter
     /// is live but nothing is recorded. Web phase `monitoring`.
@@ -775,12 +776,6 @@ pub enum VoiceoverState {
         /// Human-readable failure description.
         message: String,
     },
-}
-
-impl Default for VoiceoverState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 impl VoiceoverState {
@@ -2156,7 +2151,7 @@ mod tests {
 
         let ctx = Context::default();
         let mut panel = VoiceoverPanelState::new("Test Mic");
-        ctx.run(RawInput::default(), |ctx| {
+        let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
             });
@@ -2166,7 +2161,7 @@ mod tests {
 
         // While recording the render tick samples the fake meter.
         panel.record();
-        ctx.run(RawInput::default(), |ctx| {
+        let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
             });
@@ -2975,7 +2970,7 @@ mod tests {
         let ctx = Context::default();
         let mut panel = VoiceoverPanelState::default();
         panel.start_monitor();
-        ctx.run(RawInput::default(), |ctx| {
+        let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
             });
@@ -2984,7 +2979,7 @@ mod tests {
         assert!(panel.mic_level > 0.0, "fake sampler drove the monitor meter");
 
         panel.begin_countdown(3.0, PunchPlan::default());
-        ctx.run(RawInput::default(), |ctx| {
+        let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_voiceover_panel(ui, &mut panel, &|elapsed| fake_mic_level(elapsed));
             });
@@ -3000,7 +2995,7 @@ mod tests {
         saving_panel.record();
         saving_panel.tick(1.0, &|_| 0.5);
         saving_panel.begin_saving("t.wav", 1.0);
-        ctx.run(RawInput::default(), |ctx| {
+        let _ = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_voiceover_panel(ui, &mut saving_panel, &|elapsed| {
                     fake_mic_level(elapsed)

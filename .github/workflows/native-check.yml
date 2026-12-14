@@ -4,9 +4,9 @@ name: Native Check (Rust)
 # (apps/native-editor) and the editor core crate (apps/editor-core):
 # `cargo test` for both, plus report-only `cargo clippy` for
 # native-editor, on windows-latest. Runs on push to main when
-# native-editor or editor-core files change (native-editor does not
-# depend on editor-core yet, but editor-core is gated now so a future
-# path dependency is covered), plus manual workflow_dispatch. Setup below
+# native-editor or editor-core files change (native-editor depends on
+# editor-core by path for probe-output parsing, and editor-core is
+# gated alongside it), plus manual workflow_dispatch. Setup below
 # deliberately mirrors the Rust job in tauri-check.yml (same
 # actions/checkout, Rust toolchain, and Cargo cache pins) so both gates
 # compile the same way.
@@ -77,11 +77,11 @@ jobs:
           exit "$status"
 
       # Editor core crate: same plain `cargo test` rationale as above
-      # (apps/editor-core/Cargo.lock not committed yet). Native-editor does
-      # not depend on editor-core yet, but gating it here covers a future
-      # path dependency. `if: always()` so this still runs (and reports)
-      # when the native-editor test above fails instead of being skipped
-      # by the default success() gate.
+      # (apps/editor-core/Cargo.lock not committed yet). Native-editor
+      # depends on editor-core by path (probe-output parsing), so gating
+      # it here covers that dependency. `if: always()` so this still runs
+      # (and reports) when the native-editor test above fails instead of
+      # being skipped by the default success() gate.
       - name: Cargo test (editor-core)
         if: always()
         shell: bash

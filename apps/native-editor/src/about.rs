@@ -80,13 +80,13 @@ mod tests {
         let ctx = Context::default();
 
         let mut open = false;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_about_window(ctx, &mut open);
         });
         assert!(!open, "closed about window must stay closed");
 
         let mut open = true;
-        ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
             render_about_window(ctx, &mut open);
         });
         assert!(open, "rendering without a close click keeps the window open");
