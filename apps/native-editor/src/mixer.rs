@@ -101,6 +101,16 @@
 //! app feeds playhead peaks (or an audio-engine poll) into those,
 //! the painted bars honestly read silence (`0.0`, `-60` dB).
 //!
+//! Master meter override (T2849): [`MixerState::master_meter_override`]
+//! holds an optional app-supplied master tap level
+//! ([`MixerState::set_master_meter_override`] /
+//! [`MixerState::clear_master_meter_override`]) that
+//! [`master_peak_dbfs`] prefers over the derived peak. The tap is a
+//! post-master-gain programme level, so the override path applies
+//! *no* further master gain (unlike the derived path); the app
+//! remains the single owner of tap capture/decay and merely mirrors
+//! its held level here each poll — this module never decays it.
+//!
 //! Master limiter meter math (T1780): the pure helpers
 //! [`limiter_reduction_db`] / [`limiter_gain_reduction_linear`] /
 //! [`master_peak_after_gain`] quantify how far a master peak sits
@@ -108,8 +118,14 @@
 //! [`MixerState::master_limiter_enabled`] — the caller gates on
 //! that flag (see above) — and no audio path applies them yet.
 //! [`master_peak_dbfs`] / [`master_peak_label`] (T2039) expose the
-//! derived master-bus peak (loudest audible track meter, after
-//! track faders and the master gain) for display.
+//! master-bus peak for display: when
+//! [`MixerState::master_meter_override`] is `Some`, that app-supplied
+//! post-master-gain programme tap level *is* the master level (T2849
+//! — no further master gain is applied); when it is `None`, the peak
+//! is derived (loudest audible track meter, after track faders and
+//! the master gain). See [`master_peak_dbfs`] for the two paths and
+//! the single-source ownership rule (the app owns tap/decay, the
+//! mixer slot only mirrors it for paint).
 //!
 //! Track gain-automation lanes (MIGRATION 3.4.12 PARTIAL): mixer-side
 //! [`AutomationPoint`]s (`time_sec`, `value_db` — a dB *offset* from
@@ -516,11 +532,37 @@ pub fn master_peak_after_gain(peak_dbfs: f32, gain_db: f32) -> f32 {
     }
 }
 
-/// Master peak in dBFS for display (T2039): the loudest audible
-/// track's held peak meter after its fader, then the master gain.
+/// Master peak in dBFS for display (T2039; override T2849): the
+/// override level when one is set (see below), otherwise the
+/// loudest audible track's held peak meter after its fader, then
+/// the master gain.
 ///
-/// `MixerState` stores no master meter reading of its own — the
-/// only meter state is each track's
+/// Override path (`state.master_meter_override == Some(level)`,
+/// T2849): the stored linear level *is* the master-bus level —
+/// an app-supplied programme tap reading taken post-master-gain —
+/// so it is converted straight to dBFS with the same formula as
+/// [`TrackMixerState::meter_db`] (`20 * log10(max(level, 1e-6))`
+/// clamped into `-60..=0`) and **no further master gain is
+/// applied**. (Contrast the derived path below, which applies
+/// [`MixerState::master_gain_db`] on top of the per-track meters:
+/// applying it again here would double-count the gain the tap
+/// already includes.) The override wins over everything derived —
+/// track meters, mute/solo, and the master gain are all ignored,
+/// including the no-audible-tracks case — so a silent tap reads
+/// the finite `-60` dB floor ([`MIN_GAIN_DB`]), never
+/// [`SILENCE_DB`]; `-inf` is reserved for the derived path with no
+/// contributor (below). A dirty directly-written `Some(..)` is
+/// sanitized on the fly via `clamp_meter_level` (`NaN` -> silence,
+/// `+inf`/hot -> full scale), exactly like a held track meter.
+/// Single-source rule: the app shell owns tap capture and decay
+/// (it mirrors its held level in via
+/// [`MixerState::set_master_meter_override`] each poll); this slot
+/// only carries that level to the paint, and this module never
+/// decays it on its own. [`MixerState::clear_master_meter_override`]
+/// restores the derived path.
+///
+/// Derived path (`None`): `MixerState` stores no derived master
+/// meter reading of its own — the only meter state is each track's
 /// [`TrackMixerState::meter_level`] — so the master peak is
 /// derived here: for each track audible under the mute/solo rule
 /// (see [`any_soloed`] / [`TrackMixerState::is_audible`]), take
@@ -538,15 +580,23 @@ pub fn master_peak_after_gain(peak_dbfs: f32, gain_db: f32) -> f32 {
 /// T1780 helpers): whether a limiter stage follows is the
 /// caller's decision via [`MixerState::master_limiter_enabled`].
 ///
-/// With no audible tracks (empty mixer, or every track muted /
-/// solo-suppressed) there is no contributor and the result is
-/// [`SILENCE_DB`] (`-inf`). An audible but silent track instead
-/// reads the finite `-60` dB meter floor through the clamped
-/// sum. Otherwise the result is always finite and in
-/// `-60..=12` dBFS. Pure: `state` is not mutated, and fields are
-/// sanitized on the fly, so dirty directly-written values are
-/// safe.
+/// Derived path only: with no audible tracks (empty mixer, or
+/// every track muted / solo-suppressed) there is no contributor
+/// and the result is [`SILENCE_DB`] (`-inf`). An audible but
+/// silent track instead reads the finite `-60` dB meter floor
+/// through the clamped sum. Otherwise the derived result is
+/// always finite and in `-60..=12` dBFS (the override path is
+/// always finite and in `-60..=0`). Pure: `state` is not mutated,
+/// and fields are sanitized on the fly, so dirty directly-written
+/// values are safe.
 pub fn master_peak_dbfs(state: &MixerState) -> f32 {
+    // T2849 override first: the tap level is already post-master-gain,
+    // so convert it directly (same formula as `TrackMixerState::meter_db`)
+    // and apply NO further master gain.
+    if let Some(level) = state.master_meter_override {
+        let level = clamp_meter_level(level).max(1e-6);
+        return (20.0 * level.log10()).clamp(MIN_GAIN_DB, 0.0);
+    }
     let any_solo = state.any_soloed();
     let mut peak: Option<f32> = None;
     for track in &state.tracks {
@@ -1424,6 +1474,28 @@ pub struct MixerState {
     /// range and sanitising as the track faders; there is no master
     /// mute in this prototype.
     pub master_gain_db: f32,
+    /// Optional app-supplied master-bus meter override, as a linear
+    /// level in `0..=1` (T2849): `None` (every constructor) means no
+    /// override, so [`master_peak_dbfs`] derives the master peak
+    /// from the per-track meters and `master_gain_db` exactly as
+    /// before; `Some(level)` means the level *is* the master level
+    /// and wins over the derived peak (see [`master_peak_dbfs`]).
+    ///
+    /// The level is a POST-master-gain programme tap reading, so
+    /// the override path applies no further master gain. Set it via
+    /// [`MixerState::set_master_meter_override`] (sanitized into
+    /// `0..=1`, `NaN` -> `0.0`) and drop it via
+    /// [`MixerState::clear_master_meter_override`]; a dirty
+    /// directly-written `Some(..)` is likewise sanitized on the fly
+    /// by [`master_peak_dbfs`] and in place by
+    /// [`MixerState::sanitize`] (which preserves `None`).
+    ///
+    /// Runtime display state only — like `meter_level`, it is never
+    /// written to the project model, and [`MixerState::reset`]
+    /// restores `None`. Single-source rule (T2849): the app shell
+    /// owns tap capture and decay and merely mirrors its held level
+    /// here each poll; this module paints it but never decays it.
+    pub master_meter_override: Option<f32>,
     /// Whether the master limiter is enabled (`true` by default in
     /// every constructor — see the manual [`Default`] impl below,
     /// since a derived `Default` would give `false`).
@@ -1496,6 +1568,7 @@ impl Default for MixerState {
             tracks: Vec::new(),
             track_names: Vec::new(),
             master_gain_db: 0.0,
+            master_meter_override: None,
             master_limiter_enabled: true,
             automation: Vec::new(),
             playhead_sec: 0.0,
@@ -1518,6 +1591,7 @@ impl MixerState {
             tracks,
             track_names,
             master_gain_db: 0.0,
+            master_meter_override: None,
             master_limiter_enabled: true,
             automation: Vec::new(),
             playhead_sec: 0.0,
@@ -1530,7 +1604,10 @@ impl MixerState {
     /// Clamp every track gain and the master gain into `-60..=12` in
     /// place (non-finite -> `0.0`); mute/solo toggles and
     /// `master_limiter_enabled` are untouched (a `bool` needs no
-    /// clamping, so either value is preserved exactly). Automation
+    /// clamping, so either value is preserved exactly). A present
+    /// `master_meter_override` is likewise clamped into `0..=1`
+    /// (`NaN` -> `0.0`, `+inf` -> `1.0`) in place, while `None`
+    /// stays `None` (no override is invented). Automation
     /// lanes are likewise sanitized in place (see
     /// [`TrackAutomation::sanitize`]): invalid points dropped,
     /// values clamped, times sorted — lane entries themselves
@@ -1546,6 +1623,7 @@ impl MixerState {
             lane.sanitize();
         }
         self.master_gain_db = clamp_gain_db(self.master_gain_db);
+        self.master_meter_override = self.master_meter_override.map(clamp_meter_level);
         self.playhead_sec = sanitize_playhead_sec(self.playhead_sec);
     }
 
@@ -1763,6 +1841,34 @@ impl MixerState {
         dt_sec: f32,
     ) {
         tick_meters_from_peaks(self, track_peaks, time_sec, px_per_sec, dt_sec);
+    }
+
+    /// Set the master meter override from a linear programme-tap
+    /// level (T2849; see the [`MixerState::master_meter_override`]
+    /// field docs): stores `Some(level)` sanitized via
+    /// `clamp_meter_level` — clamped into `0..=1` (`NaN` -> `0.0`,
+    /// `+inf` -> `1.0`, `-inf`/negative -> `0.0`, `-0.0` normalised
+    /// to `0.0`). While set, [`master_peak_dbfs`] prefers this level
+    /// over the derived peak and applies no further master gain
+    /// (the tap is already post-master-gain). Only
+    /// `master_meter_override` changes.
+    ///
+    /// Single-source rule: the app shell owns tap capture and decay
+    /// (direct assignment on a fresh tap, exponential decay on a
+    /// stale/paused poll) and calls this each poll to mirror its
+    /// held level here for paint; nothing in this module decays the
+    /// stored override on its own.
+    pub fn set_master_meter_override(&mut self, level: f32) {
+        self.master_meter_override = Some(clamp_meter_level(level));
+    }
+
+    /// Clear the master meter override (T2849): stores `None`, so
+    /// [`master_peak_dbfs`] returns to the derived path (per-track
+    /// meters after track faders and the master gain). Clearing an
+    /// already-`None` override is a no-op. Only
+    /// `master_meter_override` changes.
+    pub fn clear_master_meter_override(&mut self) {
+        self.master_meter_override = None;
     }
 
     /// Master gain in dB, clamped on the fly via [`clamp_gain_db`].
@@ -2163,6 +2269,7 @@ pub fn mixer_state_and_bindings_from_tracks(
         tracks: bindings.iter().map(|binding| binding.state).collect(),
         track_names: track_names_from_tracks(tracks),
         master_gain_db: 0.0,
+        master_meter_override: None,
         master_limiter_enabled: true,
         automation: Vec::new(),
         playhead_sec: 0.0,
@@ -2406,9 +2513,12 @@ pub fn render_track_mixer_row(ui: &mut Ui, label: &str, track: &mut TrackMixerSt
 /// section: the master gain slider with a "Master limiter" checkbox
 /// bound directly to [`MixerState::master_limiter_enabled`] beside
 /// it, and (T2277) a master meter line under it: the
-/// [`master_peak_label`] readout with its bar (the derived peak
-/// converted back to a linear fraction via [`gain_db_to_linear`],
-/// clamped by [`meter_fill_fraction`] inside [`render_meter_bar`]).
+/// [`master_peak_label`] readout with its bar (the
+/// [`master_peak_dbfs`] peak — override when
+/// [`MixerState::master_meter_override`] is set (T2849), otherwise
+/// derived — converted back to a linear fraction via
+/// [`gain_db_to_linear`], clamped by [`meter_fill_fraction`] inside
+/// [`render_meter_bar`]).
 /// Each row's label is
 /// [`MixerState::track_display_name`] over `state.track_names`: the
 /// trimmed stored name when present and non-blank, else the
@@ -2500,8 +2610,9 @@ pub fn render_mixer_panel(ui: &mut Ui, state: &mut MixerState) {
         );
     });
 
-    // Master meter line (T2277): paint the derived master peak
-    // (loudest audible track meter after faders + master gain).
+    // Master meter line (T2277): paint the master peak (T2849:
+    // the override level when set, otherwise the derived peak —
+    // loudest audible track meter after faders + master gain).
     // Resolved to owned values first so the label/bar borrow
     // nothing from `state`; `-inf` (no audible tracks) converts to
     // `0.0` via gain_db_to_linear, hot peaks above 0 dBFS clamp to
@@ -3548,6 +3659,175 @@ mod tests {
         assert_eq!(state.tracks[0].meter_level, 0.5);
         assert_eq!(state.tracks[0].gain_db, 999.0);
         assert!(state.master_gain_db.is_nan());
+    }
+
+    // --- master meter override (T2849) -----------------------------------
+
+    #[test]
+    fn master_meter_override_wins_over_derived_and_ignores_master_gain() {
+        // Derived would read full scale (audible 1.0 meter, unity
+        // gains); the override is the master level itself.
+        let mut state = mixer_with_tracks(vec![audible_track(1.0, 0.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), 0.0);
+        state.set_master_meter_override(0.5);
+        assert_eq!(state.master_meter_override, Some(0.5));
+        approx(master_peak_dbfs(&state), -6.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -6.0 dBFS");
+        // No further master gain on the override path (the tap is
+        // already post-master-gain): any master gain — including a
+        // dirty NaN — leaves the reading untouched. The derived
+        // path would have moved it by the full gain.
+        for master_gain_db in [MIN_GAIN_DB, MAX_GAIN_DB, f32::NAN] {
+            state.master_gain_db = master_gain_db;
+            approx(master_peak_dbfs(&state), -6.020_6);
+            assert_eq!(
+                master_peak_label(&state),
+                "Peak -6.0 dBFS",
+                "master gain {master_gain_db} must not be re-applied"
+            );
+        }
+        // A quieter override still wins, over a hot derived peak.
+        state.set_master_meter_override(0.25);
+        approx(master_peak_dbfs(&state), -12.041_2);
+        assert_eq!(master_peak_label(&state), "Peak -12.0 dBFS");
+        // The override wins even with no tracks at all (derived
+        // would read SILENCE_DB): a present tap reading is honoured
+        // verbatim, and a silent tap reads the -60 dB floor — the
+        // finite meter floor, not the derived `-inf` no-contributor
+        // result.
+        let mut empty = MixerState::default();
+        empty.set_master_meter_override(1.0);
+        assert_eq!(master_peak_dbfs(&empty), 0.0);
+        assert_eq!(master_peak_label(&empty), "Peak 0.0 dBFS");
+        empty.set_master_meter_override(0.0);
+        assert_eq!(master_peak_dbfs(&empty), MIN_GAIN_DB);
+        assert_eq!(master_peak_label(&empty), "Peak -60.0 dBFS");
+        // Pure: the accessors do not rewrite a (dirty) stored override.
+        let mut dirty = MixerState::default();
+        dirty.master_meter_override = Some(2.0);
+        assert_eq!(master_peak_dbfs(&dirty), 0.0);
+        assert_eq!(dirty.master_meter_override, Some(2.0));
+    }
+
+    #[test]
+    fn master_meter_override_clear_restores_derived() {
+        let mut state = mixer_with_tracks(vec![audible_track(0.5, 0.0)], -3.0);
+        approx(master_peak_dbfs(&state), -9.020_6);
+        state.set_master_meter_override(1.0);
+        assert_eq!(master_peak_dbfs(&state), 0.0);
+        state.clear_master_meter_override();
+        assert_eq!(state.master_meter_override, None);
+        approx(master_peak_dbfs(&state), -9.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -9.0 dBFS");
+        // Clearing again is a no-op: the derived peak is unchanged.
+        state.clear_master_meter_override();
+        assert_eq!(state.master_meter_override, None);
+        approx(master_peak_dbfs(&state), -9.020_6);
+    }
+
+    #[test]
+    fn master_meter_override_setter_and_sanitize_table() {
+        // (input, stored): interior values pass through, out-of-range
+        // saturates into 0..=1, NaN -> silence, +inf -> full scale.
+        let cases: &[(f32, f32)] = &[
+            (0.0, 0.0),
+            (0.25, 0.25),
+            (1.0, 1.0),
+            (-0.5, 0.0),
+            (2.5, 1.0),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 0.0),
+        ];
+        for &(input, expected) in cases {
+            let mut state = MixerState::default();
+            state.set_master_meter_override(input);
+            assert_eq!(
+                state.master_meter_override,
+                Some(expected),
+                "setter sanitizes {input}"
+            );
+            // A dirty directly-written Some(..) sanitizes the same
+            // way in place via `sanitize`.
+            let mut dirty = MixerState::default();
+            dirty.master_meter_override = Some(input);
+            dirty.sanitize();
+            assert_eq!(
+                dirty.master_meter_override,
+                Some(expected),
+                "sanitize sanitizes {input}"
+            );
+            // ...and reads the same on the fly, before any sanitize
+            // (the `meter_db` formula; 0.0 reads exactly the floor).
+            let mut raw = MixerState::default();
+            raw.master_meter_override = Some(input);
+            let expected_dbfs = if expected == 0.0 {
+                MIN_GAIN_DB
+            } else if expected == 1.0 {
+                0.0
+            } else {
+                20.0 * expected.log10()
+            };
+            approx(master_peak_dbfs(&raw), expected_dbfs);
+        }
+        // `-0.0` normalizes to positive `0.0` (never a signed zero).
+        let mut state = MixerState::default();
+        state.set_master_meter_override(-0.0);
+        assert_eq!(
+            state.master_meter_override.map(f32::to_bits),
+            Some(0.0f32.to_bits())
+        );
+        // `sanitize` preserves `None` (it never invents an override);
+        // `reset` (via Default) restores `None`.
+        let mut state = MixerState::default();
+        state.sanitize();
+        assert_eq!(state.master_meter_override, None);
+        state.set_master_meter_override(0.5);
+        state.reset();
+        assert_eq!(state.master_meter_override, None);
+        assert_eq!(state, MixerState::default());
+    }
+
+    #[test]
+    fn master_meter_override_none_keeps_derived_goldens() {
+        // Every constructor starts with no override...
+        assert_eq!(MixerState::default().master_meter_override, None);
+        assert_eq!(MixerState::new(Vec::new()).master_meter_override, None);
+        assert_eq!(
+            mixer_state_from_tracks(&[]).master_meter_override,
+            None
+        );
+        // ...so the derived goldens are exactly as before (these
+        // mirror `master_peak_dbfs_is_loudest_audible_post_fader_peak`
+        // and `master_peak_dbfs_silence_and_no_audible_tracks`).
+        let state = MixerState::default();
+        assert_eq!(state.master_meter_override, None);
+        assert_eq!(master_peak_dbfs(&state), SILENCE_DB);
+        assert_eq!(master_peak_label(&state), "Peak -inf dBFS");
+
+        let state = mixer_with_tracks(vec![audible_track(0.0, 0.0)], 0.0);
+        assert_eq!(state.master_meter_override, None);
+        assert_eq!(master_peak_dbfs(&state), MIN_GAIN_DB);
+        assert_eq!(master_peak_label(&state), "Peak -60.0 dBFS");
+
+        let state = mixer_with_tracks(vec![audible_track(1.0, 0.0)], 0.0);
+        assert_eq!(master_peak_dbfs(&state), 0.0);
+        assert_eq!(master_peak_label(&state), "Peak 0.0 dBFS");
+
+        let state = mixer_with_tracks(vec![audible_track(0.5, 0.0)], 0.0);
+        approx(master_peak_dbfs(&state), -6.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -6.0 dBFS");
+
+        let state = mixer_with_tracks(
+            vec![audible_track(0.1, 0.0), audible_track(0.5, 0.0)],
+            -3.0,
+        );
+        approx(master_peak_dbfs(&state), -9.020_6);
+        assert_eq!(master_peak_label(&state), "Peak -9.0 dBFS");
+
+        let state = mixer_with_tracks(vec![audible_track(1.0, 12.0)], 12.0);
+        assert_eq!(master_peak_dbfs(&state), MAX_GAIN_DB);
+        assert_eq!(master_peak_label(&state), "Peak 12.0 dBFS");
     }
 
     // --- solo / mute logic ---------------------------------------------
@@ -4627,6 +4907,7 @@ mod tests {
             tracks: tracks_before.clone(),
             track_names: vec!["Lead".to_string()],
             master_gain_db: 9.0,
+            master_meter_override: None,
             master_limiter_enabled: false,
             automation: Vec::new(),
             playhead_sec: 0.0,
@@ -4737,6 +5018,7 @@ mod tests {
                 tracks: vec![track(999.0, true, false)],
                 track_names: vec![String::new()],
                 master_gain_db: f32::NAN,
+                master_meter_override: None,
                 master_limiter_enabled: enabled,
                 automation: Vec::new(),
                 playhead_sec: 0.0,
@@ -5669,6 +5951,7 @@ mod tests {
             // whitespace-only, row 2 has no stored name at all.
             track_names: vec!["  Vox  ".to_string(), "   ".to_string()],
             master_gain_db: 999.0,
+            master_meter_override: None,
             master_limiter_enabled: false,
             automation: Vec::new(),
             playhead_sec: 0.0,
@@ -5710,6 +5993,7 @@ mod tests {
             tracks: Vec::new(),
             track_names: Vec::new(),
             master_gain_db: f32::INFINITY,
+            master_meter_override: None,
             master_limiter_enabled: true,
             automation: Vec::new(),
             playhead_sec: 0.0,

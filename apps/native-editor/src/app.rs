@@ -13601,6 +13601,10 @@ impl NativeEditorApp {
                 self.mixer_master_meter_level,
                 dt_sec,
             );
+            // T2849: mirror the app-held level into the mixer slot
+            // (app decay owns, mixer paints).
+            self.mixer_state
+                .set_master_meter_override(self.mixer_master_meter_level);
             return;
         }
         let playhead_sec = self.transport.playhead_sec;
@@ -13651,6 +13655,10 @@ impl NativeEditorApp {
                 );
             }
         }
+        // T2849: mirror into the mixer slot before the window's
+        // snapshot clone (never counts as a panel edit).
+        self.mixer_state
+            .set_master_meter_override(self.mixer_master_meter_level);
     }
 
     /// Mixer panel (T727/T757): toggled window (View menu) hosting
@@ -33596,6 +33604,33 @@ impl NativeEditorApp {
                     })
                     .collect();
                 self.timeline.feed_peer_playheads(peers);
+                // T2850: peer selections (T2843 carry) resolved to
+                // mirror indices via clip_media and painted as
+                // outlines; wholesale replace prunes leavers.
+                let peer_selections: Vec<(String, Option<egui::Color32>, Vec<usize>)> = self
+                    .collab_session
+                    .peer_selections()
+                    .iter()
+                    .map(|(name, (ids, _sequence_id))| {
+                        let color = self
+                            .collab_session
+                            .state
+                            .participants
+                            .iter()
+                            .find(|p| !p.is_self && &p.name == name)
+                            .map(|p| p.color32());
+                        let indices = ids
+                            .iter()
+                            .filter_map(|id| {
+                                self.clip_media
+                                    .iter()
+                                    .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+                            })
+                            .collect();
+                        (name.clone(), color, indices)
+                    })
+                    .collect();
+                self.timeline.set_peer_selections(peer_selections);
                 // T2626: beat markers paint from the typed carrier.
                 self.timeline.feed_beat_markers_from_model(
                     self.project_file

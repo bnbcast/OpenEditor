@@ -64,6 +64,9 @@
 //! [`beat_marker_time_sec`]/[`beat_marker_x`]/
 //! [`beat_marker_tick_points`]/[`beat_marker_paint_color`] (T2626
 //! beat-marker ruler ticks),
+//! [`PeerSelectionView`]/[`peer_selection_outline_rect`]/
+//! [`peer_selections_for_clip`]/[`sanitize_peer_selection_indices`]
+//! (T2850 peer-selection outlines),
 //! [`clip_tooltip_text`], [`truncate_clip_label`],
 //! [`peaks_for_clip_range`], [`peak_bar_rects`], [`for_each_peak_bar_rect`],
 //! [`cell_rects`], [`for_each_cell_rect`], [`keyframe_diamond_points`],
@@ -254,6 +257,69 @@
 //!   each frame (see [`TimelineState::feed_peer_playheads`] /
 //!   [`TimelineState::feed_peer_playhead_snapshot`]); empty (the
 //!   default) paints nothing.
+//! - Peer selections (T2850): [`PeerSelectionView`] entries in
+//!   [`TimelineState::peer_selections`] paint a
+//!   [`PEER_SELECTION_OUTLINE_STROKE_PX`] outline in the peer's
+//!   colour just *outside* each selected clip's painted rect (see
+//!   [`peer_selection_outline_rect`]), after the local selection
+//!   outline and before the trim hints — outline only v1 (no name
+//!   tag). Web `RemoteClipSelection`
+//!   (`apps/web/src/components/editor/timeline/RemotePresence.tsx`)
+//!   paints an inset `0 0 0 2px <peer colour>` ring plus a name chip
+//!   for the first holder only; here every holder paints in feed
+//!   order (later peers stroke over earlier ones on a shared clip).
+//!   The carrier is slice *indices*, not model clip ids: the mirror
+//!   [`TimelineClip`] carries no stable id (`app.rs`'s parallel
+//!   `clip_media[i].model_clip_id` does), so the caller resolves
+//!   ids → indices app-side and feeds
+//!   [`TimelineState::set_peer_selections`] `(name, colour, indices)`
+//!   triples. The setter sanitizes like the collab presence rules
+//!   (name: controls dropped, trimmed, 64-char cap, blank →
+//!   `"Unknown"`; indices: deduped, capped at
+//!   [`PEER_SELECTION_MAX_CLIPS_PER_PEER`]; colour: absent falls back
+//!   to the [`peer_playhead_color`] name hash, the peer-playhead
+//!   precedent above). Indices past the clips slice paint nothing
+//!   (the paint loop only enumerates real clips, viewport-culled
+//!   and drag-preview-aware like the clips themselves). Empty (the
+//!   default) paints nothing. STOP-report (app.rs feed, deliberately
+//!   not done here — this widget owns no collab session or mirror
+//!   glue): beside `self.timeline.feed_peer_playheads(peers);` in
+//!   the timeline host (the session was already pumped this frame by
+//!   `poll_collab`), feed every frame:
+//!   ```ignore
+//!   let peer_selections = self
+//!       .collab_session
+//!       .peer_selections()
+//!       .iter()
+//!       .map(|(name, (ids, _sequence_id))| {
+//!           let color = self
+//!               .collab_session
+//!               .state
+//!               .participants
+//!               .iter()
+//!               .find(|p| !p.is_self && &p.name == name)
+//!               .map(|p| p.color32());
+//!           // `clip_media` is index-parallel to `timeline_clips`
+//!           // (paired pushes at the mirror rebuild), so a position
+//!           // here is a paint index; ids with no mirror row (other
+//!           // sequence, absent clip) drop out of the filter_map.
+//!           let indices = ids
+//!               .iter()
+//!               .filter_map(|id| {
+//!                   self.clip_media
+//!                       .iter()
+//!                       .position(|m| m.model_clip_id.as_deref() == Some(id.as_str()))
+//!               })
+//!               .collect();
+//!           (name.clone(), color, indices)
+//!       })
+//!       .collect::<Vec<_>>();
+//!   self.timeline.set_peer_selections(peer_selections);
+//!   ```
+//!   The wholesale replace prunes leavers/disconnects by itself (the
+//!   session drops the map entry on leave and clears it on
+//!   disconnect), exactly like the peer-playhead feed beside it;
+//!   `sequenceId` is ignored in v1.
 //! - Beat markers (T2626, MIGRATION 3.4.12 remainder):
 //!   [`crate::markers::BeatMarker`] entries (the persistence carrier
 //!   `model::TimelineBeatMarker`: `time`/`strength`/`index`/
@@ -2186,6 +2252,27 @@ pub struct TimelineState {
     /// of the frozen header gutter or outside the canvas, is
     /// skipped — so no invariant is required of the caller.
     pub peer_playheads: Vec<PeerPlayhead>,
+    /// Remote peers' clip selections to outline on the timeline
+    /// (T2850): one [`PeerSelectionView`] per remote collaborator,
+    /// carrying *resolved slice indices* into the clips slice (the
+    /// mirror [`TimelineClip`] has no stable id — resolving the
+    /// collab session's model clip ids to indices is the caller's
+    /// job, see the module docs' STOP-report). Each listed clip
+    /// paints a [`PEER_SELECTION_OUTLINE_STROKE_PX`] outline in the
+    /// peer's colour just outside its painted rect (see
+    /// [`peer_selection_outline_rect`]), in the clip paint loop
+    /// after the local selection outline — outline only v1 (no name
+    /// tag; the web `RemoteClipSelection` chip is a follow-up).
+    /// Empty by default (nothing painted, exactly the pre-T2850
+    /// behaviour); the caller owns the list and replaces it
+    /// wholesale each frame via [`Self::set_peer_selections`], which
+    /// sanitizes names/indices and resolves absent colours by name
+    /// hash — stale peers therefore prune themselves. Assigning
+    /// this pub field directly bypasses that sanitization (the
+    /// paint loop still drops indices with no enumerated clip and
+    /// skips invalid clip rects, so a stale entry paints nothing
+    /// rather than panicking).
+    pub peer_selections: Vec<PeerSelectionView>,
     /// Beat markers to paint on the ruler (T2626, MIGRATION 3.4.12
     /// remainder; native slice of web `BeatMarkerOverlay.tsx`): the
     /// typed persistence carrier [`crate::markers::BeatMarker`]
@@ -2396,6 +2483,7 @@ impl Default for TimelineState {
             markers: Vec::new(),
             transition_spans: Vec::new(),
             peer_playheads: Vec::new(),
+            peer_selections: Vec::new(),
             beat_markers: Vec::new(),
             automation_lanes: Vec::new(),
             automation_expanded: BTreeSet::new(),
@@ -2467,6 +2555,52 @@ impl TimelineState {
                 .iter()
                 .map(|(name, sec)| PeerPlayhead::new(*sec, name.clone())),
         );
+    }
+
+    /// Feed this frame's remote peer selections (T2850): replaces
+    /// [`Self::peer_selections`] wholesale — like
+    /// [`Self::feed_peer_playheads`], a peer absent from `peers`
+    /// (left / disconnected / selection cleared upstream) stops
+    /// painting immediately, so the caller feeds the full current
+    /// set every frame (see the module docs' STOP-report for the
+    /// app-side `collab_session.peer_selections()` → mirror-index
+    /// resolution). Each entry is a `(name, color, clip_indices)`
+    /// triple — indices, not model clip ids, because the mirror
+    /// clips carry no stable id here (see [`PeerSelectionView`]).
+    ///
+    /// Sanitizing setter (unlike the verbatim playhead feed), mirroring
+    /// the collab presence sanitizers: the name goes through
+    /// [`sanitize_peer_selection_name`] (controls dropped, trimmed,
+    /// [`PEER_SELECTION_NAME_MAX_CHARS`] cap, blank → `"Unknown"`, the
+    /// collab identity form) and a repeated sanitized name keeps its
+    /// first entry; colours fall back to the deterministic name hash
+    /// ([`peer_playhead_color`], the peer-playhead precedent) when
+    /// `color` is `None`; indices go through
+    /// [`sanitize_peer_selection_indices`] (deduped first-wins, capped
+    /// at [`PEER_SELECTION_MAX_CLIPS_PER_PEER`]). Entries whose indices
+    /// are all unknown paint nothing but are retained (the caller
+    /// re-resolves fresh indices every frame), and indices are *not*
+    /// range-checked here — the setter has no clips slice; the paint
+    /// loop drops them by enumerating real clips only. Feed an empty
+    /// iterator to clear.
+    pub fn set_peer_selections(
+        &mut self,
+        peers: impl IntoIterator<Item = (String, Option<Color32>, Vec<usize>)>,
+    ) {
+        let mut cleaned: Vec<PeerSelectionView> = Vec::new();
+        for (name, color, clip_indices) in peers {
+            let name = sanitize_peer_selection_name(&name);
+            if cleaned.iter().any(|view| view.name == name) {
+                continue;
+            }
+            let color = color.unwrap_or_else(|| peer_playhead_color(&name));
+            cleaned.push(PeerSelectionView {
+                name,
+                color,
+                clip_indices: sanitize_peer_selection_indices(&clip_indices),
+            });
+        }
+        self.peer_selections = cleaned;
     }
 
     /// Feed this frame's beat markers (T2626): replaces
@@ -9859,6 +9993,196 @@ pub fn peer_playhead_flag_rect(
 }
 
 // ---------------------------------------------------------------------------
+// Peer selections on the timeline (T2850; pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Maximum length (in `char`s) of a sanitized peer-selection name
+/// (T2850): mirrors `crate::collab`'s presence-name cap
+/// (`MAX_PRESENCE_NAME_CHARS`, 64), applied by
+/// [`TimelineState::set_peer_selections`] via
+/// `sanitize_peer_selection_name`.
+pub const PEER_SELECTION_NAME_MAX_CHARS: usize = 64;
+
+/// Maximum number of selected clip indices kept per peer (T2850):
+/// mirrors the collab presence cap (`MAX_PRESENCE_SELECTION_IDS` in
+/// `crate::collab`, the server's `MAX_SELECTION` in
+/// `packages/collab/src/room-core.ts` — 200), applied by
+/// [`sanitize_peer_selection_indices`], so a dirty or huge resolved
+/// selection cannot flood the paint loop.
+pub const PEER_SELECTION_MAX_CLIPS_PER_PEER: usize = 200;
+
+/// Stroke width (points) of a peer-selection outline (T2850): the
+/// web `RemoteClipSelection` ring is also 2px (`inset 0 0 0 2px`),
+/// here stroked just outside the clip rect (see
+/// [`peer_selection_outline_rect`]).
+pub const PEER_SELECTION_OUTLINE_STROKE_PX: f32 = 2.0;
+
+/// One remote collaborator's clip selection as stored on
+/// [`TimelineState::peer_selections`] (T2850): their (sanitized)
+/// name, their resolved paint colour, and the *slice indices* of
+/// the clips they have selected.
+///
+/// Indices, not model clip ids — deliberately: the mirror
+/// [`TimelineClip`] carries no stable id (only the app-side
+/// parallel `clip_media[i].model_clip_id` does), so the caller
+/// resolves the collab session's presence `selection` model ids to
+/// mirror indices app-side (see the module docs' STOP-report) and
+/// feeds them through [`TimelineState::set_peer_selections`], which
+/// sanitizes and resolves the colour. The constructors store their
+/// inputs verbatim like [`PeerPlayhead::new`] (the colour fallback
+/// hashes the name as given); the setter is the sanitizing path.
+/// Direct field assignment likewise bypasses sanitization — the
+/// paint loop still drops indices with no enumerated clip.
+///
+/// Painting (v1, outline only): each listed clip's painted rect
+/// gains a [`PEER_SELECTION_OUTLINE_STROKE_PX`] stroke in `color`
+/// just outside its bounds (see [`peer_selection_outline_rect`]),
+/// after the local selection outline. No name tag paints in v1
+/// (web's `RemoteClipSelection` name chip is a follow-up).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerSelectionView {
+    /// Peer display name (the collab/presence identity name; the
+    /// setter sanitizes it via [`sanitize_peer_selection_name`]).
+    /// Used as the colour-hash input when no explicit colour was
+    /// fed, and retained for the future name tag.
+    pub name: String,
+    /// Resolved paint colour for this peer's outlines: the explicit
+    /// presence colour when the caller fed one, else the
+    /// deterministic name hash ([`peer_playhead_color`] — the same
+    /// palette/fallback the peer playheads use, so a peer's line
+    /// and selection ring share a hue).
+    pub color: Color32,
+    /// Slice indices (into the clips slice painted by
+    /// `timeline_ui*`, the same basis as [`TimelineState::selected`])
+    /// of the clips this peer has selected. Indices at/past the
+    /// slice length paint nothing (the caller re-resolves every
+    /// frame, so they prune on the next feed).
+    pub clip_indices: Vec<usize>,
+}
+
+impl PeerSelectionView {
+    /// A peer selection with no explicit colour (name-hash fallback,
+    /// see [`Self::with_color`]): `PeerSelectionView::new(name,
+    /// clip_indices)`. Name and indices are stored verbatim — feed
+    /// through [`TimelineState::set_peer_selections`] for the
+    /// sanitizing path.
+    pub fn new(name: impl Into<String>, clip_indices: Vec<usize>) -> Self {
+        Self::with_color(name, None, clip_indices)
+    }
+
+    /// A peer selection with an optional explicit colour: `Some`
+    /// wins verbatim; `None` falls back to the deterministic label
+    /// hash ([`peer_playhead_color`] over `name` as given) — the
+    /// [`PeerPlayhead::paint_color`] precedent. Alpha is kept as
+    /// given (peer presence colours are opaque).
+    pub fn with_color(
+        name: impl Into<String>,
+        color: Option<Color32>,
+        clip_indices: Vec<usize>,
+    ) -> Self {
+        let name = name.into();
+        let color = color.unwrap_or_else(|| peer_playhead_color(&name));
+        Self {
+            name,
+            color,
+            clip_indices,
+        }
+    }
+}
+
+/// Sanitize a peer-selection name (T2850): control characters
+/// dropped, surrounding whitespace trimmed, truncated to
+/// [`PEER_SELECTION_NAME_MAX_CHARS`] chars, blank → `"Unknown"` —
+/// replicating `crate::collab`'s presence-name sanitizer (private
+/// there) so timeline-side identities match the collab session's
+/// map keys. Pure.
+fn sanitize_peer_selection_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let truncated: String = cleaned
+        .trim()
+        .chars()
+        .take(PEER_SELECTION_NAME_MAX_CHARS)
+        .collect();
+    let truncated = truncated.trim_end();
+    if truncated.is_empty() {
+        "Unknown".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+/// Sanitize peer-selected clip indices (T2850): duplicates dropped
+/// (first occurrence wins, order otherwise preserved), capped at
+/// [`PEER_SELECTION_MAX_CLIPS_PER_PEER`] entries — the
+/// `sanitize_presence_selection` shape from `crate::collab`, minus
+/// the string-token cleaning (indices need none). No range check:
+/// indices past the eventual clips slice are dropped at paint (the
+/// paint loop enumerates real clips only). Pure.
+pub fn sanitize_peer_selection_indices(indices: &[usize]) -> Vec<usize> {
+    let mut clean: Vec<usize> = Vec::new();
+    for &index in indices {
+        if clean.len() >= PEER_SELECTION_MAX_CLIPS_PER_PEER {
+            break;
+        }
+        if clean.contains(&index) {
+            continue;
+        }
+        clean.push(index);
+    }
+    clean
+}
+
+/// The peer selections covering the clip at `clip_index` (T2850), in
+/// stored (feed) order: every view whose
+/// [`PeerSelectionView::clip_indices`] contains `index`. The paint
+/// loop queries this per enumerated clip, so an index with no clip
+/// in the slice (unknown/stale) is simply never asked about and
+/// paints nothing; several peers may cover one clip and all of them
+/// paint (feed order — later strokes over earlier). Pure.
+pub fn peer_selections_for_clip<'a>(
+    selections: &'a [PeerSelectionView],
+    clip_index: usize,
+) -> Vec<&'a PeerSelectionView> {
+    selections
+        .iter()
+        .filter(|view| view.clip_indices.contains(&clip_index))
+        .collect()
+}
+
+/// Outline rect for a peer selection on a clip painted at
+/// `clip_rect` (T2850): `clip_rect` grown by half of
+/// [`PEER_SELECTION_OUTLINE_STROKE_PX`] on every side, so the
+/// egui stroke centred on this rect's path (width
+/// `PEER_SELECTION_OUTLINE_STROKE_PX`, painted by the clip paint
+/// loop) lies just *outside* the clip bounds instead of covering
+/// the clip edge or the local selection outline — the native
+/// counterpart of web `RemoteClipSelection`'s `0 0 0 2px` ring
+/// (web insets the ring inside the clip; egui has no inset shadow,
+/// and outside keeps the ring clear of the white local outline
+/// stroked on the clip edge). Per-row by construction: the caller
+/// passes the clip's own row rect (see `clip_pixel_rect` in
+/// `timeline_ui_readonly`, built on [`track_row_top_y`]), so the
+/// ring follows the clip's track, viewport culling and drag
+/// preview. `None` — the peer paints nothing — for a non-finite or
+/// empty/inverted `clip_rect`. Pure.
+pub fn peer_selection_outline_rect(clip_rect: Rect) -> Option<Rect> {
+    if !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+        || clip_rect.width() <= 0.0
+        || clip_rect.height() <= 0.0
+    {
+        return None;
+    }
+    let grow = PEER_SELECTION_OUTLINE_STROKE_PX / 2.0;
+    Some(Rect::from_min_max(
+        Pos2::new(clip_rect.min.x - grow, clip_rect.min.y - grow),
+        Pos2::new(clip_rect.max.x + grow, clip_rect.max.y + grow),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Waveform strips (pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
@@ -12543,6 +12867,29 @@ pub fn timeline_ui_readonly(
                         Rounding::same(3.0),
                         Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
                     );
+                }
+                // Peer selections (T2850): outline only v1 — a
+                // `PEER_SELECTION_OUTLINE_STROKE_PX` stroke in each
+                // covering peer's colour just outside this clip's
+                // painted rect (see `peer_selection_outline_rect`),
+                // after the local selection outline above and before
+                // the trim hints below. `rect` is the clip's painted
+                // (drag-preview-aware, viewport-culled) rect, and
+                // `peer_selections_for_clip` only matches enumerated
+                // clips — so unknown indices paint nothing, holders
+                // stack in feed order, and an empty `peer_selections`
+                // (the default) paints exactly as before T2850.
+                for peer_selection in peer_selections_for_clip(&state.peer_selections, index) {
+                    if let Some(outline_rect) = peer_selection_outline_rect(rect) {
+                        painter.rect_stroke(
+                            outline_rect,
+                            Rounding::same(3.0),
+                            Stroke::new(
+                                PEER_SELECTION_OUTLINE_STROKE_PX,
+                                peer_selection.color,
+                            ),
+                        );
+                    }
                 }
                 if is_primary {
                     // Trim grab-zone hints just inside both edges.
@@ -15626,6 +15973,238 @@ mod tests {
         state.feed_peer_playheads([PeerPlayhead::new(0.5, "Ada Lovelace")]);
         state.feed_peer_playheads([]);
         assert!(state.peer_playheads.is_empty());
+    }
+
+    #[test]
+    fn set_peer_selections_sanitizes_names_indices_colors_and_replaces_wholesale() {
+        // T2850: the sanitizing setter — collab-shaped name rules
+        // (trim, controls dropped, 64-char cap, blank -> "Unknown"),
+        // indices deduped first-wins, absent colour falls back to
+        // the peer-playhead name hash, repeated names keep the
+        // first entry, and each call replaces (never appends).
+        let mut state = TimelineState::default();
+        assert!(
+            state.peer_selections.is_empty(),
+            "default state paints no peer selections (pre-T2850 behaviour)"
+        );
+        let bob_color = Color32::from_rgb(10, 20, 30);
+        state.set_peer_selections([
+            ("  Ada Lovelace  ".to_string(), None, vec![2, 0, 2, 1]),
+            ("Bob".to_string(), Some(bob_color), vec![1, 1, 3]),
+            // Duplicate sanitized name: dropped, first entry wins.
+            ("Ada Lovelace".to_string(), Some(Color32::WHITE), vec![5]),
+            ("".to_string(), None, vec![4]),
+            // `\t` is a control char: dropped, mirroring collab.
+            ("Grace\tHopper".to_string(), None, vec![6]),
+            ("a".repeat(70), None, vec![]),
+        ]);
+        assert_eq!(state.peer_selections.len(), 5);
+        assert_eq!(state.peer_selections[0].name, "Ada Lovelace");
+        assert_eq!(state.peer_selections[0].clip_indices, vec![2, 0, 1]);
+        assert_eq!(
+            state.peer_selections[0].color,
+            peer_playhead_color("Ada Lovelace"),
+            "absent colour hashes the sanitized name (peer-playhead precedent)"
+        );
+        assert_eq!(state.peer_selections[1].color, bob_color, "explicit colour wins");
+        assert_eq!(state.peer_selections[1].clip_indices, vec![1, 3]);
+        assert_eq!(state.peer_selections[2].name, "Unknown");
+        assert_eq!(
+            state.peer_selections[2].color,
+            peer_playhead_color("Unknown")
+        );
+        assert_eq!(state.peer_selections[3].name, "GraceHopper");
+        assert_eq!(state.peer_selections[4].name, "a".repeat(64));
+        assert!(
+            state.peer_selections[4].clip_indices.is_empty(),
+            "an entry with no indices is retained (paints nothing)"
+        );
+        // Constructors store verbatim and hash the name as given.
+        assert_eq!(
+            PeerSelectionView::new("Bob", vec![1]).color,
+            peer_playhead_color("Bob")
+        );
+        assert_eq!(
+            PeerSelectionView::with_color("Bob", Some(bob_color), vec![1]).color,
+            bob_color
+        );
+        assert_eq!(
+            PeerSelectionView::with_color("Bob", None, vec![1]),
+            PeerSelectionView::new("Bob", vec![1])
+        );
+        // Wholesale replace prunes stale peers; empty clears.
+        state.set_peer_selections([("Bob".to_string(), None, vec![0])]);
+        assert_eq!(state.peer_selections.len(), 1);
+        assert_eq!(state.peer_selections[0].name, "Bob");
+        state.set_peer_selections([]);
+        assert!(state.peer_selections.is_empty());
+    }
+
+    #[test]
+    fn set_peer_selections_caps_indices_per_peer_like_collab_selection() {
+        // T2850: the per-peer cap mirrors collab's
+        // `MAX_PRESENCE_SELECTION_IDS` (200); duplicates do not
+        // consume it (the collab sanitizer's loop shape).
+        assert_eq!(PEER_SELECTION_MAX_CLIPS_PER_PEER, 200);
+        assert_eq!(PEER_SELECTION_NAME_MAX_CHARS, 64);
+        let mut state = TimelineState::default();
+        state.set_peer_selections([("Ada".to_string(), None, (0..300).collect())]);
+        assert_eq!(state.peer_selections[0].clip_indices.len(), 200);
+        assert_eq!(state.peer_selections[0].clip_indices.first(), Some(&0));
+        assert_eq!(state.peer_selections[0].clip_indices.last(), Some(&199));
+        assert_eq!(sanitize_peer_selection_indices(&[7, 7, 7, 8]), vec![7, 8]);
+        let mut many = vec![7; 500];
+        many.push(8);
+        assert_eq!(sanitize_peer_selection_indices(&many), vec![7, 8]);
+    }
+
+    #[test]
+    fn peer_selection_outline_rect_grows_outside_each_clip_row() {
+        // T2850: the 2px stroke is centred on a rect grown by half
+        // the stroke width, so it lies just outside the clip bounds
+        // on every track row (rows built with the same layout the
+        // paint loop's `clip_pixel_rect` closure uses:
+        // `track_row_top_y` + 3px inset, `TRACK_HEIGHT - 6` tall).
+        assert_eq!(PEER_SELECTION_OUTLINE_STROKE_PX, 2.0);
+        for track in 0..3 {
+            let row_top = track_row_top_y(0.0, track);
+            let clip_rect = Rect::from_min_max(
+                Pos2::new(110.0, row_top + 3.0),
+                Pos2::new(210.0, row_top + 33.0),
+            );
+            let outline =
+                peer_selection_outline_rect(clip_rect).expect("valid clip rect outlines");
+            approx(outline.min.x, 109.0);
+            approx(outline.min.y, row_top + 2.0);
+            approx(outline.max.x, 211.0);
+            approx(outline.max.y, row_top + 34.0);
+            approx(outline.width(), clip_rect.width() + PEER_SELECTION_OUTLINE_STROKE_PX);
+            approx(outline.height(), clip_rect.height() + PEER_SELECTION_OUTLINE_STROKE_PX);
+        }
+        // Invalid clip rects paint nothing: zero-width and
+        // non-finite corners are skipped.
+        assert_eq!(
+            peer_selection_outline_rect(Rect::from_min_max(
+                Pos2::new(10.0, 10.0),
+                Pos2::new(10.0, 20.0),
+            )),
+            None
+        );
+        assert_eq!(
+            peer_selection_outline_rect(Rect::from_min_max(
+                Pos2::ZERO,
+                Pos2::ZERO
+            )),
+            None
+        );
+        assert_eq!(
+            peer_selection_outline_rect(Rect::from_min_max(
+                Pos2::new(f32::NAN, 10.0),
+                Pos2::new(20.0, 20.0),
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_selection_unknown_indices_never_paint_and_holders_stack_in_feed_order() {
+        // T2850: the paint loop enumerates real clips and asks
+        // `peer_selections_for_clip` per clip, so indices with no
+        // clip in the slice (99/5/42/77 here) paint nothing, while
+        // two holders of clip 0 both paint in feed order.
+        let clips = vec![clip(0, 0.0, 4.0), clip(1, 4.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.set_peer_selections([
+            ("Ada Lovelace".to_string(), None, vec![0, 99, 5]),
+            ("Bob".to_string(), None, vec![1, 42]),
+            ("Carol".to_string(), None, vec![77]),
+            ("Dave".to_string(), None, vec![0]),
+        ]);
+        let names_for = |index: usize| {
+            peer_selections_for_clip(&state.peer_selections, index)
+                .iter()
+                .map(|view| view.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_for(0),
+            vec!["Ada Lovelace".to_string(), "Dave".to_string()]
+        );
+        assert_eq!(names_for(1), vec!["Bob".to_string()]);
+        assert!(
+            names_for(2).is_empty(),
+            "no clip 2 in the slice: the paint loop never asks, nothing paints"
+        );
+        // Paint-loop simulation over the real slice: per-clip row
+        // rect (the `clip_pixel_rect` layout) expanded by the
+        // outline geometry.
+        let mut painted: Vec<(usize, String)> = Vec::new();
+        for (index, clip) in clips.iter().enumerate() {
+            let row_top = track_row_top_y(0.0, clip.track);
+            let rect = Rect::from_min_max(
+                Pos2::new(
+                    x_at_sec(clip.start_sec, 100.0, 10.0),
+                    row_top + 3.0,
+                ),
+                Pos2::new(
+                    x_at_sec(clip.start_sec + clip.duration_sec, 100.0, 10.0),
+                    row_top + 33.0,
+                ),
+            );
+            for view in peer_selections_for_clip(&state.peer_selections, index) {
+                if peer_selection_outline_rect(rect).is_some() {
+                    painted.push((index, view.name.clone()));
+                }
+            }
+        }
+        assert_eq!(
+            painted,
+            vec![
+                (0, "Ada Lovelace".to_string()),
+                (0, "Dave".to_string()),
+                (1, "Bob".to_string()),
+            ],
+            "unknown indices 99/5/42/77 (and Carol) paint nothing"
+        );
+    }
+
+    #[test]
+    fn timeline_widget_paints_peer_selection_outlines_without_panic() {
+        use egui::{Context, RawInput};
+
+        let ctx = Context::default();
+        let clips = vec![clip(0, 0.0, 4.0), clip(1, 4.0, 4.0)];
+        let mut state = TimelineState::default();
+        state.set_peer_selections([
+            // Index 99 has no clip: skipped by enumeration, no panic.
+            ("Ada Lovelace".to_string(), None, vec![0, 99]),
+            (
+                "Bob".to_string(),
+                Some(Color32::from_rgb(52, 211, 153)),
+                vec![1],
+            ),
+            ("Carol".to_string(), None, vec![]),
+        ]);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    timeline_ui_readonly(ui, &mut state, &clips);
+                });
+            },
+        );
+        // The widget ran its paint pass (two rows sized the headers)
+        // and left the caller's selections untouched — pruning is
+        // the next feed's wholesale replace, not the paint loop's.
+        assert_eq!(state.track_mixer.len(), 2);
+        assert_eq!(state.peer_selections.len(), 3);
+        assert_eq!(state.peer_selections[0].clip_indices, vec![0, 99]);
     }
 
     #[test]
