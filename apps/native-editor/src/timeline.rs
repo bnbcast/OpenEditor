@@ -143,7 +143,20 @@
 //!   stored cut's alignment (centred
 //!   `[cut - duration / 2, cut + duration / 2]` for Center cuts,
 //!   `[cut, cut + duration]` for Start, `[cut - duration, cut]`
-//!   for End — T2413); empty (the default) paints nothing.
+//!   for End — T2413); empty (the default) paints nothing. The
+//!   movable span edges are also draggable handles (T2507, MIGRATION
+//!   3.6.4): grips of [`TRANSITION_HANDLE_W_PX`] at the span's
+//!   left/right ends (see [`transition_handle_rects`]) — both edges
+//!   for Center cuts, only the right edge for Start and only the
+//!   left for End, mirroring the pinned side of the aligned window.
+//!   The cut/alignment a span belongs to is resolved timeline-locally
+//!   from the neighbouring clip pair on its track (see
+//!   [`resolve_transition_span`]); dragging a grip reports the new
+//!   duration live as [`TimelineOutcome::preview_transition_duration`]
+//!   and on release as
+//!   [`TimelineOutcome::transition_duration_changed`] (the caller
+//!   applies it — this widget owns no transition cuts), clamped by
+//!   [`transition_duration_at_handle`].
 //! - Peer playheads (T2383): `(name, sec)` entries in
 //!   [`TimelineState::peer_playheads`] paint as a 1.5px coloured line
 //!   down the track rows (below the ruler) plus a playhead-sized
@@ -399,6 +412,14 @@ pub const SNAP_THRESHOLD_PX: f32 = 8.0;
 pub const BLADE_EDGE_EPSILON_SEC: f64 = (SNAP_THRESHOLD_PX / DEFAULT_PX_PER_SEC) as f64;
 /// Width of the left/right trim grab zones at a clip's edges, in points.
 pub const TRIM_EDGE_PX: f32 = 6.0;
+/// Width of the draggable grip at each movable edge of a painted
+/// transition span, in points (T2507): the handle rects
+/// [`transition_handle_rects`] returns sit inside the span rect at
+/// its left/right ends. Wider than [`TRIM_EDGE_PX`] because a span
+/// edge is a thin line over a clip body, so its grab zone needs the
+/// extra room to win the pointer over the clip trim/move zones
+/// underneath it.
+pub const TRANSITION_HANDLE_W_PX: f32 = 8.0;
 /// Shortest duration a trim can produce, in seconds. Clips already
 /// shorter than this keep their current duration as the floor, so a
 /// trim never shrinks them further (see [`trim_left_start_sec`]).
@@ -1257,6 +1278,67 @@ struct ClipDrag {
     mode: DragMode,
 }
 
+/// Which edge of a painted transition span a handle grip sits on
+/// (T2507): the span's left (start) or right (end) end — see
+/// [`transition_handle_rects`]. For a `Center`-aligned span both
+/// edges move symmetrically about the cut; for `Start` the left
+/// edge is pinned at the cut and only this `Right` edge is a grip,
+/// and for `End` vice versa (see
+/// [`transition_handle_edge_draggable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionHandleEdge {
+    /// Grip at the span's left end (`span_rect.min.x`).
+    Left,
+    /// Grip at the span's right end (`span_rect.max.x`).
+    Right,
+}
+
+impl TransitionHandleEdge {
+    /// Stable small index for egui widget ids (`Left` 0, `Right` 1).
+    fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
+}
+
+/// An in-progress drag of one transition-span handle grip (T2507),
+/// anchored at grab time — the cut, alignment and neighbour spans
+/// are snapshotted so a caller-side span/clip refresh mid-drag
+/// cannot feed back into the drag math, exactly as [`ClipDrag`]
+/// anchors its clip. The preview duration is recomputed per frame
+/// from the pointer via [`transition_duration_at_handle`]; the span
+/// paints at its preview window (see
+/// [`transition_span_window_for_duration`]) while this is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TransitionDrag {
+    /// Index into [`TimelineState::transition_spans`] being dragged.
+    span_index: usize,
+    /// Track row of the span (its cut's track).
+    track: usize,
+    /// Cut index on that track (see [`ResolvedTransitionSpan`]).
+    cut_index: usize,
+    /// Slice index of the clip after the cut.
+    after_clip_index: usize,
+    /// Which grip started the drag (latched; the other Center grip
+    /// follows symmetrically through the duration math).
+    edge: TransitionHandleEdge,
+    /// Alignment resolved at grab time for this span.
+    alignment: crate::transitions::TransitionAlignment,
+    /// Cut time in seconds (`before_clip.end_sec()` at grab time);
+    /// the fixed anchor every duration formula measures from.
+    cut_sec: f32,
+    /// Neighbour clip spans at grab time, `(start_sec, end_sec)` —
+    /// the duration clamp's inputs (see
+    /// [`transition_duration_at_handle`]).
+    prev_clip_span: Option<(f32, f32)>,
+    next_clip_span: Option<(f32, f32)>,
+    /// Current clamped duration the grip is being dragged to
+    /// (initialised to the span's duration at grab time).
+    preview_duration_sec: f32,
+}
+
 /// Active timeline tool (MIGRATION 3.4.3 PARTIAL, blade/split):
 /// [`Self::Select`] (the default — click selects, drag moves/trims)
 /// or [`Self::Blade`] (a primary clip click splits the clicked clip
@@ -1356,7 +1438,15 @@ pub struct TimelineState {
     /// painted: a span on a track at/past the painted row count, or
     /// with non-finite/empty/inverted bounds, is skipped, and the
     /// painted rect is clipped to the widget canvas — so no
-    /// invariant is required of the caller.
+    /// invariant is required of the caller. Since T2507 the movable
+    /// edges of each painted span are also draggable grips (see
+    /// [`transition_handle_rects`]): the cut/alignment behind a
+    /// span is resolved from the clip pair on its track at grab
+    /// time ([`resolve_transition_span`]), so a span with no
+    /// resolvable neighbouring pair still paints but grows no
+    /// grips, and drags report through
+    /// [`TimelineOutcome::preview_transition_duration`] /
+    /// [`TimelineOutcome::transition_duration_changed`].
     pub transition_spans: Vec<(f32, f32, usize)>,
     /// Remote peers' playheads to paint on the timeline (T2383):
     /// `(name, current_sec)` pairs (the collab convention: `f64`
@@ -1471,6 +1561,11 @@ pub struct TimelineState {
     pub pending_scroll_x_px: Option<f64>,
     /// Active clip drag, if the pointer is currently dragging one.
     drag: Option<ClipDrag>,
+    /// Active transition-span handle drag (T2507), if the pointer
+    /// is currently dragging a span grip. Disjoint from `drag`: a
+    /// grip press starts at most one of the two (the widget checks
+    /// each against the other before latching either).
+    transition_drag: Option<TransitionDrag>,
 }
 
 impl Default for TimelineState {
@@ -1495,6 +1590,7 @@ impl Default for TimelineState {
             scroll_x_px: 0.0,
             pending_scroll_x_px: None,
             drag: None,
+            transition_drag: None,
         }
     }
 }
@@ -1551,6 +1647,12 @@ impl TimelineState {
     /// Index of the clip being dragged, if any.
     pub fn dragging_clip(&self) -> Option<usize> {
         self.drag.map(|drag| drag.clip_index)
+    }
+
+    /// Whether a transition-span handle drag is currently in
+    /// progress (T2507).
+    pub fn is_dragging_transition_handle(&self) -> bool {
+        self.transition_drag.is_some()
     }
 
     /// Indices selected together with [`Self::selected`] (T615): when
@@ -1862,6 +1964,42 @@ pub struct ClipTrim {
     pub duration_sec: f32,
 }
 
+/// A transition-duration edit reported by the widget (T2507): the
+/// transition at cut `cut_index` on track `track` should last
+/// `new_duration_sec` seconds. Reported live while a span grip is
+/// dragged as [`TimelineOutcome::preview_transition_duration`] and
+/// once more on release as
+/// [`TimelineOutcome::transition_duration_changed`], mirroring the
+/// `preview_trim`/`trimmed_clip` pair. This widget owns no
+/// transition cuts, so no variant applies it to the clips slice:
+/// the caller maps it onto its transition state (e.g. `app.rs`
+/// stores it on the cut at `cut_index` of `transitions_track` and
+/// writes it back through its existing transition write-back).
+///
+/// `new_duration_sec` is already clamped timeline-side (panel/
+/// per-kind bounds and the neighbours' aligned handles — see
+/// [`transition_duration_at_handle`]), in this module's `f32`
+/// seconds; callers holding `f64` durations cast once at that
+/// boundary. [`TimelineClip`] carries no clip id, so the clip after
+/// the cut is identified by its slice index (`after_clip_index`,
+/// the pair's second clip in [`ResolvedTransitionSpan`]) rather
+/// than by id; `cut_index` (the pair's index among the track's
+/// clips, in slice order) is the id the transition state keys on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionDurationChanged {
+    /// Track row of the cut.
+    pub track: usize,
+    /// Cut index on that track: pair `cut_index`/`cut_index + 1` of
+    /// the track's clips in slice order (see
+    /// [`resolve_transition_span`]).
+    pub cut_index: usize,
+    /// Slice index of the clip immediately after the cut.
+    pub after_clip_index: usize,
+    /// New transition duration in seconds, clamped (see the struct
+    /// docs).
+    pub new_duration_sec: f32,
+}
+
 /// A blade-tool click asking for the clicked clip to be split at the
 /// click time (MIGRATION 3.4.3): `clip_index` is the clicked clip and
 /// `at_sec` the split time in seconds (from [`blade_split_time_at`],
@@ -1924,6 +2062,19 @@ pub struct TimelineOutcome {
     /// Final range of a clip whose trim drag ended this frame. With
     /// [`timeline_ui`]/[`timeline_ui_vec`] it is already applied.
     pub trimmed_clip: Option<ClipTrim>,
+    /// Live duration while a transition-span grip is being dragged
+    /// (T2507, the trim pair's preview half). Reported only in
+    /// every variant — the widget owns no transition cuts; the
+    /// caller applies its final value from
+    /// `transition_duration_changed` on release (or previews from
+    /// this one while the drag runs).
+    pub preview_transition_duration: Option<TransitionDurationChanged>,
+    /// Final duration of a transition-span grip drag that ended
+    /// this frame (T2507, the trim pair's final half). The caller
+    /// applies it to its transition state for
+    /// [`TransitionDurationChanged::track`] /
+    /// [`TransitionDurationChanged::cut_index`] (see that struct).
+    pub transition_duration_changed: Option<TransitionDurationChanged>,
     /// `Delete` was pressed while the canvas was hovered/focused with a
     /// clip selected. [`timeline_ui_vec`] has already applied it via
     /// [`delete_selected`]; slice/readonly callers apply it themselves.
@@ -6129,6 +6280,423 @@ pub fn transition_span_rect(
 }
 
 // ---------------------------------------------------------------------------
+// Transition-span drag handles (T2507; pure helpers, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// How close a resolved cut may sit to a span's `[start, end]`
+/// interval for the span to belong to that cut, in seconds (T2507):
+/// the web `TRANSITION_ADJACENCY_TOLERANCE` (0.05s,
+/// `timeline/transition-handles.ts`). Spans the app derives via
+/// `transition_window_at_cut` sit exactly on their anchor (Start:
+/// cut = span start, Center: cut = midpoint, End: cut = span end),
+/// so this only absorbs `f32` cast jitter and hand-fed spans that
+/// are near — but not on — a cut.
+pub const TRANSITION_SPAN_CUT_TOLERANCE_SEC: f32 = 0.05;
+
+/// Grip rect at one edge of a painted transition span (T2507):
+/// [`TRANSITION_HANDLE_W_PX`] wide inside `span_rect` — from its
+/// left edge for [`TransitionHandleEdge::Left`], to its right edge
+/// for [`TransitionHandleEdge::Right`] — spanning the span's full
+/// height. A span narrower than the grip width clamps the grip
+/// inside the span, so the two grips overlap (the left hit wins —
+/// see [`transition_handle_hit_test`]). Pure geometry; an invalid
+/// `span_rect` yields a degenerate rect the hit test rejects.
+pub fn transition_handle_rect(span_rect: Rect, edge: TransitionHandleEdge) -> Rect {
+    match edge {
+        TransitionHandleEdge::Left => Rect::from_min_max(
+            span_rect.min,
+            Pos2::new(
+                (span_rect.min.x + TRANSITION_HANDLE_W_PX).min(span_rect.max.x),
+                span_rect.max.y,
+            ),
+        ),
+        TransitionHandleEdge::Right => Rect::from_min_max(
+            Pos2::new(
+                (span_rect.max.x - TRANSITION_HANDLE_W_PX).max(span_rect.min.x),
+                span_rect.min.y,
+            ),
+            span_rect.max,
+        ),
+    }
+}
+
+/// Both grip rects of a painted transition span, `(left, right)`
+/// (T2507 — see [`transition_handle_rect`]). Pure.
+pub fn transition_handle_rects(span_rect: Rect) -> (Rect, Rect) {
+    (
+        transition_handle_rect(span_rect, TransitionHandleEdge::Left),
+        transition_handle_rect(span_rect, TransitionHandleEdge::Right),
+    )
+}
+
+/// Which span grip (if any) `pos` hits on a span painted at
+/// `span_rect` (T2507): [`TransitionHandleEdge::Left`] within
+/// [`TRANSITION_HANDLE_W_PX`] of the left edge, `Right` within that
+/// distance of the right edge (both bounds inclusive, the y range
+/// inclusive), otherwise `None`. Left wins on spans narrower than
+/// two grip widths, mirroring [`trim_edge_at_x`]. This is pure
+/// geometry: it does not know the span's alignment, so whether the
+/// hit edge may actually drag is [`transition_handle_edge_draggable`]'s
+/// call. Non-finite inputs and empty/inverted rects yield `None`.
+pub fn transition_handle_hit_test(span_rect: Rect, pos: Pos2) -> Option<TransitionHandleEdge> {
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !span_rect.min.x.is_finite()
+        || !span_rect.min.y.is_finite()
+        || !span_rect.max.x.is_finite()
+        || !span_rect.max.y.is_finite()
+        || span_rect.width() <= 0.0
+        || span_rect.height() <= 0.0
+        || pos.y < span_rect.min.y
+        || pos.y > span_rect.max.y
+    {
+        return None;
+    }
+    let left_edge_x = (span_rect.min.x + TRANSITION_HANDLE_W_PX).min(span_rect.max.x);
+    let right_edge_x = (span_rect.max.x - TRANSITION_HANDLE_W_PX).max(span_rect.min.x);
+    if pos.x >= span_rect.min.x && pos.x <= left_edge_x {
+        Some(TransitionHandleEdge::Left)
+    } else if pos.x >= right_edge_x && pos.x <= span_rect.max.x {
+        Some(TransitionHandleEdge::Right)
+    } else {
+        None
+    }
+}
+
+/// Whether the grip at `edge` may drag a span of `alignment`
+/// (T2507): both edges for `Center` (the window grows/shrinks
+/// symmetrically about the cut), only the right edge for `Start`
+/// (the window is `[cut, cut + D]` — its left edge is pinned at
+/// the cut), and only the left edge for `End` (`[cut - D, cut]`).
+/// Pure.
+pub fn transition_handle_edge_draggable(
+    edge: TransitionHandleEdge,
+    alignment: crate::transitions::TransitionAlignment,
+) -> bool {
+    use crate::transitions::TransitionAlignment;
+    match alignment {
+        TransitionAlignment::Center => true,
+        TransitionAlignment::Start => edge == TransitionHandleEdge::Right,
+        TransitionAlignment::End => edge == TransitionHandleEdge::Left,
+    }
+}
+
+/// The `(start_sec, end_sec)` window a duration of `duration_sec`
+/// occupies at `cut_sec` under `alignment` (T2507): the `f32`
+/// timeline-side form of
+/// `crate::transitions::transition_window_at_cut` (Start
+/// `[cut, cut + D]`, Center `[cut - D / 2, cut + D / 2]`, End
+/// `[cut - D, cut]`), used to paint a span at its drag-preview
+/// duration. Sanitising is inherited (a non-finite cut yields
+/// `(0.0, 0.0)`; a non-finite/non-positive duration yields the
+/// empty window at the cut). Pure.
+pub fn transition_span_window_for_duration(
+    cut_sec: f32,
+    duration_sec: f32,
+    alignment: crate::transitions::TransitionAlignment,
+) -> (f32, f32) {
+    let (start_sec, end_sec) = crate::transitions::transition_window_at_cut(
+        f64::from(cut_sec),
+        f64::from(duration_sec),
+        alignment,
+    );
+    (start_sec as f32, end_sec as f32)
+}
+
+/// The alignment whose window anchor `cut_sec` nearest matches for
+/// a span `[span_start_sec, span_end_sec]` (T2507): `Start` when
+/// the cut sits at the span start, `End` at the span end, `Center`
+/// at the midpoint — nearest anchor wins, ties keep `Start`, then
+/// `Center`, then `End` order. This is how the widget recovers a
+/// span's alignment from the resolved cut (the spans themselves
+/// carry no alignment — see
+/// [`TimelineState::transition_spans`]). `None` for a non-finite
+/// input or an empty/inverted span. Pure.
+pub fn inferred_transition_alignment(
+    span_start_sec: f32,
+    span_end_sec: f32,
+    cut_sec: f32,
+) -> Option<crate::transitions::TransitionAlignment> {
+    use crate::transitions::TransitionAlignment;
+    if !span_start_sec.is_finite()
+        || !span_end_sec.is_finite()
+        || !cut_sec.is_finite()
+        || span_end_sec <= span_start_sec
+    {
+        return None;
+    }
+    let midpoint_sec = span_start_sec + (span_end_sec - span_start_sec) / 2.0;
+    let candidates = [
+        (
+            TransitionAlignment::Start,
+            (cut_sec - span_start_sec).abs(),
+        ),
+        (
+            TransitionAlignment::Center,
+            (cut_sec - midpoint_sec).abs(),
+        ),
+        (TransitionAlignment::End, (cut_sec - span_end_sec).abs()),
+    ];
+    let mut best = candidates[0];
+    for candidate in candidates.iter().skip(1) {
+        if candidate.1 < best.1 {
+            best = *candidate;
+        }
+    }
+    Some(best.0)
+}
+
+/// One painted transition span matched to the clip pair whose cut
+/// it belongs to (T2507 — the result of [`resolve_transition_span`]):
+/// everything a grip drag needs that the span triple
+/// `(start_sec, end_sec, track)` alone does not carry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedTransitionSpan {
+    /// Track row of the span/cut.
+    pub track: usize,
+    /// Cut index on that track: the pair's index among the track's
+    /// clips in slice order (cut `i` sits between the track's clips
+    /// `i` and `i + 1`, the indexing the app's transition state
+    /// uses for this track).
+    pub cut_index: usize,
+    /// Slice index of the clip before the cut.
+    pub before_clip_index: usize,
+    /// Slice index of the clip after the cut.
+    pub after_clip_index: usize,
+    /// Cut time in seconds: the before clip's `end_sec()`
+    /// (sanitized), the same cut rule `app.rs` derives its spans
+    /// from.
+    pub cut_sec: f32,
+    /// Alignment inferred from where the cut sits inside the span
+    /// (see [`inferred_transition_alignment`]).
+    pub alignment: crate::transitions::TransitionAlignment,
+    /// The span's own bounds, as passed in.
+    pub span_start_sec: f32,
+    pub span_end_sec: f32,
+}
+
+/// Match a painted span `(span_start_sec, span_end_sec, track)` to
+/// the neighbouring clip pair whose cut it belongs to (T2507): the
+/// consecutive same-track clips (in slice order — the ordering the
+/// app derives spans and cut indices from) whose cut (the before
+/// clip's sanitized `end_sec()`) lies nearest the span interval,
+/// needing to be within [`TRANSITION_SPAN_CUT_TOLERANCE_SEC`] of it;
+/// ties prefer the cut nearest an anchor (span start / midpoint /
+/// end, see [`inferred_transition_alignment`]) so a short-clip
+/// sequence whose span covers several cuts still resolves to the
+/// cut its window is anchored on, then the earliest pair. The
+/// alignment is inferred from that cut's position inside the span.
+///
+/// `None` when the span is empty/inverted/non-finite, when the
+/// track holds fewer than two clips, or when no cut lies within
+/// the tolerance of the span (an unresolvable span still paints —
+/// it just grows no draggable grips). Pure.
+pub fn resolve_transition_span(
+    clips: &[TimelineClip],
+    span_start_sec: f32,
+    span_end_sec: f32,
+    track: usize,
+) -> Option<ResolvedTransitionSpan> {
+    if !span_start_sec.is_finite()
+        || !span_end_sec.is_finite()
+        || span_end_sec <= span_start_sec
+    {
+        return None;
+    }
+    let midpoint_sec = span_start_sec + (span_end_sec - span_start_sec) / 2.0;
+    // (cut_index, before index, after index, cut_sec, interval
+    // distance, anchor distance) of the best pair so far.
+    let mut best: Option<(usize, usize, usize, f32, f32, f32)> = None;
+    let mut previous_on_track: Option<usize> = None;
+    let mut cut_index = 0usize;
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.track != track {
+            continue;
+        }
+        if let Some(before_index) = previous_on_track {
+            let cut_sec = sanitize_non_negative(clips[before_index].end_sec());
+            let interval_distance = if cut_sec < span_start_sec {
+                span_start_sec - cut_sec
+            } else if cut_sec > span_end_sec {
+                cut_sec - span_end_sec
+            } else {
+                0.0
+            };
+            let anchor_distance = [
+                (cut_sec - span_start_sec).abs(),
+                (cut_sec - midpoint_sec).abs(),
+                (cut_sec - span_end_sec).abs(),
+            ]
+            .iter()
+            .fold(f32::INFINITY, |best, distance| best.min(*distance));
+            let is_better = match best {
+                None => true,
+                Some((_, _, _, _, best_interval, best_anchor)) => {
+                    interval_distance < best_interval
+                        || (interval_distance == best_interval && anchor_distance < best_anchor)
+                }
+            };
+            if is_better {
+                best = Some((
+                    cut_index,
+                    before_index,
+                    index,
+                    cut_sec,
+                    interval_distance,
+                    anchor_distance,
+                ));
+            }
+            cut_index += 1;
+        }
+        previous_on_track = Some(index);
+    }
+    let (cut_index, before_clip_index, after_clip_index, cut_sec, interval_distance, _) = best?;
+    if interval_distance > TRANSITION_SPAN_CUT_TOLERANCE_SEC {
+        return None;
+    }
+    let alignment = inferred_transition_alignment(span_start_sec, span_end_sec, cut_sec)?;
+    Some(ResolvedTransitionSpan {
+        track,
+        cut_index,
+        before_clip_index,
+        after_clip_index,
+        cut_sec,
+        alignment,
+        span_start_sec,
+        span_end_sec,
+    })
+}
+
+/// Largest duration `alignment` allows at `cut_sec` inside the
+/// neighbour spans, in seconds (T2507): the aligned-handles cap of
+/// `crate::transitions::transition_handles_aligned` — `after` for
+/// Start, `before` for End, `2 * min(before, after)` for Center
+/// (each side's handle is `cut - prev_start` / `next_end - cut`;
+/// a missing/non-finite neighbour span is unbounded on its side).
+/// The requested duration fed to that helper is irrelevant to the
+/// cap (only its `before_sec`/`after_sec` are read). Private: the
+/// drag clamp below folds it in. Pure.
+fn transition_neighbour_max_duration_sec(
+    alignment: crate::transitions::TransitionAlignment,
+    cut_sec: f64,
+    prev_clip_span: Option<(f64, f64)>,
+    next_clip_span: Option<(f64, f64)>,
+) -> f64 {
+    use crate::transitions::TransitionAlignment;
+    let handles = crate::transitions::transition_handles_aligned(
+        cut_sec,
+        1.0,
+        alignment,
+        prev_clip_span,
+        next_clip_span,
+    );
+    match alignment {
+        TransitionAlignment::Start => handles.after_sec,
+        TransitionAlignment::End => handles.before_sec,
+        TransitionAlignment::Center => (2.0 * handles.before_sec).min(2.0 * handles.after_sec),
+    }
+}
+
+/// New transition duration when the grip at `edge` of a span with
+/// `alignment` at `cut_sec` is dragged to `pointer_sec` (T2507 —
+/// the pure drag-state → intent math): the pointer time comes from
+/// [`sec_at_x`] at the widget's zoom, the raw duration from the
+/// grabbed edge's distance to the cut (doubled for Center, whose
+/// opposite edge mirrors), then clamped, in order, to
+/// `kind`'s own `[min, max]` (`crate::transitions::kind_info`;
+/// the global [`crate::transitions::MIN_DURATION_SEC`]..=
+/// [`crate::transitions::MAX_DURATION_SEC`] when `kind` is `None`
+/// — the widget resolves no kind timeline-side) and to the
+/// neighbours' aligned-handle cap (see the private cap helper:
+/// Center `2 * min(before, after)`, Start `after`, End `before`).
+/// The neighbour cap sits outside the kind range: where it is
+/// tighter it wins even below the kind minimum (a zero-length
+/// neighbour on the reached side yields `0.0`, "no transition" —
+/// the same degenerate reading as
+/// `crate::transitions::effective_transition_duration_sec`), while
+/// dragging the grip onto/past the cut stops at the kind minimum
+/// rather than deleting the transition.
+///
+/// `None` when the grabbed edge is pinned for `alignment` (see
+/// [`transition_handle_edge_draggable`]) or `cut_sec`/
+/// `pointer_sec` is non-finite. Neighbour spans are
+/// `(start_sec, end_sec)` timeline times; `None` (or a non-finite
+/// bound, treated whole by the handles helper) leaves that side
+/// unbounded. Pure.
+pub fn transition_duration_at_handle(
+    edge: TransitionHandleEdge,
+    alignment: crate::transitions::TransitionAlignment,
+    cut_sec: f32,
+    pointer_sec: f32,
+    prev_clip_span: Option<(f32, f32)>,
+    next_clip_span: Option<(f32, f32)>,
+    kind: Option<crate::transitions::TransitionKind>,
+) -> Option<f32> {
+    use crate::transitions::TransitionAlignment;
+    if !cut_sec.is_finite()
+        || !pointer_sec.is_finite()
+        || !transition_handle_edge_draggable(edge, alignment)
+    {
+        return None;
+    }
+    let cut = f64::from(cut_sec);
+    let pointer = f64::from(pointer_sec);
+    let raw_duration_sec = match (alignment, edge) {
+        (TransitionAlignment::Center, TransitionHandleEdge::Left) => 2.0 * (cut - pointer),
+        (TransitionAlignment::Center, TransitionHandleEdge::Right) => 2.0 * (pointer - cut),
+        (TransitionAlignment::Start, TransitionHandleEdge::Right) => pointer - cut,
+        (TransitionAlignment::End, TransitionHandleEdge::Left) => cut - pointer,
+        // Pinned edges returned `None` above.
+        (TransitionAlignment::Start, TransitionHandleEdge::Left)
+        | (TransitionAlignment::End, TransitionHandleEdge::Right) => return None,
+    };
+    if !raw_duration_sec.is_finite() {
+        return None;
+    }
+    let (min_duration_sec, max_duration_sec) = match kind {
+        Some(kind) => {
+            let info = crate::transitions::kind_info(kind);
+            (info.min_duration_sec, info.max_duration_sec)
+        }
+        None => (
+            crate::transitions::MIN_DURATION_SEC,
+            crate::transitions::MAX_DURATION_SEC,
+        ),
+    };
+    let neighbour_max_sec = transition_neighbour_max_duration_sec(
+        alignment,
+        cut,
+        prev_clip_span.map(|(start, end)| (f64::from(start), f64::from(end))),
+        next_clip_span.map(|(start, end)| (f64::from(start), f64::from(end))),
+    );
+    let hi_sec = max_duration_sec.min(neighbour_max_sec);
+    let clamped_sec = if hi_sec < min_duration_sec {
+        hi_sec.max(0.0)
+    } else {
+        raw_duration_sec.clamp(min_duration_sec, hi_sec)
+    };
+    // `hi_sec <= max_duration_sec` (finite), so the clamp above is
+    // finite and in `f32` range.
+    Some(clamped_sec as f32)
+}
+
+/// The [`TransitionDurationChanged`] intent a transition grip drag
+/// currently points at (T2507): the drag's snapshotted identity
+/// plus its preview duration. Used for both the live preview and
+/// the release report so the two can never disagree about which
+/// cut a duration belongs to.
+fn transition_duration_changed_from_drag(
+    drag: &TransitionDrag,
+) -> TransitionDurationChanged {
+    TransitionDurationChanged {
+        track: drag.track,
+        cut_index: drag.cut_index,
+        after_clip_index: drag.after_clip_index,
+        new_duration_sec: drag.preview_duration_sec,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Peer playheads on the timeline (T2383; pure helpers, unit-tested below)
 // ---------------------------------------------------------------------------
 
@@ -6619,6 +7187,14 @@ pub fn timeline_ui_readonly(
     if state.drag.is_some_and(|drag| drag.clip_index >= clips.len()) {
         state.drag = None;
     }
+    // T2507: the same shrink prune for a transition-grip drag whose
+    // span the caller replaced away since the last frame.
+    if state
+        .transition_drag
+        .is_some_and(|drag| drag.span_index >= state.transition_spans.len())
+    {
+        state.transition_drag = None;
+    }
     // T2047: the same shrink prune for the multi-selection — a
     // caller-side slice replacement via `timeline_ui` /
     // `timeline_ui_readonly` (which never applies the reported
@@ -7017,7 +7593,13 @@ pub fn timeline_ui_readonly(
             // drag at all — neither `DragMode::Move` nor either trim
             // edge (the mode is chosen from `hovered_edge` inside) —
             // so no preview/final move or trim is ever reported.
-            if response.drag_started() && !blade_mode && clip_editable {
+            // T2507: a transition-grip drag in progress wins the
+            // pointer — never latch a clip drag over it.
+            if response.drag_started()
+                && !blade_mode
+                && clip_editable
+                && state.transition_drag.is_none()
+            {
                 state.select_clip(clips, index);
                 if state.drag.is_none() {
                     // Anchor with the pointer position on the *original*
@@ -7206,6 +7788,180 @@ pub fn timeline_ui_readonly(
                         active.preview_duration_sec,
                         active.preview_track,
                     ));
+                }
+            }
+        }
+
+        // ---- interaction: transition-span handles (T2507) ----
+        // Created after the clip loop so (per the T2246 rationale at
+        // the track-header pass below) these later-created widgets
+        // win egui hit-testing over the clip rects underneath the
+        // span edges. Only movable edges grow a widget (see
+        // `transition_handle_edge_draggable`), only for spans that
+        // resolve to a clip pair (see `resolve_transition_span`),
+        // and a drag may start only outside blade mode, on an
+        // unlocked track, and while no clip/transition drag is
+        // already latched — the mirror of the clip-loop gates.
+        // The duration clamp gets no kind (`None` in
+        // `transition_duration_at_handle`): the widget knows no
+        // transition kinds, so it applies the global panel range
+        // plus the neighbour cap, and the caller's write-back
+        // re-clamps per kind when it applies the reported intent.
+        let transition_blade_mode = state.tool.is_blade();
+        let transition_span_count = state.transition_spans.len();
+        for span_index in 0..transition_span_count {
+            let (span_start_sec, span_end_sec, span_track) =
+                state.transition_spans[span_index];
+            if span_track >= rows {
+                continue;
+            }
+            let span_drag = state
+                .transition_drag
+                .filter(|drag| drag.span_index == span_index);
+            let (alignment, resolved) = match span_drag {
+                Some(drag) => (drag.alignment, None),
+                None => match resolve_transition_span(
+                    clips,
+                    span_start_sec,
+                    span_end_sec,
+                    span_track,
+                ) {
+                    Some(resolved) => (resolved.alignment, Some(resolved)),
+                    None => continue,
+                },
+            };
+            let (effective_start_sec, effective_end_sec) = match span_drag {
+                Some(drag) => transition_span_window_for_duration(
+                    drag.cut_sec,
+                    drag.preview_duration_sec,
+                    drag.alignment,
+                ),
+                None => (span_start_sec, span_end_sec),
+            };
+            let Some(span_rect) = transition_span_rect(
+                effective_start_sec,
+                effective_end_sec,
+                span_track,
+                origin_x,
+                px_per_sec,
+                canvas.min.y,
+                canvas,
+            ) else {
+                continue;
+            };
+            let span_editable = can_edit_track(state, span_track);
+            for edge in [
+                TransitionHandleEdge::Left,
+                TransitionHandleEdge::Right,
+            ] {
+                if !transition_handle_edge_draggable(edge, alignment) {
+                    continue;
+                }
+                let dragging_this_edge = matches!(
+                    span_drag,
+                    Some(drag) if drag.edge == edge
+                );
+                let full_handle_rect = transition_handle_rect(span_rect, edge);
+                // Same gutter clip as the clip hit rects: the part
+                // scrolled under the frozen headers cannot be
+                // grabbed through them; the active drag keeps its
+                // full rect (egui drag capture makes it moot).
+                let handle_rect = if dragging_this_edge {
+                    full_handle_rect
+                } else {
+                    full_handle_rect.intersect(timeline_area_rect)
+                };
+                if handle_rect.width() <= 0.0 || handle_rect.height() <= 0.0 {
+                    continue;
+                }
+                let response = ui.interact(
+                    handle_rect,
+                    Id::new(("timeline.transition_handle", span_index, edge.index())),
+                    Sense::click_and_drag(),
+                );
+                if response.has_focus() {
+                    any_timeline_widget_focused = true;
+                }
+                if !transition_blade_mode && (dragging_this_edge || response.hovered()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                if response.drag_started()
+                    && !transition_blade_mode
+                    && span_editable
+                    && state.drag.is_none()
+                    && state.transition_drag.is_none()
+                {
+                    if let Some(resolved) = resolved {
+                        let neighbour_span = |clip_index: usize| {
+                            clips.get(clip_index).map(|clip| {
+                                (
+                                    sanitize_non_negative(clip.start_sec),
+                                    sanitize_non_negative(clip.end_sec()),
+                                )
+                            })
+                        };
+                        state.transition_drag = Some(TransitionDrag {
+                            span_index,
+                            track: span_track,
+                            cut_index: resolved.cut_index,
+                            after_clip_index: resolved.after_clip_index,
+                            edge,
+                            alignment: resolved.alignment,
+                            cut_sec: resolved.cut_sec,
+                            prev_clip_span: neighbour_span(resolved.before_clip_index),
+                            next_clip_span: neighbour_span(resolved.after_clip_index),
+                            preview_duration_sec: span_end_sec - span_start_sec,
+                        });
+                    }
+                }
+                if response.dragged() {
+                    if let Some(drag) = state.transition_drag.filter(|drag| {
+                        drag.span_index == span_index && drag.edge == edge
+                    }) {
+                        if let Some(pointer_sec_now) = pointer_sec(ui) {
+                            if let Some(new_duration_sec) =
+                                transition_duration_at_handle(
+                                    edge,
+                                    drag.alignment,
+                                    drag.cut_sec,
+                                    pointer_sec_now,
+                                    drag.prev_clip_span,
+                                    drag.next_clip_span,
+                                    None,
+                                )
+                            {
+                                if let Some(active) = state.transition_drag.as_mut() {
+                                    active.preview_duration_sec = new_duration_sec;
+                                    outcome.preview_transition_duration = Some(
+                                        transition_duration_changed_from_drag(active),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if response.drag_stopped()
+                    && state
+                        .transition_drag
+                        .is_some_and(|drag| drag.span_index == span_index && drag.edge == edge)
+                {
+                    // Graceful take (see the clip trim arm): if the
+                    // drag vanished between the guard and here there
+                    // is simply nothing to report this frame.
+                    if let Some(finished) = state.transition_drag.take() {
+                        let intent = outcome
+                            .preview_transition_duration
+                            .filter(|intent| {
+                                intent.track == finished.track
+                                    && intent.cut_index == finished.cut_index
+                                    && intent.after_clip_index
+                                        == finished.after_clip_index
+                            })
+                            .unwrap_or_else(|| {
+                                transition_duration_changed_from_drag(&finished)
+                            });
+                        outcome.transition_duration_changed = Some(intent);
+                    }
                 }
             }
         }
@@ -8077,13 +8833,29 @@ pub fn timeline_ui_readonly(
             // `transition_span_rect`. An empty `transition_spans`
             // (the default) iterates zero times and paints exactly
             // as before T2329.
-            for &(span_start_sec, span_end_sec, span_track) in &state.transition_spans {
+            for (span_index, &(span_start_sec, span_end_sec, span_track)) in
+                state.transition_spans.iter().enumerate()
+            {
                 if span_track >= rows {
                     continue;
                 }
+                // T2507: the span being grip-dragged paints at its
+                // preview window (cut/alignment snapshotted in the
+                // drag state) instead of its stored bounds.
+                let span_drag = state
+                    .transition_drag
+                    .filter(|drag| drag.span_index == span_index);
+                let (paint_start_sec, paint_end_sec) = match span_drag {
+                    Some(drag) => transition_span_window_for_duration(
+                        drag.cut_sec,
+                        drag.preview_duration_sec,
+                        drag.alignment,
+                    ),
+                    None => (span_start_sec, span_end_sec),
+                };
                 let Some(rect) = transition_span_rect(
-                    span_start_sec,
-                    span_end_sec,
+                    paint_start_sec,
+                    paint_end_sec,
                     span_track,
                     origin_x,
                     px_per_sec,
@@ -8108,6 +8880,37 @@ pub fn timeline_ui_readonly(
                     ],
                     edge_stroke,
                 );
+                // T2507 grips: the movable edges (both for Center,
+                // only the free edge for Start/End) paint as solid
+                // edge-colour bars over the span ends so the drag
+                // affordance reads at a glance. The alignment comes
+                // from the drag snapshot while dragging this span,
+                // else from the same resolve the interaction pass
+                // uses; an unresolvable span paints no grips.
+                let grip_alignment = match span_drag {
+                    Some(drag) => Some(drag.alignment),
+                    None => resolve_transition_span(
+                        clips,
+                        span_start_sec,
+                        span_end_sec,
+                        span_track,
+                    )
+                    .map(|resolved| resolved.alignment),
+                };
+                if let Some(grip_alignment) = grip_alignment {
+                    for edge in [
+                        TransitionHandleEdge::Left,
+                        TransitionHandleEdge::Right,
+                    ] {
+                        if transition_handle_edge_draggable(edge, grip_alignment) {
+                            painter.rect_filled(
+                                transition_handle_rect(rect, edge),
+                                Rounding::same(2.0),
+                                transition_span_edge_color(),
+                            );
+                        }
+                    }
+                }
             }
 
             // Peer playheads (T2383): one 1.5px line per
@@ -9495,6 +10298,302 @@ mod tests {
             transition_span_rect(1.0, 3.0, 0, 100.0, 10.0, f32::INFINITY, canvas),
             None
         );
+    }
+
+    #[test]
+    fn transition_handle_rects_and_hit_test_table() {
+        // T2507: grip geometry at a span's left/right edges.
+        use crate::transitions::TransitionAlignment;
+        assert_eq!(TRANSITION_HANDLE_W_PX, 8.0);
+        let span_rect = Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(180.0, 90.0));
+        let (left, right) = transition_handle_rects(span_rect);
+        assert_eq!(
+            left,
+            Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(108.0, 90.0))
+        );
+        assert_eq!(
+            right,
+            Rect::from_min_max(Pos2::new(172.0, 60.0), Pos2::new(180.0, 90.0))
+        );
+        assert_eq!(transition_handle_rect(span_rect, TransitionHandleEdge::Left), left);
+        assert_eq!(transition_handle_rect(span_rect, TransitionHandleEdge::Right), right);
+        let cases: [(Pos2, Option<TransitionHandleEdge>); 11] = [
+            (Pos2::new(100.0, 60.0), Some(TransitionHandleEdge::Left)),
+            (Pos2::new(108.0, 75.0), Some(TransitionHandleEdge::Left)),
+            (Pos2::new(104.0, 90.0), Some(TransitionHandleEdge::Left)),
+            (Pos2::new(109.0, 75.0), None),
+            (Pos2::new(171.0, 75.0), None),
+            (Pos2::new(172.0, 75.0), Some(TransitionHandleEdge::Right)),
+            (Pos2::new(180.0, 90.0), Some(TransitionHandleEdge::Right)),
+            (Pos2::new(150.0, 59.0), None),
+            (Pos2::new(150.0, 91.0), None),
+            (Pos2::new(99.0, 75.0), None),
+            (Pos2::new(181.0, 75.0), None),
+        ];
+        for (pos, expected) in cases {
+            assert_eq!(
+                transition_handle_hit_test(span_rect, pos),
+                expected,
+                "hit at {pos:?}"
+            );
+        }
+        // Narrower than two grips: grips clamp inside the span and
+        // overlap; the left hit wins in the overlap (mirroring
+        // `trim_edge_at_x`), the right edge still hits.
+        let narrow = Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(110.0, 90.0));
+        let (narrow_left, narrow_right) = transition_handle_rects(narrow);
+        assert_eq!(
+            narrow_left,
+            Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(108.0, 90.0))
+        );
+        assert_eq!(
+            narrow_right,
+            Rect::from_min_max(Pos2::new(102.0, 60.0), Pos2::new(110.0, 90.0))
+        );
+        assert_eq!(
+            transition_handle_hit_test(narrow, Pos2::new(105.0, 75.0)),
+            Some(TransitionHandleEdge::Left)
+        );
+        assert_eq!(
+            transition_handle_hit_test(narrow, Pos2::new(109.0, 75.0)),
+            Some(TransitionHandleEdge::Right)
+        );
+        // Degenerate / non-finite rects hit nothing.
+        let empty = Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(100.0, 90.0));
+        assert_eq!(transition_handle_hit_test(empty, Pos2::new(100.0, 75.0)), None);
+        let nan_rect = Rect::from_min_max(Pos2::new(f32::NAN, 60.0), Pos2::new(180.0, 90.0));
+        assert_eq!(
+            transition_handle_hit_test(nan_rect, Pos2::new(104.0, 75.0)),
+            None
+        );
+        // Which edges may drag, per alignment.
+        assert!(transition_handle_edge_draggable(
+            TransitionHandleEdge::Left,
+            TransitionAlignment::Center
+        ));
+        assert!(transition_handle_edge_draggable(
+            TransitionHandleEdge::Right,
+            TransitionAlignment::Center
+        ));
+        assert!(!transition_handle_edge_draggable(
+            TransitionHandleEdge::Left,
+            TransitionAlignment::Start
+        ));
+        assert!(transition_handle_edge_draggable(
+            TransitionHandleEdge::Right,
+            TransitionAlignment::Start
+        ));
+        assert!(transition_handle_edge_draggable(
+            TransitionHandleEdge::Left,
+            TransitionAlignment::End
+        ));
+        assert!(!transition_handle_edge_draggable(
+            TransitionHandleEdge::Right,
+            TransitionAlignment::End
+        ));
+    }
+
+    #[test]
+    fn inferred_transition_alignment_table() {
+        use crate::transitions::TransitionAlignment;
+        let cases: [(f32, f32, f32, Option<TransitionAlignment>); 7] = [
+            (3.0, 5.0, 4.0, Some(TransitionAlignment::Center)),
+            (4.0, 6.0, 4.0, Some(TransitionAlignment::Start)),
+            (2.0, 4.0, 4.0, Some(TransitionAlignment::End)),
+            (0.0, 2.0, 0.1, Some(TransitionAlignment::Start)),
+            (0.0, 2.0, 1.9, Some(TransitionAlignment::End)),
+            (2.0, 2.0, 2.0, None),
+            (f32::NAN, 2.0, 1.0, None),
+        ];
+        for (start, end, cut, expected) in cases {
+            assert_eq!(
+                inferred_transition_alignment(start, end, cut),
+                expected,
+                "span {start}..{end} cut {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_transition_span_table() {
+        use crate::transitions::TransitionAlignment;
+        let clips = vec![
+            clip(0, 0.0, 4.0),
+            clip(0, 4.0, 6.0),
+            clip(0, 10.0, 4.0),
+            clip(1, 0.0, 4.0),
+            clip(1, 4.0, 4.0),
+        ];
+        // Centered span on the first track-0 cut.
+        let resolved = resolve_transition_span(&clips, 3.0, 5.0, 0).expect("center span resolves");
+        assert_eq!(resolved.track, 0);
+        assert_eq!(resolved.cut_index, 0);
+        assert_eq!(resolved.before_clip_index, 0);
+        assert_eq!(resolved.after_clip_index, 1);
+        approx(resolved.cut_sec, 4.0);
+        assert_eq!(resolved.alignment, TransitionAlignment::Center);
+        assert_eq!((resolved.span_start_sec, resolved.span_end_sec), (3.0, 5.0));
+        // Start/End anchors on the same cut.
+        let started = resolve_transition_span(&clips, 4.0, 6.0, 0).expect("start span resolves");
+        assert_eq!(started.cut_index, 0);
+        assert_eq!(started.alignment, TransitionAlignment::Start);
+        let ended = resolve_transition_span(&clips, 2.0, 4.0, 0).expect("end span resolves");
+        assert_eq!(ended.cut_index, 0);
+        assert_eq!(ended.alignment, TransitionAlignment::End);
+        // The second track-0 cut counts per-track, in slice order.
+        let second = resolve_transition_span(&clips, 9.0, 11.0, 0).expect("second cut resolves");
+        assert_eq!(second.cut_index, 1);
+        assert_eq!(second.before_clip_index, 1);
+        assert_eq!(second.after_clip_index, 2);
+        approx(second.cut_sec, 10.0);
+        // Track 1 counts its own cuts from 0.
+        let other = resolve_transition_span(&clips, 3.0, 5.0, 1).expect("track 1 resolves");
+        assert_eq!(other.cut_index, 0);
+        assert_eq!((other.before_clip_index, other.after_clip_index), (3, 4));
+        // No pair within tolerance / no pair at all / degenerate spans.
+        assert_eq!(resolve_transition_span(&clips, 20.0, 22.0, 0), None);
+        assert_eq!(resolve_transition_span(&clips, 0.0, 1.0, 5), None);
+        assert_eq!(resolve_transition_span(&clips, 4.0, 4.0, 0), None);
+        assert_eq!(resolve_transition_span(&clips, 5.0, 3.0, 0), None);
+        assert_eq!(resolve_transition_span(&clips, f32::NAN, 5.0, 0), None);
+        let single = vec![clip(0, 0.0, 4.0)];
+        assert_eq!(resolve_transition_span(&single, 3.0, 5.0, 0), None);
+    }
+
+    #[test]
+    fn transition_duration_at_handle_table() {
+        use crate::transitions::{TransitionAlignment, TransitionKind};
+        let long_prev = Some((0.0, 4.0));
+        let long_next = Some((4.0, 10.0));
+        // (edge, alignment, cut, pointer, prev, next, kind, expected)
+        let cases: [(
+            TransitionHandleEdge,
+            TransitionAlignment,
+            f32,
+            f32,
+            Option<(f32, f32)>,
+            Option<(f32, f32)>,
+            Option<TransitionKind>,
+            Option<f32>,
+        ); 20] = [
+            // Center: both edges measure around the cut, doubled.
+            (TransitionHandleEdge::Left, TransitionAlignment::Center, 4.0, 3.0, long_prev, long_next, None, Some(2.0)),
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 5.0, long_prev, long_next, None, Some(2.0)),
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 4.5, long_prev, long_next, None, Some(1.0)),
+            (TransitionHandleEdge::Left, TransitionAlignment::Center, 4.0, 3.75, long_prev, long_next, None, Some(0.5)),
+            // Global panel max caps a long drag (raw 3.0 -> 2.0).
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 5.5, long_prev, long_next, None, Some(2.0)),
+            // Onto / past the cut stops at the global minimum.
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 4.0, long_prev, long_next, None, Some(0.1)),
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 3.0, long_prev, long_next, None, Some(0.1)),
+            // Start: only the right edge moves; left is pinned.
+            (TransitionHandleEdge::Right, TransitionAlignment::Start, 4.0, 6.0, long_prev, long_next, None, Some(2.0)),
+            (TransitionHandleEdge::Right, TransitionAlignment::Start, 4.0, 4.25, long_prev, long_next, None, Some(0.25)),
+            (TransitionHandleEdge::Left, TransitionAlignment::Start, 4.0, 6.0, long_prev, long_next, None, None),
+            // End: only the left edge moves; right is pinned.
+            (TransitionHandleEdge::Left, TransitionAlignment::End, 4.0, 2.0, long_prev, long_next, None, Some(2.0)),
+            (TransitionHandleEdge::Right, TransitionAlignment::End, 4.0, 2.0, long_prev, long_next, None, None),
+            // Neighbour cap beats the panel max: Center may reach
+            // twice the shorter neighbour (next is 0.6s -> 1.2s).
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 5.0, long_prev, Some((4.0, 4.6)), None, Some(1.2)),
+            // Start is capped by the after handle only (prev ignored).
+            (TransitionHandleEdge::Right, TransitionAlignment::Start, 4.0, 6.0, Some((3.9, 4.0)), Some((4.0, 5.0)), None, Some(1.0)),
+            // End is capped by the before handle only (next ignored).
+            (TransitionHandleEdge::Left, TransitionAlignment::End, 4.0, 2.0, Some((3.5, 4.0)), Some((4.0, 4.1)), None, Some(0.5)),
+            // No neighbours: unbounded, panel range only.
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 6.0, None, None, None, Some(2.0)),
+            // Per-kind bounds: Flash caps at 1.0s, FilmBurn floors at 0.25s.
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 5.0, long_prev, long_next, Some(TransitionKind::Flash), Some(1.0)),
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 4.0, long_prev, long_next, Some(TransitionKind::FilmBurn), Some(0.25)),
+            // Degenerate neighbour below the minimum: the cap wins.
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, 4.5, long_prev, Some((4.0, 4.04)), None, Some(0.08)),
+            // Non-finite inputs drag nothing.
+            (TransitionHandleEdge::Right, TransitionAlignment::Center, 4.0, f32::NAN, long_prev, long_next, None, None),
+        ];
+        for (index, (edge, alignment, cut, pointer, prev, next, kind, expected)) in
+            cases.iter().enumerate()
+        {
+            let got = transition_duration_at_handle(
+                *edge,
+                *alignment,
+                *cut,
+                *pointer,
+                *prev,
+                *next,
+                *kind,
+            );
+            match (*expected, got) {
+                (Some(expected), Some(got)) => {
+                    assert!((got - expected).abs() < 1e-4, "case {index}: expected {expected}, got {got}")
+                }
+                (None, None) => {}
+                (expected, got) => panic!("case {index}: expected {expected:?}, got {got:?}"),
+            }
+        }
+        // A non-finite cut drags nothing either.
+        assert_eq!(
+            transition_duration_at_handle(
+                TransitionHandleEdge::Right,
+                TransitionAlignment::Center,
+                f32::NAN,
+                5.0,
+                long_prev,
+                long_next,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn transition_span_window_for_duration_table() {
+        use crate::transitions::TransitionAlignment;
+        assert_eq!(
+            transition_span_window_for_duration(4.0, 2.0, TransitionAlignment::Center),
+            (3.0, 5.0)
+        );
+        assert_eq!(
+            transition_span_window_for_duration(4.0, 2.0, TransitionAlignment::Start),
+            (4.0, 6.0)
+        );
+        assert_eq!(
+            transition_span_window_for_duration(4.0, 2.0, TransitionAlignment::End),
+            (2.0, 4.0)
+        );
+        assert_eq!(
+            transition_span_window_for_duration(4.0, 0.0, TransitionAlignment::Center),
+            (4.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn transition_drag_intent_carries_track_cut_and_duration() {
+        use crate::transitions::TransitionAlignment;
+        let drag = TransitionDrag {
+            span_index: 2,
+            track: 1,
+            cut_index: 3,
+            after_clip_index: 7,
+            edge: TransitionHandleEdge::Right,
+            alignment: TransitionAlignment::Center,
+            cut_sec: 4.0,
+            prev_clip_span: Some((0.0, 4.0)),
+            next_clip_span: Some((4.0, 10.0)),
+            preview_duration_sec: 1.25,
+        };
+        assert_eq!(
+            transition_duration_changed_from_drag(&drag),
+            TransitionDurationChanged {
+                track: 1,
+                cut_index: 3,
+                after_clip_index: 7,
+                new_duration_sec: 1.25,
+            }
+        );
+        let outcome = TimelineOutcome::default();
+        assert_eq!(outcome.preview_transition_duration, None);
+        assert_eq!(outcome.transition_duration_changed, None);
+        assert!(!TimelineState::default().is_dragging_transition_handle());
     }
 
     #[test]

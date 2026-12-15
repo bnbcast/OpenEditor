@@ -2928,6 +2928,13 @@ pub struct NativeEditorApp {
     /// `clear_source`) when an angle leaves the resolved clip or
     /// the grid stops showing. Blank seed is empty. Not persisted.
     multicam_tile_panes: Vec<(String, PreviewPane)>,
+    /// Two-step Delete-source confirm (T2508): `Some(source_id)`
+    /// while the Multicam tab's "Confirm delete?" state is armed
+    /// for that source; `None` (blank seed) otherwise. Cleared on
+    /// Cancel, on confirm (success or refusal), when the resolved
+    /// row clip's source changes, and on flatten/switch actions.
+    /// Not persisted.
+    multicam_delete_armed_for: Option<String>,
     /// Colour scopes panel state (T1968 mount of T1738): which of
     /// the histogram / waveform / vectorscope paints in
     /// `central_preview_ui`, fed by the checkbox row there and shut
@@ -3596,6 +3603,8 @@ impl NativeEditorApp {
             // T2503: blank seed is the Auto grid with no tile panes.
             multicam_grid: MulticamGrid::Auto,
             multicam_tile_panes: Vec::new(),
+            // T2508: no Delete-source confirm armed at construction.
+            multicam_delete_armed_for: None,
             scopes_state: crate::preview::ScopesPanelState::default(),
             timeline: timeline::TimelineState::default(),
             timeline_clips: Vec::new(),
@@ -8079,6 +8088,8 @@ impl NativeEditorApp {
     /// peaks until the next selection load refreshes them.
     /// Returns whether a switch landed.
     fn switch_selected_clip_angle(&mut self, target_angle_id: &str) -> bool {
+        // T2508: a switch disarms a pending Delete-source confirm.
+        self.multicam_delete_armed_for = None;
         let Some(idx) = self.selected_clip else {
             self.status_line = "Select a clip to switch its angle.".to_string();
             return false;
@@ -9123,6 +9134,8 @@ impl NativeEditorApp {
     /// through [`Self::rebuild_mirror_after_multicam_structural_change`].
     /// Returns whether a flatten landed.
     fn flatten_multicam_clips_for_source(&mut self, source_id: &str) -> bool {
+        // T2508: a flatten disarms a pending Delete-source confirm.
+        self.multicam_delete_armed_for = None;
         let mut plains = self.multicam_plain_clips_snapshot();
         let ids_of = |list: &[crate::multicam::PlainClip]| {
             let mut ids: Vec<String> = list.iter().map(|p| p.id.clone()).collect();
@@ -9190,6 +9203,80 @@ impl NativeEditorApp {
         } else {
             format!("Flattened {stripped} multicam clips")
         };
+        true
+    }
+
+    /// Cancel a pending Delete-source confirm (T2508): clears the
+    /// armed source and returns whether one was armed. The model
+    /// is untouched (arming is paint state only).
+    fn cancel_multicam_delete_armed(&mut self) -> bool {
+        self.multicam_delete_armed_for.take().is_some()
+    }
+
+    /// Delete one multicam source from the Multicam tab (T2508;
+    /// [`crate::multicam::delete_multicam_source`], T2464 — web
+    /// `deleteMulticamSource`, `source.ts:594-602`, whose pure
+    /// signature is `delete_multicam_source(sources: &mut
+    /// Vec<MulticamSource>, source_id: &str, clip_metadatas:
+    /// &[Value]) -> Result<(), String>`).
+    ///
+    /// Semantics mapping (read from the op, not assumed): the op
+    /// REFUSES verbatim — "That multi-camera source no longer
+    /// exists." or, while any clip metadata still carries this
+    /// source's `multicam` tag, "Flatten the clips that use this
+    /// source first." — and on success removes ONLY the source
+    /// entry. It does not untag clips (the refusal guarantees
+    /// none are tagged) and does not touch derived fixed-audio
+    /// clips (its usage check ignores `multicamAudio`; in the
+    /// normal flow a prior Flatten already stripped those tags).
+    /// So the snapshot plains supply only the metadata values,
+    /// there is no clip write-back and no mirror rebuild (the
+    /// clip-id set is unchanged — an in-place sources-only
+    /// change, the non-structural T2499 case), and the op's
+    /// pruned sources vec is written back to
+    /// `model::Project::multicam_sources` (web additionally
+    /// omits the now-empty field; the typed field is a plain
+    /// vec here). A recording pass targeting the source is
+    /// cleared on success only (a refusal leaves the pass — and
+    /// the source — intact). The armed confirm is cleared on
+    /// entry, success or refusal alike. Returns whether the
+    /// source was deleted.
+    fn delete_multicam_source_for_source(&mut self, source_id: &str) -> bool {
+        self.multicam_delete_armed_for = None;
+        let plains = self.multicam_plain_clips_snapshot();
+        let clip_metadatas: Vec<serde_json::Value> = plains
+            .iter()
+            .map(|p| p.metadata.clone().unwrap_or(serde_json::Value::Null))
+            .collect();
+        let mut sources: Vec<crate::multicam::MulticamSource> = match self.project_file.as_ref()
+        {
+            Some(file) => file.project.multicam_sources.clone(),
+            None => Vec::new(),
+        };
+        let source_name = sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| source_id.to_string());
+        if let Err(message) =
+            crate::multicam::delete_multicam_source(&mut sources, source_id, &clip_metadatas)
+        {
+            self.status_line = message;
+            return false;
+        }
+        if let Some(file) = self.project_file.as_mut() {
+            file.project.multicam_sources = sources;
+        }
+        if self
+            .multicam_recording
+            .as_ref()
+            .is_some_and(|r| r.source_id == source_id)
+        {
+            self.multicam_recording = None;
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = format!("Deleted multicam source {source_name}");
         true
     }
 
@@ -17690,6 +17777,29 @@ impl NativeEditorApp {
         if let Some(dropped) = outcome.dropped_pool_item {
             self.add_pool_item_at(dropped.media_id, dropped.start_sec, dropped.track);
         }
+        // T2507: a finished transition-handle drag lands its final
+        // duration into the panel state and through the same
+        // write-back diff the Transitions window uses. Previews are
+        // intentionally not applied (the widget already repaints
+        // the preview span; applying them would defeat the diff).
+        if let Some(changed) = outcome.transition_duration_changed {
+            if self.transitions_track == Some(changed.track) {
+                let cuts_before = self.transitions_state.cuts.clone();
+                let mut cut = self
+                    .transitions_state
+                    .get(changed.cut_index)
+                    .unwrap_or_default();
+                cut.duration_sec = crate::transitions::clamp_transition_duration(
+                    cut.kind,
+                    f64::from(changed.new_duration_sec),
+                );
+                self.transitions_state.set_cut(changed.cut_index, cut);
+                self.write_back_transition_edits_if_changed(
+                    &cuts_before,
+                    Some(changed.track),
+                );
+            }
+        }
         // The slice timeline widget reports Delete but leaves removal
         // to the caller: drop the clip from both index-aligned vecs and
         // reset history (recorded move commands are index-based and
@@ -18333,6 +18443,12 @@ impl NativeEditorApp {
             // count plus Stop/Cancel, angle clicks/keys append cuts
             // and switch only the preview, and Audio/Flatten/Place
             // refuse (web disables those controls while recording).
+            // T2508 adds, next to Flatten, a two-step "Delete
+            // source" for the row clip's source: first click arms
+            // `multicam_delete_armed_for` (button turns "Confirm
+            // delete?" with Cancel), confirm runs
+            // `delete_multicam_source_for_source` (the pure op
+            // refuses while clips still use the source).
             if self.preview_tab == PreviewTab::Multicam {
                 let row_clip = self
                     .multicam_clip_under_playhead()
@@ -18341,6 +18457,11 @@ impl NativeEditorApp {
                 let mut clicked_insert_angle: Option<String> = None;
                 let mut audio_mode_choice: Option<crate::multicam::MulticamAudioMode> = None;
                 let mut flatten_clicked = false;
+                // T2508: Delete-source two-step confirm flags,
+                // applied after the row paints like the others.
+                let mut delete_arm_clicked = false;
+                let mut delete_confirm_clicked = false;
+                let mut delete_cancel_clicked = false;
                 let mut record_clicked = false;
                 let mut stop_clicked = false;
                 let mut cancel_clicked = false;
@@ -18358,6 +18479,16 @@ impl NativeEditorApp {
                             )
                         })
                 });
+                // T2508: a selection/source change disarms the
+                // Delete-source confirm (the row resolution above
+                // is the tab's current source; another source, or
+                // no row clip at all, drops the armed state).
+                match &row_clip {
+                    Some(clip)
+                        if self.multicam_delete_armed_for.as_deref()
+                            == Some(clip.source.id.as_str()) => {}
+                    _ => self.multicam_delete_armed_for = None,
+                }
                 ui.horizontal(|ui| {
                     match &row_clip {
                     Some(clip) => {
@@ -18440,6 +18571,40 @@ impl NativeEditorApp {
                         {
                             flatten_clicked = true;
                         }
+                        // T2508: two-step Delete source for the row
+                        // clip's source — first click arms (the
+                        // button turns "Confirm delete?" with a
+                        // Cancel); the pure op refuses verbatim
+                        // while clips still use the source.
+                        if self.multicam_delete_armed_for.as_deref()
+                            == Some(clip.source.id.as_str())
+                        {
+                            if ui
+                                .button("Confirm delete?")
+                                .on_hover_text(format!(
+                                    "Delete multicam source \"{}\"?",
+                                    clip.source.name
+                                ))
+                                .clicked()
+                            {
+                                delete_confirm_clicked = true;
+                            }
+                            if ui
+                                .button("Cancel")
+                                .on_hover_text("Keep this multicam source")
+                                .clicked()
+                            {
+                                delete_cancel_clicked = true;
+                            }
+                        } else if ui
+                            .button("Delete source")
+                            .on_hover_text(
+                                "Delete this multicam source (flatten its clips first)",
+                            )
+                            .clicked()
+                        {
+                            delete_arm_clicked = true;
+                        }
                         if let Some(recording) = &self.multicam_recording {
                             let count = recording.cuts.len();
                             ui.label(format!(
@@ -18503,6 +18668,17 @@ impl NativeEditorApp {
                     self.stop_multicam_recording();
                 } else if cancel_clicked {
                     self.cancel_multicam_recording();
+                } else if delete_cancel_clicked {
+                    self.cancel_multicam_delete_armed();
+                } else if delete_confirm_clicked {
+                    if let Some(clip) = &row_clip {
+                        let source_id = clip.source.id.clone();
+                        self.delete_multicam_source_for_source(&source_id);
+                    }
+                } else if delete_arm_clicked {
+                    if let Some(clip) = &row_clip {
+                        self.multicam_delete_armed_for = Some(clip.source.id.clone());
+                    }
                 } else if record_clicked {
                     self.start_multicam_recording();
                 } else if self.multicam_recording.is_some()
@@ -18518,6 +18694,10 @@ impl NativeEditorApp {
                         "Stop or cancel cut recording before editing the multicam source."
                             .to_string();
                 } else if let Some(angle_id) = clicked_angle {
+                    // T2508: an angle action disarms Delete-source
+                    // (the switch helper also clears it; this covers
+                    // the recording preview-only cut path).
+                    self.multicam_delete_armed_for = None;
                     if self.multicam_recording.is_some() {
                         // T2504: append a cut + preview-only switch;
                         // the model clip switches only on Stop.
@@ -18848,7 +19028,7 @@ impl NativeEditorApp {
                                 });
                                 if target.is_active {
                                     ui.painter().rect_stroke(
-                                        cell.rect,
+                                        cell.response.rect,
                                         egui::Rounding::same(3.0),
                                         egui::Stroke::new(
                                             2.0,
@@ -28418,6 +28598,144 @@ mod tests {
             app.status_line,
             "There are no multicam clips to flatten."
         );
+    }
+
+    #[test]
+    fn delete_multicam_source_refuses_while_clips_use_it() {
+        // T2508: the pure op refuses verbatim while a clip still
+        // carries the source tag (and for an unknown source); the
+        // refusal clears the armed confirm, keeps the source, the
+        // tag and any recording pass targeting it, and a switch
+        // disarms the confirm too.
+        let mut app = app_with_multicam_clip();
+        app.multicam_delete_armed_for = Some("mcsrc_1".to_string());
+        assert!(app.switch_selected_clip_angle("a2"));
+        assert_eq!(
+            app.multicam_delete_armed_for, None,
+            "switch disarms the confirm"
+        );
+
+        app.multicam_recording = Some(MulticamRecording {
+            source_id: "mcsrc_1".to_string(),
+            cuts: vec![(3.0, "a2".to_string())],
+            started_at: 2.0,
+        });
+        app.multicam_delete_armed_for = Some("mcsrc_1".to_string());
+        assert!(!app.delete_multicam_source_for_source("mcsrc_1"));
+        assert_eq!(
+            app.status_line,
+            "Flatten the clips that use this source first."
+        );
+        assert_eq!(app.multicam_delete_armed_for, None, "refusal disarms");
+        assert!(
+            app.multicam_recording.is_some(),
+            "refusal keeps the recording pass"
+        );
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            assert_eq!(file.project.multicam_sources.len(), 1);
+            let clip = &file.project.timeline.tracks[0].clips[0];
+            let tag = crate::multicam::clip_multicam_tag(
+                clip.metadata.as_ref().expect("tag retained"),
+            )
+            .expect("multicam tag retained after delete refusal");
+            assert_eq!(tag.angle_id, "a2");
+        }
+
+        assert!(!app.delete_multicam_source_for_source("gone"));
+        assert_eq!(
+            app.status_line,
+            "That multi-camera source no longer exists."
+        );
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .multicam_sources
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn delete_multicam_source_after_flatten_removes_source_and_clears_recording() {
+        // T2508: after Flatten untags the picture clip and strips
+        // the derived clip's `multicamAudio` tag (the op's own
+        // precondition), delete removes the source, clears a
+        // recording pass targeting it, leaves both clips plain
+        // (no multicam/derived tags), and switching afterwards
+        // refuses as a non-multicam clip.
+        let mut app = app_with_multicam_clip();
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            let track_id = file.project.timeline.tracks[0].id.clone();
+            let mut derived = model_clip_for_pool(
+                "clip-derived".to_string(),
+                "media-cam2".to_string(),
+                track_id,
+                "Cam 2".to_string(),
+                2.0,
+                4.0,
+            );
+            derived.metadata = Some(serde_json::json!({ "multicamAudio": "mcsrc_1" }));
+            file.project.timeline.tracks[0].clips.push(derived);
+        }
+        app.multicam_delete_armed_for = Some("mcsrc_1".to_string());
+        assert!(app.flatten_multicam_clips_for_source("mcsrc_1"));
+        assert_eq!(
+            app.multicam_delete_armed_for, None,
+            "flatten disarms the confirm"
+        );
+
+        app.multicam_recording = Some(MulticamRecording {
+            source_id: "mcsrc_1".to_string(),
+            cuts: vec![(3.0, "a2".to_string())],
+            started_at: 2.0,
+        });
+        app.multicam_delete_armed_for = Some("mcsrc_1".to_string());
+        assert!(app.delete_multicam_source_for_source("mcsrc_1"));
+        assert_eq!(app.status_line, "Deleted multicam source Take 1");
+        assert_eq!(app.multicam_delete_armed_for, None);
+        assert!(
+            app.multicam_recording.is_none(),
+            "delete clears a pass targeting the source"
+        );
+        assert!(app.dirty);
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            assert!(
+                file.project.multicam_sources.is_empty(),
+                "source gone from the model"
+            );
+            let clips = &file.project.timeline.tracks[0].clips;
+            assert_eq!(clips.len(), 2, "flattened clips stay on the timeline");
+            for clip in clips {
+                assert_eq!(clip.metadata, None, "no multicam/derived tag remains");
+            }
+        }
+
+        assert!(!app.switch_selected_clip_angle("a2"));
+        assert_eq!(app.status_line, "That clip is not a multicam clip.");
+    }
+
+    #[test]
+    fn cancel_multicam_delete_armed_disarms_without_touching_the_model() {
+        // T2508: Cancel only disarms — source, tag and dirty flag
+        // all stay as they were; a second cancel reports no arm.
+        let mut app = app_with_multicam_clip();
+        app.multicam_delete_armed_for = Some("mcsrc_1".to_string());
+        assert!(app.cancel_multicam_delete_armed());
+        assert_eq!(app.multicam_delete_armed_for, None);
+        assert!(!app.cancel_multicam_delete_armed());
+        assert!(!app.dirty);
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.multicam_sources.len(), 1);
+        let clip = &file.project.timeline.tracks[0].clips[0];
+        assert!(crate::multicam::clip_multicam_tag(
+            clip.metadata.as_ref().expect("tag retained")
+        )
+        .is_some());
     }
 
     #[test]
