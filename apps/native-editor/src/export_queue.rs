@@ -8491,6 +8491,7 @@ mod tests {
             stabilization: None,
             color_grading: None,
             hsl_sectors: None,
+            warp: None,
             role: crate::export::ClipRole::Base,
             crop: None,
             chroma_key: None,

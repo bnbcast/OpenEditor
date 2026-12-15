@@ -6,9 +6,11 @@
 //! side-array clips.
 //!
 //! Scope honesty: the list/render below is read-only apart from
-//! the per-row Expand button (T2767; [`render_graphic_instances`]
-//! only *reports* the click — the caller applies it via
-//! [`apply_expand_to_project`] and owns dirty/undo/status), and
+//! the per-row Expand/Delete/Ungroup buttons (T2767/T2774;
+//! [`render_graphic_instances`] only *reports* the click as a
+//! [`GraphicRowAction`] — the caller applies it via
+//! [`apply_expand_to_project`], [`apply_delete_to_project`] or
+//! [`apply_ungroup_to_project`] and owns dirty/undo/status), and
 //! expansion is deliberately narrower than web's
 //! `expandGraphicInstance` (`graphic-templates/expand.ts:558-698`):
 //! baked, svg/image, motion-, keyframe-, text-animation- and
@@ -18,15 +20,17 @@
 //! helpers ([`remove_member_clips`], [`replace_instance_members`],
 //! [`ungroup_member_clips`]) acting on a caller-supplied
 //! `&mut Project`, plus [`apply_expand_to_project`] composing
-//! expand+replace on one — the app layer passes the live typed
-//! project after the pure expansion succeeds. Dirty/undo/preview
-//! handling is owned by the caller; by parent decision the app
-//! Expand path
-//! records NO undo snapshot (the timeline undo mirror does not
-//! cover these side arrays — see [`apply_expand_to_project`] and
-//! the app handler). Parameter editing is slice (c)
-//! and is not here (instance `values` are only *read*, as web
-//! expansion reads them).
+//! expand+replace on one and [`apply_delete_to_project`] /
+//! [`apply_ungroup_to_project`] composing member-removal/release
+//! with dropping the instance record — the app layer passes the
+//! live typed project after the pure step succeeds.
+//! Dirty/undo/preview handling is owned by the caller; by parent
+//! decision the app Expand/Delete/Ungroup paths alike record NO
+//! undo snapshot (the timeline undo mirror does not cover these
+//! side arrays or the instance vec — see
+//! [`apply_expand_to_project`] and the app handlers). Parameter
+//! editing is slice (c) and is not here (instance `values` are
+//! only *read*, as web expansion reads them).
 //!
 //! Web semantics this list reads (T2753 §1): a
 //! [`GraphicInstance`](crate::model::GraphicInstance) is the source
@@ -254,11 +258,12 @@ pub fn graphic_instance_rows(project: &Project) -> Vec<GraphicInstanceRow> {
 /// Guidance for the empty Graphics list (mirroring
 /// `shapes::empty_shape_list_guidance` placement): honest about
 /// what this window can show — instances arrive from a saved
-/// (web-authored) project and existing rows carry an Expand
-/// button (T2767); inserting/editing graphics is not offered
-/// here, so no insert affordance is promised. Pure.
+/// (web-authored) project and existing rows carry Expand,
+/// Delete and Ungroup buttons (T2767/T2774); inserting/editing
+/// graphics is not offered here, so no insert affordance is
+/// promised. Pure.
 pub fn empty_graphic_instances_guidance() -> &'static str {
-    "No graphic instances in this project. Graphic instances saved in the project file will appear here (with an Expand button per instance)."
+    "No graphic instances in this project. Graphic instances saved in the project file will appear here (with Expand, Delete and Ungroup buttons per instance)."
 }
 
 /// Metadata key naming the owning instance on an expanded member
@@ -1370,41 +1375,185 @@ pub fn ungroup_member_clips(project: &mut Project, instance_id: &str) -> Vec<Str
     released
 }
 
-/// Render the Graphics list (T2758 slice (a), T2767 Expand): one
-/// block per instance — name, template (with category and
-/// parameter count), track, start/duration, member presence
-/// (`n/N layers`), linked state, and — only when `can_expand` —
-/// an `Expand` button — or [`empty_graphic_instances_guidance`]
-/// when there are none.
+/// Counts/outcome of one applied Delete (T2774), for the caller
+/// to report honestly in status: the instance record dropped and
+/// its owned member clips removed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteApplyOutcome {
+    /// The instance that was deleted (`instance_id`).
+    pub instance_id: String,
+    /// Owned member ids removed from the side arrays, in scan
+    /// order (text, shape, svg — see [`member_clip_ids`]).
+    pub removed_member_ids: Vec<String>,
+}
+
+/// Counts/outcome of one applied Ungroup (T2774), for the caller
+/// to report honestly in status: the instance record dropped and
+/// its member clips kept as plain clips with the member metadata
+/// released.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UngroupApplyOutcome {
+    /// The instance that was ungrouped (`instance_id`).
+    pub instance_id: String,
+    /// Member clip ids whose `graphicInstanceId`/`graphicLayerId`
+    /// metadata was released, in scan order (text, shape, svg).
+    pub released_member_ids: Vec<String>,
+}
+
+/// Drop every stored instance record named `instance_id` from
+/// `project.graphic_instances` (web `removeGraphic` /
+/// `ungroupGraphic` record filter, `instances.ts:324,363`); other
+/// instances keep their stored order. An emptied vec stays
+/// `Some(vec![])`, which the model's skip predicate omits on save
+/// exactly like an absent list. Returns whether a record was
+/// present. Mutates only the given project.
+fn remove_instance_record(project: &mut Project, instance_id: &str) -> bool {
+    let present = project.get_graphic_instance(instance_id).is_some();
+    if let Some(instances) = &mut project.graphic_instances {
+        instances.retain(|instance| instance.id != instance_id);
+    }
+    present
+}
+
+/// Delete `instance_id` from `project` in one step (T2774, the
+/// pure core behind the Graphics window's Delete button): web
+/// `removeGraphic` (`instances.ts:320-329`, audit T2753 §1.2) —
+/// [`remove_member_clips`] strips the instance's *owned* members
+/// (metadata owner plus `` `<instance_id>__` `` id prefix) from
+/// the text/shape/svg side arrays, then the instance record
+/// itself is dropped from `project.graphic_instances`. Timeline
+/// clips are never members for removal (see
+/// [`member_clip_ids`]), so a timeline clip carrying the marker
+/// survives, exactly as web's `stripMembers` leaves it.
 ///
-/// Returns `Some(instance_id)` when an Expand button was clicked
-/// this frame (the first click, if several rows were somehow
-/// clicked in one frame), else `None`. Rendering itself mutates
-/// nothing: the caller applies the click (see
-/// [`apply_expand_to_project`]; refusals surface verbatim in the
-/// caller's status). The caller passes `can_expand` as "a typed
-/// project is present" (rows are derived from the project, so
-/// with no project there are no rows and no buttons); with
-/// `can_expand == false` the list renders read-only and no button
-/// is drawn.
+/// An unknown `instance_id` refuses by name *before* any removal
+/// (`Err`, `project` untouched — web fails the same way at
+/// `instances.ts:322`); no other refusal is expected. This
+/// helper owns no dirty/undo/preview/status handling: the app
+/// caller marks dirty *after* this write lands (T1248 order),
+/// reseeds previews, and reports status. By parent decision —
+/// the same decision as Expand (T2767), shapes precedent — the
+/// app Delete path records NO `SnapshotCommand`: the timeline
+/// undo mirror covers neither the side arrays nor the
+/// `graphic_instances` vec written here, so an undo entry would
+/// restore the mirror while the model stayed deleted. The app
+/// status labels this "no undo"; building side-array/instance
+/// undo mirrors is deferred.
+pub fn apply_delete_to_project(
+    project: &mut Project,
+    instance_id: &str,
+) -> Result<DeleteApplyOutcome, String> {
+    if project.get_graphic_instance(instance_id).is_none() {
+        return Err(format!(
+            "delete instance {instance_id}: no such graphic instance"
+        ));
+    }
+    let removed_member_ids = remove_member_clips(project, instance_id);
+    remove_instance_record(project, instance_id);
+    Ok(DeleteApplyOutcome {
+        instance_id: instance_id.to_string(),
+        removed_member_ids,
+    })
+}
+
+/// Ungroup `instance_id` in `project` in one step (T2774, the
+/// pure core behind the Graphics window's Ungroup button): web
+/// `ungroupGraphic` (`instances.ts:352-375`, audit T2753 §1.2) —
+/// [`ungroup_member_clips`] keeps every member clip but releases
+/// its `graphicInstanceId`/`graphicLayerId` metadata (matching
+/// on the metadata owner alone, no id-prefix ownership test, as
+/// web's release does), then the instance record itself is
+/// dropped from `project.graphic_instances`. The clips become
+/// plain independently-editable clips; other instances and
+/// their members are untouched.
+///
+/// An unknown `instance_id` refuses by name *before* any
+/// release (`Err`, `project` untouched — web fails the same way
+/// at `instances.ts:354`); no other refusal is expected. Dirty/
+/// undo/preview/status handling and the no-undo decision are
+/// exactly as documented on [`apply_delete_to_project`] (the
+/// T2767 Expand precedent, applied to all three row ops).
+pub fn apply_ungroup_to_project(
+    project: &mut Project,
+    instance_id: &str,
+) -> Result<UngroupApplyOutcome, String> {
+    if project.get_graphic_instance(instance_id).is_none() {
+        return Err(format!(
+            "ungroup instance {instance_id}: no such graphic instance"
+        ));
+    }
+    let released_member_ids = ungroup_member_clips(project, instance_id);
+    remove_instance_record(project, instance_id);
+    Ok(UngroupApplyOutcome {
+        instance_id: instance_id.to_string(),
+        released_member_ids,
+    })
+}
+
+/// One per-row Graphics action reported by
+/// [`render_graphic_instances`] (T2774; replaces the T2767
+/// `Option<String>` Expand-only return): which button was
+/// clicked, and the id of the instance on that row. Rendering
+/// itself applies nothing — the caller dispatches Expand /
+/// Delete / Ungroup to [`apply_expand_to_project`],
+/// [`apply_delete_to_project`] or [`apply_ungroup_to_project`]
+/// after the frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphicRowAction {
+    /// The row's Expand button was clicked.
+    Expand(String),
+    /// The row's Delete button was clicked.
+    Delete(String),
+    /// The row's Ungroup button was clicked.
+    Ungroup(String),
+}
+
+impl GraphicRowAction {
+    /// The instance id this action targets. Pure.
+    pub fn instance_id(&self) -> &str {
+        match self {
+            Self::Expand(id) | Self::Delete(id) | Self::Ungroup(id) => id.as_str(),
+        }
+    }
+}
+
+/// Render the Graphics list (T2758 slice (a); T2767 Expand,
+/// T2774 Delete/Ungroup): one block per instance — name,
+/// template (with category and parameter count), track,
+/// start/duration, member presence (`n/N layers`), linked
+/// state, and — only when `can_act` — `Expand`, `Delete` and
+/// `Ungroup` buttons side by side — or
+/// [`empty_graphic_instances_guidance`] when there are none.
+///
+/// Returns `Some(action)` when a row button was clicked this
+/// frame (the first click, if several rows were somehow clicked
+/// in one frame), else `None`. Rendering itself mutates
+/// nothing: the caller applies the action (see
+/// [`apply_expand_to_project`], [`apply_delete_to_project`] and
+/// [`apply_ungroup_to_project`]; refusals surface verbatim in
+/// the caller's status). The caller passes `can_act` as "a
+/// typed project is present" (rows are derived from the
+/// project, so with no project there are no rows and no
+/// buttons); with `can_act == false` the list renders read-only
+/// and no button is drawn.
 pub fn render_graphic_instances(
     ui: &mut egui::Ui,
     rows: &[GraphicInstanceRow],
-    can_expand: bool,
-) -> Option<String> {
+    can_act: bool,
+) -> Option<GraphicRowAction> {
     if rows.is_empty() {
         ui.add(egui::Label::new(empty_graphic_instances_guidance()).wrap());
         return None;
     }
-    if can_expand {
+    if can_act {
         ui.label(
-            "Placed graphic instances. Expand writes ordinary member clips to the project (no undo).",
+            "Placed graphic instances. Expand writes ordinary member clips, Delete removes an instance and its members, and Ungroup keeps its clips as plain clips (no undo).",
         );
     } else {
         ui.label("Read-only list of placed graphic instances.");
     }
     ui.add_space(4.0);
-    let mut clicked: Option<String> = None;
+    let mut clicked: Option<GraphicRowAction> = None;
     for row in rows {
         ui.label(egui::RichText::new(row.name.as_str()).strong());
         if row.template_category.trim().is_empty() {
@@ -1429,8 +1578,18 @@ pub fn render_graphic_instances(
         ));
         ui.label(format!("Members: {}", row.members_label()));
         ui.label(row.linked_label());
-        if can_expand && ui.button("Expand").clicked() && clicked.is_none() {
-            clicked = Some(row.id.clone());
+        if can_act {
+            ui.horizontal(|ui| {
+                if ui.button("Expand").clicked() && clicked.is_none() {
+                    clicked = Some(GraphicRowAction::Expand(row.id.clone()));
+                }
+                if ui.button("Delete").clicked() && clicked.is_none() {
+                    clicked = Some(GraphicRowAction::Delete(row.id.clone()));
+                }
+                if ui.button("Ungroup").clicked() && clicked.is_none() {
+                    clicked = Some(GraphicRowAction::Ungroup(row.id.clone()));
+                }
+            });
         }
         ui.separator();
     }
@@ -1680,7 +1839,7 @@ mod tests {
         assert!(graphic_instance_rows(&fixture_project("[]")).is_empty());
         let guidance = empty_graphic_instances_guidance();
         assert!(guidance.contains("No graphic instances"), "{guidance}");
-        assert!(guidance.contains("Expand button"), "{guidance}");
+        assert!(guidance.contains("Expand, Delete and Ungroup buttons"), "{guidance}");
     }
 
     /// Text+shape instance on a 1920x1080 project (identity design
@@ -2079,20 +2238,154 @@ mod tests {
     }
 
     #[test]
+    fn apply_delete_and_ungroup_to_project_table() {
+        // T2774 pure row-action applies over the two-instance
+        // fixture (g1 text+shape members + a timeline marker,
+        // g2 svg member, one plain text clip): Delete removes
+        // only g1's owned members + the g1 record; Ungroup keeps
+        // the clips, releases their member metadata and drops
+        // the record; g2 (record and member) is untouched by
+        // both. Unknown ids refuse before any mutation.
+        let instance_ids = |project: &Project| -> Vec<String> {
+            project
+                .list_graphic_instances()
+                .iter()
+                .map(|instance| instance.id.clone())
+                .collect()
+        };
+        let side_ids = |project: &Project| -> (Vec<String>, Vec<String>, Vec<String>) {
+            let ids = |clips: Option<&Vec<crate::model::TextClip>>| {
+                clips
+                    .map(|clips| clips.iter().map(|clip| clip.id.clone()).collect())
+                    .unwrap_or_default()
+            };
+            let shape_ids = project
+                .shape_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|clip| clip.id.clone())
+                .collect();
+            let svg_ids = project
+                .svg_clips
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|clip| clip.id.clone())
+                .collect();
+            (ids(project.text_clips.as_ref()), shape_ids, svg_ids)
+        };
+
+        // Delete g1.
+        let mut project = two_instances();
+        let g2_before = project.get_graphic_instance("g2").expect("g2 record").clone();
+        let outcome = apply_delete_to_project(&mut project, "g1").expect("g1 deletes");
+        assert_eq!(outcome.instance_id, "g1");
+        assert_eq!(outcome.removed_member_ids, ["g1__title", "g1__bar"]);
+        assert_eq!(instance_ids(&project), ["g2"]);
+        assert_eq!(
+            project.get_graphic_instance("g2").expect("g2 kept"),
+            &g2_before,
+            "other instance record untouched"
+        );
+        assert!(member_clip_ids(&project, "g1").is_empty());
+        assert_eq!(
+            side_ids(&project),
+            (vec!["plain-text".to_string()], vec![], vec!["g2__logo".to_string()])
+        );
+        let g2_logo = &project.svg_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(
+            metadata_graphic_instance_id(g2_logo.metadata.as_ref()),
+            Some("g2"),
+            "other instance's member metadata untouched"
+        );
+        assert_eq!(
+            member_count(&project, "g1"),
+            1,
+            "timeline marker clip is not a removal member and survives Delete"
+        );
+
+        // Ungroup g1 (fresh fixture): clips kept, metadata released.
+        let mut project = two_instances();
+        let g2_before = project.get_graphic_instance("g2").expect("g2 record").clone();
+        let outcome = apply_ungroup_to_project(&mut project, "g1").expect("g1 ungroups");
+        assert_eq!(outcome.instance_id, "g1");
+        assert_eq!(outcome.released_member_ids, ["g1__title", "g1__bar"]);
+        assert_eq!(instance_ids(&project), ["g2"]);
+        assert_eq!(
+            project.get_graphic_instance("g2").expect("g2 kept"),
+            &g2_before,
+            "other instance record untouched"
+        );
+        assert_eq!(
+            side_ids(&project),
+            (
+                vec!["g1__title".to_string(), "plain-text".to_string()],
+                vec!["g1__bar".to_string()],
+                vec!["g2__logo".to_string()],
+            ),
+            "ungroup keeps every member clip"
+        );
+        let title = &project.text_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(title.metadata, None, "member metadata released (emptied object -> None)");
+        let bar = &project.shape_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(bar.metadata, None, "member metadata released (emptied object -> None)");
+        let g2_logo = &project.svg_clips.as_deref().unwrap_or(&[])[0];
+        assert_eq!(
+            g2_logo.metadata,
+            Some(json!({"graphicInstanceId": "g2"})),
+            "other instance's member metadata untouched"
+        );
+        assert!(member_clip_ids(&project, "g1").is_empty());
+        assert_eq!(
+            member_count(&project, "g1"),
+            1,
+            "timeline marker clip is not released by Ungroup"
+        );
+
+        // Unknown id: both ops refuse by name before mutating
+        // anything — even a stray owned-looking clip named for
+        // the unknown id survives, because the record check
+        // runs first (web parity).
+        let mut project = two_instances();
+        let mut stray = project.text_clips.as_deref().unwrap_or(&[])[0].clone();
+        stray.id = "ghost__title".to_string();
+        stray.metadata = Some(json!({"graphicInstanceId": "ghost", "graphicLayerId": "title"}));
+        project.text_clips.as_mut().expect("text clips").push(stray);
+        let before = project.clone();
+        for (label, err) in [
+            ("delete", apply_delete_to_project(&mut project, "ghost")
+                .expect_err("unknown delete must refuse")),
+            ("ungroup", apply_ungroup_to_project(&mut project, "ghost")
+                .expect_err("unknown ungroup must refuse")),
+        ] {
+            assert!(err.contains("no such graphic instance"), "{label}: {err}");
+            assert_eq!(project, before, "{label} refusal must not mutate");
+        }
+
+        // The row-action enum names its target for every variant.
+        assert_eq!(GraphicRowAction::Expand("g1".to_string()).instance_id(), "g1");
+        assert_eq!(GraphicRowAction::Delete("g1".to_string()).instance_id(), "g1");
+        assert_eq!(GraphicRowAction::Ungroup("g1".to_string()).instance_id(), "g1");
+    }
+
+    #[test]
     fn render_graphic_instances_smoke() {
         // No menu/UI harness exists for windows (app.rs T2289 note);
         // this is the headless smoke pattern: run the panel body in
         // a bare egui context for the empty state and for real rows.
-        // T2767: the Expand button is drawn per row when
-        // `can_expand` (project present) and returns the clicked
-        // id; with no synthetic pointer input nothing is clicked,
-        // so every call returns `None` — the button's presence is
-        // exercised by drawing it, the click itself is covered by
-        // `apply_expand_to_project`'s tests.
+        // T2767/T2774: the Expand, Delete and Ungroup buttons
+        // are drawn per row when `can_act` (project present)
+        // and report a `GraphicRowAction`; with no synthetic
+        // pointer input nothing is clicked, so every call
+        // returns `None` — the buttons' presence (all three,
+        // drawn side by side) is exercised by drawing them,
+        // the clicks themselves are covered by the
+        // `apply_*_to_project` tests above.
         let project = two_instances();
         let rows = graphic_instance_rows(&project);
         let ctx = egui::Context::default();
-        let mut returns: Vec<Option<String>> = Vec::new();
+        let mut returns: Vec<Option<GraphicRowAction>> = Vec::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 returns.push(render_graphic_instances(ui, &rows, true));
@@ -2103,7 +2396,7 @@ mod tests {
         assert_eq!(returns.len(), 3);
         assert!(
             returns.iter().all(|ret| ret.is_none()),
-            "no click input must report no expansion: {returns:?}"
+            "no click input must report no row action: {returns:?}"
         );
     }
 }

@@ -8552,6 +8552,10 @@ fn clip_gain_fraction_to_db(fraction: f32) -> f32 {
     }
 }
 
+/// Vertical span of the gain line inside a clip body: `(top_y,
+/// bottom_y)` in painted points (see [`clip_gain_body_span`]).
+type GainLineBodySpan = (f32, f32);
+
 /// The gain line's vertical span inside `clip_rect` (T2708):
 /// `(top_y, bottom_y)` = the rect shrunk by
 /// [`GAIN_LINE_INSET_PX`] at both ends, so the extreme line
@@ -8559,7 +8563,7 @@ fn clip_gain_fraction_to_db(fraction: f32) -> f32 {
 /// non-finite, inverted/empty, at or below
 /// [`GAIN_LINE_MIN_WIDTH_PX`] wide, or too short to hold the inset
 /// span. Pure.
-fn clip_gain_body_span(clip_rect: Rect) -> Option<(f32, f32)> {
+fn clip_gain_body_span(clip_rect: Rect) -> Option<GainLineBodySpan> {
     if !clip_rect.min.x.is_finite()
         || !clip_rect.min.y.is_finite()
         || !clip_rect.max.x.is_finite()
@@ -17987,10 +17991,13 @@ mod tests {
 
     // -- selection outline predicate (T2056) ---------------------------------
 
+    /// One selection-outline table row (T2056): `(primary selected,
+    /// selection_set indices, linked slice, index, outlined?)`.
+    type SelectionOutlineCase<'a> = (Option<usize>, &'a [usize], &'a [usize], usize, bool);
+
     #[test]
     fn clip_is_selection_outlined_table_primary_linked_and_set() {
-        // (primary `selected`, selection_set, linked slice, index, outlined?)
-        let cases: &[(Option<usize>, &[usize], &[usize], usize, bool)] = &[
+        let cases: &[SelectionOutlineCase<'_>] = &[
             // Nothing selected anywhere.
             (None, &[], &[], 0, false),
             (None, &[], &[], 1, false),

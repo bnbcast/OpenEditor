@@ -8541,10 +8541,11 @@ pub struct NativeEditorApp {
     shapes_open: bool,
     /// Whether the toggled Graphics window is showing (View/Window
     /// menus, T2758 slice (a)): the list of the project's placed
-    /// graphic instances (`crate::graphic_instances`) plus a
-    /// per-row Expand button (T2767); no expansion/undo state
-    /// lives here (Expand records no snapshot — see
-    /// `expand_graphic_instance`).
+    /// graphic instances (`crate::graphic_instances`) plus per-row
+    /// Expand/Delete/Ungroup buttons (T2767/T2774); no expansion,
+    /// deletion or undo state lives here (all three row ops
+    /// record no snapshot — see `expand_graphic_instance`,
+    /// `delete_graphic_instance`, `ungroup_graphic_instance`).
     graphic_instances_open: bool,
     /// Shapes-panel selection (index into `shape_overlay_clips`),
     /// owned by the caller per `render_shapes_panel_with_zorder`;
@@ -19404,20 +19405,22 @@ impl NativeEditorApp {
         }
     }
 
-    /// Graphics panel (T2758, T2753 slice (a); T2767 Expand):
-    /// toggled `egui::Window` (View/Window menus, beside Shapes)
-    /// hosting the instance list from `crate::graphic_instances`
-    /// over the typed project's `graphic_instances`. Rows are
-    /// re-derived from `project_file` each frame it is open; with
-    /// no typed project the honest empty state renders and no
-    /// Expand button is offered (`can_expand` = project present).
+    /// Graphics panel (T2758, T2753 slice (a); T2767 Expand;
+    /// T2774 Delete/Ungroup): toggled `egui::Window` (View/Window
+    /// menus, beside Shapes) hosting the instance list from
+    /// `crate::graphic_instances` over the typed project's
+    /// `graphic_instances`. Rows are re-derived from
+    /// `project_file` each frame it is open; with no typed
+    /// project the honest empty state renders and no row button
+    /// is offered (`can_act` = project present).
     ///
-    /// Expand (T2767, collect-then-act like `shapes_window`): the
-    /// render closure only reports the clicked instance id; the
-    /// apply runs after the window closes, in
-    /// [`Self::expand_graphic_instance`]. Delete-members/Ungroup
-    /// buttons are deferred to a later slice reusing the same
-    /// collect-then-act path.
+    /// Row actions (collect-then-act like `shapes_window`): the
+    /// render closure only reports the clicked
+    /// [`crate::graphic_instances::GraphicRowAction`]; the apply
+    /// runs after the window closes, dispatched to
+    /// [`Self::expand_graphic_instance`],
+    /// [`Self::delete_graphic_instance`] or
+    /// [`Self::ungroup_graphic_instance`].
     fn graphic_instances_window(&mut self, ctx: &egui::Context) {
         if !self.graphic_instances_open {
             return;
@@ -19428,20 +19431,29 @@ impl NativeEditorApp {
             None => Vec::new(),
         };
         let mut open = self.graphic_instances_open;
-        let mut expand_clicked: Option<String> = None;
+        let mut row_action: Option<crate::graphic_instances::GraphicRowAction> = None;
         egui::Window::new(self.i18n.t("Graphics", &[]))
             .id(egui::Id::new("openeditor.graphics"))
             .open(&mut open)
             .show(ctx, |ui| {
-                expand_clicked = crate::graphic_instances::render_graphic_instances(
+                row_action = crate::graphic_instances::render_graphic_instances(
                     ui,
                     &rows,
                     has_project,
                 );
             });
         self.graphic_instances_open = open;
-        if let Some(instance_id) = expand_clicked {
-            self.expand_graphic_instance(&instance_id);
+        match row_action {
+            Some(crate::graphic_instances::GraphicRowAction::Expand(instance_id)) => {
+                self.expand_graphic_instance(&instance_id);
+            }
+            Some(crate::graphic_instances::GraphicRowAction::Delete(instance_id)) => {
+                self.delete_graphic_instance(&instance_id);
+            }
+            Some(crate::graphic_instances::GraphicRowAction::Ungroup(instance_id)) => {
+                self.ungroup_graphic_instance(&instance_id);
+            }
+            None => {}
         }
     }
 
@@ -19505,6 +19517,30 @@ impl NativeEditorApp {
         // T1248 order: the side-array write already landed above;
         // only now dirty (the autosave snapshot must contain it).
         self.mark_dirty();
+        self.reseed_graphic_instance_previews();
+        self.status_line = format!(
+            "Expanded graphic {instance_id}: wrote {} member clip(s) ({} text, {} shape), \
+             replaced {} previous member(s), skipped {} visible layer(s) - no undo \
+             (side-array write; timeline undo does not cover text/shape side arrays)",
+            outcome.written_count(),
+            outcome.written_text_count,
+            outcome.written_shape_count,
+            outcome.removed_member_ids.len(),
+            outcome.skipped_visible_layer_count
+        );
+    }
+
+    /// Reseed the text/shape preview mirrors from the typed
+    /// project after a Graphics row action wrote the side arrays
+    /// (T2767 Expand, T2774 Delete/Ungroup — one shared path so
+    /// all three ops preview identically): native text previews
+    /// via `text_clip::TextClip::from_model` over
+    /// `project.text_clips` (anchor-preserving rebuild, exactly
+    /// the `rebuild_from_project` seed), shape overlays via
+    /// `crate::shapes::shapes_snapshot_from_project`. With no
+    /// typed project this is a no-op. Timeline mirror rows
+    /// refresh on the next rebuild/reload, as with Expand.
+    fn reseed_graphic_instance_previews(&mut self) {
         if let Some(f) = &self.project_file {
             self.text_clips = f
                 .project
@@ -19517,15 +19553,120 @@ impl NativeEditorApp {
             self.shape_overlay_clips =
                 crate::shapes::shapes_snapshot_from_project(&f.project);
         }
+    }
+
+    /// Apply one Graphics-window Delete click (T2774): delete
+    /// the instance and its owned member clips from the typed
+    /// project (`project_file.project` is the typed
+    /// `model::Project` — there is no further `.project`
+    /// nesting), mirroring web `removeGraphic`
+    /// (`instances.ts:320-329`).
+    ///
+    /// Flow: the pure
+    /// [`crate::graphic_instances::apply_delete_to_project`]
+    /// (`remove_member_clips` + dropping the record from
+    /// `project.graphic_instances`) runs on the live typed
+    /// project. The only refusal is an unknown id (no project
+    /// loaded, or no such instance): it lands verbatim on
+    /// `status_line` and nothing was mutated — no dirty marking,
+    /// no preview reseed. On `Ok`, `mark_dirty()` runs AFTER the
+    /// write (T1248 order), previews are reseeded via
+    /// [`Self::reseed_graphic_instance_previews`] exactly like
+    /// Expand, and status reports the honest removed count.
+    ///
+    /// Undo (parent decision, T2767 Expand precedent — the same
+    /// decision stands for all three row ops): NO
+    /// `undo::SnapshotCommand` is recorded; the timeline undo
+    /// mirror does not cover the text/shape/svg side arrays or
+    /// the `graphic_instances` vec written here. This is a
+    /// `mark_dirty`-only write and the status line says so
+    /// ("no undo"). `sync_active_sequence_to_store` is
+    /// deliberately NOT called, for the same reason as Expand:
+    /// it mirrors only `timeline`/`settings`, and Delete
+    /// touches neither.
+    fn delete_graphic_instance(&mut self, instance_id: &str) {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                self.status_line =
+                    format!("delete instance {instance_id}: no project loaded");
+                return;
+            };
+            crate::graphic_instances::apply_delete_to_project(&mut f.project, instance_id)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Verbatim refusal (unknown id); the pure step
+                // refused before any removal, so nothing mutated
+                // and no dirty.
+                self.status_line = err;
+                return;
+            }
+        };
+        // T1248 order: the write already landed above; only now
+        // dirty (the autosave snapshot must contain it).
+        self.mark_dirty();
+        self.reseed_graphic_instance_previews();
         self.status_line = format!(
-            "Expanded graphic {instance_id}: wrote {} member clip(s) ({} text, {} shape), \
-             replaced {} previous member(s), skipped {} visible layer(s) - no undo \
-             (side-array write; timeline undo does not cover text/shape side arrays)",
-            outcome.written_count(),
-            outcome.written_text_count,
-            outcome.written_shape_count,
-            outcome.removed_member_ids.len(),
-            outcome.skipped_visible_layer_count
+            "Deleted graphic {instance_id}: removed {} member clip(s) and the instance \
+             record - no undo (side-array write; timeline undo does not cover \
+             text/shape/svg side arrays or graphic instances)",
+            outcome.removed_member_ids.len()
+        );
+    }
+
+    /// Apply one Graphics-window Ungroup click (T2774): keep the
+    /// instance's member clips as plain clips and drop the
+    /// instance record, mirroring web `ungroupGraphic`
+    /// (`instances.ts:352-375`).
+    ///
+    /// Flow: the pure
+    /// [`crate::graphic_instances::apply_ungroup_to_project`]
+    /// (`ungroup_member_clips` releasing the member metadata +
+    /// dropping the record from `project.graphic_instances`)
+    /// runs on the live typed project. The only refusal is an
+    /// unknown id (no project loaded, or no such instance): it
+    /// lands verbatim on `status_line` and nothing was mutated
+    /// — no dirty marking, no preview reseed. On `Ok`,
+    /// `mark_dirty()` runs AFTER the write (T1248 order),
+    /// previews are reseeded via
+    /// [`Self::reseed_graphic_instance_previews`] exactly like
+    /// Expand (the kept clips rebuild their preview anchors from
+    /// the model), and status reports the honest released count.
+    ///
+    /// Undo: NO `undo::SnapshotCommand` is recorded — the same
+    /// parent decision and shapes precedent as Expand/Delete
+    /// (see [`Self::delete_graphic_instance`]); the status line
+    /// says "no undo". `sync_active_sequence_to_store` is
+    /// deliberately NOT called, as with Expand/Delete.
+    fn ungroup_graphic_instance(&mut self, instance_id: &str) {
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                self.status_line =
+                    format!("ungroup instance {instance_id}: no project loaded");
+                return;
+            };
+            crate::graphic_instances::apply_ungroup_to_project(&mut f.project, instance_id)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Verbatim refusal (unknown id); the pure step
+                // refused before any release, so nothing mutated
+                // and no dirty.
+                self.status_line = err;
+                return;
+            }
+        };
+        // T1248 order: the write already landed above; only now
+        // dirty (the autosave snapshot must contain it).
+        self.mark_dirty();
+        self.reseed_graphic_instance_previews();
+        self.status_line = format!(
+            "Ungrouped graphic {instance_id}: released {} member clip(s) as plain clips \
+             and removed the instance record - no undo (side-array write; timeline \
+             undo does not cover text/shape/svg side arrays or graphic instances)",
+            outcome.released_member_ids.len()
         );
     }
 
@@ -41159,6 +41300,207 @@ mod tests {
         assert!(!app.undo_stack.can_undo());
         assert!(app.text_clips.is_empty());
         assert!(app.shape_overlay_clips.is_empty());
+    }
+
+    #[test]
+    fn delete_and_ungroup_graphic_instance_write_reseed_previews_and_refuse_cleanly() {
+        // T2774: Delete removes the instance's owned members +
+        // its record; Ungroup keeps the clips (member metadata
+        // released) and drops the record. Both mark dirty after
+        // the write, reseed the text/shape preview mirrors like
+        // Expand, report honest counts with the no-undo note,
+        // and record NO undo snapshot (the T2767 decision stands
+        // for all three row ops). An unknown id lands verbatim
+        // on status with no mutation and no dirty.
+        let text_shape: model::GraphicInstance = serde_json::from_value(serde_json::json!({
+            "id": "g1", "name": "Lower third", "trackId": "track-1",
+            "startTime": 0, "duration": 4,
+            "template": {
+                "schemaVersion": 1, "id": "tpl-1", "name": "Lower third",
+                "category": "lower-third", "description": "", "tags": [],
+                "duration": 4,
+                "layers": [
+                    {"id": "bar", "name": "bar", "kind": "shape", "visible": true,
+                     "x": 960, "y": 540, "width": 162, "height": 162,
+                     "rotation": 0, "opacity": 1,
+                     "shape": {"shapeType": "rectangle", "style": {}}},
+                    {"id": "title", "name": "title", "kind": "text", "visible": true,
+                     "x": 480, "y": 270, "width": 400, "height": 100,
+                     "rotation": 0, "opacity": 1,
+                     "text": {"text": "Hi", "style": {"fontSize": 48}}}
+                ],
+                "parameters": []
+            },
+            "values": {}
+        }))
+        .expect("graphic instance JSON must parse");
+        let app_with_expanded_graphics =
+            |text_shape: &model::GraphicInstance| -> NativeEditorApp {
+                let mut other = text_shape.clone();
+                other.id = "g2".to_string();
+                other.name = "Other".to_string();
+                let mut app = NativeEditorApp::blank(settings::Settings::default());
+                let state =
+                    welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+                app.project_file = Some(minimal_project_file(&state));
+                if let Some(f) = &mut app.project_file {
+                    f.project.graphic_instances = Some(vec![text_shape.clone(), other]);
+                }
+                // Expand first so g1 has real members + previews for
+                // Delete/Ungroup to act on (Expand itself records no
+                // undo and leaves the record in place).
+                app.expand_graphic_instance("g1");
+                assert!(app.dirty, "setup expand must mark dirty");
+                assert_eq!(app.text_clips.len(), 1, "setup expand seeds text preview");
+                assert_eq!(
+                    app.shape_overlay_clips.len(),
+                    1,
+                    "setup expand seeds shape preview"
+                );
+                app.dirty = false;
+                app
+            };
+        let instance_ids = |app: &NativeEditorApp| -> Vec<String> {
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .list_graphic_instances()
+                .iter()
+                .map(|instance| instance.id.clone())
+                .collect()
+        };
+
+        // Delete: members + record gone, previews reseeded empty,
+        // other instance untouched, dirty + honest status, no undo.
+        let mut app = app_with_expanded_graphics(&text_shape);
+        app.delete_graphic_instance("g1");
+        assert!(app.dirty, "delete must mark dirty after the write");
+        assert!(
+            app.status_line
+                .contains("Deleted graphic g1: removed 2 member clip(s)"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("instance record"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("no undo"),
+            "status must label no-undo honestly: {}",
+            app.status_line
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "delete records no SnapshotCommand (no-undo slice)"
+        );
+        assert_eq!(instance_ids(&app), ["g2"], "only g1's record is dropped");
+        let file = app.project_file.as_ref().expect("typed project");
+        assert!(
+            file.project.text_clips.as_deref().unwrap_or(&[]).is_empty(),
+            "g1 text members removed from the model"
+        );
+        assert!(
+            file.project.shape_clips.as_deref().unwrap_or(&[]).is_empty(),
+            "g1 shape members removed from the model"
+        );
+        assert!(app.text_clips.is_empty(), "text preview reseeded empty");
+        assert!(app.shape_overlay_clips.is_empty(), "shape preview reseeded empty");
+
+        // Ungroup: clips kept with metadata released, record
+        // dropped, previews reseeded still holding the clips.
+        let mut app = app_with_expanded_graphics(&text_shape);
+        app.ungroup_graphic_instance("g1");
+        assert!(app.dirty, "ungroup must mark dirty after the write");
+        assert!(
+            app.status_line
+                .contains("Ungrouped graphic g1: released 2 member clip(s)"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("plain clips"),
+            "status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("no undo"),
+            "status must label no-undo honestly: {}",
+            app.status_line
+        );
+        assert!(
+            !app.undo_stack.can_undo(),
+            "ungroup records no SnapshotCommand (no-undo slice)"
+        );
+        assert_eq!(instance_ids(&app), ["g2"], "only g1's record is dropped");
+        let file = app.project_file.as_ref().expect("typed project");
+        let text_ids: Vec<&str> = file
+            .project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(text_ids, ["g1__title"], "ungroup keeps the text member");
+        assert_eq!(
+            file.project.text_clips.as_deref().unwrap_or(&[])[0].metadata,
+            None,
+            "ungroup releases the text member metadata"
+        );
+        let shape_ids: Vec<&str> = file
+            .project
+            .shape_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(shape_ids, ["g1__bar"], "ungroup keeps the shape member");
+        assert_eq!(
+            file.project.shape_clips.as_deref().unwrap_or(&[])[0].metadata,
+            None,
+            "ungroup releases the shape member metadata"
+        );
+        let preview_text_ids: Vec<&str> =
+            app.text_clips.iter().map(|clip| clip.id.as_str()).collect();
+        assert_eq!(preview_text_ids, ["g1__title"], "text preview reseeded from the model");
+        let preview_shape_ids: Vec<&str> = app
+            .shape_overlay_clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect();
+        assert_eq!(preview_shape_ids, ["g1__bar"], "shape preview reseeded from the model");
+
+        // Unknown id: both ops refuse verbatim onto status — no
+        // dirty, no mutation, no undo, previews untouched.
+        let mut app = app_with_expanded_graphics(&text_shape);
+        app.delete_graphic_instance("no-such-instance");
+        assert!(!app.dirty, "refused delete must not mark dirty");
+        assert!(
+            app.status_line
+                .contains("delete instance no-such-instance: no such graphic instance"),
+            "status: {}",
+            app.status_line
+        );
+        assert_eq!(instance_ids(&app), ["g1", "g2"], "refused delete drops no record");
+        assert_eq!(app.text_clips.len(), 1, "refused delete leaves previews untouched");
+        assert_eq!(app.shape_overlay_clips.len(), 1);
+        assert!(!app.undo_stack.can_undo());
+        app.ungroup_graphic_instance("no-such-instance");
+        assert!(!app.dirty, "refused ungroup must not mark dirty");
+        assert!(
+            app.status_line
+                .contains("ungroup instance no-such-instance: no such graphic instance"),
+            "status: {}",
+            app.status_line
+        );
+        assert_eq!(instance_ids(&app), ["g1", "g2"], "refused ungroup drops no record");
+        assert_eq!(app.text_clips.len(), 1, "refused ungroup leaves previews untouched");
+        assert_eq!(app.shape_overlay_clips.len(), 1);
+        assert!(!app.undo_stack.can_undo());
     }
 
     #[test]

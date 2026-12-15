@@ -439,6 +439,42 @@
 //! the resulting keyframed clips exportable, it does not write
 //! them.
 //!
+//! Segmented-affine warp export (T2775, audit T2743 rank 3): a
+//! clip whose stored warp settings + `warpAnalysis` are enabled
+//! and valid exports through the preview plan subset
+//! (`crate::preview::warp_preview_transform`) as one static
+//! similarity affine per analysed frame -- never through the
+//! legacy vidstab two-pass. Precedence at extract: enabled +
+//! shape-valid analysis (`crate::inspector::warp_analysis_is_valid`)
+//! + in-subset settings => warp carrier on every spec and
+//! `stabilization` `None` (no double warp); enabled with an
+//! absent/malformed analysis => the legacy vidstab spec exactly
+//! as before (a malformed analysis reads as no analysis, audit
+//! §4.6); disabled => neither. Enabled + valid but out of subset
+//! -- `method: perspective`, `rollingShutter != off`,
+//! `framing: synthesizeEdges`, or analysis `fps > 1000` (the
+//! preview plan cap) -- rejects by name at extract, never a
+//! silent vidstab fallback. The segmentation post-pass
+//! ([`segment_warp_specs`]) runs last (after the range trim,
+//! xfade extensions and mask/transform segmentation, so xfade
+//! handles segment too), splitting each spec's SOURCE window at
+//! analysis-frame boundaries and sampling the plan at each
+//! piece's midpoint; pieces outside analysis coverage stay
+//! unwarped (web `frameAt` semantics), adjacent equal affines
+//! merge, and more than `MAX_WARP_EXPORT_SEGMENTS_PER_CLIP`
+//! (400) raw segments per clip rejects by name (the warp export
+//! segment cap). Warp combined with keyframed-transform lanes,
+//! and warp on a nest clip itself, reject by name. The builders
+//! splice the baked affine beside the transform segment in the
+//! shared per-input chains (stage `'video'`; no new stage), so
+//! plain/masked/HSL/LUT/burn-in and xfade/overlay argv all carry
+//! it; an identity bake emits no segment. Known subset
+//! divergences from the web plan (documented, matching the
+//! preview subset it samples): crop framings render as
+//! `stabilizeOnly` (no crop solve / zoom / `cropFraction`),
+//! borders are black (opaque on overlay specs, the T2677
+//! precedent), and ffmpeg integer rounding shifts by <= 1 px.
+//!
 //! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
 //! slice): [`export_specs_from_project_gapfilled`] fills leading /
 //! interior timeline gaps on the one video track with black gap
@@ -2799,6 +2835,82 @@ impl KeyframedTransform {
     }
 }
 
+/// One baked segment of the segmented-affine warp export (T2775):
+/// the similarity decomposition of one preview-plan affine --
+/// uniform `scale`, `rotation_radians` (clockwise in y-down
+/// picture coordinates, the plan convention), and the centre
+/// displacement `centre_dx`/`centre_dy` in canvas pixels at the
+/// extractor's canvas size (the spec's `width`/`height`): the
+/// centre of the picture maps to itself plus this offset. The
+/// builders render it at their scale target with the pixel
+/// values verbatim (the keyframed-transform precedent; extractor
+/// projects build at the canvas size, so they agree).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WarpBakedAffine {
+    /// Uniform scale multiplier (`1` = neutral; always `> 0` when
+    /// well-formed -- a plan affine has positive determinant).
+    pub scale: f64,
+    /// Rotation in radians (clockwise, y-down).
+    pub rotation_radians: f64,
+    /// Horizontal centre displacement in canvas pixels.
+    pub centre_dx: f64,
+    /// Vertical centre displacement in canvas pixels.
+    pub centre_dy: f64,
+}
+
+impl WarpBakedAffine {
+    /// Whether the bake is the identity warp (unit scale, no
+    /// rotation, no centre displacement) within `1e-6` per
+    /// channel -- the tolerance [`KeyframedTransform::is_identity`]
+    /// uses -- so an identity bake emits no filter segment and
+    /// argv stays byte-identical. Pure.
+    fn is_identity(&self) -> bool {
+        (self.scale - 1.0).abs() <= 1e-6
+            && self.rotation_radians.abs() <= 1e-6
+            && self.centre_dx.abs() <= 1e-6
+            && self.centre_dy.abs() <= 1e-6
+    }
+
+    /// The first malformed field of this bake, as a short reason
+    /// phrase, or `None` when it renders: the scale must be
+    /// finite and positive (a similarity from the plan always
+    /// is), the rotation and displacements finite. Pure.
+    fn malformed_reason(&self) -> Option<&'static str> {
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            return Some("scale must be finite and positive");
+        }
+        if !self.rotation_radians.is_finite() {
+            return Some("rotation_radians must be finite");
+        }
+        if !self.centre_dx.is_finite() {
+            return Some("centre_dx must be finite");
+        }
+        if !self.centre_dy.is_finite() {
+            return Some("centre_dy must be finite");
+        }
+        None
+    }
+}
+
+/// Segmented-affine warp carrier (T2775), carried on
+/// [`ExportClipSpec::warp`]: [`WarpExport::Pending`] holds the
+/// clip's parsed preview-plan analysis while the extractor
+/// pipeline (range trim, xfade extension, mask/transform
+/// segmentation) runs -- the keyframed-transform lanes idiom --
+/// and [`segment_warp_specs`] bakes each final piece's
+/// [`WarpBakedAffine`] (clearing the pending analysis) before any
+/// builder sees the spec. Hand-built specs set `Baked` directly.
+/// See the module docs for precedence, the segment cap and the
+/// rejected combinations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WarpExport {
+    /// Unsegmented carrier: the clip's warp analysis + settings
+    /// subset, awaiting [`segment_warp_specs`].
+    Pending(crate::preview::WarpAnalysisData),
+    /// Baked static affine for this segment.
+    Baked(WarpBakedAffine),
+}
+
 /// One source clip for a cuts-only concat export (P0 pure-builder input).
 ///
 /// Field mapping to `COMPOSITING-DESIGN.md` §7.1 `CompositeClipSpec`:
@@ -2861,6 +2973,25 @@ pub struct ExportClipSpec {
     /// intermediate and `in_sec`/`out_sec`/`timeline_start`
     /// unchanged (frame alignment preserved).
     pub stabilization: Option<VidstabSettings>,
+    /// Segmented-affine warp carrier (T2775): `Some` only on specs
+    /// of a clip whose enabled, shape-valid warp analysis lies in
+    /// the preview-plan subset (see the module docs for the
+    /// precedence rules); `None` is the unwarped majority and the
+    /// legacy shape. Extractor specs carry
+    /// [`WarpExport::Pending`] until [`segment_warp_specs`] bakes
+    /// each piece; hand-built specs set [`WarpExport::Baked`]
+    /// directly. The extractor never sets this and
+    /// [`Self::stabilization`] on the same spec (warp supersedes
+    /// the legacy vidstab pass; never both). The concat/xfade and
+    /// overlay builders render the bake per input after `scale=`
+    /// and grading, beside the keyframed-transform segment (see
+    /// [`warp_affine_filter_segment`]); an identity bake emits no
+    /// segment (byte-identical argv). A `Pending` carrier, a
+    /// malformed bake, or a bake combined with
+    /// [`Self::transform`] rejects by name in
+    /// `validate_concat_export_clips`; black gap segments always
+    /// carry `None`.
+    pub warp: Option<WarpExport>,
     /// Persisted per-clip colour grading (T2565), cloned verbatim
     /// from `Clip.color_grading` by the project extractor (every
     /// speed segment / range-trimmed spec of the clip carries the
@@ -2985,6 +3116,7 @@ pub struct ExportClipSpec {
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
 /// `fps` is the project frame rate, `stabilization` is `None`,
+/// `warp` is `None`,
 /// `color_grading` is `None`, `hsl_sectors` is `None`, `crop` is
 /// `None`, `chroma_key` is
 /// `None`, `masks` is empty, and `role` is
@@ -3004,7 +3136,7 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization`/`color_grading`/`hsl_sectors`/
+/// `speed` 1.0, `stabilization`/`warp`/`color_grading`/`hsl_sectors`/
 /// `crop`/`chroma_key` `None`, `masks` empty.
 /// Pure constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
@@ -3033,6 +3165,7 @@ pub fn black_gap_export_spec(
         crop: None,
         chroma_key: None,
         transform: None,
+        warp: None,
         masks: Vec::new(),
         role: ClipRole::Base,
     }
@@ -4339,6 +4472,163 @@ fn extractor_keyframed_transform(clip: &model::Clip) -> Option<KeyframedTransfor
     })
 }
 
+/// The warp analysis this clip exports with (T2775), or `None`
+/// when the legacy path applies, as an `Err` naming the clip when
+/// an enabled, valid warp sits outside the segmented-affine
+/// subset. Mirrors the preview feed (`app.rs`
+/// `current_preview_warp_analysis`): the caller passes the legacy
+/// stabilization `enabled` gate
+/// (`crate::inspector::stabilization_state_from_model_clip` --
+/// the same stored `enabled` key); a disabled clip, an absent
+/// `warpAnalysis`, or one failing
+/// `crate::inspector::warp_analysis_is_valid` (a malformed stored
+/// analysis reads as no analysis, audit §4.6) yields `None` and
+/// the caller keeps the legacy vidstab spec. Settings map from
+/// the seeded [`crate::inspector::WarpProps`] snapshot (absent
+/// settings read as the web defaults, exactly as the preview
+/// feed). Out-of-subset rejects name the field: `method`
+/// perspective, `rollingShutter` not `off`, `framing`
+/// `synthesizeEdges`, analysis `fps > 1000` (the preview plan
+/// cap), and -- last, only for an in-subset warp -- any stored
+/// transform keyframes (warp + keyframed transform cannot both
+/// bake per-piece geometry in one segment). Motion tuples chunk
+/// from the stored JSON here (the inspector view carrier
+/// deliberately drops the array); validity guarantees every
+/// value is a finite number. Pure: reads `clip` only.
+fn extractor_warp_export(
+    clip: &model::Clip,
+    enabled: bool,
+) -> Result<Option<crate::preview::WarpAnalysisData>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let Some(stab) = clip.stabilization.as_ref() else {
+        return Ok(None);
+    };
+    let Some(analysis) = stab.get("warpAnalysis") else {
+        return Ok(None);
+    };
+    if !crate::inspector::warp_analysis_is_valid(analysis) {
+        return Ok(None);
+    }
+    let props = crate::inspector::warp_props_from_model_clip(clip)
+        .expect("warp seed is always Some");
+    let settings = crate::preview::WarpPreviewSettings {
+        result: match props.result {
+            crate::inspector::WarpResultKind::SmoothMotion => {
+                crate::preview::WarpPreviewResult::SmoothMotion
+            }
+            crate::inspector::WarpResultKind::NoMotion => {
+                crate::preview::WarpPreviewResult::NoMotion
+            }
+        },
+        smoothness: f64::from(props.smoothness),
+        method: match props.method {
+            crate::inspector::WarpMethodKind::Position => {
+                crate::preview::WarpPreviewMethod::Position
+            }
+            crate::inspector::WarpMethodKind::PositionScaleRotation => {
+                crate::preview::WarpPreviewMethod::PositionScaleRotation
+            }
+            crate::inspector::WarpMethodKind::Perspective => {
+                crate::preview::WarpPreviewMethod::Perspective
+            }
+        },
+        framing: match props.framing {
+            crate::inspector::WarpFramingKind::StabilizeOnly => {
+                crate::preview::WarpPreviewFraming::StabilizeOnly
+            }
+            crate::inspector::WarpFramingKind::StabilizeCrop => {
+                crate::preview::WarpPreviewFraming::StabilizeCrop
+            }
+            crate::inspector::WarpFramingKind::StabilizeCropAutoScale => {
+                crate::preview::WarpPreviewFraming::StabilizeCropAutoScale
+            }
+            crate::inspector::WarpFramingKind::SynthesizeEdges => {
+                crate::preview::WarpPreviewFraming::SynthesizeEdges
+            }
+        },
+        rolling_shutter: match props.rolling_shutter {
+            crate::inspector::RollingShutterKind::Off => {
+                crate::preview::WarpPreviewRollingShutter::Off
+            }
+            crate::inspector::RollingShutterKind::Automatic => {
+                crate::preview::WarpPreviewRollingShutter::Automatic
+            }
+            crate::inspector::RollingShutterKind::Enhanced => {
+                crate::preview::WarpPreviewRollingShutter::Enhanced
+            }
+        },
+    };
+    let clip_id = clip.id.as_str();
+    if settings.method == crate::preview::WarpPreviewMethod::Perspective {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: warp method \"perspective\" is not \
+             supported by segmented-affine export (the per-frame homography mesh \
+             has no static-affine form, and falling back to legacy vidstab would \
+             ship a different picture); change the warp method to Position or \
+             Position+Scale+Rotation, then export again"
+        ));
+    }
+    if settings.rolling_shutter != crate::preview::WarpPreviewRollingShutter::Off {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: warp rollingShutter \"{}\" is not \
+             supported by segmented-affine export (per-row readout matrices have \
+             no single-affine form); set rolling shutter to Off, then export again",
+            settings.rolling_shutter.web_str()
+        ));
+    }
+    if settings.framing == crate::preview::WarpPreviewFraming::SynthesizeEdges {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: warp framing \"synthesizeEdges\" is \
+             not supported by segmented-affine export (it fills uncovered edges \
+             from neighbouring frames); choose Stabilize Only, Stabilize+Crop or \
+             Stabilize+Crop+Auto-Scale framing, then export again"
+        ));
+    }
+    let num = |key: &str| analysis.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let fps = num("fps");
+    if fps > 1000.0 {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: warp analysis fps {fps} exceeds the \
+             segmented-affine export cap of 1000 (the preview plan subset); \
+             re-analyse the clip at a lower rate, then export again"
+        ));
+    }
+    if !clip.keyframes.is_empty() {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: warp stabilization cannot be \
+             combined with keyframed transforms in segmented-affine export \
+             (both bake per-piece static geometry); remove the transform \
+             keyframes or disable warp stabilization, then export again"
+        ));
+    }
+    let Some(flat) = analysis.get("motion").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    let mut motion = Vec::with_capacity(flat.len() / 8);
+    for window in flat.chunks_exact(8) {
+        let mut tuple = [0.0f64; 8];
+        for (slot, value) in tuple.iter_mut().zip(window.iter()) {
+            let Some(number) = value.as_f64() else {
+                return Ok(None);
+            };
+            *slot = number;
+        }
+        motion.push((
+            tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+        ));
+    }
+    Ok(Some(crate::preview::WarpAnalysisData::new(
+        motion,
+        fps,
+        num("startTime"),
+        num("width"),
+        num("height"),
+        settings,
+    )))
+}
+
 /// Format a signed pixel offset for an ffmpeg expression: the
 /// magnitude via [`format_chroma_param`], with an explicit `+`
 /// for non-negative values so it splices after a `/2` term
@@ -4444,6 +4734,83 @@ fn keyframed_transform_filter_segment(
                 format_chroma_param(opacity)
             ));
         }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// The per-input filter segment for one baked warp affine
+/// (T2775), spliced by the chain builders AFTER `scale=` (and
+/// grading, beside the keyframed-transform segment, which
+/// validation makes mutually exclusive) at canvas size:
+///
+/// - scale (non-unit): `scale=iw*<s>:ih*<s>:flags=lanczos`
+///   (uniform -- the plan subset is a similarity);
+/// - rotation: `rotate=<radians>:ow=iw:oh=ih:c=black`
+///   (dimensions kept, corners black; ffmpeg `rotate` positive
+///   is clockwise in y-down coordinates, the plan convention --
+///   verified against the bundled ffmpeg with a marker pixel);
+/// - geometry restore (scaled, or a centre displacement):
+///   pad centred to `max(in,<target>) + ceil(2|tau|)+2` per axis
+///   (the `+2` guard keeps the crop window inside the padded
+///   frame after ffmpeg's integer truncation of the pad size),
+///   then `crop=<W>:<H>` at window offset `-tau`.
+///
+/// Derivation (continuous coordinates, centre `c`): scale about
+/// the origin then rotate about the scaled centre gives
+/// `p -> s*c + s*R*(p-c)`; the centred pad + crop window adds
+/// the pure translation `((W-iw)/2 - off)`, so with `iw = s*W`
+/// the crop offset `off = -tau` lands exactly on the plan
+/// affine `c + tau + s*R*(p-c)`. Verified end-to-end against
+/// the bundled ffmpeg (marker centroid within ~0.5 px; a
+/// fractional `tau` quantises to ~1 px through the integer
+/// pad/crop origins -- documented, same class as the
+/// keyframed-transform segment). `None` for an identity or
+/// (defensively) malformed bake, so unwarped argv stays
+/// byte-identical. Numbers use [`format_chroma_param`]. Pure.
+fn warp_affine_filter_segment(
+    baked: &WarpBakedAffine,
+    target_width: u32,
+    target_height: u32,
+) -> Option<String> {
+    if baked.malformed_reason().is_some() || baked.is_identity() {
+        return None;
+    }
+    fn approx(value: f64, expected: f64) -> bool {
+        (value - expected).abs() <= 1e-6
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let scaled = !approx(baked.scale, 1.0);
+    if scaled {
+        parts.push(format!(
+            "scale=iw*{}:ih*{}:flags=lanczos",
+            format_chroma_param(baked.scale),
+            format_chroma_param(baked.scale)
+        ));
+    }
+    if !approx(baked.rotation_radians, 0.0) {
+        parts.push(format!(
+            "rotate={}:ow=iw:oh=ih:c=black",
+            format_chroma_param(baked.rotation_radians)
+        ));
+    }
+    let translated = !approx(baked.centre_dx, 0.0) || !approx(baked.centre_dy, 0.0);
+    if scaled || translated {
+        let slack_x = (2.0 * baked.centre_dx.abs()).ceil() + 2.0;
+        let slack_y = (2.0 * baked.centre_dy.abs()).ceil() + 2.0;
+        parts.push(format!(
+            "pad=w='max(in_w,{target_width})+{}':h='max(in_h,{target_height})+{}':x='(out_w-in_w)/2':y='(out_h-in_h)/2':color=black",
+            format_chroma_param(slack_x),
+            format_chroma_param(slack_y)
+        ));
+        parts.push(format!(
+            "crop={target_width}:{target_height}:x='(in_w-{target_width})/2{}':y='(in_h-{target_height})/2{}'",
+            format_transform_offset(-baked.centre_dx),
+            format_transform_offset(-baked.centre_dy)
+        ));
     }
     if parts.is_empty() {
         None
@@ -4630,6 +4997,242 @@ fn segment_keyframed_transform_specs(
                     })
                     .collect()
             }
+        };
+        for (piece_index, piece) in pieces.into_iter().enumerate() {
+            if !new_specs.is_empty() {
+                let join = if piece_index == 0 && index > 0 {
+                    joins.get(index - 1).cloned().unwrap_or(None)
+                } else {
+                    None
+                };
+                new_joins.push(join);
+            }
+            new_ids.push(clip_id.clone());
+            new_specs.push(piece);
+        }
+    }
+    Ok((new_specs, new_ids, new_joins))
+}
+
+/// Maximum raw analysis-frame segments per clip from warp
+/// segmentation (T2775, the warp export segment cap): a warp
+/// clip segments at every analysed frame its retained source
+/// windows span (at the web's <= 30 fps analysis rate that is
+/// ~13 s of picture), and beyond this count extraction rejects
+/// by name rather than exploding the concat graph. Counted
+/// pre-merge (see [`segment_warp_specs`]), so the reject fires
+/// before any plan sampling.
+const MAX_WARP_EXPORT_SEGMENTS_PER_CLIP: usize = 400;
+
+/// Decompose one preview-plan affine into its
+/// [`WarpBakedAffine`] similarity form (T2775), or `None` when
+/// it is not one: the plan builds `a == d` and `b == -c`
+/// exactly, so the residual check (relative `1e-6`) only guards
+/// a future plan change. `scale = hypot(a, c)`,
+/// `rotation = atan2(c, a)`, and the centre displacement is
+/// `A*c + t - c` at the `width`x`height` centre the affine was
+/// planned for. Pure.
+fn warp_affine_to_baked(
+    affine: &crate::preview::WarpAffine2d,
+    width: u32,
+    height: u32,
+) -> Option<WarpBakedAffine> {
+    if !affine.is_finite() || width == 0 || height == 0 {
+        return None;
+    }
+    let scale = affine.a.hypot(affine.c);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let tolerance = 1e-6 * (1.0 + scale);
+    if (affine.a - affine.d).abs() > tolerance || (affine.b + affine.c).abs() > tolerance {
+        return None;
+    }
+    let rotation_radians = affine.c.atan2(affine.a);
+    let cx = f64::from(width) / 2.0;
+    let cy = f64::from(height) / 2.0;
+    let centre_dx = affine.a * cx + affine.b * cy + affine.tx - cx;
+    let centre_dy = affine.c * cx + affine.d * cy + affine.ty - cy;
+    if !rotation_radians.is_finite() || !centre_dx.is_finite() || !centre_dy.is_finite() {
+        return None;
+    }
+    Some(WarpBakedAffine {
+        scale,
+        rotation_radians,
+        centre_dx,
+        centre_dy,
+    })
+}
+
+/// Result of [`segment_warp_specs`]: the segmented specs, the
+/// clip id parallel to each spec, and the xfade join parallel
+/// to each spec.
+type WarpSegmentation = (Vec<ExportClipSpec>, Vec<String>, Vec<Option<XfadeJoin>>);
+
+/// Segment the extractor's final specs at warp-analysis frame
+/// boundaries and bake each piece's static affine (T2775):
+/// every spec whose carrier is [`WarpExport::Pending`] is split
+/// in the SOURCE domain at the analysis frame edges
+/// `start_time + k / fps` inside its `[in_sec, out_sec]` window
+/// (plus the two coverage edges where the plan's `frameAt`
+/// window starts/ends, `start_time - 1.5/fps` and
+/// `start_time + (n-1)/fps + 1.5/fps`), and each piece samples
+/// [`crate::preview::warp_preview_transform`] at its midpoint
+/// at the spec's own width/height (the extractor canvas). A
+/// midpoint outside coverage leaves the piece unwarped
+/// (`warp` `None`, the web behaviour); inside coverage a plan
+/// `None` (or a non-similarity decomposition) rejects by name
+/// -- never a silent unwarped piece. Adjacent pieces with
+/// exactly equal bakes (or both unwarped) merge back into one
+/// span, so a zero-motion analysis collapses to the legacy
+/// single spec. Raw (pre-merge) pieces summed per clip id must
+/// not exceed [`MAX_WARP_EXPORT_SEGMENTS_PER_CLIP`] -- counted
+/// before any sampling, beyond which extraction rejects naming
+/// the warp export segment cap. Specs without a pending
+/// carrier (static clips, black gaps, already-baked nested
+/// pieces) pass through verbatim, so unwarped output is
+/// byte-identical. The joint/cap rules mirror
+/// [`segment_keyframed_transform_specs`]: interior piece joins
+/// are `None`, and an active join bounding a split spec moves
+/// to the boundary between its last piece and the next spec's
+/// first piece with its `cut_sec` unchanged.
+///
+/// Placement: the extractor core calls this LAST, after the
+/// range trim, xfade extensions and the mask/transform
+/// segmentation passes, so ranged pieces sample at their
+/// retained midpoints, xfade handle extensions get their own
+/// pieces, and mask snapshots (already frozen) ride along.
+/// Source-domain boundaries need no range offset (unlike the
+/// clip-local transform pass). Nested inner clips segment
+/// inside the recursive core; their bakes then ride the nest
+/// window trim (a partially trimmed piece keeps its bake --
+/// the stepped approximation, as for masks/transforms). Pure.
+fn segment_warp_specs(
+    specs: Vec<ExportClipSpec>,
+    spec_clip_ids: &[String],
+    joins: Vec<Option<XfadeJoin>>,
+) -> Result<WarpSegmentation, String> {
+    let mut new_specs: Vec<ExportClipSpec> = Vec::with_capacity(specs.len());
+    let mut new_ids: Vec<String> = Vec::with_capacity(specs.len());
+    let mut new_joins: Vec<Option<XfadeJoin>> = Vec::new();
+    let mut segments_per_clip: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, spec) in specs.into_iter().enumerate() {
+        let clip_id = spec_clip_ids.get(index).cloned().unwrap_or_default();
+        let pending = match &spec.warp {
+            Some(WarpExport::Pending(data)) => Some(data.clone()),
+            _ => None,
+        };
+        let duration = if spec.speed.is_finite() && spec.speed > 0.0 {
+            (spec.out_sec - spec.in_sec) / spec.speed
+        } else {
+            f64::NAN
+        };
+        let pieces: Vec<ExportClipSpec> = if pending.is_none() {
+            vec![spec]
+        } else if spec.width == 0
+            || spec.height == 0
+            || !duration.is_finite()
+            || duration <= 0.0
+        {
+            // Defensive: extractor-produced specs always carry a
+            // positive canvas and a finite positive span, so this
+            // only guards a hand-built spec routed through here --
+            // one unwarped piece, carrier cleared.
+            let mut piece = spec.clone();
+            piece.warp = None;
+            vec![piece]
+        } else {
+            let data = pending.expect("pending checked");
+            let fps_a = data.fps;
+            let start = data.start_time;
+            let frame_count = data.motion.len() as i64;
+            let coverage_start = start - 1.5 / fps_a;
+            let coverage_end = start + (frame_count - 1) as f64 / fps_a + 1.5 / fps_a;
+            let mut edges: Vec<f64> = vec![spec.in_sec];
+            let k_first = (((spec.in_sec - start) * fps_a).floor() as i64).max(0);
+            let k_last = (((spec.out_sec - start) * fps_a).ceil() as i64).min(frame_count);
+            for k in k_first..=k_last {
+                let edge = start + k as f64 / fps_a;
+                if edge > spec.in_sec && edge < spec.out_sec {
+                    edges.push(edge);
+                }
+            }
+            for edge in [coverage_start, coverage_end] {
+                if edge > spec.in_sec && edge < spec.out_sec {
+                    edges.push(edge);
+                }
+            }
+            edges.push(spec.out_sec);
+            edges.sort_by(|a, b| a.total_cmp(b));
+            edges.dedup();
+            let raw_count = segments_per_clip.entry(clip_id.clone()).or_insert(0);
+            *raw_count += edges.len() - 1;
+            let segment_count = *raw_count;
+            if segment_count > MAX_WARP_EXPORT_SEGMENTS_PER_CLIP {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: warp export would segment \
+                     into {segment_count} pieces, exceeding the warp export \
+                     segment cap of {MAX_WARP_EXPORT_SEGMENTS_PER_CLIP} segments \
+                     per clip; shorten the clip, re-analyse at a lower density, \
+                     or disable warp stabilization, then export again"
+                ));
+            }
+            let mut pieces: Vec<ExportClipSpec> = Vec::with_capacity(edges.len() - 1);
+            for pair in edges.windows(2) {
+                let (piece_start, piece_end) = (pair[0], pair[1]);
+                if !(piece_end > piece_start) {
+                    continue;
+                }
+                let midpoint = (piece_start + piece_end) / 2.0;
+                let piece_warp: Option<WarpExport> =
+                    if midpoint < coverage_start || midpoint > coverage_end {
+                        None
+                    } else {
+                        let affine = crate::preview::warp_preview_transform(
+                            &data.motion,
+                            &data.settings,
+                            data.fps,
+                            data.start_time,
+                            data.width,
+                            data.height,
+                            spec.width,
+                            spec.height,
+                            midpoint,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "stage 'extract': clip {clip_id}: warp transform \
+                                 at source time {midpoint} could not be computed \
+                                 in the segmented-affine subset; disable warp \
+                                 stabilization on this clip, then export again"
+                            )
+                        })?;
+                        let baked = warp_affine_to_baked(&affine, spec.width, spec.height)
+                            .ok_or_else(|| {
+                                format!(
+                                    "stage 'extract': clip {clip_id}: warp \
+                                     transform at source time {midpoint} is not a \
+                                     static similarity affine; disable warp \
+                                     stabilization on this clip, then export again"
+                                )
+                            })?;
+                        Some(WarpExport::Baked(baked))
+                    };
+                if let Some(previous) = pieces.last_mut() {
+                    if previous.warp == piece_warp && previous.out_sec == piece_start {
+                        previous.out_sec = piece_end;
+                        continue;
+                    }
+                }
+                let mut piece = spec.clone();
+                piece.in_sec = piece_start;
+                piece.out_sec = piece_end;
+                piece.timeline_start =
+                    spec.timeline_start + (piece_start - spec.in_sec) / spec.speed;
+                piece.warp = piece_warp;
+                pieces.push(piece);
+            }
+            pieces
         };
         for (piece_index, piece) in pieces.into_iter().enumerate() {
             if !new_specs.is_empty() {
@@ -4837,6 +5440,12 @@ fn validate_concat_export_clips(
                      transform"
                 ));
             }
+            if clip.warp.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     a warp affine is requested: there is no source to warp"
+                ));
+            }
             if !clip.masks.is_empty() {
                 return Err(format!(
                     "clips[{index}] is a black gap segment (empty source) but \
@@ -5006,6 +5615,45 @@ fn validate_concat_export_clips(
                 ));
             }
         }
+        // Warp affine (T2775): rendered per input after `scale=`
+        // and grading, beside the transform segment; only a
+        // pending (unsegmented) carrier, a malformed bake, or a
+        // bake combined with a keyframed transform rejects here
+        // (the extractor rejects the combination first; this is
+        // the hand-built-spec guard). An identity bake emits no
+        // segment.
+        if let Some(warp) = &clip.warp {
+            match warp {
+                WarpExport::Pending(_) => {
+                    return Err(format!(
+                        "clips[{index}].warp is unsegmented: warp segments must \
+                         be baked by the extractor segmentation \
+                         (segment_warp_specs) or supplied as a baked affine"
+                    ));
+                }
+                WarpExport::Baked(baked) => {
+                    if let Some(reason) = baked.malformed_reason() {
+                        return Err(format!(
+                            "clips[{index}].warp: {reason} \
+                             (got scale={}, rotation={}, centre_dx={}, \
+                             centre_dy={})",
+                            baked.scale,
+                            baked.rotation_radians,
+                            baked.centre_dx,
+                            baked.centre_dy
+                        ));
+                    }
+                    if clip.transform.is_some() {
+                        return Err(format!(
+                            "clips[{index}] combines a warp affine with a \
+                             keyframed transform: warp and keyframed-transform \
+                             geometry cannot be combined in one export segment \
+                             (remove one, then export again)"
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -5036,6 +5684,10 @@ fn validate_concat_export_clips(
 /// `chroma_key_filter_segment`), so the matte is keyed at source
 /// resolution instead of being resampled by the canvas scale;
 /// absent/disabled keys splice nothing.
+/// The spec's warp affine (T2775, see [`ExportClipSpec::warp`])
+/// and keyframed-transform snapshot splice after `scale=` and
+/// grading (mutually exclusively), warp last; absent/identity
+/// bakes splice nothing.
 /// The spec's static masks (T2641, see [`ExportClipSpec::masks`])
 /// splice AFTER `scale=` (and after the xfade normalisation and
 /// grading): `mask_input_index` names the clip's rawvideo matte
@@ -5137,6 +5789,21 @@ fn concat_export_clip_chain(
         }
         None => String::new(),
     };
+    // Warp affine (T2775): same splice point as the transform
+    // segment (after `scale=` and grading, before the label /
+    // matte splice); validation makes it mutually exclusive with
+    // a transform snapshot, so at most one of the two splices.
+    // Absent/identity bakes splice nothing, keeping legacy argv
+    // byte-identical.
+    let warp_chain = match &clip.warp {
+        Some(WarpExport::Baked(baked)) => {
+            match warp_affine_filter_segment(baked, target_width, target_height) {
+                Some(segment) => format!(",{segment}"),
+                None => String::new(),
+            }
+        }
+        _ => String::new(),
+    };
     match mask_input_index {
         Some(mask_index) => {
             // Static mask (T2641): the clip chain ends at the
@@ -5158,14 +5825,14 @@ fn concat_export_clip_chain(
             // trim window is what bounds it; every output frame
             // sees the same static plane.
             Ok(format!(
-                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
+                "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}{warp_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
                 format_concat_sec(clip.in_sec),
                 format_concat_sec(clip.out_sec),
                 format_concat_sec(clip.out_sec - clip.in_sec),
             ))
         }
         None => Ok(format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}{warp_chain}[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec)
         )),
@@ -5295,9 +5962,24 @@ fn overlay_export_clip_chain(
         }
         None => String::new(),
     };
+    // Warp affine (T2775): same splice point as the transform
+    // segment (after scale/grading, before the matte and the
+    // trailing `format=yuva420p`); mutually exclusive with a
+    // transform snapshot by validation. Borders are black and
+    // opaque here (the T2677 overlay precedent -- see the module
+    // docs). Absent/identity bakes splice nothing.
+    let warp_chain = match &clip.warp {
+        Some(WarpExport::Baked(baked)) => {
+            match warp_affine_filter_segment(baked, target_width, target_height) {
+                Some(segment) => format!(",{segment}"),
+                None => String::new(),
+            }
+        }
+        _ => String::new(),
+    };
     match mask_input_index {
         Some(mask_index) => Ok(format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain}{warp_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
             format_concat_sec(clip.fps),
@@ -5306,7 +5988,7 @@ fn overlay_export_clip_chain(
             format_concat_sec(clip.timeline_start),
         )),
         None => Ok(format!(
-            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+            "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain}{warp_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
             format_concat_sec(clip.fps),
@@ -12843,6 +13525,7 @@ fn transform_nested_video_specs(
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role,
             });
@@ -12859,6 +13542,7 @@ fn transform_nested_video_specs(
                 speed: inner_speed * outer_rate,
                 fps: spec.fps,
                 stabilization: spec.stabilization,
+                warp: spec.warp,
                 color_grading: spec.color_grading,
                 hsl_sectors: spec.hsl_sectors,
                 crop: spec.crop,
@@ -13964,13 +14648,27 @@ fn export_specs_from_project_core(
         // (`stabilization_filters_available`), NOT here -- this
         // extractor stays pure (no ffmpeg path, no spawn), exactly
         // as the supported-effects gate stays capability-static.
-        let stabilization = {
-            let state = crate::inspector::stabilization_state_from_model_clip(clip);
-            if state.enabled {
-                Some(VidstabSettings::new(f64::from(state.smoothness)))
-            } else {
-                None
-            }
+        // Warp stabilization (T2775) takes precedence over the
+        // legacy vidstab subset below: an enabled, shape-valid,
+        // in-subset warp analysis (see `extractor_warp_export`
+        // for the named out-of-subset rejects) rides every spec
+        // as the pending carrier and the spec's legacy
+        // `stabilization` stays `None` -- never both, never a
+        // silent vidstab fallback for a valid warp. Absent or
+        // malformed analysis (or a disabled clip) keeps the
+        // legacy mapping verbatim.
+        let stabilization_state =
+            crate::inspector::stabilization_state_from_model_clip(clip);
+        let warp_analysis = extractor_warp_export(clip, stabilization_state.enabled)?;
+        let warp = warp_analysis.map(WarpExport::Pending);
+        let stabilization = if warp.is_some() {
+            None
+        } else if stabilization_state.enabled {
+            Some(VidstabSettings::new(f64::from(
+                stabilization_state.smoothness,
+            )))
+        } else {
+            None
         };
         if clip.time_interpolation.is_some() {
             return Err(format!(
@@ -14085,6 +14783,15 @@ fn export_specs_from_project_core(
                      (cuts-only P0 nested expansion stabilizes inner clips \
                      individually); disable it or un-nest the sequence, then export \
                      again"
+                ));
+            }
+            if warp.is_some() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     enabled warp stabilization on a nest clip is not supported \
+                     yet (cuts-only P0 nested expansion carries each inner \
+                     clip's own warp analysis); disable it or un-nest the \
+                     sequence, then export again"
                 ));
             }
             if !clip.keyframes.is_empty() {
@@ -14237,6 +14944,7 @@ fn export_specs_from_project_core(
                         speed: segment.speed,
                         fps: project.settings.frame_rate,
                         stabilization,
+                        warp: warp.clone(),
                         color_grading: clip.color_grading.clone(),
                         hsl_sectors: extracted_hsl_sectors(clip.color_grading.as_ref()),
                         crop: clip.transform.crop.clone(),
@@ -14409,6 +15117,7 @@ fn export_specs_from_project_core(
                     speed: spec.speed,
                     fps: spec.fps,
                     stabilization: spec.stabilization,
+                    warp: spec.warp.clone(),
                     color_grading: spec.color_grading.clone(),
                     hsl_sectors: spec.hsl_sectors,
                     crop: spec.crop.clone(),
@@ -14896,13 +15605,29 @@ fn export_specs_from_project_core(
     // to the piece boundaries. Nested inner specs already
     // segmented inside the recursive core call and pass through
     // verbatim; static/keyframe-free specs are untouched.
-    let (video_clips, _transform_segmented_clip_ids, xfade_joins) =
+    let (video_clips, transform_segmented_clip_ids, xfade_joins) =
         segment_keyframed_transform_specs(
             video_clips,
             &segmented_clip_ids,
             xfade_joins,
             effective_range.map(|(start, _)| start).unwrap_or(0.0),
         )?;
+
+    // Warp segmentation (T2775): same placement, LAST -- after
+    // the range trim, xfade extensions and the mask/transform
+    // segmentation above -- splitting every spec still carrying
+    // a pending warp carrier at its analysis frame edges (in
+    // the source domain, so no range offset is needed) and
+    // baking each piece's midpoint affine. Warp + transform
+    // lanes already rejected at the clip loop, so the passes
+    // never interact. Nested inner specs already segmented
+    // inside the recursive core call and pass through verbatim;
+    // static/unwarped specs are untouched.
+    let (video_clips, _warp_segmented_clip_ids, xfade_joins) = segment_warp_specs(
+        video_clips,
+        &transform_segmented_clip_ids,
+        xfade_joins,
+    )?;
 
     // The one project-level §4.3 reject applied here: the mixdown
     // builder pins 48 kHz, so a project at any other rate would be
@@ -19287,6 +20012,7 @@ mod tests {
             crop: None,
             chroma_key: None,
             transform: None,
+            warp: None,
             masks: Vec::new(),
             role: ClipRole::Base,
         }
@@ -22724,6 +23450,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -22742,6 +23469,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -24240,6 +24968,440 @@ mod tests {
             err.contains("clips[0].transform")
                 && err.contains("scale_x must be finite and non-zero"),
             "{err}"
+        );
+    }
+
+    /// Hand-built baked warp affine for builder tests (T2775).
+    fn export_test_warp_baked(
+        centre_dx: f64,
+        centre_dy: f64,
+        scale: f64,
+        rotation_radians: f64,
+    ) -> WarpExport {
+        WarpExport::Baked(WarpBakedAffine {
+            scale,
+            rotation_radians,
+            centre_dx,
+            centre_dy,
+        })
+    }
+
+    /// Web-shaped warp analysis JSON for extractor tests (T2775):
+    /// frame 0 all zeros, frame `i >= 1` carries `dx_per_frame[i]`
+    /// as its dx tuple (analysis pixels); every other component 0.
+    fn export_test_warp_analysis(
+        fps: f64,
+        start: f64,
+        width: f64,
+        height: f64,
+        dx_per_frame: &[f64],
+    ) -> serde_json::Value {
+        let mut motion: Vec<f64> = vec![0.0; 8];
+        for &dx in &dx_per_frame[1..] {
+            motion.extend([dx, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        serde_json::json!({
+            "version": 4,
+            "fps": fps,
+            "startTime": start,
+            "frameCount": dx_per_frame.len(),
+            "width": width,
+            "height": height,
+            "confidence": 1.0,
+            "motion": motion,
+        })
+    }
+
+    /// Stored stabilization JSON carrying warp settings + analysis
+    /// for extractor tests (T2775).
+    fn export_test_warp_stabilization(
+        method: &str,
+        rolling: &str,
+        framing: &str,
+        enabled: bool,
+        analysis: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": enabled,
+            "strength": 50,
+            "warp": {
+                "result": "noMotion",
+                "smoothness": 50,
+                "method": method,
+                "framing": framing,
+                "rollingShutter": rolling,
+                "cropLessSmoothMore": 50,
+            },
+            "warpAnalysis": analysis,
+        })
+    }
+
+    #[test]
+    fn warp_affine_filter_segment_goldens() {
+        let baked = |centre_dx: f64, centre_dy: f64, scale: f64, rot: f64| WarpBakedAffine {
+            scale,
+            rotation_radians: rot,
+            centre_dx,
+            centre_dy,
+        };
+        // Identity emits no segment (byte-identical legacy argv).
+        assert_eq!(warp_affine_filter_segment(&baked(0.0, 0.0, 1.0, 0.0), 1280, 720), None);
+        // Pure translation: pad slack ceil(2*|tau|)+2 per axis,
+        // crop window offset -tau (content moves +tau).
+        assert_eq!(
+            warp_affine_filter_segment(&baked(20.0, -10.0, 1.0, 0.0), 1280, 720).as_deref(),
+            Some(
+                "pad=w='max(in_w,1280)+42':h='max(in_h,720)+22':x='(out_w-in_w)/2':\
+                 y='(out_h-in_h)/2':color=black,crop=1280:720:\
+                 x='(in_w-1280)/2-20':y='(in_h-720)/2+10'"
+            )
+        );
+        // Pure rotation 0.5 rad: rotate only, dimensions kept.
+        assert_eq!(
+            warp_affine_filter_segment(&baked(0.0, 0.0, 1.0, 0.5), 1280, 720).as_deref(),
+            Some("rotate=0.5:ow=iw:oh=ih:c=black")
+        );
+        // Pure scale: scale + recentring pad/crop (slack guard only).
+        assert_eq!(
+            warp_affine_filter_segment(&baked(0.0, 0.0, 1.5, 0.0), 1280, 720).as_deref(),
+            Some(
+                "scale=iw*1.5:ih*1.5:flags=lanczos,\
+                 pad=w='max(in_w,1280)+2':h='max(in_h,720)+2':x='(out_w-in_w)/2':\
+                 y='(out_h-in_h)/2':color=black,crop=1280:720:\
+                 x='(in_w-1280)/2+0':y='(in_h-720)/2+0'"
+            )
+        );
+        // Combined: scale -> rotate -> pad/crop, in that order.
+        let combined =
+            warp_affine_filter_segment(&baked(-5.0, 2.5, 1.25, -0.25), 1280, 720)
+                .expect("combined bake emits a segment");
+        assert!(
+            combined.starts_with("scale=iw*1.25:ih*1.25:flags=lanczos,rotate=-0.25:"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains(
+                "crop=1280:720:x='(in_w-1280)/2+5':y='(in_h-720)/2-2.5'"
+            ),
+            "{combined}"
+        );
+    }
+
+    #[test]
+    fn warp_affine_to_baked_decomposes_similarity_only() {
+        // s=2, theta=0.5, tau=(10,-5) about the (100, 50) centre of
+        // a 200x100 picture, in the plan's forward-affine spelling.
+        let (scale, theta) = (2.0, 0.5f64);
+        let (a, b, c, d) = (
+            scale * theta.cos(),
+            -scale * theta.sin(),
+            scale * theta.sin(),
+            scale * theta.cos(),
+        );
+        let (cx, cy) = (100.0, 50.0);
+        let affine = crate::preview::WarpAffine2d {
+            a,
+            b,
+            c,
+            d,
+            tx: cx + 10.0 - (a * cx + b * cy),
+            ty: cy - 5.0 - (c * cx + d * cy),
+        };
+        let baked = warp_affine_to_baked(&affine, 200, 100).expect("similarity decomposes");
+        for (got, want, name) in [
+            (baked.scale, 2.0, "scale"),
+            (baked.rotation_radians, 0.5, "rotation"),
+            (baked.centre_dx, 10.0, "centre_dx"),
+            (baked.centre_dy, -5.0, "centre_dy"),
+        ] {
+            assert!((got - want).abs() < 1e-9, "{name} {got} != {want}");
+        }
+        // Identity affine -> identity bake.
+        let identity =
+            warp_affine_to_baked(&crate::preview::WarpAffine2d::identity(), 200, 100)
+                .expect("identity decomposes");
+        assert!(identity.is_identity(), "{identity:?}");
+        // Non-similarity (a != d) has no baked form.
+        let skewed = crate::preview::WarpAffine2d { d: a * 0.5, ..affine };
+        assert_eq!(warp_affine_to_baked(&skewed, 200, 100), None);
+    }
+
+    #[test]
+    fn build_concat_warp_identity_byte_identical_and_rejects() {
+        let plain = [
+            concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720),
+            concat_clip("b.mp4", 0.0, 2.0, 2.0, 1280, 720),
+        ];
+        // Identity bake: argv byte-identical to no warp carrier.
+        let mut with_identity = plain.clone();
+        with_identity[0].warp = Some(export_test_warp_baked(0.0, 0.0, 1.0, 0.0));
+        assert_eq!(
+            build_concat_export_args(&with_identity, Path::new("joined.mp4"))
+                .expect("identity bake builds"),
+            build_concat_export_args(&plain, Path::new("joined.mp4"))
+                .expect("plain builds"),
+            "identity warp argv is byte-identical to no warp"
+        );
+        // Pending (unsegmented) carrier rejects in the builder.
+        let mut pending = plain.clone();
+        pending[0].warp = Some(WarpExport::Pending(crate::preview::WarpAnalysisData::new(
+            vec![(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)],
+            30.0,
+            0.0,
+            1280.0,
+            720.0,
+            crate::preview::WarpPreviewSettings::default(),
+        )));
+        let err = build_concat_export_args(&pending, Path::new("joined.mp4"))
+            .expect_err("pending warp must reject in the builder");
+        assert!(
+            err.contains("clips[0].warp") && err.contains("unsegmented"),
+            "{err}"
+        );
+        // Malformed bake rejects by name.
+        let mut malformed = plain.clone();
+        malformed[0].warp = Some(export_test_warp_baked(0.0, 0.0, 0.0, 0.0));
+        let err = build_concat_export_args(&malformed, Path::new("joined.mp4"))
+            .expect_err("zero-scale bake must reject");
+        assert!(
+            err.contains("clips[0].warp")
+                && err.contains("scale must be finite and positive"),
+            "{err}"
+        );
+        // Warp + keyframed transform combination rejects by name.
+        let mut combo = plain.clone();
+        combo[0].warp = Some(export_test_warp_baked(5.0, 0.0, 1.0, 0.0));
+        combo[0].transform = Some(export_test_transform_snapshot(0.0, 1.0, 0.0, 1.0));
+        let err = build_concat_export_args(&combo, Path::new("joined.mp4"))
+            .expect_err("warp+transform combo must reject");
+        assert!(
+            err.contains("cannot be combined") && err.contains("keyframed transform"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_warp_segments_at_analysis_frames_and_supersedes_vidstab() {
+        // Clip-a spans source [0.5, 3.0) at speed 1. The analysis
+        // (fps 2 from 0.5, method position, noMotion) cumulates dx
+        // to raw [0, 10, 20, 20, 20]; the noMotion target is the
+        // midrange 10, so piece-midpoint deltas are +5, -5, then
+        // -10 (the last three pieces sample the same clamped/raw
+        // value and merge into one span).
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "position",
+                "off",
+                "stabilizeOnly",
+                true,
+                export_test_warp_analysis(2.0, 0.5, 1280.0, 720.0, &[0.0, 10.0, 10.0, 0.0, 0.0]),
+            ),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("warp clip extracts segmented (T2775)");
+        assert_eq!(video.len(), 4, "{video:?}");
+        let expected: [(f64, f64, f64, f64); 3] = [
+            (0.5, 1.0, 0.0, 5.0),
+            (1.0, 1.5, 0.5, -5.0),
+            (1.5, 3.0, 1.0, -10.0),
+        ];
+        for (piece, &(in_sec, out_sec, timeline_start, centre_dx)) in
+            video[..3].iter().zip(expected.iter())
+        {
+            assert_eq!(
+                (piece.in_sec, piece.out_sec, piece.timeline_start),
+                (in_sec, out_sec, timeline_start),
+                "{piece:?}"
+            );
+            assert!(
+                piece.stabilization.is_none(),
+                "warp supersedes legacy vidstab: {piece:?}"
+            );
+            let baked = match &piece.warp {
+                Some(WarpExport::Baked(baked)) => baked,
+                other => panic!("piece carries a baked warp: {other:?}"),
+            };
+            assert!((baked.centre_dx - centre_dx).abs() < 1e-9, "{baked:?}");
+            assert_eq!(baked.centre_dy, 0.0, "{baked:?}");
+            assert_eq!(baked.scale, 1.0, "{baked:?}");
+            assert_eq!(baked.rotation_radians, 0.0, "{baked:?}");
+        }
+        // The warp-free clip is untouched.
+        assert!(video[3].warp.is_none() && video[3].stabilization.is_none());
+        // The first piece renders its affine segment after scale=.
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("segmented warp specs build");
+        let graph = str_args(&args).join(" ");
+        for needle in [
+            "pad=w='max(in_w,1280)+12':h='max(in_h,720)+2'",
+            "crop=1280:720:x='(in_w-1280)/2-5':y='(in_h-720)/2+0'",
+            "trim=start=1:end=2.5,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v3]",
+        ] {
+            assert!(graph.contains(needle), "{needle} in {graph}");
+        }
+    }
+
+    #[test]
+    fn export_specs_warp_out_of_subset_and_combo_reject_named() {
+        let analysis = || {
+            export_test_warp_analysis(2.0, 0.5, 1280.0, 720.0, &[0.0, 10.0, 10.0, 0.0, 0.0])
+        };
+        for (method, rolling, framing, needle) in [
+            ("perspective", "off", "stabilizeOnly", "perspective"),
+            ("position", "automatic", "stabilizeOnly", "rollingShutter"),
+            ("position", "off", "synthesizeEdges", "synthesizeEdges"),
+        ] {
+            let mut project = export_spec_fx_parse(export_spec_fx_base());
+            export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+                export_test_warp_stabilization(method, rolling, framing, true, analysis()),
+            );
+            let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect_err("out-of-subset warp must reject (never vidstab fallback)");
+            assert!(
+                err.starts_with("stage 'extract': clip clip-a:")
+                    && err.contains("warp")
+                    && err.contains(needle),
+                "{err}"
+            );
+        }
+        // In-subset warp + transform keyframes reject by name.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        {
+            let clip = export_test_clip_by_id(&mut project, "clip-a");
+            clip.stabilization = Some(export_test_warp_stabilization(
+                "position",
+                "off",
+                "stabilizeOnly",
+                true,
+                analysis(),
+            ));
+            clip.keyframes =
+                vec![export_test_transform_keyframe(0, 0.0, "position.x", 0.0)];
+        }
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("warp+keyframed transform must reject");
+        assert!(
+            err.contains("warp stabilization cannot be combined with keyframed \
+                          transforms"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_warp_segment_cap_rejects_named() {
+        // 501 analysed frames at fps 200 over clip-a's 2.5 s source
+        // window span 500 raw segments -- past the 400 cap.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "position",
+                "off",
+                "stabilizeOnly",
+                true,
+                export_test_warp_analysis(200.0, 0.5, 1280.0, 720.0, &vec![0.0; 501]),
+            ),
+        );
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("over-cap warp segmentation must reject");
+        assert!(
+            err.starts_with("stage 'extract': clip clip-a:")
+                && err.contains("warp export segment cap")
+                && err.contains("400"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_warp_absent_disabled_and_malformed_keep_legacy_path() {
+        // No stabilization at all: no carrier anywhere.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("static project extracts");
+        assert!(video.iter().all(|spec| spec.warp.is_none()), "{video:?}");
+        // Enabled + malformed analysis: legacy vidstab spec, no warp.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization =
+            Some(serde_json::json!({
+                "enabled": true,
+                "strength": 50,
+                "warpAnalysis": {"version": 4},
+            }));
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("malformed analysis keeps the legacy path");
+        assert!(
+            video[0].stabilization.is_some() && video[0].warp.is_none(),
+            "{:?}",
+            video[0]
+        );
+        // Disabled + valid analysis + an out-of-subset method: the
+        // enabled gate runs first -- no reject, no carrier, no
+        // legacy spec either.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "perspective",
+                "off",
+                "stabilizeOnly",
+                false,
+                export_test_warp_analysis(2.0, 0.5, 1280.0, 720.0, &[0.0, 1.0]),
+            ),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("disabled warp extracts untouched");
+        assert!(
+            video[0].warp.is_none() && video[0].stabilization.is_none(),
+            "{:?}",
+            video[0]
+        );
+    }
+
+    #[test]
+    fn export_specs_warp_zero_motion_collapses_to_legacy_argv() {
+        // All-zero motion: every piece samples the identity affine,
+        // the merge collapses clip-a back to one spec, and its argv
+        // is byte-identical to the same specs with no warp carrier.
+        let mut project = export_spec_fx_parse(export_spec_fx_base());
+        export_test_clip_by_id(&mut project, "clip-a").stabilization = Some(
+            export_test_warp_stabilization(
+                "positionScaleRotation",
+                "off",
+                "stabilizeOnly",
+                true,
+                export_test_warp_analysis(
+                    2.0,
+                    0.5,
+                    1280.0,
+                    720.0,
+                    &[0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+            ),
+        );
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("zero-motion warp extracts");
+        assert_eq!(video.len(), 2, "{video:?}");
+        assert_eq!((video[0].in_sec, video[0].out_sec), (0.5, 3.0), "{:?}", video[0]);
+        let baked = match &video[0].warp {
+            Some(WarpExport::Baked(baked)) => baked,
+            other => panic!("zero-motion piece carries an identity bake: {other:?}"),
+        };
+        assert!(baked.is_identity(), "{baked:?}");
+        assert!(video[0].stabilization.is_none(), "{:?}", video[0]);
+        let mut plain = video.clone();
+        for spec in &mut plain {
+            spec.warp = None;
+        }
+        assert_eq!(
+            build_concat_export_args(&video, Path::new("joined.mp4"))
+                .expect("warp specs build"),
+            build_concat_export_args(&plain, Path::new("joined.mp4"))
+                .expect("plain specs build"),
+            "identity warp argv is byte-identical to legacy"
         );
     }
 
@@ -27349,6 +28511,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -27367,6 +28530,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -27417,6 +28581,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -27454,6 +28619,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -27492,6 +28658,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -27761,6 +28928,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -27779,6 +28947,7 @@ mod tests {
                     crop: None,
                     chroma_key: None,
                     transform: None,
+                    warp: None,
                     masks: Vec::new(),
                     role: ClipRole::Base,
                 },
@@ -27927,6 +29096,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -27986,6 +29156,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }]
@@ -29059,6 +30230,7 @@ mod tests {
                 crop: None,
                 chroma_key: None,
                 transform: None,
+                warp: None,
                 masks: Vec::new(),
                 role: ClipRole::Base,
             }
