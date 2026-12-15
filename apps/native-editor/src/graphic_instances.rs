@@ -3,7 +3,11 @@
 //! the typed carriers in `crate::model`; plus (T2761, audit T2753
 //! slice (b), scoped) the pure rest-state lowering of a text/shape
 //! instance into ordinary `model::TextClip`/`model::ShapeClip`
-//! side-array clips.
+//! side-array clips; plus (T2803, audit T2753 slice (c), scoped)
+//! the pure set-parameter write-back — coerce a new parameter
+//! value (web `coerceParamValue` port), store it in the
+//! instance's `values` map, and atomically re-expand — and the
+//! [`instance_parameters`] listing a future inspector binds to.
 //!
 //! Scope honesty: the list/render below is read-only apart from
 //! the per-row Expand/Delete/Ungroup buttons (T2767/T2774;
@@ -29,8 +33,13 @@
 //! undo snapshot (the timeline undo mirror does not cover these
 //! side arrays or the instance vec — see
 //! [`apply_expand_to_project`] and the app handlers). Parameter
-//! editing is slice (c) and is not here (instance `values` are
-//! only *read*, as web expansion reads them).
+//! editing (slice (c)) is likewise *pure* here only:
+//! [`set_instance_parameter`] / [`instance_parameters`] below
+//! own coercion, the `values` write and the atomic re-expansion,
+//! but no inspector widgets live here — the app layer that
+//! binds per-instance editors to [`instance_parameters`], calls
+//! the setter, marks dirty and reseeds previews is a follow-up
+//! slice (T2803 STOP-report: the Graphics window in `app.rs`).
 //!
 //! Web semantics this list reads (T2753 §1): a
 //! [`GraphicInstance`](crate::model::GraphicInstance) is the source
@@ -1490,6 +1499,205 @@ pub fn apply_ungroup_to_project(
     })
 }
 
+/// One inspector row for one template parameter of an instance,
+/// derived by [`instance_parameters`]: everything a future
+/// per-instance parameter editor needs to render one control —
+/// which parameter it binds to (`id`), what to label it
+/// (`label`), which widget family fits (`param_type`, the
+/// verbatim `GraphicParameter.type` spelling — `type` is a Rust
+/// keyword, hence the model's `param_type` field name), the
+/// value to initialise the editor from (`current_value`), and
+/// the full cloned definition (`definition`: `min`/`max`/`step`/
+/// `options`/`targets`/`default_value` for bounds and widget
+/// choice). Owned (cloned) so rows can outlive the borrow of
+/// the instance a frame's render derived them from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamRow {
+    /// `GraphicParameter.id` — the key in `instance.values` and
+    /// the `param_id` [`set_instance_parameter`] writes under.
+    pub id: String,
+    /// `GraphicParameter.label`, verbatim.
+    pub label: String,
+    /// `GraphicParameter.param_type`, verbatim (`"text"`,
+    /// `"number"`, `"slider"`, `"checkbox"`, `"color"`, `"font"`,
+    /// `"position"`, …).
+    pub param_type: String,
+    /// Current effective value as stored: the instance's
+    /// `values` override for this parameter when present
+    /// (verbatim — expansion reading coerces separately via
+    /// `resolved_param_values`), else the definition's
+    /// `defaultValue`.
+    pub current_value: Value,
+    /// The full parameter definition this row was derived from,
+    /// cloned (`GraphicParameter`).
+    pub definition: GraphicParameter,
+}
+
+/// The parameter rows for `instance`, in template-definition
+/// order (T2803, audit T2753 slice (c)): one [`ParamRow`] per
+/// entry in `instance.template.parameters`, with
+/// `current_value` = the stored `instance.values` override when
+/// present, else the definition's `defaultValue` (see
+/// [`ParamRow`]). Unknown ids sitting in `values` produce no
+/// row (there is no definition to label or edit them by), and
+/// an instance with no parameters lists nothing. Pure — this is
+/// the read side a future inspector binds its editors to; it
+/// writes nothing and coerces nothing.
+pub fn instance_parameters(instance: &GraphicInstance) -> Vec<ParamRow> {
+    instance
+        .template
+        .parameters
+        .iter()
+        .map(|definition| ParamRow {
+            id: definition.id.clone(),
+            label: definition.label.clone(),
+            param_type: definition.param_type.clone(),
+            current_value: instance
+                .values
+                .get(&definition.id)
+                .cloned()
+                .unwrap_or_else(|| definition.default_value.clone()),
+            definition: definition.clone(),
+        })
+        .collect()
+}
+
+/// Outcome of one applied parameter write (T2803), for the
+/// caller to report honestly in status. `old_value` is the
+/// value in effect before the write by the same rule as
+/// [`ParamRow::current_value`] (stored `values` override
+/// verbatim, else the definition default); `new_value` is the
+/// *coerced* value actually stored (number/slider clamped to
+/// the definition's range, text truncated, position reduced to
+/// `{x, y}`, … — see `coerce_param_value`); `members_replaced`
+/// is the [`Expansion`] the re-expansion committed (the new
+/// member clips appended by [`replace_instance_members`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetParamOutcome {
+    /// Value in effect before the write (stored override
+    /// verbatim, else the definition's `defaultValue`).
+    pub old_value: Value,
+    /// Coerced value written into `instance.values[param_id]`.
+    pub new_value: Value,
+    /// Expansion committed as the instance's new members.
+    pub members_replaced: Expansion,
+}
+
+/// Set one parameter of one instance and re-expand its members
+/// in one step (T2803, audit T2753 slice (c), the pure core
+/// behind a future inspector editor): find the instance and the
+/// parameter definition, coerce `value` with the existing web
+/// `coerceParamValue` port (`coerce_param_value`,
+/// `expand.ts:53-82`), write the coerced value into the stored
+/// instance's `values[param_id]`, then re-expand the instance
+/// and replace its members ([`expand_instance`] +
+/// [`replace_instance_members`], the same strip-then-append
+/// [`apply_expand_to_project`] uses).
+///
+/// Named refusals, all `Err` with `project` untouched:
+///
+/// - unknown `instance_id` (`no such graphic instance`) or
+///   unknown `param_id` (`no such parameter`) — checked first,
+///   before any coercion or write;
+/// - a value `coerce_param_value` rejects for the parameter's
+///   type (`value cannot be coerced to <type> parameter` —
+///   a non-string for `text`/`font`/`color`, a non-finite or
+///   non-number for `number`/`slider`, a non-bool for
+///   `checkbox`, a malformed `{x, y}` for `position`, …);
+/// - any refusal from the re-expansion itself (e.g. a visible
+///   svg/image layer), propagated *verbatim*.
+///
+/// Atomicity (pre-validate, then commit): the expansion is run
+/// purely against a *cloned candidate* instance carrying the
+/// new value, before anything is written to `project` — so on
+/// every refusal above neither the `values` map nor any member
+/// clip has changed (callers may compare the project for
+/// equality). Only on `Ok` does the commit run, and it cannot
+/// then fail: an in-memory map insert, followed by the
+/// infallible remove-then-append of
+/// [`replace_instance_members`]. No clone-the-whole-project
+/// dance is needed because the pure step precedes every write.
+///
+/// Dirty/undo/preview/status handling is the caller's, exactly
+/// as for Expand: mark dirty *after* this write lands (T1248
+/// order), reseed previews, and report status. By the same
+/// parent decision as Expand/Delete/Ungroup (shapes precedent)
+/// the future app path records NO `SnapshotCommand` — the
+/// timeline undo mirror covers neither the side arrays nor the
+/// `graphic_instances` vec/`values` written here — so its
+/// status must say "no undo". This helper itself touches only
+/// the given project.
+pub fn set_instance_parameter(
+    project: &mut Project,
+    instance_id: &str,
+    param_id: &str,
+    value: &Value,
+) -> Result<SetParamOutcome, String> {
+    let Some(instance) = project.get_graphic_instance(instance_id) else {
+        return Err(format!(
+            "set parameter {param_id} on instance {instance_id}: no such graphic instance"
+        ));
+    };
+    let Some(definition) = instance
+        .template
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == param_id)
+    else {
+        return Err(format!(
+            "set parameter {param_id} on instance {instance_id}: no such parameter"
+        ));
+    };
+    let definition = definition.clone();
+    let old_value = instance
+        .values
+        .get(param_id)
+        .cloned()
+        .unwrap_or_else(|| definition.default_value.clone());
+    let Some(new_value) = coerce_param_value(&definition, value) else {
+        return Err(format!(
+            "set parameter {param_id} on instance {instance_id}: \
+             value cannot be coerced to {} parameter",
+            definition.param_type
+        ));
+    };
+    // Pre-validate on a cloned candidate: the pure expansion
+    // runs (and may refuse verbatim) before `project` is
+    // touched at all — see the doc comment's atomicity note.
+    let mut candidate = instance.clone();
+    candidate
+        .values
+        .insert(param_id.to_string(), new_value.clone());
+    let expansion = expand_instance(project, &candidate)?;
+    // Commit (infallible from here): stored `values` write…
+    {
+        let Some(stored) = project.graphic_instances.as_mut().and_then(|instances| {
+            instances
+                .iter_mut()
+                .find(|instance| instance.id == instance_id)
+        }) else {
+            // Unreachable in practice — the immutable lookup
+            // above found this record and nothing between can
+            // remove it — but refuse cleanly (still pre-write)
+            // rather than panic or write half-way.
+            return Err(format!(
+                "set parameter {param_id} on instance {instance_id}: no such graphic instance"
+            ));
+        };
+        stored
+            .values
+            .insert(param_id.to_string(), new_value.clone());
+    }
+    // …then member replacement, as in `apply_expand_to_project`.
+    let members_replaced = expansion.clone();
+    replace_instance_members(project, instance_id, expansion);
+    Ok(SetParamOutcome {
+        old_value,
+        new_value,
+        members_replaced,
+    })
+}
+
 /// One per-row Graphics action reported by
 /// [`render_graphic_instances`] (T2774; replaces the T2767
 /// `Option<String>` Expand-only return): which button was
@@ -2398,5 +2606,311 @@ mod tests {
             returns.iter().all(|ret| ret.is_none()),
             "no click input must report no row action: {returns:?}"
         );
+    }
+
+    /// `expansion_instance` plus one parameter of every other
+    /// coercible type (slider with a range, number with a range,
+    /// checkbox, color, font, position, and an unknown type),
+    /// for the T2803 set-parameter tests. Only `headline` has a
+    /// stored override (`"Hello"`); the rest ride on defaults.
+    fn set_param_instance() -> ModelGraphicInstance {
+        let mut instance = expansion_instance();
+        for raw in [
+            json!({"id": "size", "label": "Size", "type": "slider",
+                   "defaultValue": 48, "min": 10, "max": 100,
+                   "targets": [{"layerId": "title", "property": "fontSize"}]}),
+            json!({"id": "count", "label": "Count", "type": "number",
+                   "defaultValue": 5, "min": 0, "max": 10,
+                   "targets": [{"layerId": "bar", "property": "opacity"}]}),
+            json!({"id": "flag", "label": "Flag", "type": "checkbox",
+                   "defaultValue": true,
+                   "targets": [{"layerId": "title", "property": "visible"}]}),
+            json!({"id": "tint", "label": "Tint", "type": "color",
+                   "defaultValue": "#00ff88",
+                   "targets": [{"layerId": "title", "property": "textColor"}]}),
+            json!({"id": "family", "label": "Family", "type": "font",
+                   "defaultValue": "Inter",
+                   "targets": [{"layerId": "title", "property": "fontFamily"}]}),
+            json!({"id": "pos", "label": "Pos", "type": "position",
+                   "defaultValue": {"x": 0, "y": 0},
+                   "targets": [{"layerId": "title", "property": "position"}]}),
+            json!({"id": "mystery", "label": "Mystery", "type": "mystery",
+                   "defaultValue": 0,
+                   "targets": [{"layerId": "title", "property": "text"}]}),
+        ] {
+            instance
+                .template
+                .parameters
+                .push(serde_json::from_value(raw).expect("parameter JSON must parse"));
+        }
+        instance
+    }
+
+    fn set_param_project(instance: ModelGraphicInstance) -> Project {
+        let mut project = fixture_project("[]");
+        project.graphic_instances = Some(vec![instance]);
+        project
+    }
+
+    fn stored_value(project: &Project, param_id: &str) -> Option<Value> {
+        project
+            .get_graphic_instance("g1")
+            .and_then(|instance| instance.values.get(param_id))
+            .cloned()
+    }
+
+    #[test]
+    fn set_text_parameter_reexpands_members_with_new_text() {
+        // T2803 happy path: the coerced value lands in the stored
+        // instance's `values`, members are re-expanded with it
+        // (stale fixture members replaced, never duplicated),
+        // and the outcome reports old (stored override) -> new.
+        let mut project = set_param_project(expansion_instance());
+        let outcome = set_instance_parameter(
+            &mut project,
+            "g1",
+            "headline",
+            &json!("Brand new"),
+        )
+        .expect("text parameter sets");
+        assert_eq!(outcome.old_value, json!("Hello"));
+        assert_eq!(outcome.new_value, json!("Brand new"));
+        assert_eq!(
+            outcome.members_replaced.member_ids(),
+            ["g1__title", "g1__bar"]
+        );
+        assert_eq!(outcome.members_replaced.text_clips[0].text, "Brand new");
+        assert_eq!(stored_value(&project, "headline"), Some(json!("Brand new")));
+        assert_eq!(member_clip_ids(&project, "g1"), ["g1__title", "g1__bar"]);
+        let title = project
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find(|clip| clip.id == "g1__title")
+            .expect("re-expanded title member");
+        assert_eq!(title.text, "Brand new");
+        assert_eq!(project.shape_clips.as_deref().unwrap_or(&[]).len(), 1);
+
+        // With no stored override, `old_value` is the definition
+        // default (`"Hi"`), exactly as the listing rule reads.
+        let mut fresh_instance = expansion_instance();
+        fresh_instance.values.clear();
+        let mut fresh = set_param_project(fresh_instance);
+        let outcome = set_instance_parameter(&mut fresh, "g1", "headline", &json!("X"))
+            .expect("text parameter sets over the default");
+        assert_eq!(outcome.old_value, json!("Hi"));
+        assert_eq!(outcome.new_value, json!("X"));
+    }
+
+    #[test]
+    fn set_parameter_coerces_and_clamps_per_type() {
+        // Slider clamp to the definition range (web
+        // `Math.min(max, Math.max(min, v))`), both ends; the
+        // stored/member value is the clamped one, and the
+        // second write's `old_value` is the first write.
+        let mut project = set_param_project(set_param_instance());
+        let outcome =
+            set_instance_parameter(&mut project, "g1", "size", &json!(999)).expect("slider sets");
+        assert_eq!(outcome.old_value, json!(48));
+        assert_eq!(outcome.new_value, json!(100));
+        assert_eq!(stored_value(&project, "size"), Some(json!(100)));
+        assert_eq!(outcome.members_replaced.text_clips[0].style.font_size, 100.0);
+        let outcome =
+            set_instance_parameter(&mut project, "g1", "size", &json!(1)).expect("slider sets");
+        assert_eq!(outcome.old_value, json!(100));
+        assert_eq!(outcome.new_value, json!(10));
+        assert_eq!(outcome.members_replaced.text_clips[0].style.font_size, 10.0);
+
+        // Number clamp shares the slider path; the clamped 10
+        // then clamps again to 1.0 as the bar's opacity.
+        let mut project = set_param_project(set_param_instance());
+        let outcome =
+            set_instance_parameter(&mut project, "g1", "count", &json!(999)).expect("number sets");
+        assert_eq!(outcome.old_value, json!(5));
+        assert_eq!(outcome.new_value, json!(10));
+        assert_eq!(stored_value(&project, "count"), Some(json!(10)));
+        assert_eq!(outcome.members_replaced.shape_clips[0].transform.opacity, 1.0);
+
+        // Checkbox false drives the title's `visible` target:
+        // the re-expansion contains only the bar member.
+        let mut project = set_param_project(set_param_instance());
+        let outcome =
+            set_instance_parameter(&mut project, "g1", "flag", &json!(false)).expect("checkbox sets");
+        assert_eq!(outcome.old_value, json!(true));
+        assert_eq!(outcome.new_value, json!(false));
+        assert_eq!(outcome.members_replaced.member_ids(), ["g1__bar"]);
+
+        // Color: surrounding whitespace trimmed by the web
+        // coercion; font: carried into the text style verbatim.
+        let mut project = set_param_project(set_param_instance());
+        let outcome = set_instance_parameter(&mut project, "g1", "tint", &json!("  #FF0000  "))
+            .expect("color sets");
+        assert_eq!(outcome.new_value, json!("#FF0000"));
+        assert_eq!(outcome.members_replaced.text_clips[0].style.color, "#FF0000");
+        let outcome =
+            set_instance_parameter(&mut project, "g1", "family", &json!("Roboto"))
+                .expect("font sets");
+        assert_eq!(outcome.new_value, json!("Roboto"));
+        assert_eq!(
+            outcome.members_replaced.text_clips[0].style.font_family,
+            "Roboto"
+        );
+
+        // Position: reduced to exactly {x, y} (extra keys
+        // dropped by the web coercion) and stored that way.
+        let mut project = set_param_project(set_param_instance());
+        let outcome = set_instance_parameter(
+            &mut project,
+            "g1",
+            "pos",
+            &json!({"x": 100, "y": 200, "z": 9}),
+        )
+        .expect("position sets");
+        assert_eq!(outcome.new_value.get("x").and_then(Value::as_f64), Some(100.0));
+        assert_eq!(outcome.new_value.get("y").and_then(Value::as_f64), Some(200.0));
+        assert_eq!(outcome.new_value.get("z"), None);
+        let stored = stored_value(&project, "pos").expect("stored position");
+        assert_eq!(stored, outcome.new_value);
+
+        // Text truncation at the web coercion's 2000 chars.
+        let mut project = set_param_project(set_param_instance());
+        let long = Value::String("a".repeat(2001));
+        let outcome = set_instance_parameter(&mut project, "g1", "headline", &long)
+            .expect("long text sets (truncated)");
+        assert_eq!(
+            outcome.new_value.as_str().map(|s| s.chars().count()),
+            Some(2000)
+        );
+        assert_eq!(
+            outcome.members_replaced.text_clips[0].text.chars().count(),
+            2000
+        );
+    }
+
+    #[test]
+    fn set_parameter_coercion_rejections_never_mutate() {
+        // Every type's web rejection shape (the T2761
+        // `coerceParamValue` port returns `None`): wrong JSON
+        // type, malformed color/position, empty/over-long font,
+        // and an unknown parameter type. Each refusal names the
+        // parameter and its type, and the project is untouched.
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("headline", json!(42), "text"),
+            ("size", json!("big"), "slider"),
+            ("size", json!(true), "slider"),
+            ("count", Value::Null, "number"),
+            ("flag", json!(1), "checkbox"),
+            ("tint", json!("red"), "color"),
+            ("tint", json!("#zz"), "color"),
+            ("family", json!(""), "font"),
+            ("family", json!("x".repeat(101)), "font"),
+            ("pos", json!({"x": 1}), "position"),
+            ("pos", json!({"x": "a", "y": 2}), "position"),
+            ("mystery", json!(1), "mystery"),
+        ];
+        for (param_id, input, param_type) in cases {
+            let mut project = set_param_project(set_param_instance());
+            let before = project.clone();
+            let err = set_instance_parameter(&mut project, "g1", param_id, &input)
+                .expect_err("uncoercible value must refuse");
+            assert!(
+                err.contains(&format!(
+                    "value cannot be coerced to {param_type} parameter"
+                )),
+                "{param_id}: {err}"
+            );
+            assert!(err.contains(param_id), "{param_id}: {err}");
+            assert_eq!(project, before, "{param_id} refusal must not mutate");
+        }
+    }
+
+    #[test]
+    fn set_parameter_unknown_instance_or_param_refuses_without_mutation() {
+        let mut project = set_param_project(set_param_instance());
+        let before = project.clone();
+
+        let err = set_instance_parameter(&mut project, "ghost", "headline", &json!("X"))
+            .expect_err("unknown instance must refuse");
+        assert!(err.contains("no such graphic instance"), "{err}");
+        assert!(err.contains("ghost"), "{err}");
+        assert_eq!(project, before, "unknown-instance refusal must not mutate");
+
+        let err = set_instance_parameter(&mut project, "g1", "nope", &json!("X"))
+            .expect_err("unknown parameter must refuse");
+        assert!(err.contains("no such parameter"), "{err}");
+        assert!(err.contains("nope"), "{err}");
+        assert_eq!(project, before, "unknown-parameter refusal must not mutate");
+        assert_eq!(stored_value(&project, "headline"), Some(json!("Hello")));
+    }
+
+    #[test]
+    fn set_parameter_svg_refusal_propagates_without_mutation() {
+        // The value coerces fine, but re-expansion refuses the
+        // visible svg layer whole: the refusal propagates
+        // verbatim and NOTHING was written — neither the
+        // `values` map entry nor any member clip (the
+        // pre-validate-then-commit atomicity of
+        // `set_instance_parameter`).
+        let mut svg = expansion_instance();
+        svg.template.layers[0].kind = "svg".to_string();
+        svg.template.layers[0].shape = None;
+        svg.template.layers[0].svg = Some(json!({
+            "svgContent": "<svg/>", "viewBoxWidth": 10, "viewBoxHeight": 10
+        }));
+        let mut project = set_param_project(svg);
+        let before = project.clone();
+        let err = set_instance_parameter(&mut project, "g1", "headline", &json!("New"))
+            .expect_err("visible svg layer must refuse the write-back");
+        assert!(err.contains("visible svg layer bar"), "{err}");
+        assert_eq!(project, before, "expansion refusal must not mutate");
+        assert_eq!(stored_value(&project, "headline"), Some(json!("Hello")));
+    }
+
+    #[test]
+    fn instance_parameters_listing_shows_override_else_default() {
+        // One row per definition, in definition order; the
+        // stored override wins for `headline`, the definition
+        // default stands where no override exists, and the row
+        // carries the full definition for editor bounds.
+        let mut instance = set_param_instance();
+        let rows = instance_parameters(&instance);
+        assert_eq!(rows.len(), 8, "headline + 7 added definitions");
+        assert_eq!(rows[0].id, "headline");
+
+        let headline = rows.iter().find(|row| row.id == "headline").expect("headline row");
+        assert_eq!(headline.label, "Headline");
+        assert_eq!(headline.param_type, "text");
+        assert_eq!(headline.current_value, json!("Hello"));
+        assert_eq!(headline.definition.default_value, json!("Hi"));
+
+        let size = rows.iter().find(|row| row.id == "size").expect("size row");
+        assert_eq!(size.label, "Size");
+        assert_eq!(size.param_type, "slider");
+        assert_eq!(size.current_value, json!(48), "no override -> default");
+        assert_eq!(size.definition.min, Some(10.0));
+        assert_eq!(size.definition.max, Some(100.0));
+        assert_eq!(size.definition.targets[0].layer_id, "title");
+        assert_eq!(size.definition.targets[0].property, "fontSize");
+
+        // A stored override replaces the default in the
+        // listing; an unknown `values` id gains no row.
+        instance.values.insert("size".to_string(), json!(72));
+        instance.values.insert("ghost".to_string(), json!(1));
+        let rows = instance_parameters(&instance);
+        assert_eq!(rows.len(), 8, "unknown values ids produce no row");
+        let size = rows.iter().find(|row| row.id == "size").expect("size row");
+        assert_eq!(size.current_value, json!(72));
+
+        // Removing the override falls back to the default again.
+        instance.values.remove("headline");
+        let rows = instance_parameters(&instance);
+        let headline = rows.iter().find(|row| row.id == "headline").expect("headline row");
+        assert_eq!(headline.current_value, json!("Hi"));
+
+        // No parameters -> no rows.
+        let mut bare = expansion_instance();
+        bare.template.parameters.clear();
+        assert!(instance_parameters(&bare).is_empty());
     }
 }
