@@ -4523,6 +4523,7 @@ fn extractor_warp_export(
             }
         },
         smoothness: f64::from(props.smoothness),
+        crop_less_smooth_more: f64::from(props.crop_less_smooth_more),
         method: match props.method {
             crate::inspector::WarpMethodKind::Position => {
                 crate::preview::WarpPreviewMethod::Position

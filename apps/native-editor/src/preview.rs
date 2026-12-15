@@ -86,9 +86,11 @@
 //! and pumped frames are warped in `poll_pump` from their CPU `rgba`
 //! buffer, with the pure plan subset in [`warp_preview_transform`]
 //! (cumulative motion, `smoothMotion` Gaussian / `noMotion` midrange
-//! target, translation+rotation+scale affine — no crop-budget solve,
-//! no perspective, no rolling-shutter rows, no synthesized edges;
-//! see that function's subset boundary) applied by
+//! target, translation+rotation+scale affine — `stabilizeOnly` at
+//! zoom 1, crop framings with the T2795 per-frame crop-budget zoom
+//! solve, no perspective, no rolling-shutter rows, no synthesized
+//! edges; see that function's subset boundary and deviations)
+//! applied by
 //! [`apply_affine_warp_rgba`]. Pumped frames wider than
 //! [`WARP_PUMP_MAX_WIDTH`] are delivered unwarped (grabbed stills
 //! stay exact at any size), and an active pane crop also leaves
@@ -2089,8 +2091,10 @@ pub(crate) fn apply_preview_hsl_stage_bounded(
 // live frames. This ports only the plan's single-affine subset
 // (audit §4 Slice B): cumulative motion -> `smoothMotion` Gaussian
 // or `noMotion` midrange target -> centre-row delta -> one affine
-// (`strength = 1`, `zoom = 1`, no crop solve — see
-// [`warp_preview_transform`] for the exact subset boundary),
+// (`stabilizeOnly`: `strength = 1`, `zoom = 1`, byte-identical to
+// the T2752 path; crop framings: the T2795 per-frame crop-budget
+// solve for strength/zoom — see [`warp_preview_transform`] for the
+// exact subset boundary and its deviations from the web plan),
 // rasterised by [`apply_affine_warp_rgba`] with an inverse map and
 // bilinear sampling (the web CPU reference rasterizer's sampling,
 // audit §1.4). Pixels landing outside the source are transparent
@@ -2126,9 +2130,11 @@ pub type WarpMotionSample = (f64, f64, f64, f64, f64, f64, f64, f64);
 /// Forward 2D affine (T2752): shown = `a*x + b*y + tx`,
 /// `c*x + d*y + ty` for a source point `(x, y)`, in pixels of the
 /// picture it is applied to. The web plan's centre-row matrix
-/// (`rowMatrix` with perspective `0` and zoom `1`, audit §1.3)
-/// written out: rotating/scaling about the centre and translating
-/// by the correction delta. Keep local/simple — no dependency on
+/// (`rowMatrix` with perspective `0` and zoom `1` for
+/// `stabilizeOnly`, the T2795 solved zoom for crop framings,
+/// audit §1.3) written out: zooming/rotating/scaling about the
+/// centre and translating by the (zoom-magnified) correction
+/// delta. Keep local/simple — no dependency on
 /// `tracking.rs` homography types (read-only reference only; the
 /// 3x3/perspective machinery is the part this subset drops).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2279,22 +2285,28 @@ impl WarpPreviewMethod {
     }
 }
 
-/// Warp Framing choice for the preview subset (T2752): web
-/// `WarpFraming` (`types.ts:10`). The subset implements no
-/// crop-budget solve (audit §1.2 step 5): the crop framings are
-/// accepted but draw exactly like `stabilizeOnly`
-/// (`strength = 1`, `zoom = 1`, `cropFraction = 1` — uncovered
-/// borders transparent instead of cropped/zoomed).
+/// Warp Framing choice for the preview subset (T2752, crop
+/// solve T2795): web `WarpFraming` (`types.ts:10`).
+/// `stabilizeOnly` draws at `strength = 1`, `zoom = 1` (uncovered
+/// borders transparent). The crop framings run the per-frame
+/// crop-budget solve (audit §1.2 step 5; see
+/// [`warp_preview_transform`] for the faithful web budget math
+/// and the two preview deviations: per-frame rather than
+/// plan-global, and `stabilizeCrop`'s web `cropFraction` mask
+/// approximated by the same matrix zoom as auto-scale because
+/// [`WarpAffine2d`] has no crop-rect channel).
 /// [`WarpPreviewFraming::SynthesizeEdges`] needs neighbouring
 /// frames and is outside the subset (`None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarpPreviewFraming {
     /// `"stabilizeOnly"` — Stabilize Only.
     StabilizeOnly,
-    /// `"stabilizeCrop"` — Stabilize, Crop (subset: no crop solve).
+    /// `"stabilizeCrop"` — Stabilize, Crop (T2795 subset: solved
+    /// zoom applied in the affine — see the enum docs).
     StabilizeCrop,
     /// `"stabilizeCropAutoScale"` — Stabilize, Crop, Auto-scale
-    /// (web default; subset: no crop solve).
+    /// (web default; T2795 subset: solved budget zoom in the
+    /// affine, as web).
     StabilizeCropAutoScale,
     /// `"synthesizeEdges"` — Synthesize Edges (subset boundary:
     /// `None`).
@@ -2385,12 +2397,26 @@ fn warp_smoothness_percent(value: f64) -> f64 {
     }
 }
 
-/// The warp settings the preview plan subset reads (T2752): the
-/// web `WarpSettings` fields that decide the single-affine plan —
-/// `result` + `smoothness` (the target path) and the
+/// Sanitise a warp Crop Less / Smooth More percent (T2795):
+/// finite input clamps to `0..=100` (`-0.0` normalises to `0.0`);
+/// non-finite falls back to the web default `50` (web
+/// `clampPercent` with the `DEFAULT_WARP_SETTINGS` fallback,
+/// `types.ts:81-83,97,47-54`). Pure.
+fn warp_crop_less_smooth_more_percent(value: f64) -> f64 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 100.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        50.0
+    }
+}
+
+/// The warp settings the preview plan subset reads (T2752;
+/// `cropLessSmoothMore` added by T2795): the web `WarpSettings`
+/// fields that decide the single-affine plan — `result` +
+/// `smoothness` (the target path), `cropLessSmoothMore` (the
+/// crop-budget size, crop framings only as web), and the
 /// subset-boundary enums (`method`/`framing`/`rollingShutter`).
-/// `cropLessSmoothMore` is deliberately absent: with no crop
-/// solve it would change nothing (see [`WarpPreviewFraming`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarpPreviewSettings {
     /// Result mode (Smooth Motion Gaussian vs No Motion midrange).
@@ -2399,10 +2425,18 @@ pub struct WarpPreviewSettings {
     pub smoothness: f64,
     /// Method (which components are corrected).
     pub method: WarpPreviewMethod,
-    /// Framing (see the enum docs for the no-crop-solve subset).
+    /// Framing (see the enum docs for the crop-solve subset).
     pub framing: WarpPreviewFraming,
     /// Rolling-shutter mode (`Off` only inside the subset).
     pub rolling_shutter: WarpPreviewRollingShutter,
+    /// Crop Less / Smooth More percent `0..=100` (crop framings
+    /// only, as web `cropLessSmoothMore`, `types.ts:43-44`):
+    /// sizes the crop budget in [`warp_preview_transform`]
+    /// (`0` = crop less, smoothing gives way; `100` = smooth
+    /// more, crop as much as the budget allows). Sanitised on
+    /// read (`warp_crop_less_smooth_more_percent`); ignored
+    /// by the solve under `stabilizeOnly`, as web.
+    pub crop_less_smooth_more: f64,
 }
 
 impl Default for WarpPreviewSettings {
@@ -2414,6 +2448,7 @@ impl Default for WarpPreviewSettings {
             method: WarpPreviewMethod::default(),
             framing: WarpPreviewFraming::default(),
             rolling_shutter: WarpPreviewRollingShutter::default(),
+            crop_less_smooth_more: 50.0,
         }
     }
 }
@@ -2424,8 +2459,9 @@ impl WarpPreviewSettings {
     /// `positionScaleRotation` (not `perspective`), rolling
     /// shutter is `off` (not the shear-readout modes), framing is
     /// not `synthesizeEdges` (which needs neighbouring frames).
-    /// Crop framings pass but draw as `stabilizeOnly` (no crop
-    /// solve in the subset — see [`WarpPreviewFraming`]). Pure.
+    /// Crop framings pass and draw with the T2795 crop-budget
+    /// zoom solve (see [`WarpPreviewFraming`] / [`warp_preview_transform`]).
+    /// Pure.
     pub fn is_subset_supported(&self) -> bool {
         self.method != WarpPreviewMethod::Perspective
             && self.rolling_shutter == WarpPreviewRollingShutter::Off
@@ -2528,9 +2564,10 @@ impl WarpAnalysisData {
 /// non-finite analysis size, `frame_count < 1`,
 /// `motion.len() != frame_count`, or any non-finite motion
 /// component. On success `-0.0` components/scalars normalise to
-/// `0.0` and smoothness goes through
-/// [`warp_smoothness_percent`], so spellings that sanitize alike
-/// compare (and fingerprint) alike. `None` therefore means the
+/// `0.0`, smoothness goes through [`warp_smoothness_percent`]
+/// and cropLessSmoothMore through
+/// [`warp_crop_less_smooth_more_percent`] (T2795), so spellings
+/// that sanitize alike compare (and fingerprint) alike. `None` therefore means the
 /// exact unwarped baseline, mirroring [`effective_hsl_sectors`] /
 /// [`effective_chroma_key`]. Pure.
 /// Borrowed validity gate behind [`effective_warp_analysis`] /
@@ -2584,13 +2621,17 @@ pub(crate) fn effective_warp_analysis(
         }
     }
     clean.settings.smoothness = warp_smoothness_percent(clean.settings.smoothness);
+    clean.settings.crop_less_smooth_more =
+        warp_crop_less_smooth_more_percent(clean.settings.crop_less_smooth_more);
     Some(clean)
 }
 
-/// Local fingerprint of the effective warp analysis (T2752):
+/// Local fingerprint of the effective warp analysis (T2752;
+/// T2795 adds the sanitised cropLessSmoothMore bits — every
+/// [`WarpPreviewSettings`] field now feeds the hash):
 /// FNV-1a 64-bit over the sanitised analysis (fps/start/size bits,
-/// frame count, settings spellings + sanitised smoothness, and
-/// every motion component's bits), or `0` when
+/// frame count, settings spellings + sanitised smoothness and
+/// crop-less percent, and every motion component's bits), or `0` when
 /// [`effective_warp_analysis`] yields nothing (absent, malformed,
 /// or subset-unsupported) — exactly the cases that leave the frame
 /// untouched. Deliberately local like
@@ -2608,8 +2649,8 @@ pub(crate) fn warp_analysis_fingerprint_local(analysis: Option<&WarpAnalysisData
         return 0;
     }
     // Hash the sanitised spellings without cloning the motion vec:
-    // `-0.0` reads as `0.0` and smoothness is clamped, exactly as
-    // [`effective_warp_analysis`] stores them.
+    // `-0.0` reads as `0.0` and smoothness/crop-less are clamped,
+    // exactly as [`effective_warp_analysis`] stores them.
     let zero = |value: f64| if value == 0.0 { 0.0 } else { value };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -2625,6 +2666,11 @@ pub(crate) fn warp_analysis_fingerprint_local(analysis: Option<&WarpAnalysisData
     mix(&(analysis.frame_count as u64).to_le_bytes());
     mix(analysis.settings.result.web_str().as_bytes());
     mix(&warp_smoothness_percent(analysis.settings.smoothness).to_bits().to_le_bytes());
+    mix(
+        &warp_crop_less_smooth_more_percent(analysis.settings.crop_less_smooth_more)
+            .to_bits()
+            .to_le_bytes(),
+    );
     mix(analysis.settings.method.web_str().as_bytes());
     mix(analysis.settings.framing.web_str().as_bytes());
     mix(analysis.settings.rolling_shutter.web_str().as_bytes());
@@ -2703,6 +2749,126 @@ fn warp_gaussian_value_at(raw: &[[f64; 4]], index: usize, component: usize, sigm
     sum / total
 }
 
+/// Minimal centre zoom covering the whole shown frame for one
+/// strength-scaled centre-row delta (T2795): the closed-form
+/// equivalent of web `frameZoom` (`plan.ts:296-319`) for this
+/// subset's single affine (readout `0`, perspective `0`).
+///
+/// Web's forward map (`rowMatrix`, `plan.ts:240-257`) is
+/// `shown_rel = zoom * (exp(logScale)*R(rotation)*src_rel + d)`
+/// in centre-relative pixels, with `d` the correction translation
+/// in shown pixels — note the Back translation carries
+/// `zoom * d`, so the correction magnifies with the zoom. The
+/// inverse is `src_rel = exp(-logScale)*R(-rotation)*(shown_rel/zoom - d)`.
+/// For a shown corner `(+/-half_w, +/-half_h)` the worst-case
+/// source component is the corner range plus the rotated
+/// translation offset, giving the coverage conditions
+/// `(|cos|*half_w + |sin|*half_h)/zoom + |cos*dx + sin*dy| <=
+/// exp(logScale)*half_w` (likewise for y with
+/// `-sin*dx + cos*dy`); solving each for `zoom` and taking the
+/// max (floored at `1`) is exact here because an affine's
+/// extrema over the shown rect are attained at its corners, so
+/// web's edge-midpoint probes add nothing. Returns
+/// `f64::INFINITY` when no finite zoom covers (the rotated
+/// translation offset alone past the scaled half-extent, or a
+/// non-finite/zero exp scale) — the budget search in
+/// [`warp_crop_solve`] then trades strength for coverage, as
+/// web does. Pure.
+fn warp_required_zoom(
+    dx_px: f64,
+    dy_px: f64,
+    rotation: f64,
+    log_scale: f64,
+    width: f64,
+    height: f64,
+) -> f64 {
+    if !dx_px.is_finite()
+        || !dy_px.is_finite()
+        || !rotation.is_finite()
+        || !width.is_finite()
+        || width <= 0.0
+        || !height.is_finite()
+        || height <= 0.0
+    {
+        return f64::INFINITY;
+    }
+    let half_w = width / 2.0;
+    let half_h = height / 2.0;
+    let scale = log_scale.exp();
+    if !scale.is_finite() || scale <= 0.0 {
+        return f64::INFINITY;
+    }
+    let (sin, cos) = rotation.sin_cos();
+    let offset_x = cos * dx_px + sin * dy_px;
+    let offset_y = -sin * dx_px + cos * dy_px;
+    let denom_x = scale * half_w - offset_x.abs();
+    let denom_y = scale * half_h - offset_y.abs();
+    if denom_x <= 0.0 || denom_y <= 0.0 {
+        return f64::INFINITY;
+    }
+    let zoom_x = (cos.abs() * half_w + sin.abs() * half_h) / denom_x;
+    let zoom_y = (sin.abs() * half_w + cos.abs() * half_h) / denom_y;
+    zoom_x.max(zoom_y).max(1.0)
+}
+
+/// Crop-budget solve for one frame's delta (T2795): web
+/// `buildPlan`'s crop solve (`plan.ts:165-185`) adapted to this
+/// pure per-frame subset function, returning `(strength, zoom)`.
+///
+/// Budget `budget = 1.05 + 0.45 * cropLessSmoothMore/100`
+/// (`plan.ts:168`; the percent is sanitised by
+/// [`warp_crop_less_smooth_more_percent`]). If the full-strength
+/// required zoom ([`warp_required_zoom`] on the unscaled delta)
+/// fits the budget, strength stays `1` and zoom is that required
+/// zoom. Otherwise the largest strength in `[0, 1]` whose
+/// required zoom fits the budget is binary-searched with web's
+/// 9 iterations (`plan.ts:171-177`), and zoom is
+/// `min(budget, required_zoom(strength))` floored at `1`
+/// (`plan.ts:178,181-185`): crop-less settings hold the zoom to
+/// the budget by giving smoothing up; smooth-more settings let
+/// both rise. `dx`/`dy` arrive in analysis pixels and are
+/// rescaled by `sx`/`sy` (shown/analysis, as `rowMatrix`
+/// `plan.ts:241-242`); rotation/logScale are dimensionless.
+/// Pure.
+fn warp_crop_solve(
+    delta: [f64; 4],
+    crop_less_smooth_more: f64,
+    sx: f64,
+    sy: f64,
+    source_width: u32,
+    source_height: u32,
+) -> (f64, f64) {
+    let budget =
+        1.05 + 0.45 * (warp_crop_less_smooth_more_percent(crop_less_smooth_more) / 100.0);
+    let width = source_width as f64;
+    let height = source_height as f64;
+    let required = |strength: f64| {
+        warp_required_zoom(
+            delta[0] * strength * sx,
+            delta[1] * strength * sy,
+            delta[2] * strength,
+            delta[3] * strength,
+            width,
+            height,
+        )
+    };
+    let full = required(1.0);
+    if full <= budget {
+        return (1.0, full);
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    for _ in 0..9 {
+        let mid = (lo + hi) / 2.0;
+        if required(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, required(lo).min(budget).max(1.0))
+}
+
 /// The preview warp plan transform (T2752): the single-affine
 /// subset of the web plan (audit §1.2-§1.3) for one frame.
 ///
@@ -2724,15 +2890,34 @@ fn warp_gaussian_value_at(raw: &[[f64; 4]], index: usize, component: usize, sigm
 /// (odd-reflection edges); `delta = target - raw` at the
 /// fractional analysed frame
 /// `f = clamp((frame_time - start_time) * fps, 0, n-1)`
-/// (`frameAt`, `plan.ts:188-192`), times `strength = 1` (no crop
-/// solve in the subset); the forward affine is `rowMatrix` with
-/// perspective 0 and zoom 1: rotation/scale
-/// `exp(delta.logScale) * R(delta.rotation)` about the centre
-/// `(source_width/2, source_height/2)`, plus the translation
-/// delta rescaled from analysis pixels
-/// (`delta.dx * source_width/analysis_width`, likewise y).
+/// (`frameAt`, `plan.ts:188-192`), times `strength` (below).
 /// Active components follow the web method mask: dx/dy always;
 /// rotation/logScale only for `positionScaleRotation`.
+///
+/// Strength/zoom (T2795), mirroring web `buildPlan`
+/// (`plan.ts:165-185`, audit §1.2 step 5): `stabilizeOnly` is
+/// `strength = 1`, `zoom = 1` — the exact T2752 path. The crop
+/// framings run [`warp_crop_solve`] on this frame's delta:
+/// budget `1.05 + 0.45*cropLessSmoothMore/100`; full strength
+/// when the closed-form required zoom ([`warp_required_zoom`],
+/// the analytic form of web `frameZoom`/`requiredZoom`,
+/// `plan.ts:296-327`) fits the budget, else 9-step binary search
+/// for the largest fitting strength and zoom clamped to the
+/// budget. Web's `cropLessSmoothMore` is that budget cap — it
+/// is *not* a multiplier on the solved zoom: past the budget,
+/// smoothing (strength) gives way, never an over-zoom.
+///
+/// The forward affine is then `rowMatrix` (`plan.ts:240-257`)
+/// with perspective 0: `Back . Zoom . RotScale . ToCentre`
+/// expanded about the centre `(source_width/2,
+/// source_height/2)` — linear part
+/// `zoom * exp(strength*delta.logScale) * R(strength*delta.rotation)`
+/// (a uniform zoom commutes with the rotation) and translation
+/// `centre + zoom * (strength*delta)` with `dx`/`dy` rescaled
+/// from analysis pixels (`delta.dx * source_width/
+/// analysis_width`, likewise y), exactly web's
+/// zoom-magnified Back translation (`plan.ts:254-255`). At
+/// `strength = zoom = 1` this is the T2752 affine verbatim.
 ///
 /// Subset boundary — `None` (the caller leaves the frame
 /// unwarped; never a silent substitution):
@@ -2744,8 +2929,29 @@ fn warp_gaussian_value_at(raw: &[[f64; 4]], index: usize, component: usize, sigm
 ///   are ignored exactly as web's active mask ignores them for
 ///   the two supported methods), or
 ///   `framing == synthesizeEdges` (needs neighbouring frames).
-///   Crop framings are *accepted* but draw as `stabilizeOnly`
-///   (zoom 1, no crop solve — see [`WarpPreviewFraming`]).
+///   Crop framings plan with the T2795 budget solve above.
+///
+/// Deviations from the web plan (named, not silent — the rest is
+/// the T2752 subset boundary above):
+/// - *Per-frame, not plan-global, solve.* Web solves one
+///   constant `(strength, zoom, cropFraction)` for the whole
+///   clip — `requiredZoom` is the max over every analysed frame
+///   (`plan.ts:321-327`) "so the picture never pulses". This
+///   pure function receives one `frame_time` and no plan cache
+///   (T2752 shape), so it solves on this frame's delta only:
+///   strength/zoom can drift frame-to-frame where web's are
+///   constant. A future plan-carrier slice can globalise the
+///   same helpers without changing their math.
+/// - *`stabilizeCrop` zoom-approximated.* Web auto-scale
+///   applies the solved zoom in the matrix, but crop sets
+///   `zoom = 1` and `cropFraction = 1/zoom`, clearing everything
+///   outside the centred crop rect after drawing
+///   (`plan.ts:181-185`; `render-canvas.ts:129-136`,
+///   `render-cpu.ts:58-67`). [`WarpAffine2d`] carries no
+///   crop-rect channel and [`apply_affine_warp_rgba`] no clear
+///   pass, so preview applies the solved zoom for *both* crop
+///   framings (T2795 brief): crop preview magnifies to cover
+///   instead of masking bars. Auto-scale matches web's matrix.
 /// - `frame_time` more than 1.5 analysed frames outside the
 ///   analysed range (`frameAt` null): unwarped, as web — never
 ///   clamped-into-coverage. Within 1.5 frames the index clamps
@@ -2847,18 +3053,51 @@ pub fn warp_preview_transform(
     let sy = source_height as f64 / analysis_height;
     let cx = source_width as f64 / 2.0;
     let cy = source_height as f64 / 2.0;
-    let scale = delta[3].exp();
-    let cos = scale * delta[2].cos();
-    let sin = scale * delta[2].sin();
-    // Back * RotScale * ToCentre (zoom 1, perspective 0), expanded:
-    // tx = cx + dx*sx - (cos*cx - sin*cy), ty likewise.
-    let affine = WarpAffine2d {
-        a: cos,
-        b: -sin,
-        c: sin,
-        d: cos,
-        tx: cx + delta[0] * sx - (cos * cx - sin * cy),
-        ty: cy + delta[1] * sy - (sin * cx + cos * cy),
+    // T2795 crop-budget solve (crop framings only; stabilizeOnly
+    // keeps strength = zoom = 1 and the verbatim T2752 affine).
+    let (strength, zoom) = match settings.framing {
+        WarpPreviewFraming::StabilizeCrop
+        | WarpPreviewFraming::StabilizeCropAutoScale => warp_crop_solve(
+            delta,
+            settings.crop_less_smooth_more,
+            sx,
+            sy,
+            source_width,
+            source_height,
+        ),
+        _ => (1.0, 1.0),
+    };
+    let affine = if strength == 1.0 && zoom == 1.0 {
+        let scale = delta[3].exp();
+        let cos = scale * delta[2].cos();
+        let sin = scale * delta[2].sin();
+        // Back * RotScale * ToCentre (zoom 1, perspective 0), expanded:
+        // tx = cx + dx*sx - (cos*cx - sin*cy), ty likewise.
+        WarpAffine2d {
+            a: cos,
+            b: -sin,
+            c: sin,
+            d: cos,
+            tx: cx + delta[0] * sx - (cos * cx - sin * cy),
+            ty: cy + delta[1] * sy - (sin * cx + cos * cy),
+        }
+    } else {
+        // Back * Zoom * RotScale * ToCentre (perspective 0),
+        // expanded: the linear part carries the zoom and the
+        // Back translation is zoom-magnified, as web
+        // (`plan.ts:248-256`). `cos`/`sin` here are the zoomed
+        // linear coefficients (zoom * exp(logScale) * R).
+        let scale = (delta[3] * strength).exp();
+        let cos = zoom * scale * (delta[2] * strength).cos();
+        let sin = zoom * scale * (delta[2] * strength).sin();
+        WarpAffine2d {
+            a: cos,
+            b: -sin,
+            c: sin,
+            d: cos,
+            tx: cx + zoom * (delta[0] * strength) * sx - (cos * cx - sin * cy),
+            ty: cy + zoom * (delta[1] * strength) * sy - (sin * cx + cos * cy),
+        }
     };
     if affine.is_finite() {
         Some(affine)
@@ -11569,6 +11808,36 @@ mod tests {
         }
     }
 
+    /// T2795 coverage check: every shown canvas corner (and edge
+    /// midpoint) inverse-maps inside the source rect through
+    /// `affine`, i.e. the forward-mapped source quad covers the
+    /// whole canvas — no transparent borders. Returns the
+    /// inverse-mapped points for exactness (boundary) asserts.
+    fn assert_warp_affine_covers_canvas(affine: &WarpAffine2d, width: f64, height: f64) -> Vec<(f64, f64)> {
+        let inv = affine.inverse().expect("planned affine is invertible");
+        let probes = [
+            (0.0, 0.0),
+            (width / 2.0, 0.0),
+            (width, 0.0),
+            (width, height / 2.0),
+            (width, height),
+            (width / 2.0, height),
+            (0.0, height),
+            (0.0, height / 2.0),
+        ];
+        let mapped: Vec<(f64, f64)> = probes
+            .iter()
+            .map(|&(x, y)| inv.apply_forward(x, y))
+            .collect();
+        for (sx, sy) in &mapped {
+            assert!(
+                *sx >= -1e-6 && *sx <= width + 1e-6 && *sy >= -1e-6 && *sy <= height + 1e-6,
+                "shown corner inverse-maps outside the source: {mapped:?} (affine {affine:?})"
+            );
+        }
+        mapped
+    }
+
     #[test]
     fn warp_preview_transform_static_motion_is_identity_for_both_results() {
         let motion = test_warp_zero_motion(5);
@@ -11577,6 +11846,34 @@ mod tests {
             let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 2.0 / 30.0)
                 .expect("static motion plans an identity");
             assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+        }
+        // T2795: identity stays zoom 1 under every framing (and at
+        // both cropLessSmoothMore extremes) — no delta, no zoom.
+        for framing in [
+            WarpPreviewFraming::StabilizeOnly,
+            WarpPreviewFraming::StabilizeCrop,
+            WarpPreviewFraming::StabilizeCropAutoScale,
+        ] {
+            for crop_less_smooth_more in [0.0, 50.0, 100.0] {
+                let settings = WarpPreviewSettings {
+                    framing,
+                    crop_less_smooth_more,
+                    ..Default::default()
+                };
+                let affine = warp_preview_transform(
+                    &motion,
+                    &settings,
+                    30.0,
+                    0.0,
+                    100.0,
+                    100.0,
+                    100,
+                    100,
+                    2.0 / 30.0,
+                )
+                .expect("static motion plans an identity under every framing");
+                assert_warp_affine_approx(&affine, &WarpAffine2d::identity(), 1e-9);
+            }
         }
         // A single analysed frame is static by definition.
         let settings = WarpPreviewSettings::default();
@@ -11587,9 +11884,14 @@ mod tests {
 
     #[test]
     fn warp_preview_transform_constant_dx_no_motion_is_translation_and_smooth_tracks_ramp() {
+        // T2795: the goldens in this test pin the stabilizeOnly
+        // path (strength = zoom = 1), byte-identical to T2752;
+        // the crop-framing values for the same streams are pinned
+        // in the crop-solve tests below.
         let motion = test_warp_constant_dx_motion();
         let no_motion = WarpPreviewSettings {
             result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeOnly,
             ..Default::default()
         };
         // noMotion target = midrange (0+8)/2 = 4 (analysis px = source
@@ -11622,7 +11924,10 @@ mod tests {
         // past both ends and web's reflection cap bends the ends:
         // delta at the last frame is -2.756674, centre exactly 0 —
         // pinned below so the edge rule cannot drift silently.)
-        let smooth = WarpPreviewSettings::default();
+        let smooth = WarpPreviewSettings {
+            framing: WarpPreviewFraming::StabilizeOnly,
+            ..Default::default()
+        };
         let short_last = warp_preview_transform(&motion, &smooth, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
             .expect("short smooth frame plans");
         assert!(
@@ -11649,7 +11954,13 @@ mod tests {
         // delta ~ -1.07: a pure translation.
         let mut motion = test_warp_zero_motion(5);
         motion[1].0 = 10.0;
-        let settings = WarpPreviewSettings { smoothness: 0.0, ..Default::default() };
+        // StabilizeOnly pins the T2752 pure-translation golden
+        // (T2795 crop solve is covered separately below).
+        let settings = WarpPreviewSettings {
+            smoothness: 0.0,
+            framing: WarpPreviewFraming::StabilizeOnly,
+            ..Default::default()
+        };
         let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 1.0 / 30.0)
             .expect("step frame plans");
         assert!((affine.a - 1.0).abs() < 1e-9 && affine.b.abs() < 1e-9, "{affine:?}");
@@ -11667,8 +11978,12 @@ mod tests {
         for sample in motion.iter_mut().skip(1) {
             sample.2 = 0.1;
         }
+        // StabilizeOnly pins the T2752 rotation golden verbatim
+        // (T2795's zoomed crop value for this stream is pinned in
+        // the crop-solve tests below).
         let settings = WarpPreviewSettings {
             result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeOnly,
             ..Default::default()
         };
         // Raw rotation [0, .1, .2, .3, .4], noMotion target .2; at the
@@ -11696,6 +12011,175 @@ mod tests {
     }
 
     #[test]
+    fn warp_preview_transform_crop_pure_translation_zoom_solves_coverage_exactly() {
+        // Raw x [0, 2.5, 5, 7.5, 10]; noMotion target 5, so the
+        // last frame's delta is dx = -5 (analysis px = source px
+        // on this 100x100 frame). The web-magnified required zoom
+        // is half_w/(half_w-|dx|) = 50/45 = 10/9, inside the
+        // default budget 1.275, so strength stays 1.
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 2.5;
+        }
+        assert!(
+            (warp_required_zoom(-5.0, 0.0, 0.0, 0.0, 100.0, 100.0) - 10.0 / 9.0).abs() < 1e-12,
+            "closed-form required zoom for dx=-5"
+        );
+        for framing in [
+            WarpPreviewFraming::StabilizeCrop,
+            WarpPreviewFraming::StabilizeCropAutoScale,
+        ] {
+            let settings = WarpPreviewSettings {
+                result: WarpPreviewResult::NoMotion,
+                framing,
+                ..Default::default()
+            };
+            let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+                .expect("crop translation frame plans");
+            // Zoomed affine: a = zoom, centre + zoom*delta - zoom*centre.
+            assert_warp_affine_approx(
+                &affine,
+                &WarpAffine2d {
+                    a: 10.0 / 9.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 10.0 / 9.0,
+                    tx: -100.0 / 9.0,
+                    ty: -50.0 / 9.0,
+                },
+                1e-9,
+            );
+            let mapped = assert_warp_affine_covers_canvas(&affine, 100.0, 100.0);
+            // Exact, not over-zoomed: a shown corner lands exactly
+            // on the source boundary (src x = 100).
+            let max_src_x = mapped.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            assert!((max_src_x - 100.0).abs() < 1e-9, "minimal zoom touches the border: {max_src_x}");
+        }
+        // Contrast: stabilizeOnly on the same stream keeps the
+        // T2752 golden (tx = -5) and does NOT cover (src x = 105).
+        let only = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeOnly,
+            ..Default::default()
+        };
+        let affine = warp_preview_transform(&motion, &only, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("stabilizeOnly frame plans");
+        assert_warp_affine_approx(
+            &affine,
+            &WarpAffine2d { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: -5.0, ty: 0.0 },
+            1e-9,
+        );
+        let inv = affine.inverse().expect("invertible");
+        let (src_x, _) = inv.apply_forward(100.0, 0.0);
+        assert!(src_x > 100.0, "stabilizeOnly leaves the right border uncovered: src x {src_x}");
+    }
+
+    #[test]
+    fn warp_preview_transform_crop_rotation_zoom_above_one_and_covers() {
+        // Same stream as the T2752 rotation golden: raw rotation
+        // [0, .1, .2, .3, .4], noMotion target .2, last-frame
+        // delta rotation = -.2. For a square frame the required
+        // zoom is |cos| + |sin| at .2 rad.
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.2 = 0.1;
+        }
+        let settings = WarpPreviewSettings {
+            result: WarpPreviewResult::NoMotion,
+            framing: WarpPreviewFraming::StabilizeCropAutoScale,
+            ..Default::default()
+        };
+        let affine = warp_preview_transform(&motion, &settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("crop rotation frame plans");
+        let zoom = affine.a.hypot(affine.c);
+        let expected_zoom = 0.2_f64.cos() + 0.2_f64.sin();
+        assert!(zoom > 1.0, "rotation needs a zoom above 1: {zoom}");
+        assert!((zoom - expected_zoom).abs() < 1e-9, "zoom {zoom} vs closed form {expected_zoom}");
+        assert_warp_affine_approx(
+            &affine,
+            &WarpAffine2d {
+                a: 1.155_240,
+                b: 0.234_179,
+                c: -0.234_179,
+                d: 1.155_240,
+                tx: -19.470_917,
+                ty: 3.946_950,
+            },
+            1e-4,
+        );
+        assert_warp_affine_covers_canvas(&affine, 100.0, 100.0);
+        // T2795 preview deviation (documented on the plan fn):
+        // both crop framings apply the solved zoom in the affine,
+        // so stabilizeCrop plans the identical affine here.
+        let crop_settings = WarpPreviewSettings {
+            framing: WarpPreviewFraming::StabilizeCrop,
+            ..settings
+        };
+        let crop_affine = warp_preview_transform(&motion, &crop_settings, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+            .expect("stabilizeCrop rotation frame plans");
+        assert_eq!(crop_affine, affine, "both crop framings zoom in the preview affine (see deviations)");
+    }
+
+    #[test]
+    fn warp_preview_transform_crop_less_smooth_more_extremes_monotonic() {
+        // Raw x [0, 5, 10, 15, 20]; noMotion target 10, last-frame
+        // delta dx = -10. Full-strength required zoom 50/40 = 1.25:
+        // over the crop-less budget (1.05) but inside the
+        // smooth-more budget (1.5).
+        let mut motion = test_warp_zero_motion(5);
+        for sample in motion.iter_mut().skip(1) {
+            sample.0 = 5.0;
+        }
+        // Sanitiser: web clampPercent semantics with the 50 fallback.
+        assert_eq!(warp_crop_less_smooth_more_percent(150.0), 100.0);
+        assert_eq!(warp_crop_less_smooth_more_percent(-5.0), 0.0);
+        assert_eq!(warp_crop_less_smooth_more_percent(f64::NAN), 50.0);
+        assert_eq!(warp_crop_less_smooth_more_percent(-0.0), 0.0);
+        // No finite zoom covers a translation past the half-extent.
+        assert!(warp_required_zoom(-60.0, 0.0, 0.0, 0.0, 100.0, 100.0).is_infinite());
+
+        for framing in [
+            WarpPreviewFraming::StabilizeCrop,
+            WarpPreviewFraming::StabilizeCropAutoScale,
+        ] {
+            let base = WarpPreviewSettings {
+                result: WarpPreviewResult::NoMotion,
+                framing,
+                ..Default::default()
+            };
+            let less = WarpPreviewSettings { crop_less_smooth_more: 0.0, ..base };
+            let more = WarpPreviewSettings { crop_less_smooth_more: 100.0, ..base };
+            let affine_less = warp_preview_transform(&motion, &less, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+                .expect("crop-less frame plans");
+            let affine_more = warp_preview_transform(&motion, &more, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+                .expect("smooth-more frame plans");
+            // Pure translation: a == zoom. Crop-less is held to
+            // its 1.05 budget (strength gives way); smooth-more
+            // takes the full required 1.25 at strength 1.
+            assert!(affine_less.a > 1.0 && affine_less.a <= 1.05 + 1e-12, "crop-less zoom held to budget: {affine_less:?}");
+            assert!((affine_more.a - 1.25).abs() < 1e-9, "smooth-more zoom is the required 1.25: {affine_more:?}");
+            assert!(affine_less.a < affine_more.a, "zoom monotonic in cropLessSmoothMore");
+            // The centre displacement (zoom*strength*dx) is the
+            // applied correction magnitude: smaller at crop-less
+            // (smoothing traded away), full at smooth-more.
+            let disp_less = (affine_less.apply_forward(50.0, 50.0).0 - 50.0).abs();
+            let disp_more = (affine_more.apply_forward(50.0, 50.0).0 - 50.0).abs();
+            assert!(disp_less > 0.0 && disp_less < disp_more, "correction monotonic: {disp_less} < {disp_more}");
+            assert!((disp_more - 12.5).abs() < 1e-9, "smooth-more displacement is zoom*dx = 12.5: {disp_more}");
+            // Both still cover the canvas (reduced strength at
+            // crop-less is exactly what makes its zoom fit).
+            assert_warp_affine_covers_canvas(&affine_less, 100.0, 100.0);
+            assert_warp_affine_covers_canvas(&affine_more, 100.0, 100.0);
+            // Out-of-range stored percents sanitize on read:
+            // 150 plans identically to 100.
+            let over = WarpPreviewSettings { crop_less_smooth_more: 150.0, ..base };
+            let affine_over = warp_preview_transform(&motion, &over, 30.0, 0.0, 100.0, 100.0, 100, 100, 4.0 / 30.0)
+                .expect("over-range frame plans");
+            assert_eq!(affine_over, affine_more, "150 sanitizes to 100");
+        }
+    }
+
+    #[test]
     fn warp_preview_transform_subset_boundary_none_cases() {
         let motion = test_warp_constant_dx_motion();
         let base = WarpPreviewSettings::default();
@@ -11712,15 +12196,15 @@ mod tests {
         ] {
             assert_eq!(plan(&settings, &motion), None, "{settings:?} is outside the subset");
         }
-        // Crop framings pass the gate but draw as stabilizeOnly (no
-        // crop solve in the subset): a transform still plans.
+        // Crop framings pass the gate and plan with the T2795
+        // crop-budget solve: a transform still plans.
         for framing in [
             WarpPreviewFraming::StabilizeOnly,
             WarpPreviewFraming::StabilizeCrop,
             WarpPreviewFraming::StabilizeCropAutoScale,
         ] {
             let settings = WarpPreviewSettings { framing, ..base };
-            assert!(plan(&settings, &motion).is_some(), "{framing:?} plans (no crop solve)");
+            assert!(plan(&settings, &motion).is_some(), "{framing:?} plans (crop solve)");
         }
         // Coverage: more than 1.5 analysed frames outside -> None,
         // within 1.5 frames -> clamped to the end frames (web frameAt).
@@ -11824,6 +12308,31 @@ mod tests {
             warp_analysis_fingerprint_local(Some(&neg_zero)),
             warp_analysis_fingerprint_local(Some(&analysis))
         );
+        // T2795: cropLessSmoothMore feeds the fingerprint through
+        // the same sanitiser — clamped/NaN spellings share it, a
+        // different in-range value does not, and the effective
+        // analysis stores the sanitised percent.
+        let mut clamped_crop = analysis.clone();
+        clamped_crop.settings.crop_less_smooth_more = 150.0;
+        let mut at_crop_cap = analysis.clone();
+        at_crop_cap.settings.crop_less_smooth_more = 100.0;
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&clamped_crop)),
+            warp_analysis_fingerprint_local(Some(&at_crop_cap))
+        );
+        assert_eq!(
+            effective_warp_analysis(Some(clamped_crop)).expect("valid analysis").settings.crop_less_smooth_more,
+            100.0
+        );
+        let mut nan_crop = analysis.clone();
+        nan_crop.settings.crop_less_smooth_more = f64::NAN;
+        assert_eq!(
+            warp_analysis_fingerprint_local(Some(&nan_crop)),
+            warp_analysis_fingerprint_local(Some(&default_smooth))
+        );
+        let mut other_crop = analysis.clone();
+        other_crop.settings.crop_less_smooth_more = 20.0;
+        assert_ne!(warp_analysis_fingerprint_local(Some(&other_crop)), fp);
         // A different motion stream fingerprints differently.
         let mut moved = analysis.clone();
         moved.motion[3].0 = 3.0;
