@@ -218,9 +218,13 @@
 //! the native-direct path instead of failing at stage `'extract'`;
 //! gapless projects are byte-identical, overlaps and multi-track
 //! projects still reject by name, and gap-fill combined with xfade
-//! transitions rejects at extract. The queue/app ranged path still
-//! rejects gaps until its extract sites adopt the gap-filled entry
-//! and editor-core's concat builder learns black segments.
+//! transitions rejects at extract. The ranged entry
+//! ([`export_specs_from_project_ranged`], T2591) gap-fills the same
+//! way inside its clamped range -- interior gaps between
+//! range-clipped segments and empty head/tail at the range edges
+//! (sentinels in range-relative coordinates) -- and the app already
+//! routes ranged extraction through that entry, so no app change
+//! was needed there.
 //!
 //! Two-track overlay compositing (T2576, MIGRATION 3.10.3 second
 //! slice, same gap-filled entry only): with exactly two visible
@@ -8548,16 +8552,31 @@ fn apply_xfade_audio_fades(
 /// `0` -- the concat builder concatenates in slice order and ignores
 /// absolute placement anyway, but the rebased values stay honest
 /// timeline positions within the ranged export. Contiguity is then
-/// judged on the rebased kept specs: the first kept clip must cover
-/// the range start (rebased start within `1e-3` of `0`; a range
-/// starting in a gap is a `gap` `Err` naming the clip and the range
-/// start), and a gap or overlap *between kept clips* is still an
-/// `Err` naming the kept indices and clip ids, exactly as the base
-/// extractor rejects internal gaps. A trailing portion of the range
-/// past the last kept clip is not an error (mirroring the base
-/// extractor returning a stored duration past the last clip end). If
-/// no video clip overlaps the range, extraction is an `Err` naming
-/// the range.
+/// judged on the rebased kept specs (T2591 gap-fill): empty time
+/// inside the clamped range is filled with black gap segments in
+/// the same rebased coordinates -- a leading gap (range start
+/// before the first kept clip), an interior gap between kept
+/// clips, and a trailing gap (the last kept clip ends before the
+/// clamped range end) each become a [`black_gap_export_spec`]
+/// sentinel (`timeline_start` rebased by minus the range start,
+/// exactly as the kept specs are) instead of the previous `gap`
+/// `Err`s. Gaps within the `1e-3` contiguity tolerance butt-join
+/// unfilled, and overlaps between kept clips still reject by name.
+/// The trailing fill runs only to the *clamped* range end: a
+/// requested end past the timeline end clamps down to the latest
+/// clip end on any track (above), so beyond-timeline time is never
+/// black-padded -- the existing clamp semantics are preserved --
+/// while empty head/tail *inside* the clamped range fills to the
+/// range edges, matching the web ranged export, which renders
+/// frames for the whole In/Out span (empty timeline renders as
+/// black frames there). A range lying wholly in a gap still has no
+/// kept clip and is an `Err` naming the range, as before. A filled
+/// gap combined with any xfade track transition rejects by name
+/// (ranged xfade itself is unchanged: a transition whose window
+/// lies fully inside the clamped range still exports), and
+/// multi-track projects keep the legacy multi-track reject here
+/// (the two-track overlay composition remains the full-file
+/// gap-filled entry only).
 ///
 /// Audio trimming: the mixdown clips come from the same delegation
 /// as the base extractor and are then post-trimmed by
@@ -8584,7 +8603,12 @@ pub fn export_specs_from_project_ranged(
     ),
     String,
 > {
-    export_specs_from_project_core(project, media_paths, width, height, range, false)
+    // T2591: with a range set, enable gap-fill so empty time inside
+    // the clamped range (edges included) exports as black segments
+    // in range-relative coordinates; `None` keeps the legacy
+    // full-file behaviour byte-identically (`gap_fill: false`).
+    let gap_fill = range.is_some();
+    export_specs_from_project_core(project, media_paths, width, height, range, gap_fill)
 }
 
 /// Pure snapshot of a typed project into the two P0 builder specs,
@@ -8655,11 +8679,13 @@ pub fn export_specs_from_project(
 /// combined with any xfade track transition on the track (the join
 /// fold has no slot for a black segment); and a filled gap when
 /// `project.settings.frame_rate` is non-finite/non-positive (the
-/// black segment needs a rate). Ranged export is not offered here
-/// (full-file only): [`export_specs_from_project_ranged`] keeps
-/// rejecting gaps. A trailing portion past the last clip is not
-/// filled, mirroring the base extractor (the returned duration may
-/// exceed the joined video length, as before). Gaps within the
+/// black segment needs a rate). This entry itself is full-file
+/// only (it takes no range); the ranged entry gap-fills its
+/// clamped range instead (T2591, edges included -- see
+/// [`export_specs_from_project_ranged`]). A trailing portion past
+/// the last clip in this full-file entry is not filled, mirroring
+/// the base extractor (the returned duration may exceed the joined
+/// video length, as before). Gaps within the
 /// `1e-3` contiguity tolerance butt-join unfilled, exactly as
 /// before. A gapless single-track project returns the base
 /// extractor's tuple byte-identically (asserted in tests).
@@ -8717,7 +8743,10 @@ pub fn export_specs_from_project_gapfilled(
 /// and each next clip starts within 1e-3 s of the previous clip's end
 /// -- a gap or overlap between consecutive clips is an `Err` naming
 /// both clip indices, because the concat builder butt-joins in slice
-/// order and cannot represent either. Per clip: `source` from
+/// order and cannot represent either. The gap-filled entries fill a
+/// gap with a black segment instead (full-file here; ranged within
+/// its clamped range and edges, T2591); overlaps still reject there.
+/// Per clip: `source` from
 /// `media_paths`, and one or more segment specs (T2433 speed
 /// segmentation, see [`export_speed_segments`]): `in_sec`/`out_sec`
 /// are the segment's absolute source bounds, `timeline_start` is
@@ -8808,16 +8837,22 @@ pub fn export_specs_from_project_gapfilled(
 /// `params.audioFade === true` folds `D/2` fades into the audio
 /// delegation clone (no `acrossfade`); `params.holdDuration` is
 /// accepted and ignored. Ranged exports reject a transition whose
-/// window is not fully inside the clamped range (phase-1).
+/// window is not fully inside the clamped range (phase-1); a filled
+/// gap (full-file or ranged, T2591) combined with any transition
+/// rejects by name instead.
 fn export_specs_from_project_core(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
     width: u32,
     height: u32,
     range: Option<(f64, f64)>,
-    // T2559: fill leading/interior timeline gaps on the chosen track
-    // with black gap segments instead of rejecting them. `false` is
-    // the legacy full-file/ranged behaviour, byte-identical.
+    // T2559/T2591: fill timeline gaps on the chosen track with black
+    // gap segments instead of rejecting them. The full-file
+    // gap-filled entry passes `true` with no range; the ranged
+    // entry passes `true` exactly when a range is set (fills are
+    // then judged in rebased range coordinates, edges included);
+    // `false` (ranged entry with `None`) is the legacy full-file
+    // behaviour, byte-identical.
     gap_fill: bool,
 ) -> Result<
     (
@@ -8868,15 +8903,6 @@ fn export_specs_from_project_core(
         None => None,
     };
 
-    if gap_fill && sanitized_range.is_some() {
-        return Err(
-            "stage 'extract': ranged export with black gap-fill is not supported \
-             yet (gap-filled extraction is full-file only; export the whole \
-             timeline or remove the gaps, then range-trim)"
-                .to_string(),
-        );
-    }
-
     // Exactly one visible visual track (with clips); hidden tracks
     // are skipped wholesale and audio tracks are not visual.
     let visual_tracks: Vec<&model::Track> = project
@@ -8889,13 +8915,17 @@ fn export_specs_from_project_core(
                 && !track.clips.is_empty()
         })
         .collect();
-    // T2576 two-track overlay (gap-filled full-file entry only):
-    // exactly two visible visual tracks split into base = LAST
-    // stored (bottom / first-rendered -- the timeline stores the
-    // front-most track at index 0, so painter order walks
-    // last-to-first) and overlay = FIRST stored. Every other
-    // multi-track shape keeps the legacy named reject verbatim.
-    let overlay_enabled = gap_fill && visual_tracks.len() == 2;
+    // T2576 two-track overlay (gap-filled full-file entry only --
+    // the ranged entry also passes `gap_fill` since T2591, so the
+    // no-range condition is what keeps the legacy multi-track
+    // reject on ranged exports unchanged): exactly two visible
+    // visual tracks split into base = LAST stored (bottom /
+    // first-rendered -- the timeline stores the front-most track
+    // at index 0, so painter order walks last-to-first) and
+    // overlay = FIRST stored. Every other multi-track shape keeps
+    // the legacy named reject verbatim.
+    let overlay_enabled =
+        gap_fill && sanitized_range.is_none() && visual_tracks.len() == 2;
     if visual_tracks.len() > 1 && !overlay_enabled {
         let ids: Vec<&str> = visual_tracks.iter().map(|track| track.id.as_str()).collect();
         return Err(format!(
@@ -9412,15 +9442,17 @@ fn export_specs_from_project_core(
         }
 
         // Contiguity on the rebased kept specs, mirroring the
-        // full-file pass: the first kept clip must cover the range
-        // start, and a gap or overlap between kept clips still
-        // errors (naming the kept indices and clip ids). Range
-        // portions before the first kept clip outside tolerance and
-        // interior gaps are the same builder-unrepresentable shapes
-        // as in the full-file pass; a trailing portion past the last
-        // kept clip is not judged (the returned duration is the
-        // clamped range length), mirroring a stored duration past
-        // the last clip end.
+        // full-file pass (T2591 gap-fill: the ranged entry passes
+        // `gap_fill` whenever a range is set, so empty time inside
+        // the clamped range -- the head before the first kept clip,
+        // gaps between kept clips, and the tail up to the clamped
+        // range end -- records a black gap segment in rebased
+        // range coordinates instead of rejecting; the trailing
+        // fill stops at the clamped end, so a requested end past
+        // the timeline end still clamps rather than padding. With
+        // `gap_fill: false` the legacy gap `Err`s below are kept
+        // verbatim. Overlaps reject either way.)
+        let mut gap_fills: Vec<(usize, ExportClipSpec)> = Vec::new();
         for (index, (clip, spec)) in kept.iter().enumerate() {
             if index == 0 {
                 if clip.start_time < -TOL_SEC {
@@ -9431,13 +9463,37 @@ fn export_specs_from_project_core(
                     ));
                 }
                 if spec.timeline_start > TOL_SEC {
-                    return Err(format!(
-                        "stage 'extract': gap before first kept clip clips[0] \
-                         (clip {}): start {} leaves a gap after range start \
-                         {range_start}; gaps are not supported yet (cuts-only P0)",
-                        clip.id,
-                        spec.timeline_start + range_start
-                    ));
+                    if gap_fill {
+                        let frame_rate = project.settings.frame_rate;
+                        if !frame_rate.is_finite() || frame_rate <= 0.0 {
+                            return Err(format!(
+                                "stage 'extract': gap before first kept clip clips[0] \
+                                 (clip {}): black gap-fill needs a finite, positive \
+                                 frame_rate (got {frame_rate})",
+                                clip.id
+                            ));
+                        }
+                        // Leading black segment from the rebased
+                        // range start (0) to the first kept spec.
+                        gap_fills.push((
+                            0,
+                            black_gap_export_spec(
+                                spec.timeline_start,
+                                0.0,
+                                width,
+                                height,
+                                frame_rate,
+                            ),
+                        ));
+                    } else {
+                        return Err(format!(
+                            "stage 'extract': gap before first kept clip clips[0] \
+                             (clip {}): start {} leaves a gap after range start \
+                             {range_start}; gaps are not supported yet (cuts-only P0)",
+                            clip.id,
+                            spec.timeline_start + range_start
+                        ));
+                    }
                 }
                 continue;
             }
@@ -9446,12 +9502,28 @@ fn export_specs_from_project_core(
                 + (prev_spec.out_sec - prev_spec.in_sec) / prev_spec.speed;
             let delta = spec.timeline_start - prev_end;
             if delta > TOL_SEC {
-                return Err(format!(
-                    "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
-                     leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
-                     are not supported yet (cuts-only P0)",
-                    clip.id, spec.timeline_start, index - 1, prev_clip.id
-                ));
+                if gap_fill {
+                    let frame_rate = project.settings.frame_rate;
+                    if !frame_rate.is_finite() || frame_rate <= 0.0 {
+                        return Err(format!(
+                            "stage 'extract': gap before clip clips[{index}] \
+                             (clip {}) after clips[{}] (clip {}): black gap-fill \
+                             needs a finite, positive frame_rate (got {frame_rate})",
+                            clip.id, index - 1, prev_clip.id
+                        ));
+                    }
+                    gap_fills.push((
+                        index,
+                        black_gap_export_spec(delta, prev_end, width, height, frame_rate),
+                    ));
+                } else {
+                    return Err(format!(
+                        "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
+                         leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
+                         are not supported yet (cuts-only P0)",
+                        clip.id, spec.timeline_start, index - 1, prev_clip.id
+                    ));
+                }
             }
             if delta < -TOL_SEC {
                 return Err(format!(
@@ -9463,11 +9535,63 @@ fn export_specs_from_project_core(
             }
         }
 
-        let mut ids = Vec::with_capacity(kept.len());
-        let mut specs = Vec::with_capacity(kept.len());
-        for (clip, spec) in kept {
+        // Trailing gap: the last kept spec ends before the clamped
+        // range end (the range ends in a gap, or past the chosen
+        // track's last clip but within the clamped timeline end).
+        // Fill black to the clamped end so the joined video spans
+        // the returned duration, as the web In/Out export does.
+        if gap_fill {
+            if let Some((last_clip, last_spec)) = kept.last() {
+                let last_end = last_spec.timeline_start
+                    + (last_spec.out_sec - last_spec.in_sec) / last_spec.speed;
+                let tail = (range_end - range_start) - last_end;
+                if tail > TOL_SEC {
+                    let frame_rate = project.settings.frame_rate;
+                    if !frame_rate.is_finite() || frame_rate <= 0.0 {
+                        return Err(format!(
+                            "stage 'extract': gap after last kept clip clips[{}] \
+                             (clip {}): black gap-fill needs a finite, positive \
+                             frame_rate (got {frame_rate})",
+                            kept.len() - 1,
+                            last_clip.id
+                        ));
+                    }
+                    gap_fills.push((
+                        kept.len(),
+                        black_gap_export_spec(tail, last_end, width, height, frame_rate),
+                    ));
+                }
+            }
+        }
+
+        // T2591: a filled gap cannot share the export with an xfade
+        // transition, mirroring the full-file pass -- the join fold
+        // has no slot for a black segment. Ranged xfade without a
+        // filled gap is unchanged (window-inside rule below).
+        if !gap_fills.is_empty() && !xfade_plans.is_empty() {
+            return Err(format!(
+                "stage 'extract': track {}: black gap-fill segments cannot be \
+                 combined with xfade track transitions yet ({} transition(s) on \
+                 this track); remove the transition or the gaps, then export again",
+                track.id,
+                xfade_plans.len()
+            ));
+        }
+
+        let kept_len = kept.len();
+        let mut ids = Vec::with_capacity(kept.len() + gap_fills.len());
+        let mut specs = Vec::with_capacity(kept.len() + gap_fills.len());
+        for (index, (clip, spec)) in kept.into_iter().enumerate() {
+            for (_, gap) in gap_fills.iter().filter(|(pos, _)| *pos == index) {
+                ids.push(String::new());
+                specs.push(gap.clone());
+            }
             ids.push(clip.id.clone());
             specs.push(spec);
+        }
+        for (_, gap) in gap_fills.iter().filter(|(pos, _)| *pos == kept_len) {
+            ids.push(String::new());
+            specs.push(gap.clone());
         }
         spec_clip_ids = ids;
         video_clips = specs;
@@ -18752,42 +18876,9 @@ mod tests {
     }
 
     #[test]
-    fn export_specs_ranged_internal_gap_overlap_and_leading_gap_rejected() {
-        // Interior gap (clip-b starts at 3.0, not 2.5): a range
-        // covering both kept clips still errors on the internal gap.
-        let mut value = export_spec_fx_base();
-        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
-        let project = export_spec_fx_parse(value);
-        let err = export_specs_from_project_ranged(
-            &project,
-            &export_spec_fx_paths,
-            1280,
-            720,
-            Some((0.0, 4.5)),
-        )
-        .expect_err("internal gap between kept clips must fail");
-        assert!(
-            err.contains("gap") && err.contains("clips[1]") && err.contains("clip-b"),
-            "{err}"
-        );
-        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
-
-        // Range starting inside that gap: the first kept clip does
-        // not cover the range start, so the leading gap errors.
-        let err = export_specs_from_project_ranged(
-            &project,
-            &export_spec_fx_paths,
-            1280,
-            720,
-            Some((2.75, 4.5)),
-        )
-        .expect_err("range starting in a gap must fail");
-        assert!(
-            err.contains("gap") && err.contains("clip-b") && err.contains("range"),
-            "{err}"
-        );
-
-        // Overlap between kept clips still errors ranged.
+    fn export_specs_ranged_overlap_between_kept_clips_still_rejected() {
+        // T2591: gap-fill does not relax overlaps -- clip-b starts
+        // at 2.0, inside clip-a's [0, 2.5) kept span.
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(2.0);
         let project = export_spec_fx_parse(value);
@@ -18801,6 +18892,280 @@ mod tests {
         .expect_err("overlap between kept clips must fail");
         assert!(
             err.contains("overlap") && err.contains("clips[1]") && err.contains("clip-b"),
+            "{err}"
+        );
+        assert_eq!(err.matches("stage 'extract':").count(), 1, "{err}");
+    }
+
+    #[test]
+    fn export_specs_ranged_interior_gap_fills_black_rebased_golden_argv() {
+        // Interior gap (clip-b starts at 3.0, not 2.5) inside the
+        // range: a black segment fills [2.5, 3.0) in rebased
+        // coordinates and the argv renders it in concat position.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let (video, _audio, duration, joins) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 4.5)),
+        )
+        .expect("ranged interior gap must extract gap-filled");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(
+            video[1],
+            black_gap_export_spec(0.5, 2.5, 1280, 720, 30.0),
+            "rebased black segment fills the interior gap"
+        );
+        assert!(export_spec_is_black_gap(&video[1]));
+        assert_eq!(video[2].timeline_start, 3.0);
+        assert_eq!(duration, 4.5);
+        assert_eq!(joins, vec![None, None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("ranged gap-filled specs must build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "media/m-a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "media/m-b.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0.5:end=3,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v0];color=c=black:s=1280x720:r=30:d=0.5[v1];[1:v]trim=start=1:end=2.5,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v2];[v0][v1][v2]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+    }
+
+    #[test]
+    fn export_specs_ranged_starting_in_gap_fills_leading_black_from_range_start() {
+        // Range (2.75, 4.5) starts inside the interior gap
+        // [2.5, 3.0): leading black runs from the rebased range
+        // start (0) to the first kept spec at rebased 0.25.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let (video, _audio, duration, joins) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((2.75, 4.5)),
+        )
+        .expect("range starting in a gap must extract gap-filled");
+        assert_eq!(video.len(), 2, "{video:?}");
+        assert_eq!(
+            video[0],
+            black_gap_export_spec(0.25, 0.0, 1280, 720, 30.0),
+            "leading black segment starts at the rebased range start"
+        );
+        assert_eq!(video[1].source, PathBuf::from("media/m-b.mp4"));
+        assert_eq!(video[1].in_sec, 1.0);
+        assert_eq!(video[1].out_sec, 2.5);
+        assert_eq!(video[1].timeline_start, 0.25);
+        assert_eq!(duration, 1.75);
+        assert_eq!(joins, vec![None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.contains("color=c=black:s=1280x720:r=30:d=0.25[v0]"),
+            "{graph}"
+        );
+        assert_eq!(a.iter().filter(|x| *x == "-i").count(), 1, "{}", a.join(" "));
+    }
+
+    #[test]
+    fn export_specs_ranged_ending_in_gap_fills_trailing_black_to_clamped_range_end() {
+        // Range (0, 2.75) ends inside the interior gap [2.5, 3.0):
+        // trailing black fills from the last kept spec's end to
+        // the clamped range end, so the joined video spans the
+        // returned (clamped) duration.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let (video, _audio, duration, joins) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 2.75)),
+        )
+        .expect("range ending in a gap must extract gap-filled");
+        assert_eq!(video.len(), 2, "{video:?}");
+        assert_eq!(
+            video[1],
+            black_gap_export_spec(0.25, 2.5, 1280, 720, 30.0),
+            "trailing black segment ends at the clamped range end"
+        );
+        assert_eq!(duration, 2.75);
+        assert_eq!(joins, vec![None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.contains("color=c=black:s=1280x720:r=30:d=0.25[v1]"),
+            "{graph}"
+        );
+
+        // The fill stops at the clamped end: a requested end past
+        // the timeline end (max clip end 4.5 here) clamps down as
+        // before -- no black padding beyond the last clip, and the
+        // interior fill is the only sentinel.
+        let (video, _audio, duration, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 100.0)),
+        )
+        .expect("past-end range clamps to the timeline end");
+        assert_eq!(duration, 4.5);
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert!(export_spec_is_black_gap(&video[1]), "{video:?}");
+        assert!(!export_spec_is_black_gap(&video[2]), "{video:?}");
+    }
+
+    #[test]
+    fn export_specs_ranged_gapless_specs_and_argv_unchanged() {
+        // Gapless ranged regression (T2591 must not move argv): the
+        // pre-slice golden specs for range (1.0, 3.0) on the base
+        // fixture (see `export_specs_ranged_middle_slice_...`) are
+        // returned unchanged, with no black segment.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (video, _audio, duration, joins) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("gapless ranged slice extracts");
+        assert_eq!(
+            video,
+            vec![
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-a.mp4"),
+                    in_sec: 1.5,
+                    out_sec: 3.0,
+                    timeline_start: 0.0,
+                    width: 1280,
+                    height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
+                    stabilization: None,
+                    color_grading: None,
+                    role: ClipRole::Base,
+                },
+                ExportClipSpec {
+                    source: PathBuf::from("media/m-b.mp4"),
+                    in_sec: 1.0,
+                    out_sec: 1.5,
+                    timeline_start: 1.5,
+                    width: 1280,
+                    height: 720,
+                    speed: 1.0,
+                    fps: 30.0,
+                    stabilization: None,
+                    color_grading: None,
+                    role: ClipRole::Base,
+                },
+            ]
+        );
+        assert!(!video.iter().any(export_spec_is_black_gap));
+        assert_eq!(duration, 2.0);
+        assert_eq!(joins, vec![None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "[0:v]trim=start=1.5:end=3,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v0];[1:v]trim=start=1:end=1.5,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+        );
+    }
+
+    #[test]
+    fn export_specs_ranged_two_visible_tracks_still_rejected() {
+        // T2591 enables gap-fill on the ranged entry, but the
+        // two-track overlay composition stays full-file only: a
+        // ranged two-track project keeps the legacy reject.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 4.0)),
+        )
+        .expect_err("ranged two-track project must still fail");
+        assert!(
+            err.contains("multi-track compositing not supported yet")
+                && err.contains("2 visible"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_ranged_gap_plus_xfade_rejected_named() {
+        // Ranged xfade exists (window-inside rule), but a filled
+        // gap still cannot share the export with a transition:
+        // the pair shifted together by +1.0 leaves a leading gap
+        // inside range (0, 5).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.5);
+        value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(1.0);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t-ab",
+                "clip-a",
+                "clip-b",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 5.0)),
+        )
+        .expect_err("ranged gap-fill plus xfade transition must fail by name");
+        assert!(
+            err.starts_with("stage 'extract':")
+                && err.contains("black gap-fill")
+                && err.contains("xfade"),
             "{err}"
         );
     }

@@ -14307,8 +14307,8 @@ impl NativeEditorApp {
         // T1318 Phase 2 demux (APP-BUNDLE-3B-SEQUENCE §S12, spec §2):
         // with a typed project present the routing rule is
         // native-direct — extract first; an ineligible project
-        // (multi-track, overlaps, ranged gaps, unsupported
-        // features…; un-ranged gaps gap-fill black since T2559) is a
+        // (multi-track, overlaps, unsupported features…; gaps
+        // gap-fill black since T2559, ranged too since T2591) is a
         // named `stage 'extract'` failure with NO spawn and NO
         // silent fallback to single-clip. Caption burn-in on this
         // path is threaded via the plan carrier in
@@ -14372,10 +14372,9 @@ impl NativeEditorApp {
                         extract_height,
                         Some(range),
                     ),
-                    // T2559: un-ranged extraction gap-fills leading/
-                    // interior gaps with black segments; ranged
-                    // gapped export still rejects named in the
-                    // ranged extractor.
+                    // T2559/T2591: extraction gap-fills leading/
+                    // interior gaps with black segments (ranged
+                    // ranges fill to their clamped edges).
                     None => crate::export::export_specs_from_project_gapfilled(
                         &f.project,
                         &media_paths,
