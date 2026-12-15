@@ -5563,6 +5563,106 @@ mod tests {
     }
 
     #[test]
+    fn loudness_target_survives_snapshot_roundtrip_and_none_is_omitted_and_defaults() {
+        // T2723 roundtrip (the T1451 warning precedent): a job with
+        // a target carries both fields through the DTO and the queue
+        // envelope; a target-less job's keys are omitted from the
+        // JSON entirely; pre-T2723 snapshots (no keys) load as None.
+        let mut queue = ExportQueue::new();
+        let targeted = queue.enqueue(settings("a.mp4"), "a");
+        let plain = queue.enqueue(settings("b.mp4"), "b");
+        assert_eq!(queue.get(targeted).unwrap().loudness_target_lufs, None);
+        assert_eq!(queue.get(targeted).unwrap().loudness_true_peak, None);
+        assert_eq!(
+            queue.job_loudness_target(targeted),
+            Some((None, None)),
+            "existing target-less job reads (None, None)"
+        );
+        assert_eq!(queue.job_loudness_target(ExportJobId(999)), None);
+
+        assert!(queue.set_loudness_target(targeted, Some(-14.0), Some(-1.0)));
+        assert!(set_loudness_target(
+            &mut queue,
+            targeted,
+            Some(-14.0),
+            Some(-1.0)
+        ));
+        assert_eq!(
+            job_loudness_target(&queue, targeted),
+            Some((Some(-14.0), Some(-1.0)))
+        );
+        assert!(!queue.set_loudness_target(
+            ExportJobId(999),
+            Some(-14.0),
+            Some(-1.0)
+        ));
+
+        let snapshot = ExportJobSnapshot::from_job(queue.get(targeted).unwrap());
+        assert_eq!(snapshot.loudness_target_lufs, Some(-14.0));
+        assert_eq!(snapshot.loudness_true_peak, Some(-1.0));
+        let back = snapshot.to_job().expect("snapshot converts back");
+        assert_eq!(back.loudness_target_lufs, Some(-14.0));
+        assert_eq!(back.loudness_true_peak, Some(-1.0));
+
+        let json = queue_to_json(&queue);
+        assert_eq!(
+            json.matches("loudness_target_lufs").count(),
+            1,
+            "only the targeted job carries the key:\n{json}"
+        );
+        assert_eq!(json.matches("loudness_true_peak").count(), 1, "{json}");
+        let restored = queue_from_json(&json).expect("snapshot loads");
+        assert_eq!(
+            job_loudness_target(&restored, targeted),
+            Some((Some(-14.0), Some(-1.0)))
+        );
+        assert_eq!(
+            job_loudness_target(&restored, plain),
+            Some((None, None)),
+            "target-less job restores as (None, None)"
+        );
+
+        // Pre-T2723 shape: strip the keys, still loads (snapshot
+        // stays v1), both legs None.
+        let mut old_value: serde_json::Value =
+            serde_json::from_str(&json).expect("queue_to_json emits valid JSON");
+        for job in old_value["jobs"].as_array_mut().expect("jobs array") {
+            let object = job.as_object_mut().expect("job object");
+            object.remove("loudness_target_lufs");
+            object.remove("loudness_true_peak");
+        }
+        let old_json = old_value.to_string();
+        assert!(!old_json.contains("loudness_target_lufs"), "{old_json}");
+        let restored = queue_from_json(&old_json).expect("old snapshot loads");
+        assert_eq!(
+            job_loudness_target(&restored, targeted),
+            Some((None, None)),
+            "missing loudness keys load as None"
+        );
+        // And re-serializing the restored (all-None) queue omits the
+        // keys again -- the pre-T2723 bytes.
+        let rewritten = queue_to_json(&restored);
+        assert!(!rewritten.contains("loudness_target_lufs"), "{rewritten}");
+        assert!(!rewritten.contains("loudness_true_peak"), "{rewritten}");
+
+        // Clearing restores (None, None) on an existing job; a retry
+        // preserves a recorded target (it is re-export intent, cf.
+        // the warning semantics in `retry_job`).
+        assert!(queue.set_loudness_target(targeted, Some(-14.0), Some(-1.0)));
+        queue.jobs[0].state = JobState::Failed {
+            error: "boom".to_string(),
+        };
+        assert!(queue.retry_job(targeted));
+        assert_eq!(
+            job_loudness_target(&queue, targeted),
+            Some((Some(-14.0), Some(-1.0))),
+            "retry preserves the target"
+        );
+        assert!(queue.set_loudness_target(targeted, None, None));
+        assert_eq!(job_loudness_target(&queue, targeted), Some((None, None)));
+    }
+
+    #[test]
     fn warning_survives_snapshot_roundtrip_and_old_snapshots_default_none() {
         let mut queue = ExportQueue::new();
         let id = enqueue_checked(
@@ -8091,6 +8191,7 @@ mod tests {
             fps: 30.0,
             stabilization: None,
             color_grading: None,
+            hsl_sectors: None,
             role: crate::export::ClipRole::Base,
             crop: None,
             chroma_key: None,
@@ -8875,6 +8976,100 @@ mod tests {
         assert!(approx(stage_progress01(0, &run, 1.0), 0.80 / 0.90));
         assert!(approx(stage_progress01(1, &run, 0.0), 0.80 / 0.90));
         assert!(approx(stage_progress01(1, &run, 1.0), 1.0));
+    }
+
+    #[test]
+    fn native_plan_and_runner_carry_loudness_target_and_stage_selection_unchanged() {
+        // T2723: `new`/both `From` forms carry no loudness target
+        // (None = the runner's, then legacy, defaults at the apply
+        // call site); `with_loudness_target` copies both legs
+        // verbatim; and `stages_run` is unchanged -- the target only
+        // retargets stage `'loudness'` when it already runs. The
+        // runner's own storage mirrors the loudnorm-bool precedent
+        // (private fields, setter + builder + getters, None by
+        // default so the legacy argv is byte-identical).
+        use NativeExportStage::{Loudness, Mixdown, Mux, Video};
+
+        assert_eq!(native_plan(true).loudness_target_lufs, None);
+        assert_eq!(native_plan(true).loudness_true_peak, None);
+        let from_tuple3: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0).into();
+        let from_tuple4: NativeExportPlan =
+            (vec![native_video_clip()], Vec::new(), 2.0, Vec::new()).into();
+        assert_eq!(from_tuple3.loudness_target_lufs, None);
+        assert_eq!(from_tuple4.loudness_true_peak, None);
+
+        let with = native_plan(true).with_loudness_target(Some(-14.0), Some(-1.0));
+        assert_eq!(with.loudness_target_lufs, Some(-14.0));
+        assert_eq!(with.loudness_true_peak, Some(-1.0));
+        let cleared = with.clone().with_loudness_target(None, None);
+        assert_eq!(cleared.loudness_target_lufs, None);
+        assert_eq!(cleared.loudness_true_peak, None);
+        // One-legged carriers stay one-legged (per-leg fallback).
+        let half = native_plan(true).with_loudness_target(Some(-14.0), None);
+        assert_eq!(half.loudness_target_lufs, Some(-14.0));
+        assert_eq!(half.loudness_true_peak, None);
+
+        assert_eq!(with.stages_run(true), vec![Mixdown, Loudness, Video, Mux]);
+        assert_eq!(with.stages_run(true), native_plan(true).stages_run(true));
+        assert_eq!(
+            native_plan(false)
+                .with_loudness_target(Some(-14.0), Some(-1.0))
+                .stages_run(false),
+            vec![Video, Mux]
+        );
+
+        // Runner storage: defaults None, setter and builder agree.
+        let runner = ExportRunner::new(ExportRunnerConfig::default());
+        assert_eq!(runner.loudness_target_lufs(), None);
+        assert_eq!(runner.loudness_true_peak(), None);
+        let runner = runner.with_loudness_target(Some(-14.0), Some(-1.0));
+        assert_eq!(runner.loudness_target_lufs(), Some(-14.0));
+        assert_eq!(runner.loudness_true_peak(), Some(-1.0));
+        let mut runner2 = ExportRunner::new(ExportRunnerConfig::default());
+        runner2.set_loudness_target(Some(-23.0), None);
+        assert_eq!(runner2.loudness_target_lufs(), Some(-23.0));
+        assert_eq!(runner2.loudness_true_peak(), None);
+        // The legacy defaults the None legs resolve to at the call
+        // sites are the editor-core constants.
+        assert_eq!(editor_core::audio_probe::DEFAULT_LOUDNORM_TARGET_LUFS, -16.0);
+        assert_eq!(editor_core::audio_probe::DEFAULT_LOUDNORM_TRUE_PEAK_DBTP, -1.5);
+    }
+
+    #[test]
+    fn native_plan_loudness_target_is_recorded_on_claimed_job() {
+        // T2723: `run_next_in_background_native` copies a
+        // plan-carried target onto the claimed job at claim time
+        // (before the worker spawns), so it persists for the next
+        // snapshot / queued re-export. The missing-ffmpeg run then
+        // fails at `'mixdown'` as usual; only the recording is
+        // asserted here.
+        let output = native_sentinel_output("loudness-target-claim");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let plan =
+            native_plan(true).with_loudness_target(Some(-14.0), Some(-1.0));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(
+            job_loudness_target(&lock(&queue), id),
+            Some((Some(-14.0), Some(-1.0))),
+            "plan target recorded on the job at claim time"
+        );
+        assert_eq!(handle.join().expect("runner thread"), id);
+        assert_eq!(
+            job_loudness_target(&lock(&queue), id),
+            Some((Some(-14.0), Some(-1.0))),
+            "recorded target survives the terminal write-back"
+        );
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

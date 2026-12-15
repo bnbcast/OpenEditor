@@ -6218,16 +6218,16 @@ mod tests {
                     ],
                     "futureTemplateField": { "x": 1 }
                 },
-                "createdAt": 1700000000000,
-                "modifiedAt": 1700000001000,
+                "createdAt": 1700000000000i64,
+                "modifiedAt": 1700000001000i64,
                 "revision": 3
             },
             {
                 "id": "lcomp_2",
                 "name": "End card",
                 "template": web_fixture_graphic_template("tpl-2"),
-                "createdAt": 1700000002000,
-                "modifiedAt": 1700000002000,
+                "createdAt": 1700000002000i64,
+                "modifiedAt": 1700000002000i64,
                 "revision": 1,
                 "futureLinkedField": true
             }
@@ -6313,7 +6313,7 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&json).expect("re-parse as Value");
         assert_eq!(value["linkedCompositions"][0]["revision"], serde_json::json!(3));
-        assert_eq!(value["linkedCompositions"][0]["createdAt"], serde_json::json!(1700000000000));
+        assert_eq!(value["linkedCompositions"][0]["createdAt"], serde_json::json!(1700000000000i64));
         assert_eq!(
             value["linkedCompositions"][1]["futureLinkedField"],
             serde_json::json!(true)
@@ -7000,7 +7000,7 @@ mod tests {
         // `extra`.
         let timeline = timeline_with_beat_analysis(serde_json::json!({
             "bpm": 128, "confidence": 0.87, "sourceClipId": "audio-1",
-            "analyzedAt": 1700000000000, "futureBeatField": true
+            "analyzedAt": 1700000000000i64, "futureBeatField": true
         }));
         let analysis = timeline.beat_analysis.as_ref().expect("beatAnalysis");
         assert_eq!(analysis.bpm, 128.0);
@@ -7033,7 +7033,7 @@ mod tests {
         );
         assert_eq!(
             value["beatAnalysis"]["analyzedAt"],
-            serde_json::json!(1700000000000)
+            serde_json::json!(1700000000000i64)
         );
         assert_eq!(value["beatAnalysis"]["futureBeatField"], serde_json::json!(true));
         let reparsed: Timeline = serde_json::from_str(&json).expect("re-parse timeline");
@@ -7118,7 +7118,7 @@ mod tests {
         for bad_source in [serde_json::json!(42), serde_json::json!(null)] {
             let timeline = timeline_with_beat_analysis(serde_json::json!({
                 "bpm": 120, "confidence": 0.9, "sourceClipId": bad_source,
-                "analyzedAt": 1700000000000
+                "analyzedAt": 1700000000000i64
             }));
             let analysis = timeline
                 .beat_analysis

@@ -215,6 +215,28 @@
 //! hue curves) still reject by name at extract (and in the builders,
 //! for hand-built specs) -- see `color_grading_unsupported_reason`.
 //!
+//! Per-sector HSL (T2741): the extractor also derives
+//! [`ExportClipSpec::hsl_sectors`] from the same persisted grading
+//! (`crate::color::hsl_sectors_from_color_grading`; `Some` only when
+//! sanitized non-identity). The `*_with_hsl_sectors` builders splice
+//! the generated `.cube` ([`write_clip_hsl_sectors_cube_files`] into
+//! the export temp dir, [`TempExportDir::hsl_sectors_cube_path`]) as
+//! a per-input `lut3d` segment at the HSL stage position -- WB ->
+//! wheels -> lut3d -> curves -- suppressing the scalar
+//! `hsl_filter_chain` segment for that spec (applying both would
+//! double-apply HSL; see `crate::color`). The plain builders reject
+//! non-identity sectors by name (the mask precedent: no silent
+//! scalar-mean fallback); absent/identity sectors stay
+//! byte-identical legacy argv. STOP (queue follow-up, outside this
+//! module): `execute_native` in `export_queue.rs` must write the
+//! cube files, probe-gate `lut3d`, and select observed sector
+//! runners (not yet added here) -- until then sector specs reaching
+//! the plain observed queue runners reject by name there too. The
+//! queue snapshot persists no plan/specs (jobs + settings only), so
+//! sectors reconstruct the way grading does: the app re-extracts the
+//! plan from the live project, whose persisted `color_grading.hsl`
+//! arrays ride the project JSON.
+//!
 //! Per-clip crop (T2593, MIGRATION 3.3.3 remainder): the project
 //! extractor carries each clip's persisted `transform.crop` verbatim
 //! on its [`ExportClipSpec::crop`] (every speed segment /
@@ -2843,6 +2865,24 @@ pub struct ExportClipSpec {
     /// `color_grading_unsupported_reason`); black gap segments
     /// always carry `None`.
     pub color_grading: Option<model::ClipColorGrading>,
+    /// Per-hue-sector HSL adjustments (T2741), derived by the
+    /// project extractor from the same persisted grading
+    /// (`crate::color::hsl_sectors_from_color_grading` over
+    /// [`Self::color_grading`]): `Some` only when the sanitized
+    /// sectors are non-identity; `None` is the absent/identity
+    /// majority and the legacy shape (hand-built specs that set
+    /// only `color_grading` keep the scalar HSL segment exactly as
+    /// before). When `Some` non-identity, this field is the
+    /// authoritative carrier for the HSL stage: the
+    /// `*_with_hsl_sectors` builders splice its generated `.cube`
+    /// as a per-input `lut3d` segment at the HSL position (after
+    /// wheels, before curves) and suppress the scalar
+    /// `hsl_filter_chain` segment for the spec -- applying both
+    /// would double-apply HSL (see `crate::color`); the plain
+    /// builders instead reject by name. Every speed segment /
+    /// range-trimmed / overlay / nested spec of the clip carries
+    /// the same value; black gap segments always carry `None`.
+    pub hsl_sectors: Option<crate::color::HslSectors>,
     /// Persisted per-clip crop (T2593), cloned verbatim from
     /// `Clip.transform.crop` by the project extractor (every speed
     /// segment / range-trimmed / overlay spec of the clip carries
@@ -2933,7 +2973,8 @@ pub struct ExportClipSpec {
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
 /// `fps` is the project frame rate, `stabilization` is `None`,
-/// `color_grading` is `None`, `crop` is `None`, `chroma_key` is
+/// `color_grading` is `None`, `hsl_sectors` is `None`, `crop` is
+/// `None`, `chroma_key` is
 /// `None`, `masks` is empty, and `role` is
 /// [`ClipRole::Base`]
 /// (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
@@ -2951,8 +2992,8 @@ pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
 /// Build a black gap-fill segment (T2559; see
 /// [`export_spec_is_black_gap`] for the sentinel contract):
 /// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
-/// `speed` 1.0, `stabilization`/`color_grading`/`crop`/`chroma_key` `None`,
-/// `masks` empty.
+/// `speed` 1.0, `stabilization`/`color_grading`/`hsl_sectors`/
+/// `crop`/`chroma_key` `None`, `masks` empty.
 /// Pure constructor: nothing is
 /// validated here -- [`build_concat_export_args`] rejects a malformed
 /// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
@@ -2976,6 +3017,7 @@ pub fn black_gap_export_spec(
         fps,
         stabilization: None,
         color_grading: None,
+        hsl_sectors: None,
         crop: None,
         chroma_key: None,
         transform: None,
@@ -3396,25 +3438,119 @@ pub fn white_balance_filter_segment(grading: &model::ClipColorGrading) -> Option
     }
 }
 
+/// The non-identity per-sector HSL adjustments carried on `clip`
+/// (T2741), or `None` when absent/identity -- the one predicate the
+/// segment builders, the plain-builder reject, and the `.cube`
+/// writer all key on, so the three can never disagree about which
+/// specs are sector-graded. Pure.
+fn clip_hsl_sectors(
+    clip: &ExportClipSpec,
+) -> Option<&crate::color::HslSectors> {
+    clip.hsl_sectors
+        .as_ref()
+        .filter(|sectors| !sectors.is_identity())
+}
+
+/// The [`ExportClipSpec::hsl_sectors`] value the extractor derives
+/// from one clip's persisted grading (T2741):
+/// `crate::color::hsl_sectors_from_color_grading`, normalized to
+/// `None` when sanitized identity (the absent/unchanged majority,
+/// exactly like a disabled chroma key resolving to `None`). Pure.
+fn extracted_hsl_sectors(
+    grading: Option<&model::ClipColorGrading>,
+) -> Option<crate::color::HslSectors> {
+    let sectors = crate::color::hsl_sectors_from_color_grading(grading?);
+    if sectors.is_identity() {
+        None
+    } else {
+        Some(sectors)
+    }
+}
+
+/// The per-input colour-grading filter segment for one spec, with
+/// per-sector HSL support (T2741): white balance first, then the
+/// grade stages in their documented order -- wheels, HSL, curves --
+/// joined with `,`. When `sectors` is `Some` non-identity, the HSL
+/// stage is the `lut3d=<sectors_cube_path>` segment from
+/// `crate::color::hsl_sectors_export_filter_chain` (the generated
+/// `.cube` written by [`write_clip_hsl_sectors_cube_files`]) and
+/// the scalar `hsl_filter_chain` segment is SUPPRESSED for the same
+/// spec: the scalar mean segment and the sector LUT are two
+/// spellings of the one HSL stage, so splicing both would
+/// double-apply it (the hazard documented in `crate::color`).
+/// `sectors_cube_path` is consulted only in that branch (a named
+/// `Err` when it is `None` there -- never a silent scalar fallback);
+/// identity/absent sectors take the scalar segment exactly as
+/// [`color_grading_filter_segment`] always has. `grading` may be
+/// `None` (a hand-built sector-only spec): wheels/curves then read
+/// as identity defaults and only the WB-less `lut3d` segment emits.
+/// Pure (the cube file itself is staged by the caller, like the
+/// mask mattes).
+fn color_grading_filter_segment_with_hsl_sectors(
+    grading: Option<&model::ClipColorGrading>,
+    sectors: Option<&crate::color::HslSectors>,
+    sectors_cube_path: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let grade_state = match grading {
+        Some(grading) => crate::color::color_grade_state_from_color_grading(grading),
+        None => crate::color::ColorGradeState::default(),
+    };
+    let wb_segment = match grading {
+        Some(grading) => white_balance_filter_segment(grading),
+        None => None,
+    };
+    let hsl_segment = match sectors.filter(|sectors| !sectors.is_identity()) {
+        Some(sectors) => {
+            let cube_path = sectors_cube_path.ok_or_else(|| {
+                "per-sector HSL requires an hsl_sectors temp directory: use \
+                 build_concat_export_args_with_hsl_sectors so the generated \
+                 .cube file can be named (the scalar HSL segment is \
+                 suppressed for sector-graded clips, never silently \
+                 substituted)"
+                    .to_string()
+            })?;
+            crate::color::hsl_sectors_export_filter_chain(
+                sectors,
+                &cube_path.to_string_lossy(),
+            )?
+        }
+        None => crate::color::hsl_filter_chain(&grade_state.hsl),
+    };
+    let segments: Vec<String> = vec![
+        wb_segment,
+        crate::color::wheels_filter_chain(&grade_state.wheels),
+        hsl_segment,
+        crate::color::curves_filter_chain(&grade_state.curves_points),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if segments.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(segments.join(",")))
+    }
+}
+
 /// The per-input colour-grading filter segment for one spec (T2565):
 /// white balance first, then the grade chain, joined with `,` -- the
 /// preview composition order (WB -> grade; the queue-level LUT and
 /// burn-in segments stay terminal, after the concat/xfade fold).
 /// Empty when the grading is `None` or neutral on both halves, so
 /// ungraded argv is byte-identical to before this slice. Pure.
+///
+/// This legacy spelling carries no sector carrier (T2741): it is
+/// [`color_grading_filter_segment_with_hsl_sectors`] with absent
+/// sectors, whose `Err` branch is unreachable here (no cube path is
+/// ever consulted), so the scalar segment it emits is byte-identical
+/// to the pre-sector implementation. Kept as the one-spelling
+/// legacy segment (the per-input chains route through the
+/// sector-aware core above); exercised directly by the tests.
+#[allow(dead_code)]
 fn color_grading_filter_segment(grading: &model::ClipColorGrading) -> Option<String> {
-    let grade_state = crate::color::color_grade_state_from_color_grading(grading);
-    let segments: Vec<String> = vec![
-        white_balance_filter_segment(grading),
-        crate::color::color_grade_filter_chain(&grade_state),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if segments.is_empty() {
-        None
-    } else {
-        Some(segments.join(","))
+    match color_grading_filter_segment_with_hsl_sectors(Some(grading), None, None) {
+        Ok(segment) => segment,
+        Err(_) => None,
     }
 }
 
@@ -4560,6 +4696,41 @@ fn color_grading_unsupported_reason(grading: &model::ClipColorGrading) -> Option
     None
 }
 
+/// Validate the per-sector HSL temp directory threading for the
+/// concat/xfade builder cores (T2741, the mask-dir precedent):
+/// `Some` must be non-empty; `None` rejects the first spec carrying
+/// non-identity [`ExportClipSpec::hsl_sectors`] by name, because its
+/// `lut3d` segment cannot name the generated `.cube` file (and the
+/// scalar HSL segment must never silently stand in for it -- that
+/// would lose the per-sector adjustments without a trace). Absent /
+/// identity sectors pass either way, so legacy argv stays
+/// byte-identical. Pure.
+fn validate_hsl_sectors_dir(
+    clips: &[ExportClipSpec],
+    hsl_sectors_dir: Option<&Path>,
+) -> Result<(), String> {
+    match hsl_sectors_dir {
+        Some(dir) => {
+            if dir.as_os_str().is_empty() {
+                return Err("hsl_sectors_dir must not be empty".to_string());
+            }
+            Ok(())
+        }
+        None => {
+            if let Some(index) = clips.iter().position(|clip| clip_hsl_sectors(clip).is_some()) {
+                return Err(format!(
+                    "clips[{index}].hsl_sectors requires an hsl_sectors temp \
+                     directory: use build_concat_export_args_with_hsl_sectors \
+                     so the per-sector LUT is supplied as a generated .cube \
+                     file (the plain builder never silently falls back to \
+                     the scalar HSL mean)"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Validate concat/xfade builder clip specs (shared by
 /// [`build_concat_export_args`] and [`build_xfade_export_args`]):
 /// every named rejection the concat builder has always made, with
@@ -4616,6 +4787,12 @@ fn validate_concat_export_clips(
                 return Err(format!(
                     "clips[{index}] is a black gap segment (empty source) but \
                      color_grading is requested: there is no source to grade"
+                ));
+            }
+            if clip.hsl_sectors.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     hsl_sectors is requested: there is no source to grade"
                 ));
             }
             if clip.crop.is_some() {
@@ -4859,7 +5036,8 @@ fn concat_export_clip_chain(
     label: &str,
     xfade_normalize: bool,
     mask_input_index: Option<usize>,
-) -> String {
+    hsl_sectors_cube_path: Option<&Path>,
+) -> Result<String, String> {
     // Speed chain (T2433): only when `speed != 1.0`, so `1.0`
     // argv stays byte-identical to the legacy goldens. The rate
     // rescale (`setpts=PTS/<r>`: `r > 1` compresses timestamps,
@@ -4884,16 +5062,22 @@ fn concat_export_clip_chain(
     } else {
         String::new()
     };
-    // Colour grading (T2565): white balance then grade chain, after
+    // Colour grading (T2565/T2741): white balance then grade chain, after
     // `scale=` and any xfade normalisation, before the `[label]`
     // the concat/xfade fold consumes. `None` (and neutral) splices
-    // nothing, keeping legacy argv byte-identical.
-    let grading_chain = match &clip.color_grading {
-        Some(grading) => match color_grading_filter_segment(grading) {
-            Some(segment) => format!(",{segment}"),
-            None => String::new(),
-        },
-        None => String::new(),
+    // nothing, keeping legacy argv byte-identical. Non-identity
+    // `hsl_sectors` splice their `lut3d` cube segment at the HSL
+    // stage position inside the chain (scalar HSL suppressed);
+    // `hsl_sectors_cube_path` names the staged file the caller
+    // wrote via [`write_clip_hsl_sectors_cube_files`].
+    let grading_chain = match color_grading_filter_segment_with_hsl_sectors(
+        clip.color_grading.as_ref(),
+        clip.hsl_sectors.as_ref(),
+        hsl_sectors_cube_path,
+    ) {
+        Ok(Some(segment)) => format!(",{segment}"),
+        Ok(None) => String::new(),
+        Err(error) => return Err(error),
     };
     // Crop (T2593): after the speed segment and BEFORE `scale=` --
     // the preview grab order -- so the cropped region scales to
@@ -4950,18 +5134,18 @@ fn concat_export_clip_chain(
             // frame looped by the input's `-stream_loop -1`, so the
             // trim window is what bounds it; every output frame
             // sees the same static plane.
-            format!(
+            Ok(format!(
                 "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain}[{label}mask];[{label}src][{label}mask]alphamerge,premultiply=inplace=1,format=yuv420p[{label}]",
                 format_concat_sec(clip.in_sec),
                 format_concat_sec(clip.out_sec),
                 format_concat_sec(clip.out_sec - clip.in_sec),
-            )
+            ))
         }
-        None => format!(
+        None => Ok(format!(
             "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}{grading_chain}{transform_chain}[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec)
-        ),
+        )),
     }
 }
 
@@ -5026,7 +5210,8 @@ fn overlay_export_clip_chain(
     target_height: u32,
     label: &str,
     mask_input_index: Option<usize>,
-) -> String {
+    hsl_sectors_cube_path: Option<&Path>,
+) -> Result<String, String> {
     let speed_chain = if clip.speed == 1.0 {
         String::new()
     } else {
@@ -5036,12 +5221,19 @@ fn overlay_export_clip_chain(
             format_concat_sec(clip.fps)
         )
     };
-    let grading_chain = match &clip.color_grading {
-        Some(grading) => match color_grading_filter_segment(grading) {
-            Some(segment) => format!(",{segment}"),
-            None => String::new(),
-        },
-        None => String::new(),
+    // Colour grading (T2565/T2741): same splice as the base chain
+    // (WB -> wheels -> scalar-or-sector HSL -> curves); a
+    // non-identity sector spec splices its staged `lut3d` cube
+    // segment at the HSL position with the scalar segment
+    // suppressed.
+    let grading_chain = match color_grading_filter_segment_with_hsl_sectors(
+        clip.color_grading.as_ref(),
+        clip.hsl_sectors.as_ref(),
+        hsl_sectors_cube_path,
+    ) {
+        Ok(Some(segment)) => format!(",{segment}"),
+        Ok(None) => String::new(),
+        Err(error) => return Err(error),
     };
     // Crop (T2593): same splice as the base chain -- after the
     // speed segment, before `scale=` -- so an overlay's cropped
@@ -5081,7 +5273,7 @@ fn overlay_export_clip_chain(
         None => String::new(),
     };
     match mask_input_index {
-        Some(mask_index) => format!(
+        Some(mask_index) => Ok(format!(
             "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}src];[{mask_index}:v]trim=start=0:end={},setpts=PTS-STARTPTS{speed_chain},setpts=PTS+{}/TB[{label}mask];[{label}src][{label}mask]alphamerge[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
@@ -5089,14 +5281,14 @@ fn overlay_export_clip_chain(
             format_concat_sec(clip.timeline_start),
             format_concat_sec(clip.out_sec - clip.in_sec),
             format_concat_sec(clip.timeline_start),
-        ),
-        None => format!(
+        )),
+        None => Ok(format!(
             "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain}{crop_chain}{chroma_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain}{transform_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
             format_concat_sec(clip.in_sec),
             format_concat_sec(clip.out_sec),
             format_concat_sec(clip.fps),
             format_concat_sec(clip.timeline_start),
-        ),
+        )),
     }
 }
 
@@ -5116,6 +5308,18 @@ fn spec_timeline_duration(clip: &ExportClipSpec) -> f64 {
 /// segments consume a position but never carry masks).
 fn export_mask_path(mask_dir: &Path, spec_index: usize) -> PathBuf {
     mask_dir.join(format!("mask-{spec_index}.raw"))
+}
+
+/// Deterministic generated-LUT file name for the spec at
+/// `spec_index` inside `hsl_sectors_dir` (T2741):
+/// `hsl-sectors-{spec_index}.cube`. The one spelling shared by the
+/// `*_with_hsl_sectors` builders' `lut3d` splices,
+/// [`TempExportDir::hsl_sectors_cube_path`], and
+/// [`write_clip_hsl_sectors_cube_files`]'s writes, so the three can
+/// never drift apart. The index is the spec's slice index (black
+/// gap segments consume a position but never carry sectors).
+fn export_hsl_sectors_cube_path(hsl_sectors_dir: &Path, spec_index: usize) -> PathBuf {
+    hsl_sectors_dir.join(format!("hsl-sectors-{spec_index}.cube"))
 }
 
 /// Shared argv tail for the concat/xfade export builders (T2462):
@@ -5248,6 +5452,7 @@ fn build_overlay_concat_export_args(
     base_count: usize,
     output: &Path,
     mask_dir: Option<&Path>,
+    hsl_sectors_dir: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     let (target_width, target_height) = (clips[0].width, clips[0].height);
     let base = &clips[..base_count];
@@ -5273,6 +5478,12 @@ fn build_overlay_concat_export_args(
             // whenever any spec is masked -- the caller rejects
             // that combination before reaching this builder).
             let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
+            let hsl_sectors_cube_path = match hsl_sectors_dir {
+                Some(dir) if clip_hsl_sectors(clip).is_some() => {
+                    Some(export_hsl_sectors_cube_path(dir, index))
+                }
+                _ => None,
+            };
             graph.push_str(&concat_export_clip_chain(
                 input_index,
                 clip,
@@ -5281,7 +5492,8 @@ fn build_overlay_concat_export_args(
                 &label,
                 false,
                 mask_input_index,
-            ));
+                hsl_sectors_cube_path.as_deref(),
+            )?);
             input_index += 1 + usize::from(mask_input_index.is_some());
         }
     }
@@ -5297,6 +5509,12 @@ fn build_overlay_concat_export_args(
         graph.push(';');
         // T2641: same interleaved matte counting as the base loop.
         let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
+        let hsl_sectors_cube_path = match hsl_sectors_dir {
+            Some(dir) if clip_hsl_sectors(clip).is_some() => {
+                Some(export_hsl_sectors_cube_path(dir, base_count + index))
+            }
+            _ => None,
+        };
         graph.push_str(&overlay_export_clip_chain(
             input_index,
             clip,
@@ -5304,7 +5522,8 @@ fn build_overlay_concat_export_args(
             target_height,
             &format!("ov{index}"),
             mask_input_index,
-        ));
+            hsl_sectors_cube_path.as_deref(),
+        )?);
         input_index += 1 + usize::from(mask_input_index.is_some());
     }
     let mut acc_label = "vbase".to_string();
@@ -5386,6 +5605,12 @@ fn build_overlay_concat_export_args(
 ///   nothing, so ungraded argv is byte-identical to before. The
 ///   queue-level LUT/burn-in segments still append after the
 ///   concat, so the full order is WB -> grade -> LUT -> burn-in.
+/// - Per-sector HSL (T2741): a spec's non-identity `hsl_sectors`
+///   renders through [`build_concat_export_args_with_hsl_sectors`]
+///   instead (generated `.cube` `lut3d` at the HSL position, scalar
+///   HSL suppressed); this plain builder rejects such specs by
+///   name. Absent/identity sectors emit nothing extra, so legacy
+///   argv is byte-identical.
 /// - Per-clip crop (T2593): a spec's `crop` renders BEFORE its
 ///   `scale=` (after trim/setpts and any speed segment) as the
 ///   preview crop segment (see `crop_filter_segment`), so the
@@ -5432,7 +5657,7 @@ pub fn build_concat_export_args(
     clips: &[ExportClipSpec],
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
-    build_concat_export_args_inner(clips, output, None)
+    build_concat_export_args_inner(clips, output, None, None)
 }
 
 /// Shared core of [`build_concat_export_args`] and
@@ -5446,6 +5671,7 @@ fn build_concat_export_args_inner(
     clips: &[ExportClipSpec],
     output: &Path,
     mask_dir: Option<&Path>,
+    hsl_sectors_dir: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     if clips.is_empty() {
         return Err(
@@ -5466,6 +5692,11 @@ fn build_concat_export_args_inner(
             ));
         }
     }
+    // T2741: non-identity per-sector HSL likewise needs its temp
+    // directory (the generated `.cube` files); without one the
+    // plain builder rejects by name rather than substituting the
+    // scalar HSL mean.
+    validate_hsl_sectors_dir(clips, hsl_sectors_dir)?;
 
     // T2576 role partition: `[base..., overlay...]` or all-base.
     // The all-base shape falls through to the legacy graph below
@@ -5494,7 +5725,13 @@ fn build_concat_export_args_inner(
         ));
     }
     if base_count < clips.len() {
-        return build_overlay_concat_export_args(clips, base_count, output, mask_dir);
+        return build_overlay_concat_export_args(
+            clips,
+            base_count,
+            output,
+            mask_dir,
+            hsl_sectors_dir,
+        );
     }
 
     // Scale target: the first clip's dimensions, for every input.
@@ -5521,6 +5758,12 @@ fn build_concat_export_args_inner(
             // immediately after its own (same interleaved counting
             // `export_args_with_filter_graph` emits).
             let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
+            let hsl_sectors_cube_path = match hsl_sectors_dir {
+                Some(dir) if clip_hsl_sectors(clip).is_some() => {
+                    Some(export_hsl_sectors_cube_path(dir, index))
+                }
+                _ => None,
+            };
             graph.push_str(&concat_export_clip_chain(
                 input_index,
                 clip,
@@ -5529,7 +5772,8 @@ fn build_concat_export_args_inner(
                 &label,
                 false,
                 mask_input_index,
-            ));
+                hsl_sectors_cube_path.as_deref(),
+            )?);
             input_index += 1 + usize::from(mask_input_index.is_some());
         }
     }
@@ -5630,7 +5874,7 @@ pub fn build_xfade_export_args(
     joins: &[Option<XfadeJoin>],
     output: &Path,
 ) -> Result<Vec<OsString>, String> {
-    build_xfade_export_args_inner(clips, joins, output, None)
+    build_xfade_export_args_inner(clips, joins, output, None, None)
 }
 
 /// Shared core of [`build_xfade_export_args`] and
@@ -5649,9 +5893,10 @@ fn build_xfade_export_args_inner(
     joins: &[Option<XfadeJoin>],
     output: &Path,
     mask_dir: Option<&Path>,
+    hsl_sectors_dir: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     if clips.is_empty() {
-        return build_concat_export_args_inner(clips, output, mask_dir);
+        return build_concat_export_args_inner(clips, output, mask_dir, hsl_sectors_dir);
     }
     if joins.len() + 1 != clips.len() {
         return Err(format!(
@@ -5666,7 +5911,7 @@ fn build_xfade_export_args_inner(
         return Err("output must not be empty".to_string());
     }
     if !xfade_joins_active(joins) {
-        return build_concat_export_args_inner(clips, output, mask_dir);
+        return build_concat_export_args_inner(clips, output, mask_dir, hsl_sectors_dir);
     }
     // T2576: an overlay spec has no slot in the join fold (the fold
     // butt-joins/xfades ONE stream; overlay compositing happens on
@@ -5709,6 +5954,9 @@ fn build_xfade_export_args_inner(
             ));
         }
     }
+    // T2741: same sector-dir gate as the concat core (the delegated
+    // paths above already ran it there).
+    validate_hsl_sectors_dir(clips, hsl_sectors_dir)?;
 
     // Scale target: the first clip's dimensions, for every input
     // (as in the concat builder).
@@ -5725,6 +5973,12 @@ fn build_xfade_export_args_inner(
             graph.push(';');
         }
         let mask_input_index = (!clip.masks.is_empty()).then_some(input_index + 1);
+        let hsl_sectors_cube_path = match hsl_sectors_dir {
+            Some(dir) if clip_hsl_sectors(clip).is_some() => {
+                Some(export_hsl_sectors_cube_path(dir, index))
+            }
+            _ => None,
+        };
         graph.push_str(&concat_export_clip_chain(
             input_index,
             clip,
@@ -5733,7 +5987,8 @@ fn build_xfade_export_args_inner(
             &format!("v{index}"),
             true,
             mask_input_index,
-        ));
+            hsl_sectors_cube_path.as_deref(),
+        )?);
         input_index += 1 + usize::from(mask_input_index.is_some());
     }
 
@@ -6200,7 +6455,7 @@ pub fn build_concat_export_args_with_masks(
     if mask_dir.as_os_str().is_empty() {
         return Err("mask_dir must not be empty".to_string());
     }
-    build_concat_export_args_inner(clips, output, Some(mask_dir))
+    build_concat_export_args_inner(clips, output, Some(mask_dir), None)
 }
 
 /// [`build_concat_export_args_with_masks`] with optional caption
@@ -6249,7 +6504,7 @@ pub fn build_xfade_export_args_with_masks(
     if mask_dir.as_os_str().is_empty() {
         return Err("mask_dir must not be empty".to_string());
     }
-    build_xfade_export_args_inner(clips, joins, output, Some(mask_dir))
+    build_xfade_export_args_inner(clips, joins, output, Some(mask_dir), None)
 }
 
 /// [`build_xfade_export_args_with_masks`] with optional caption
@@ -6383,6 +6638,225 @@ pub fn build_xfade_export_args_with_masks_lut_burnin(
         terminal_label,
         final_label,
     )?;
+    Ok(args)
+}
+
+/// Build the [`build_concat_export_args`] argv with per-sector HSL
+/// support (T2741): every spec with non-identity
+/// [`ExportClipSpec::hsl_sectors`] splices its generated `.cube`
+/// (`<hsl_sectors_dir>/hsl-sectors-<spec index>.cube`, written by
+/// [`write_clip_hsl_sectors_cube_files`]) as a per-input `lut3d`
+/// segment at the HSL stage position -- after `scale=` and the
+/// grade's wheels segment, before its curves segment -- with the
+/// scalar HSL segment suppressed for that spec (never both: that
+/// would double-apply HSL). Specs without sector adjustments
+/// render exactly as the plain builder (scalar HSL included), so
+/// with no sector spec the argv is byte-identical to
+/// [`build_concat_export_args`] (`hsl_sectors_dir` is then unused).
+/// Errors are exactly the plain builder's, plus an empty
+/// `hsl_sectors_dir`. Pure: the caller writes the cube files first
+/// (the masked-builder precedent).
+pub fn build_concat_export_args_with_hsl_sectors(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if hsl_sectors_dir.as_os_str().is_empty() {
+        return Err("hsl_sectors_dir must not be empty".to_string());
+    }
+    build_concat_export_args_inner(clips, output, None, Some(hsl_sectors_dir))
+}
+
+/// [`build_concat_export_args_with_hsl_sectors`] twin over the
+/// xfade builder (T2741): sector `lut3d` splices stay per-input
+/// (after `scale=`, after the xfade `fps=`/`format=yuv420p`
+/// normalisation, at each spec's HSL position), so sector labels
+/// feed the join fold exactly like scalar-graded ones; an inactive
+/// `joins` slice delegates to the sector concat builder
+/// byte-identically, and with no sector spec the argv is
+/// byte-identical to [`build_xfade_export_args`]. Errors are
+/// exactly the plain xfade builder's, plus an empty
+/// `hsl_sectors_dir`.
+pub fn build_xfade_export_args_with_hsl_sectors(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if hsl_sectors_dir.as_os_str().is_empty() {
+        return Err("hsl_sectors_dir must not be empty".to_string());
+    }
+    build_xfade_export_args_inner(clips, joins, output, None, Some(hsl_sectors_dir))
+}
+
+/// [`build_concat_export_args_with_hsl_sectors`] with optional
+/// caption burn-in (T2741): [`build_concat_export_args_with_burnin`]'s
+/// composition over the sector builder -- `None` delegates
+/// byte-identically to the sector argv, `Some` escapes the sidecar
+/// path first (its named `Err` propagates before any argv is built)
+/// and appends the `subtitles` segment LAST, on the sector graph's
+/// terminal label.
+pub fn build_concat_export_args_with_hsl_sectors_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_concat_export_args_with_hsl_sectors(clips, output, hsl_sectors_dir);
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_concat_export_args_with_hsl_sectors(clips, output, hsl_sectors_dir)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
+/// [`build_xfade_export_args_with_hsl_sectors`] with optional
+/// caption burn-in (T2741): the [`build_xfade_export_args_with_burnin`]
+/// composition over the sector xfade builder (`None`
+/// byte-identical to the sector argv; `Some` escapes first and
+/// appends `subtitles` LAST after the join fold).
+pub fn build_xfade_export_args_with_hsl_sectors_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_xfade_export_args_with_hsl_sectors(
+            clips,
+            joins,
+            output,
+            hsl_sectors_dir,
+        );
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args =
+        build_xfade_export_args_with_hsl_sectors(clips, joins, output, hsl_sectors_dir)?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
+/// Build the [`build_concat_export_args`] argv with static-mask
+/// AND per-sector HSL support (T2741): the masked builder
+/// ([`build_concat_export_args_with_masks`]) plus the sector
+/// builder's per-input `lut3d` splices -- matte files under
+/// `mask_dir`, cube files under `hsl_sectors_dir`, both staged by
+/// the caller into (usually) the same export temp dir. With
+/// neither masked nor sector specs the argv is byte-identical to
+/// [`build_concat_export_args`]. Errors are exactly the plain
+/// builder's, plus an empty `mask_dir` or `hsl_sectors_dir`.
+pub fn build_concat_export_args_with_masks_hsl_sectors(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if mask_dir.as_os_str().is_empty() {
+        return Err("mask_dir must not be empty".to_string());
+    }
+    if hsl_sectors_dir.as_os_str().is_empty() {
+        return Err("hsl_sectors_dir must not be empty".to_string());
+    }
+    build_concat_export_args_inner(clips, output, Some(mask_dir), Some(hsl_sectors_dir))
+}
+
+/// [`build_concat_export_args_with_masks_hsl_sectors`] twin over
+/// the xfade builder (T2741): matte splices and sector `lut3d`
+/// splices both stay per-input after `scale=` (matte last, as in
+/// [`build_xfade_export_args_with_masks`]); an inactive `joins`
+/// slice delegates to the masked+sector concat builder
+/// byte-identically. Errors are exactly the plain xfade builder's,
+/// plus an empty `mask_dir` or `hsl_sectors_dir`.
+pub fn build_xfade_export_args_with_masks_hsl_sectors(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+) -> Result<Vec<OsString>, String> {
+    if mask_dir.as_os_str().is_empty() {
+        return Err("mask_dir must not be empty".to_string());
+    }
+    if hsl_sectors_dir.as_os_str().is_empty() {
+        return Err("hsl_sectors_dir must not be empty".to_string());
+    }
+    build_xfade_export_args_inner(
+        clips,
+        joins,
+        output,
+        Some(mask_dir),
+        Some(hsl_sectors_dir),
+    )
+}
+
+/// [`build_concat_export_args_with_masks_hsl_sectors`] with
+/// optional caption burn-in (T2741): the
+/// [`build_concat_export_args_with_masks_burnin`] composition over
+/// the masked+sector builder (`None` delegates byte-identically;
+/// `Some` escapes first and appends `subtitles` LAST).
+pub fn build_concat_export_args_with_masks_hsl_sectors_burnin(
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_concat_export_args_with_masks_hsl_sectors(
+            clips,
+            output,
+            mask_dir,
+            hsl_sectors_dir,
+        );
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_concat_export_args_with_masks_hsl_sectors(
+        clips,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
+    )?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
+    Ok(args)
+}
+
+/// [`build_xfade_export_args_with_masks_hsl_sectors`] with
+/// optional caption burn-in (T2741): the
+/// [`build_xfade_export_args_with_masks_burnin`] composition over
+/// the masked+sector xfade builder (`None` byte-identical; `Some`
+/// escapes first and appends `subtitles` LAST).
+pub fn build_xfade_export_args_with_masks_hsl_sectors_burnin(
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let Some(burn_in_ass) = burn_in_ass else {
+        return build_xfade_export_args_with_masks_hsl_sectors(
+            clips,
+            joins,
+            output,
+            mask_dir,
+            hsl_sectors_dir,
+        );
+    };
+    let escaped = escape_subtitles_filter_path(burn_in_ass)?;
+    let (terminal_label, final_label) = terminal_segment_labels(clips);
+    let mut args = build_xfade_export_args_with_masks_hsl_sectors(
+        clips,
+        joins,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
+    )?;
+    apply_burnin_to_export_args(&mut args, &escaped, terminal_label, final_label)?;
     Ok(args)
 }
 
@@ -6862,6 +7336,141 @@ pub fn run_xfade_stage_with_masks_lut_burnin(
         output,
         mask_dir,
         lut_segment,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Per-sector-HSL caption-burn-in variant of [`run_concat_stage`]
+/// (stage `'video'`, T2741): same exists-check-first order and
+/// `stage 'video': ` errors, but the argv comes from
+/// [`build_concat_export_args_with_hsl_sectors_burnin`] with
+/// `hsl_sectors_dir`/`burn_in_ass` threaded through, so each
+/// sector spec's generated `.cube` (written beforehand by the
+/// caller, see [`write_clip_hsl_sectors_cube_files`]) splices as
+/// a per-input `lut3d` segment at its HSL position. `None` burn-in
+/// spawns exactly the sector builder's argv. Like its LUT siblings
+/// it deliberately probes for no filter: a caller that bypasses
+/// the `lut3d` gate (the export queue's pre-stage validation owns
+/// it -- see the STOP note in the module docs) gets the usual
+/// spawn/filtergraph failure under the `stage 'video': ` prefix.
+pub fn run_concat_stage_with_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args =
+        build_concat_export_args_with_hsl_sectors_burnin(clips, output, hsl_sectors_dir, burn_in_ass)
+            .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Per-sector-HSL caption-burn-in variant of [`run_xfade_stage`]
+/// (stage `'video'`, T2741): the argv is built by
+/// [`build_xfade_export_args_with_hsl_sectors_burnin`] for `clips`
+/// + `joins` with cube files under `hsl_sectors_dir` (written
+/// beforehand by the caller, see [`write_clip_hsl_sectors_cube_files`]);
+/// an all-`None` `joins` spawns exactly
+/// [`run_concat_stage_with_hsl_sectors_burnin`]'s argv by
+/// delegation. Same exists-check-first order and errors; probes
+/// for no filter (see the concat twin).
+pub fn run_xfade_stage_with_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_hsl_sectors_burnin(
+        clips,
+        joins,
+        output,
+        hsl_sectors_dir,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked + per-sector-HSL caption-burn-in variant of
+/// [`run_concat_stage_with_masks_burnin`] (stage `'video'`, T2741):
+/// the argv is built by
+/// [`build_concat_export_args_with_masks_hsl_sectors_burnin`] with
+/// matte files under `mask_dir` and cube files under
+/// `hsl_sectors_dir` (both written beforehand by the caller, see
+/// [`write_clip_mask_raw_files`] /
+/// [`write_clip_hsl_sectors_cube_files`]). Same exists-check-first
+/// order and errors; probes for no filter.
+pub fn run_concat_stage_with_masks_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_concat_export_args_with_masks_hsl_sectors_burnin(
+        clips,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
+        burn_in_ass,
+    )
+    .map_err(|e| format!("stage 'video': {e}"))?;
+    run_video_filter_stage_args(ffmpeg, &args, output)
+}
+
+/// Masked + per-sector-HSL caption-burn-in variant of
+/// [`run_xfade_stage_with_masks_burnin`] (stage `'video'`, T2741):
+/// the argv is built by
+/// [`build_xfade_export_args_with_masks_hsl_sectors_burnin`] for
+/// `clips` + `joins` with matte files under `mask_dir` and cube
+/// files under `hsl_sectors_dir` (written beforehand by the
+/// caller). Same exists-check-first order and errors; probes for
+/// no filter.
+pub fn run_xfade_stage_with_masks_hsl_sectors_burnin(
+    ffmpeg: &Path,
+    clips: &[ExportClipSpec],
+    joins: &[Option<XfadeJoin>],
+    output: &Path,
+    mask_dir: &Path,
+    hsl_sectors_dir: &Path,
+    burn_in_ass: Option<&Path>,
+) -> Result<(), String> {
+    if !ffmpeg.exists() {
+        return Err(format!(
+            "stage 'video': ffmpeg not found: {}",
+            ffmpeg.display()
+        ));
+    }
+    let args = build_xfade_export_args_with_masks_hsl_sectors_burnin(
+        clips,
+        joins,
+        output,
+        mask_dir,
+        hsl_sectors_dir,
         burn_in_ass,
     )
     .map_err(|e| format!("stage 'video': {e}"))?;
@@ -8506,6 +9115,16 @@ impl TempExportDir {
         export_mask_path(&self.path, clip_index)
     }
 
+    /// Stage `'video'` per-sector HSL scratch for the spec at
+    /// `clip_index` (`hsl-sectors-{index}.cube`, T2741): the
+    /// generated LUT the `*_with_hsl_sectors` builders' per-input
+    /// `lut3d` splices read. The guard only names the path --
+    /// [`write_clip_hsl_sectors_cube_files`] creates the file.
+    /// Dies with the directory.
+    pub fn hsl_sectors_cube_path(&self, clip_index: usize) -> PathBuf {
+        export_hsl_sectors_cube_path(&self.path, clip_index)
+    }
+
     /// Stage `'sei'` output (T2330 M2+M3): the captioned copy of
     /// stage `'mux'`'s [`Self::partial_output_path`] after
     /// [`embed_sei_into_mp4_file`] grows the captioned samples
@@ -8701,6 +9320,60 @@ pub fn write_clip_mask_raw_files(
     Ok(())
 }
 
+/// Write the generated per-sector HSL `.cube` files stage `'video'`
+/// consumes for the sector specs in `clips` (T2741): for every spec
+/// with non-identity [`ExportClipSpec::hsl_sectors`], render
+/// `crate::color::hsl_sectors_to_cube_text` and write it to
+/// `temp.hsl_sectors_cube_path(spec_index)` -- the exact file the
+/// `*_with_hsl_sectors` builders name in their per-input `lut3d`
+/// splice (`hsl-sectors-{spec_index}.cube`). Specs without sector
+/// adjustments (absent or sanitized identity) write nothing; with
+/// no sector spec this is an `Ok` no-op. Files die with `temp`'s
+/// `Drop` like every other scratch file in the tree (the
+/// `captions.ass` / matte lifecycle -- no separate cleanup path).
+/// Queue-facing symmetric to [`write_clip_mask_raw_files`]: the
+/// queue integrator calls this with its job [`TempExportDir`]
+/// just before stage `'video'` and passes `temp.path()` as the
+/// `hsl_sectors_dir` argument of the sector runners (observed
+/// twins are the queue follow-up -- see the module docs STOP).
+///
+/// Every `Err` is `stage 'video': `-prefixed exactly once: a
+/// sector-graded black gap segment (no source to grade -- the
+/// builders reject the same shape in validation), a cube-text
+/// generation failure, or the write itself.
+pub fn write_clip_hsl_sectors_cube_files(
+    clips: &[ExportClipSpec],
+    temp: &TempExportDir,
+) -> Result<(), String> {
+    for (index, clip) in clips.iter().enumerate() {
+        let Some(sectors) = clip_hsl_sectors(clip) else {
+            continue;
+        };
+        if export_spec_is_black_gap(clip) {
+            return Err(format!(
+                "stage 'video': clips[{index}] is a black gap segment (empty \
+                 source) but hsl_sectors are requested: there is no source \
+                 to grade"
+            ));
+        }
+        let cube_text = crate::color::hsl_sectors_to_cube_text(sectors).map_err(|e| {
+            format!(
+                "stage 'video': failed to generate HSL sectors cube for \
+                 clips[{index}]: {e}"
+            )
+        })?;
+        let path = temp.hsl_sectors_cube_path(index);
+        fs::write(&path, cube_text).map_err(|e| {
+            format!(
+                "stage 'video': failed to write HSL sectors cube file '{}' \
+                 for clips[{index}]: {e}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 impl Drop for TempExportDir {
     /// Best-effort `remove_dir_all` of the whole scratch tree: errors
     /// are ignored (with one retry after a short sleep, per spec §5's
@@ -8826,7 +9499,11 @@ pub struct NativeExportStages {
 ///                     `write_clip_mask_raw_files` first writes the
 ///                     gray matte planes into `temp`, then the
 ///                     `*_with_masks_burnin` runners below read them
-///                     from `temp.path()`)
+///                     from `temp.path()`; T2741 likewise:
+///                     `write_clip_hsl_sectors_cube_files` writes
+///                     the per-sector `.cube` files and the
+///                     `*_with_hsl_sectors_burnin` runners below
+///                     splice them per input)
 ///                     run_concat_stage_with_burnin(prepared specs,
 ///                     temp.video_path_for_format(settings.format),
 ///                     stages.burn_in_ass)
@@ -8968,7 +9645,60 @@ pub fn run_native_export_stages(
     if has_masks {
         write_clip_mask_raw_files(&prepared_specs, temp)?;
     }
-    if xfade_joins_active(&stages.xfade_joins) {
+    // T2741: per-sector HSL likewise rides generated temp files.
+    // Written here, inside stage 'video' prep (after
+    // stabilize/mixdown/loudness, before the spawn), so a cube
+    // write failure is already stage-'video'-prefixed; the files
+    // die with `temp`'s Drop. No `lut3d` probe happens here (the
+    // LUT-runner precedent: the caller's validation gates own
+    // probing; a `lut3d`-less ffmpeg fails named at spawn).
+    let has_hsl_sectors = prepared_specs
+        .iter()
+        .any(|clip| clip_hsl_sectors(clip).is_some());
+    if has_hsl_sectors {
+        write_clip_hsl_sectors_cube_files(&prepared_specs, temp)?;
+    }
+    if has_hsl_sectors && has_masks {
+        if xfade_joins_active(&stages.xfade_joins) {
+            run_xfade_stage_with_masks_hsl_sectors_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &stages.xfade_joins,
+                &video_path,
+                temp.path(),
+                temp.path(),
+                stages.burn_in_ass.as_deref(),
+            )?;
+        } else {
+            run_concat_stage_with_masks_hsl_sectors_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &video_path,
+                temp.path(),
+                temp.path(),
+                stages.burn_in_ass.as_deref(),
+            )?;
+        }
+    } else if has_hsl_sectors {
+        if xfade_joins_active(&stages.xfade_joins) {
+            run_xfade_stage_with_hsl_sectors_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &stages.xfade_joins,
+                &video_path,
+                temp.path(),
+                stages.burn_in_ass.as_deref(),
+            )?;
+        } else {
+            run_concat_stage_with_hsl_sectors_burnin(
+                ffmpeg,
+                &prepared_specs,
+                &video_path,
+                temp.path(),
+                stages.burn_in_ass.as_deref(),
+            )?;
+        }
+    } else if xfade_joins_active(&stages.xfade_joins) {
         if has_masks {
             run_xfade_stage_with_masks_burnin(
                 ffmpeg,
@@ -11917,6 +12647,7 @@ fn transform_nested_video_specs(
                 fps: spec.fps,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -11937,6 +12668,7 @@ fn transform_nested_video_specs(
                 fps: spec.fps,
                 stabilization: spec.stabilization,
                 color_grading: spec.color_grading,
+                hsl_sectors: spec.hsl_sectors,
                 crop: spec.crop,
                 chroma_key: spec.chroma_key,
                 transform: spec.transform,
@@ -13332,6 +14064,7 @@ fn export_specs_from_project_core(
                         fps: project.settings.frame_rate,
                         stabilization,
                         color_grading: clip.color_grading.clone(),
+                        hsl_sectors: extracted_hsl_sectors(clip.color_grading.as_ref()),
                         crop: clip.transform.crop.clone(),
                         chroma_key: chroma_key.clone(),
                         transform: keyframed_transform.clone(),
@@ -13503,6 +14236,7 @@ fn export_specs_from_project_core(
                     fps: spec.fps,
                     stabilization: spec.stabilization,
                     color_grading: spec.color_grading.clone(),
+                    hsl_sectors: spec.hsl_sectors,
                     crop: spec.crop.clone(),
                     chroma_key: spec.chroma_key.clone(),
                     transform: spec.transform.clone(),
@@ -18372,6 +19106,7 @@ mod tests {
             fps: 30.0,
             stabilization: None,
             color_grading: None,
+            hsl_sectors: None,
             crop: None,
             chroma_key: None,
             transform: None,
@@ -19797,6 +20532,269 @@ mod tests {
         let err = build_concat_export_args(&clips, Path::new("joined.mp4"))
             .expect_err("non-flat hue curves must reject");
         assert!(err.contains("clips[0].color_grading.hue_curves"), "{err}");
+    }
+
+    // --- per-sector HSL export (T2741) ---------------------------------
+
+    #[test]
+    fn hsl_sectors_segment_golden_lut3d_at_hsl_position_suppressing_scalar() {
+        // Non-identity sectors: the generated-cube `lut3d` segment
+        // splices at the HSL stage position (WB -> wheels -> lut3d
+        // -> curves), and the scalar HSL segments (`hue=h=`, the
+        // `eq` saturation/brightness spellings) are suppressed for
+        // the sector spec -- never both (double-apply hazard).
+        let grading = export_grading_from_json(serde_json::json!({
+            "temperature": 100,
+            "colorWheels": {
+                "shadows": {"r": 0.1, "g": 0, "b": 0},
+                "midtones": {"r": 0, "g": 0, "b": 0},
+                "highlights": {"r": 0, "g": 0, "b": 0},
+                "shadowsLift": 0, "midtonesGamma": 1, "highlightsGain": 1
+            },
+            "hsl": {
+                "hue": [120, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            },
+            "curves": {
+                "rgb": [{"x": 0, "y": 0}, {"x": 0.5, "y": 0.25}, {"x": 1, "y": 1}]
+            }
+        }));
+        let sectors = crate::color::hsl_sectors_from_color_grading(&grading);
+        assert!(!sectors.is_identity());
+        // The legacy segment spelling is the sector core with absent
+        // sectors (byte-identical scalar chain, curves included).
+        assert_eq!(
+            color_grading_filter_segment(&grading),
+            color_grading_filter_segment_with_hsl_sectors(Some(&grading), None, None)
+                .expect("legacy core segment")
+        );
+        let mut clips = vec![
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        clips[0].color_grading = Some(grading.clone());
+        clips[0].hsl_sectors = Some(sectors);
+        let hsl_dir = Path::new("/tmp/hsl-sectors-test");
+        let args = build_concat_export_args_with_hsl_sectors(
+            &clips,
+            Path::new("joined.mp4"),
+            hsl_dir,
+        )
+        .expect("sector build");
+        let graph = str_args(&args).join(" ");
+        let cube_path = hsl_dir.join("hsl-sectors-0.cube");
+        let expected_segment = crate::color::hsl_sectors_export_filter_chain(
+            &sectors,
+            &cube_path.to_string_lossy(),
+        )
+        .expect("sector chain builds")
+        .expect("non-identity sectors segment");
+        assert!(expected_segment.starts_with("lut3d="), "{expected_segment}");
+        assert!(graph.contains(&expected_segment), "{graph}");
+        // No scalar HSL spelling survives on the sector spec.
+        assert!(!graph.contains("hue=h="), "{graph}");
+        assert!(!graph.contains("eq="), "{graph}");
+        assert!(!graph.contains("saturation="), "{graph}");
+        // Stage order inside clip 0's per-input chain.
+        let wb_at = graph.find("colorbalance=rh=0.8631").expect("WB segment");
+        let wheels_at = graph.find("colorbalance=rs=").expect("wheels segment");
+        let lut_at = graph.find("lut3d=").expect("sector lut3d segment");
+        let curves_at = graph.find("curves=r=").expect("curves segment");
+        assert!(graph.contains("curves=r='0/0 0.5/0.25 1/1'"), "{graph}");
+        assert!(
+            wb_at < wheels_at && wheels_at < lut_at && lut_at < curves_at,
+            "{graph}"
+        );
+        // The all-`None` xfade delegation is byte-identical.
+        assert_eq!(
+            build_xfade_export_args_with_hsl_sectors(
+                &clips,
+                &[None],
+                Path::new("joined.mp4"),
+                hsl_dir,
+            )
+            .expect("xfade sector build delegates"),
+            args
+        );
+    }
+
+    #[test]
+    fn hsl_sectors_identity_byte_identical_and_plain_rejects_non_identity() {
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            concat_clip("b.mp4", 1.0, 4.0, 2.5, 1280, 720),
+        ];
+        let plain =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("plain build");
+        let hsl_dir = Path::new("/tmp/hsl-sectors-test");
+        // The sector builder with no sector spec is byte-identical.
+        assert_eq!(
+            build_concat_export_args_with_hsl_sectors(
+                &clips,
+                Path::new("joined.mp4"),
+                hsl_dir,
+            )
+            .expect("sector builder identity build"),
+            plain
+        );
+        // Identity sectors (explicit `Some` carrier) also stay legacy
+        // on both builders -- no reject, no segment.
+        let zero_grading = export_grading_from_json(serde_json::json!({
+            "hsl": {
+                "hue": [0, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0, 0, 0, 0, 0, 0, 0, 0],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            }
+        }));
+        let mut identity: Vec<ExportClipSpec> = clips.iter().cloned().collect();
+        for clip in &mut identity {
+            clip.color_grading = Some(zero_grading.clone());
+            clip.hsl_sectors = Some(crate::color::HslSectors::default());
+        }
+        assert_eq!(
+            build_concat_export_args(&identity, Path::new("joined.mp4"))
+                .expect("identity sectors plain build"),
+            plain
+        );
+        assert_eq!(
+            build_concat_export_args_with_hsl_sectors(
+                &identity,
+                Path::new("joined.mp4"),
+                hsl_dir,
+            )
+            .expect("identity sectors sector build"),
+            plain
+        );
+        // Non-identity sectors: the plain builder rejects by name
+        // (no silent scalar-mean fallback); the sector builder and
+        // its burn-in twin accept.
+        let uniform = export_grading_from_json(serde_json::json!({
+            "hsl": {
+                "hue": [0, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            }
+        }));
+        let mut sector: Vec<ExportClipSpec> = clips.iter().cloned().collect();
+        sector[0].color_grading = Some(uniform.clone());
+        sector[0].hsl_sectors =
+            Some(crate::color::hsl_sectors_from_color_grading(&uniform));
+        let err = build_concat_export_args(&sector, Path::new("joined.mp4"))
+            .expect_err("plain builder must reject sector specs by name");
+        assert!(
+            err.contains("clips[0].hsl_sectors")
+                && err.contains("build_concat_export_args_with_hsl_sectors"),
+            "{err}"
+        );
+        let args = build_concat_export_args_with_hsl_sectors_burnin(
+            &sector,
+            Path::new("joined.mp4"),
+            hsl_dir,
+            Some(Path::new("/tmp/captions.ass")),
+        )
+        .expect("sector+burnin build");
+        let graph = str_args(&args).join(" ");
+        assert!(graph.contains("lut3d="), "{graph}");
+        assert!(
+            graph.contains("subtitles='/tmp/captions.ass'"),
+            "burn-in stays LAST after the sector splice: {graph}"
+        );
+        assert!(
+            graph.find("lut3d=").expect("sector lut3d")
+                < graph.find("subtitles=").expect("burn-in segment"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn write_hsl_sectors_cube_files_round_trip_through_lut3d_parser() {
+        // Writer contract: one generated `.cube` per sector spec at
+        // the deterministic `hsl-sectors-{index}.cube` name, nothing
+        // for unsector'd specs, and the text parses back through
+        // `Lut3d::from_cube_text` to the exact sector lattice.
+        let temp = TempExportDir::create("hsl-sectors-writer").expect("temp dir");
+        let mut sectors = crate::color::HslSectors::default();
+        sectors.hue[0] = 120.0;
+        sectors.saturation[1] = 0.5;
+        let mut graded = concat_clip("a.mp4", 0.0, 1.0, 0.0, 4, 2);
+        graded.hsl_sectors = Some(sectors);
+        let plain = concat_clip("b.mp4", 0.0, 1.0, 1.0, 4, 2);
+        write_clip_hsl_sectors_cube_files(&[graded, plain], &temp).expect("cube files write");
+        let path = temp.hsl_sectors_cube_path(0);
+        assert_eq!(path.file_name().unwrap(), "hsl-sectors-0.cube");
+        let text = std::fs::read_to_string(&path).expect("cube file readable");
+        assert_eq!(&text[..15], "LUT_3D_SIZE 17\n");
+        let parsed = crate::color::Lut3d::from_cube_text(&text).expect("cube parses");
+        assert_eq!(
+            parsed,
+            crate::color::hsl_sectors_to_lut3d(&sectors).expect("sector lattice")
+        );
+        assert!(!temp.hsl_sectors_cube_path(1).exists(), "unsector'd spec writes nothing");
+
+        // Identity/absent sectors: Ok no-op, no file.
+        let temp = TempExportDir::create("hsl-sectors-writer-none").expect("temp dir");
+        let mut identity = concat_clip("a.mp4", 0.0, 1.0, 0.0, 4, 2);
+        identity.hsl_sectors = Some(crate::color::HslSectors::default());
+        write_clip_hsl_sectors_cube_files(&[identity], &temp)
+            .expect("identity write is a no-op");
+        assert!(!temp.hsl_sectors_cube_path(0).exists());
+    }
+
+    #[test]
+    fn extractor_hsl_sectors_reconstruct_from_persisted_grading_json() {
+        // Snapshot path (T2741): sectors ride the persisted
+        // `colorGrading.hsl` arrays in the project JSON; extraction
+        // derives `hsl_sectors` from them (identity -> `None`), and
+        // the ranged re-wrap carries the same value. (The queue
+        // snapshot persists no plan/specs, so this re-extraction
+        // from the live project is the only reconstruct path.)
+        // The fixture stores clips reversed: tracks[0].clips[1] is
+        // clip-a (extracted spec 0), clips[0] is clip-b (spec 1).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["colorGrading"] = serde_json::json!({
+            "hsl": {
+                "hue": [120, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0, 0.5, 0, 0, 0, 0, 0, 0],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0.25]
+            }
+        });
+        value["timeline"]["tracks"][0]["clips"][0]["colorGrading"] = serde_json::json!({
+            "hsl": {
+                "hue": [0, 0, 0, 0, 0, 0, 0, 0],
+                "saturation": [0, 0, 0, 0, 0, 0, 0, 0],
+                "luminance": [0, 0, 0, 0, 0, 0, 0, 0]
+            }
+        });
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("sector grading extracts");
+        let mut expected = crate::color::HslSectors::default();
+        expected.hue[0] = 120.0;
+        expected.saturation[1] = 0.5;
+        expected.luminance[7] = 0.25;
+        assert_eq!(video[0].hsl_sectors, Some(expected));
+        // The grading carrier itself reconstructs the same sectors.
+        assert_eq!(
+            video[0]
+                .color_grading
+                .as_ref()
+                .map(crate::color::hsl_sectors_from_color_grading),
+            Some(expected)
+        );
+        // Zero-array grading normalizes to the absent carrier.
+        assert_eq!(video[1].hsl_sectors, None);
+        // Ranged extraction carries the sectors through its re-wrap.
+        let (ranged, _, _, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((1.0, 3.0)),
+        )
+        .expect("ranged sector grading extracts");
+        assert_eq!(ranged[0].hsl_sectors, Some(expected));
     }
 
     #[test]
@@ -21544,6 +22542,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -21561,6 +22560,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -26013,6 +27013,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -26030,6 +27031,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -26079,6 +27081,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -26115,6 +27118,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -26152,6 +27156,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -26420,6 +27425,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -26437,6 +27443,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    hsl_sectors: None,
                     crop: None,
                     chroma_key: None,
                     transform: None,
@@ -26584,6 +27591,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -26642,6 +27650,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
@@ -27714,6 +28723,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                hsl_sectors: None,
                 crop: None,
                 chroma_key: None,
                 transform: None,
