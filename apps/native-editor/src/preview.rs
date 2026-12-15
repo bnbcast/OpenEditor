@@ -3174,6 +3174,7 @@ fn warp_crop_solve(
 /// Cost: deltas are computed once (O(n × delta-cost), see
 /// [`effective_warp_analysis`]), then 10 × O(n) closed-form probes
 /// (full-strength + 9 binary steps). Pure.
+#[allow(clippy::too_many_arguments)]
 pub fn warp_plan_global_solve(
     analysis_motion: &[WarpMotionSample],
     settings: &WarpPreviewSettings,
@@ -3204,6 +3205,7 @@ pub fn warp_plan_global_solve(
 /// `source = analysis` dims (web's evaluation picture), which a
 /// `u32` wrapper cannot spell exactly for a fractional analysis
 /// size. See that fn for the algorithm and gates.
+#[allow(clippy::too_many_arguments)]
 fn warp_plan_global_solve_f64(
     analysis_motion: &[WarpMotionSample],
     settings: &WarpPreviewSettings,
@@ -3434,6 +3436,7 @@ pub fn warp_preview_transform(
 /// only its validity is checked: non-finite fields or a negative
 /// strength decline (`None`), and `zoom` is floored at `1` as web
 /// `withCrop` does (`plan.ts:182`). Pure.
+#[allow(clippy::too_many_arguments)]
 pub fn warp_preview_transform_global(
     analysis_motion: &[WarpMotionSample],
     settings: &WarpPreviewSettings,
@@ -3465,6 +3468,7 @@ pub fn warp_preview_transform_global(
 /// (`Some` — constant pair for the crop framings). One validation,
 /// delta and affine code path, so the two fns can never drift
 /// except in where `(strength, zoom)` comes from.
+#[allow(clippy::too_many_arguments)]
 fn warp_preview_transform_inner(
     analysis_motion: &[WarpMotionSample],
     settings: &WarpPreviewSettings,
