@@ -197,8 +197,8 @@ pub fn k_weighting_coefficients(sample_rate_hz: u32) -> KWeightingCoefficients {
 }
 
 fn biquad_magnitude(coeffs: &BiquadCoefficients, w: f64) -> f64 {
-    let (cos1, sin1) = w.cos_sin();
-    let (cos2, sin2) = (2.0 * w).cos_sin();
+    let (sin1, cos1) = w.sin_cos();
+    let (sin2, cos2) = (2.0 * w).sin_cos();
     let nr = coeffs.b0 + coeffs.b1 * cos1 + coeffs.b2 * cos2;
     let ni = -(coeffs.b1 * sin1 + coeffs.b2 * sin2);
     let dr = 1.0 + coeffs.a1 * cos1 + coeffs.a2 * cos2;
