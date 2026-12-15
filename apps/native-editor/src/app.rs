@@ -2009,6 +2009,609 @@ fn ensure_main_sequence_lite(project: &mut model::Project, now: i64) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// Nest authoring (T2611; web `nestClips`, timeline/sequences.ts:544-653)
+//
+// Web contract read precisely (sequences.ts): `nestClips` syncs the active
+// sequence, expands linked partners by default (`linked: true`,
+// :527-553, via `findLinkedPartners`, split-edit.ts:611-637 with the rule
+// at :567-600), refuses `Select at least one clip to nest.` (:572) when
+// nothing resolves and `Unlock the tracks of the selected clips before
+// nesting.` (:577) when a touched track is locked. Moved clips rebase to
+// nest-local time (`startTime - start`, :600) onto FRESH inner track ids
+// (:599; sequence tracks drop `output`/`sends`, :604-609), in-range
+// subtitles/markers move shifted (:610-624), and the parent gets ONE nest
+// clip from `buildNestClip` (:507-515): `mediaId: "compound:<seqId>"`,
+// in-point 0 / out-point = span, identity transform, volume 1, metadata
+// `{compoundClipId, compoundClipName, compoundClipColor}` stamped from the
+// new sequence (color `NEST_COLORS[len % 8]`, :48,625; name from
+// `nextNestName`, :664-669). The nest track is NOT simply a selected
+// clip's track: candidates are the touched tracks (excluding
+// text/graphics/locked) then untouched video tracks, video-first stable
+// order, first with no overlap against the clips staying behind
+// (:587-594). No cycle check is needed here (web has none in
+// `nestClips`): the new sequence id is fresh, so nothing it contains can
+// reach back to it; `wouldCreateSequenceCycle` (:249-251) guards
+// `insertSequenceAsNest` instead. Commit mirrors
+// `replaceSequences:276-278`: sync the stored active entry, stamp
+// `modified_at`, and append the nest instance + compound projection.
+// ---------------------------------------------------------------------------
+
+/// Web `NEST_COLORS` (sequences.ts:48): the nest color cycle.
+const NEST_COLORS: [&str; 8] = [
+    "#8b5cf6", "#ec4899", "#f97316", "#22c55e", "#06b6d4", "#3b82f6", "#eab308", "#ef4444",
+];
+
+/// Web `LINK_EPS` for the linked-partner rule (split-edit.ts:554).
+const NEST_LINK_EPS: f64 = 0.01;
+/// Web `RANGE_EPS` for span/range tests (sequences.ts:525,517-519).
+const NEST_RANGE_EPS: f64 = 1e-4;
+
+/// Web `nextNestName` (sequences.ts:664-669): first free
+/// `"Nested Sequence {n}"` with `n` starting at 1. Pure.
+fn next_nest_name(project: &model::Project) -> String {
+    let names: HashSet<&str> = project
+        .list_sequences()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let mut n = 1;
+    while names.contains(format!("Nested Sequence {n}").as_str()) {
+        n += 1;
+    }
+    format!("Nested Sequence {n}")
+}
+
+/// String `metadata[key]` of a typed clip (web
+/// `clip.metadata?.[key]` reads behind the linked rule). Pure.
+fn nest_clip_metadata_str<'a>(clip: &'a model::Clip, key: &str) -> Option<&'a str> {
+    clip.metadata.as_ref()?.get(key)?.as_str()
+}
+
+/// Web `rootId` (split-edit.ts:555-556): the split-source origin id.
+fn nest_root_clip_id(clip: &model::Clip) -> &str {
+    nest_clip_metadata_str(clip, "splitSourceClipId").unwrap_or(clip.id.as_str())
+}
+
+/// Timeline overlap in seconds (web `overlapOf`, split-edit.ts:562-564).
+fn nest_clip_overlap_seconds(a: &model::Clip, b: &model::Clip) -> f64 {
+    (a.start_time + a.duration).min(b.start_time + b.duration)
+        - a.start_time.max(b.start_time)
+}
+
+/// Native adaptation of web `couldBeLinked` (split-edit.ts:567-600):
+/// partners are clips on OTHER tracks that are one A/V pair — the native
+/// mirror's shared non-empty `group_id` (the unit
+/// `timeline::linked_indices` expands; same role as web's
+/// `mergeGroupId`, checked first), a shared string `mergeGroupId`, the
+/// explicit separated-stream stamps (`separatedFromClipId` /
+/// `splitSourceClipId` roots), or the legacy same-`media_id` across an
+/// audio/non-audio track pair — the explicit/legacy arms also requiring
+/// equal speed (native `speed`, `None` = 1.0, non-finite/non-positive
+/// sanitized to 1.0), equal reversed flags, a shared source origin
+/// (`start - in_point / speed`, within `LINK_EPS`), and overlap beyond
+/// `LINK_EPS` (trims keep the origin, so a trimmed partner still links).
+/// The web rival-best-overlap rejection (split-edit.ts:626-633) is not
+/// ported in this slice. Pure.
+fn nest_clips_could_be_linked(
+    a: &model::Clip,
+    a_track: &model::Track,
+    b: &model::Clip,
+    b_track: &model::Track,
+) -> bool {
+    if let (Some(group_a), Some(group_b)) = (&a.group_id, &b.group_id) {
+        if !group_a.is_empty() && group_a == group_b {
+            return nest_clip_overlap_seconds(a, b) > NEST_LINK_EPS;
+        }
+    }
+    if let (Some(group_a), Some(group_b)) = (
+        nest_clip_metadata_str(a, "mergeGroupId"),
+        nest_clip_metadata_str(b, "mergeGroupId"),
+    ) {
+        if group_a == group_b {
+            return nest_clip_overlap_seconds(a, b) > NEST_LINK_EPS;
+        }
+    }
+    let separated_a = nest_clip_metadata_str(a, "separatedFromClipId");
+    let separated_b = nest_clip_metadata_str(b, "separatedFromClipId");
+    let explicit = separated_a == Some(b.id.as_str())
+        || separated_b == Some(a.id.as_str())
+        || separated_a == Some(nest_root_clip_id(b))
+        || separated_b == Some(nest_root_clip_id(a))
+        || (separated_a.is_some() && separated_a == separated_b);
+    let legacy = a.media_id == b.media_id
+        && (a_track.track_type == model::TrackType::Audio)
+            != (b_track.track_type == model::TrackType::Audio);
+    if !explicit && !legacy {
+        return false;
+    }
+    let speed = |clip: &model::Clip| {
+        clip.speed
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    };
+    let (speed_a, speed_b) = (speed(a), speed(b));
+    if (speed_a - speed_b).abs() > NEST_LINK_EPS
+        || a.reversed.unwrap_or(false) != b.reversed.unwrap_or(false)
+    {
+        return false;
+    }
+    let origin_a = a.start_time - a.in_point / speed_a;
+    let origin_b = b.start_time - b.in_point / speed_b;
+    if (origin_a - origin_b).abs() >= NEST_LINK_EPS {
+        return false;
+    }
+    nest_clip_overlap_seconds(a, b) > NEST_LINK_EPS
+}
+
+/// Web `withNestProjection` entry for one sequence (sequences.ts:
+/// 116-135, `toCompound`): `{id, name, content: {clips, tracks,
+/// duration, subtitles?}, createdAt, modifiedAt, color, settings}` —
+/// the opaque `compound_clips` carrier native keeps verbatim. The web
+/// cache/identity sharing has no native analogue. `None` only when a
+/// carrier fails to serialize (never for well-formed model values).
+fn nest_compound_projection_value(sequence: &model::Sequence) -> Option<Value> {
+    let mut content = serde_json::Map::new();
+    let clips: Vec<&model::Clip> = sequence
+        .timeline
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .collect();
+    content.insert(
+        "clips".to_string(),
+        serde_json::to_value(&clips).ok()?,
+    );
+    content.insert(
+        "tracks".to_string(),
+        serde_json::to_value(&sequence.timeline.tracks).ok()?,
+    );
+    content.insert(
+        "duration".to_string(),
+        serde_json::json!(sequence.timeline.max_clip_end()),
+    );
+    if !sequence.timeline.subtitles.is_empty() {
+        content.insert(
+            "subtitles".to_string(),
+            serde_json::to_value(&sequence.timeline.subtitles).ok()?,
+        );
+    }
+    Some(serde_json::json!({
+        "id": sequence.id,
+        "name": sequence.name,
+        "content": Value::Object(content),
+        "createdAt": sequence.created_at,
+        "modifiedAt": sequence.modified_at,
+        "color": sequence.color.clone().unwrap_or_else(|| NEST_COLORS[0].to_string()),
+        "settings": serde_json::to_value(&sequence.settings).ok()?,
+    }))
+}
+
+/// Nest the typed clips named by `clip_ids` in the LIVE timeline into a
+/// new stored sequence (T2611; web `nestClips`, sequences.ts:544-653),
+/// returning the new sequence id. Pure in place apart from id minting:
+///
+/// - Linked partners of the resolved clips expand one level (web
+///   `:549-553` snapshot semantics; see
+///   [`nest_clips_could_be_linked`]). Unknown ids are ignored (web
+///   `mediaOf`, :548).
+/// - Refusals are the exact web strings and atomic (nothing mutates —
+///   all checks run on clones before the commit below): empty
+///   resolution -> `"Select at least one clip to nest."` (:572); a
+///   touched track locked -> `"Unlock the tracks of the selected clips
+///   before nesting."` (:577); no free nest track ->
+///   `"The nest would overlap other clips on every selected track.
+///   Move those clips or select them too."` (:594).
+/// - On success the new [`model::Sequence`] carries the active settings
+///   clone, the touched tracks with fresh inner ids (output/sends
+///   dropped, only moved clips and both-moved transitions kept), the
+///   moved clips rebased by `-start`, in-range subtitles/markers
+///   shifted, `duration` = the span, color
+///   `NEST_COLORS[stored_len % 8]` and `source_track_ids`
+///   (inner -> parent). The parent timeline drops the moved clips,
+///   their transitions, and the moved cues/markers, and gains ONE nest
+///   clip (`compound:<seq id>`, metadata stamp, in-point 0) built per
+///   `buildNestClip` (:507-515) — identity transform (position 0,0 per
+///   web, not the native pool default), volume 1, no effects/keyframes/label.
+/// - Commit (web `replaceSequences`, :651): materialize `seq_main`
+///   lite when no sequences exist yet, append the sequence, register
+///   it in `open_sequence_ids` (deviation from web, which leaves tabs
+///   alone (:651) — the native tabs row from T2603 is the only
+///   activation surface, so an unopened nest could never be opened
+///   from the UI), append the `nestedInstances` record and the
+///   `compoundClips` projection entry, stamp `modified_at`, then sync
+///   the live (post-nest) timeline/settings into the stored active
+///   entry so a later switch away/back keeps the nest clip.
+///
+/// Deliberate slice limits vs web: project-level overlays (text/shape/
+/// SVG/sticker/adjustment clips and their caption bindings,
+/// :562-571,645-650) and graphic-instance member expansion (:555-558)
+/// are NOT moved — only typed track clips, subtitles and markers travel;
+/// an overlay on a touched track id stays behind in the parent arrays.
+fn nest_clips_in_project(
+    project: &mut model::Project,
+    clip_ids: &[String],
+    now: i64,
+) -> Result<String, String> {
+    // -- resolve + linked expansion (reads only; refusal stays atomic) --
+    let (moved_ids, start, duration, nest_track_id, sequence, seq_id) = {
+        let timeline = &project.timeline;
+        let requested: HashSet<&str> = clip_ids.iter().map(|id| id.as_str()).collect();
+        let mut resolved: Vec<(usize, &model::Clip)> = Vec::new();
+        for (track_idx, track) in timeline.tracks.iter().enumerate() {
+            for clip in &track.clips {
+                if requested.contains(clip.id.as_str()) {
+                    resolved.push((track_idx, clip));
+                }
+            }
+        }
+        let mut moved_ids: HashSet<String> =
+            resolved.iter().map(|(_, clip)| clip.id.clone()).collect();
+        for &(track_idx, clip) in &resolved {
+            let own_track = &timeline.tracks[track_idx];
+            for (other_idx, track) in timeline.tracks.iter().enumerate() {
+                if other_idx == track_idx {
+                    continue;
+                }
+                for other in &track.clips {
+                    if nest_clips_could_be_linked(clip, own_track, other, track) {
+                        moved_ids.insert(other.id.clone());
+                    }
+                }
+            }
+        }
+        if moved_ids.is_empty() {
+            return Err("Select at least one clip to nest.".to_string());
+        }
+        let touched: Vec<usize> = timeline
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                track.clips.iter().any(|clip| moved_ids.contains(&clip.id))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if touched.iter().any(|&idx| timeline.tracks[idx].locked) {
+            return Err(
+                "Unlock the tracks of the selected clips before nesting.".to_string(),
+            );
+        }
+        let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+        for track in &timeline.tracks {
+            for clip in &track.clips {
+                if moved_ids.contains(&clip.id)
+                    && clip.start_time.is_finite()
+                    && clip.duration.is_finite()
+                {
+                    start = start.min(clip.start_time);
+                    end = end.max(clip.start_time + clip.duration);
+                }
+            }
+        }
+        if !start.is_finite() || !end.is_finite() {
+            return Err("Select at least one clip to nest.".to_string());
+        }
+        let duration = end - start;
+        // Nest-track candidates (web :587-594): touched nestable tracks,
+        // then untouched video nestable tracks; stable video-first order.
+        let nestable = |track: &model::Track| {
+            track.track_type != model::TrackType::Text
+                && track.track_type != model::TrackType::Graphics
+                && !track.locked
+        };
+        let mut candidates: Vec<usize> = touched
+            .iter()
+            .copied()
+            .filter(|&idx| nestable(&timeline.tracks[idx]))
+            .collect();
+        candidates.extend(
+            timeline
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(idx, track)| {
+                    !touched.contains(idx)
+                        && track.track_type == model::TrackType::Video
+                        && nestable(track)
+                })
+                .map(|(idx, _)| idx),
+        );
+        let mut ordered_candidates: Vec<usize> = Vec::with_capacity(candidates.len());
+        ordered_candidates.extend(
+            candidates
+                .iter()
+                .copied()
+                .filter(|&idx| timeline.tracks[idx].track_type == model::TrackType::Video),
+        );
+        ordered_candidates.extend(
+            candidates
+                .iter()
+                .copied()
+                .filter(|&idx| timeline.tracks[idx].track_type != model::TrackType::Video),
+        );
+        let overlaps_span = |track: &model::Track| {
+            track.clips
+                .iter()
+                .filter(|clip| !moved_ids.contains(&clip.id))
+                .any(|clip| {
+                    start < clip.start_time + clip.duration - NEST_RANGE_EPS
+                        && clip.start_time < start + duration - NEST_RANGE_EPS
+                })
+        };
+        let Some(&nest_track_idx) = ordered_candidates
+            .iter()
+            .find(|&&idx| !overlaps_span(&timeline.tracks[idx]))
+        else {
+            return Err(
+                "The nest would overlap other clips on every selected track. Move those clips or select them too."
+                    .to_string(),
+            );
+        };
+        let nest_track_id = timeline.tracks[nest_track_idx].id.clone();
+
+        // -- build the new sequence from clones (still no mutation) --
+        let mut seq_id = project_io::fresh_id("seq");
+        while project.get_sequence(&seq_id).is_some() {
+            seq_id = project_io::fresh_id("seq");
+        }
+        let name = next_nest_name(project);
+        let color = NEST_COLORS[project.list_sequences().len() % NEST_COLORS.len()].to_string();
+        let existing_track_ids: HashSet<&str> = timeline
+            .tracks
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect();
+        let mut inner_track_ids: BTreeMap<String, String> = BTreeMap::new();
+        for &idx in &touched {
+            let parent_id = timeline.tracks[idx].id.clone();
+            let mut inner_id = project_io::fresh_id("track");
+            while existing_track_ids.contains(inner_id.as_str())
+                || inner_track_ids.values().any(|id| id == &inner_id)
+            {
+                inner_id = project_io::fresh_id("track");
+            }
+            inner_track_ids.insert(parent_id, inner_id);
+        }
+        let source_track_ids: BTreeMap<String, String> = inner_track_ids
+            .iter()
+            .map(|(parent_id, inner_id)| (inner_id.clone(), parent_id.clone()))
+            .collect();
+        let sequence_tracks: Vec<model::Track> = touched
+            .iter()
+            .map(|&idx| {
+                let track = &timeline.tracks[idx];
+                let inner_id = inner_track_ids
+                    .get(&track.id)
+                    .expect("touched track has an inner id")
+                    .clone();
+                let mut inner = track.clone();
+                inner.id = inner_id.clone();
+                inner.output = None;
+                inner.sends = None;
+                inner.clips = track
+                    .clips
+                    .iter()
+                    .filter(|clip| moved_ids.contains(&clip.id))
+                    .map(|clip| {
+                        let mut moved = clip.clone();
+                        moved.start_time -= start;
+                        moved.track_id = inner_id.clone();
+                        moved
+                    })
+                    .collect();
+                inner.transitions = track
+                    .transitions
+                    .iter()
+                    .filter(|transition| {
+                        moved_ids.contains(&transition.clip_a_id)
+                            && transition
+                                .clip_b_id
+                                .as_ref()
+                                .map_or(true, |b| moved_ids.contains(b))
+                    })
+                    .cloned()
+                    .collect();
+                inner
+            })
+            .collect();
+        let in_range = |from: f64, to: f64| {
+            from >= start - NEST_RANGE_EPS && to <= end + NEST_RANGE_EPS
+        };
+        let moved_subtitles: Vec<model::Subtitle> = timeline
+            .subtitles
+            .iter()
+            .filter(|cue| in_range(cue.start_time, cue.end_time))
+            .map(|cue| {
+                let mut moved = cue.clone();
+                moved.start_time -= start;
+                moved.end_time -= start;
+                if let Some(words) = &mut moved.words {
+                    for word in words {
+                        word.start_time -= start;
+                        word.end_time -= start;
+                    }
+                }
+                moved
+            })
+            .collect();
+        let moved_markers: Vec<model::Marker> = timeline
+            .markers
+            .iter()
+            .filter(|marker| {
+                marker.time >= start - NEST_RANGE_EPS && marker.time < end - NEST_RANGE_EPS
+            })
+            .map(|marker| {
+                let mut moved = marker.clone();
+                moved.time -= start;
+                moved
+            })
+            .collect();
+        let sequence = model::Sequence {
+            id: seq_id.clone(),
+            name: name.clone(),
+            settings: project.settings.clone(),
+            timeline: model::Timeline {
+                tracks: sequence_tracks,
+                subtitles: moved_subtitles,
+                duration,
+                markers: moved_markers,
+                beat_markers: None,
+                beat_analysis: None,
+                background_fill_mode: None,
+                layout_background_color: None,
+                master_audio_rack: None,
+                master_plugin_rack: None,
+                audio_buses: None,
+                mixer_snapshots: None,
+                extra: BTreeMap::new(),
+            },
+            in_point: None,
+            out_point: None,
+            color: Some(color),
+            bin_id: None,
+            source_track_ids: Some(source_track_ids),
+            created_at: now,
+            modified_at: now,
+            extra: BTreeMap::new(),
+        };
+        (moved_ids, start, duration, nest_track_id, sequence, seq_id)
+    };
+    let sequence_name = sequence.name.clone();
+    let sequence_color = sequence
+        .color
+        .clone()
+        .unwrap_or_else(|| NEST_COLORS[0].to_string());
+    let projection = nest_compound_projection_value(&sequence);
+    let moved_subtitle_ids: HashSet<String> =
+        sequence.timeline.subtitles.iter().map(|cue| cue.id.clone()).collect();
+    let moved_marker_ids: HashSet<String> =
+        sequence.timeline.markers.iter().map(|marker| marker.id.clone()).collect();
+
+    // -- buildNestClip (web sequences.ts:507-515) --
+    let nest_clip_id = project_io::fresh_id("nest");
+    let mut nest_clip = model_clip_for_pool(
+        nest_clip_id.clone(),
+        format!("compound:{seq_id}"),
+        nest_track_id.clone(),
+        sequence_name.clone(),
+        start,
+        duration,
+    );
+    nest_clip.label = None;
+    nest_clip.in_point = 0.0;
+    nest_clip.out_point = duration;
+    nest_clip.transform = default_transform();
+    nest_clip.transform.position.x = 0.0;
+    nest_clip.transform.position.y = 0.0;
+    nest_clip.volume = 1.0;
+    nest_clip.metadata = Some(serde_json::json!({
+        "compoundClipId": &seq_id,
+        "compoundClipName": sequence_name,
+        "compoundClipColor": sequence_color,
+    }));
+    // CompoundClipInstance (web nested-sequence-engine shape, stamped
+    // at sequences.ts:513): the opaque `nested_instances` carrier.
+    let instance = serde_json::json!({
+        "id": &nest_clip_id,
+        "compoundClipId": &seq_id,
+        "trackId": &nest_track_id,
+        "startTime": start,
+        "duration": duration,
+        "inPoint": 0.0,
+        "outPoint": duration,
+        "transform": {
+            "position": {"x": 0.0, "y": 0.0},
+            "scale": {"x": 1.0, "y": 1.0},
+            "rotation": 0.0,
+            "anchor": {"x": 0.5, "y": 0.5},
+            "opacity": 1.0,
+        },
+        "volume": 1.0,
+    });
+
+    // -- commit: append sequence, replace on the parent, sync active --
+    ensure_main_sequence_lite(project, now);
+    project
+        .sequences
+        .get_or_insert_with(Vec::new)
+        .push(sequence);
+    {
+        let open = project.open_sequence_ids.get_or_insert_with(Vec::new);
+        if !open.iter().any(|id| id == &seq_id) {
+            open.push(seq_id.clone());
+        }
+    }
+    project
+        .nested_instances
+        .get_or_insert_with(Vec::new)
+        .push(instance);
+    if let Some(projection) = projection {
+        let compounds = project.compound_clips.get_or_insert_with(Vec::new);
+        if !compounds
+            .iter()
+            .any(|value| value.get("id").and_then(Value::as_str) == Some(seq_id.as_str()))
+        {
+            compounds.push(projection);
+        }
+    }
+    for track in &mut project.timeline.tracks {
+        track.clips.retain(|clip| !moved_ids.contains(&clip.id));
+        track.transitions.retain(|transition| {
+            !(moved_ids.contains(&transition.clip_a_id)
+                || transition
+                    .clip_b_id
+                    .as_ref()
+                    .is_some_and(|b| moved_ids.contains(b)))
+        });
+    }
+    if let Some(track) = project
+        .timeline
+        .tracks
+        .iter_mut()
+        .find(|track| track.id == nest_track_id)
+    {
+        track.clips.push(nest_clip);
+    }
+    project
+        .timeline
+        .subtitles
+        .retain(|cue| !moved_subtitle_ids.contains(&cue.id));
+    project
+        .timeline
+        .markers
+        .retain(|marker| !moved_marker_ids.contains(&marker.id));
+    project.modified_at = now;
+    sync_active_sequence_in_project(project, now);
+    Ok(seq_id)
+}
+
+/// [`nest_clips_in_project`] by flattened typed-timeline ordinals
+/// (track-major, stored clip order — the media segment
+/// `rebuild_from_project` mirrors first): ordinal `i` names the `i`-th
+/// clip of `project.timeline.tracks` flattened. Out-of-range and
+/// duplicate ordinals drop/dedupe; an empty resolution surfaces the
+/// core helper's `"Select at least one clip to nest."`. Pure apart from
+/// delegation to [`nest_clips_in_project`].
+fn nest_selection_in_project(
+    project: &mut model::Project,
+    indices: &[usize],
+    now: i64,
+) -> Result<String, String> {
+    let wanted: HashSet<usize> = indices.iter().copied().collect();
+    let mut ids: Vec<String> = Vec::new();
+    let mut ordinal = 0usize;
+    for track in &project.timeline.tracks {
+        for clip in &track.clips {
+            if wanted.contains(&ordinal) {
+                ids.push(clip.id.clone());
+            }
+            ordinal += 1;
+        }
+    }
+    nest_clips_in_project(project, &ids, now)
+}
+
 fn default_transform() -> model::Transform {
     model::Transform {
         position: model::Point { extra: std::collections::BTreeMap::new(), x: 0.5, y: 0.5 },
@@ -6647,6 +7250,21 @@ impl NativeEditorApp {
                         .clicked()
                     {
                         self.select_all_clips();
+                    }
+                    // Nest selection (T2611; web timeline
+                    // ClipContextMenu.tsx:280 "Nest" and
+                    // SequenceTabs.tsx:285 "Nest selected clips", both
+                    // -> `nestSelectedClips`): web wires no default
+                    // keyboard shortcut, so none is added here.
+                    // Enabled with a selection, like Cut/Copy above.
+                    if ui
+                        .add_enabled(
+                            self.clipboard_can_copy(),
+                            egui::Button::new(self.i18n.t("Nest selection", &[])),
+                        )
+                        .clicked()
+                    {
+                        self.nest_selected_clips();
                     }
                     ui.separator();
                     if ui.button(self.i18n.t("Add Text Clip", &[])).clicked() {
@@ -14126,13 +14744,12 @@ impl NativeEditorApp {
     /// native refusal is likewise atomic). Returns `false` with no
     /// typed project.
     fn create_new_sequence(&mut self) -> bool {
-        let mut invalid_key: Option<&'static str> = None;
         let mut new_id: Option<String> = None;
-        {
+        let invalid_key: Option<&'static str> = {
             let Some(f) = &mut self.project_file else {
                 return false;
             };
-            invalid_key = sequence_settings_invalid_key(&f.project.settings);
+            let invalid_key = sequence_settings_invalid_key(&f.project.settings);
             if invalid_key.is_none() {
                 let now = now_ms();
                 ensure_main_sequence_lite(&mut f.project, now);
@@ -14149,7 +14766,8 @@ impl NativeEditorApp {
                     .push(sequence);
                 new_id = Some(id);
             }
-        }
+            invalid_key
+        };
         if let Some(key) = invalid_key {
             self.set_status_error(format!("Sequence {key} must be a positive number."));
             return false;
@@ -14158,6 +14776,93 @@ impl NativeEditorApp {
             return false;
         };
         self.activate_sequence(&new_id)
+    }
+
+    /// Nest the current selection into a new sequence (T2611; web
+    /// `nestSelectedClips` -> `nestClips`, sequence-commands.ts:144-147,
+    /// sequences.ts:544-653): the selected typed track clips move into
+    /// a fresh stored sequence (rebased, fresh inner track ids) and the
+    /// active timeline keeps one compound nest clip over their span
+    /// (see [`nest_clips_in_project`] for the web contract, refusal
+    /// strings, and the overlay slice limit).
+    ///
+    /// Selection resolution mirrors `clipboard_selection_indices`
+    /// (selection set ∪ both primaries; its `linked_selection`-gated
+    /// mirror-group expansion is a no-op addition here because the
+    /// typed core then expands linked partners unconditionally, web's
+    /// default `linked: true`, sequences.ts:549-553). Mirror indices
+    /// translate to typed clip ids via `clip_media[].model_clip_id`;
+    /// text-mirror rows resolve to text-clip ids the typed core cannot
+    /// find on a track and drop out (an all-text selection therefore
+    /// refuses with the web empty-selection string — documented
+    /// deviation, overlays are not ported in this slice).
+    ///
+    /// Refusals (empty selection, locked touched track, no free nest
+    /// track) land verbatim via `set_status_error`, atomically: no
+    /// model write, no rebuild, no dirty, no undo entry. Returns
+    /// `false` silently with no typed project (same posture as
+    /// [`Self::activate_sequence`]).
+    ///
+    /// Undo: one [`undo::SnapshotCommand`] over the timeline mirror,
+    /// captured before the model write and executed once the mirror
+    /// settles (the multicam-record pattern,
+    /// `stop_multicam_recording`): its label is web's commit label
+    /// `"Nest clips"` (sequence-commands.ts:146). The structural mirror
+    /// rebuild runs through [`Self::rebuild_for_sequence_activation`]
+    /// (the [`Self::rebuild_after_remote_apply`] funnel, which
+    /// preserves the undo stack and collab session) with the playhead
+    /// saved/restored clamped — parent timing is unchanged by a nest,
+    /// so the playhead survives. That rebuild clears the selection
+    /// (the moved rows are gone; the nest clip is not re-selected).
+    /// Honest limitation, shared with the multicam snapshots: the
+    /// snapshot holds mirror clips only, so undo/redo restores the
+    /// mirror split view, not the typed model's new sequence.
+    fn nest_selected_clips(&mut self) -> bool {
+        let indices = self.clipboard_selection_indices();
+        let ids: Vec<String> = indices
+            .iter()
+            .filter_map(|&idx| {
+                self.clip_media
+                    .get(idx)
+                    .and_then(|meta| meta.model_clip_id.clone())
+            })
+            .collect();
+        let before_timeline = self.timeline_clips.clone();
+        let outcome = {
+            let Some(f) = &mut self.project_file else {
+                return false;
+            };
+            nest_clips_in_project(&mut f.project, &ids, now_ms())
+        };
+        let seq_id = match outcome {
+            Ok(seq_id) => seq_id,
+            Err(message) => {
+                self.set_status_error(message);
+                return false;
+            }
+        };
+        let sequence_name = self
+            .project_file
+            .as_ref()
+            .and_then(|f| f.project.get_sequence(&seq_id))
+            .map(|sequence| sequence.name.clone())
+            .unwrap_or_default();
+        let saved_playhead = self.transport.playhead_sec;
+        let new_duration = self
+            .project_file
+            .as_ref()
+            .map(|f| sequence_timeline_duration_sec(&f.project.timeline))
+            .unwrap_or(0.0);
+        self.rebuild_for_sequence_activation(saved_playhead, new_duration);
+        self.undo_stack.execute(Box::new(undo::SnapshotCommand::with_replace(
+            self.undo_clips.clone(),
+            "Nest clips",
+            &before_timeline,
+            &self.timeline_clips,
+        )));
+        self.sync_undo_clips_from_timeline();
+        self.status_line = format!("Nested clips into \"{sequence_name}\"");
+        true
     }
 
     /// Sequence tabs row above the timeline (T2603): one selectable
@@ -17697,6 +18402,10 @@ impl NativeEditorApp {
             return false;
         }
         self.sync_typed_from_mirror();
+        // T2603/T2608: flush the live mirror into the stored active
+        // sequence entry before serializing, so saves never write a
+        // stale stored timeline.
+        self.sync_active_sequence_to_store();
         let value = match &self.project_file {
             Some(f) => match serde_json::to_value(f) {
                 Ok(v) => v,
@@ -44113,6 +44822,310 @@ mod tests {
         assert_eq!(
             project.open_sequence_ids.as_deref(),
             Some(&["seq-a".to_string()][..])
+        );
+    }
+
+    // -- nest authoring (T2611) -------------------------------------------
+
+    /// Active seq-a fixture with three video clips on track 0:
+    /// c1 2..4, c2 4..6, c3 8..10 (the T2603 two-sequence shell).
+    fn t2611_nest_project() -> model::Project {
+        let mut project = t2603_multi_sequence_file().project;
+        let video_id = project.timeline.tracks[0].id.clone();
+        project.timeline.tracks[0].clips = vec![
+            model_clip_for_pool(
+                "c1".to_string(),
+                "m1".to_string(),
+                video_id.clone(),
+                "C1".to_string(),
+                2.0,
+                2.0,
+            ),
+            model_clip_for_pool(
+                "c2".to_string(),
+                "m2".to_string(),
+                video_id.clone(),
+                "C2".to_string(),
+                4.0,
+                2.0,
+            ),
+            model_clip_for_pool(
+                "c3".to_string(),
+                "m3".to_string(),
+                video_id.clone(),
+                "C3".to_string(),
+                8.0,
+                2.0,
+            ),
+        ];
+        project.timeline.duration = 10.0;
+        project
+    }
+
+    #[test]
+    fn nest_two_clips_creates_rebased_sequence_and_compound_clip() {
+        let mut project = t2611_nest_project();
+        let parent_track_id = project.timeline.tracks[0].id.clone();
+        let seq_id = nest_clips_in_project(
+            &mut project,
+            &["c1".to_string(), "c2".to_string()],
+            9_999,
+        )
+        .expect("nest two clips");
+
+        // New stored sequence: web naming/color/settings, rebased copies
+        // on a fresh inner track id, span duration.
+        assert_eq!(project.list_sequences().len(), 3);
+        let seq = project.get_sequence(&seq_id).expect("nested sequence");
+        assert_eq!(seq.name, "Nested Sequence 1");
+        assert_eq!(seq.settings, project.settings, "settings clone the active");
+        assert_eq!(
+            seq.color.as_deref(),
+            Some("#f97316"),
+            "NEST_COLORS[2 % 8] over the 2 stored sequences"
+        );
+        assert_eq!(seq.created_at, 9_999);
+        assert_eq!(seq.modified_at, 9_999);
+        assert_eq!(seq.timeline.duration, 4.0, "span 2..6");
+        assert_eq!(seq.timeline.tracks.len(), 1, "only the touched track");
+        let inner = &seq.timeline.tracks[0];
+        assert_ne!(inner.id, parent_track_id, "fresh inner track id");
+        assert_eq!(
+            seq.source_track_ids,
+            Some(BTreeMap::from([(inner.id.clone(), parent_track_id.clone())]))
+        );
+        let inner_ids: Vec<&str> = inner.clips.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(inner_ids, vec!["c1", "c2"], "copies keep their clip ids");
+        assert_eq!(inner.clips[0].start_time, 0.0, "rebased by -min_start");
+        assert_eq!(inner.clips[1].start_time, 2.0);
+        assert!(inner.clips.iter().all(|c| c.track_id == inner.id));
+
+        // Parent: c3 stays, one nest clip over the span replaces c1+c2.
+        let parent_clips = &project.timeline.tracks[0].clips;
+        assert_eq!(parent_clips.len(), 2);
+        assert_eq!(parent_clips[0].id, "c3");
+        let nest = &parent_clips[1];
+        assert_eq!(nest.media_id, format!("compound:{seq_id}"));
+        assert_eq!(nest.nested_sequence_id(), Some(seq_id.as_str()));
+        assert_eq!(nest.track_id, parent_track_id);
+        assert_eq!(nest.start_time, 2.0);
+        assert_eq!(nest.duration, 4.0);
+        assert_eq!(nest.in_point, 0.0);
+        assert_eq!(nest.out_point, 4.0);
+        assert_eq!(nest.volume, 1.0);
+        let metadata = nest.metadata.as_ref().expect("nest metadata stamp");
+        assert_eq!(
+            metadata.get("compoundClipId").and_then(Value::as_str),
+            Some(seq_id.as_str())
+        );
+        assert_eq!(
+            metadata.get("compoundClipName").and_then(Value::as_str),
+            Some("Nested Sequence 1")
+        );
+        assert_eq!(
+            metadata.get("compoundClipColor").and_then(Value::as_str),
+            Some("#f97316")
+        );
+
+        // Registered open, instance + projection appended, stored active
+        // flushed to the post-nest live timeline.
+        assert!(project
+            .open_sequence_ids
+            .as_ref()
+            .expect("open ids")
+            .iter()
+            .any(|id| id == &seq_id));
+        let instances = project.nested_instances.as_ref().expect("instances");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].get("id").and_then(Value::as_str), Some(nest.id.as_str()));
+        assert_eq!(
+            instances[0].get("compoundClipId").and_then(Value::as_str),
+            Some(seq_id.as_str())
+        );
+        let compounds = project.compound_clips.as_ref().expect("projection");
+        assert_eq!(compounds.len(), 1);
+        assert_eq!(
+            compounds[0].get("id").and_then(Value::as_str),
+            Some(seq_id.as_str())
+        );
+        assert_eq!(
+            project.get_sequence("seq-a").expect("seq-a").timeline,
+            project.timeline,
+            "sync flush keeps the stored active entry at the post-nest state"
+        );
+        assert_eq!(project.modified_at, 9_999);
+    }
+
+    #[test]
+    fn nest_selection_indices_and_linked_partner_expansion() {
+        // Indices wrapper: flattened typed ordinals 0,1 = c1,c2.
+        let mut project = t2611_nest_project();
+        let seq_id = nest_selection_in_project(&mut project, &[0, 1], 111)
+            .expect("nest by indices");
+        let seq = project.get_sequence(&seq_id).expect("nested sequence");
+        assert_eq!(seq.timeline.tracks[0].clips.len(), 2);
+        assert!(project.timeline.tracks[0]
+            .clips
+            .iter()
+            .any(|c| c.media_id == format!("compound:{seq_id}")));
+
+        // Linked expansion (web default): selecting only the video half
+        // of a same-media A/V pair pulls the audio partner along.
+        let mut project = t2611_nest_project();
+        let audio_idx = project
+            .timeline
+            .tracks
+            .iter()
+            .position(|t| t.track_type == model::TrackType::Audio)
+            .expect("audio track");
+        let audio_id = project.timeline.tracks[audio_idx].id.clone();
+        project.timeline.tracks[audio_idx].clips.push(model_clip_for_pool(
+            "a1".to_string(),
+            "m1".to_string(),
+            audio_id,
+            "A1".to_string(),
+            2.0,
+            2.0,
+        ));
+        let seq_id =
+            nest_clips_in_project(&mut project, &["c1".to_string()], 222).expect("linked nest");
+        let seq = project.get_sequence(&seq_id).expect("nested sequence");
+        assert_eq!(seq.timeline.tracks.len(), 2, "video + linked audio travel");
+        let moved: Vec<&str> = seq
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.as_str()))
+            .collect();
+        assert_eq!(moved, vec!["c1", "a1"]);
+        assert!(project.timeline.tracks[audio_idx].clips.is_empty());
+        let nest = project.timeline.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.is_nested_sequence_clip())
+            .expect("nest clip on the video track");
+        assert_eq!(nest.duration, 2.0);
+    }
+
+    #[test]
+    fn nest_refusals_are_atomic_with_web_strings() {
+        let mut project = t2611_nest_project();
+        let before = project.clone();
+        assert_eq!(
+            nest_clips_in_project(&mut project, &[], 1),
+            Err("Select at least one clip to nest.".to_string())
+        );
+        assert_eq!(project, before, "empty selection mutates nothing");
+        assert_eq!(
+            nest_clips_in_project(&mut project, &["nope".to_string()], 1),
+            Err("Select at least one clip to nest.".to_string())
+        );
+        assert_eq!(project, before, "unknown ids mutate nothing");
+
+        project.timeline.tracks[0].locked = true;
+        let before_locked = project.clone();
+        assert_eq!(
+            nest_clips_in_project(&mut project, &["c1".to_string()], 1),
+            Err("Unlock the tracks of the selected clips before nesting.".to_string())
+        );
+        assert_eq!(project, before_locked, "locked refusal is atomic");
+
+        // Overlap: c2 moved over c1's span on the only candidate track.
+        let mut project = t2611_nest_project();
+        project.timeline.tracks[0].clips[1].start_time = 3.0;
+        let before_overlap = project.clone();
+        assert_eq!(
+            nest_clips_in_project(&mut project, &["c1".to_string()], 1),
+            Err(
+                "The nest would overlap other clips on every selected track. Move those clips or select them too."
+                    .to_string()
+            )
+        );
+        assert_eq!(project, before_overlap, "overlap refusal is atomic");
+    }
+
+    #[test]
+    fn nest_selected_clips_app_level_and_sequence_switch_roundtrip() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let mut file = t2603_multi_sequence_file();
+        file.project = t2611_nest_project();
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+        assert_eq!(app.timeline_clips.len(), 3);
+        assert!(!app.dirty);
+
+        app.timeline.selection_set.extend_range(0, 1);
+        app.transport.playhead_sec = 3.0;
+        assert!(app.nest_selected_clips());
+        assert!(app.dirty, "rebuild funnel marks dirty");
+        assert!(app.undo_stack.can_undo(), "one SnapshotCommand pushed");
+        assert_eq!(app.status_line, "Nested clips into \"Nested Sequence 1\"");
+        assert_eq!(app.transport.playhead_sec, 3.0, "playhead preserved");
+        assert_eq!(app.timeline_clips.len(), 2, "mirror rebuilt: c3 + nest");
+
+        let (seq_id, nest_id) = {
+            let project = &app.project_file.as_ref().expect("typed").project;
+            assert_eq!(project.active_sequence_id.as_deref(), Some("seq-a"));
+            assert_eq!(project.list_sequences().len(), 3);
+            let nest = project.timeline.tracks[0]
+                .clips
+                .iter()
+                .find(|c| c.is_nested_sequence_clip())
+                .expect("nest clip after app nest");
+            (
+                nest.nested_sequence_id().expect("compound id").to_string(),
+                nest.id.clone(),
+            )
+        };
+        assert_eq!(
+            app.clip_media
+                .iter()
+                .filter_map(|m| m.model_clip_id.as_deref())
+                .filter(|id| *id == nest_id.as_str())
+                .count(),
+            1,
+            "mirror carries the nest clip id"
+        );
+
+        // Switch away and back: the stored active flush keeps the nest.
+        assert!(app.activate_sequence("seq-b"));
+        assert!(app.activate_sequence("seq-a"));
+        let project = &app.project_file.as_ref().expect("typed").project;
+        let stored_nest = project
+            .get_sequence("seq-a")
+            .expect("seq-a")
+            .timeline
+            .tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.is_nested_sequence_clip())
+            .expect("nest clip intact in stored seq-a");
+        assert_eq!(stored_nest.id, nest_id);
+        assert_eq!(stored_nest.nested_sequence_id(), Some(seq_id.as_str()));
+        assert!(project
+            .open_sequence_ids
+            .as_ref()
+            .expect("open ids")
+            .iter()
+            .any(|id| id == &seq_id));
+    }
+
+    #[test]
+    fn nest_selected_clips_no_selection_refuses_with_web_string() {
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let mut file = t2603_multi_sequence_file();
+        file.project = t2611_nest_project();
+        app.project_file = Some(file);
+        app.rebuild_from_project();
+
+        assert!(!app.nest_selected_clips());
+        assert_eq!(app.status_line, "Select at least one clip to nest.");
+        assert!(!app.dirty);
+        assert!(!app.undo_stack.can_undo());
+        assert_eq!(
+            app.project_file.as_ref().expect("typed").project.list_sequences().len(),
+            2,
+            "no sequence created on refusal"
         );
     }
 }

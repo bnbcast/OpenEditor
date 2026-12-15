@@ -291,6 +291,69 @@
 //! with the legacy multi-track error. Audio is unchanged: the
 //! same delegated mixdown extraction as the single-track path
 //! (no overlay-track audio rule is added here).
+//!
+//! Nested sequences (T2610): a nest clip on a selected visual
+//! track -- `model::Clip::is_nested_sequence_clip`, i.e. a string
+//! `metadata.compoundClipId` wins, else the `compound:` media-id
+//! prefix (`model.rs:1608-1626`, web `buildNestClip`,
+//! `sequences.ts:507-512`) -- no longer falls through to the
+//! media-path lookup that rejected `compound:<id>` as having no
+//! resolvable path. The extractor resolves the stored sequence
+//! (`model::Project::sequence_for_nest_clip`, `model.rs:754-761`;
+//! web `sequenceForNestClip`, `sequences.ts:712-715`; a `None`
+//! there is a named missing-sequence reject) and recursively
+//! extracts its timeline through the same core, so every
+//! per-clip rule above (speed segmentation, capability, past-end
+//! guard, grading/crop carriage) applies inside the nest
+//! verbatim. V1 eligibility is the single-track slice of that
+//! core: the referenced sequence must have exactly one visible
+//! visual track with clips (a second one rejects as
+//! `nested sequence <id>: multi-track compositing not supported
+//! yet inside a nested sequence: ...`, the outer multi-track
+//! message mirrored) and no track transitions (an xfade inside a
+//! nest, or an xfade on the outer track touching the nest clip,
+//! rejects by name rather than flattening silently). The
+//! recursive specs are window-trimmed to the nest clip's
+//! `[in_point, out_point]` source window (fallback
+//! `in_point + duration * speed`, the ordinary-clip rule; the
+//! window/speed integral must agree with the nest duration
+//! within `1e-3` or it rejects like an ordinary speed clip),
+//! then offset/scaled onto the outer timeline:
+//! `timeline_start = nest.start_time + (local - window_start) /
+//! speed`, each spec's `speed` multiplied by the nest clip's
+//! constant speed, and black gap segments rescaled in place
+//! (dropped on an overlay-role nest, where a gap is an absent
+//! spec). Gap-fill inside the nest follows the outer entry
+//! (`gap_fill` is threaded through the recursion), so a gapped
+//! nest black-fills in the gap-filled/ranged entries and rejects
+//! in the base entry, exactly like the outer track. Ranged
+//! exports are v1 all-or-nothing per nest: a nest intersecting
+//! the clamped range but extending past either edge rejects by
+//! name (partial-nest slicing is not implemented); a nest wholly
+//! outside the range still expands/validates and then drops in
+//! the ordinary range trim. Nesting cycles reject by name
+//! (`nested sequence cycle`, the path chain seeded with the
+//! active sequence id, mirroring web's visited-set traversal in
+//! `descendantSequenceIds`/`wouldCreateSequenceCycle`,
+//! `sequences.ts:232-251` -- the web has no depth cap, so the
+//! native 32-level cap is only a recursion safety bound on top
+//! of the cycle check). Audio rides the recursion's own returned
+//! mixdown clips (the delegated extractor on the nested
+//! timeline -- its audio tracks and any audio-capable video
+//! clips, with the nested timeline's track/master gains), which
+//! are window-trimmed in nest-local time, then offset/scaled by
+//! the same placement (timeline start offset, speed multiplied,
+//! fades divided by the nest speed, gain folded with the nest
+//! clip's sanitized volume and its track's rack gain (a muted or
+//! solo-suppressed nest track contributes no nested audio), the
+//! nest clip's own fades applied at the window edges) and
+//! appended to the outer mixdown
+//! before the ordinary range trim, so a nest whose sequence has
+//! no audio is simply video-only. Nest clips on non-visual
+//! tracks are not expanded in this slice (the delegated mixdown
+//! extractor still skips their `compound:` media); a nest clip's
+//! own speed ramp, colour grading, crop or enabled
+//! stabilization rejects by name instead of being dropped.
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -8671,6 +8734,385 @@ fn apply_xfade_audio_fades(
     }
 }
 
+/// Maximum nest-expansion depth (T2610): the recursion safety
+/// bound on top of the cycle check. Web imposes no depth cap --
+/// `descendantSequenceIds` (`sequences.ts:232-246`) traverses with
+/// a visited set and `wouldCreateSequenceCycle`
+/// (`sequences.ts:249-251`) only asks reachability -- so this cap
+/// is deliberately generous; anything past it is a named reject,
+/// never a stack overflow.
+const MAX_NESTED_SEQUENCE_DEPTH: usize = 32;
+
+/// Resolve one nest clip against the stored sequences and compute
+/// its nest-local source window (T2610): cycle/depth/missing
+/// checks, the ranged all-or-nothing rule, and the ordinary-clip
+/// window + speed-integral agreement. Returns
+/// `(sequence_id, window_start, window_end)` in *nested-timeline*
+/// seconds (the domain the recursive extraction emits).
+/// `nest_chain` is the sequence-id path currently being expanded
+/// (seeded with the active sequence id at the entry points, so a
+/// nest pointing at the active sequence is a self-cycle even
+/// though its stored copy may be stale -- see
+/// `model::Project::active_timeline`); sibling branches each get
+/// their own chain, so reusing one sequence twice in different
+/// branches is a DAG reuse, not a cycle. Every failure is a
+/// named `stage 'extract':` `Err`.
+fn resolve_nested_sequence_window(
+    project: &model::Project,
+    clip: &model::Clip,
+    outer_rate: f64,
+    range: Option<(f64, f64)>,
+    nest_chain: &[String],
+) -> Result<(String, f64, f64), String> {
+    let clip_id = clip.id.as_str();
+    let seq_id = clip
+        .nested_sequence_id()
+        .expect("caller checked is_nested_sequence_clip")
+        .to_string();
+    if nest_chain.iter().any(|id| id == &seq_id) {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: nested \
+             sequence cycle detected (nest chain {} -> {seq_id} repeats a sequence \
+             already being expanded; a sequence cannot contain itself)",
+            nest_chain.join(" -> ")
+        ));
+    }
+    if nest_chain.len() >= MAX_NESTED_SEQUENCE_DEPTH {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: nested \
+             sequence depth exceeds the maximum supported depth of \
+             {MAX_NESTED_SEQUENCE_DEPTH} (nest chain {})",
+            nest_chain.join(" -> ")
+        ));
+    }
+    if project.sequence_for_nest_clip(clip).is_none() {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id} is missing: \
+             no stored sequence with id {seq_id} (sequence_for_nest_clip resolved \
+             to None); restore the sequence or remove the nest clip, then export \
+             again"
+        ));
+    }
+    let duration = clip.effective_duration();
+    if let Some((range_start, range_end)) = range {
+        let nest_start = clip.start_time;
+        let nest_end = nest_start + duration;
+        let intersects = nest_end > range_start && nest_start < range_end;
+        if intersects
+            && (nest_start < range_start - 1e-3 || nest_end > range_end + 1e-3)
+        {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: nested sequence {seq_id} partially \
+                 overlaps the export range [{range_start}, {range_end}]: nest span \
+                 [{nest_start}, {nest_end}] is not fully inside the range; partial \
+                 nested-sequence range exports are not supported yet (widen the \
+                 range to cover the whole nest clip or exclude it entirely)"
+            ));
+        }
+    }
+    let window_start = clip.in_point;
+    let window_end = if clip.out_point.is_finite() && clip.out_point > clip.in_point {
+        clip.out_point
+    } else {
+        clip.in_point + duration * outer_rate
+    };
+    if !window_end.is_finite() || window_end <= window_start {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: nest source \
+             window [{window_start}, {window_end}] must be finite with end > start \
+             (in_point {}, out_point {}, duration {duration})",
+            clip.in_point, clip.out_point
+        ));
+    }
+    let integral = (window_end - window_start) / outer_rate;
+    if (integral - duration).abs() > 1e-3 {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: duration \
+             {duration} diverges from the speed integral {integral} (nested source \
+             window {}s at speed {outer_rate}) by more than 1e-3s; trim the nest \
+             clip or fix its speed, then export again",
+            window_end - window_start
+        ));
+    }
+    Ok((seq_id, window_start, window_end))
+}
+
+/// Window-trim recursive video specs to the nest source window
+/// and offset/scale them onto the outer timeline (T2610):
+/// `timeline_start = nest.start_time + (intersect_start -
+/// window_start) / outer_rate`, source bounds trimmed like the
+/// ranged pass (`in += (intersect_start - local_start) *
+/// speed`), and each spec's `speed` multiplied by the nest
+/// rate. Black gap segments keep the builder's exact gap shape
+/// (`in_sec` 0, `speed` 1.0 -- see `validate_concat_export_clips`)
+/// with `out_sec` rescaled to the trimmed duration divided by
+/// the nest rate, and are dropped entirely when `role` is
+/// [`ClipRole::Overlay`] (an overlay gap is an absent spec, never
+/// a black segment). Boundary touches trim to nothing and drop,
+/// as in the ranged pass.
+fn transform_nested_video_specs(
+    inner_specs: Vec<ExportClipSpec>,
+    clip: &model::Clip,
+    role: ClipRole,
+    window_start: f64,
+    window_end: f64,
+    outer_rate: f64,
+) -> Vec<ExportClipSpec> {
+    let nest_start = clip.start_time.max(0.0);
+    let mut out: Vec<ExportClipSpec> = Vec::new();
+    for spec in inner_specs {
+        let is_gap = export_spec_is_black_gap(&spec);
+        if is_gap && role == ClipRole::Overlay {
+            continue;
+        }
+        let inner_speed = spec.speed;
+        let local_start = spec.timeline_start;
+        let local_end = local_start + (spec.out_sec - spec.in_sec) / inner_speed;
+        let intersect_start = local_start.max(window_start);
+        let intersect_end = local_end.min(window_end);
+        if intersect_end <= intersect_start {
+            continue;
+        }
+        let timeline_start = nest_start + (intersect_start - window_start) / outer_rate;
+        if is_gap {
+            out.push(ExportClipSpec {
+                source: PathBuf::new(),
+                in_sec: 0.0,
+                out_sec: (intersect_end - intersect_start) / outer_rate,
+                timeline_start,
+                width: spec.width,
+                height: spec.height,
+                speed: 1.0,
+                fps: spec.fps,
+                stabilization: None,
+                color_grading: None,
+                crop: None,
+                role,
+            });
+        } else {
+            let in_sec = spec.in_sec + (intersect_start - local_start) * inner_speed;
+            let out_sec = in_sec + (intersect_end - intersect_start) * inner_speed;
+            out.push(ExportClipSpec {
+                source: spec.source,
+                in_sec,
+                out_sec,
+                timeline_start,
+                width: spec.width,
+                height: spec.height,
+                speed: inner_speed * outer_rate,
+                fps: spec.fps,
+                stabilization: spec.stabilization,
+                color_grading: spec.color_grading,
+                crop: spec.crop,
+                role,
+            });
+        }
+    }
+    out
+}
+
+/// Window-trim recursive mixdown clips (nest-local domain) and
+/// offset/scale them onto the outer timeline (T2610): the trim
+/// reuses [`trim_mixdown_clips_to_range`] verbatim (source
+/// bounds/fades clipped to the retained window, rebased to the
+/// window start), then each clip's timeline start is offset by
+/// the nest placement and divided by the nest rate, its `speed`
+/// is multiplied by the nest rate, its timeline-domain fades
+/// are divided by the rate, and its gain is folded with the nest
+/// clip's volume (sanitized like the mixdown extractor's gains:
+/// clamped `0.0..=4.0`, non-finite reads as unity). The nest
+/// clip's own fades apply at the window edges -- a clip starting
+/// at the window start takes the nest fade-in (scaled, clipped
+/// to its effective duration, longer existing inner fade wins),
+/// likewise the fade-out at the window end -- mirroring the
+/// ordinary per-clip fade carriage.
+fn transform_nested_audio_clips(
+    local_audio: Vec<crate::audio_mixdown::MixdownClip>,
+    clip: &model::Clip,
+    window_start: f64,
+    window_end: f64,
+    outer_rate: f64,
+) -> Vec<crate::audio_mixdown::MixdownClip> {
+    fn sanitized_fade(value: f64) -> f64 {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            0.0
+        }
+    }
+    let trimmed = trim_mixdown_clips_to_range(local_audio, window_start, window_end);
+    let nest_start = clip.start_time.max(0.0);
+    let volume_factor: f32 = if clip.volume.is_finite() {
+        clip.volume.clamp(0.0, 4.0) as f32
+    } else {
+        1.0
+    };
+    let (nest_fade_in, nest_fade_out) = match &clip.fade {
+        Some(fade) => (
+            sanitized_fade(fade.fade_in),
+            sanitized_fade(fade.fade_out),
+        ),
+        None => (0.0, 0.0),
+    };
+    let window_duration = window_end - window_start;
+    let mut out: Vec<crate::audio_mixdown::MixdownClip> =
+        Vec::with_capacity(trimmed.len());
+    for mut audio_clip in trimmed {
+        let local_start = audio_clip.timeline_start_sec;
+        let local_end = local_start + audio_clip.effective_duration_sec();
+        audio_clip.timeline_start_sec = nest_start + local_start / outer_rate;
+        audio_clip.speed *= outer_rate;
+        audio_clip.gain *= volume_factor;
+        audio_clip.fade_in_sec /= outer_rate;
+        audio_clip.fade_out_sec /= outer_rate;
+        let effective_duration = audio_clip.effective_duration_sec();
+        if local_start <= 1e-3 && nest_fade_in > 0.0 {
+            let scaled = (nest_fade_in / outer_rate).min(effective_duration);
+            audio_clip.fade_in_sec = audio_clip.fade_in_sec.max(scaled);
+        }
+        if (local_end - window_duration).abs() <= 1e-3 && nest_fade_out > 0.0 {
+            let scaled = (nest_fade_out / outer_rate).min(effective_duration);
+            audio_clip.fade_out_sec = audio_clip.fade_out_sec.max(scaled);
+        }
+        out.push(audio_clip);
+    }
+    out
+}
+
+/// Expand one nest clip (T2610): resolve it, require the
+/// referenced sequence to be single-visual-track eligible under
+/// the same core rules (exactly one visible visual track with
+/// clips, no track transitions anywhere in the nested timeline),
+/// recursively extract that timeline on a synthetic project
+/// (the outer project clone with its timeline swapped for the
+/// nested one -- media library, sequences, settings and frame
+/// rate therefore stay the outer project's, so nested specs
+/// render at the outer export's rate/dimensions; `gap_fill`
+/// threads through so inner gaps follow the outer entry), then
+/// window-trim/offset/scale the returned video specs and audio
+/// mixdown clips onto the outer timeline. Inner failures are
+/// re-named once per level
+/// (`clip <nest>: nested sequence <id>: <inner reason>`, the
+/// single `stage 'extract':` prefix preserved), mirroring the
+/// outer messages. Returns `(video_specs, audio_clips)` in the
+/// outer timeline's absolute domain; the caller appends the
+/// specs under the nest clip and parks the audio for the
+/// post-delegation append (range trimming then applies to both
+/// uniformly).
+#[allow(clippy::too_many_arguments)]
+fn expand_nested_sequence_clip(
+    project: &model::Project,
+    clip: &model::Clip,
+    role: ClipRole,
+    width: u32,
+    height: u32,
+    gap_fill: bool,
+    range: Option<(f64, f64)>,
+    nest_chain: &[String],
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    outer_rate: f64,
+) -> Result<
+    (
+        Vec<ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+    ),
+    String,
+> {
+    let clip_id = clip.id.clone();
+    let (seq_id, window_start, window_end) =
+        resolve_nested_sequence_window(project, clip, outer_rate, range, nest_chain)?;
+    let sequence = project
+        .sequence_for_nest_clip(clip)
+        .expect("resolve_nested_sequence_window checked presence");
+    let inner_timeline = sequence.timeline.clone();
+    let (inner_visual_count, inner_visual_ids) = {
+        let visual: Vec<&model::Track> = inner_timeline
+            .tracks
+            .iter()
+            .filter(|track| {
+                !track.hidden
+                    && track.track_type != model::TrackType::Audio
+                    && !track.clips.is_empty()
+            })
+            .collect();
+        let ids: Vec<&str> = visual.iter().map(|track| track.id.as_str()).collect();
+        (visual.len(), ids.join(", "))
+    };
+    if inner_visual_count > 1 {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: multi-track \
+             compositing not supported yet inside a nested sequence: \
+             {inner_visual_count} visible visual tracks ({inner_visual_ids})"
+        ));
+    }
+    if inner_visual_count == 0 {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: no eligible \
+             video clips: no visible video track with clips inside the nested \
+             sequence"
+        ));
+    }
+    for track in &inner_timeline.tracks {
+        if !track.transitions.is_empty() {
+            return Err(format!(
+                "stage 'extract': clip {clip_id}: nested sequence {seq_id}: xfade \
+                 track transitions inside a nested sequence are not supported yet \
+                 ({} transition(s) on track {}); remove the transition inside the \
+                 nested sequence, then export again",
+                track.transitions.len(),
+                track.id
+            ));
+        }
+    }
+    let mut inner_project = project.clone();
+    inner_project.timeline = inner_timeline;
+    let mut child_chain: Vec<String> = nest_chain.to_vec();
+    child_chain.push(seq_id.clone());
+    let (inner_specs, inner_audio, _inner_duration, inner_joins) =
+        export_specs_from_project_core(
+            &inner_project,
+            media_paths,
+            width,
+            height,
+            None,
+            gap_fill,
+            &child_chain,
+        )
+        .map_err(|err| {
+            let inner = err.strip_prefix("stage 'extract': ").unwrap_or(&err);
+            format!("stage 'extract': clip {clip_id}: nested sequence {seq_id}: {inner}")
+        })?;
+    if inner_joins.iter().any(|join| join.is_some()) {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: xfade track \
+             transitions inside a nested sequence are not supported yet"
+        ));
+    }
+    let video_specs = transform_nested_video_specs(
+        inner_specs,
+        clip,
+        role,
+        window_start,
+        window_end,
+        outer_rate,
+    );
+    if role == ClipRole::Base && video_specs.is_empty() {
+        return Err(format!(
+            "stage 'extract': clip {clip_id}: nested sequence {seq_id}: nest source \
+             window [{window_start}, {window_end}] contains no video from the \
+             nested sequence"
+        ));
+    }
+    let audio_clips = transform_nested_audio_clips(
+        inner_audio,
+        clip,
+        window_start,
+        window_end,
+        outer_rate,
+    );
+    Ok((video_specs, audio_clips))
+}
+
 /// Range-aware snapshot of a typed project into the two P0 builder
 /// specs plus duration, completing the export-dialog range preference
 /// (T1723): identical to [`export_specs_from_project`] when `range`
@@ -8777,7 +9219,19 @@ pub fn export_specs_from_project_ranged(
     // in range-relative coordinates; `None` keeps the legacy
     // full-file behaviour byte-identically (`gap_fill: false`).
     let gap_fill = range.is_some();
-    export_specs_from_project_core(project, media_paths, width, height, range, gap_fill)
+    // T2610: seed the nest-expansion chain with the active
+    // sequence id (the live timeline is its mirror), so a nest
+    // pointing at the active sequence is a named cycle.
+    let nest_chain: Vec<String> = project.active_sequence_id.iter().cloned().collect();
+    export_specs_from_project_core(
+        project,
+        media_paths,
+        width,
+        height,
+        range,
+        gap_fill,
+        &nest_chain,
+    )
 }
 
 /// Pure snapshot of a typed project into the two P0 builder specs,
@@ -8879,7 +9333,18 @@ pub fn export_specs_from_project_gapfilled(
     ),
     String,
 > {
-    export_specs_from_project_core(project, media_paths, width, height, None, true)
+    // T2610: seed the nest-expansion chain with the active
+    // sequence id (see [`export_specs_from_project_ranged`]).
+    let nest_chain: Vec<String> = project.active_sequence_id.iter().cloned().collect();
+    export_specs_from_project_core(
+        project,
+        media_paths,
+        width,
+        height,
+        None,
+        true,
+        &nest_chain,
+    )
 }
 
 /// Pure snapshot of a typed project into the two P0 builder specs
@@ -9006,6 +9471,25 @@ pub fn export_specs_from_project_gapfilled(
 /// with non-finite/non-positive fields sanitized to 0; the result
 /// must be finite and > 0.
 ///
+/// Nested sequences (T2610): a clip with
+/// `clip.is_nested_sequence_clip()` is expanded in place of the
+/// media lookup (see the module docs and
+/// [`expand_nested_sequence_clip`]): the referenced sequence is
+/// recursively extracted through this same core on a synthetic
+/// project (single visible visual track, no transitions inside),
+/// window-trimmed to the nest clip's source window and
+/// offset/scaled by its placement, and its audio (this core's
+/// returned mixdown clips for the nested timeline) is appended
+/// to the outer mixdown in the outer timeline domain before the
+/// range trim. Missing/cyclic/too-deep nest targets, a
+/// multi-track or transition-bearing nested timeline, a nest
+/// only partially inside the export range, and a nest clip's own
+/// speed ramp/grading/crop/stabilization all reject by name.
+/// Expanded specs sit under the nest clip in `mapped`, so the
+/// contiguity, range and overlay passes below judge them exactly
+/// like ordinary specs; an xfade transition touching a nest clip
+/// rejects by name before validation.
+///
 /// Track transitions (T2462 Model B xfade export): the fourth
 /// return element is the per-spec-boundary join vec
 /// (`joins[i]` joins spec `i` to `i + 1`; `specs.len() - 1`
@@ -9041,6 +9525,12 @@ fn export_specs_from_project_core(
     // `false` (ranged entry with `None`) is the legacy full-file
     // behaviour, byte-identical.
     gap_fill: bool,
+    // T2610: sequence ids on the current nest-expansion path
+    // (empty at the top level except the active-sequence seed the
+    // entry points pass). A nest clip resolving into this chain
+    // is a cycle; the recursive call in
+    // `expand_nested_sequence_clip` passes chain + its sequence.
+    nest_chain: &[String],
 ) -> Result<
     (
         Vec<ExportClipSpec>,
@@ -9240,6 +9730,28 @@ fn export_specs_from_project_core(
     // appended after the contiguity passes in fold order.
     let mut mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
     let mut overlays_mapped: Vec<Vec<(&model::Clip, ExportClipSpec)>> = Vec::new();
+    // T2610: audio clips expanded from nest clips on any selected
+    // track (base or overlay), in the outer timeline's absolute
+    // domain. The delegated outer mixdown extractor reads only
+    // `project.timeline`, so a nest's sound arrives exclusively
+    // through here; appended to the delegated result below,
+    // before the range trim.
+    let mut nested_audio_clips: Vec<crate::audio_mixdown::MixdownClip> = Vec::new();
+    // Outer audibility for that collected nest audio, mirroring the
+    // delegated mixdown extractor's web rule (`!muted && (!any_solo
+    // || solo || solo_safe)`, hidden excluded -- selected visual
+    // tracks are never hidden here): a muted or solo-suppressed
+    // nest track must not resurrect its nested sound through the
+    // expansion path. `any_solo` counts only tracks holding an
+    // audio-capable clip under this extractor's capability rule.
+    let outer_any_solo = project.timeline.tracks.iter().any(|track| {
+        !track.hidden
+            && track.solo
+            && track
+                .clips
+                .iter()
+                .any(|clip| extractor_audio_clip_capable(project, track.track_type, clip))
+    });
     let selected_tracks: Vec<(&model::Track, ClipRole)> =
         std::iter::once((track, ClipRole::Base))
             .chain(
@@ -9415,6 +9927,98 @@ fn export_specs_from_project_core(
                  (cuts-only P0 requires the identity transform)"
             ));
         }
+        // Nested sequences (T2610): a nest clip's `compound:` media
+        // id names a stored sequence, not media-library media, so
+        // the media lookup below would reject it as unresolvable.
+        // Expand it instead (see `expand_nested_sequence_clip`):
+        // the ordinary validations above (finite times, constant
+        // speed, no reversed/keyframes/freeze, supported effects,
+        // normal blend, identity transform) already ran verbatim.
+        // The nest clip's own ramp/grading/crop/stabilization have
+        // no per-spec carrier across an expansion (the inner specs
+        // carry their own clips' values), so they reject by name
+        // here rather than dropping silently.
+        if clip.is_nested_sequence_clip() {
+            let nest_seq_id = clip
+                .nested_sequence_id()
+                .expect("is_nested_sequence_clip checked");
+            if !speed_keys.is_empty() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     speed keyframes (a speed ramp) on a nest clip are not supported \
+                     yet (nested expansion uses the clip's constant speed); remove \
+                     the ramp or un-nest the sequence, then export again"
+                ));
+            }
+            if clip.color_grading.is_some() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     color_grading on a nest clip is not supported yet (cuts-only \
+                     P0 nested expansion carries each inner clip's own grading); \
+                     remove the grading or un-nest the sequence, then export again"
+                ));
+            }
+            if clip.transform.crop.is_some() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     transform.crop on a nest clip is not supported yet (cuts-only \
+                     P0 nested expansion carries each inner clip's own crop); remove \
+                     the crop or un-nest the sequence, then export again"
+                ));
+            }
+            if stabilization.is_some() {
+                return Err(format!(
+                    "stage 'extract': clip {clip_id}: nested sequence {nest_seq_id}: \
+                     enabled stabilization on a nest clip is not supported yet \
+                     (cuts-only P0 nested expansion stabilizes inner clips \
+                     individually); disable it or un-nest the sequence, then export \
+                     again"
+                ));
+            }
+            let (expanded_specs, expanded_audio) = expand_nested_sequence_clip(
+                project,
+                clip,
+                selected_role,
+                width,
+                height,
+                gap_fill,
+                sanitized_range,
+                nest_chain,
+                media_paths,
+                base_rate,
+            )?;
+            // Park the expanded audio only when the nest's own
+            // track is audible in the outer mix (see
+            // `outer_any_solo` above), folding that track's rack
+            // gain like the delegated extractor folds it for
+            // ordinary clips on the track (its pan cannot compose
+            // with the inner pan in the flat clip, so pan stays
+            // the inner value -- documented limitation).
+            let nest_track_audible = !selected_track.muted
+                && (!outer_any_solo
+                    || selected_track.solo
+                    || selected_track.solo_safe == Some(true));
+            if nest_track_audible {
+                let track_gain: f32 = match selected_track
+                    .audio_rack
+                    .as_ref()
+                    .and_then(|rack| rack.volume)
+                {
+                    Some(volume) if volume.is_finite() => {
+                        volume.clamp(0.0, 4.0) as f32
+                    }
+                    _ => 1.0,
+                };
+                for mut audio_clip in expanded_audio {
+                    audio_clip.gain *= track_gain;
+                    nested_audio_clips.push(audio_clip);
+                }
+            }
+            for spec in expanded_specs {
+                track_mapped.push((clip, spec));
+            }
+            continue;
+        }
         // Image media on the video track would contribute a single
         // frame through the builder's `[i:v]` inputs: reject by name
         // (only when the library actually types the media; an absent
@@ -9532,6 +10136,38 @@ fn export_specs_from_project_core(
             mapped = track_mapped;
         } else {
             overlays_mapped.push(track_mapped);
+        }
+    }
+
+    // T2610: an xfade touching a nest clip cannot be validated
+    // against the nest clip itself -- expansion replaced it with
+    // the nested sequence's specs (whose first/last edge geometry
+    // is the window edge, not a neighbouring source file's
+    // handles) -- so reject it by name before validation rather
+    // than letting the edge-spec logic misread the expansion as a
+    // speed ramp or extend an inner source by the wrong handle.
+    for transition in &track.transitions {
+        for touched_id in std::iter::once(transition.clip_a_id.as_str())
+            .chain(transition.clip_b_id.as_deref())
+        {
+            if let Some(nest_clip) = track
+                .clips
+                .iter()
+                .find(|clip| clip.id == touched_id && clip.is_nested_sequence_clip())
+            {
+                return Err(format!(
+                    "stage 'extract': track {}: transition {}: xfade transitions \
+                     involving nested sequence clip {} (nested sequence {}) are not \
+                     supported yet; remove the transition or un-nest the sequence, \
+                     then export again",
+                    track.id,
+                    transition.id,
+                    nest_clip.id,
+                    nest_clip
+                        .nested_sequence_id()
+                        .expect("is_nested_sequence_clip checked")
+                ));
+            }
         }
     }
 
@@ -10185,6 +10821,15 @@ fn export_specs_from_project_core(
     } else {
         crate::audio_mixdown::mixdown_clips_from_project(project, media_paths)
     };
+
+    // T2610: append the nest-expanded audio (collected during the
+    // per-clip mapping above, already in the outer timeline's
+    // absolute domain) after the delegated outer-timeline result.
+    // The range trim below then applies uniformly: a nest wholly
+    // outside the range drops here, and a partially-overlapping
+    // nest already rejected at expansion.
+    let mut audio_clips = audio_clips;
+    audio_clips.extend(nested_audio_clips);
 
     // Range-aware audio (T1723): with no range the delegation above
     // is returned untouched; with a range, the extracted clips are
@@ -20831,5 +21476,361 @@ mod tests {
         assert_eq!(via_options, via_plain);
         assert!(!via_options.contains("unavailable"), "{via_options}");
         assert!(!output.exists(), "a failed export must not create output");
+    }
+
+    // --- nested sequence expansion (T2610) ---------------------------
+
+    fn export_spec_fx_nest_clip(
+        id: &str,
+        seq_id: &str,
+        track_id: &str,
+        start: f64,
+        duration: f64,
+        in_point: f64,
+    ) -> serde_json::Value {
+        let mut clip = export_spec_fx_clip(
+            id,
+            &format!("compound:{seq_id}"),
+            track_id,
+            start,
+            duration,
+            in_point,
+        );
+        clip["metadata"] = serde_json::json!({
+            "compoundClipId": seq_id,
+            "compoundClipName": "Inner",
+            "compoundClipColor": "#8b5cf6"
+        });
+        clip
+    }
+
+    fn export_spec_fx_sequence_json(
+        id: &str,
+        tracks: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
+                         "sampleRate": 48000, "channels": 2},
+            "timeline": {"tracks": tracks, "duration": 4.0},
+            "createdAt": 0,
+            "modifiedAt": 0
+        })
+    }
+
+    /// `seq-inner`: `iv1` carries in-a `[0, 2)` (source 0..2) and
+    /// in-b `[2, 4)` (source 1..3); `ia1` carries in-au `[0, 4)`.
+    fn export_spec_fx_inner_sequence() -> serde_json::Value {
+        export_spec_fx_sequence_json(
+            "seq-inner",
+            vec![
+                export_spec_fx_track(
+                    "iv1",
+                    "video",
+                    vec![
+                        export_spec_fx_clip("in-a", "m-in-a", "iv1", 0.0, 2.0, 0.0),
+                        export_spec_fx_clip("in-b", "m-in-b", "iv1", 2.0, 2.0, 1.0),
+                    ],
+                ),
+                export_spec_fx_track(
+                    "ia1",
+                    "audio",
+                    vec![export_spec_fx_clip("in-au", "m-in-au", "ia1", 0.0, 4.0, 0.0)],
+                ),
+            ],
+        )
+    }
+
+    /// Outer project: the given clips on `v1`, one outer audio clip
+    /// `[0, 6)` on `a1` (master rack 0.5), and the given stored
+    /// sequences (the key is omitted entirely when empty).
+    fn export_spec_fx_nested_project(
+        outer_video_clips: Vec<serde_json::Value>,
+        sequences: Vec<serde_json::Value>,
+    ) -> model::Project {
+        let video_track = export_spec_fx_track("v1", "video", outer_video_clips);
+        let audio_track = export_spec_fx_track(
+            "a1",
+            "audio",
+            vec![export_spec_fx_clip("out-au", "m-out-au", "a1", 0.0, 6.0, 0.0)],
+        );
+        let mut value = serde_json::json!({
+            "id": "p-nest",
+            "name": "Nest Project",
+            "createdAt": 0,
+            "modifiedAt": 0,
+            "settings": {"width": 1920, "height": 1080, "frameRate": 30.0,
+                         "sampleRate": 48000, "channels": 2},
+            "mediaLibrary": {"items": []},
+            "timeline": {
+                "tracks": [video_track, audio_track],
+                "duration": 6.0,
+                "masterAudioRack": {"effects": [], "volume": 0.5, "pan": 0.0}
+            }
+        });
+        if !sequences.is_empty() {
+            value["sequences"] = serde_json::json!(sequences);
+        }
+        export_spec_fx_parse(value)
+    }
+
+    /// Outer timeline: pre `[0, 2)`, then a nest of `seq-inner`
+    /// `[2, 6)` (window 0..4 at speed 1).
+    fn export_spec_fx_simple_nested_project() -> model::Project {
+        export_spec_fx_nested_project(
+            vec![
+                export_spec_fx_clip("pre", "m-pre", "v1", 0.0, 2.0, 0.0),
+                export_spec_fx_nest_clip("nest", "seq-inner", "v1", 2.0, 4.0, 0.0),
+            ],
+            vec![export_spec_fx_inner_sequence()],
+        )
+    }
+
+    #[test]
+    fn export_specs_nested_simple_expands_specs_offset_and_audio() {
+        let project = export_spec_fx_simple_nested_project();
+        let (video, audio, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("simple nest extracts");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(video[0].source, PathBuf::from("media/m-pre.mp4"));
+        assert_eq!(
+            video[1],
+            ExportClipSpec {
+                source: PathBuf::from("media/m-in-a.mp4"),
+                in_sec: 0.0,
+                out_sec: 2.0,
+                timeline_start: 2.0,
+                width: 1280,
+                height: 720,
+                speed: 1.0,
+                fps: 30.0,
+                stabilization: None,
+                color_grading: None,
+                crop: None,
+                role: ClipRole::Base,
+            }
+        );
+        assert_eq!(video[2].source, PathBuf::from("media/m-in-b.mp4"));
+        assert_eq!(video[2].in_sec, 1.0);
+        assert_eq!(video[2].out_sec, 3.0);
+        assert_eq!(video[2].timeline_start, 4.0);
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
+        // The nested timeline's audio track rides the recursion's
+        // delegated mixdown, offset by the nest placement (gain 1:
+        // the nested timeline carries no master/track rack).
+        let nested_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-in-au.mp4"))
+            .expect("nested audio clip appended");
+        assert_eq!(nested_audio.timeline_start_sec, 2.0);
+        assert_eq!(nested_audio.source_in_sec, 0.0);
+        assert_eq!(nested_audio.source_out_sec, 4.0);
+        assert_eq!(nested_audio.speed, 1.0);
+        assert!((nested_audio.gain - 1.0).abs() < 1e-6, "gain {}", nested_audio.gain);
+    }
+
+    #[test]
+    fn export_specs_nested_gap_fill_inside_nest() {
+        // Inner gap [2, 3) between in-a and in-b.
+        let inner = export_spec_fx_sequence_json(
+            "seq-inner",
+            vec![export_spec_fx_track(
+                "iv1",
+                "video",
+                vec![
+                    export_spec_fx_clip("in-a", "m-in-a", "iv1", 0.0, 2.0, 0.0),
+                    export_spec_fx_clip("in-b", "m-in-b", "iv1", 3.0, 1.0, 0.0),
+                ],
+            )],
+        );
+        let project = export_spec_fx_nested_project(
+            vec![
+                export_spec_fx_clip("pre", "m-pre", "v1", 0.0, 2.0, 0.0),
+                export_spec_fx_nest_clip("nest", "seq-inner", "v1", 2.0, 4.0, 0.0),
+            ],
+            vec![inner],
+        );
+        // The base entry rejects the inner gap, named through the nest.
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("base entry must reject a gap inside the nest");
+        assert!(
+            err.contains("nested sequence seq-inner") && err.contains("gap"),
+            "{err}"
+        );
+        // The gap-filled entry black-fills it inside the nest.
+        let (video, _, _, _) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("gap-filled nest extracts");
+        assert_eq!(video.len(), 4, "{video:?}");
+        assert_eq!(video[1].timeline_start, 2.0);
+        assert_eq!(
+            video[2],
+            black_gap_export_spec(1.0, 4.0, 1280, 720, 30.0),
+            "black segment fills the inner gap at its outer placement"
+        );
+        assert_eq!(video[3].source, PathBuf::from("media/m-in-b.mp4"));
+        assert_eq!(video[3].timeline_start, 5.0);
+        assert_eq!(video[3].in_sec, 0.0);
+        assert_eq!(video[3].out_sec, 1.0);
+        assert!(build_concat_export_args(&video, Path::new("joined.mp4")).is_ok());
+    }
+
+    #[test]
+    fn export_specs_nested_cycle_rejected() {
+        // seq-a nests seq-b, seq-b nests seq-a: outer -> a -> b -> a.
+        let seq_a = export_spec_fx_sequence_json(
+            "seq-a",
+            vec![export_spec_fx_track(
+                "va",
+                "video",
+                vec![export_spec_fx_nest_clip("nest-b", "seq-b", "va", 0.0, 2.0, 0.0)],
+            )],
+        );
+        let seq_b = export_spec_fx_sequence_json(
+            "seq-b",
+            vec![export_spec_fx_track(
+                "vb",
+                "video",
+                vec![export_spec_fx_nest_clip("nest-a", "seq-a", "vb", 0.0, 2.0, 0.0)],
+            )],
+        );
+        let project = export_spec_fx_nested_project(
+            vec![export_spec_fx_nest_clip("nest-outer", "seq-a", "v1", 0.0, 2.0, 0.0)],
+            vec![seq_a, seq_b],
+        );
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("cyclic nest chain must fail");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(
+            err.contains("nested sequence cycle") && err.contains("seq-a"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_missing_sequence_rejected() {
+        let project = export_spec_fx_nested_project(
+            vec![export_spec_fx_nest_clip(
+                "nest",
+                "seq-missing",
+                "v1",
+                0.0,
+                2.0,
+                0.0,
+            )],
+            vec![],
+        );
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("missing nested sequence must fail");
+        assert!(err.starts_with("stage 'extract':"), "{err}");
+        assert!(
+            err.contains("nested sequence seq-missing") && err.contains("missing"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_nested_ranged_partial_rejected_wholly_outside_dropped() {
+        let project = export_spec_fx_simple_nested_project();
+        // Range (3, 6) cuts into the nest [2, 6): partial, rejected.
+        let err = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((3.0, 6.0)),
+        )
+        .expect_err("partially-overlapping nest must fail ranged");
+        assert!(
+            err.contains("nested sequence seq-inner")
+                && err.contains("partially overlaps")
+                && err.contains("export range"),
+            "{err}"
+        );
+        // Range (0, 2) excludes the nest entirely (boundary touch):
+        // it still expands/validates, then drops in the range trim.
+        let (video, _, duration, _) = export_specs_from_project_ranged(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+            Some((0.0, 2.0)),
+        )
+        .expect("range excluding the nest extracts");
+        assert_eq!(video.len(), 1, "{video:?}");
+        assert_eq!(video[0].source, PathBuf::from("media/m-pre.mp4"));
+        assert_eq!(duration, 2.0);
+    }
+
+    #[test]
+    fn export_specs_nested_speed_scaled_duration_math() {
+        // Nest at speed 2: timeline duration 2 over the 0..4 source
+        // window; inner 2s specs compress to 1s each at speed 2.
+        let mut nest = export_spec_fx_nest_clip("nest", "seq-inner", "v1", 2.0, 2.0, 0.0);
+        nest["outPoint"] = serde_json::json!(4.0);
+        nest["speed"] = serde_json::json!(2.0);
+        let project = export_spec_fx_nested_project(
+            vec![
+                export_spec_fx_clip("pre", "m-pre", "v1", 0.0, 2.0, 0.0),
+                nest,
+            ],
+            vec![export_spec_fx_inner_sequence()],
+        );
+        let (video, audio, _, _) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("speed-2 nest extracts");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(video[1].source, PathBuf::from("media/m-in-a.mp4"));
+        assert_eq!(video[1].speed, 2.0);
+        assert_eq!(video[1].timeline_start, 2.0);
+        assert_eq!(video[1].in_sec, 0.0);
+        assert_eq!(video[1].out_sec, 2.0);
+        assert_eq!((video[1].out_sec - video[1].in_sec) / video[1].speed, 1.0);
+        assert_eq!(video[2].source, PathBuf::from("media/m-in-b.mp4"));
+        assert_eq!(video[2].speed, 2.0);
+        assert_eq!(video[2].timeline_start, 3.0);
+        assert_eq!(video[2].in_sec, 1.0);
+        assert_eq!(video[2].out_sec, 3.0);
+        // Nested audio scales the same way: speed 2, 4s of source
+        // over 2s of timeline starting at the nest placement.
+        let nested_audio = audio
+            .iter()
+            .find(|clip| clip.source == PathBuf::from("media/m-in-au.mp4"))
+            .expect("nested audio clip appended");
+        assert_eq!(nested_audio.timeline_start_sec, 2.0);
+        assert_eq!(nested_audio.speed, 2.0);
+        assert_eq!(nested_audio.effective_duration_sec(), 2.0);
+        assert_eq!(nested_audio.source_out_sec, 4.0);
+    }
+
+    #[test]
+    fn export_specs_nested_multi_track_inside_rejected() {
+        let inner = export_spec_fx_sequence_json(
+            "seq-inner",
+            vec![
+                export_spec_fx_track(
+                    "iv1",
+                    "video",
+                    vec![export_spec_fx_clip("in-a", "m-in-a", "iv1", 0.0, 4.0, 0.0)],
+                ),
+                export_spec_fx_track(
+                    "iv2",
+                    "video",
+                    vec![export_spec_fx_clip("in-b", "m-in-b", "iv2", 0.0, 4.0, 0.0)],
+                ),
+            ],
+        );
+        let project = export_spec_fx_nested_project(
+            vec![export_spec_fx_nest_clip("nest", "seq-inner", "v1", 0.0, 4.0, 0.0)],
+            vec![inner],
+        );
+        let err = export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("multi-track nested sequence must fail");
+        assert!(
+            err.contains("nested sequence seq-inner: multi-track compositing not supported yet"),
+            "{err}"
+        );
     }
 }
