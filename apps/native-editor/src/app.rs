@@ -29544,6 +29544,18 @@ impl eframe::App for NativeEditorApp {
                 }
             }
             self.surface_was_maximized = now_maximized;
+            // T2660 follow-up: egui repaints reactively, so on an
+            // idle Welcome the frame counter can starve below the
+            // frame-30 grow and the heal never starts (verified
+            // live: zero probe lines after 15s). Request repaints
+            // until the cycle completes (bounded: Done or the
+            // frame cap), never while maximized (counters freeze).
+            if !now_maximized
+                && self.surface_frame_count <= 240
+                && self.surface_heal_cycle.phase != SurfaceHealPhase::Done
+            {
+                ctx.request_repaint();
+            }
         }
         // T2276: re-assert the timeline focus lock first in the
         // pass (editor screen only — the canvas registry is stale
