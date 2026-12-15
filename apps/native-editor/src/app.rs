@@ -2675,7 +2675,7 @@ pub(crate) struct MulticamTileTarget {
 type IndexedMulticamTile<'a> = (
     usize,
     &'a MulticamTileTarget,
-    &'a Option<(egui::TextureId, egui::Vec2)>,
+    &'a Option<(egui::TextureId, egui::Vec2, egui::Rect)>,
 );
 
 /// In-flight live multicam cut recording (T2504): the native twin of
