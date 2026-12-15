@@ -35,11 +35,15 @@
 //!   fixed-audio helpers [`fixed_audio_runs`] /
 //!   [`fixed_audio_clip_from_run`] / [`fixed_audio_clip_id`]
 //!   (`fixed-audio.ts:162,197-280`).
+//! - Executor post-action reconcile (T2495):
+//!   [`reconcile_multicam_audio`] (`fixed-audio.ts:289-341`) —
+//!   re-derives every fixed source from the picture clips as they
+//!   are now, reusing prior derived clips by sorted index so their
+//!   ids/volume/metadata survive edits (web also keeps effects
+//!   there; see Deviations).
 //!
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
-//! `reconcileMulticamAudio` (`fixed-audio.ts:289-341`, the executor's
-//! after-every-action re-derivation that preserves prior clips'
-//! ids/effects/volume); the record/insert-time rebuild invocations
+//! the record/insert-time rebuild invocations
 //! web makes internally (`source.ts:365,486-489`) — those stay an
 //! app-side follow-up: the caller runs [`rebuild_multicam_audio`]
 //! after [`record_multicam_cuts`] / [`insert_multicam_clip`] for a
@@ -174,6 +178,43 @@
 //!   callers that only snapshot a clip for switching must still
 //!   fill them (the app's switch snapshot is the one construction
 //!   outside this module).
+//! - Reconcile deviations (T2495, forced by the plain-data shape):
+//!   web filters to Fixed sources only (`fixed-audio.ts:290,295-296`),
+//!   so a Follow source is skipped entirely by
+//!   [`reconcile_multicam_audio`] — stripping derived clips and
+//!   restoring picture `volume` 1 on a mode switch is
+//!   [`rebuild_multicam_audio`]'s job via [`set_multicam_audio_mode`]
+//!   (T2484), not reconcile's; a fixed angle id that does not
+//!   resolve likewise skips the source untouched. The
+//!   `source_filter` parameter is the native addition (web
+//!   reconciles every fixed source); `None` processes them in
+//!   slice order, sequentially against the evolving clip vec as
+//!   web's loop does (`:293-339`). Prior matching is web's
+//!   sorted-index pairing (`existing[i]` becomes run `i`,
+//!   `:325`), NOT run-start identity: a prior keeps its id, its
+//!   `volume` and its whole `metadata` value, while `mediaId`,
+//!   `trackId`, start/duration/in/out are overwritten from the run
+//!   (`fixedAudioClipFromRun`, `:261-279`). Web additionally keeps
+//!   effects/audioEffects/transform/keyframes from the prior —
+//!   [`PlainClip`] has no such fields, so preservation is limited
+//!   to the fields present (id/volume/metadata). Web mints a
+//!   random `track_<uuid>` when no `"Multicam Audio"` track exists
+//!   (`:15,324`); with no uuid dep and no caller track-id argument
+//!   in this signature the fallback is the deterministic
+//!   `track_multicam_audio_<sourceId>` on the next track index
+//!   (an existing derived clip's track, else a clip on a named
+//!   `"Multicam Audio"` audio track, wins first, `:323-324`). There
+//!   is no locked-track check in web's reconcile or its executor
+//!   wrapper (`action-executor.ts:561-566`): locked picture and
+//!   derived clips are silenced/replaced/removed exactly like
+//!   unlocked ones (the locked refusal lives only in
+//!   [`set_multicam_audio_mode`], `source.ts:544-545`). On the flat
+//!   vec, changed runs' clips are appended at the end in run
+//!   order (as in [`rebuild_multicam_audio`]) rather than
+//!   inserted and sorted inside a track's clip list (`:332-335`);
+//!   unchanged runs leave prior derived clips untouched in place.
+//!   The unchanged comparison also drops web's retime-key check
+//!   (`:313`): native runs/clips carry no retime (T2484 subset).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1820,6 +1861,233 @@ pub fn set_multicam_audio_mode(
     }
     rebuild_multicam_audio(clips, sources, source_id, &mode, audio_track_id);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Executor post-action reconcile (fixed-audio.ts:253-341; T2495)
+// ---------------------------------------------------------------------------
+
+/// The track a derived clip lands on, as the flat vec can express it:
+/// web carries only the track id (`fixedAudioClipFromRun`'s
+/// `trackId` argument, `fixed-audio.ts:256`) and the track object
+/// supplies kind/name/lock; here those ride on the representative
+/// clip the id was taken from (module deviations).
+#[derive(Debug, Clone)]
+struct DerivedAudioTrack {
+    track_id: String,
+    track_index: usize,
+    track_locked: bool,
+    track_kind: String,
+    track_name: String,
+}
+
+impl DerivedAudioTrack {
+    fn from_clip(clip: &PlainClip) -> Self {
+        Self {
+            track_id: clip.track_id.clone(),
+            track_index: clip.track_index,
+            track_locked: clip.track_locked,
+            track_kind: clip.track_kind.clone(),
+            track_name: clip.track_name.clone(),
+        }
+    }
+}
+
+/// The derived clip for one run, reusing `prior` when web would
+/// (`fixedAudioClipFromRun` with `prior`, `fixed-audio.ts:261-279`):
+/// media/track/start/duration/in/out come from the run and target
+/// track, while the prior's id, `volume` and whole metadata value
+/// survive. Web also keeps the prior's effects/transform/keyframes
+/// there; `PlainClip` has no such fields (see module deviations).
+/// Without a prior this is exactly [`fixed_audio_clip_from_run`].
+fn fixed_audio_clip_from_run_with_prior(
+    run: &FixedAudioRun,
+    fixed_angle: &MulticamAngle,
+    track: &DerivedAudioTrack,
+    source_id: &str,
+    index: usize,
+    prior: Option<&PlainClip>,
+) -> PlainClip {
+    let mut clip = fixed_audio_clip_from_run(
+        run,
+        fixed_angle,
+        &track.track_id,
+        track.track_index,
+        source_id,
+        index,
+    );
+    clip.track_locked = track.track_locked;
+    clip.track_kind = track.track_kind.clone();
+    clip.track_name = track.track_name.clone();
+    if let Some(prior) = prior {
+        clip.id = prior.id.clone();
+        clip.volume = prior.volume;
+        clip.metadata = prior.metadata.clone();
+    }
+    clip
+}
+
+/// Re-derive every fixed-audio source's derived clips from the
+/// picture clips as they are NOW (`reconcileMulticamAudio`,
+/// `fixed-audio.ts:289-341`): the executor's post-action step, run
+/// after every action (and undo/redo) so a moved, trimmed, slipped,
+/// split, switched or recorded picture stays sample-locked.
+///
+/// Semantics mirror web source by source, in slice order against
+/// the evolving `clips`:
+///
+/// - Only sources in Fixed mode are touched (the filter);
+///   `source_filter = Some(id)` scopes to that one source
+///   (native addition — web has no filter). A fixed angle id that
+///   does not resolve skips the source untouched (`:295-296`), as
+///   does a source with neither picture refs nor existing derived
+///   clips (`:301`).
+/// - Runs come from [`fixed_audio_runs`] over the source's
+///   resolved picture clips. When the existing derived clips
+///   (sorted by start time) already match the runs
+///   media/start/duration/in/out within `1e-9` (`:303-315`, minus
+///   web's retime key — no native retime), the derived clips are
+///   left byte-identical in place; only unsilenced picture clips
+///   are still silenced to `volume` 0 (`:316-322`).
+/// - Otherwise prior derived clips are reused BY SORTED INDEX
+///   (`existing[i]` for run `i`, `:325`): the made clip keeps the
+///   prior's id, `volume` and metadata extras while its
+///   media/timing/track are overwritten from the run. Priors
+///   beyond the run count are stale and drop; runs beyond the
+///   prior count get fresh deterministic clips
+///   (`mcaudio_<source>_<index>`, volume 1). The made clips land
+///   on the first prior's track, else an existing `"Multicam
+///   Audio"` audio track's, else a new deterministic fallback
+///   track (`:323-324`; see module deviations).
+/// - There is no locked-track refusal and no error path: web's
+///   reconcile and its executor wrapper
+///   (`action-executor.ts:561-566`) ignore track locks (the gate
+///   is [`set_multicam_audio_mode`]'s, `source.ts:544-545`), so
+///   locked picture/derived clips are silenced, replaced and
+///   removed exactly like unlocked ones. Follow sources are
+///   likewise skipped, never stripped here (`:290`; stripping on
+///   a mode switch is [`rebuild_multicam_audio`]'s job).
+///
+/// Idempotent: a second pass over the result changes nothing
+/// clip-for-clip (the native analogue of web's same-object return
+/// for an already-consistent project, `audio-lock.test.ts:152-157`).
+pub fn reconcile_multicam_audio(
+    clips: &mut Vec<PlainClip>,
+    sources: &[MulticamSource],
+    source_filter: Option<&str>,
+) {
+    // Fixed sources only, fixed angle resolved up front (web
+    // re-checks per source from the evolving project; the stored
+    // modes never change during a pass, so resolving here is the
+    // same set). Unresolvable fixed angles drop out (skip, `:296`).
+    let targets: Vec<(String, MulticamAngle)> = sources
+        .iter()
+        .filter(|source| source_filter.map_or(true, |id| source.id == id))
+        .filter_map(|source| match &source.audio {
+            MulticamAudioMode::Fixed { angle_id } => source
+                .angles
+                .iter()
+                .find(|angle| &angle.id == angle_id)
+                .map(|angle| (source.id.clone(), angle.clone())),
+            MulticamAudioMode::Follow => None,
+        })
+        .collect();
+    for (source_id, fixed_angle) in &targets {
+        let prepared = {
+            let refs = list_multicam_clips(clips.as_slice(), sources, Some(source_id.as_str()));
+            let mut existing: Vec<PlainClip> = clips
+                .iter()
+                .filter(|clip| {
+                    clip.metadata
+                        .as_ref()
+                        .and_then(clip_multicam_audio_tag)
+                        .as_deref()
+                        == Some(source_id.as_str())
+                })
+                .cloned()
+                .collect();
+            existing.sort_by(|a, b| {
+                a.start_time
+                    .partial_cmp(&b.start_time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if refs.is_empty() && existing.is_empty() {
+                None
+            } else {
+                let runs = fixed_audio_runs(&refs, fixed_angle);
+                let ref_ids: BTreeSet<String> =
+                    refs.iter().map(|clip_ref| clip_ref.clip.id.clone()).collect();
+                let silenced = refs.iter().all(|clip_ref| clip_ref.clip.volume == 0.0);
+                Some((ref_ids, silenced, runs, existing))
+            }
+        };
+        let Some((ref_ids, silenced, runs, existing)) = prepared else {
+            continue;
+        };
+        let unchanged = existing.len() == runs.len()
+            && existing.iter().zip(runs.iter()).all(|(clip, run)| {
+                clip.media_id == fixed_angle.media_id
+                    && (clip.start_time - run.start).abs() <= 1e-9
+                    && (clip.duration - run.duration).abs() <= 1e-9
+                    && (clip.in_point - run.in_point).abs() <= 1e-9
+                    && (clip.out_point - run.out_point).abs() <= 1e-9
+            });
+        if unchanged && silenced {
+            continue;
+        }
+        if !silenced {
+            for clip in clips.iter_mut() {
+                if ref_ids.contains(&clip.id) && clip.volume != 0.0 {
+                    clip.volume = 0.0;
+                }
+            }
+        }
+        if unchanged {
+            continue;
+        }
+        // Web's audio track (`:323-324`): the first existing derived
+        // clip's track, else a named "Multicam Audio" audio track.
+        // The flat vec shows a track only through its clips, so
+        // capture it before dropping the priors (T2484 pattern).
+        let track = if let Some(first) = existing.first() {
+            DerivedAudioTrack::from_clip(first)
+        } else if let Some(named) = clips.iter().find(|clip| {
+            clip.track_kind == "audio" && clip.track_name == MULTICAM_AUDIO_TRACK_NAME
+        }) {
+            DerivedAudioTrack::from_clip(named)
+        } else {
+            DerivedAudioTrack {
+                track_id: format!("track_multicam_audio_{source_id}"),
+                track_index: clips
+                    .iter()
+                    .map(|clip| clip.track_index)
+                    .max()
+                    .map_or(0, |index| index + 1),
+                track_locked: false,
+                track_kind: "audio".to_string(),
+                track_name: MULTICAM_AUDIO_TRACK_NAME.to_string(),
+            }
+        };
+        let made: Vec<PlainClip> = runs
+            .iter()
+            .enumerate()
+            .map(|(index, run)| {
+                fixed_audio_clip_from_run_with_prior(
+                    run,
+                    fixed_angle,
+                    &track,
+                    source_id,
+                    index,
+                    existing.get(index),
+                )
+            })
+            .collect();
+        let drop_ids: BTreeSet<String> = existing.iter().map(|clip| clip.id.clone()).collect();
+        if !drop_ids.is_empty() {
+            clips.retain(|clip| !drop_ids.contains(&clip.id));
+        }
+        clips.extend(made);
+    }
 }
 
 #[cfg(test)]
@@ -3537,5 +3805,416 @@ mod tests {
             }]
         );
         assert_eq!(fixed_audio_clip_id("mcsrc_1", 3), "mcaudio_mcsrc_1_3");
+    }
+
+    // --- reconcileMulticamAudio (fixed-audio.ts:289-341; T2495) ---
+    // Ported from audio-lock.test.ts:122-157 (moved clip drift,
+    // preserve ids+user volume across edits, follow/already-locked
+    // no-op) and w9-composition.test.ts:295-297 (idempotence).
+    // Web asserts same-object returns; the &mut native analogue is
+    // clip-for-clip Vec equality below.
+
+    fn fixed_take1_sources() -> Vec<MulticamSource> {
+        let mut source = created_take1();
+        source.audio = fixed_a3();
+        vec![source]
+    }
+
+    /// Two timeline- and shared-contiguous a1 pieces (shared
+    /// 1.5..9.5 over timeline 0..8): fixed a3 (offset 0.5)
+    /// derives one run, start 0, duration 8, cam3 media 1.0..9.0.
+    fn two_piece_picture() -> Vec<PlainClip> {
+        vec![
+            tagged_clip("c1", "cam1", "a1", 1.5, 5.5, 0.0),
+            tagged_clip("c2", "cam1", "a1", 5.5, 9.5, 4.0),
+        ]
+    }
+
+    fn derived_sorted<'a>(clips: &'a [PlainClip], source_id: &str) -> Vec<&'a PlainClip> {
+        let mut derived = derived_audio_clips(clips, source_id);
+        derived.sort_by(|a, b| {
+            a.start_time
+                .partial_cmp(&b.start_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        derived
+    }
+
+    #[test]
+    fn reconcile_creates_missing_derived_silences_and_is_idempotent() {
+        let sources = fixed_take1_sources();
+        let mut clips = two_piece_picture();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        // Picture clips silenced for the fixed source.
+        let refs = list_multicam_clips(&clips, &sources, Some("mcsrc_1"));
+        assert!(refs.iter().all(|clip_ref| clip_ref.clip.volume == 0.0));
+        // Missing derived clip created fresh on the fallback track
+        // (web mints `track_<uuid>`; native fallback is documented).
+        let derived = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived.len(), 1);
+        let audio = derived[0];
+        assert_eq!(audio.id, "mcaudio_mcsrc_1_0");
+        assert_eq!(audio.media_id, "cam3");
+        assert_eq!(audio.start_time, 0.0);
+        assert_eq!(audio.duration, 8.0);
+        assert_eq!(audio.in_point, 1.0);
+        assert_eq!(audio.out_point, 9.0);
+        assert_eq!(audio.volume, 1.0);
+        assert_eq!(audio.metadata, Some(json!({ "multicamAudio": "mcsrc_1" })));
+        assert_eq!(audio.track_id, "track_multicam_audio_mcsrc_1");
+        assert_eq!(audio.track_index, 1);
+        assert_eq!(audio.track_kind, "audio");
+        assert_eq!(audio.track_name, "Multicam Audio");
+        // Idempotent clip-for-clip, filtered or not, unknown filter.
+        let once = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, once);
+        reconcile_multicam_audio(&mut clips, &sources, Some("mcsrc_1"));
+        assert_eq!(clips, once);
+        reconcile_multicam_audio(&mut clips, &sources, Some("gone"));
+        assert_eq!(clips, once);
+    }
+
+    #[test]
+    fn reconcile_preserves_prior_id_volume_metadata_by_sorted_index() {
+        let sources = fixed_take1_sources();
+        let mut clips = two_piece_picture();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        // User-customise the derived clip (audio-lock.test.ts:135).
+        let prior = clips
+            .iter_mut()
+            .find(|clip| {
+                clip.metadata
+                    .as_ref()
+                    .and_then(clip_multicam_audio_tag)
+                    .as_deref()
+                    == Some("mcsrc_1")
+            })
+            .unwrap();
+        prior.id = "user-audio".to_string();
+        prior.volume = 0.5;
+        prior
+            .metadata
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("userNote".to_string(), json!("keep-me"));
+        let prior_before = prior.clone();
+
+        // Unrelated edit: a plain clip elsewhere. Runs unchanged and
+        // picture already silenced, so the prior is untouched in
+        // place (web's unchanged fast path, fixed-audio.ts:317).
+        let mut unrelated = tagged_clip("unrelated", "broll", "a1", 0.0, 2.0, 20.0);
+        unrelated.metadata = None;
+        unrelated.volume = 0.9;
+        let unrelated_before = unrelated.clone();
+        clips.push(unrelated);
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(derived_sorted(&clips, "mcsrc_1")[0], &prior_before);
+        assert_eq!(
+            clips.iter().find(|clip| clip.id == "unrelated").unwrap(),
+            &unrelated_before
+        );
+        assert_eq!(
+            clips.iter().position(|clip| clip.id == "user-audio"),
+            Some(2)
+        );
+
+        // An edit restores picture volume (a switch stamps 1):
+        // reconcile re-silences it and still leaves the prior alone
+        // (`if (unchanged) continue`, fixed-audio.ts:318-322).
+        clips[0].volume = 1.0;
+        clips[1].volume = 1.0;
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert!(list_multicam_clips(&clips, &sources, Some("mcsrc_1"))
+            .iter()
+            .all(|clip_ref| clip_ref.clip.volume == 0.0));
+        assert_eq!(derived_sorted(&clips, "mcsrc_1")[0], &prior_before);
+
+        // Run-changing edit: both pieces move +10 (audio-lock
+        // moved-clip drift). The run start moves 0 -> 10, yet the
+        // prior is reused: pairing is by sorted index
+        // (`existing[i]`, fixed-audio.ts:325), not by run start.
+        clips[0].start_time = 10.0;
+        clips[1].start_time = 14.0;
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        let derived = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].id, "user-audio");
+        assert_eq!(derived[0].volume, 0.5);
+        assert_eq!(derived[0].start_time, 10.0);
+        assert_eq!(derived[0].duration, 8.0);
+        assert_eq!(derived[0].in_point, 1.0);
+        assert_eq!(derived[0].out_point, 9.0);
+        let metadata = derived[0].metadata.as_ref().unwrap();
+        assert_eq!(metadata["userNote"], json!("keep-me"));
+        assert_eq!(metadata["multicamAudio"], json!("mcsrc_1"));
+
+        // A timeline gap splits the run: index 0 keeps the prior,
+        // the missing second run gets a fresh deterministic clip.
+        clips[1].start_time = 15.0;
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        let derived = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived.len(), 2);
+        assert_eq!(derived[0].id, "user-audio");
+        assert_eq!(derived[0].volume, 0.5);
+        assert_eq!(
+            (derived[0].start_time, derived[0].duration, derived[0].in_point, derived[0].out_point),
+            (10.0, 4.0, 1.0, 5.0)
+        );
+        assert_eq!(derived[1].id, "mcaudio_mcsrc_1_1");
+        assert_eq!(derived[1].volume, 1.0);
+        assert_eq!(
+            (derived[1].start_time, derived[1].duration, derived[1].in_point, derived[1].out_point),
+            (15.0, 4.0, 5.0, 9.0)
+        );
+        assert_eq!(
+            derived[1].metadata,
+            Some(json!({ "multicamAudio": "mcsrc_1" }))
+        );
+        // Sample lock at timeline 16: audio heard shared time
+        // 5.0 + (16-15) + cam3 offset 0.5 = 6.5, the picture's
+        // shared time 5.5 + (16-15) + cam1 offset 0 = 6.5.
+        assert_eq!(
+            derived[1].in_point + (16.0 - derived[1].start_time) + 0.5,
+            5.5 + (16.0 - clips[1].start_time)
+        );
+        let once = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, once);
+    }
+
+    #[test]
+    fn reconcile_drops_stale_priors_beyond_runs_and_when_picture_gone() {
+        let sources = fixed_take1_sources();
+        let mut clips = two_piece_picture();
+        for clip in &mut clips {
+            clip.volume = 0.0;
+        }
+        let volumes = [0.2, 0.3, 0.4];
+        let stale: Vec<PlainClip> = (0..3)
+            .map(|index| {
+                let mut clip = fixed_audio_clip_from_run(
+                    &FixedAudioRun {
+                        start: index as f64,
+                        duration: 1.0,
+                        in_point: 0.0,
+                        out_point: 1.0,
+                    },
+                    &sources[0].angles[2],
+                    "audio1",
+                    1,
+                    "mcsrc_1",
+                    index + 7,
+                );
+                clip.id = format!("stale{index}");
+                clip.volume = volumes[index];
+                clip
+            })
+            .collect();
+        clips.extend(stale);
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        // One run: index 0's prior is reused (and retimed to the
+        // run), the other two priors are stale and drop.
+        let derived = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].id, "stale0");
+        assert_eq!(derived[0].volume, 0.2);
+        assert_eq!(derived[0].track_id, "audio1");
+        assert_eq!(derived[0].track_index, 1);
+        assert_eq!(
+            (
+                derived[0].start_time,
+                derived[0].duration,
+                derived[0].in_point,
+                derived[0].out_point
+            ),
+            (0.0, 8.0, 1.0, 9.0)
+        );
+        assert_eq!(clips.len(), 3);
+        // No picture refs left: existing derived clips still drop
+        // (web only skips when BOTH are empty, fixed-audio.ts:301).
+        clips.retain(|clip| clip.id == "stale0");
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert!(clips.is_empty());
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert!(clips.is_empty());
+    }
+
+    #[test]
+    fn reconcile_skips_follow_and_unresolvable_fixed_like_web() {
+        // Follow-mode strip + volume restore is rebuild's job via
+        // setMulticamAudioMode (source.ts:516-523,544-547; T2484);
+        // reconcile (fixed-only filter, fixed-audio.ts:290) then
+        // no-ops (audio-lock.test.ts:152-156).
+        let mut sources = fixed_take1_sources();
+        let mut clips = two_piece_picture();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        set_multicam_audio_mode(
+            &mut sources,
+            &mut clips,
+            "mcsrc_1",
+            MulticamAudioMode::Follow,
+            "track_unused",
+        )
+        .unwrap();
+        assert!(derived_audio_clips(&clips, "mcsrc_1").is_empty());
+        assert!(list_multicam_clips(&clips, &sources, Some("mcsrc_1"))
+            .iter()
+            .all(|clip_ref| clip_ref.clip.volume == 1.0));
+        let follow_state = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, follow_state);
+        // A stale derived clip injected after the switch is NOT
+        // reconciled away in follow mode — web skips the source.
+        let stale = fixed_audio_clip_from_run(
+            &FixedAudioRun {
+                start: 99.0,
+                duration: 1.0,
+                in_point: 0.0,
+                out_point: 1.0,
+            },
+            &sources[0].angles[2],
+            "audio1",
+            1,
+            "mcsrc_1",
+            0,
+        );
+        clips[0].volume = 0.0;
+        clips.push(stale);
+        let injected = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, injected);
+
+        // Fixed with an unresolvable angle: skipped untouched
+        // (fixed-audio.ts:295-296) — stale prior and picture
+        // volumes both preserved.
+        let mut sources2 = vec![created_take1()];
+        sources2[0].audio = MulticamAudioMode::Fixed {
+            angle_id: "zz".to_string(),
+        };
+        let mut clips2 = two_piece_picture();
+        let mut stale2 = fixed_audio_clip_from_run(
+            &FixedAudioRun {
+                start: 99.0,
+                duration: 1.0,
+                in_point: 0.0,
+                out_point: 1.0,
+            },
+            &sources2[0].angles[2],
+            "audio1",
+            1,
+            "mcsrc_1",
+            0,
+        );
+        stale2.volume = 0.5;
+        clips2.push(stale2);
+        let before = clips2.clone();
+        reconcile_multicam_audio(&mut clips2, &sources2, None);
+        assert_eq!(clips2, before);
+    }
+
+    #[test]
+    fn reconcile_processes_locked_tracks_like_web() {
+        // Neither fixed-audio.ts:289-341 nor the executor wrapper
+        // (action-executor.ts:561-566) checks track locks; the
+        // locked refusal is only in setMulticamAudioMode
+        // (source.ts:544-545). Reconcile therefore silences and
+        // replaces locked clips exactly like unlocked ones.
+        let sources = fixed_take1_sources();
+        let mut clips = two_piece_picture();
+        for clip in &mut clips {
+            clip.track_locked = true;
+        }
+        let mut stale = fixed_audio_clip_from_run(
+            &FixedAudioRun {
+                start: 99.0,
+                duration: 1.0,
+                in_point: 0.0,
+                out_point: 1.0,
+            },
+            &sources[0].angles[2],
+            "audio1",
+            1,
+            "mcsrc_1",
+            0,
+        );
+        stale.id = "locked-audio".to_string();
+        stale.volume = 0.5;
+        stale.track_locked = true;
+        clips.push(stale);
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert!(list_multicam_clips(&clips, &sources, Some("mcsrc_1"))
+            .iter()
+            .all(|clip_ref| clip_ref.clip.volume == 0.0));
+        let derived = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].id, "locked-audio");
+        assert_eq!(derived[0].volume, 0.5);
+        assert_eq!(derived[0].start_time, 0.0);
+        assert_eq!(derived[0].duration, 8.0);
+        assert!(derived[0].track_locked);
+        let once = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, once);
+    }
+
+    #[test]
+    fn reconcile_filter_scopes_one_source_and_reuses_named_audio_track() {
+        let mut first = created_take1();
+        first.audio = fixed_a3();
+        let mut second = first.clone();
+        second.id = "mcsrc_2".to_string();
+        let sources = vec![first, second];
+        let mut pic2 = tagged_clip("d1", "cam1", "a1", 1.5, 5.5, 0.0);
+        pic2.metadata = Some(json!({
+            "multicam": { "sourceId": "mcsrc_2", "angleId": "a1" }
+        }));
+        pic2.track_id = "track2".to_string();
+        pic2.track_index = 1;
+        pic2.track_kind = "video".to_string();
+        pic2.track_name = "Video 2".to_string();
+        let mut clips = vec![tagged_clip("c1", "cam1", "a1", 1.5, 5.5, 0.0), pic2];
+
+        // Scoped pass touches only mcsrc_2.
+        reconcile_multicam_audio(&mut clips, &sources, Some("mcsrc_2"));
+        assert_eq!(
+            list_multicam_clips(&clips, &sources, Some("mcsrc_1"))[0]
+                .clip
+                .volume,
+            1.0
+        );
+        assert!(derived_audio_clips(&clips, "mcsrc_1").is_empty());
+        assert_eq!(
+            list_multicam_clips(&clips, &sources, Some("mcsrc_2"))[0]
+                .clip
+                .volume,
+            0.0
+        );
+        let derived2 = derived_sorted(&clips, "mcsrc_2");
+        assert_eq!(derived2.len(), 1);
+        assert_eq!(derived2[0].track_id, "track_multicam_audio_mcsrc_2");
+        assert_eq!(derived2[0].track_index, 2);
+        let derived2_before = derived2[0].clone();
+
+        // Full pass: mcsrc_1 lands on the now-existing named
+        // "Multicam Audio" track (fixed-audio.ts:324 second clause)
+        // instead of its own fallback, and mcsrc_2 is untouched.
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(
+            list_multicam_clips(&clips, &sources, Some("mcsrc_1"))[0]
+                .clip
+                .volume,
+            0.0
+        );
+        let derived1 = derived_sorted(&clips, "mcsrc_1");
+        assert_eq!(derived1.len(), 1);
+        assert_eq!(derived1[0].track_id, derived2_before.track_id);
+        assert_eq!(derived1[0].track_index, derived2_before.track_index);
+        assert_eq!(derived_sorted(&clips, "mcsrc_2")[0], &derived2_before);
+        let once = clips.clone();
+        reconcile_multicam_audio(&mut clips, &sources, None);
+        assert_eq!(clips, once);
     }
 }
