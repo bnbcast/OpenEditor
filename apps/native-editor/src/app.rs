@@ -24310,6 +24310,7 @@ impl NativeEditorApp {
         merged.crop = None;
         merged.blend = None;
         merged.anchor = None;
+        merged.warp = None;
         merged.speed_keyframes.clear();
         merged
     }
@@ -28310,6 +28311,14 @@ impl NativeEditorApp {
         // thirds+centre block below is deleted, so no double
         // paint). Paint-only: `set_guides` never re-grabs.
         self.preview.set_guides(self.guides_state);
+        // T2682: feed the planar anchor quad (paint-only overlay;
+        // drags write back via take_planar_quad_edit after ui()).
+        self.preview.set_planar_quad(
+            self.inspector_props
+                .as_ref()
+                .and_then(|props| props.planar.as_ref())
+                .map(|planar| planar.anchor_fractions()),
+        );
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):
@@ -29337,6 +29346,21 @@ impl NativeEditorApp {
                     }
                     self.multicam_tile_panes.clear();
                     self.preview.ui(ui);
+                    // T2682: consume a planar-quad drag (after ui,
+                    // before next frame's feed clears the flag).
+                    if let Some(fractions) = self.preview.take_planar_quad_edit() {
+                        self.planar_anchor_override = Some(fractions);
+                        if let Some(planar) =
+                            self.inspector_props.as_mut().and_then(|p| p.planar.as_mut())
+                        {
+                            planar.anchor_corners = [
+                                (fractions[0], fractions[1]),
+                                (fractions[2], fractions[3]),
+                                (fractions[4], fractions[5]),
+                                (fractions[6], fractions[7]),
+                            ];
+                        }
+                    }
                 }
             });
             // T2503 tile click: switch the row clip to the clicked
