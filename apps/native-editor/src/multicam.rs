@@ -2418,7 +2418,7 @@ pub fn decimate_for_sync(
         return Vec::new();
     }
     let available_f = (seconds * sample_rate).floor();
-    let available = if !(available_f > 0.0) {
+    let available = if available_f.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         0usize
     } else if available_f >= samples.len() as f64 {
         samples.len()
@@ -2426,7 +2426,7 @@ pub fn decimate_for_sync(
         available_f as usize
     };
     let out_length_f = ((available as f64 / sample_rate) * rate).floor();
-    let out_length = if !(out_length_f > 0.0) {
+    let out_length = if out_length_f.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         0usize
     } else {
         out_length_f as usize
@@ -2667,7 +2667,7 @@ pub fn resample_at(
         return Vec::new();
     }
     let length_f = (duration * target_rate).floor();
-    let length = if !(length_f > 0.0) {
+    let length = if length_f.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         0usize
     } else {
         length_f as usize
