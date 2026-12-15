@@ -62,10 +62,12 @@
 //!   `crate::export` stage runners (mixdown, optional loudness, video
 //!   -- with optional caption burn-in inside it when the plan carries
 //!   a [`BurnInPlan`] (T2534), and with a [`LutPlan`] carrier
-//!   probe-gated for `lut3d` at the same stage (T2548; the segment
-//!   runner in `crate::export` is the STOP-report follow-up, so a
-//!   full-strength LUT hard-fails named rather than silently
-//!   dropping) -- mux, finish) for one extracted plan
+//!   probe-gated for `lut3d` at the same stage (T2548; the
+//!   lut+burn-in segment runners in `crate::export` landed in
+//!   T2551 for both the concat and the xfade graphs -- lut3d
+//!   spliced before `subtitles` -- and the queue selects them
+//!   here, T2561, so xfade+burn-in and xfade+LUT compose instead
+//!   of hard-failing) -- mux, finish) for one extracted plan
 //!   under one temp dir, maps
 //!   observer-reported stage-local fractions (plus stage-endpoint
 //!   floors) onto `Running{progress01}` with the spec weights
@@ -2811,15 +2813,15 @@ impl ExportRunner {
     /// caption burn-in inside it, T2534: only when the plan carries
     /// a [`BurnInPlan`] -- the ASS sidecar is written to the temp
     /// dir's deterministic `captions.ass` path and the observed
-    /// burn-in concat runner runs; burn-in with active xfade joins
-    /// hard-fails named at `'video'`, never silently dropped; with
-    /// optional LUT grading, T2548: only when the plan carries a
-    /// [`LutPlan`] -- pre-stage validation resolves the
-    /// `crate::color` `lut3d` segment, probe-gates the `lut3d`
-    /// filter, and hard-fails named at `'video'` (xfade combination,
-    /// and -- pending the `crate::export` segment runner -- any
-    /// full-strength LUT) rather than silently dropping the grade;
-    /// a sanitized-intensity-`0` carrier is the identity no-op and
+    /// burn-in runner runs (the concat form, or -- with active
+    /// xfade joins, T2561 -- the combined xfade+lut/burn-in runner
+    /// from T2551, lut3d before `subtitles` in the one xfade graph);
+    /// with optional LUT grading, T2548: only when the plan carries
+    /// a [`LutPlan`] -- pre-stage validation resolves the
+    /// `crate::color` `lut3d` segment and probe-gates the `lut3d`
+    /// filter (the xfade combination likewise runs the T2551
+    /// combined runner, T2561, rather than hard-failing); a
+    /// sanitized-intensity-`0` carrier is the identity no-op and
     /// keeps the plain observed runners byte-identically),
     /// stage `'mux'`,
     /// optional stage `'sei'` (T2330 M2+M3; only when the plan
@@ -2952,24 +2954,20 @@ impl ExportRunner {
             .iter()
             .position(|stage| *stage == NativeExportStage::Sei);
         // Caption burn-in validation before any stage/spawn (T2534;
-        // spec §8 validation-before-spawn, §10.4 probe gate): burn-in
-        // with active xfade joins has no observed runner yet (see
-        // the `burn_in` field docs on `NativeExportPlan`), so that
-        // combination hard-fails named here rather than silently
-        // dropping the captions; otherwise the `subtitles` filter is
-        // probe-gated exactly as in
+        // spec §8 validation-before-spawn, §10.4 probe gate): the
+        // `subtitles` filter is probe-gated exactly as in
         // `crate::export::run_native_export_with_options` (the probe
         // exists-checks the program itself, so a missing ffmpeg
-        // lands on the same named error). The ASS sidecar itself is
-        // written later, just before stage `'video'` consumes it.
-        // Skipped entirely (no spawn) when the plan carries no
-        // burn-in -- every pre-existing row is byte-identical.
+        // lands on the same named error). This gate fires before
+        // any stage regardless of xfade/concat selection (T2561:
+        // the xfade+burn-in hard-fail is gone -- the `'video'` arm
+        // below routes that combination through
+        // `run_xfade_stage_observed_with_lut_burnin`, T2551). The
+        // ASS sidecar itself is written later, just before stage
+        // `'video'` consumes it. Skipped entirely (no spawn) when
+        // the plan carries no burn-in -- every pre-existing row is
+        // byte-identical.
         if plan.burn_in_runs() {
-            if crate::export::xfade_joins_active(&plan.xfade_joins) {
-                return Err("stage 'video': caption burn-in with xfade joins is not \
-                            supported on the native queue path yet"
-                    .to_string());
-            }
             let subtitles_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
                 .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "subtitles"));
             if !subtitles_available {
@@ -2994,17 +2992,18 @@ impl ExportRunner {
         // missing ffmpeg lands on the same named error). Filter
         // order, matching preview (white balance, then LUT -- see
         // the `lut` field docs) and the export burn-in surgery
-        // (`subtitles` segment LAST): the eventual runner splices
-        // `lut3d` onto the post-concat `[v]` BEFORE `subtitles`.
+        // (`subtitles` segment LAST): the runners splice `lut3d`
+        // onto the post-concat/post-xfade `[v]` BEFORE `subtitles`.
         // Skipped entirely (no spawn) when the plan carries no
         // LUT -- every pre-existing row is byte-identical.
         //
         // The `crate::export` lut runners landed in T2551
-        // (`run_concat_stage_observed_with_lut_burnin` splices the
+        // (`run_concat_stage_observed_with_lut_burnin` and
+        // `run_xfade_stage_observed_with_lut_burnin` splice the
         // segment before `subtitles`); the `'video'` arm below
-        // selects them by this resolved `lut_segment`. Xfade+LUT
-        // stays hard-failed named here (runners exist; the queue
-        // composition is a follow-up flip).
+        // selects them by this resolved `lut_segment` (T2561: the
+        // xfade+LUT hard-fail gate is gone -- xfade+LUT now
+        // selects the combined xfade runner there).
         let mut lut_segment: Option<String> = None;
         if plan.lut_runs() {
             let lut = plan
@@ -3015,11 +3014,6 @@ impl ExportRunner {
                 crate::color::lut_export_filter_chain_for_path(&lut.lut_path, lut.intensity)
                     .map_err(|e| format!("stage 'video': {e}"))?;
             if lut_segment.is_some() {
-                if crate::export::xfade_joins_active(&plan.xfade_joins) {
-                    return Err("stage 'video': LUT export with xfade joins is not \
-                                supported on the native queue path yet"
-                        .to_string());
-                }
                 let lut3d_available = editor_core::ffmpeg::probe_filter_names(&ffmpeg)
                     .is_ok_and(|names| editor_core::ffmpeg::has_filter(&names, "lut3d"));
                 if !lut3d_available {
@@ -3182,13 +3176,17 @@ impl ExportRunner {
         // observed burn-in concat runner inside this same `'video'`
         // stage -- no separate stage, no weight change (the
         // `crate::export` burn-in model and the xfade precedent).
-        // The xfade branch is unreachable with burn-in: the
-        // pre-stage validation above hard-fails that combination
-        // named, so `burn_in_ass_path` is `None` there.
-        // T2548/T2551: a full-strength LUT segment selects the
-        // lut+burn-in concat runner (lut3d spliced before the
-        // burn-in `subtitles` segment); xfade+LUT hard-fails at
-        // pre-stage validation above, so this arm is concat-only.
+        // T2561: with active xfade joins, a LUT segment and/or a
+        // burn-in sidecar selects the combined observed xfade
+        // runner (T2551: `lut_segment` spliced before the burn-in
+        // `subtitles` segment in the one xfade graph). With
+        // neither, the else branch below keeps the plain observed
+        // xfade runner byte-identically. The pre-stage probes
+        // above still gate
+        // `subtitles`/`lut3d` availability before any stage.
+        // T2548/T2551: without xfade, a full-strength LUT segment
+        // selects the lut+burn-in concat runner (lut3d spliced
+        // before the burn-in `subtitles` segment).
         // A sanitized-intensity-`0` (identity) carrier resolves to
         // no segment and keeps the plain runners byte-identically.
         let burn_in_ass_path = match &plan.burn_in {
@@ -3196,15 +3194,29 @@ impl ExportRunner {
             None => None,
         };
         if crate::export::xfade_joins_active(&plan.xfade_joins) {
-            crate::export::run_xfade_stage_observed(
-                &ffmpeg,
-                &video_clips,
-                &plan.xfade_joins,
-                &video_path,
-                &observer,
-                plan.duration_sec,
-            )
-            .map_err(stage_error_or_cancelled)?;
+            if lut_segment.is_some() || burn_in_ass_path.is_some() {
+                crate::export::run_xfade_stage_observed_with_lut_burnin(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    lut_segment.as_deref(),
+                    burn_in_ass_path.as_deref(),
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            } else {
+                crate::export::run_xfade_stage_observed(
+                    &ffmpeg,
+                    &video_clips,
+                    &plan.xfade_joins,
+                    &video_path,
+                    &observer,
+                    plan.duration_sec,
+                )
+                .map_err(stage_error_or_cancelled)?;
+            }
         } else if lut_segment.is_some() {
             crate::export::run_concat_stage_observed_with_lut_burnin(
                 &ffmpeg,
@@ -4290,19 +4302,19 @@ pub struct NativeExportPlan {
     /// `Some(plan)` writes the plan's ASS sidecar into the job temp
     /// dir (`BurnInPlan::write_ass_in`) and selects
     /// `crate::export::run_concat_stage_observed_with_burnin`
-    /// inside stage `'video'`; `None` (the [`Self::new`] /
-    /// `From`-tuple default) keeps the plain observed concat/xfade
-    /// runners byte-identically. Unlike `'sei'` this is NOT a
-    /// separate stage: `crate::export` threads burn-in through
-    /// stage `'video'` (`NativeExportStages::burn_in_ass` ->
+    /// inside stage `'video'` (or, with active xfade joins, the
+    /// combined `run_xfade_stage_observed_with_lut_burnin` from
+    /// T2551 -- selected in `execute_native`, T2561); `None` (the
+    /// [`Self::new`] / `From`-tuple default) keeps the plain
+    /// observed concat/xfade runners byte-identically. Unlike
+    /// `'sei'` this is NOT a separate stage: `crate::export`
+    /// threads burn-in through stage `'video'`
+    /// (`NativeExportStages::burn_in_ass` ->
     /// `run_concat_stage_with_burnin`), so [`Self::stages_run`] and
     /// the spec §6 weights are unchanged by this carrier (the
-    /// xfade precedent). Burn-in with active xfade joins hard-fails
-    /// named at `'video'` in `execute_native` before any spawn --
-    /// `crate::export` has no observed xfade burn-in runner yet
-    /// (STOP-report hunk in the T2534 report) -- never a silent
-    /// drop. The `subtitles` filter is probe-gated in
-    /// `execute_native` before any stage. App wiring follow-up
+    /// xfade precedent). The `subtitles` filter is probe-gated in
+    /// `execute_native` before any stage, regardless of
+    /// xfade/concat selection. App wiring follow-up
     /// (exact hunks in the T2534 report): `app.rs` `start_export`
     /// hard-reject removal plus `start_native_export` attaching
     /// `BurnInPlan::from_enabled(burn_in_captions, cues, style)`
@@ -4335,19 +4347,15 @@ pub struct NativeExportPlan {
     /// (white balance, then LUT -- the app applies WB to the
     /// retained frame before the LUT block) and the export
     /// burn-in surgery (the `subtitles` segment is appended
-    /// LAST): the eventual runner splices `lut3d` onto the
-    /// post-concat `[v]` BEFORE `subtitles` -- `[v]lut3d=...`
+    /// LAST): the runners splice `lut3d` onto the post-concat (or
+    /// post-xfade) `[v]` BEFORE `subtitles` -- `[v]lut3d=...`
     /// then `[vlut]subtitles=...[vout]`, or `[v]lut3d=...[vout]`
-    /// without burn-in. STOP (T2548): no `crate::export` runner
-    /// accepts a LUT segment yet (the burn-in concat builder
-    /// takes only `(clips, output, burn_in_ass)`; zero
-    /// `lut3d` hits in `crate::export` and editor-core -- verified
-    /// by grep), so in `execute_native` a full-strength carrier
-    /// hard-fails named at `'video'` before any spawn (xfade
-    /// combination first, then the `lut3d` probe gate, then the
-    /// pending-runner fail) -- never a silent drop (the burn-in/
-    /// xfade precedent). The exact `crate::export` runner/builder
-    /// hunks + the `'video'` arm change are in the T2548 report.
+    /// without burn-in. The `crate::export` lut+burn-in runners
+    /// landed in T2551 (concat and xfade forms, observed and sync);
+    /// in `execute_native` a full-strength carrier is probe-gated
+    /// for `lut3d` before any spawn and then selected by resolved
+    /// segment in the `'video'` arm (T2561: xfade+LUT takes the
+    /// combined xfade runner) -- never a silent drop.
     /// App wiring follow-up (exact hunks in the T2548 report):
     /// `app.rs` attaches
     /// `LutPlan::new(lut_picker.selected_path.clone(),
@@ -4428,8 +4436,9 @@ impl NativeExportPlan {
     /// app wiring owns refusing an enabled toggle with nothing to
     /// burn, exactly like the `'sei'` empty-schedule refusal).
     /// There is no separate stage: when this runs, the `'video'`
-    /// stage runs the burn-in concat runner instead of the plain
-    /// one (see [`Self::stages_run`]).
+    /// stage runs the burn-in runner instead of the plain one --
+    /// the concat form, or the combined xfade form when joins are
+    /// active (see [`Self::stages_run`]).
     fn burn_in_runs(&self) -> bool {
         self.burn_in.is_some()
     }
@@ -4452,7 +4461,7 @@ impl NativeExportPlan {
     /// (segment `Ok(None)` -- no probe, plain runners
     /// byte-identically), a partial intensity hard-fails named
     /// before any spawn, and only full strength reaches the
-    /// probe + pending-runner gates. There is no separate stage:
+    /// `lut3d` probe gate. There is no separate stage:
     /// when this runs, LUT grading rides inside `'video'` (see
     /// [`Self::stages_run`]).
     fn lut_runs(&self) -> bool {
@@ -8450,17 +8459,24 @@ mod tests {
     }
 
     #[test]
-    fn native_burn_in_with_xfade_joins_fails_named_at_video_stage() {
-        // T2534: no observed xfade burn-in runner exists in
-        // `crate::export` yet, so the combination hard-fails named
-        // (never silently dropped) before any spawn.
+    fn native_burn_in_with_xfade_joins_without_subtitles_filter_fails_before_stages() {
+        // T2561 (flips the T2534 hard-fail): burn-in with active
+        // xfade joins no longer hard-fails named at `'video'` --
+        // the T2551 combined observed xfade runner covers it --
+        // but the `subtitles` probe gate still fires before any
+        // stage regardless of xfade/concat selection: a burn-in
+        // plan against a missing ffmpeg fails the probe with the
+        // exact named error (the audio plan would otherwise fail
+        // at `'mixdown'`), and the sentinel output is untouched.
         use crate::export::XfadeJoin;
         use crate::transitions::TransitionAlignment;
+        let output = native_sentinel_output("burnin-xfade");
         let mut queue = ExportQueue::new();
-        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
         let queue = shared(queue);
+        let runner = Arc::new(native_runner());
         let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
-        let plan = native_plan(false)
+        let plan = native_plan(true)
             .with_xfade_joins(vec![Some(join)])
             .with_burn_in(Some(BurnInPlan::from_cues(vec![
                 crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
@@ -8468,7 +8484,7 @@ mod tests {
 
         let handle = run_next_in_background_native(
             Arc::clone(&queue),
-            Arc::new(native_runner()),
+            Arc::clone(&runner),
             plan,
         )
         .expect("a queued job was claimed");
@@ -8477,11 +8493,17 @@ mod tests {
         match state_of(&queue, id) {
             JobState::Failed { error } => assert_eq!(
                 error,
-                "stage 'video': caption burn-in with xfade joins is not supported \
-                 on the native queue path yet"
+                "stage 'extract': caption burn-in unavailable (ffmpeg has no \
+                 'subtitles' filter)"
             ),
-            other => panic!("expected Failed at stage 'video', got {other:?}"),
+            other => panic!("expected Failed at burn-in probe, got {other:?}"),
         }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]
@@ -8570,25 +8592,30 @@ mod tests {
     }
 
     #[test]
-    fn native_lut_with_xfade_joins_fails_named_at_video_stage() {
-        // T2548: no observed xfade LUT runner exists in
-        // `crate::export` yet (and no concat LUT runner at all --
-        // STOP-report), so the combination hard-fails named
-        // (never silently dropped) before any spawn, ahead of
-        // the probe (the burn-in/xfade precedent).
+    fn native_lut_with_xfade_joins_without_lut3d_filter_fails_before_stages() {
+        // T2561 (flips the T2548 hard-fail): LUT with active xfade
+        // joins no longer hard-fails named at `'video'` -- the
+        // T2551 combined observed xfade runner covers it -- but
+        // the `lut3d` probe gate still fires before any stage:
+        // a full-strength LUT plan against a missing ffmpeg fails
+        // the probe with the exact named error (the audio plan
+        // would otherwise fail at `'mixdown'`), and the sentinel
+        // output is untouched.
         use crate::export::XfadeJoin;
         use crate::transitions::TransitionAlignment;
+        let output = native_sentinel_output("lut-xfade");
         let mut queue = ExportQueue::new();
-        let id = queue.enqueue(settings("render/final.mp4"), "Native");
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
         let queue = shared(queue);
+        let runner = Arc::new(native_runner());
         let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
-        let plan = native_plan(false)
+        let plan = native_plan(true)
             .with_xfade_joins(vec![Some(join)])
             .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
 
         let handle = run_next_in_background_native(
             Arc::clone(&queue),
-            Arc::new(native_runner()),
+            Arc::clone(&runner),
             plan,
         )
         .expect("a queued job was claimed");
@@ -8597,11 +8624,64 @@ mod tests {
         match state_of(&queue, id) {
             JobState::Failed { error } => assert_eq!(
                 error,
-                "stage 'video': LUT export with xfade joins is not supported \
-                 on the native queue path yet"
+                "stage 'video': lut3d unavailable (ffmpeg has no 'lut3d' filter)"
             ),
-            other => panic!("expected Failed at stage 'video', got {other:?}"),
+            other => panic!("expected Failed at lut3d probe, got {other:?}"),
         }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn native_burn_in_and_lut_with_xfade_probe_gates_subtitles_first() {
+        // T2561 combined flip: xfade+burn-in+LUT against a missing
+        // ffmpeg reaches neither hard-fail (both gates are gone);
+        // the burn-in `subtitles` probe -- validated first, before
+        // the LUT block and before any stage -- is the error that
+        // surfaces. (The lut-before-subtitles splice order inside
+        // the one xfade graph is pinned by the `crate::export`
+        // builder tests from T2551.)
+        use crate::export::XfadeJoin;
+        use crate::transitions::TransitionAlignment;
+        let output = native_sentinel_output("lut-burnin-xfade");
+        let mut queue = ExportQueue::new();
+        let id = queue.enqueue(settings(&output.to_string_lossy()), "Native");
+        let queue = shared(queue);
+        let runner = Arc::new(native_runner());
+        let join = XfadeJoin::at_cut(1.0, 0.5, TransitionAlignment::Center, "fade");
+        let plan = native_plan(true)
+            .with_xfade_joins(vec![Some(join)])
+            .with_burn_in(Some(BurnInPlan::from_cues(vec![
+                crate::captions::CaptionCueView::new(0.0, 1.0, "Hello", None),
+            ])))
+            .with_lut(Some(LutPlan::new(PathBuf::from("look.cube"), 1.0)));
+
+        let handle = run_next_in_background_native(
+            Arc::clone(&queue),
+            Arc::clone(&runner),
+            plan,
+        )
+        .expect("a queued job was claimed");
+        assert_eq!(handle.join().expect("runner thread"), id);
+
+        match state_of(&queue, id) {
+            JobState::Failed { error } => assert_eq!(
+                error,
+                "stage 'extract': caption burn-in unavailable (ffmpeg has no \
+                 'subtitles' filter)"
+            ),
+            other => panic!("expected Failed at burn-in probe, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&output).expect("sentinel output still reads"),
+            b"previous good export",
+            "failed native export must not touch the previous output"
+        );
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

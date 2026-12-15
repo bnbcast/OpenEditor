@@ -184,6 +184,24 @@
 //! [`run_native_export_with_options`] (their `burn_in_ass` plain
 //! path is unchanged); the export-queue path resolves the segment
 //! itself and selects these runners directly.
+//!
+//! Gap-filled single-track export (T2559, MIGRATION 3.10.3 first
+//! slice): [`export_specs_from_project_gapfilled`] fills leading /
+//! interior timeline gaps on the one video track with black gap
+//! segments ([`black_gap_export_spec`] /
+//! [`export_spec_is_black_gap`]: an empty-`source` sentinel spec),
+//! which [`build_concat_export_args`] renders as ffmpeg
+//! `color=c=black` filtergraph sources in concat position (no `-i`
+//! input). [`run_native_export_with_options`] extracts through the
+//! gap-filled entry, so gapped single-track projects export through
+//! the native-direct path instead of failing at stage `'extract'`;
+//! gapless projects are byte-identical, overlaps and multi-track
+//! projects still reject by name, and gap-fill combined with xfade
+//! transitions rejects at extract. Two-track overlay compositing
+//! remains a follow-up (no overlay builder exists yet -- grep
+//! `overlay` in this module finds none; the queue/app ranged path
+//! still rejects gaps until its extract sites adopt the gap-filled
+//! entry and editor-core's concat builder learns black segments).
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -2295,8 +2313,10 @@ pub fn build_mixdown_args(inputs: &[PathBuf], output: &Path) -> Vec<OsString> {
 /// but do not change the target. `timeline_start` is validated (finite,
 /// non-negative) but does not place the clip: P0 concatenates in slice
 /// order, back-to-back, so a caller modelling a gap must supply whatever
-/// fills it as its own clip (the design's colour-run idea is planner
-/// work, not this builder).
+/// fills it as its own clip (the design's colour-run idea; the gap-fill
+/// extractor [`export_specs_from_project_gapfilled`] supplies black
+/// gap segments in exactly this shape -- see
+/// [`export_spec_is_black_gap`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportClipSpec {
     /// Source media path, copied verbatim as one `-i` argv element.
@@ -2341,6 +2361,54 @@ pub struct ExportClipSpec {
     /// intermediate and `in_sec`/`out_sec`/`timeline_start`
     /// unchanged (frame alignment preserved).
     pub stabilization: Option<VidstabSettings>,
+}
+
+/// Whether `spec` is a black gap-fill segment (T2559, MIGRATION
+/// 3.10.3 first slice): the sentinel representation for a timeline gap
+/// on a single video track, emitted by
+/// [`export_specs_from_project_gapfilled`] in place of the gap rejects
+/// the base extractor makes. A gap segment is an [`ExportClipSpec`]
+/// whose `source` is empty, `in_sec` is `0`, `out_sec` is the gap
+/// duration, `timeline_start` is the gap's timeline position,
+/// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
+/// `fps` is the project frame rate, and `stabilization` is `None`
+/// (see [`black_gap_export_spec`]). The sentinel adds no field to
+/// [`ExportClipSpec`] (existing struct literals stay valid); the
+/// concat builders key on it: [`build_concat_export_args`] renders
+/// the segment from an ffmpeg `color=c=black` filtergraph source
+/// (no `-i` input), while [`build_xfade_export_args`] rejects it by
+/// name when xfade joins are active. An empty `source` was a named
+/// builder error before this slice, so no previously-valid argv
+/// changes meaning.
+pub fn export_spec_is_black_gap(spec: &ExportClipSpec) -> bool {
+    spec.source.as_os_str().is_empty()
+}
+
+/// Build a black gap-fill segment (T2559; see
+/// [`export_spec_is_black_gap`] for the sentinel contract):
+/// `in_sec` 0, `out_sec` = `duration_sec`, `timeline_start` as given,
+/// `speed` 1.0, `stabilization` `None`. Pure constructor: nothing is
+/// validated here -- [`build_concat_export_args`] rejects a malformed
+/// gap segment (non-finite/non-positive duration or `fps`, non-`1.0`
+/// speed, stabilization requested) by name before building argv.
+pub fn black_gap_export_spec(
+    duration_sec: f64,
+    timeline_start: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+) -> ExportClipSpec {
+    ExportClipSpec {
+        source: PathBuf::new(),
+        in_sec: 0.0,
+        out_sec: duration_sec,
+        timeline_start,
+        width,
+        height,
+        speed: 1.0,
+        fps,
+        stabilization: None,
+    }
 }
 
 /// Build the exact video-only `-filter_complex` graph that concatenates
@@ -2701,8 +2769,43 @@ fn validate_concat_export_clips(
     require_fps: bool,
 ) -> Result<(), String> {
     for (index, clip) in clips.iter().enumerate() {
-        if clip.source.as_os_str().is_empty() {
-            return Err(format!("clips[{index}].source must not be empty"));
+        if export_spec_is_black_gap(clip) {
+            // Black gap segment (T2559): the empty source is the
+            // sentinel, not a missing path -- but only in the exact
+            // gap shape `black_gap_export_spec` builds. The xfade
+            // builder pre-rejects gaps when joins are active; this
+            // `require_fps` arm keeps the legacy named reject as a
+            // belt-and-braces guard on that path.
+            if require_fps {
+                return Err(format!("clips[{index}].source must not be empty"));
+            }
+            if clip.in_sec != 0.0 {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     in_sec {} is not 0: gap segments must start at source 0",
+                    clip.in_sec
+                ));
+            }
+            if clip.speed != 1.0 {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     speed {} is not 1: gap segments have no source to rescale",
+                    clip.speed
+                ));
+            }
+            if clip.stabilization.is_some() {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but \
+                     stabilization is requested: there is no source to stabilize"
+                ));
+            }
+            if !clip.fps.is_finite() || clip.fps <= 0.0 {
+                return Err(format!(
+                    "clips[{index}].fps must be finite and > 0 for a black gap \
+                     segment (got {})",
+                    clip.fps
+                ));
+            }
         }
         for (field, value) in [
             ("in_sec", clip.in_sec),
@@ -2757,14 +2860,17 @@ fn validate_concat_export_clips(
 /// One per-input filter chain for the concat/xfade builders (T2462
 /// extraction of the chain `build_concat_export_args` used to inline,
 /// so both builders emit byte-identical per-input segments):
-/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[<label>]`.
+/// `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos[<label>]`,
+/// where `i` is the ffmpeg input index (T2559: counted over file
+/// inputs only, so black gap segments -- which have no `-i` -- do not
+/// shift later inputs; with no gaps it equals the spec index).
 /// When `xfade_normalize` is set (any join present in
 /// [`build_xfade_export_args`]), `,fps=<fps>,format=yuv420p` is
 /// appended after the `scale=` so every input handed to `xfade`
 /// shares frame rate and pixel format (`xfade` requires both).
 /// Assumes the clip already passed [`validate_concat_export_clips`].
 fn concat_export_clip_chain(
-    index: usize,
+    input_index: usize,
     clip: &ExportClipSpec,
     target_width: u32,
     target_height: u32,
@@ -2796,9 +2902,32 @@ fn concat_export_clip_chain(
         String::new()
     };
     format!(
-        "[{index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}[{label}]",
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos{normalize_chain}[{label}]",
         format_concat_sec(clip.in_sec),
         format_concat_sec(clip.out_sec)
+    )
+}
+
+/// One black gap segment for the concat builder (T2559):
+/// `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[<label>]`, where
+/// `W`/`H` are the scale target (the first spec's dimensions, as for
+/// file inputs), `fps` is the gap spec's project frame rate, and
+/// `duration` is `out_sec - in_sec` (a validated gap segment has
+/// `in_sec == 0`, so this is its `out_sec`). A filtergraph
+/// `color` source needs no `-i` input; [`export_args_with_filter_graph`]
+/// skips gap specs when emitting inputs so the `[i:v]` refs of file
+/// inputs stay aligned. Assumes the clip already passed
+/// [`validate_concat_export_clips`].
+fn black_gap_chain(
+    clip: &ExportClipSpec,
+    target_width: u32,
+    target_height: u32,
+    label: &str,
+) -> String {
+    format!(
+        "color=c=black:s={target_width}x{target_height}:r={}:d={}[{label}]",
+        format_concat_sec(clip.fps),
+        format_concat_sec(clip.out_sec - clip.in_sec)
     )
 }
 
@@ -2825,6 +2954,14 @@ fn export_args_with_filter_graph(
     // Overwrite prompt safety, mirroring `build_ffmpeg_args`.
     push(&mut args, "-y");
     for clip in clips {
+        // T2559: black gap segments are filtergraph `color` sources,
+        // not inputs -- skipping them keeps the `[i:v]` input refs in
+        // the graph (counted over file inputs only) aligned. The
+        // xfade builder pre-rejects gap specs, so its argv is
+        // unchanged.
+        if export_spec_is_black_gap(clip) {
+            continue;
+        }
         // T850/F1: repeated before each `-i` (per-input options), file
         // inputs only.
         push_pair(&mut args, "-protocol_whitelist", "file");
@@ -2902,6 +3039,15 @@ fn export_args_with_filter_graph(
 /// - `timeline_start` is validated but not used to place clips (see
 ///   [`ExportClipSpec`]): trim/`setpts` re-bases each clip and `concat`
 ///   joins them back-to-back in slice order.
+/// - Black gap segments (T2559, see [`export_spec_is_black_gap`]):
+///   a spec with an empty `source` contributes no `-i` input and
+///   renders as `color=c=black:s=<W>x<H>:r=<fps>:d=<duration>[v{i}]`
+///   in place of its trim/scale chain, so slice order places the
+///   black run exactly where the timeline gap was. Later file inputs
+///   renumber (`[i:v]` counts files only). Malformed gap segments
+///   (non-zero `in_sec`, `speed != 1.0`, stabilization requested,
+///   non-finite/non-positive `fps`) are named `Err`s. With no gap
+///   segments the argv is byte-identical to before this slice.
 /// - Paths are copied verbatim as single `OsString` argv elements (no
 ///   shell, no quoting), and `output` is the last element.
 ///
@@ -2930,6 +3076,10 @@ pub fn build_concat_export_args(
     let (target_width, target_height) = (clips[0].width, clips[0].height);
     let single = clips.len() == 1;
     let mut graph = String::new();
+    // T2559: ffmpeg input indices count file inputs only; segment
+    // labels stay per spec index, so a black gap segment keeps its
+    // concat position without consuming an `-i`.
+    let mut input_index = 0usize;
     for (index, clip) in clips.iter().enumerate() {
         if index > 0 {
             graph.push(';');
@@ -2939,14 +3089,19 @@ pub fn build_concat_export_args(
         } else {
             format!("v{index}")
         };
-        graph.push_str(&concat_export_clip_chain(
-            index,
-            clip,
-            target_width,
-            target_height,
-            &label,
-            false,
-        ));
+        if export_spec_is_black_gap(clip) {
+            graph.push_str(&black_gap_chain(clip, target_width, target_height, &label));
+        } else {
+            graph.push_str(&concat_export_clip_chain(
+                input_index,
+                clip,
+                target_width,
+                target_height,
+                &label,
+                false,
+            ));
+            input_index += 1;
+        }
     }
     if !single {
         graph.push(';');
@@ -3050,6 +3205,20 @@ pub fn build_xfade_export_args(
     }
     if !xfade_joins_active(joins) {
         return build_concat_export_args(clips, output);
+    }
+    // T2559: with joins active the fold has no slot for a black gap
+    // segment (every spec boundary is an xfade/concat join between
+    // two file streams, and gap specs carry no input). Reject by
+    // name here rather than misbuilding the graph; an all-`None`
+    // joins slice delegates above and renders gaps via concat.
+    if let Some(index) = clips
+        .iter()
+        .position(|clip| export_spec_is_black_gap(clip))
+    {
+        return Err(format!(
+            "clips[{index}] is a black gap segment: gap-filled specs cannot be \
+             combined with xfade joins yet (remove the transition or the gaps)"
+        ));
     }
     validate_concat_export_clips(clips, true)?;
 
@@ -5388,7 +5557,9 @@ pub fn run_native_export_stages(
 /// Run a native timeline export end to end for `project`
 /// (EXPORT-RUNNER-INTEGRATION-SPEC §3/§5/§8): the top-level entry
 /// point over [`run_native_export_stages`]. It extracts the P0 specs
-/// with [`export_specs_from_project`] -- `settings.width` /
+/// with [`export_specs_from_project_gapfilled`] (T2559: timeline gaps
+/// become black segments; gapless projects are byte-identical) --
+/// `settings.width` /
 /// `settings.height` (the `u32` [`ExportSettings`] fields) as the
 /// dialog-authoritative output size for every video clip -- then
 /// creates the job temp dir (`TempExportDir::create("native-export")`,
@@ -5483,12 +5654,12 @@ pub fn run_native_export_with_options(
     burn_in_ass: Option<&Path>,
     loudness_two_pass: bool,
 ) -> Result<(), String> {
-    let (specs, mixdown, _duration_sec, xfade_joins) = export_specs_from_project(
-        project,
-        media_paths,
-        settings.width,
-        settings.height,
-    )?;
+    // T2559: gap-filled extraction, so a gapped single-track project
+    // exports with black gap segments instead of failing at
+    // 'extract'. Gapless projects return the base extractor's specs
+    // byte-identically (see `export_specs_from_project_gapfilled`).
+    let (specs, mixdown, _duration_sec, xfade_joins) =
+        export_specs_from_project_gapfilled(project, media_paths, settings.width, settings.height)?;
     // Stage 'sei' schedule (T2330 M2+M3): computed purely from the
     // project's subtitles at `settings.fps` when the settings flag
     // is on, before any probe/spawn (validation-before-spawn). The
@@ -7772,7 +7943,7 @@ pub fn export_specs_from_project_ranged(
     ),
     String,
 > {
-    export_specs_from_project_core(project, media_paths, width, height, range)
+    export_specs_from_project_core(project, media_paths, width, height, range, false)
 }
 
 /// Pure snapshot of a typed project into the two P0 builder specs,
@@ -7799,6 +7970,52 @@ pub fn export_specs_from_project(
     String,
 > {
     export_specs_from_project_ranged(project, media_paths, width, height, None)
+}
+
+/// Gap-filled variant of [`export_specs_from_project`] (T2559,
+/// MIGRATION 3.10.3 first compositing slice): identical single-track
+/// mapping, validation, audio delegation, duration, and error
+/// strings -- except that a leading or interior timeline gap on the
+/// chosen video track is filled with a black gap segment (see
+/// [`export_spec_is_black_gap`]) instead of the base extractor's
+/// `gap ... not supported yet` reject, so a gapped single-track
+/// project exports with black frames where the gap was. The
+/// returned spec vec therefore interleaves black segments; feed it
+/// to [`build_concat_export_args`] (which renders them as
+/// `color=c=black` sources), not to [`build_xfade_export_args`]
+/// with active joins.
+///
+/// Named rejects that remain in this mode (no silent flatten/drop):
+/// more than one visible visual track (the same
+/// `multi-track compositing not supported yet` error as the base
+/// extractor -- two-track overlay compositing is a follow-up);
+/// any overlap between consecutive clips (unchanged); a filled gap
+/// combined with any xfade track transition on the track (the join
+/// fold has no slot for a black segment); and a filled gap when
+/// `project.settings.frame_rate` is non-finite/non-positive (the
+/// black segment needs a rate). Ranged export is not offered here
+/// (full-file only): [`export_specs_from_project_ranged`] keeps
+/// rejecting gaps. A trailing portion past the last clip is not
+/// filled, mirroring the base extractor (the returned duration may
+/// exceed the joined video length, as before). Gaps within the
+/// `1e-3` contiguity tolerance butt-join unfilled, exactly as
+/// before. A gapless project returns the base extractor's tuple
+/// byte-identically (asserted in tests).
+pub fn export_specs_from_project_gapfilled(
+    project: &model::Project,
+    media_paths: &dyn Fn(&str) -> Option<PathBuf>,
+    width: u32,
+    height: u32,
+) -> Result<
+    (
+        Vec<ExportClipSpec>,
+        Vec<crate::audio_mixdown::MixdownClip>,
+        f64,
+        Vec<Option<XfadeJoin>>,
+    ),
+    String,
+> {
+    export_specs_from_project_core(project, media_paths, width, height, None, true)
 }
 
 /// Pure snapshot of a typed project into the two P0 builder specs
@@ -7922,6 +8139,10 @@ fn export_specs_from_project_core(
     width: u32,
     height: u32,
     range: Option<(f64, f64)>,
+    // T2559: fill leading/interior timeline gaps on the chosen track
+    // with black gap segments instead of rejecting them. `false` is
+    // the legacy full-file/ranged behaviour, byte-identical.
+    gap_fill: bool,
 ) -> Result<
     (
         Vec<ExportClipSpec>,
@@ -7970,6 +8191,15 @@ fn export_specs_from_project_core(
         }
         None => None,
     };
+
+    if gap_fill && sanitized_range.is_some() {
+        return Err(
+            "stage 'extract': ranged export with black gap-fill is not supported \
+             yet (gap-filled extraction is full-file only; export the whole \
+             timeline or remove the gaps, then range-trim)"
+                .to_string(),
+        );
+    }
 
     // Exactly one visible visual track (with clips); hidden tracks
     // are skipped wholesale and audio tracks are not visual.
@@ -8493,6 +8723,11 @@ fn export_specs_from_project_core(
         // Contiguity (spec §4.2): the concat builder butt-joins in slice
         // order, so a leading gap, an interior gap, or an overlap would
         // be silently dropped/misrendered -- reject naming both indices.
+        // T2559 gap-fill mode: a leading/interior gap instead records a
+        // black gap segment (inserted below at the same position);
+        // overlaps still reject, and gaps within tolerance still
+        // butt-join exactly as before.
+        let mut gap_fills: Vec<(usize, ExportClipSpec)> = Vec::new();
         for (index, (clip, spec)) in mapped.iter().enumerate() {
             if index == 0 {
                 if clip.start_time < -TOL_SEC {
@@ -8503,12 +8738,34 @@ fn export_specs_from_project_core(
                     ));
                 }
                 if spec.timeline_start > TOL_SEC {
-                    return Err(format!(
-                        "stage 'extract': gap before first clip clips[0] (clip {}): \
-                         start_time {} must be 0; gaps are not supported yet \
-                         (cuts-only P0)",
-                        clip.id, clip.start_time
-                    ));
+                    if gap_fill {
+                        let frame_rate = project.settings.frame_rate;
+                        if !frame_rate.is_finite() || frame_rate <= 0.0 {
+                            return Err(format!(
+                                "stage 'extract': gap before first clip clips[0] \
+                                 (clip {}): black gap-fill needs a finite, positive \
+                                 frame_rate (got {frame_rate})",
+                                clip.id
+                            ));
+                        }
+                        gap_fills.push((
+                            0,
+                            black_gap_export_spec(
+                                spec.timeline_start,
+                                0.0,
+                                width,
+                                height,
+                                frame_rate,
+                            ),
+                        ));
+                    } else {
+                        return Err(format!(
+                            "stage 'extract': gap before first clip clips[0] (clip {}): \
+                             start_time {} must be 0; gaps are not supported yet \
+                             (cuts-only P0)",
+                            clip.id, clip.start_time
+                        ));
+                    }
                 }
                 continue;
             }
@@ -8517,12 +8774,28 @@ fn export_specs_from_project_core(
                 + (prev_spec.out_sec - prev_spec.in_sec) / prev_spec.speed;
             let delta = spec.timeline_start - prev_end;
             if delta > TOL_SEC {
-                return Err(format!(
-                    "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
-                     leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
-                     are not supported yet (cuts-only P0)",
-                    clip.id, spec.timeline_start, index - 1, prev_clip.id
-                ));
+                if gap_fill {
+                    let frame_rate = project.settings.frame_rate;
+                    if !frame_rate.is_finite() || frame_rate <= 0.0 {
+                        return Err(format!(
+                            "stage 'extract': gap before clip clips[{index}] \
+                             (clip {}) after clips[{}] (clip {}): black gap-fill \
+                             needs a finite, positive frame_rate (got {frame_rate})",
+                            clip.id, index - 1, prev_clip.id
+                        ));
+                    }
+                    gap_fills.push((
+                        index,
+                        black_gap_export_spec(delta, prev_end, width, height, frame_rate),
+                    ));
+                } else {
+                    return Err(format!(
+                        "stage 'extract': gap before clip clips[{index}] (clip {}): start {} \
+                         leaves a gap after clips[{}] (clip {}) ending at {prev_end}; gaps \
+                         are not supported yet (cuts-only P0)",
+                        clip.id, spec.timeline_start, index - 1, prev_clip.id
+                    ));
+                }
             }
             if delta < -TOL_SEC {
                 return Err(format!(
@@ -8534,9 +8807,27 @@ fn export_specs_from_project_core(
             }
         }
 
-        let mut ids = Vec::with_capacity(mapped.len());
-        let mut specs = Vec::with_capacity(mapped.len());
-        for (clip, spec) in mapped {
+        // T2559: a filled gap cannot share the export with an xfade
+        // transition -- the join fold has no slot for a black segment
+        // (and a transition spanning the gap has no adjacent pair to
+        // join). Reject by name at extract, never silently drop either.
+        if !gap_fills.is_empty() && !xfade_plans.is_empty() {
+            return Err(format!(
+                "stage 'extract': track {}: black gap-fill segments cannot be \
+                 combined with xfade track transitions yet ({} transition(s) on \
+                 this track); remove the transition or the gaps, then export again",
+                track.id,
+                xfade_plans.len()
+            ));
+        }
+
+        let mut ids = Vec::with_capacity(mapped.len() + gap_fills.len());
+        let mut specs = Vec::with_capacity(mapped.len() + gap_fills.len());
+        for (index, (clip, spec)) in mapped.into_iter().enumerate() {
+            for (_, gap) in gap_fills.iter().filter(|(pos, _)| *pos == index) {
+                ids.push(String::new());
+                specs.push(gap.clone());
+            }
             ids.push(clip.id.clone());
             specs.push(spec);
         }
@@ -13061,6 +13352,141 @@ mod tests {
     }
 
     #[test]
+    fn build_concat_export_args_black_gap_segment_golden() {
+        // T2559: a black gap segment between two file clips renders
+        // as a filtergraph `color` source in concat position and
+        // consumes no `-i`; the second file input renumbers to [1:v]
+        // while segment labels stay per spec index.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1920, 1080),
+            black_gap_export_spec(1.5, 2.5, 1920, 1080, 30.0),
+            concat_clip("b.mp4", 1.0, 4.0, 4.0, 1280, 720),
+        ];
+        assert!(export_spec_is_black_gap(&clips[1]));
+        assert!(!export_spec_is_black_gap(&clips[0]));
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("gap build");
+        let a = str_args(&args);
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "b.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=2.5,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v0];color=c=black:s=1920x1080:r=30:d=1.5[v1];[1:v]trim=start=1:end=4,setpts=PTS-STARTPTS,scale=1920:1080:flags=lanczos[v2];[v0][v1][v2]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(a, expected);
+        assert_eq!(a.iter().filter(|x| *x == "-i").count(), 2, "{}", a.join(" "));
+    }
+
+    #[test]
+    fn build_concat_export_args_leading_and_single_gap_segments() {
+        // Leading gap: the color source is the first segment and
+        // takes the scale target from its own (canvas) dimensions.
+        let clips = [
+            black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0),
+            concat_clip("a.mp4", 0.0, 2.0, 1.0, 1280, 720),
+        ];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("leading gap build");
+        let a = str_args(&args);
+        assert_eq!(a.iter().filter(|x| *x == "-i").count(), 1, "{}", a.join(" "));
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(
+            graph,
+            "color=c=black:s=1280x720:r=30:d=1[v0];[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+        );
+
+        // A lone gap segment (direct builder callers only; the
+        // extractor never emits one without a real clip) renders
+        // with no input at all and the single-spec [v] label.
+        let clips = [black_gap_export_spec(2.0, 0.0, 640, 360, 30.0)];
+        let args = build_concat_export_args(&clips, Path::new("gap.mp4")).expect("single gap");
+        let a = str_args(&args);
+        assert!(!a.iter().any(|x| x == "-i"), "{}", a.join(" "));
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert_eq!(graph, "color=c=black:s=640x360:r=30:d=2[v]");
+    }
+
+    #[test]
+    fn black_gap_malformed_segments_and_xfade_combo_rejected() {
+        use crate::transitions::TransitionAlignment;
+        let base = || black_gap_export_spec(1.0, 0.0, 1280, 720, 30.0);
+
+        let mut gap = base();
+        gap.in_sec = 0.5;
+        let err = build_concat_export_args(&[gap], Path::new("x.mp4"))
+            .expect_err("gap with in_sec != 0 must fail");
+        assert!(err.contains("black gap segment") && err.contains("in_sec"), "{err}");
+
+        let mut gap = base();
+        gap.speed = 2.0;
+        let err = build_concat_export_args(&[gap], Path::new("x.mp4"))
+            .expect_err("gap with speed != 1 must fail");
+        assert!(err.contains("black gap segment") && err.contains("speed"), "{err}");
+
+        let mut gap = base();
+        gap.fps = 0.0;
+        let err = build_concat_export_args(&[gap], Path::new("x.mp4"))
+            .expect_err("gap with fps 0 must fail");
+        assert!(err.contains("fps"), "{err}");
+
+        let mut gap = base();
+        gap.stabilization = Some(VidstabSettings::new(0.5));
+        let err = build_concat_export_args(&[gap], Path::new("x.mp4"))
+            .expect_err("gap with stabilization must fail");
+        assert!(err.contains("stabilization"), "{err}");
+
+        // Active xfade joins + a gap segment reject by name in the
+        // xfade builder; all-None joins delegate to the concat
+        // builder and render the gap.
+        let clips = [
+            concat_clip("a.mp4", 0.0, 2.5, 0.0, 1280, 720),
+            black_gap_export_spec(0.5, 2.5, 1280, 720, 30.0),
+            concat_clip("b.mp4", 0.0, 1.5, 3.0, 1280, 720),
+        ];
+        let joins = vec![
+            Some(XfadeJoin::at_cut(
+                2.5,
+                1.0,
+                TransitionAlignment::Center,
+                "fade",
+            )),
+            None,
+        ];
+        let err = build_xfade_export_args(&clips, &joins, Path::new("x.mp4"))
+            .expect_err("gap + active xfade join must fail");
+        assert!(
+            err.contains("black gap segment") && err.contains("xfade"),
+            "{err}"
+        );
+        let via_xfade = build_xfade_export_args(&clips, &[None, None], Path::new("x.mp4"))
+            .expect("all-None joins delegate to concat");
+        let via_concat =
+            build_concat_export_args(&clips, Path::new("x.mp4")).expect("concat gap build");
+        assert_eq!(via_xfade, via_concat);
+    }
+
+    #[test]
     fn build_concat_export_args_whitelist_precedes_every_input() {
         // T850/F1 scan (mirrors build_mixdown_args_whitelist_precedes_every_input):
         // every `-i` must be covered by a preceding
@@ -15662,6 +16088,163 @@ mod tests {
             .expect_err("leading gap must fail");
         assert!(
             err.contains("gap") && err.contains("clips[0]") && err.contains("not supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_gapfilled_interior_and_leading_gaps_fill_black() {
+        // Interior gap (same fixture mutation as
+        // `export_specs_gap_and_leading_gap_rejected`, where the BASE
+        // extractor rejects): clip-b starts at 3.0, leaving [2.5, 3.0).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let (video, audio, duration, joins) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("interior gap must extract gap-filled");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(video[0].source, PathBuf::from("media/m-a.mp4"));
+        assert_eq!(
+            video[1],
+            black_gap_export_spec(0.5, 2.5, 1280, 720, 30.0),
+            "black segment fills the gap at its timeline position"
+        );
+        assert!(export_spec_is_black_gap(&video[1]));
+        assert_eq!(video[2].source, PathBuf::from("media/m-b.mp4"));
+        assert_eq!(video[2].timeline_start, 3.0);
+        assert_eq!(duration, 6.0, "stored duration unchanged (spec §4.1)");
+        assert_eq!(joins, vec![None, None], "gap boundary is a plain concat join");
+        // Audio delegation untouched by the fill.
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert_eq!(audio[0].timeline_start_sec, 0.0);
+        // The filled specs build and render the black run in place.
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("gap-filled specs must build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(
+            graph.contains("color=c=black:s=1280x720:r=30:d=0.5[v1]"),
+            "{graph}"
+        );
+        assert_eq!(a.iter().filter(|x| *x == "-i").count(), 2, "{}", a.join(" "));
+
+        // Leading gap: clip-a starts at 0.5, leaving [0, 0.5).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(0.5);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, _) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("leading gap must extract gap-filled");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(
+            video[0],
+            black_gap_export_spec(0.5, 0.0, 1280, 720, 30.0),
+            "leading black segment starts at timeline 0"
+        );
+        assert_eq!(video[1].source, PathBuf::from("media/m-a.mp4"));
+        assert_eq!(video[1].timeline_start, 0.5);
+        assert_eq!(video[2].timeline_start, 2.5);
+    }
+
+    #[test]
+    fn export_specs_gapfilled_gapless_is_byte_identical_to_base() {
+        // Single-track regression: with no gaps the gap-filled entry
+        // returns the base extractor's tuple unchanged.
+        let project = export_spec_fx_parse(export_spec_fx_base());
+        let (base_video, base_audio, base_duration, base_joins) =
+            export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("base extracts");
+        let (video, audio, duration, joins) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("gap-filled extracts identically");
+        assert_eq!(video, base_video);
+        assert_eq!(duration, base_duration);
+        assert_eq!(joins, base_joins);
+        assert_eq!(audio.len(), base_audio.len());
+        assert_eq!(audio[0].source, base_audio[0].source);
+        assert!(!video.iter().any(export_spec_is_black_gap));
+        // And the builder argv is the pre-slice golden shape.
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        assert!(!a.iter().any(|x| x.contains("color=c=black")), "{}", a.join(" "));
+    }
+
+    #[test]
+    fn export_specs_gapfilled_overlap_and_multitrack_still_reject_named() {
+        // Overlap: clip-b starts at 2.0, inside clip-a's [0, 2.5).
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(2.0);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("overlap must still fail gap-filled");
+        assert!(
+            err.contains("overlap") && err.contains("not supported"),
+            "{err}"
+        );
+
+        // A second visible video track still rejects by name (the
+        // gap-filled entry is single-track; overlay is a follow-up).
+        let mut value = export_spec_fx_base();
+        let second = export_spec_fx_track(
+            "v2",
+            "video",
+            vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+        );
+        value["timeline"]["tracks"]
+            .as_array_mut()
+            .expect("tracks array")
+            .push(second);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("two video tracks must still fail gap-filled");
+        assert!(
+            err.contains("multi-track compositing not supported yet"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_gapfilled_with_xfade_transition_rejected_named() {
+        // Crossfade pair shifted together by +1.0 (still adjacent,
+        // valid transition geometry) leaves a leading gap: the fill
+        // and the transition cannot share the export.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(3.5);
+        value["timeline"]["tracks"][0]["clips"][1]["startTime"] = serde_json::json!(1.0);
+        export_spec_fx_add_transitions(
+            &mut value,
+            vec![export_spec_fx_transition(
+                "t-ab",
+                "clip-a",
+                "clip-b",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )],
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("gap-fill plus xfade transition must fail by name");
+        assert!(
+            err.starts_with("stage 'extract':")
+                && err.contains("black gap-fill")
+                && err.contains("xfade"),
             "{err}"
         );
     }
