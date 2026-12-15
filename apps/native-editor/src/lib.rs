@@ -55,6 +55,7 @@ pub mod timeline;
 pub mod timeline_ops;
 pub mod transcript;
 pub mod transitions;
+pub mod tracking;
 pub mod transport;
 pub mod undo;
 pub mod voiceover;
