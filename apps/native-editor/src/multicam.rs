@@ -25,16 +25,22 @@
 //!   (`source.ts:227-270`), [`set_multicam_angle_offsets`]
 //!   (`:273-280`), and the clip-values core of [`insert_multicam_clip`]
 //!   (`:304-367` minus track placement / fixed-audio rebuild).
+//! - Live-cut recording (T2481): [`record_multicam_cuts`]
+//!   (`source.ts:450-491`) — the clip-cutting core (own linear splits
+//!   plus per-interval angle switches); the fixed-audio rebuild web
+//!   runs at the end (`:486-489`) stays deferred (below).
 //!
 //! Explicitly NOT here (spec §3.2 step 5 "Later" / §5 deferred):
-//! `recordMulticamCuts` (needs a split op, the nonlinear-retime
-//! refusal on speed-ramp/freeze fields `PlainClip` does not carry,
-//! and fixed-audio rebuild), `rebuild/reconcileMulticamAudio` +
+//! `rebuild/reconcileMulticamAudio` +
 //! `setMulticamAudioMode` (needs clip `volume` and audio tracks by
-//! type/name, also absent from `PlainClip`), the grid monitor, and
-//! retime-correct (speed/reverse/ramp) shared-time mapping —
+//! type/name, also absent from `PlainClip`) — so
+//! [`record_multicam_cuts`] returns a fixed-audio source's derived
+//! audio clips unchanged where web rebuilds them (`:486-489`); the
+//! grid monitor; and retime-correct (speed/reverse/ramp) behaviour —
 //! [`multicam_clip_at_time`] is the linear 1x path only, matching
-//! the spec's minimal first slice (§5.2). There is no web
+//! the spec's minimal first slice (§5.2), and the ramp/freeze
+//! refusal plus constant-speed/reverse recording in
+//! [`record_multicam_cuts`] have no native trigger (see Deviations). There is no web
 //! insert-angle-into-an-existing-source op to port: angles are fixed
 //! at creation (2..9) and afterwards only offsets can be replaced
 //! ([`set_multicam_angle_offsets`]). This module has
@@ -98,6 +104,35 @@
 //!   fixed-audio rebuild stays with the deferred audio ops above.
 //!   The returned clip carries `PlainClip` fields only (no
 //!   transform/effects/volume web stamps on the inserted clip).
+//! - [`record_multicam_cuts`] deviations: web is `Project -> Project`,
+//!   splitting via `splitAt`/`prepareClipSplit`
+//!   (`premiere-edits.ts:100-124`, `clip-fragments.ts:247-408`),
+//!   switching via `switchMulticamAngle`, then rebuilding fixed
+//!   audio (`source.ts:486-489`); here the op takes the clip slice +
+//!   sources + cuts/end/source filter + frame rate and returns a new
+//!   clip vec (the input is untouched on error too, as web discards
+//!   its work project), performing linear splits itself and reusing
+//!   [`switch_clip_to_angle`] per interval. Split pieces keep the
+//!   left piece's id and mint right-piece ids from the caller's
+//!   `id_gen` in boundary-then-slice order (web derives
+//!   `split-<hash>-...` ids from its op uuid,
+//!   `clip-fragments.ts:267`); pieces are stamped
+//!   `splitSourceClipId` in object metadata like web
+//!   (`clip-fragments.ts:209-212`), but keyframe/fade/automation/
+//!   transition/mask/particle fragmentation and overlay
+//!   (text/shape/...) splits on the same tracks have no `PlainClip`
+//!   fields and are dropped. Co-track non-multicam clips split too,
+//!   exactly as web `splitAt` splits every clip on the refs' tracks.
+//!   The speed-ramp/freeze refusal (`isMulticamNonlinear`,
+//!   `fixed-audio.ts:63-65`; web `source.ts:461-462`) cannot trigger:
+//!   `PlainClip` carries no `speedKeyframes`/`freezeFrames` (nor
+//!   `speed`/`reversed`/`pitchCorrection`), so native recording is
+//!   the linear 1x subset — web's ramp/freeze refusal and its
+//!   constant-speed/reverse recording (`retime.test.ts:130-163,186`)
+//!   have no native equivalent until those fields exist. On an error
+//!   path `id_gen` may already have minted the split ids consumed
+//!   before the failure (splits precede the per-interval switches,
+//!   as in web).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1189,6 +1224,240 @@ pub fn insert_multicam_clip(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Recording a live pass of cuts (source.ts:432-491)
+// ---------------------------------------------------------------------------
+
+/// One recorded live cut: the timeline time its angle starts showing
+/// (`MulticamCut`, `source.ts:432-436`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MulticamCut {
+    pub time: f64,
+    pub angle_id: String,
+}
+
+/// `RecordCutsOptions` (`source.ts:438-443`): the recorded cuts, the
+/// timeline time the pass ended, and optionally one source to record on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordMulticamCutsOptions {
+    pub cuts: Vec<MulticamCut>,
+    pub end_time: f64,
+    pub source_id: Option<String>,
+}
+
+/// Web `isMulticamNonlinear` (`fixed-audio.ts:63-65`): a clip whose
+/// source time is not linear in timeline time because it carries a
+/// speed ramp (`speedKeyframes`) or freeze frames (`freezeFrames`).
+/// `PlainClip` has neither field (nor `speed`/`reversed`), so this
+/// is always false natively — see the module deviations; the checks
+/// below keep web's shape so adding those fields later flips the
+/// refusal on in one place.
+fn plain_clip_is_nonlinear(_clip: &PlainClip) -> bool {
+    false
+}
+
+/// Metadata of a split piece: copies the source clip's object
+/// metadata and stamps `splitSourceClipId` with the source clip's id
+/// when it does not already carry a non-null one (web
+/// `createClipFragment`, `clip-fragments.ts:209-212`). No metadata
+/// becomes a fresh object carrying only the stamp, as web's spread
+/// of `undefined` metadata (`{}`) does; non-object metadata has no
+/// web equivalent and passes through unchanged.
+fn split_piece_metadata(metadata: &Option<Value>, source_clip_id: &str) -> Option<Value> {
+    match metadata {
+        None => Some(json!({ "splitSourceClipId": source_clip_id })),
+        Some(Value::Object(map)) => {
+            let mut next = map.clone();
+            let stamped = matches!(next.get("splitSourceClipId"), Some(value) if !value.is_null());
+            if !stamped {
+                next.insert(
+                    "splitSourceClipId".to_string(),
+                    Value::String(source_clip_id.to_string()),
+                );
+            }
+            Some(Value::Object(next))
+        }
+        Some(other) => Some(other.clone()),
+    }
+}
+
+/// Linear (1x forward) split of one clip at `time` (`splitAt` /
+/// `prepareClipSplit` timing core, `premiere-edits.ts:100-124`,
+/// `clip-fragments.ts:247-408`): the left piece keeps the source
+/// clip's id, start and in-point; the right piece takes the minted
+/// `right_id`, starts at `time`, and its in-point advances by the
+/// timeline offset. Callers guarantee the clip straddles `time`.
+fn split_plain_clip_at(
+    clip: &PlainClip,
+    time: f64,
+    right_id: String,
+) -> (PlainClip, PlainClip) {
+    let offset = time - clip.start_time;
+    let split_in = clip.in_point + offset;
+    let metadata = split_piece_metadata(&clip.metadata, &clip.id);
+    let mut left = clip.clone();
+    left.duration = offset;
+    left.out_point = split_in;
+    left.metadata = metadata.clone();
+    let mut right = clip.clone();
+    right.id = right_id;
+    right.start_time = time;
+    right.duration = clip.duration - offset;
+    right.in_point = split_in;
+    right.metadata = metadata;
+    (left, right)
+}
+
+/// One `splitAt` pass over plain clips: every clip on one of
+/// `track_ids` straddling `time` (`start < time - EPS` and
+/// `end > time + EPS`, `premiere-edits.ts:112`) is replaced by its
+/// two pieces, in slice order; right-piece ids are minted from
+/// `id_gen` in that same order.
+fn split_plain_clips_at(
+    clips: &[PlainClip],
+    track_ids: &BTreeSet<String>,
+    time: f64,
+    id_gen: &mut dyn FnMut() -> String,
+) -> Vec<PlainClip> {
+    let mut work = Vec::with_capacity(clips.len() + 1);
+    for clip in clips {
+        let straddles = track_ids.contains(&clip.track_id)
+            && clip.start_time < time - EPS
+            && clip.start_time + clip.duration > time + EPS;
+        if straddles {
+            let (left, right) = split_plain_clip_at(clip, time, id_gen());
+            work.push(left);
+            work.push(right);
+        } else {
+            work.push(clip.clone());
+        }
+    }
+    work
+}
+
+/// Apply one live-recording pass (`recordMulticamCuts`,
+/// `source.ts:450-491`): each cut switches the multicam clips under
+/// it to its angle until the next cut (or `end_time`); splits happen
+/// only where an interval boundary lands inside a clip on a
+/// multicam track. Returns the new clip vec; the input slice is
+/// untouched, on error too. Validation order and messages are
+/// web's, verbatim: non-finite times, frame-snapped cuts, no cuts,
+/// too-short pass, no multicam clip, locked track, the nonlinear
+/// refusal (unreachable on `PlainClip`, see module deviations),
+/// all-cuts-on-one-frame, per-interval switch refusals, and
+/// no-overlap. Right-piece split ids come from `id_gen` (see module
+/// deviations); the fixed-audio rebuild web runs last
+/// (`:486-489`) is deferred — derived audio clips and audio modes
+/// pass through unchanged.
+pub fn record_multicam_cuts(
+    clips: &[PlainClip],
+    sources: &[MulticamSource],
+    options: &RecordMulticamCutsOptions,
+    frame_rate: f64,
+    id_gen: &mut dyn FnMut() -> String,
+) -> Result<Vec<PlainClip>, String> {
+    let fps = if frame_rate > 0.0 { frame_rate } else { 30.0 };
+    if !options.end_time.is_finite()
+        || options.cuts.iter().any(|cut| !cut.time.is_finite())
+    {
+        return Err("Every cut time and the end time must be finite numbers.".to_string());
+    }
+    let mut cuts: Vec<MulticamCut> = options
+        .cuts
+        .iter()
+        .map(|cut| MulticamCut {
+            time: snap_to_frame(cut.time, fps).max(0.0),
+            angle_id: cut.angle_id.clone(),
+        })
+        .collect();
+    cuts.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if cuts.is_empty() {
+        return Err("No cuts were recorded.".to_string());
+    }
+    let end_time = snap_to_frame(options.end_time, fps);
+    if !(end_time > cuts[0].time) {
+        return Err("The recording pass is too short to cut.".to_string());
+    }
+    let refs = list_multicam_clips(clips, sources, options.source_id.as_deref());
+    if refs.is_empty() {
+        return Err("Place a multicam clip on the timeline before recording cuts.".to_string());
+    }
+    if refs.iter().any(|clip_ref| clip_ref.clip.track_locked) {
+        return Err("Unlock the multicam track before recording.".to_string());
+    }
+    let track_ids: BTreeSet<String> =
+        refs.iter().map(|clip_ref| clip_ref.clip.track_id.clone()).collect();
+    let boundary_times: Vec<f64> = cuts.iter().map(|cut| cut.time).chain([end_time]).collect();
+    if refs.iter().any(|clip_ref| {
+        plain_clip_is_nonlinear(clip_ref.clip)
+            && boundary_times.iter().any(|&time| {
+                time > clip_ref.clip.start_time + EPS
+                    && time < clip_ref.clip.start_time + clip_ref.clip.duration - EPS
+            })
+    }) {
+        return Err(
+            "A cut can't land inside a multicam clip with a speed ramp or freeze frame. Cut first, then add the ramp, or switch the whole clip's angle."
+                .to_string(),
+        );
+    }
+
+    // (start, end, angle) per cut; zero-length intervals drop out,
+    // so of duplicate cuts at one time the last one wins (`:464-466`).
+    let intervals: Vec<(f64, f64, String)> = cuts
+        .iter()
+        .enumerate()
+        .map(|(index, cut)| {
+            let next = cuts.get(index + 1).map_or(end_time, |next| next.time);
+            (cut.time, end_time.min(next), cut.angle_id.clone())
+        })
+        .filter(|(start, end, _)| end - start > EPS)
+        .collect();
+    if intervals.is_empty() {
+        return Err("The recorded cuts are all on the same frame.".to_string());
+    }
+
+    let mut work: Vec<PlainClip> = clips.to_vec();
+    let mut boundaries: Vec<f64> = intervals
+        .iter()
+        .flat_map(|(start, end, _)| [*start, *end])
+        .collect();
+    boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    boundaries.dedup();
+    for time in boundaries {
+        work = split_plain_clips_at(&work, &track_ids, time, id_gen);
+    }
+
+    let mut touched = 0usize;
+    for (start, end, angle_id) in &intervals {
+        let ids: Vec<String> = list_multicam_clips(&work, sources, options.source_id.as_deref())
+            .into_iter()
+            .filter(|clip_ref| {
+                clip_ref.clip.start_time >= *start - EPS
+                    && clip_ref.clip.start_time + clip_ref.clip.duration <= *end + EPS
+            })
+            .map(|clip_ref| clip_ref.clip.id.clone())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        for id in &ids {
+            let Some(clip) = work.iter_mut().find(|clip| &clip.id == id) else {
+                continue;
+            };
+            switch_clip_to_angle(clip, sources, angle_id)?;
+        }
+        touched += ids.len();
+    }
+    if touched == 0 {
+        return Err("The recorded cuts do not overlap any multicam clip.".to_string());
+    }
+    Ok(work)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2022,6 +2291,491 @@ mod tests {
             )
             .unwrap_err(),
             "Unlock the target track first.".to_string()
+        );
+    }
+
+    // --- recordMulticamCuts core (source.ts:450-491, source.test.ts:123-183) ---
+
+    /// One angle-1 multicam clip at timeline 0 (shared 1.5, 18.5 s),
+    /// as placed in `source.test.ts:124-125`.
+    fn placed_take1() -> Vec<PlainClip> {
+        vec![
+            insert_multicam_clip(
+                &[created_take1()],
+                &insert_options("mcsrc_1", 0.0, Some("a1")),
+                30.0,
+                "c1",
+                &target_track(false),
+            )
+            .unwrap(),
+        ]
+    }
+
+    fn record_options(
+        cuts: &[(f64, &str)],
+        end_time: f64,
+        source_id: Option<&str>,
+    ) -> RecordMulticamCutsOptions {
+        RecordMulticamCutsOptions {
+            cuts: cuts
+                .iter()
+                .map(|&(time, angle_id)| MulticamCut {
+                    time,
+                    angle_id: angle_id.to_string(),
+                })
+                .collect(),
+            end_time,
+            source_id: source_id.map(str::to_string),
+        }
+    }
+
+    fn split_id_gen() -> impl FnMut() -> String {
+        let mut n = 0usize;
+        move || {
+            n += 1;
+            format!("split{n}")
+        }
+    }
+
+    fn record_multicam(
+        clips: &[PlainClip],
+        sources: &[MulticamSource],
+        options: &RecordMulticamCutsOptions,
+    ) -> Result<Vec<PlainClip>, String> {
+        let mut gen = split_id_gen();
+        record_multicam_cuts(clips, sources, options, 30.0, &mut gen)
+    }
+
+    fn angle_sequence(
+        clips: &[PlainClip],
+        sources: &[MulticamSource],
+    ) -> Vec<(f64, String)> {
+        list_multicam_clips(clips, sources, None)
+            .iter()
+            .map(|clip_ref| (clip_ref.clip.start_time, clip_ref.angle.id.clone()))
+            .collect()
+    }
+
+    fn angle_at(clips: &[PlainClip], sources: &[MulticamSource], time: f64) -> String {
+        multicam_clip_at_time(clips, sources, time)
+            .unwrap()
+            .clip_ref
+            .angle
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn record_pass_splits_switches_and_keeps_total_length() {
+        // source.test.ts:123-150 verbatim: cuts at 2/4/6.5/8, end 10.
+        let sources = vec![created_take1()];
+        let clips = placed_take1();
+        let total = clips[0].duration;
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(
+                &[(2.0, "a2"), (4.0, "a3"), (6.5, "a1"), (8.0, "a2")],
+                10.0,
+                Some("mcsrc_1"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a2".to_string()),
+                (4.0, "a3".to_string()),
+                (6.5, "a1".to_string()),
+                (8.0, "a2".to_string()),
+                (10.0, "a1".to_string()),
+            ]
+        );
+        // Left pieces keep the source id; right pieces mint in
+        // ascending-boundary order (web's split ids are hashed).
+        let ids: Vec<&str> = recorded.iter().map(|clip| clip.id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "split1", "split2", "split3", "split4", "split5"]);
+        let summed: f64 = recorded.iter().map(|clip| clip.duration).sum();
+        assert!((summed - total).abs() < 1e-9);
+        // Every piece shows the shared moment its position implies.
+        for clip_ref in list_multicam_clips(&recorded, &sources, None) {
+            let shared = clip_ref.clip.in_point + clip_ref.angle.offset;
+            assert!((shared - (1.5 + clip_ref.clip.start_time)).abs() < 1e-9);
+            assert_eq!(
+                clip_ref.clip.out_point - clip_ref.clip.in_point,
+                clip_ref.clip.duration
+            );
+        }
+        // Concrete in/out math per switched piece.
+        assert_eq!(recorded[1].media_id, "cam2");
+        assert_eq!((recorded[1].in_point, recorded[1].out_point), (2.0, 4.0));
+        assert_eq!(recorded[2].media_id, "cam3");
+        assert_eq!((recorded[2].in_point, recorded[2].out_point), (5.0, 7.5));
+        assert_eq!((recorded[4].in_point, recorded[4].out_point), (8.0, 10.0));
+        // The tail past endTime keeps the pre-pass angle and footage.
+        assert_eq!(recorded[5].media_id, "cam1");
+        assert_eq!((recorded[5].in_point, recorded[5].out_point), (11.5, 20.0));
+        assert_eq!(angle_at(&recorded, &sources, 5.0), "a3");
+    }
+
+    #[test]
+    fn record_refusals_carry_web_messages() {
+        let sources = vec![created_take1()];
+        let clips = placed_take1();
+        // No multicam clip at all, and none for the requested source
+        // (source.test.ts:154; source.ts:457-458).
+        for (input, options) in [
+            (&[][..], record_options(&[(1.0, "a1")], 5.0, None)),
+            (
+                &clips[..],
+                record_options(&[(1.0, "a1")], 5.0, Some("gone")),
+            ),
+        ] {
+            assert_eq!(
+                record_multicam(input, &sources, &options).unwrap_err(),
+                "Place a multicam clip on the timeline before recording cuts.".to_string()
+            );
+        }
+        // No cuts, then a pass that ends at/before its first cut
+        // (source.ts:454-456).
+        assert_eq!(
+            record_multicam(&clips, &sources, &record_options(&[], 5.0, None)).unwrap_err(),
+            "No cuts were recorded.".to_string()
+        );
+        for end_time in [2.0, 1.0] {
+            assert_eq!(
+                record_multicam(
+                    &clips,
+                    &sources,
+                    &record_options(&[(2.0, "a2")], end_time, Some("mcsrc_1")),
+                )
+                .unwrap_err(),
+                "The recording pass is too short to cut.".to_string()
+            );
+        }
+        // Non-finite times never write clips (source.test.ts:180-181).
+        for options in [
+            record_options(&[(1.0, "a2")], f64::INFINITY, Some("mcsrc_1")),
+            record_options(&[(f64::NAN, "a2")], 5.0, Some("mcsrc_1")),
+            record_options(&[(1.0, "a2")], f64::NAN, Some("mcsrc_1")),
+        ] {
+            assert_eq!(
+                record_multicam(&clips, &sources, &options).unwrap_err(),
+                "Every cut time and the end time must be finite numbers.".to_string()
+            );
+        }
+        // Locked multicam track (source.ts:459).
+        let mut locked = clips.clone();
+        locked[0].track_locked = true;
+        assert_eq!(
+            record_multicam(
+                &locked,
+                &sources,
+                &record_options(&[(2.0, "a2")], 6.0, Some("mcsrc_1")),
+            )
+            .unwrap_err(),
+            "Unlock the multicam track before recording.".to_string()
+        );
+        // Cuts that never overlap a multicam clip (source.ts:485).
+        assert_eq!(
+            record_multicam(
+                &clips,
+                &sources,
+                &record_options(&[(25.0, "a2")], 30.0, Some("mcsrc_1")),
+            )
+            .unwrap_err(),
+            "The recorded cuts do not overlap any multicam clip.".to_string()
+        );
+        // An unknown angle only fails where it would actually switch
+        // a clip (source.ts:480-481 via switchMulticamAngle); the
+        // input slice is untouched either way.
+        let before = clips.clone();
+        assert_eq!(
+            record_multicam(
+                &clips,
+                &sources,
+                &record_options(&[(2.0, "zz")], 6.0, Some("mcsrc_1")),
+            )
+            .unwrap_err(),
+            "That angle is not part of the clip's multicam source.".to_string()
+        );
+        assert_eq!(clips, before);
+        assert_eq!(
+            record_multicam(
+                &clips,
+                &sources,
+                &record_options(&[(25.0, "zz")], 30.0, Some("mcsrc_1")),
+            )
+            .unwrap_err(),
+            "The recorded cuts do not overlap any multicam clip.".to_string()
+        );
+    }
+
+    #[test]
+    fn record_all_cuts_on_same_frame_refused() {
+        // At 2 Mfps the snapped end lands exactly one EPS past the
+        // cut at 0, so the only interval is filtered out
+        // (source.ts:464-467).
+        let sources = vec![created_take1()];
+        let clips = placed_take1();
+        let mut gen = split_id_gen();
+        let result = record_multicam_cuts(
+            &clips,
+            &sources,
+            &record_options(&[(0.0, "a2")], 1e-6, Some("mcsrc_1")),
+            2_000_000.0,
+            &mut gen,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "The recorded cuts are all on the same frame.".to_string()
+        );
+    }
+
+    #[test]
+    fn record_sorts_snaps_cuts_and_last_duplicate_wins() {
+        let sources = vec![created_take1()];
+        let clips = placed_take1();
+        // Unsorted cuts sort by time; sub-frame times snap to the
+        // frame grid (2.004 -> 2.0 at 30 fps, source.ts:453).
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(4.004, "a3"), (2.004, "a2")], 6.004, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a2".to_string()),
+                (4.0, "a3".to_string()),
+                (6.0, "a1".to_string()),
+            ]
+        );
+        // Duplicate cuts at one time: the earlier interval is empty,
+        // so the later cut's angle wins the boundary (source.ts:464-466).
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(2.0, "a2"), (2.0, "a3")], 6.0, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a3".to_string()),
+                (6.0, "a1".to_string()),
+            ]
+        );
+        assert_eq!(recorded[1].duration, 4.0);
+    }
+
+    #[test]
+    fn record_tail_piece_and_out_of_footage_refusal() {
+        let sources = vec![created_take1()];
+        let clips = placed_take1();
+        // source.test.ts:156-157: a cut near the tail switches just
+        // the [17, end) piece; shared 18.5..19.5 is cam2 media 17..18.
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(17.0, "a2")], 18.0, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (17.0, "a2".to_string()),
+                (18.0, "a1".to_string()),
+            ]
+        );
+        assert_eq!((recorded[1].in_point, recorded[1].out_point), (17.0, 18.0));
+        // A piece whose span the target angle has no footage for
+        // propagates the switch refusal (source.ts:421-424,480-481).
+        let mut short = created_take1();
+        short.angles[1].duration = 10.0;
+        let short_sources = vec![short];
+        let long_clip = vec![tagged_clip("c1", "cam1", "a1", 1.5, 20.0, 0.0)];
+        assert_eq!(
+            record_multicam(
+                &long_clip,
+                &short_sources,
+                &record_options(&[(17.0, "a2")], 18.0, Some("mcsrc_1")),
+            )
+            .unwrap_err(),
+            "Cam 2 has no footage for this part of the shot.".to_string()
+        );
+    }
+
+    #[test]
+    fn record_splits_co_track_clips_and_stamps_pieces() {
+        // Web splitAt splits every clip on the multicam refs' tracks
+        // (premiere-edits.ts:100-124), not just multicam clips, and
+        // stamps splitSourceClipId on the pieces
+        // (clip-fragments.ts:209-212). Clips on other tracks pass
+        // through untouched.
+        let sources = vec![created_take1()];
+        let plain = PlainClip {
+            id: "broll".to_string(),
+            track_id: "track1".to_string(),
+            track_index: 0,
+            track_locked: false,
+            media_id: "broll".to_string(),
+            start_time: 0.0,
+            duration: 10.0,
+            in_point: 0.0,
+            out_point: 10.0,
+            metadata: None,
+        };
+        let mut other = plain.clone();
+        other.id = "other2".to_string();
+        other.track_id = "track2".to_string();
+        other.track_index = 1;
+        let mut clips = placed_take1();
+        clips.push(plain);
+        clips.push(other);
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(2.0, "a2")], 6.0, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a2".to_string()),
+                (6.0, "a1".to_string()),
+            ]
+        );
+        // Co-track plain pieces: starts 0/2/6 (ids minted boundary
+        // then slice order: 2 -> broll's split2, 6 -> split4), every
+        // piece stamped with the source clip id, media unchanged.
+        let pieces: Vec<&PlainClip> = recorded
+            .iter()
+            .filter(|clip| clip.media_id == "broll")
+            .collect();
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(
+            pieces.iter().map(|clip| clip.start_time).collect::<Vec<_>>(),
+            vec![0.0, 2.0, 6.0]
+        );
+        assert_eq!(
+            pieces.iter().map(|clip| clip.id.as_str()).collect::<Vec<_>>(),
+            vec!["broll", "split2", "split4"]
+        );
+        for piece in &pieces {
+            assert_eq!(
+                piece.metadata.as_ref().unwrap()["splitSourceClipId"],
+                json!("broll")
+            );
+        }
+        // Multicam left piece carries its own stamp alongside the tag.
+        assert_eq!(
+            recorded[0].metadata.as_ref().unwrap()["splitSourceClipId"],
+            json!("c1")
+        );
+        assert!(clip_multicam_tag(recorded[0].metadata.as_ref().unwrap()).is_some());
+        // The other track's clip is byte-identical.
+        let untouched = recorded.iter().find(|clip| clip.id == "other2").unwrap();
+        assert_eq!(untouched, &clips[2]);
+    }
+
+    #[test]
+    fn record_nonlinear_refusal_has_no_plain_clip_trigger() {
+        // Web refuses an interior cut on a speed-ramp/freeze clip
+        // (retime.test.ts:186; source.ts:461-462). PlainClip carries
+        // no speedKeyframes/freezeFrames fields (fixed-audio.ts:63-65),
+        // so the refusal cannot trigger natively; a metadata key of
+        // that name is not web's top-level clip field and is ignored
+        // (see module deviations).
+        let sources = vec![created_take1()];
+        let mut clips = placed_take1();
+        clips[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "speedKeyframes".to_string(),
+                json!([{ "time": 0, "speed": 3 }]),
+            );
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(2.0, "a2")], 6.0, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a2".to_string()),
+                (6.0, "a1".to_string()),
+            ]
+        );
+        assert_eq!(
+            recorded[0].metadata.as_ref().unwrap()["speedKeyframes"],
+            json!([{ "time": 0, "speed": 3 }])
+        );
+    }
+
+    #[test]
+    fn record_fixed_audio_rebuild_is_deferred() {
+        // Web rebuilds a fixed-audio source's derived audio after
+        // recording (source.ts:486-489; source.test.ts:212-214).
+        // That rebuild needs clip volume and audio tracks by
+        // type/name, which PlainClip does not carry, so natively the
+        // derived audio clip passes through unchanged (see module
+        // deviations).
+        let mut source = created_take1();
+        source.audio = MulticamAudioMode::Fixed {
+            angle_id: "a3".to_string(),
+        };
+        let sources = vec![source];
+        let mut clips = placed_take1();
+        clips.push(PlainClip {
+            id: "mcaudio_mcsrc_1_0".to_string(),
+            track_id: "audio1".to_string(),
+            track_index: 1,
+            track_locked: false,
+            media_id: "cam3".to_string(),
+            start_time: 0.0,
+            duration: 18.5,
+            in_point: 1.0,
+            out_point: 19.5,
+            metadata: Some(json!({ "multicamAudio": "mcsrc_1" })),
+        });
+        let audio_before = clips[1].clone();
+        let recorded = record_multicam(
+            &clips,
+            &sources,
+            &record_options(&[(2.0, "a2")], 6.0, Some("mcsrc_1")),
+        )
+        .unwrap();
+        assert_eq!(
+            angle_sequence(&recorded, &sources),
+            vec![
+                (0.0, "a1".to_string()),
+                (2.0, "a2".to_string()),
+                (6.0, "a1".to_string()),
+            ]
+        );
+        let audio_after = recorded
+            .iter()
+            .find(|clip| clip.id == "mcaudio_mcsrc_1_0")
+            .unwrap();
+        assert_eq!(audio_after, &audio_before);
+        assert_eq!(
+            sources[0].audio,
+            MulticamAudioMode::Fixed {
+                angle_id: "a3".to_string()
+            }
         );
     }
 }

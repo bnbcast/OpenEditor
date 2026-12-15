@@ -207,25 +207,42 @@ pub fn crash_bundle_status_text(result: &Result<PathBuf, String>) -> String {
 /// "Open source" section.
 ///
 /// One `(crate name, license)` entry per direct dependency in
-/// `Cargo.toml` (`[dependencies]`, in manifest order). License strings
-/// are verbatim from the T810 audit (`ci-logs/DEPS-AUDIT.md` §1, local
-/// registry `package.license` reads at the locked versions): `rfd`
-/// 0.15.4 is MIT; `serde` 1.0.230, `serde_json` 1.0.157, `egui` 0.29.1,
-/// `eframe` 0.29.1 and `wgpu` 22.1.0 are MIT OR Apache-2.0; and
-/// `editor-core` 2.0.2 is MIT (this workspace's own path crate,
-/// `apps/editor-core/Cargo.toml`). All entries except `editor-core`
-/// are crates.io registry crates; `editor-core` is the in-repo path
-/// dependency (`../editor-core`). `wgpu` is listed even though no code
-/// names it directly: it is a deliberate direct dependency for feature
-/// unification (see `Cargo.toml`).
+/// `Cargo.toml`, in manifest order: the 11 unconditional
+/// `[dependencies]` entries (including `wgpu`), followed by the two
+/// target-specific sections (`rfd` under
+/// `cfg(not(target_os = "android"))`, then `winit` under
+/// `cfg(target_os = "android")`) — 13 entries in total (T2482;
+/// `wgpu` is one of the unconditional 11, not a further dependency).
+/// License strings are each crate's `package.license` at the version
+/// pinned in `Cargo.lock`: `serde` 1.0.230, `serde_json` 1.0.157,
+/// `sys-locale` 0.3.2, `egui` 0.29.1, `eframe` 0.29.1, `keyring`
+/// 3.6.3, `tungstenite` 0.21.0 and `wgpu` 22.1.0 are MIT OR
+/// Apache-2.0; `cpal` 0.15.3, `hound` 3.5.1 and `winit` 0.30.13 are
+/// Apache-2.0; `editor-core` 2.0.2 (this workspace's own path crate,
+/// `apps/editor-core/Cargo.toml`) and `rfd` 0.15.4 are MIT. Reads
+/// were from the local vendored registry sources where present;
+/// `cpal`, `hound`, `keyring`, `sys-locale` and `tungstenite` are not
+/// vendored locally, so their license was read from the `.crate`
+/// package `Cargo.toml` whose SHA-256 matches the `Cargo.lock`
+/// checksum for the pinned version (T2482). All entries except
+/// `editor-core` are crates.io registry crates; `editor-core` is the
+/// in-repo path dependency (`../editor-core`). `wgpu` is listed even
+/// though no code names it directly: it is a deliberate direct
+/// dependency for feature unification (see `Cargo.toml`).
 pub const OPEN_SOURCE_CREDITS: &[(&str, &str)] = &[
-    ("rfd", "MIT"),
     ("serde", "MIT OR Apache-2.0"),
     ("serde_json", "MIT OR Apache-2.0"),
+    ("sys-locale", "MIT OR Apache-2.0"),
     ("egui", "MIT OR Apache-2.0"),
     ("eframe", "MIT OR Apache-2.0"),
+    ("cpal", "Apache-2.0"),
+    ("hound", "Apache-2.0"),
+    ("keyring", "MIT OR Apache-2.0"),
     ("wgpu", "MIT OR Apache-2.0"),
+    ("tungstenite", "MIT OR Apache-2.0"),
     ("editor-core", "MIT"),
+    ("rfd", "MIT"),
+    ("winit", "Apache-2.0"),
 ];
 
 /// Open-source credits shown in the About panel, one
@@ -531,19 +548,57 @@ mod tests {
             assert!(!license.trim().is_empty(), "empty license for {name:?}");
         }
 
-        // Direct dependencies from Cargo.toml (T810 audit §1).
+        // Every direct dependency from Cargo.toml (T2482): the 11
+        // unconditional `[dependencies]` entries (wgpu among them) plus
+        // rfd (cfg(not android)) and winit (cfg(android)) = 13 entries.
+        // Pin the exact count so a dependency added to the manifest
+        // without a matching credit fails here.
+        assert_eq!(
+            OPEN_SOURCE_CREDITS.len(),
+            13,
+            "one credit per direct dependency (11 unconditional + rfd + winit)"
+        );
         for expected in [
-            "rfd",
             "serde",
             "serde_json",
+            "sys-locale",
             "egui",
             "eframe",
+            "cpal",
+            "hound",
+            "keyring",
             "wgpu",
+            "tungstenite",
             "editor-core",
+            "rfd",
+            "winit",
         ] {
             assert!(
                 OPEN_SOURCE_CREDITS.iter().any(|(name, _)| *name == expected),
                 "missing credit for direct dependency {expected:?}"
+            );
+        }
+        // Licenses added in T2482, pinned exactly (package.license at
+        // the Cargo.lock versions): cpal/hound/winit are Apache-2.0
+        // only (no MIT alternative), unlike the MIT OR Apache-2.0 set.
+        for (name, expected_license) in [
+            ("cpal", "Apache-2.0"),
+            ("hound", "Apache-2.0"),
+            ("winit", "Apache-2.0"),
+            ("keyring", "MIT OR Apache-2.0"),
+            ("sys-locale", "MIT OR Apache-2.0"),
+            ("tungstenite", "MIT OR Apache-2.0"),
+            ("rfd", "MIT"),
+            ("editor-core", "MIT"),
+        ] {
+            let license = OPEN_SOURCE_CREDITS
+                .iter()
+                .find(|(credit_name, _)| *credit_name == name)
+                .map(|(_, license)| *license)
+                .unwrap_or_else(|| panic!("credits must contain a {name} entry"));
+            assert_eq!(
+                license, expected_license,
+                "{name} license must be {expected_license:?} per its pinned package.license"
             );
         }
         let egui_license = OPEN_SOURCE_CREDITS
