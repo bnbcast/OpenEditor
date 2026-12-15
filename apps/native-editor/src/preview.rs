@@ -3947,7 +3947,7 @@ pub fn retained_frame_fingerprint(pane: &PreviewPane) -> Option<u64> {
 /// themselves. Full-frame O(n) hash per call with a frame retained
 /// (see [`frame_fingerprint`] for call-cadence guidance).
 pub fn preview_frame_changed_since(pane: &PreviewPane, last_fingerprint: u64) -> bool {
-    retained_frame_fingerprint(pane).map_or(false, |fp| fp != last_fingerprint)
+    retained_frame_fingerprint(pane).is_some_and(|fp| fp != last_fingerprint)
 }
 
 /// Empty-preview guidance (T2248): `Some((main, guidance))` only when
@@ -5944,9 +5944,18 @@ impl PreviewPane {
                 let target = zoomed_size(fitted, zoom_pct);
                 if target.x > 0.0 && target.y > 0.0 {
                     let paint_rect = Rect::from_center_size(rect.center(), target);
+                    // Planar anchor handles (T2682) over the *painted*
+                    // (zoomed) frame rect, interacted before the paint
+                    // below so a drag moves the handle on the frame it
+                    // is dragged on (not one frame later); the paint
+                    // itself follows the guides in both branches.
+                    // No-op without a quad; clipped to the picture
+                    // rect so a magnified-off-picture handle cannot be
+                    // grabbed invisibly (see `interact_planar_quad`).
+                    self.interact_planar_quad(ui, paint_rect, rect);
                     if zoom_pct > PREVIEW_ZOOM_DEFAULT_PERCENT {
                         let clipped = painter.with_clip_rect(rect);
-                        clipped.image(texture.id(), paint_rect, uv, Color32::WHITE);
+                        clipped.image(texture_id, paint_rect, uv, Color32::WHITE);
                         // Guide overlays (T2634) over the *painted*
                         // (zoomed) frame rect, after the image and
                         // before the transport bar below; clipped to
@@ -5957,12 +5966,22 @@ impl PreviewPane {
                         // nothing and takes no sense, so it cannot
                         // capture clicks from the picture allocation.
                         paint_guides(&clipped, paint_rect, &self.guides);
+                        // T2682 planar quad, clipped exactly like the
+                        // magnified image/guides above it.
+                        if let Some(quad) = self.planar_quad_state() {
+                            paint_planar_quad(&clipped, paint_rect, self.crop.as_ref(), quad);
+                        }
                     } else {
-                        painter.image(texture.id(), paint_rect, uv, Color32::WHITE);
+                        painter.image(texture_id, paint_rect, uv, Color32::WHITE);
                         // T2634 guides, unclipped path: at/below fit
                         // the painted rect already lies inside the
                         // picture rect.
                         paint_guides(painter, paint_rect, &self.guides);
+                        // T2682 planar quad, unclipped path (painted
+                        // rect already inside the picture rect).
+                        if let Some(quad) = self.planar_quad_state() {
+                            paint_planar_quad(painter, paint_rect, self.crop.as_ref(), quad);
+                        }
                     }
                     drew_texture = true;
                 }
@@ -6537,6 +6556,374 @@ pub fn paint_guides(painter: &Painter, frame_rect: Rect, state: &GuidesState) {
     let stroke = Stroke::new(1.0_f32, Color32::from_gray(170));
     for (from, to) in guide_line_segments(frame_rect, state) {
         painter.line_segment([from, to], stroke);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planar anchor quad overlay (T2682)
+//
+// Audit (what existed before this section):
+// - The inspector already edits the anchor quad numerically
+//   (T2674, per-corner percent fields; its `PlanarProps` docs note
+//   "no on-preview drag handles natively yet"), and web drags the
+//   same corners on its Program monitor (`PlanarTrackingSection`).
+// - This module painted no quad at all: grepping `planar` here
+//   found no paint path, state, or geometry — the pane drew the
+//   frame, the guides (T2634), and the transport bar only.
+// - Fraction semantics (app/inspector contract): normalized
+//   fractions of the *source* frame, TL TR BR BL, flat
+//   `[x0, y0, x1, y1, x2, y2, x3, y3]` (`planar_anchor_override`
+//   in app.rs; `PlanarProps::anchor_fractions` in inspector.rs).
+//
+// Ownership: a caller-owned [`PreviewPane::planar_quad`] field
+// like `crop`/`guides` (the paint site is inside
+// [`PreviewPane::ui`], so the pane must own the quad it paints and
+// drags), with the pure geometry below taking the fitted paint
+// rect + the pane crop the way [`crop_uv_rect`] takes a crop —
+// the app-owned alternative remains available through
+// [`paint_planar_quad`] / [`planar_quad_screen_positions`], which
+// take any fitted rect and quad (the [`paint_guides`] precedent).
+// Default `None` (hidden) so a default pane paints — and senses —
+// byte-identically to the pre-T2682 path until an embedder feeds
+// [`PreviewPane::set_planar_quad`].
+//
+// Coordinate mapping: the painted texture is already the cropped
+// pixels at full UV (T2564), and the fitted rect in `ui` is that
+// cropped texture's rect (zoomed when zoomed, exactly as for the
+// guides). A source fraction therefore maps into the fitted rect
+// through [`crop_uv_rect`] of the pane crop — painted fraction
+// `(src - uv.min) / uv.size` per axis, identity for an uncropped
+// pane — clamped to `0..=1` of the fitted rect at paint (web
+// clamps its corners inside the monitor too), so a corner the
+// crop cut away pins to the corresponding fitted edge instead of
+// painting outside the picture. Drags invert the same mapping
+// (per-frame `drag_delta` converted to painted-fraction delta,
+// clamped to the fitted rect, then back to a source fraction),
+// so a round trip through a crop lands inside the crop's source
+// window, never in the cropped-away margin.
+// ---------------------------------------------------------------------------
+
+/// Inset-10% default planar anchor fractions (T2682): the flat
+/// `[x0, y0, x1, y1, x2, y2, x3, y3]` spelling (TL TR BR BL) of the
+/// inspector's `DEFAULT_PLANAR_ANCHOR_CORNERS` (T2674) — also the
+/// per-component fallback [`sanitized_planar_quad`] repairs a
+/// non-finite component to, mirroring the inspector's sanitising
+/// exactly.
+pub const PLANAR_QUAD_DEFAULT_FRACTIONS: [f32; 8] =
+    [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9];
+
+/// Corner labels in anchor order (T2682): `TL TR BR BL`, painted
+/// beside each handle by [`paint_planar_quad`].
+pub const PLANAR_QUAD_CORNER_LABELS: [&str; 4] = ["TL", "TR", "BR", "BL"];
+
+/// Painted radius of a planar corner handle circle (T2682), in
+/// points. The larger hit box is
+/// [`PLANAR_QUAD_HANDLE_HIT_HALF_SIZE`].
+pub const PLANAR_QUAD_HANDLE_RADIUS: f32 = 6.0;
+
+/// Half-size of a planar corner handle's hit rect (T2682), in
+/// points: an 18x18pt grab box centred on the painted corner
+/// (see [`planar_handle_rect`]).
+pub const PLANAR_QUAD_HANDLE_HIT_HALF_SIZE: f32 = 9.0;
+
+/// Clamp one planar corner fraction into `0..=1` (T2682): finite
+/// input saturates at the bounds (`-0.0` normalises to `0.0`);
+/// non-finite input falls back to `fallback` (the matching
+/// [`PLANAR_QUAD_DEFAULT_FRACTIONS`] component, mirroring the
+/// inspector's `clamp_planar_fraction`, T2674). Pure.
+fn clamp_planar_fraction(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Sanitise a planar anchor quad (T2682): every component clamped
+/// to `0..=1` of the source frame, non-finite components repaired
+/// to the [`PLANAR_QUAD_DEFAULT_FRACTIONS`] counterpart — the flat
+/// spelling of the inspector's `sanitize_planar_props` (T2674).
+/// Pure; applied by [`PreviewPane::set_planar_quad`] on store and
+/// by every geometry/pain consumer on read, so direct field
+/// writes of garbage still paint sanely.
+pub fn sanitized_planar_quad(quad: [f32; 8]) -> [f32; 8] {
+    let mut clean = [0.0f32; 8];
+    for (value, (out, fallback)) in quad
+        .iter()
+        .zip(clean.iter_mut().zip(PLANAR_QUAD_DEFAULT_FRACTIONS.iter()))
+    {
+        *out = clamp_planar_fraction(*value, *fallback);
+    }
+    clean
+}
+
+/// The source window the painted (cropped) texture shows, as
+/// `(uv_min_x, uv_min_y, uv_width, uv_height)` (T2682): the
+/// [`crop_uv_rect`] of `crop` decomposed per axis. Identity
+/// `(0, 0, 1, 1)` for no/identity crop; a sanitised crop always
+/// leaves a positive-size window (see [`CropRect::sanitized`]),
+/// and the fallback keeps even a hypothetical degenerate window
+/// from dividing by zero. Pure helper for the mappings below.
+fn planar_uv_axes(crop: Option<&CropRect>) -> (f32, f32, f32, f32) {
+    let uv = crop_uv_rect(crop);
+    let (width, height) = (uv.width(), uv.height());
+    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+        (uv.min.x, uv.min.y, width, height)
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    }
+}
+
+/// Painted-rect fraction of one source-frame fraction (T2682):
+/// `(src - uv.min) / uv.size` per axis through
+/// [`planar_uv_axes`], clamped to `0..=1` — a source corner in
+/// the cropped-away margin pins to the fitted edge (web clamps
+/// inside its monitor the same way). Pure.
+fn planar_painted_fraction(source: (f32, f32), crop: Option<&CropRect>) -> (f32, f32) {
+    let (min_x, min_y, width, height) = planar_uv_axes(crop);
+    let clamp_unit = |value: f32| {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    };
+    (
+        clamp_unit((source.0 - min_x) / width),
+        clamp_unit((source.1 - min_y) / height),
+    )
+}
+
+/// Source-frame fraction of one painted-rect fraction (T2682):
+/// the inverse of [`planar_painted_fraction`] (without the
+/// clamp — callers clamp the painted fraction first, so the
+/// result lands inside the crop's source window). Pure.
+fn planar_source_fraction(painted: (f32, f32), crop: Option<&CropRect>) -> (f32, f32) {
+    let (min_x, min_y, width, height) = planar_uv_axes(crop);
+    let normalize = |value: f32| if value == 0.0 { 0.0 } else { value };
+    (
+        normalize(min_x + painted.0 * width),
+        normalize(min_y + painted.1 * height),
+    )
+}
+
+/// Screen positions of `quad`'s four corners (TL TR BR BL)
+/// inside `frame_rect` (T2682): each sanitised source-frame
+/// fraction mapped through the pane crop (see the section docs)
+/// and clamped inside `frame_rect` (edges inclusive).
+///
+/// `frame_rect` is the fitted program rect — the same rect
+/// [`PreviewPane::ui`] paints the frame image into (the zoomed
+/// target when zoomed) — *not* the source aspect or the whole
+/// picture area, so with a crop applied (T2564) the quad follows
+/// the cropped picture the texture actually shows. `None` for an
+/// invalid frame rect (zero/inverted/non-finite, see
+/// `fit_box_is_valid`). Pure: the geometry [`paint_planar_quad`]
+/// draws and the tables the unit tests pin.
+pub fn planar_quad_screen_positions(
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+    quad: [f32; 8],
+) -> Option<[Pos2; 4]> {
+    if !fit_box_is_valid(frame_rect) {
+        return None;
+    }
+    let clean = sanitized_planar_quad(quad);
+    let mut positions = [Pos2::ZERO; 4];
+    for (index, position) in positions.iter_mut().enumerate() {
+        let source = (clean[2 * index], clean[2 * index + 1]);
+        let painted = planar_painted_fraction(source, crop);
+        *position = Pos2::new(
+            frame_rect.left() + painted.0 * frame_rect.width(),
+            frame_rect.top() + painted.1 * frame_rect.height(),
+        );
+    }
+    Some(positions)
+}
+
+/// Source-frame fraction under screen position `pos` inside
+/// `frame_rect` (T2682): the inverse mapping of
+/// [`planar_quad_screen_positions`] — the painted fraction
+/// `(pos - min) / size` clamped to `0..=1` of the fitted rect,
+/// converted back through the crop window to a source fraction
+/// (so a position past the fitted edge clamps to the crop
+/// window's edge fraction, and a hit inside a cropped picture
+/// never yields a cropped-away source fraction). `None` for an
+/// invalid frame rect or a non-finite `pos`. Pure.
+pub fn planar_fraction_from_screen_pos(
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+    pos: Pos2,
+) -> Option<(f32, f32)> {
+    if !fit_box_is_valid(frame_rect) || !pos.x.is_finite() || !pos.y.is_finite() {
+        return None;
+    }
+    let clamp_unit = |value: f32| {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    };
+    let painted = (
+        clamp_unit((pos.x - frame_rect.left()) / frame_rect.width()),
+        clamp_unit((pos.y - frame_rect.top()) / frame_rect.height()),
+    );
+    Some(planar_source_fraction(painted, crop))
+}
+
+/// The hit rect of one planar corner handle centred at `center`
+/// (T2682): a [`PLANAR_QUAD_HANDLE_HIT_HALF_SIZE`] half-size box
+/// (18x18pt) around the painted corner. Pure.
+pub fn planar_handle_rect(center: Pos2) -> Rect {
+    Rect::from_center_size(
+        center,
+        Vec2::splat(2.0 * PLANAR_QUAD_HANDLE_HIT_HALF_SIZE),
+    )
+}
+
+/// Hit rects of `quad`'s four handles (TL TR BR BL) inside
+/// `frame_rect` (T2682): [`planar_handle_rect`] over each
+/// [`planar_quad_screen_positions`] corner. `None` exactly when
+/// the positions are `None` (invalid frame rect). Pure.
+pub fn planar_quad_handle_rects(
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+    quad: [f32; 8],
+) -> Option<[Rect; 4]> {
+    let positions = planar_quad_screen_positions(frame_rect, crop, quad)?;
+    Some(positions.map(planar_handle_rect))
+}
+
+/// Which planar corner handle (if any) owns screen position
+/// `pos` (T2682): `Some(index)` — TL=0, TR=1, BR=2, BL=3 — for
+/// the first handle rect (in TL TR BR BL order) containing
+/// `pos` (egui `Rect::contains`: min edge inclusive, max edge
+/// exclusive), else `None`. First-match wins when handles
+/// overlap on a tiny frame or a collapsed quad, so the result is
+/// deterministic (TL first); the `ui` drag itself goes through
+/// egui's per-handle interact rects. `None` for an invalid frame
+/// rect or non-finite `pos`. Pure.
+pub fn planar_quad_handle_at(
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+    quad: [f32; 8],
+    pos: Pos2,
+) -> Option<usize> {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return None;
+    }
+    let rects = planar_quad_handle_rects(frame_rect, crop, quad)?;
+    (0..4).find(|&index| rects[index].contains(pos))
+}
+
+/// `quad` after dragging corner `corner` by `drag_delta` painted
+/// pixels (T2682): the corner's painted fraction (through the
+/// crop window, see the section docs) advances by
+/// `delta / frame_rect.size()` — egui's per-frame
+/// `Response::drag_delta` shape, so the grab offset inside the
+/// hit rect is preserved instead of snapping the centre to the
+/// pointer — clamped to `0..=1` of the fitted rect, then
+/// converted back to a source-frame fraction. Non-finite delta
+/// components count as `0.0`. The other corners, and the
+/// sanitised quad as a whole, are preserved. `None` for a corner
+/// index `>= 4` or an invalid `frame_rect`. Pure: the drag math
+/// [`PreviewPane::ui`] applies and the unit tests pin.
+pub fn planar_quad_corner_after_drag(
+    quad: [f32; 8],
+    corner: usize,
+    drag_delta: Vec2,
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+) -> Option<[f32; 8]> {
+    if corner >= 4 || !fit_box_is_valid(frame_rect) {
+        return None;
+    }
+    let mut next = sanitized_planar_quad(quad);
+    let source = (next[2 * corner], next[2 * corner + 1]);
+    let painted = planar_painted_fraction(source, crop);
+    let delta = Vec2::new(
+        if drag_delta.x.is_finite() {
+            drag_delta.x
+        } else {
+            0.0
+        },
+        if drag_delta.y.is_finite() {
+            drag_delta.y
+        } else {
+            0.0
+        },
+    );
+    let clamp_unit = |value: f32| {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    };
+    let moved = (
+        clamp_unit(painted.0 + delta.x / frame_rect.width()),
+        clamp_unit(painted.1 + delta.y / frame_rect.height()),
+    );
+    let (x, y) = planar_source_fraction(moved, crop);
+    next[2 * corner] = x;
+    next[2 * corner + 1] = y;
+    Some(sanitized_planar_quad(next))
+}
+
+/// Paints the planar anchor quad `quad` (source-frame fractions,
+/// TL TR BR BL) over `frame_rect` with `painter` (T2682): the
+/// outline segments (TL-TR-BR-BL-TL) in amber, a filled handle
+/// circle per corner, and the corner's
+/// [`PLANAR_QUAD_CORNER_LABELS`] label diagonally inward of the
+/// handle (white over a dark offset shadow, so it reads over any
+/// picture). Corners are clamped inside `frame_rect` (see
+/// [`planar_quad_screen_positions`]).
+///
+/// Paint-only (the drag sense lives in `PreviewPane::ui`, which
+/// paints this after the guides and before the transport bar,
+/// clipped to the picture rect when zoomed past 100 exactly like
+/// the frame image and guides); an embedder painting the pane
+/// texture manually may call this with the rect it painted into
+/// plus the pane crop. An invalid `frame_rect` paints nothing.
+pub fn paint_planar_quad(
+    painter: &Painter,
+    frame_rect: Rect,
+    crop: Option<&CropRect>,
+    quad: [f32; 8],
+) {
+    let Some(positions) = planar_quad_screen_positions(frame_rect, crop, quad) else {
+        return;
+    };
+    let stroke = Stroke::new(1.5_f32, Color32::from_rgb(255, 176, 0));
+    for index in 0..4 {
+        painter.line_segment([positions[index], positions[(index + 1) % 4]], stroke);
+    }
+    let center = frame_rect.center();
+    let label_offset = PLANAR_QUAD_HANDLE_RADIUS + 8.0;
+    for (index, pos) in positions.iter().enumerate() {
+        painter.circle(
+            *pos,
+            PLANAR_QUAD_HANDLE_RADIUS,
+            Color32::from_gray(24),
+            stroke,
+        );
+        let inward_x = if pos.x <= center.x { 1.0 } else { -1.0 };
+        let inward_y = if pos.y <= center.y { 1.0 } else { -1.0 };
+        let label_pos = Pos2::new(
+            pos.x + inward_x * label_offset,
+            pos.y + inward_y * label_offset,
+        );
+        painter.text(
+            label_pos + Vec2::splat(1.0),
+            Align2::CENTER_CENTER,
+            PLANAR_QUAD_CORNER_LABELS[index],
+            FontId::proportional(10.0),
+            Color32::from_gray(16),
+        );
+        painter.text(
+            label_pos,
+            Align2::CENTER_CENTER,
+            PLANAR_QUAD_CORNER_LABELS[index],
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
     }
 }
 
@@ -12522,5 +12909,353 @@ mod tests {
                 pane.ui(ui);
             });
         });
+    }
+
+    // --- planar anchor quad overlay (T2682) --------------------------------
+
+    #[test]
+    fn pane_set_planar_quad_sanitizes_clears_edited_and_never_invalidates_grab() {
+        let mut pane = PreviewPane::default();
+        // Hidden by default: nothing painted, nothing to consume.
+        assert_eq!(pane.planar_quad, None);
+        assert_eq!(pane.planar_quad_state(), None);
+        assert!(!pane.planar_quad_edited);
+        assert_eq!(pane.take_planar_quad_edit(), None);
+
+        // Sanitising mirrors the inspector (T2674): finite values
+        // clamp to `0..=1` (`-0.0` normalised), non-finite values
+        // fall back to the inset-10% default component.
+        pane.set_planar_quad(Some([
+            -0.5, 2.0, f32::NAN, 0.25, -0.0, 1.0, 0.5, f32::INFINITY,
+        ]));
+        let expected = [0.0, 1.0, 0.9, 0.25, 0.0, 1.0, 0.5, 0.9];
+        assert_eq!(pane.planar_quad, Some(expected));
+        assert_eq!(pane.planar_quad_state(), Some(expected));
+        assert!(expected[4].is_sign_positive(), "-0.0 normalised to 0.0");
+        assert!(!pane.planar_quad_edited, "the feed is not a drag edit");
+
+        // Paint-only: unlike `set_crop`, a quad change (or clear)
+        // invalidates NOTHING — both grab trackers survive, at the
+        // same paused frame and with a new value.
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        pane.last_grabbed_frame = Some(7);
+        pane.last_attempted_key = Some(request_key(
+            &PreviewSource::new("clip.mov", 640, 360),
+            0.0,
+            30.0,
+            0,
+            0,
+            0,
+            0,
+        ));
+        pane.set_planar_quad(Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "quad set keeps grab tracker");
+        assert!(pane.last_attempted_key.is_some(), "quad set keeps grab key");
+        pane.set_planar_quad(None);
+        assert_eq!(pane.planar_quad, None);
+        assert_eq!(pane.last_grabbed_frame(), Some(7), "quad clear keeps grab tracker");
+        assert!(pane.last_attempted_key.is_some(), "quad clear keeps grab key");
+
+        // Caller-owned like `crop`/`guides`: source load/clear
+        // preserve the quad.
+        pane.set_planar_quad(Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+        pane.clear_source();
+        assert_eq!(pane.planar_quad_state(), Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+        pane.load_source(PreviewSource::new("clip.mov", 640, 360));
+        assert_eq!(pane.planar_quad_state(), Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+
+        // Edited-flag lifecycle (the drag write-back contract): a
+        // simulated drag edit is consumed exactly once by
+        // `take_planar_quad_edit`, and a fresh feed clears a
+        // pending edit without reporting it.
+        pane.planar_quad_edited = true;
+        assert_eq!(
+            pane.take_planar_quad_edit(),
+            Some(PLANAR_QUAD_DEFAULT_FRACTIONS)
+        );
+        assert!(!pane.planar_quad_edited, "take clears the flag");
+        assert_eq!(pane.take_planar_quad_edit(), None, "consumed once");
+        pane.planar_quad_edited = true;
+        pane.set_planar_quad(Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+        assert!(!pane.planar_quad_edited, "feed clears a pending edit");
+        assert_eq!(pane.take_planar_quad_edit(), None);
+    }
+
+    #[test]
+    fn planar_quad_screen_positions_table_odd_rects_clamping_and_crop() {
+        let assert_pos = |actual: Pos2, expected: (f32, f32)| {
+            let eps = 1e-3;
+            assert!((actual.x - expected.0).abs() < eps, "{actual:?} x != {:?}", expected.0);
+            assert!((actual.y - expected.1).abs() < eps, "{actual:?} y != {:?}", expected.1);
+        };
+
+        // Odd offset/size, no crop (identity mapping): 99x49 at
+        // (3, 5) — insets are fractions of each axis, so x and y
+        // land differently.
+        let odd = Rect::from_min_size(Pos2::new(3.0, 5.0), Vec2::new(99.0, 49.0));
+        let positions =
+            planar_quad_screen_positions(odd, None, PLANAR_QUAD_DEFAULT_FRACTIONS)
+                .expect("odd frame positions");
+        assert_pos(positions[0], (12.9, 9.9));
+        assert_pos(positions[1], (92.1, 9.9));
+        assert_pos(positions[2], (92.1, 49.1));
+        assert_pos(positions[3], (12.9, 49.1));
+        assert_eq!(PLANAR_QUAD_DEFAULT_FRACTIONS, [0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9]);
+        assert_eq!(PLANAR_QUAD_CORNER_LABELS, ["TL", "TR", "BR", "BL"]);
+
+        // Full-frame corners land exactly on the fitted edges;
+        // out-of-range / non-finite fractions clamp (or repair)
+        // to the fitted rect — every painted corner inside, edges
+        // inclusive.
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let edges = planar_quad_screen_positions(frame, None, [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+            .expect("edge positions");
+        assert_pos(edges[0], (10.0, 20.0));
+        assert_pos(edges[1], (110.0, 20.0));
+        assert_pos(edges[2], (110.0, 70.0));
+        assert_pos(edges[3], (10.0, 20.0 + 50.0));
+        let wild = planar_quad_screen_positions(
+            frame,
+            None,
+            [-0.5, 2.0, 1.5, -1.0, f32::NAN, f32::INFINITY, 0.5, 0.5],
+        )
+        .expect("wild positions");
+        // Sanitised to [(0,1), (1,0), (0.9,0.9), (0.5,0.5)].
+        assert_pos(wild[0], (10.0, 70.0));
+        assert_pos(wild[1], (110.0, 20.0));
+        assert_pos(wild[2], (100.0, 65.0));
+        assert_pos(wild[3], (60.0, 45.0));
+        for pos in wild {
+            assert!(
+                pos.x >= frame.left() && pos.x <= frame.right()
+                    && pos.y >= frame.top() && pos.y <= frame.bottom(),
+                "{pos:?} outside {frame:?}"
+            );
+        }
+
+        // Crop remap (T2564 interplay, T2682): the texture shows
+        // source x `0.25..=0.75`, so source fractions map through
+        // that window into the fitted rect; a corner in the
+        // cropped-away margin clamps to the fitted edge.
+        let crop = CropRect::new(0.25, 0.0, 0.25, 0.0);
+        let cropped = planar_quad_screen_positions(
+            frame,
+            Some(&crop),
+            [0.25, 0.0, 0.75, 0.0, 0.75, 1.0, 0.25, 1.0],
+        )
+        .expect("cropped positions");
+        assert_pos(cropped[0], (10.0, 20.0));
+        assert_pos(cropped[1], (110.0, 20.0));
+        assert_pos(cropped[2], (110.0, 70.0));
+        assert_pos(cropped[3], (10.0, 70.0));
+        let clamped = planar_quad_screen_positions(
+            frame,
+            Some(&crop),
+            [0.0, 0.5, 0.5, 0.5, 1.0, 0.5, 1.0, 0.5],
+        )
+        .expect("clamped cropped positions");
+        assert_pos(clamped[0], (10.0, 45.0));
+        assert_pos(clamped[1], (60.0, 45.0));
+        assert_pos(clamped[2], (110.0, 45.0));
+
+        // Invalid frames yield no positions, whatever the quad.
+        for bad in [
+            Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+            Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+            Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(10.0, 10.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(f32::INFINITY, 10.0)),
+        ] {
+            assert_eq!(
+                planar_quad_screen_positions(bad, None, PLANAR_QUAD_DEFAULT_FRACTIONS),
+                None,
+                "{bad:?}"
+            );
+        }
+
+        // Inverse mapping: a painted position reads back as the
+        // source fraction, clamped at the fitted edges — and
+        // through a crop, at the crop window's edge fractions.
+        let frac = planar_fraction_from_screen_pos(frame, None, Pos2::new(60.0, 45.0))
+            .expect("centre fraction");
+        assert!((frac.0 - 0.5).abs() < 1e-6 && (frac.1 - 0.5).abs() < 1e-6, "{frac:?}");
+        let frac = planar_fraction_from_screen_pos(frame, None, Pos2::new(-100.0, 999.0))
+            .expect("outside fraction clamps");
+        assert_eq!(frac, (0.0, 1.0));
+        let frac = planar_fraction_from_screen_pos(frame, Some(&crop), Pos2::new(60.0, 45.0))
+            .expect("cropped centre fraction");
+        assert!((frac.0 - 0.5).abs() < 1e-6 && (frac.1 - 0.5).abs() < 1e-6, "{frac:?}");
+        let frac = planar_fraction_from_screen_pos(frame, Some(&crop), Pos2::new(10.0, 20.0))
+            .expect("cropped corner fraction");
+        assert!((frac.0 - 0.25).abs() < 1e-6 && frac.1.abs() < 1e-6, "{frac:?}");
+        assert_eq!(
+            planar_fraction_from_screen_pos(
+                Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                None,
+                Pos2::ZERO
+            ),
+            None
+        );
+        assert_eq!(
+            planar_fraction_from_screen_pos(frame, None, Pos2::new(f32::NAN, 0.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn planar_handle_hit_test_and_dragged_corner_math() {
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let quad = PLANAR_QUAD_DEFAULT_FRACTIONS;
+        let positions = planar_quad_screen_positions(frame, None, quad).expect("positions");
+        let rects = planar_quad_handle_rects(frame, None, quad).expect("handle rects");
+        for (index, (pos, rect)) in positions.iter().zip(rects.iter()).enumerate() {
+            let center = rect.center();
+            assert!(
+                (center.x - pos.x).abs() < 1e-4 && (center.y - pos.y).abs() < 1e-4,
+                "handle {index} centred on its corner: {center:?} vs {pos:?}"
+            );
+            assert!(
+                (rect.width() - 2.0 * PLANAR_QUAD_HANDLE_HIT_HALF_SIZE).abs() < 1e-6
+                    && (rect.height() - 2.0 * PLANAR_QUAD_HANDLE_HIT_HALF_SIZE).abs() < 1e-6,
+                "handle {index} is the 18pt grab box: {rect:?}"
+            );
+            // Centre and just-inside hit; just-outside misses.
+            assert_eq!(planar_quad_handle_at(frame, None, quad, *pos), Some(index));
+            let inside = Pos2::new(
+                pos.x + PLANAR_QUAD_HANDLE_HIT_HALF_SIZE - 0.5,
+                pos.y,
+            );
+            assert_eq!(planar_quad_handle_at(frame, None, quad, inside), Some(index), "{index}");
+        }
+        // Far away / between handles: no owner.
+        assert_eq!(planar_quad_handle_at(frame, None, quad, frame.center()), None);
+        assert_eq!(planar_quad_handle_at(frame, None, quad, Pos2::new(0.0, 0.0)), None);
+        assert_eq!(
+            planar_quad_handle_at(frame, None, quad, Pos2::new(f32::NAN, 45.0)),
+            None
+        );
+        // Collapsed quad: every handle overlaps; first-match
+        // (TL) wins deterministically.
+        let collapsed = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+        assert_eq!(
+            planar_quad_handle_at(frame, None, collapsed, frame.center()),
+            Some(0)
+        );
+        // Invalid frame: no handle anywhere.
+        assert_eq!(
+            planar_quad_handle_at(
+                Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                None,
+                quad,
+                Pos2::ZERO
+            ),
+            None
+        );
+
+        // Drag math, uncropped: TL (0.1, 0.1) by (+10, +5)px on a
+        // 100x50 frame -> (0.2, 0.2); other corners untouched.
+        let moved = planar_quad_corner_after_drag(quad, 0, Vec2::new(10.0, 5.0), frame, None)
+            .expect("dragged quad");
+        assert!((moved[0] - 0.2).abs() < 1e-6 && (moved[1] - 0.2).abs() < 1e-6, "{moved:?}");
+        assert_eq!(&moved[2..], &quad[2..], "only the dragged corner moves");
+        // Clamped inside the fitted rect (and so the source):
+        // a huge drag pins to the opposite corner fraction.
+        let pinned = planar_quad_corner_after_drag(
+            quad, 0, Vec2::new(-1000.0, 1000.0), frame, None,
+        )
+        .expect("pinned quad");
+        assert_eq!((pinned[0], pinned[1]), (0.0, 1.0));
+        // Non-finite delta components count as zero.
+        let still = planar_quad_corner_after_drag(
+            quad,
+            2,
+            Vec2::new(f32::NAN, f32::INFINITY),
+            frame,
+            None,
+        )
+        .expect("still quad");
+        assert_eq!(still, quad);
+        // Out-of-range corner / invalid frame: no move.
+        assert_eq!(
+            planar_quad_corner_after_drag(quad, 4, Vec2::new(1.0, 1.0), frame, None),
+            None
+        );
+        assert_eq!(
+            planar_quad_corner_after_drag(
+                quad,
+                0,
+                Vec2::new(1.0, 1.0),
+                Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                None,
+            ),
+            None
+        );
+
+        // Drag math through a crop: BR source (0.75, 0.9) is
+        // painted (1.0, 0.9) of the crop window `x 0.25..=0.75`;
+        // -50px x (half the 100px frame) -> painted 0.5 -> source
+        // 0.5, and +5px y clamps painted y to 1.0 -> source 1.0.
+        let crop = CropRect::new(0.25, 0.0, 0.25, 0.0);
+        let cropped_quad = [0.25, 0.1, 0.75, 0.1, 0.75, 0.9, 0.25, 0.9];
+        let moved = planar_quad_corner_after_drag(
+            cropped_quad, 2, Vec2::new(-50.0, 5.0), frame, Some(&crop),
+        )
+        .expect("cropped dragged quad");
+        assert!((moved[4] - 0.5).abs() < 1e-6 && (moved[5] - 1.0).abs() < 1e-6, "{moved:?}");
+        assert_eq!(&moved[0..4], &cropped_quad[0..4]);
+        assert_eq!(&moved[6..8], &cropped_quad[6..8]);
+    }
+
+    #[test]
+    fn paint_planar_quad_smoke_headless_and_pane_ui_with_quad() {
+        let frame = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(110.0, 70.0));
+        let crop = CropRect::new(0.25, 0.0, 0.25, 0.0);
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                // Direct paint: plain, cropped, clamped-garbage
+                // quad, clipped painter (the zoomed `ui` path),
+                // and degenerate rects (paint nothing, no panic).
+                paint_planar_quad(painter, frame, None, PLANAR_QUAD_DEFAULT_FRACTIONS);
+                paint_planar_quad(painter, frame, Some(&crop), PLANAR_QUAD_DEFAULT_FRACTIONS);
+                paint_planar_quad(
+                    painter,
+                    frame,
+                    None,
+                    [-1.0, 2.0, f32::NAN, 0.0, 1.0, 1.0, 0.5, f32::INFINITY],
+                );
+                let clipped = painter.with_clip_rect(frame);
+                paint_planar_quad(&clipped, frame, None, PLANAR_QUAD_DEFAULT_FRACTIONS);
+                for bad in [
+                    Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                    Rect::from_min_max(Pos2::new(10.0, 10.0), Pos2::new(5.0, 20.0)),
+                    Rect::from_min_max(Pos2::new(f32::NAN, 0.0), Pos2::new(10.0, 10.0)),
+                ] {
+                    paint_planar_quad(painter, bad, None, PLANAR_QUAD_DEFAULT_FRACTIONS);
+                }
+
+                // The integrated `ui` path: with a quad fed, the
+                // pane (no texture here: placeholder + transport
+                // bar, so no handles are interacted) must not
+                // panic and must not report a drag edit.
+                let mut pane = PreviewPane::default();
+                pane.set_planar_quad(Some(PLANAR_QUAD_DEFAULT_FRACTIONS));
+                pane.ui(ui);
+                assert!(!pane.planar_quad_edited);
+                assert_eq!(pane.take_planar_quad_edit(), None);
+                // And with no quad at all (the default path).
+                let mut bare = PreviewPane::default();
+                bare.ui(ui);
+            });
+        });
+        // Handling rects follow the same invalid-frame rule.
+        assert_eq!(
+            planar_quad_handle_rects(
+                Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+                None,
+                PLANAR_QUAD_DEFAULT_FRACTIONS
+            ),
+            None
+        );
     }
 }

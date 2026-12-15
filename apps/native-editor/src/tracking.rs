@@ -2013,6 +2013,721 @@ pub fn tracking_point_at(data: &TrackingData, frame: f64) -> Option<TrackingPoin
     })
 }
 
+/* ----------------- motion-tracking apply materialization -----------------
+ * Pure port (T2680) of web `computeApplication`
+ * (`apps/web/src/services/motion-tracking-edit.ts:141-201`),
+ * `projectTrackedPoint` (`motion-tracking-edit.ts:113-124`),
+ * `animatedTransform` (`motion-tracking-edit.ts:102-110`),
+ * `originalKeys` (`motion-tracking-edit.ts:95-100`) and
+ * `compactLinearKeys` (`motion-tracking-edit.ts:126-139`), plus
+ * `resolveCanvasFitDimensions`
+ * (`packages/core/src/video/canvas-fit.ts:12-58`). The web functions
+ * close over the whole project/clips/media; here every input they
+ * read is an explicit [`TrackingMaterializationParams`] field, so
+ * the app slice can supply them from the typed model. Frame ->
+ * seconds uses `data.frame_rate` (`analysis.data.frameRate`,
+ * `motion-tracking-edit.ts:157-171`), never a project frame rate.
+ * Generated model keyframes are clip-local on the TARGET clip
+ * (`source.startTime + frame/frameRate - target.startTime`,
+ * `motion-tracking-edit.ts:192`), linear-eased, with web ids
+ * `tracking-{trackId}-{property}-{index}` (`:192`), property names
+ * `position.x`/`position.y`/`scale.x`/`scale.y`/`rotation` — the
+ * channels T2677 export renders. `model::Keyframe.value` is an
+ * opaque `Value`, so each numeric channel value rides as a JSON
+ * number (`Value::Number`, finite-checked like web `:190`).
+ *
+ * Lost frames: web `computeApplication` never reads `lostFrames` or
+ * `confidence` (the only references in the file are the
+ * `validAnalysis` shape checks, `:31-35`); EVERY stored keyframe —
+ * including a lost sample, whose stored position the tracker held
+ * from the previous frame — enters smoothing, `atTime`
+ * interpolation, and selection (`:151-170`). This port does the
+ * same: lost samples are interpolated through, never skipped.
+ */
+
+/// Web `resolveCanvasFitDimensions`
+/// (`packages/core/src/video/canvas-fit.ts:12-58`): fitted
+/// `(width, height)` for a source rect drawn into the canvas.
+/// Non-finite or non-positive input of any of the four sizes falls
+/// back to the (clamped-at-zero) canvas size, exactly as web;
+/// an absent/`"none"`/empty fit mode reads as `"contain"`, and any
+/// unknown mode takes the contain branch, as web's ternary does.
+pub fn resolve_canvas_fit_dimensions(
+    fit_mode: Option<&str>,
+    source_width: f64,
+    source_height: f64,
+    canvas_width: f64,
+    canvas_height: f64,
+) -> (f64, f64) {
+    if !source_width.is_finite()
+        || !source_height.is_finite()
+        || !canvas_width.is_finite()
+        || !canvas_height.is_finite()
+        || source_width <= 0.0
+        || source_height <= 0.0
+        || canvas_width <= 0.0
+        || canvas_height <= 0.0
+    {
+        let width = if canvas_width.is_finite() { canvas_width.max(0.0) } else { 0.0 };
+        let height = if canvas_height.is_finite() { canvas_height.max(0.0) } else { 0.0 };
+        return (width, height);
+    }
+    let mode = match fit_mode {
+        None | Some("") | Some("none") => "contain",
+        Some(mode) => mode,
+    };
+    if mode == "stretch" {
+        return (canvas_width, canvas_height);
+    }
+    let source_aspect = source_width / source_height;
+    let canvas_aspect = canvas_width / canvas_height;
+    let fit_by_height = if mode == "cover" {
+        source_aspect > canvas_aspect
+    } else {
+        source_aspect <= canvas_aspect
+    };
+    if fit_by_height {
+        (canvas_height * source_aspect, canvas_height)
+    } else {
+        (canvas_width, canvas_width / source_aspect)
+    }
+}
+
+/// Display size for stored source pixels under a pixel aspect ratio
+/// (web `displaySizeFor`, `packages/core/src/media/interpretation.ts:
+/// 111-114`): the width stretched by PAR, rounded to an even number
+/// (at least 2); square pixels (or a non-positive/non-finite PAR)
+/// keep the stored size. Callers pass the result as the display
+/// dimensions of [`TrackingMaterializationParams`] /
+/// [`project_tracked_point`] — web gets them from
+/// `interpretedDisplaySize(media)` (`motion-tracking-edit.ts:116`),
+/// i.e. `displaySizeFor(metadata.width, metadata.height,
+/// effectivePixelAspect(media))`.
+pub fn tracking_display_size(width: f64, height: f64, pixel_aspect: f64) -> (f64, f64) {
+    if !(pixel_aspect > 0.0) || (pixel_aspect - 1.0).abs() < 1e-9 {
+        (width, height)
+    } else {
+        (((width * pixel_aspect) / 2.0).round() * 2.0).max(2.0), height)
+    }
+}
+
+/// Web `projectTrackedPoint` (`motion-tracking-edit.ts:113-124`):
+/// a tracked point in stored source pixels, mapped through an
+/// already-animated source `transform` onto canvas pixels measured
+/// from the top-left. `source_width`/`source_height` are the stored
+/// media size (`media.metadata.width/height`);
+/// `source_display_width`/`source_display_height` are its
+/// pixel-aspect display size (see [`tracking_display_size`]). The
+/// y crop term deliberately uses the stored height while the x crop
+/// term uses the display width — web `:119-120` verbatim. Results
+/// may be non-finite for degenerate inputs (web likewise propagates
+/// them and its apply refuses, `:190`); the materializer validates
+/// its inputs before calling and finite-checks every emitted value.
+pub fn project_tracked_point(
+    canvas_width: f64,
+    canvas_height: f64,
+    source_width: f64,
+    source_height: f64,
+    source_display_width: f64,
+    source_display_height: f64,
+    transform: &Transform,
+    position: TrackingPosition,
+) -> TrackingPosition {
+    let crop = transform.crop.as_ref();
+    let par_x = source_display_width / source_width;
+    let width = source_display_width * crop.map(|c| c.width).unwrap_or(1.0);
+    let height = source_display_height * crop.map(|c| c.height).unwrap_or(1.0);
+    let (fitted_width, fitted_height) = resolve_canvas_fit_dimensions(
+        transform.fit_mode.as_deref(),
+        width,
+        height,
+        canvas_width,
+        canvas_height,
+    );
+    let x = (position.x * par_x
+        - crop.map(|c| c.x).unwrap_or(0.0) * source_display_width
+        - width * transform.anchor.x)
+        * fitted_width
+        / width
+        * transform.scale.x;
+    let y = (position.y
+        - crop.map(|c| c.y).unwrap_or(0.0) * source_height
+        - height * transform.anchor.y)
+        * fitted_height
+        / height
+        * transform.scale.y;
+    let radians = transform.rotation * std::f64::consts::PI / 180.0;
+    TrackingPosition {
+        x: canvas_width / 2.0 + transform.position.x + x * radians.cos() - y * radians.sin(),
+        y: canvas_height / 2.0 + transform.position.y + x * radians.sin() + y * radians.cos(),
+    }
+}
+
+/// Web `animatedTransform` (`motion-tracking-edit.ts:102-110`): the
+/// base transform with `position.x`/`position.y`/`scale.x`/
+/// `scale.y`/`rotation` re-sampled from `keyframes` at clip-local
+/// `local_time` (crop/fit/anchor stay the base values, as web's
+/// spread does). Sampling reuses the native lane evaluator
+/// `crate::keyframes::model_lane_value_at` (web:
+/// `keyframeEngine.getValueAtTime(...).value`, falling back to the
+/// base field when the value is absent or non-finite); its known
+/// panel lossiness (only `"linear"`/`"hold"` curves are honoured,
+/// every other easing reads linear) is inherited here.
+fn animated_tracking_transform(
+    base: &Transform,
+    keyframes: &[Keyframe],
+    local_time: f64,
+) -> Transform {
+    let sample = |property: &str, fallback: f64| -> f64 {
+        crate::keyframes::model_lane_value_at(keyframes, property, local_time)
+            .filter(|value| value.is_finite())
+            .unwrap_or(fallback)
+    };
+    let mut out = base.clone();
+    out.position.x = sample("position.x", base.position.x);
+    out.position.y = sample("position.y", base.position.y);
+    out.scale.x = sample("scale.x", base.scale.x);
+    out.scale.y = sample("scale.y", base.scale.y);
+    out.rotation = sample("rotation", base.rotation);
+    out
+}
+
+/// Every input web `computeApplication` reads from the project, the
+/// source/target clips and the media, made explicit (T2680). For a
+/// self-apply the caller passes the same clip's transform/keyframes
+/// and start/duration (in seconds, timeline-absolute) for both
+/// sides; `target_normalized` is `false` for regular timeline
+/// clips and `true` only for the web overlay targets (text/shape/
+/// svg/sticker clips, `getMotionTrackingTarget`
+/// `motion-tracking-edit.ts:15-25`), whose positions are canvas
+/// fractions (pin offset base 0, divisors = canvas size, `:180-185`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackingMaterializationParams<'a> {
+    /// Project canvas width in pixels (`project.settings.width`).
+    pub canvas_width: f64,
+    /// Project canvas height in pixels (`project.settings.height`).
+    pub canvas_height: f64,
+    /// Stored source width in pixels (`media.metadata.width`).
+    pub source_width: f64,
+    /// Stored source height in pixels (`media.metadata.height`).
+    pub source_height: f64,
+    /// Pixel-aspect display width (`interpretedDisplaySize`, via
+    /// [`tracking_display_size`]); equals `source_width` at PAR 1.
+    pub source_display_width: f64,
+    /// Pixel-aspect display height; equals `source_height` at PAR 1.
+    pub source_display_height: f64,
+    /// Source clip timeline start, seconds (`source.startTime`).
+    pub source_start_time: f64,
+    /// Source clip duration, seconds (`source.duration`).
+    pub source_duration: f64,
+    /// Source clip base transform (`source.transform`).
+    pub source_transform: &'a Transform,
+    /// Source clip keyframes as stored (`source.keyframes`); web
+    /// samples these verbatim in `projectTrackedPoint`.
+    pub source_keyframes: &'a [Keyframe],
+    /// Target clip timeline start, seconds (`target.clip.startTime`).
+    pub target_start_time: f64,
+    /// Target clip duration, seconds (`target.clip.duration`).
+    pub target_duration: f64,
+    /// Target clip base transform (`target.clip.transform`).
+    pub target_transform: &'a Transform,
+    /// Target clip keyframes as stored (`target.clip.keyframes`);
+    /// a prior application is stripped from these by
+    /// `target_prior_application` before use (web `originalKeys`).
+    pub target_keyframes: &'a [Keyframe],
+    /// The target's stored application, if any
+    /// (`readMotionTrackingApplication`): its `generatedIds` are
+    /// removed from `target_keyframes` and its `replacedKeys`
+    /// restored, web `originalKeys` (`motion-tracking-edit.ts:95-100`).
+    pub target_prior_application: Option<&'a MotionTrackingApplication>,
+    /// Overlay (normalized-fraction) target, web `target.normalized`.
+    pub target_normalized: bool,
+    /// Apply options (`MotionTrackingApplyOptions`): offset,
+    /// apply-scale/rotation channel gates, smoothing radius, mode.
+    pub options: MotionTrackingApplyOptions,
+}
+
+/// Output of [`materialize_tracking_application`] (T2680): the
+/// generated keyframes, the merged target keyframe list (web
+/// `computeApplication`'s return, `:199-200`: surviving originals —
+/// prior generated keys stripped, displaced keys removed — followed
+/// by the generated keys grouped by controlled property), and the
+/// application envelope to store on the target clip. The app slice
+/// sets `clip.keyframes = merged_keyframes` and inserts
+/// `application` via [`insert_tracking_application`]; nothing here
+/// mutates a project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotionTrackingMaterialization {
+    /// Generated transform keyframes after `compactLinearKeys`,
+    /// grouped in controlled-property order (`position.x`,
+    /// `position.y`, then `scale.x`/`scale.y`, then `rotation`).
+    pub generated_keyframes: Vec<Keyframe>,
+    /// `remaining ++ generated` (web `:199-200`).
+    pub merged_keyframes: Vec<Keyframe>,
+    /// Stored application envelope: `generatedIds` = the generated
+    /// keyframe ids (post-compaction), `replacedKeys` = the original
+    /// keys this application displaced (web `:197`).
+    pub application: MotionTrackingApplication,
+}
+
+/// Web `originalKeys` (`motion-tracking-edit.ts:95-100`): the
+/// target's keyframes with any prior application undone — generated
+/// ids removed, `replacedKeys` appended back. An absent or
+/// non-version-1 prior application leaves the stored keys untouched.
+fn tracking_original_keys(
+    target_keyframes: &[Keyframe],
+    prior: Option<&MotionTrackingApplication>,
+) -> Result<Vec<Keyframe>, TrackingError> {
+    let Some(application) = prior.filter(|app| app.version == 1) else {
+        return Ok(target_keyframes.to_vec());
+    };
+    let mut out: Vec<Keyframe> = target_keyframes
+        .iter()
+        .filter(|key| !application.generated_ids.contains(&key.id))
+        .cloned()
+        .collect();
+    for raw in &application.replaced_keys {
+        let key: Keyframe = serde_json::from_value(raw.clone()).map_err(|error| {
+            TrackingError::InvalidApplication(format!(
+                "stored replaced key is not a web keyframe: {error}"
+            ))
+        })?;
+        out.push(key);
+    }
+    Ok(out)
+}
+
+fn tracking_key_value(key: &Keyframe) -> f64 {
+    key.value.as_f64().unwrap_or(0.0)
+}
+
+/// Web `compactLinearKeys` (`motion-tracking-edit.ts:126-139`):
+/// drop numerically collinear interior points (tolerance 1e-8 on
+/// the value predicted by the neighbours), retaining the authored
+/// sampled path otherwise. Pure.
+pub fn compact_linear_keys(keys: &[Keyframe]) -> Vec<Keyframe> {
+    let mut output: Vec<Keyframe> = Vec::with_capacity(keys.len());
+    for key in keys {
+        while output.len() > 1 {
+            let a = &output[output.len() - 2];
+            let b = &output[output.len() - 1];
+            let predicted = tracking_key_value(a)
+                + (tracking_key_value(key) - tracking_key_value(a)) * (b.time - a.time)
+                    / (key.time - a.time);
+            if (predicted - tracking_key_value(b)).abs() > 1e-8 {
+                break;
+            }
+            output.pop();
+        }
+        output.push(key.clone());
+    }
+    output
+}
+
+/// One selected sample in frame space (web smoothed `samples` /
+/// `atTime` results, `motion-tracking-edit.ts:151-170`): `scale`/
+/// `rotation` already have web's `?? 1` / `?? 0` defaults applied,
+/// which is all the value formulas at `:184-186` ever read.
+#[derive(Debug, Clone, Copy)]
+struct TrackingSelectedSample {
+    /// Analysis frame (fractional for the overlap endpoints).
+    frame: f64,
+    position: TrackingPosition,
+    scale: f64,
+    rotation: f64,
+}
+
+/// Materialize a tracking analysis into generated transform
+/// keyframes (T2680): the generated-only half of
+/// [`materialize_tracking_application`]. See its docs for the full
+/// contract; this exists for callers that only need the new keys
+/// (e.g. previewing an apply before committing it).
+pub fn materialize_tracking_keyframes(
+    data: &TrackingData,
+    params: &TrackingMaterializationParams,
+) -> Result<Vec<Keyframe>, TrackingError> {
+    Ok(materialize_tracking_application(data, params)?.generated_keyframes)
+}
+
+/// Pure port of web `computeApplication`
+/// (`motion-tracking-edit.ts:141-201`): apply the stored analysis
+/// `data` to the target described by `params` and return the
+/// generated keyframes, the merged target keyframe list, and the
+/// application envelope — without touching any project (the app
+/// slice commits, see the module STOP note).
+///
+/// Semantics, step for step (web line refs):
+/// - Smoothing (`:150-155`): radius `round(clamp(smoothing,0,10))`
+///   moving average over the POSITION only, window clamped to the
+///   path ends; scale/rotation are not smoothed. (Stored options
+///   additionally require `0..=10`, the range
+///   [`build_tracking_application`] refuses outside of.)
+/// - Selection (`:156-170`): `atTime(overlapStart)` endpoint, every
+///   smoothed sample strictly inside the source/target overlap,
+///   and `atTime(overlapEnd)` endpoint, with `atTime` linearly
+///   interpolating position/scale/rotation between neighbouring
+///   samples (clamped at the ends). Lost/confidence values are
+///   never consulted (see the section note above); the stored
+///   sample positions — held by the tracker on loss — flow through.
+/// - Anchor/base (`:171-176`): the first selected sample projected
+///   through the source's animated transform is the anchor; the
+///   target base transform is its animated transform at the overlap
+///   start over its ORIGINAL keys (prior application undone).
+/// - Values (`:178-194`), per selected sample, emitted only for
+///   controlled channels (`position.x`/`position.y` always,
+///   `scale.x`/`scale.y` iff `apply_scale`, `rotation` iff
+///   `apply_rotation`): follow = `base.position + (point-anchor +
+///   offset)/divisor`; pin = `(point - (normalized ? 0 :
+///   canvasCentre) + offset)/divisor`; scale =
+///   `base.scale * sampleScale/firstScale * (pointTransform.scale/
+///   anchorTransform.scale)` (ratio 1 when the anchor scale is
+///   `|s| < 1e-6`); rotation = `base.rotation + sampleRotation -
+///   firstRotation + pointTransform.rotation -
+///   anchorTransform.rotation`. Non-finite controlled values refuse
+///   ("Tracking produced an invalid transform").
+/// - Displaced keys (`:174-176,198-200`): original keys on
+///   controlled channels inside the target-local overlap window
+///   `[localStart, localEnd]` are replaced (recorded in the
+///   envelope); previously replaced channels no longer controlled
+///   are restored through `originalKeys`. Generated keyframes are
+///   `compactLinearKeys`-compacted per property (`:196`).
+///
+/// Refusals carry the web user-facing strings where one exists:
+/// invalid options, empty path ("The tracking path is empty"),
+/// non-overlapping clips ("The source and target clips do not
+/// overlap"), and non-finite produced values. `data` itself is
+/// shape-checked like web `validAnalysis` (`:27-41`); signature
+/// freshness (`readMotionTrackingAnalysis`, `:43-50`) stays the
+/// caller's check via [`validate_tracking_analysis_signature`].
+/// The envelope's `sourceClipId` is `data.clip_id` — web's
+/// `validAnalysis` requires it to equal the source clip id, so the
+/// two coincide for any analysis web would accept.
+pub fn materialize_tracking_application(
+    data: &TrackingData,
+    params: &TrackingMaterializationParams,
+) -> Result<MotionTrackingMaterialization, TrackingError> {
+    let bad = |message: &str| TrackingError::InvalidApplication(message.to_string());
+    if !params.options.offset.is_finite()
+        || !(params.options.smoothing.is_finite()
+            && (0.0..=10.0).contains(&params.options.smoothing))
+    {
+        return Err(bad("Choose valid tracking options"));
+    }
+    if data.track_id.is_empty() {
+        return Err(bad("analysis trackId must not be empty"));
+    }
+    if !(data.frame_rate.is_finite() && data.frame_rate > 0.0) {
+        return Err(bad("analysis frameRate must be positive"));
+    }
+    if data.keyframes.is_empty() {
+        return Err(bad("The tracking path is empty"));
+    }
+    for (index, key) in data.keyframes.iter().enumerate() {
+        if key.frame < 0
+            || (index > 0 && key.frame <= data.keyframes[index - 1].frame)
+        {
+            return Err(bad(
+                "analysis keyframe frames must be >= 0 and strictly increase",
+            ));
+        }
+        if !key.position.is_finite() {
+            return Err(bad("analysis keyframe positions must be finite"));
+        }
+        if let Some(scale) = key.scale {
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err(bad("analysis keyframe scale must be positive"));
+            }
+        }
+        if let Some(rotation) = key.rotation {
+            if !rotation.is_finite() {
+                return Err(bad("analysis keyframe rotation must be finite"));
+            }
+        }
+    }
+    if !(params.canvas_width.is_finite()
+        && params.canvas_width > 0.0
+        && params.canvas_height.is_finite()
+        && params.canvas_height > 0.0
+        && params.source_width.is_finite()
+        && params.source_width > 0.0
+        && params.source_height.is_finite()
+        && params.source_height > 0.0
+        && params.source_display_width.is_finite()
+        && params.source_display_width > 0.0
+        && params.source_display_height.is_finite()
+        && params.source_display_height > 0.0)
+    {
+        return Err(bad("canvas and source dimensions must be positive"));
+    }
+    if !(params.source_start_time.is_finite()
+        && params.target_start_time.is_finite()
+        && params.source_duration.is_finite()
+        && params.target_duration.is_finite())
+    {
+        return Err(bad("clip start times and durations must be finite"));
+    }
+    for transform in [params.source_transform, params.target_transform] {
+        if !(transform.position.x.is_finite()
+            && transform.position.y.is_finite()
+            && transform.scale.x.is_finite()
+            && transform.scale.y.is_finite()
+            && transform.rotation.is_finite()
+            && transform.anchor.x.is_finite()
+            && transform.anchor.y.is_finite())
+        {
+            return Err(bad("clip transforms must be finite"));
+        }
+        if let Some(crop) = &transform.crop {
+            if !(crop.x.is_finite()
+                && crop.y.is_finite()
+                && crop.width.is_finite()
+                && crop.height.is_finite())
+            {
+                return Err(bad("clip transforms must be finite"));
+            }
+        }
+    }
+    let overlap_start = params.source_start_time.max(params.target_start_time);
+    let overlap_end = (params.source_start_time + params.source_duration)
+        .min(params.target_start_time + params.target_duration);
+    if !(overlap_end > overlap_start) {
+        return Err(bad("The source and target clips do not overlap"));
+    }
+
+    let fps = data.frame_rate;
+    let frames = &data.keyframes;
+    let radius = params.options.smoothing.round().clamp(0.0, 10.0) as i64;
+    let smoothed: Vec<TrackingSelectedSample> = frames
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let lo = ((index as i64 - radius).max(0)) as usize;
+            let hi = ((index as i64 + radius + 1).min(frames.len() as i64)) as usize;
+            let (mut sum_x, mut sum_y) = (0.0f64, 0.0f64);
+            for neighbour in &frames[lo..hi] {
+                sum_x += neighbour.position.x;
+                sum_y += neighbour.position.y;
+            }
+            let count = (hi - lo) as f64;
+            TrackingSelectedSample {
+                frame: key.frame as f64,
+                position: TrackingPosition { x: sum_x / count, y: sum_y / count },
+                scale: key.scale.unwrap_or(1.0),
+                rotation: key.rotation.unwrap_or(0.0),
+            }
+        })
+        .collect();
+
+    // Web `atTime` (`motion-tracking-edit.ts:156-166`).
+    let at_time = |local_time: f64| -> TrackingSelectedSample {
+        let frame = local_time * fps;
+        let mut index = smoothed
+            .iter()
+            .position(|sample| sample.frame >= frame)
+            .unwrap_or(0);
+        if smoothed.last().map(|sample| sample.frame < frame).unwrap_or(false) {
+            index = smoothed.len() - 1;
+        }
+        let next = smoothed[index];
+        let previous = smoothed[index.saturating_sub(1)];
+        let span = next.frame - previous.frame;
+        let fraction = if span > 0.0 {
+            ((frame - previous.frame) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        TrackingSelectedSample {
+            frame,
+            position: TrackingPosition {
+                x: previous.position.x + (next.position.x - previous.position.x) * fraction,
+                y: previous.position.y + (next.position.y - previous.position.y) * fraction,
+            },
+            scale: previous.scale + (next.scale - previous.scale) * fraction,
+            rotation: previous.rotation + (next.rotation - previous.rotation) * fraction,
+        }
+    };
+
+    // Web `selected` (`motion-tracking-edit.ts:167-170`).
+    let mut selected = vec![at_time(overlap_start - params.source_start_time)];
+    for sample in &smoothed {
+        let time = params.source_start_time + sample.frame / fps;
+        if time > overlap_start && time < overlap_end {
+            selected.push(*sample);
+        }
+    }
+    selected.push(at_time(overlap_end - params.source_start_time));
+
+    // Web `controlled` (`motion-tracking-edit.ts:173`), in order.
+    let mut controlled: Vec<&'static str> = vec!["position.x", "position.y"];
+    if params.options.apply_scale {
+        controlled.push("scale.x");
+        controlled.push("scale.y");
+    }
+    if params.options.apply_rotation {
+        controlled.push("rotation");
+    }
+
+    let project = |transform: &Transform, position: TrackingPosition| -> TrackingPosition {
+        project_tracked_point(
+            params.canvas_width,
+            params.canvas_height,
+            params.source_width,
+            params.source_height,
+            params.source_display_width,
+            params.source_display_height,
+            transform,
+            position,
+        )
+    };
+
+    let base_keys = tracking_original_keys(params.target_keyframes, params.target_prior_application)?;
+    let base = animated_tracking_transform(
+        params.target_transform,
+        &base_keys,
+        overlap_start - params.target_start_time,
+    );
+    let first = selected[0];
+    let anchor_transform = animated_tracking_transform(
+        params.source_transform,
+        params.source_keyframes,
+        first.frame / fps,
+    );
+    let anchor = project(&anchor_transform, first.position);
+
+    let mut properties: Vec<(&'static str, Vec<Keyframe>)> =
+        controlled.iter().map(|property| (*property, Vec::new())).collect();
+    for (index, sample) in selected.iter().enumerate() {
+        let point_transform = animated_tracking_transform(
+            params.source_transform,
+            params.source_keyframes,
+            sample.frame / fps,
+        );
+        let point = project(&point_transform, sample.position);
+        let delta_x = point.x - anchor.x;
+        let delta_y = point.y - anchor.y;
+        let divisor_x = if params.target_normalized { params.canvas_width } else { 1.0 };
+        let divisor_y = if params.target_normalized { params.canvas_height } else { 1.0 };
+        let position_x = match params.options.mode {
+            MotionTrackingApplyMode::Pin => {
+                (point.x
+                    - if params.target_normalized { 0.0 } else { params.canvas_width / 2.0 }
+                    + params.options.offset.x)
+                    / divisor_x
+            }
+            MotionTrackingApplyMode::Follow => {
+                base.position.x + (delta_x + params.options.offset.x) / divisor_x
+            }
+        };
+        let position_y = match params.options.mode {
+            MotionTrackingApplyMode::Pin => {
+                (point.y
+                    - if params.target_normalized { 0.0 } else { params.canvas_height / 2.0 }
+                    + params.options.offset.y)
+                    / divisor_y
+            }
+            MotionTrackingApplyMode::Follow => {
+                base.position.y + (delta_y + params.options.offset.y) / divisor_y
+            }
+        };
+        let scale_factor_x = if anchor_transform.scale.x.abs() < 0.000001 {
+            1.0
+        } else {
+            point_transform.scale.x / anchor_transform.scale.x
+        };
+        let scale_factor_y = if anchor_transform.scale.y.abs() < 0.000001 {
+            1.0
+        } else {
+            point_transform.scale.y / anchor_transform.scale.y
+        };
+        let scale_x = base.scale.x * sample.scale / first.scale * scale_factor_x;
+        let scale_y = base.scale.y * sample.scale / first.scale * scale_factor_y;
+        let rotation_value =
+            base.rotation + sample.rotation - first.rotation + point_transform.rotation
+                - anchor_transform.rotation;
+        let time = params.source_start_time + sample.frame / fps - params.target_start_time;
+        for (property_slot, list) in properties.iter_mut() {
+            let property: &'static str = *property_slot;
+            let value = match property {
+                "position.x" => position_x,
+                "position.y" => position_y,
+                "scale.x" => scale_x,
+                "scale.y" => scale_y,
+                "rotation" => rotation_value,
+                _ => f64::NAN,
+            };
+            if !value.is_finite() {
+                return Err(bad("Tracking produced an invalid transform"));
+            }
+            let number = serde_json::Number::from_f64(value)
+                .ok_or_else(|| bad("Tracking produced an invalid transform"))?;
+            list.push(Keyframe {
+                id: format!("tracking-{}-{}-{}", data.track_id, property, index),
+                time,
+                property: property.to_string(),
+                value: Value::Number(number),
+                easing: "linear".to_string(),
+                bezier_handles: None,
+                roving: None,
+                interpolation_in: None,
+                interpolation_out: None,
+                spatial_mode: None,
+                spatial_in: None,
+                spatial_out: None,
+                extra: BTreeMap::new(),
+            });
+        }
+    }
+
+    // Web `generated` (`motion-tracking-edit.ts:196`): compaction
+    // per property, properties flattened in controlled order.
+    let generated: Vec<Keyframe> = properties
+        .iter()
+        .flat_map(|(_, list)| compact_linear_keys(list))
+        .collect();
+
+    let local_start = overlap_start - params.target_start_time;
+    let local_end = overlap_end - params.target_start_time;
+    let replaces = |key: &Keyframe| -> bool {
+        controlled.iter().any(|property| *property == key.property.as_str())
+            && key.time >= local_start
+            && key.time <= local_end
+    };
+    let replaced: Vec<Keyframe> = base_keys
+        .iter()
+        .filter(|key| replaces(key))
+        .cloned()
+        .collect();
+    let mut merged: Vec<Keyframe> = base_keys
+        .iter()
+        .filter(|key| !replaces(key))
+        .cloned()
+        .collect();
+    merged.extend(generated.iter().cloned());
+
+    let generated_ids: Vec<String> = generated.iter().map(|key| key.id.clone()).collect();
+    let replaced_keys: Vec<Value> = replaced
+        .iter()
+        .map(|key| {
+            serde_json::to_value(key).map_err(|error| {
+                TrackingError::InvalidApplication(format!(
+                    "replaced key serialization failed: {error}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<Value>, TrackingError>>()?;
+    let application = build_tracking_application(
+        &data.clip_id,
+        generated_ids,
+        replaced_keys,
+        params.options,
+    )?;
+    Ok(MotionTrackingMaterialization {
+        generated_keyframes: generated,
+        merged_keyframes: merged,
+        application,
+    })
+}
+
 /* ----------------------- planar homography core -----------------------
  * Port of `packages/core/src/video/planar-homography.ts`: row-major
  * 3x3 homographies stored as 9 numbers with h[8] normalised to 1
@@ -4739,5 +5454,479 @@ mod tests {
         assert!(build_planar_mask_application("", "t", "tr", &samples, 200.0, 100.0, 0.0, false).is_err());
         assert!(build_planar_mask_application("s", "t", "tr", &[], 200.0, 100.0, 0.0, false).is_err());
         assert!(build_planar_mask_application("s", "t", "tr", &samples, 0.0, 100.0, 0.0, false).is_err());
+    }
+
+    // --- T2680 apply materialization fixtures ---
+    // Canvas 1000x1000, source/display 100x100, anchor (0.5, 0.5),
+    // contain fit => fitted 1000x1000, so a source point (x, y) with
+    // an identity source transform projects to canvas
+    // (500 + (x-50)*10, 500 + (y-50)*10) on the 10 fps fixtures.
+
+    fn tracking_mat_transform(
+        position_x: f64,
+        position_y: f64,
+        scale_x: f64,
+        scale_y: f64,
+        rotation: f64,
+    ) -> Transform {
+        let mut transform = Transform::default();
+        transform.position.x = position_x;
+        transform.position.y = position_y;
+        transform.scale.x = scale_x;
+        transform.scale.y = scale_y;
+        transform.rotation = rotation;
+        transform
+    }
+
+    fn tracking_mat_keyframe(id: &str, time: f64, property: &str, value: f64) -> Keyframe {
+        Keyframe {
+            id: id.to_string(),
+            time,
+            property: property.to_string(),
+            value: serde_json::json!(value),
+            easing: "linear".to_string(),
+            bezier_handles: None,
+            roving: None,
+            interpolation_in: None,
+            interpolation_out: None,
+            spatial_mode: None,
+            spatial_in: None,
+            spatial_out: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn tracking_mat_tk(frame: i64, x: f64, y: f64) -> TrackingKeyframe {
+        TrackingKeyframe {
+            frame,
+            position: TrackingPosition { x, y },
+            scale: None,
+            rotation: None,
+        }
+    }
+
+    fn tracking_mat_tk_sr(frame: i64, x: f64, y: f64, scale: f64, rotation: f64) -> TrackingKeyframe {
+        let mut key = tracking_mat_tk(frame, x, y);
+        key.scale = Some(scale);
+        key.rotation = Some(rotation);
+        key
+    }
+
+    fn tracking_mat_data(keyframes: Vec<TrackingKeyframe>, lost_frames: Vec<i64>) -> TrackingData {
+        let count = keyframes.len();
+        TrackingData {
+            track_id: "track-1".to_string(),
+            clip_id: "src-1".to_string(),
+            keyframes,
+            confidence: vec![1.0; count],
+            lost_frames,
+            region: TrackingRegion { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
+            frame_rate: 10.0,
+            states: Vec::new(),
+            manual_frames: Vec::new(),
+            stats: None,
+        }
+    }
+
+    fn tracking_mat_options(
+        mode: MotionTrackingApplyMode,
+        apply_scale: bool,
+        apply_rotation: bool,
+        smoothing: f64,
+    ) -> MotionTrackingApplyOptions {
+        MotionTrackingApplyOptions {
+            offset: TrackingPosition { x: 0.0, y: 0.0 },
+            apply_scale,
+            apply_rotation,
+            smoothing,
+            mode,
+        }
+    }
+
+    fn tracking_mat_params<'a>(
+        source_transform: &'a Transform,
+        source_keyframes: &'a [Keyframe],
+        target_transform: &'a Transform,
+        target_keyframes: &'a [Keyframe],
+        options: MotionTrackingApplyOptions,
+    ) -> TrackingMaterializationParams<'a> {
+        TrackingMaterializationParams {
+            canvas_width: 1000.0,
+            canvas_height: 1000.0,
+            source_width: 100.0,
+            source_height: 100.0,
+            source_display_width: 100.0,
+            source_display_height: 100.0,
+            source_start_time: 0.0,
+            source_duration: 10.0,
+            source_transform,
+            source_keyframes,
+            target_start_time: 0.0,
+            target_duration: 10.0,
+            target_transform,
+            target_keyframes,
+            target_prior_application: None,
+            target_normalized: false,
+            options,
+        }
+    }
+
+    fn tracking_mat_values(keys: &[Keyframe], property: &str) -> Vec<(f64, f64)> {
+        keys.iter()
+            .filter(|key| key.property == property)
+            .map(|key| (key.time, key.value.as_f64().expect("numeric channel value")))
+            .collect()
+    }
+
+    fn tracking_mat_assert_close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-9, "expected {expected}, got {actual}");
+    }
+
+    #[test]
+    fn materialize_tracking_translation_follow_and_pin_exact() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        // Non-zero target base: follow must add it, pin must ignore it.
+        let target = tracking_mat_transform(5.0, -3.0, 1.0, 1.0, 0.0);
+        let data = tracking_mat_data(
+            vec![
+                tracking_mat_tk(0, 60.0, 50.0),
+                tracking_mat_tk(10, 70.0, 60.0),
+                tracking_mat_tk(20, 80.0, 50.0),
+            ],
+            vec![],
+        );
+        let params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        let keys = materialize_tracking_keyframes(&data, &params).expect("follow materialize");
+        assert!(keys
+            .iter()
+            .all(|key| key.property == "position.x" || key.property == "position.y"));
+        assert!(keys.iter().all(|key| key.easing == "linear"));
+        // Anchor (60,50) -> canvas (600,500). Deltas: (0,0), (100,100),
+        // (200,0), and the overlap-end endpoint repeats the last point
+        // at t=10. position.x is time-linear, so compaction drops the
+        // t=1 key (web compactLinearKeys); position.y is not collinear.
+        assert_eq!(
+            tracking_mat_values(&keys, "position.x"),
+            vec![(0.0, 5.0), (2.0, 205.0), (10.0, 205.0)]
+        );
+        assert_eq!(
+            tracking_mat_values(&keys, "position.y"),
+            vec![(0.0, -3.0), (1.0, 97.0), (2.0, -3.0), (10.0, -3.0)]
+        );
+
+        let mut pin_options =
+            tracking_mat_options(MotionTrackingApplyMode::Pin, false, false, 0.0);
+        pin_options.offset = TrackingPosition { x: 10.0, y: 20.0 };
+        let pin_params = tracking_mat_params(&source, &[], &target, &[], pin_options);
+        let pin_keys = materialize_tracking_keyframes(&data, &pin_params).expect("pin materialize");
+        // Pin: point - canvasCentre + offset, base transform ignored:
+        // (600,500)->(110,20), (700,600)->(210,120), (800,500)->(310,20).
+        assert_eq!(
+            tracking_mat_values(&pin_keys, "position.x"),
+            vec![(0.0, 110.0), (2.0, 310.0), (10.0, 310.0)]
+        );
+        assert_eq!(
+            tracking_mat_values(&pin_keys, "position.y"),
+            vec![(0.0, 20.0), (1.0, 120.0), (2.0, 20.0), (10.0, 20.0)]
+        );
+    }
+
+    #[test]
+    fn materialize_tracking_scale_rotation_gating_and_source_scale_ratio() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(5.0, -3.0, 2.0, 3.0, 5.0);
+        // Source animated scale.x 1 -> 2 over [0,2]s: the web ratio
+        // pointTransform.scale.x / anchorTransform.scale.x is 1.5 at
+        // t=1 and 2 at t=2 (anchor at t=0 is 1).
+        let source_keys = vec![
+            tracking_mat_keyframe("src-scale-0", 0.0, "scale.x", 1.0),
+            tracking_mat_keyframe("src-scale-2", 2.0, "scale.x", 2.0),
+        ];
+        let data = tracking_mat_data(
+            vec![
+                tracking_mat_tk_sr(0, 60.0, 50.0, 1.0, 0.0),
+                tracking_mat_tk_sr(10, 70.0, 60.0, 1.0, 10.0),
+                tracking_mat_tk_sr(20, 80.0, 50.0, 2.0, 30.0),
+            ],
+            vec![],
+        );
+
+        let scale_params = tracking_mat_params(
+            &source,
+            &source_keys,
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, true, false, 0.0),
+        );
+        let scale_keys =
+            materialize_tracking_keyframes(&data, &scale_params).expect("scale materialize");
+        // scale.x = base 2 * (sample/first) * sourceRatio:
+        // t0: 2*1*1=2, t1: 2*1*1.5=3, t2: 2*2*2=8, endpoint t10: 8.
+        assert_eq!(
+            tracking_mat_values(&scale_keys, "scale.x"),
+            vec![(0.0, 2.0), (1.0, 3.0), (2.0, 8.0), (10.0, 8.0)]
+        );
+        // scale.y has no source animation (ratio 1): 3 * sampleScale.
+        assert_eq!(
+            tracking_mat_values(&scale_keys, "scale.y"),
+            vec![(0.0, 3.0), (1.0, 3.0), (2.0, 6.0), (10.0, 6.0)]
+        );
+        assert!(tracking_mat_values(&scale_keys, "rotation").is_empty());
+
+        let rotation_params = tracking_mat_params(
+            &source,
+            &source_keys,
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, true, 0.0),
+        );
+        let rotation_keys =
+            materialize_tracking_keyframes(&data, &rotation_params).expect("rotation materialize");
+        // rotation = base 5 + (sampleRotation - firstRotation 0), the
+        // static source rotation contributing no delta.
+        assert_eq!(
+            tracking_mat_values(&rotation_keys, "rotation"),
+            vec![(0.0, 5.0), (1.0, 15.0), (2.0, 35.0), (10.0, 35.0)]
+        );
+        assert!(tracking_mat_values(&rotation_keys, "scale.x").is_empty());
+        assert!(tracking_mat_values(&rotation_keys, "scale.y").is_empty());
+    }
+
+    #[test]
+    fn materialize_tracking_smoothing_radius_averages_positions() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let data = tracking_mat_data(
+            vec![
+                tracking_mat_tk(0, 50.0, 50.0),
+                tracking_mat_tk(1, 60.0, 50.0),
+                tracking_mat_tk(2, 90.0, 50.0),
+            ],
+            vec![],
+        );
+        let mut params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 1.0),
+        );
+        params.source_duration = 0.2;
+        params.target_duration = 0.2;
+        let keys = materialize_tracking_keyframes(&data, &params).expect("smoothing materialize");
+        // Radius-1 windows: x = (50+60)/2=55, (50+60+90)/3, (60+90)/2=75.
+        // Follow deltas from the smoothed anchor (55 -> canvas 550):
+        // 0, (200/3 - 55)*10 = 350/3, (75-55)*10 = 200. Without
+        // smoothing they would be 0, 100, 400.
+        let xs = tracking_mat_values(&keys, "position.x");
+        assert_eq!(xs.len(), 3);
+        tracking_mat_assert_close(xs[0].0, 0.0);
+        tracking_mat_assert_close(xs[0].1, 0.0);
+        tracking_mat_assert_close(xs[1].0, 0.1);
+        tracking_mat_assert_close(xs[1].1, 350.0 / 3.0);
+        tracking_mat_assert_close(xs[2].0, 0.2);
+        tracking_mat_assert_close(xs[2].1, 200.0);
+    }
+
+    #[test]
+    fn materialize_tracking_lost_frames_interpolated_through_per_web() {
+        // Web computeApplication never reads lostFrames/confidence
+        // (motion-tracking-edit.ts:31-35 shape checks only): the
+        // stored (held) sample at a lost frame flows through
+        // smoothing/interpolation/selection like any other sample.
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let data = tracking_mat_data(
+            vec![
+                tracking_mat_tk(0, 50.0, 50.0),
+                tracking_mat_tk(1, 60.0, 60.0),
+                tracking_mat_tk(2, 80.0, 50.0),
+            ],
+            vec![1],
+        );
+        let mut params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        params.source_duration = 0.2;
+        params.target_duration = 0.2;
+        let keys = materialize_tracking_keyframes(&data, &params).expect("lost materialize");
+        let ys = tracking_mat_values(&keys, "position.y");
+        assert_eq!(ys.len(), 3, "lost-frame sample must not be skipped: {ys:?}");
+        tracking_mat_assert_close(ys[1].0, 0.1);
+        tracking_mat_assert_close(ys[1].1, 100.0);
+        let xs = tracking_mat_values(&keys, "position.x");
+        tracking_mat_assert_close(xs[2].0, 0.2);
+        tracking_mat_assert_close(xs[2].1, 300.0);
+    }
+
+    #[test]
+    fn materialize_tracking_partial_overlap_endpoints_and_target_local_times() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let data = tracking_mat_data(
+            vec![
+                tracking_mat_tk(0, 50.0, 50.0),
+                tracking_mat_tk(50, 60.0, 50.0),
+                tracking_mat_tk(75, 60.0, 60.0),
+                tracking_mat_tk(100, 80.0, 50.0),
+            ],
+            vec![],
+        );
+        let mut params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        params.source_start_time = 10.0;
+        params.source_duration = 10.0;
+        params.target_start_time = 15.0;
+        params.target_duration = 10.0;
+        let keys = materialize_tracking_keyframes(&data, &params).expect("overlap materialize");
+        // Overlap [15,20]: endpoints atTime(5s/10s source-local) land
+        // exactly on frames 50/100; frame 75 is the only interior
+        // sample. Generated times are target-local: 0, 2.5, 5.
+        assert_eq!(
+            tracking_mat_values(&keys, "position.x"),
+            vec![(0.0, 0.0), (2.5, 0.0), (5.0, 200.0)]
+        );
+        assert_eq!(
+            tracking_mat_values(&keys, "position.y"),
+            vec![(0.0, 0.0), (2.5, 100.0), (5.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn materialize_tracking_application_replaced_keys_and_merged() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target_keys = vec![
+            tracking_mat_keyframe("tracking-track-1-position.x-0", 0.7, "position.x", 555.0),
+            tracking_mat_keyframe("authored-pos", 0.5, "position.x", 999.0),
+            tracking_mat_keyframe("authored-pos-out", 20.0, "position.x", 7.0),
+            tracking_mat_keyframe("authored-rot", 0.5, "rotation", 45.0),
+            tracking_mat_keyframe("authored-opacity", 0.5, "opacity", 0.5),
+        ];
+        let old = tracking_mat_keyframe("authored-old", 0.25, "position.x", 111.0);
+        let prior = MotionTrackingApplication {
+            version: 1,
+            source_clip_id: "src-1".to_string(),
+            generated_ids: vec!["tracking-track-1-position.x-0".to_string()],
+            replaced_keys: vec![serde_json::to_value(&old).expect("old key json")],
+            options: tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        };
+        let data = tracking_mat_data(
+            vec![tracking_mat_tk(0, 60.0, 50.0), tracking_mat_tk(10, 70.0, 50.0)],
+            vec![],
+        );
+        let mut params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &target_keys,
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        params.target_prior_application = Some(&prior);
+        let built = materialize_tracking_application(&data, &params).expect("materialize application");
+        // originalKeys strips the prior generated key (555) and
+        // restores authored-old; the in-window controlled keys among
+        // the originals (authored-pos, authored-old) are replaced.
+        let replaced_ids: Vec<&str> = built
+            .application
+            .replaced_keys
+            .iter()
+            .map(|value| value["id"].as_str().expect("replaced id"))
+            .collect();
+        assert_eq!(replaced_ids, vec!["authored-pos", "authored-old"]);
+        assert_eq!(built.application.source_clip_id, "src-1");
+        let generated_ids: Vec<String> =
+            built.generated_keyframes.iter().map(|key| key.id.clone()).collect();
+        assert_eq!(built.application.generated_ids, generated_ids);
+        // Merged = surviving originals (out-of-window / uncontrolled)
+        // followed by the generated keys (web :199-200).
+        let merged_ids: Vec<&str> =
+            built.merged_keyframes.iter().map(|key| key.id.as_str()).collect();
+        assert_eq!(merged_ids[..3], ["authored-pos-out", "authored-rot", "authored-opacity"][..]);
+        let generated_id_refs: Vec<&str> =
+            built.generated_keyframes.iter().map(|key| key.id.as_str()).collect();
+        assert_eq!(merged_ids[3..], generated_id_refs[..]);
+        for gone in ["authored-pos", "authored-old", "tracking-track-1-position.x-0"] {
+            assert!(!merged_ids.contains(&gone), "{gone} must not survive the merge");
+        }
+    }
+
+    #[test]
+    fn project_tracked_point_rotation_and_canvas_fit_match_web() {
+        let rotated = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 90.0);
+        let point = project_tracked_point(
+            1000.0,
+            1000.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            &rotated,
+            TrackingPosition { x: 60.0, y: 50.0 },
+        );
+        // Local (100, 0) rotated +90deg (web clockwise degrees):
+        // canvas (500, 600).
+        tracking_mat_assert_close(point.x, 500.0);
+        tracking_mat_assert_close(point.y, 600.0);
+        assert_eq!(resolve_canvas_fit_dimensions(Some("stretch"), 100.0, 100.0, 1000.0, 800.0), (1000.0, 800.0));
+        assert_eq!(resolve_canvas_fit_dimensions(None, 100.0, 200.0, 1000.0, 1000.0), (500.0, 1000.0));
+        assert_eq!(resolve_canvas_fit_dimensions(Some("cover"), 100.0, 200.0, 1000.0, 1000.0), (1000.0, 2000.0));
+        assert_eq!(resolve_canvas_fit_dimensions(Some("none"), 0.0, 200.0, 1000.0, 800.0), (1000.0, 800.0));
+        assert_eq!(tracking_display_size(720.0, 480.0, 40.0 / 33.0), (872.0, 480.0));
+        assert_eq!(tracking_display_size(720.0, 480.0, 1.0), (720.0, 480.0));
+    }
+
+    #[test]
+    fn materialize_tracking_refusals() {
+        let source = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let target = tracking_mat_transform(0.0, 0.0, 1.0, 1.0, 0.0);
+        let params = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        let empty = tracking_mat_data(vec![], vec![]);
+        let error = materialize_tracking_keyframes(&empty, &params).expect_err("empty path");
+        assert!(error.to_string().contains("empty"), "{error}");
+
+        let data = tracking_mat_data(vec![tracking_mat_tk(0, 50.0, 50.0)], vec![]);
+        let mut bad_smoothing = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        bad_smoothing.options.smoothing = 99.0;
+        let error = materialize_tracking_keyframes(&data, &bad_smoothing).expect_err("smoothing range");
+        assert!(error.to_string().contains("valid tracking options"), "{error}");
+
+        let mut disjoint = tracking_mat_params(
+            &source,
+            &[],
+            &target,
+            &[],
+            tracking_mat_options(MotionTrackingApplyMode::Follow, false, false, 0.0),
+        );
+        disjoint.target_start_time = 100.0;
+        let error = materialize_tracking_keyframes(&data, &disjoint).expect_err("no overlap");
+        assert!(error.to_string().contains("do not overlap"), "{error}");
     }
 }

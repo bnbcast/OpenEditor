@@ -2896,7 +2896,7 @@ pub const MAX_LUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub fn lut_file_is_cube(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .map_or(false, |extension| extension.eq_ignore_ascii_case("cube"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cube"))
 }
 
 /// Loads the `.cube` LUT at `path` from disk: reads the file capped
@@ -4144,7 +4144,7 @@ fn color_grade_hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [f32; 3]
 ///   `l = max(r, g, b) + min(r, g, b)` (range `0.0..=2.0`) weights
 ///   the three offsets by `0.7 * clip((0.333 - l) * 4 + 0.5)`,
 ///   `0.7 * clip((l - 0.333) * 4 + 0.5) * clip((1 - l - 0.333) * 4
-///   + 0.5)` and `0.7 * clip((l + 0.333 - 1) * 4 + 0.5)` respectively
+///   \+ 0.5)` and `0.7 * clip((l + 0.333 - 1) * 4 + 0.5)` respectively
 ///   (clips to `0.0..=1.0`), added to the channel and clamped.
 ///   Export parity wins over the web wheel shader
 ///   (`color-grading-engine.ts:179-189`: smoothstep weights on
@@ -5136,7 +5136,7 @@ pub fn render_curves_editor(ui: &mut Ui, points: &mut Vec<(f64, f64)>) {
         .ctx()
         .data(|data| data.get_temp::<Option<usize>>(drag_id))
         .flatten();
-    if dragged.map_or(false, |index| index >= points.len()) {
+    if dragged.is_some_and(|index| index >= points.len()) {
         dragged = None;
     }
 
@@ -7124,8 +7124,10 @@ mod tests {
         assert!(state.scope_cache.is_populated());
         // The cache is transient: populated == pristine for equality.
         assert_eq!(state, ColorPanelState::default());
-        let mut tinted = ColorPanelState::default();
-        tinted.tint = 0.5;
+        let tinted = ColorPanelState {
+            tint: 0.5,
+            ..ColorPanelState::default()
+        };
         assert_ne!(state, tinted);
     }
 
@@ -7757,8 +7759,10 @@ LUT_3D_SIZE 2
             .expect("load via method");
         assert_eq!(via_method, state);
 
-        let mut via_load = LutPickerState::default();
-        via_load.selected_path = Some(path);
+        let mut via_load = LutPickerState {
+            selected_path: Some(path),
+            ..LutPickerState::default()
+        };
         via_load.load_selected().expect("load_selected");
         assert_eq!(via_load.lut, Some(lut));
 
@@ -7843,8 +7847,10 @@ LUT_3D_SIZE 2
             (f32::INFINITY, 1.0),
             (f32::NEG_INFINITY, 1.0),
         ] {
-            let mut state = LutPickerState::default();
-            state.intensity = input;
+            let mut state = LutPickerState {
+                intensity: input,
+                ..LutPickerState::default()
+            };
             // The sanitized read never mutates...
             assert_eq!(state.sanitized_intensity(), expected, "input {input}");
             assert_eq!(
@@ -8899,7 +8905,8 @@ LUT_3D_SIZE 2
 
     #[test]
     fn curves_editor_normalize_points_table() {
-        let cases: Vec<(Vec<(f64, f64)>, Vec<(f64, f64)>)> = vec![
+        type NormalizeCase = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+        let cases: Vec<NormalizeCase> = vec![
             (vec![], vec![(0.0, 0.0), (1.0, 1.0)]),
             (vec![(0.5, 0.25)], vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)]),
             (vec![(0.0, 0.3)], vec![(0.0, 0.3), (1.0, 1.0)]),
@@ -9013,7 +9020,9 @@ LUT_3D_SIZE 2
     #[test]
     fn curves_editor_drag_clamp_table() {
         let base = vec![(0.0, 0.0), (0.25, 0.5), (0.75, 0.5), (1.0, 1.0)];
-        let cases: Vec<(Vec<(f64, f64)>, usize, (f64, f64), Option<(f64, f64)>)> = vec![
+        type DragClampCase =
+            (Vec<(f64, f64)>, usize, (f64, f64), Option<(f64, f64)>);
+        let cases: Vec<DragClampCase> = vec![
             (base.clone(), 1, (0.4, 0.4), Some((0.4, 0.4))),
             (base.clone(), 1, (0.9, 2.0), Some((0.74, 1.0))),
             (base.clone(), 1, (-1.0, -0.5), Some((0.01, 0.0))),
@@ -9056,7 +9065,8 @@ LUT_3D_SIZE 2
     #[test]
     fn curves_editor_add_point_table() {
         let base = vec![(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)];
-        let cases: Vec<((f64, f64), Option<usize>, Vec<(f64, f64)>)> = vec![
+        type AddPointCase = ((f64, f64), Option<usize>, Vec<(f64, f64)>);
+        let cases: Vec<AddPointCase> = vec![
             (
                 (0.25, 0.5),
                 Some(1),

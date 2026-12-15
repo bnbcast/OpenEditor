@@ -3989,7 +3989,7 @@ pub fn count_changed_fields(current: &ClipPropsView, baseline: &ClipPropsView) -
 /// state (`name`, `kind`, `lock_aspect` / `lock_ratio`,
 /// `preserve_end`, `muted`, text fields, the transition snapshot,
 /// the greenscreen snapshot, the blend snapshot, the anchor
-/// snapshot, the planar snapshot)
+/// snapshot, the warp snapshot (T2689), the planar snapshot)
 /// is preserved — a wholesale
 /// rebuild would silently lose it. Pan (T2233, seeded from the
 /// `"pan"` effect), stabilization (T2057), and the base speed rate
@@ -8286,18 +8286,21 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 12. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///     via [`render_inspector_section_isolated`]; the standalone
 ///     [`render_stabilization_section`] uses the same title.
-/// 13. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 14. `"Loudness"` — audio-carrying kinds carrying a loudness
+/// 13. `"Warp Stabilizer"` — video kinds carrying a warp
+///     snapshot, via [`render_warp_section`] (mounted T2689,
+///     read-only; see [`ClipPropsView::warp`]).
+/// 14. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 15. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
 ///     see [`ClipPropsView::loudness`]).
-/// 15. `"Audio effects"` — audio-carrying kinds, via
+/// 16. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 16. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 17. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–16 that its kind/snapshots
+/// clip renders only the subset in rows 1–17 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -8317,6 +8320,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Linked",
     "Nested sequence",
     "Stabilization",
+    "Warp Stabilizer",
     "Audio",
     "Loudness",
     "Audio effects",
@@ -8378,7 +8382,8 @@ pub fn inspector_section_count() -> usize {
 /// carrying a crop / mask / green-screen snapshot,
 /// Linked / Nested sequence when the view carries
 /// those snapshots,
-/// Stabilization for video, Audio, Loudness (when the view carries
+/// Stabilization for video, Warp Stabilizer for video kinds
+/// carrying a warp snapshot, Audio, Loudness (when the view carries
 /// a loudness snapshot) and Audio effects for
 /// audio-carrying kinds, Text for text clips). A
 /// tab's title may therefore name a section the current clip does not
@@ -8401,7 +8406,8 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `15` (T2615 added `"Green Screen"`) — one tab per section title, so
+/// `17` (T2615 added `"Green Screen"`, T2689 `"Warp Stabilizer"`) —
+/// one tab per section title, so
 /// tab index == section index (see [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -8417,7 +8423,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `15`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `16`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -8606,6 +8612,820 @@ fn show_stabilization_controls(
     );
     ui.label(egui::RichText::new(stabilization_stub_notice()).small().weak());
     ui.label(STABILIZATION_UNAVAILABLE_NOTE);
+}
+
+/// Warp Result choice (T2689): web `WarpResult`
+/// (`packages/core/src/video/stabilization/warp/types.ts:8`).
+/// `NoMotion` keeps the camera's intended move (the smoothness
+/// slider is hidden by web in that mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpResultKind {
+    /// `"smoothMotion"` — Smooth Motion (web default).
+    SmoothMotion,
+    /// `"noMotion"` — No Motion.
+    NoMotion,
+}
+
+impl Default for WarpResultKind {
+    fn default() -> Self {
+        Self::SmoothMotion
+    }
+}
+
+impl WarpResultKind {
+    /// Read a stored web spelling; unknown spellings are `None`
+    /// (callers fall back to the web default, as
+    /// `normalizeWarpSettings` does).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "smoothMotion" => Some(Self::SmoothMotion),
+            "noMotion" => Some(Self::NoMotion),
+            _ => None,
+        }
+    }
+
+    /// The stored web spelling (`WarpSettings.result`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::SmoothMotion => "smoothMotion",
+            Self::NoMotion => "noMotion",
+        }
+    }
+
+    /// Display label (web `WARP_RESULT_LABELS` verbatim).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmoothMotion => "Smooth Motion",
+            Self::NoMotion => "No Motion",
+        }
+    }
+}
+
+/// Warp Method choice (T2689): web `WarpMethod`
+/// (`types.ts:9`) — which components of the measured per-frame
+/// motion the correction applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpMethodKind {
+    /// `"position"` — Position.
+    Position,
+    /// `"positionScaleRotation"` — Position, Scale, Rotation
+    /// (web default).
+    PositionScaleRotation,
+    /// `"perspective"` — Perspective.
+    Perspective,
+}
+
+impl Default for WarpMethodKind {
+    fn default() -> Self {
+        Self::PositionScaleRotation
+    }
+}
+
+impl WarpMethodKind {
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "position" => Some(Self::Position),
+            "positionScaleRotation" => Some(Self::PositionScaleRotation),
+            "perspective" => Some(Self::Perspective),
+            _ => None,
+        }
+    }
+
+    /// The stored web spelling (`WarpSettings.method`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Position => "position",
+            Self::PositionScaleRotation => "positionScaleRotation",
+            Self::Perspective => "perspective",
+        }
+    }
+
+    /// Display label (web `WARP_METHOD_LABELS` verbatim).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Position => "Position",
+            Self::PositionScaleRotation => "Position, Scale, Rotation",
+            Self::Perspective => "Perspective",
+        }
+    }
+}
+
+/// Warp Framing choice (T2689): web `WarpFraming`
+/// (`types.ts:10`) — what happens to the borders the correction
+/// uncovers. The two crop framings are the ones web shows the
+/// Crop Less / Smooth More slider for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpFramingKind {
+    /// `"stabilizeOnly"` — Stabilize Only.
+    StabilizeOnly,
+    /// `"stabilizeCrop"` — Stabilize, Crop.
+    StabilizeCrop,
+    /// `"stabilizeCropAutoScale"` — Stabilize, Crop,
+    /// Auto-scale (web default).
+    StabilizeCropAutoScale,
+    /// `"synthesizeEdges"` — Stabilize, Synthesize Edges.
+    SynthesizeEdges,
+}
+
+impl Default for WarpFramingKind {
+    fn default() -> Self {
+        Self::StabilizeCropAutoScale
+    }
+}
+
+impl WarpFramingKind {
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "stabilizeOnly" => Some(Self::StabilizeOnly),
+            "stabilizeCrop" => Some(Self::StabilizeCrop),
+            "stabilizeCropAutoScale" => Some(Self::StabilizeCropAutoScale),
+            "synthesizeEdges" => Some(Self::SynthesizeEdges),
+            _ => None,
+        }
+    }
+
+    /// The stored web spelling (`WarpSettings.framing`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::StabilizeOnly => "stabilizeOnly",
+            Self::StabilizeCrop => "stabilizeCrop",
+            Self::StabilizeCropAutoScale => "stabilizeCropAutoScale",
+            Self::SynthesizeEdges => "synthesizeEdges",
+        }
+    }
+
+    /// Display label (web `WARP_FRAMING_LABELS` verbatim).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StabilizeOnly => "Stabilize Only",
+            Self::StabilizeCrop => "Stabilize, Crop",
+            Self::StabilizeCropAutoScale => "Stabilize, Crop, Auto-scale",
+            Self::SynthesizeEdges => "Stabilize, Synthesize Edges",
+        }
+    }
+
+    /// Whether this is a crop framing (web `cropping` in
+    /// `StabilizationSection.tsx:67`): the framings for which
+    /// the Crop Less / Smooth More percent applies.
+    pub fn is_cropping(self) -> bool {
+        matches!(self, Self::StabilizeCrop | Self::StabilizeCropAutoScale)
+    }
+}
+
+/// Rolling-shutter ripple mode (T2689): web
+/// `RollingShutterMode` (`types.ts:11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollingShutterKind {
+    /// `"off"` — Off (web default).
+    Off,
+    /// `"automatic"` — Automatic Reduction.
+    Automatic,
+    /// `"enhanced"` — Enhanced Reduction.
+    Enhanced,
+}
+
+impl Default for RollingShutterKind {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl RollingShutterKind {
+    /// Read a stored web spelling; unknown spellings are `None`.
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "automatic" => Some(Self::Automatic),
+            "enhanced" => Some(Self::Enhanced),
+            _ => None,
+        }
+    }
+
+    /// The stored web spelling (`WarpSettings.rollingShutter`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Automatic => "automatic",
+            Self::Enhanced => "enhanced",
+        }
+    }
+
+    /// Display label (web `ROLLING_SHUTTER_LABELS` verbatim).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Automatic => "Automatic Reduction",
+            Self::Enhanced => "Enhanced Reduction",
+        }
+    }
+}
+
+/// Warp analysis readout (T2689): the setting-independent half
+/// of the web Warp Stabilizer — the measured camera motion of
+/// the clip's range (`WarpAnalysis`, web `types.ts:66-79`).
+/// Only counts/scalars are carried into the view; the motion
+/// array itself (8 values per analysed frame) stays in the
+/// opaque model value and is never copied here. Stored on
+/// [`WarpProps::analysis`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarpAnalysisProps {
+    /// Stored analysis `version` (web-current:
+    /// [`WARP_ANALYSIS_VERSION`]); `0` when absent/unreadable.
+    pub version: u64,
+    /// Analysed frames per second of source time; `0.0` when
+    /// absent/non-finite.
+    pub fps: f64,
+    /// Source time of analysed frame 0 (seconds).
+    pub start_time: f64,
+    /// Stored `frameCount`; `0` when absent/unreadable.
+    pub frame_count: u64,
+    /// Analysis picture width (px the motion values are in).
+    pub width: f64,
+    /// Analysis picture height.
+    pub height: f64,
+    /// Number of values in the stored `motion` array (a valid
+    /// analysis holds `frame_count * `[`WARP_FRAME_STRIDE`]).
+    pub motion_value_count: usize,
+    /// Mean alignment confidence `0..=1` when stored as a finite
+    /// number, else `None` (never invented).
+    pub confidence: Option<f64>,
+    /// Web-shape verdict computed at parse time by
+    /// [`warp_analysis_is_valid`] (the web `isWarpAnalysis`
+    /// mirror). Sanitize deliberately does not recompute it.
+    pub valid: bool,
+}
+
+impl WarpAnalysisProps {
+    /// Motion points (analysed frames) implied by the stored
+    /// motion array length: `motion_value_count /
+    /// `[`WARP_FRAME_STRIDE`] (integer division — a ragged
+    /// stored length reads down, never up).
+    pub fn derived_motion_frames(&self) -> usize {
+        self.motion_value_count / WARP_FRAME_STRIDE
+    }
+
+    /// Sanitize in place (see [`sanitize_warp_analysis`]).
+    pub fn sanitize(&mut self) {
+        sanitize_warp_analysis(self);
+    }
+}
+
+/// Warp Stabilizer snapshot for the Warp Stabilizer section
+/// (T2689, migration 3.5.5 PARTIAL): one clip's web warp
+/// settings plus its analysis readout, a read-only view clone
+/// of the opaque nested keys inside `Clip.stabilization`
+/// (`stabilization.warp` / `stabilization.warpAnalysis`). See
+/// [`ClipPropsView::warp`] for the seeding verdict (no typed
+/// carrier exists), the read-only seam and the STOP-reported
+/// editing design — this struct writes nothing to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarpProps {
+    /// Result mode (model `warp.result`).
+    pub result: WarpResultKind,
+    /// Smoothness percent, `0..=100` (model `warp.smoothness`;
+    /// Smooth Motion only on web). NOT the legacy top-level
+    /// stabilization `strength` / [`StabilizationState`]
+    /// smoothness — a different, unrelated field that happens
+    /// to share the word (web `types.ts:38-39`).
+    pub smoothness: f32,
+    /// Method (model `warp.method`).
+    pub method: WarpMethodKind,
+    /// Framing (model `warp.framing`).
+    pub framing: WarpFramingKind,
+    /// Rolling-shutter ripple mode (model
+    /// `warp.rollingShutter`).
+    pub rolling_shutter: RollingShutterKind,
+    /// Crop Less / Smooth More percent, `0..=100` (model
+    /// `warp.cropLessSmoothMore`; crop framings only on web).
+    pub crop_less_smooth_more: f32,
+    /// Whether a `warp` settings object was actually stored
+    /// (`true`) or the settings above are the web defaults read
+    /// for an absent/non-object value (`false`). The readout
+    /// distinguishes the two; the differ treats them as
+    /// different (absent vs an explicitly stored object).
+    pub settings_present: bool,
+    /// Analysis readout when a `warpAnalysis` object is stored,
+    /// else `None` — never a mesh/grid: the web analysis is
+    /// per-frame motion values, of which only counts are read
+    /// out here.
+    pub analysis: Option<WarpAnalysisProps>,
+    /// Whether the snapshot was seeded from the clip's stored
+    /// stabilization value (`true` — `from_model_clip*` always
+    /// seeds `true`, see [`warp_props_from_model_clip`]) or is
+    /// an unseeded placeholder (`false`, the [`Default`]). The
+    /// section shows an honest unavailable note and no readout
+    /// while `false`, and [`warp_props_differ_from_model`]
+    /// never reports a diff for one (the mask/blend unresolved
+    /// rule).
+    pub resolved: bool,
+}
+
+impl Default for WarpProps {
+    /// The unresolved placeholder: web default settings, no
+    /// stored settings, no analysis, not seeded.
+    fn default() -> Self {
+        Self {
+            result: WarpResultKind::default(),
+            smoothness: DEFAULT_WARP_PERCENT,
+            method: WarpMethodKind::default(),
+            framing: WarpFramingKind::default(),
+            rolling_shutter: RollingShutterKind::default(),
+            crop_less_smooth_more: DEFAULT_WARP_PERCENT,
+            settings_present: false,
+            analysis: None,
+            resolved: false,
+        }
+    }
+}
+
+impl WarpProps {
+    /// Sanitize in place (see [`sanitize_warp_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_warp_props(self);
+    }
+
+    /// Whether the framing is a crop framing (web `cropping`):
+    /// the framings for which Crop Less / Smooth More applies.
+    pub fn is_cropping(&self) -> bool {
+        self.framing.is_cropping()
+    }
+
+    /// The settings as a stored web `warp` value (web shape,
+    /// `WarpSettings` in `types.ts:36-45`): the future editable
+    /// slice's write seam, gated on
+    /// [`warp_props_differ_from_model`]. Pure conversion on a
+    /// sanitized copy; no caller writes it today (see
+    /// [`ClipPropsView::warp`]). The analysis is NOT part of
+    /// this value — web keeps it as the sibling `warpAnalysis`
+    /// key, read out separately in [`WarpProps::analysis`].
+    pub fn to_model_warp_value(&self) -> serde_json::Value {
+        let mut clean = self.clone();
+        clean.sanitize();
+        serde_json::json!({
+            "result": clean.result.web_str(),
+            "smoothness": f64::from(clean.smoothness),
+            "method": clean.method.web_str(),
+            "framing": clean.framing.web_str(),
+            "rollingShutter": clean.rolling_shutter.web_str(),
+            "cropLessSmoothMore": f64::from(clean.crop_less_smooth_more),
+        })
+    }
+}
+
+/// Clamp a warp percent into `0..=100` (T2689 — the web
+/// `clampPercent` slider range): finite input saturates at the
+/// bounds (`-0.0` normalises to `0.0`); non-finite input falls
+/// back to [`DEFAULT_WARP_PERCENT`] (the web fallback argument
+/// for both smoothness and cropLessSmoothMore defaults).
+pub fn clamp_warp_percent(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_WARP_PERCENT, MAX_WARP_PERCENT);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
+    } else {
+        DEFAULT_WARP_PERCENT
+    }
+}
+
+/// Sanitize a [`WarpAnalysisProps`] readout in place (T2689):
+/// fps / start time / width / height keep finite values verbatim
+/// (`-0.0` normalises to `0.0`) and zero non-finite ones;
+/// confidence clamps into `0..=1` or drops to `None` when
+/// non-finite. `version` / `frame_count` / `motion_value_count`
+/// and the parse-time [`valid`](WarpAnalysisProps::valid)
+/// verdict are left untouched. Pure.
+pub fn sanitize_warp_analysis(analysis: &mut WarpAnalysisProps) {
+    let scalar = |value: f64| -> f64 {
+        if value.is_finite() {
+            if value == 0.0 {
+                0.0
+            } else {
+                value
+            }
+        } else {
+            0.0
+        }
+    };
+    analysis.fps = scalar(analysis.fps);
+    analysis.start_time = scalar(analysis.start_time);
+    analysis.width = scalar(analysis.width);
+    analysis.height = scalar(analysis.height);
+    analysis.confidence = match analysis.confidence {
+        Some(value) if value.is_finite() => Some(value.clamp(0.0, 1.0)),
+        _ => None,
+    };
+}
+
+/// Sanitize a [`WarpProps`] snapshot in place (T2689): both
+/// percents go through [`clamp_warp_percent`]; the analysis
+/// readout (when present) goes through
+/// [`sanitize_warp_analysis`]; the enum fields need no repair
+/// and [`resolved`](WarpProps::resolved) /
+/// [`settings_present`](WarpProps::settings_present) are left
+/// untouched. Pure.
+pub fn sanitize_warp_props(props: &mut WarpProps) {
+    props.smoothness = clamp_warp_percent(props.smoothness);
+    props.crop_less_smooth_more = clamp_warp_percent(props.crop_less_smooth_more);
+    if let Some(analysis) = props.analysis.as_mut() {
+        sanitize_warp_analysis(analysis);
+    }
+}
+
+/// Whether a stored value is a structurally valid web warp
+/// analysis (T2689) — a mirror of web `isWarpAnalysis`
+/// (`types.ts:104-119`): an object with `version ==
+/// `[`WARP_ANALYSIS_VERSION`]`, finite `fps > 0`, finite
+/// `startTime`, integer `frameCount >= 1`, finite
+/// `width`/`height > 0`, and a `motion` array of exactly
+/// `frameCount * `[`WARP_FRAME_STRIDE`] finite numbers. Pure.
+pub fn warp_analysis_is_valid(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let finite = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|number| number.is_finite())
+    };
+    let version_ok = finite("version")
+        .map(|v| v == WARP_ANALYSIS_VERSION as f64)
+        .unwrap_or(false);
+    let fps_ok = finite("fps").map(|v| v > 0.0).unwrap_or(false);
+    let start_ok = finite("startTime").is_some();
+    let frame_count = match finite("frameCount") {
+        Some(v) if v.fract() == 0.0 && v >= 1.0 => v as usize,
+        _ => return false,
+    };
+    let width_ok = finite("width").map(|v| v > 0.0).unwrap_or(false);
+    let height_ok = finite("height").map(|v| v > 0.0).unwrap_or(false);
+    let motion_ok = match object.get("motion").and_then(serde_json::Value::as_array) {
+        Some(motion) => {
+            frame_count
+                .checked_mul(WARP_FRAME_STRIDE)
+                .map(|expected| {
+                    expected == motion.len()
+                        && motion
+                            .iter()
+                            .all(|v| v.as_f64().map(|n| n.is_finite()).unwrap_or(false))
+                })
+                .unwrap_or(false)
+        }
+        None => false,
+    };
+    version_ok && fps_ok && start_ok && width_ok && height_ok && motion_ok
+}
+
+/// Read one stored warp percent leniently (T2689): a finite
+/// number clamps in `f64` first (so a huge stored value
+/// saturates instead of overflowing the `f32` cast), then
+/// casts; absent/non-number/non-finite reads as
+/// [`DEFAULT_WARP_PERCENT`] (web `clampPercent` with the
+/// `DEFAULT_WARP_SETTINGS` fallback). Pure helper for the
+/// seeding read below.
+fn warp_percent_from_model_value(value: Option<&serde_json::Value>) -> f32 {
+    match value.and_then(serde_json::Value::as_f64) {
+        Some(v) if v.is_finite() => {
+            let clamped = v.clamp(f64::from(MIN_WARP_PERCENT), f64::from(MAX_WARP_PERCENT));
+            let percent = clamped as f32;
+            if percent == 0.0 {
+                0.0
+            } else {
+                percent
+            }
+        }
+        _ => DEFAULT_WARP_PERCENT,
+    }
+}
+
+/// Read a stored warp analysis object into a sanitized
+/// [`WarpAnalysisProps`] readout (T2689): scalar fields are
+/// lenient (absent/non-number reads as `0`; a fractional stored
+/// count truncates for the readout), confidence keeps only a
+/// finite number clamped into `0..=1`, `motion_value_count` is
+/// the stored `motion` array length (`0` when absent/not an
+/// array — the array contents are never copied), and `valid`
+/// carries the strict web verdict from
+/// [`warp_analysis_is_valid`]. Pure: reads `value` only.
+pub fn warp_analysis_from_value(value: &serde_json::Value) -> WarpAnalysisProps {
+    let count = |key: &str| -> u64 {
+        let raw = value.get(key);
+        match raw.and_then(serde_json::Value::as_u64) {
+            Some(v) => v,
+            None => match raw.and_then(serde_json::Value::as_f64) {
+                Some(v) if v.is_finite() && v >= 0.0 => v as u64,
+                _ => 0,
+            },
+        }
+    };
+    let scalar = |key: &str| -> f64 {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let mut analysis = WarpAnalysisProps {
+        version: count("version"),
+        fps: scalar("fps"),
+        start_time: scalar("startTime"),
+        frame_count: count("frameCount"),
+        width: scalar("width"),
+        height: scalar("height"),
+        motion_value_count: value
+            .get("motion")
+            .and_then(serde_json::Value::as_array)
+            .map(|motion| motion.len())
+            .unwrap_or(0),
+        confidence: value.get("confidence").and_then(serde_json::Value::as_f64).and_then(|v| {
+            if v.is_finite() {
+                Some(v.clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        }),
+        valid: warp_analysis_is_valid(value),
+    };
+    sanitize_warp_analysis(&mut analysis);
+    analysis
+}
+
+/// Warp snapshot from a stored stabilization value (T2689) —
+/// the value-level seeding read: `value` is the opaque
+/// `Clip.stabilization` object (or `None`/anything else, which
+/// reads as the resolved defaults with no stored settings and
+/// no analysis). A `warp` object normalizes per web
+/// `normalizeWarpSettings` (unknown/absent enum spellings ->
+/// that field's web default; percents via
+/// [`warp_percent_from_model_value`]) and sets
+/// [`settings_present`](WarpProps::settings_present); a
+/// `warpAnalysis` object reads out via
+/// [`warp_analysis_from_value`] (a non-object value carries no
+/// analysis readout). Always resolved. Pure: reads `value`
+/// only.
+pub fn warp_props_from_model_value(value: Option<&serde_json::Value>) -> WarpProps {
+    let object = value.and_then(serde_json::Value::as_object);
+    let stored = object.and_then(|object| object.get("warp"));
+    let settings_present = stored.map(|v| v.is_object()).unwrap_or(false);
+    let field = |key: &str| stored.and_then(|stored| stored.get(key));
+    let enum_field = |key: &str| field(key).and_then(serde_json::Value::as_str);
+    let mut props = WarpProps {
+        result: enum_field("result")
+            .and_then(WarpResultKind::from_web_str)
+            .unwrap_or_default(),
+        smoothness: warp_percent_from_model_value(field("smoothness")),
+        method: enum_field("method")
+            .and_then(WarpMethodKind::from_web_str)
+            .unwrap_or_default(),
+        framing: enum_field("framing")
+            .and_then(WarpFramingKind::from_web_str)
+            .unwrap_or_default(),
+        rolling_shutter: enum_field("rollingShutter")
+            .and_then(RollingShutterKind::from_web_str)
+            .unwrap_or_default(),
+        crop_less_smooth_more: warp_percent_from_model_value(field("cropLessSmoothMore")),
+        settings_present,
+        analysis: object
+            .and_then(|object| object.get("warpAnalysis"))
+            .filter(|analysis| analysis.is_object())
+            .map(warp_analysis_from_value),
+        resolved: true,
+    };
+    props.sanitize();
+    props
+}
+
+/// Resolved warp snapshot from a model clip (T2689) — the
+/// seeding entry point for `from_model_clip*` (and any host
+/// re-seed): always `Some`, [`resolved`](WarpProps::resolved)
+/// `true`, parsed from the clip's opaque stabilization value
+/// via [`warp_props_from_model_value`] (the warp data is
+/// clip-local there — no project/app-host resolution is
+/// needed, and no typed carrier exists to read instead).
+/// Pure: reads `clip` only.
+pub fn warp_props_from_model_clip(clip: &model::Clip) -> Option<WarpProps> {
+    Some(warp_props_from_model_value(clip.stabilization.as_ref()))
+}
+
+/// Whether a warp snapshot's readout differs from the warp
+/// data stored on the model clip (T2689) — the future
+/// editable slice's apply-time diff seam (the mask/blend
+/// differs are the precedents): `true` when the sanitized
+/// snapshot differs from the snapshot seeded by
+/// [`warp_props_from_model_clip`] — including
+/// [`settings_present`](WarpProps::settings_present), so a
+/// stored settings object that happens to hold exactly the
+/// web defaults still differs from an absent one (writing it
+/// would materialize the object). Always `false` for
+/// unresolved snapshots: there is no seeded model data to
+/// persist, so an unseeded placeholder never writes. The
+/// section is read-only today, so no UI path makes this return
+/// `true` — it is the tested contract an editable slice (typed
+/// carrier + analysis worker + preview/export consumers
+/// first) would diff against before writing
+/// [`WarpProps::to_model_warp_value`]. Pure: reads both inputs
+/// only.
+pub fn warp_props_differ_from_model(props: &WarpProps, clip: &model::Clip) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let mut view_copy = props.clone();
+    sanitize_warp_props(&mut view_copy);
+    let seeded = warp_props_from_model_clip(clip).expect("warp seed is always Some");
+    view_copy != seeded
+}
+
+/// One-line readout summary of a warp snapshot (T2689): the
+/// normalized settings (result, smoothness — Smooth Motion
+/// only, web parity — method, framing, crop-less-smooth-more
+/// for crop framings, rolling shutter), whether a settings
+/// object was stored, and the analysis counts — frames,
+/// motion values with their implied motion points
+/// (`frames × `[`WARP_FRAME_STRIDE`]), fps, and confidence, or
+/// the honest no-analysis / invalid-analysis labels. Pure:
+/// reads `props` only (callers sanitize first; the section
+/// does).
+pub fn warp_props_summary(props: &WarpProps) -> String {
+    let mut summary = format!(
+        "{} · {} · {}",
+        props.result.label(),
+        props.method.label(),
+        props.framing.label(),
+    );
+    if props.result == WarpResultKind::SmoothMotion {
+        summary.push_str(&format!(" · smoothness {:.0}%", props.smoothness));
+    }
+    if props.is_cropping() {
+        summary.push_str(&format!(
+            " · crop less / smooth more {:.0}%",
+            props.crop_less_smooth_more
+        ));
+    }
+    summary.push_str(&format!(
+        " · rolling shutter {} · {}",
+        props.rolling_shutter.label(),
+        if props.settings_present {
+            "stored settings"
+        } else {
+            "default settings (none stored)"
+        },
+    ));
+    match &props.analysis {
+        None => summary.push_str(&format!(" · {WARP_NO_ANALYSIS_LABEL}")),
+        Some(analysis) => {
+            let points = analysis.derived_motion_frames();
+            let fps = if analysis.fps.fract() == 0.0 {
+                format!("{:.0}", analysis.fps)
+            } else {
+                format!("{:.2}", analysis.fps)
+            };
+            if analysis.valid {
+                summary.push_str(&format!(
+                    " · {} frames · {} motion values ({} points) · {fps} fps",
+                    analysis.frame_count, analysis.motion_value_count, points,
+                ));
+                if let Some(confidence) = analysis.confidence {
+                    summary.push_str(&format!(" · confidence {:.0}%", confidence * 100.0));
+                }
+            } else {
+                summary.push_str(&format!(
+                    " · {WARP_ANALYSIS_INVALID_LABEL} (version {}, {} motion values)",
+                    analysis.version, analysis.motion_value_count,
+                ));
+            }
+        }
+    }
+    summary
+}
+
+/// Render the Warp Stabilizer section (T2689, migration 3.5.5
+/// PARTIAL): a "Warp Stabilizer" collapsing section over a
+/// [`WarpProps`] snapshot, sanitized first. READ-ONLY readout
+/// (see [`ClipPropsView::warp`]): the normalized settings as
+/// labelled rows (smoothness only for Smooth Motion and crop
+/// less / smooth more only for crop framings — web parity
+/// with `StabilizationSection.tsx`), the analysis counts, and
+/// [`WARP_APPLY_NOTE`]. No editors are offered: there is no
+/// native warp analysis, preview apply, export builder or
+/// typed carrier to honour an edit, so sliders/combos here
+/// would be fake editing, and the stored per-frame motion is
+/// a measurement readout, not an editable mesh.
+/// [`render_inspector`] calls this for video kinds carrying a
+/// snapshot, after Stabilization; also callable standalone.
+pub fn render_warp_section(ui: &mut egui::Ui, props: &mut WarpProps) {
+    sanitize_warp_props(props);
+    let _ = egui::CollapsingHeader::new("Warp Stabilizer")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_warp_controls(ui, props);
+        });
+}
+
+/// Warp controls without the section heading (factored out of
+/// [`render_warp_section`] like the mask/blend controls):
+/// the read-only settings + analysis readout. Sanitizes first
+/// (idempotent).
+fn show_warp_controls(ui: &mut egui::Ui, props: &mut WarpProps) {
+    sanitize_warp_props(props);
+    if !props.resolved {
+        ui.label(
+            egui::RichText::new(
+                "Warp Stabilizer unavailable — no warp settings were seeded for this clip",
+            )
+            .small()
+            .weak(),
+        );
+        ui.label(egui::RichText::new(WARP_APPLY_NOTE).small().weak());
+        return;
+    }
+    ui.label(format!("Result: {}", props.result.label()));
+    if props.result == WarpResultKind::SmoothMotion {
+        ui.label(
+            egui::RichText::new(format!("Smoothness: {:.0}%", props.smoothness))
+                .small()
+                .weak(),
+        );
+    }
+    ui.label(
+        egui::RichText::new(format!("Method: {}", props.method.label()))
+            .small()
+            .weak(),
+    );
+    ui.label(
+        egui::RichText::new(format!("Framing: {}", props.framing.label()))
+            .small()
+            .weak(),
+    );
+    if props.is_cropping() {
+        ui.label(
+            egui::RichText::new(format!(
+                "Crop Less / Smooth More: {:.0}%",
+                props.crop_less_smooth_more
+            ))
+            .small()
+            .weak(),
+        );
+    }
+    ui.label(
+        egui::RichText::new(format!(
+            "Rolling Shutter Ripple: {}",
+            props.rolling_shutter.label()
+        ))
+        .small()
+        .weak(),
+    );
+    match &props.analysis {
+        None => {
+            ui.label(egui::RichText::new(WARP_NO_ANALYSIS_LABEL).small().weak());
+        }
+        Some(analysis) => {
+            if analysis.valid {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} analyzed frames · {} motion values ({} points) · {:.2} fps",
+                        analysis.frame_count,
+                        analysis.motion_value_count,
+                        analysis.derived_motion_frames(),
+                        analysis.fps,
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Analysis picture {:.0}×{:.0} from {:.2}s",
+                        analysis.width, analysis.height, analysis.start_time,
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if let Some(confidence) = analysis.confidence {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Confidence: {:.0}%",
+                            confidence * 100.0
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{WARP_ANALYSIS_INVALID_LABEL} (version {}, {} frames, {} motion values)",
+                        analysis.version, analysis.frame_count, analysis.motion_value_count,
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        }
+    }
+    ui.label(egui::RichText::new(WARP_APPLY_NOTE).small().weak());
 }
 
 /// Trim an optional display id/name in place: surrounding whitespace
@@ -8931,10 +9751,11 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                 9 => clip.group_id.is_some(),
                 10 => clip.nested_sequence_id.is_some(),
                 11 => clip.kind.is_video(),
-                12 => clip.kind.has_audio(),
-                13 => clip.kind.has_audio() && clip.loudness.is_some(),
-                14 => clip.kind.has_audio(),
-                15 => clip.kind.is_text(),
+                12 => clip.kind.is_video() && clip.warp.is_some(),
+                13 => clip.kind.has_audio(),
+                14 => clip.kind.has_audio() && clip.loudness.is_some(),
+                15 => clip.kind.has_audio(),
+                16 => clip.kind.is_text(),
                 _ => false,
             };
             let selected = clip.inspector_tab == tab;
@@ -9389,6 +10210,26 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     show_stabilization_controls(ui, &mut clip.stabilization);
                 });
                 ui.add_space(8.0);
+            }
+
+            // Warp Stabilizer (T2689, migration 3.5.5 PARTIAL:
+            // read-only readout of the web `warp`/`warpAnalysis`
+            // keys nested in the opaque stabilization value —
+            // no native analysis/preview/export consumer, see
+            // `ClipPropsView::warp`). Placed after Stabilization
+            // (its web home is the stabilization section) and
+            // shown for video kinds carrying a snapshot.
+            if clip.kind.is_video() {
+                let warp_is_some = clip.warp.is_some();
+                if warp_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Warp Stabilizer") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(warp) = clip.warp.as_mut() {
+                        render_warp_section(ui, warp);
+                    }
+                    ui.add_space(8.0);
+                }
             }
 
             // Audio (audio and video clips: both can carry sound on the
@@ -13822,8 +14663,8 @@ mod tests {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
         // Crop / Masking / Green Screen / Blending / Linked /
-        // Nested sequence / Stabilization / Audio / Loudness /
-        // Audio effects / Text).
+        // Nested sequence / Stabilization / Warp Stabilizer / Audio /
+        // Loudness / Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -13839,6 +14680,7 @@ mod tests {
                 "Linked",
                 "Nested sequence",
                 "Stabilization",
+                "Warp Stabilizer",
                 "Audio",
                 "Loudness",
                 "Audio effects",
@@ -13846,7 +14688,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 16);
+        assert_eq!(inspector_section_count(), 17);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -13867,10 +14709,11 @@ mod tests {
         assert_eq!(inspector_section_tab("Linked"), 9);
         assert_eq!(inspector_section_tab("Nested sequence"), 10);
         assert_eq!(inspector_section_tab("Stabilization"), 11);
-        assert_eq!(inspector_section_tab("Audio"), 12);
-        assert_eq!(inspector_section_tab("Loudness"), 13);
-        assert_eq!(inspector_section_tab("Audio effects"), 14);
-        assert_eq!(inspector_section_tab("Text"), 15);
+        assert_eq!(inspector_section_tab("Warp Stabilizer"), 12);
+        assert_eq!(inspector_section_tab("Audio"), 13);
+        assert_eq!(inspector_section_tab("Loudness"), 14);
+        assert_eq!(inspector_section_tab("Audio effects"), 15);
+        assert_eq!(inspector_section_tab("Text"), 16);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -13883,7 +14726,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 16);
+        assert_eq!(inspector_tab_count(), 17);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -13903,6 +14746,7 @@ mod tests {
             "Linked",
             "Nested sequence",
             "Stabilization",
+            "Warp Stabilizer",
             "Audio",
             "Loudness",
             "Audio effects",
@@ -13930,7 +14774,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [16, 17, 100, usize::MAX] {
+        for tab in [17, 18, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -13940,18 +14784,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (15, "Text").
-        assert_eq!(inspector_tab_count(), 16);
+        // out-of-bounds clamps to the last tab (16, "Text").
+        assert_eq!(inspector_tab_count(), 17);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [16, 17, 100, usize::MAX] {
+        for tab in [17, 18, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 15, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 16, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -13971,10 +14815,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [16, usize::MAX] {
+        for forged in [17, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 15, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 16, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -13996,11 +14840,13 @@ mod tests {
         assert!(pending_inspector_tab_scroll(Some(6), "Masking"));
         assert!(pending_inspector_tab_scroll(Some(7), "Green Screen"));
         assert!(pending_inspector_tab_scroll(Some(8), "Blending"));
-        assert!(pending_inspector_tab_scroll(Some(13), "Loudness"));
-        assert!(pending_inspector_tab_scroll(Some(15), "Text"));
+        assert!(pending_inspector_tab_scroll(Some(12), "Warp Stabilizer"));
+        assert!(pending_inspector_tab_scroll(Some(14), "Loudness"));
+        assert!(pending_inspector_tab_scroll(Some(16), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(14), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(15), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(16), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(17), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -14039,6 +14885,7 @@ mod tests {
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
+            "render_warp_section(ui, warp)",
             "CollapsingHeader::new(\"Audio\")",
             "render_loudness_section(ui, loudness)",
             "render_audio_effects_section(ui, &mut clip.audio_fx)",
@@ -14067,6 +14914,7 @@ mod tests {
             "CollapsingHeader::new(\"Masking\")",
             "CollapsingHeader::new(\"Green Screen\")",
             "CollapsingHeader::new(\"Blending\")",
+            "CollapsingHeader::new(\"Warp Stabilizer\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Loudness\")",
@@ -17013,6 +17861,459 @@ mod tests {
         assert_eq!(clip, baseline_clip);
         // The opaque object-removal value is preserved untouched.
         assert_eq!(clip.object_removal, clip_before.object_removal);
+    }
+
+    // --- Warp Stabilizer snapshot (T2689, migration 3.5.5 PARTIAL) ---
+
+    /// A stored stabilization value carrying web warp keys
+    /// (nested `warp` / `warpAnalysis`, `types/timeline.ts`)
+    /// plus the legacy subset, with a valid v4 analysis
+    /// (2 frames × 8 motion values).
+    fn sample_warp_stabilization_value() -> serde_json::Value {
+        serde_json::json!({
+            "enabled": true,
+            "strength": 25.0,
+            "cropMode": "auto",
+            "warp": {
+                "result": "noMotion",
+                "smoothness": 73.0,
+                "method": "perspective",
+                "framing": "stabilizeCrop",
+                "rollingShutter": "enhanced",
+                "cropLessSmoothMore": 20.0
+            },
+            "warpAnalysis": {
+                "version": 4,
+                "fps": 30.0,
+                "startTime": 1.5,
+                "frameCount": 2,
+                "width": 1920.0,
+                "height": 1080.0,
+                "motion": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                           1.0, 2.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0],
+                "confidence": 0.87
+            }
+        })
+    }
+
+    #[test]
+    fn warp_props_seed_from_stored_value_and_model_clip() {
+        let value = sample_warp_stabilization_value();
+        let props = warp_props_from_model_value(Some(&value));
+        assert!(props.resolved);
+        assert!(props.settings_present);
+        assert_eq!(props.result, WarpResultKind::NoMotion);
+        // Warp smoothness (73) is its own field — never the
+        // legacy top-level `strength` (25 -> 0.25 smoothness).
+        assert_eq!(props.smoothness, 73.0);
+        assert_eq!(props.method, WarpMethodKind::Perspective);
+        assert_eq!(props.framing, WarpFramingKind::StabilizeCrop);
+        assert!(props.is_cropping());
+        assert_eq!(props.rolling_shutter, RollingShutterKind::Enhanced);
+        assert_eq!(props.crop_less_smooth_more, 20.0);
+
+        let analysis = props.analysis.as_ref().expect("analysis readout");
+        assert!(analysis.valid);
+        assert_eq!(analysis.version, WARP_ANALYSIS_VERSION);
+        assert_eq!(analysis.fps, 30.0);
+        assert_eq!(analysis.start_time, 1.5);
+        assert_eq!(analysis.frame_count, 2);
+        assert_eq!(analysis.width, 1920.0);
+        assert_eq!(analysis.height, 1080.0);
+        assert_eq!(analysis.motion_value_count, 16);
+        assert_eq!(analysis.derived_motion_frames(), 2);
+        assert_eq!(analysis.confidence, Some(0.87));
+
+        // Model-clip seed: same snapshot; the legacy view state
+        // still reads only the top-level strength.
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(value.clone());
+        let view = ClipPropsView::from_model_clip(&clip);
+        assert_eq!(view.warp.as_ref(), Some(&props));
+        assert_eq!(view.stabilization.smoothness, 0.25);
+
+        // Unseeded `new` views carry no snapshot.
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "clip").warp, None);
+    }
+
+    #[test]
+    fn warp_props_seed_defaults_for_absent_or_malformed_values() {
+        for value in [
+            None,
+            Some(serde_json::json!("garbage")),
+            Some(serde_json::json!([1, 2, 3])),
+            Some(serde_json::json!({})),
+        ] {
+            let props = warp_props_from_model_value(value);
+            assert!(props.resolved);
+            assert!(!props.settings_present);
+            assert_eq!(props.result, WarpResultKind::SmoothMotion);
+            assert_eq!(props.smoothness, DEFAULT_WARP_PERCENT);
+            assert_eq!(props.method, WarpMethodKind::PositionScaleRotation);
+            assert_eq!(props.framing, WarpFramingKind::StabilizeCropAutoScale);
+            assert_eq!(props.rolling_shutter, RollingShutterKind::Off);
+            assert_eq!(props.crop_less_smooth_more, DEFAULT_WARP_PERCENT);
+            assert_eq!(props.analysis, None);
+        }
+
+        // Unknown enum spellings and out-of-range percents
+        // normalize per web `normalizeWarpSettings`.
+        let value = serde_json::json!({
+            "enabled": true,
+            "warp": {
+                "result": "bogus",
+                "smoothness": 150.0,
+                "method": "",
+                "framing": "stabilizeOnly",
+                "rollingShutter": 42,
+                "cropLessSmoothMore": -5.0
+            },
+            "warpAnalysis": "not-an-object"
+        });
+        let props = warp_props_from_model_value(Some(&value));
+        assert!(props.settings_present);
+        assert_eq!(props.result, WarpResultKind::SmoothMotion);
+        assert_eq!(props.smoothness, MAX_WARP_PERCENT);
+        assert_eq!(props.method, WarpMethodKind::PositionScaleRotation);
+        assert_eq!(props.framing, WarpFramingKind::StabilizeOnly);
+        assert!(!props.is_cropping());
+        assert_eq!(props.rolling_shutter, RollingShutterKind::Off);
+        assert_eq!(props.crop_less_smooth_more, MIN_WARP_PERCENT);
+        // A non-object warpAnalysis carries no readout.
+        assert_eq!(props.analysis, None);
+    }
+
+    #[test]
+    fn warp_analysis_is_valid_mirrors_web_shape_check() {
+        let valid = sample_warp_stabilization_value()["warpAnalysis"].clone();
+        assert!(warp_analysis_is_valid(&valid));
+
+        let mut wrong_version = valid.clone();
+        wrong_version["version"] = serde_json::json!(3);
+        assert!(!warp_analysis_is_valid(&wrong_version));
+
+        let mut short_motion = valid.clone();
+        short_motion["motion"] = serde_json::json!([0.0, 1.0, 2.0]);
+        assert!(!warp_analysis_is_valid(&short_motion));
+
+        let mut zero_fps = valid.clone();
+        zero_fps["fps"] = serde_json::json!(0.0);
+        assert!(!warp_analysis_is_valid(&zero_fps));
+
+        let mut fractional_frames = valid.clone();
+        fractional_frames["frameCount"] = serde_json::json!(1.5);
+        assert!(!warp_analysis_is_valid(&fractional_frames));
+
+        let mut null_motion_value = valid.clone();
+        null_motion_value["motion"][0] = serde_json::Value::Null;
+        assert!(!warp_analysis_is_valid(&null_motion_value));
+
+        assert!(!warp_analysis_is_valid(&serde_json::json!("nope")));
+        assert!(!warp_analysis_is_valid(&serde_json::json!({})));
+
+        // The readout still reports the raw counts of an
+        // invalid stored analysis (honest readout, not a guess).
+        let readout = warp_analysis_from_value(&short_motion);
+        assert!(!readout.valid);
+        assert_eq!(readout.frame_count, 2);
+        assert_eq!(readout.motion_value_count, 3);
+        assert_eq!(readout.derived_motion_frames(), 0);
+    }
+
+    #[test]
+    fn warp_props_sanitize_clamps_and_drops_non_finite() {
+        assert_eq!(clamp_warp_percent(f32::NAN), DEFAULT_WARP_PERCENT);
+        assert_eq!(clamp_warp_percent(f32::INFINITY), DEFAULT_WARP_PERCENT);
+        assert_eq!(clamp_warp_percent(150.0), MAX_WARP_PERCENT);
+        assert_eq!(clamp_warp_percent(-0.0), 0.0);
+        assert!(clamp_warp_percent(-0.0).is_sign_positive());
+
+        let mut props = WarpProps::default();
+        props.smoothness = f32::NAN;
+        props.crop_less_smooth_more = 250.0;
+        props.analysis = Some(WarpAnalysisProps {
+            version: 4,
+            fps: f32::INFINITY as f64,
+            start_time: -0.0,
+            frame_count: 2,
+            width: 1920.0,
+            height: 1080.0,
+            motion_value_count: 16,
+            confidence: Some(1.5),
+            valid: true,
+        });
+        props.sanitize();
+        assert_eq!(props.smoothness, DEFAULT_WARP_PERCENT);
+        assert_eq!(props.crop_less_smooth_more, MAX_WARP_PERCENT);
+        let analysis = props.analysis.as_ref().expect("analysis kept");
+        assert_eq!(analysis.fps, 0.0);
+        assert_eq!(analysis.start_time, 0.0);
+        assert!(analysis.start_time.is_sign_positive());
+        assert_eq!(analysis.confidence, Some(1.0));
+        // `valid` is the parse-time verdict; sanitize keeps it.
+        assert!(analysis.valid);
+
+        props.analysis.as_mut().expect("analysis").confidence = Some(f64::NAN);
+        props.sanitize();
+        assert_eq!(
+            props.analysis.as_ref().expect("analysis kept").confidence,
+            None
+        );
+    }
+
+    #[test]
+    fn warp_props_differ_and_model_value_round_trip() {
+        let value = sample_warp_stabilization_value();
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(value.clone());
+        let seeded = warp_props_from_model_value(Some(&value));
+        assert!(!warp_props_differ_from_model(&seeded, &clip));
+
+        let mut mutated = seeded.clone();
+        mutated.smoothness = 74.0;
+        assert!(warp_props_differ_from_model(&mutated, &clip));
+
+        // Unresolved placeholders never differ (nothing seeded
+        // to persist).
+        assert!(!warp_props_differ_from_model(&WarpProps::default(), &clip));
+
+        // Absent settings object vs an explicitly stored one
+        // holding exactly the web defaults: a representation
+        // difference the differ must report.
+        let absent_clip = sample_model_clip();
+        let absent_props = warp_props_from_model_clip(&absent_clip)
+            .expect("absent clip still seeds resolved");
+        assert!(!absent_props.settings_present);
+        assert!(!warp_props_differ_from_model(&absent_props, &absent_clip));
+        let mut stored_defaults_clip = sample_model_clip();
+        stored_defaults_clip.stabilization = Some(serde_json::json!({
+            "enabled": false,
+            "strength": 50.0,
+            "warp": absent_props.to_model_warp_value()
+        }));
+        assert!(warp_props_differ_from_model(
+            &absent_props,
+            &stored_defaults_clip
+        ));
+
+        // Serialize -> re-read round-trips the settings.
+        let mut round_tripped_clip = sample_model_clip();
+        round_tripped_clip.stabilization = Some(serde_json::json!({
+            "warp": seeded.to_model_warp_value()
+        }));
+        let round_tripped =
+            warp_props_from_model_clip(&round_tripped_clip).expect("seeded");
+        assert!(round_tripped.settings_present);
+        assert_eq!(
+            round_tripped.to_model_warp_value(),
+            seeded.to_model_warp_value()
+        );
+        assert_eq!(
+            round_tripped.to_model_warp_value(),
+            serde_json::json!({
+                "result": "noMotion",
+                "smoothness": 73.0,
+                "method": "perspective",
+                "framing": "stabilizeCrop",
+                "rollingShutter": "enhanced",
+                "cropLessSmoothMore": 20.0
+            })
+        );
+    }
+
+    #[test]
+    fn warp_enum_spellings_round_trip_web_labels() {
+        for (kind, web_str, label) in [
+            (WarpResultKind::SmoothMotion, "smoothMotion", "Smooth Motion"),
+            (WarpResultKind::NoMotion, "noMotion", "No Motion"),
+        ] {
+            assert_eq!(WarpResultKind::from_web_str(web_str), Some(kind));
+            assert_eq!(kind.web_str(), web_str);
+            assert_eq!(kind.label(), label);
+        }
+        assert_eq!(WarpResultKind::from_web_str("smooth"), None);
+        for (kind, web_str, label) in [
+            (WarpMethodKind::Position, "position", "Position"),
+            (
+                WarpMethodKind::PositionScaleRotation,
+                "positionScaleRotation",
+                "Position, Scale, Rotation",
+            ),
+            (WarpMethodKind::Perspective, "perspective", "Perspective"),
+        ] {
+            assert_eq!(WarpMethodKind::from_web_str(web_str), Some(kind));
+            assert_eq!(kind.web_str(), web_str);
+            assert_eq!(kind.label(), label);
+        }
+        for (kind, web_str, label, cropping) in [
+            (WarpFramingKind::StabilizeOnly, "stabilizeOnly", "Stabilize Only", false),
+            (WarpFramingKind::StabilizeCrop, "stabilizeCrop", "Stabilize, Crop", true),
+            (
+                WarpFramingKind::StabilizeCropAutoScale,
+                "stabilizeCropAutoScale",
+                "Stabilize, Crop, Auto-scale",
+                true,
+            ),
+            (
+                WarpFramingKind::SynthesizeEdges,
+                "synthesizeEdges",
+                "Stabilize, Synthesize Edges",
+                false,
+            ),
+        ] {
+            assert_eq!(WarpFramingKind::from_web_str(web_str), Some(kind));
+            assert_eq!(kind.web_str(), web_str);
+            assert_eq!(kind.label(), label);
+            assert_eq!(kind.is_cropping(), cropping);
+        }
+        for (kind, web_str, label) in [
+            (RollingShutterKind::Off, "off", "Off"),
+            (RollingShutterKind::Automatic, "automatic", "Automatic Reduction"),
+            (RollingShutterKind::Enhanced, "enhanced", "Enhanced Reduction"),
+        ] {
+            assert_eq!(RollingShutterKind::from_web_str(web_str), Some(kind));
+            assert_eq!(kind.web_str(), web_str);
+            assert_eq!(kind.label(), label);
+        }
+    }
+
+    #[test]
+    fn warp_props_summary_reads_settings_and_analysis_counts() {
+        let value = sample_warp_stabilization_value();
+        let props = warp_props_from_model_value(Some(&value));
+        let summary = warp_props_summary(&props);
+        // No Motion suppresses the smoothness readout (web parity).
+        assert!(summary.contains("No Motion"), "summary = {summary}");
+        assert!(!summary.contains("smoothness"), "summary = {summary}");
+        assert!(summary.contains("crop less / smooth more 20%"), "summary = {summary}");
+        assert!(summary.contains("stored settings"), "summary = {summary}");
+        assert!(summary.contains("2 frames"), "summary = {summary}");
+        assert!(
+            summary.contains("16 motion values (2 points)"),
+            "summary = {summary}"
+        );
+        assert!(summary.contains("30 fps"), "summary = {summary}");
+        assert!(summary.contains("confidence 87%"), "summary = {summary}");
+
+        let defaults = warp_props_from_model_value(None);
+        let summary = warp_props_summary(&defaults);
+        assert!(summary.contains("smoothness 50%"), "summary = {summary}");
+        assert!(
+            summary.contains("default settings (none stored)"),
+            "summary = {summary}"
+        );
+        assert!(
+            summary.contains(WARP_NO_ANALYSIS_LABEL),
+            "summary = {summary}"
+        );
+    }
+
+    #[test]
+    fn warp_snapshot_never_dirties_or_writes_back() {
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(sample_warp_stabilization_value());
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        // Even a directly mutated snapshot is invisible to both
+        // changed-field lists (read-only seam, like masks).
+        view.warp.as_mut().expect("seeded").smoothness = 1.0;
+        assert!(!has_unsynced_changes(&view, &clip));
+        assert!(
+            !changed_fields(&view, &clip)
+                .iter()
+                .any(|field| field.contains("warp")),
+            "changed_fields = {:?}",
+            changed_fields(&view, &clip)
+        );
+
+        // apply_to_model_clip preserves the stored warp keys
+        // verbatim (only the legacy subset is rewritten).
+        let warp_before = clip.stabilization.as_ref().expect("stored")["warp"].clone();
+        let analysis_before =
+            clip.stabilization.as_ref().expect("stored")["warpAnalysis"].clone();
+        let mut written = clip.clone();
+        view.apply_to_model_clip(&mut written);
+        let written_value = written.stabilization.expect("stabilization written");
+        assert_eq!(written_value["warp"], warp_before);
+        assert_eq!(written_value["warpAnalysis"], analysis_before);
+    }
+
+    #[test]
+    fn warp_section_and_inspector_render_headless() {
+        // Standalone section over a resolved populated snapshot:
+        // rendering alone mutates nothing (read-only readout).
+        let value = sample_warp_stabilization_value();
+        let expected = warp_props_from_model_value(Some(&value));
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_warp_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Unresolved (unavailable note) and resolved-defaults
+        // (no analysis) snapshots also render headlessly and
+        // survive untouched.
+        for snapshot in [
+            WarpProps::default(),
+            warp_props_from_model_value(None),
+        ] {
+            let mut props = snapshot.clone();
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_warp_section(ui, &mut props);
+                });
+            });
+            assert_eq!(props, snapshot);
+        }
+
+        // Full inspector from_model_clip* (resolved seed from
+        // the opaque stabilization value): selection + snapshot
+        // survive the render untouched.
+        let mut clip = sample_model_clip();
+        clip.stabilization = Some(value);
+        let seeded = warp_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.warp, seeded);
+
+        // Non-video gate: an audio view carrying a snapshot
+        // renders the inspector without the Warp Stabilizer
+        // section and keeps the snapshot untouched.
+        let mut view = ClipPropsView::new(ClipKind::Audio, "clip");
+        view.warp = Some(warp_props_from_model_value(None));
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.warp, Some(warp_props_from_model_value(None)));
+
+        // None case: an unseeded `new` view renders the
+        // inspector without a Warp Stabilizer section and
+        // keeps `warp == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.warp, None);
     }
 
     #[test]

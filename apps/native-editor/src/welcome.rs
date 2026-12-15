@@ -2907,7 +2907,9 @@ pub fn show_welcome(ui: &mut egui::Ui, state: &mut WelcomeState) -> WelcomeActio
 /// recents / actions rows below the gallery stay reachable by
 /// scrolling the page (wheel over the gallery still goes to the
 /// gallery's own viewport), and the gallery cap is computed from
-/// the outer height captured before that scroll area. Content a
+/// the outer height captured before that scroll area; its bar
+/// is widened to [`WELCOME_SCROLLBAR_WIDTH`] for this page only
+/// (T2698). Content a
 /// caller renders above `show_welcome` in the same panel (the app
 /// shell's new-project form) sits outside the page scroll area
 /// and stays fixed. Each
@@ -3412,6 +3414,10 @@ pub fn show_welcome_with_thumb_loader(
                 });
             });
         });
+    // T2698: restore the ambient style (see the save site above
+    // the page `ScrollArea`); the widened scroll spacing
+    // applied only to that scroll area's subtree.
+    ui.set_style(saved_style);
 
     // Persist the gallery's pill selection (see the copy note above).
     state.templates_state = templates_state;
@@ -4837,6 +4843,49 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn welcome_scrollbar_width_is_wide_at_rest_and_paint_only() {
+        // T2698 (T2632 N8): the page bar painted at the egui
+        // floating default's `floating_width` (2.0 logical px,
+        // the reported sliver) because the global theme pin
+        // sets only the hover-expanded `bar_width`. Pin the
+        // welcome width and both fields it sets, and that the
+        // change is paint-only: `floating_allocated_width`
+        // (hence `allocated_width`, the space reserved from
+        // the content, vendored `style.rs:593-599`) is exactly
+        // the default's, so no layout-gutter change sneaks in
+        // and the render smokes above are unchanged. The
+        // existing zero-size page-scroll smoke exercises the
+        // widened style path in `show_welcome_with_thumb_loader`.
+        assert_eq!(WELCOME_SCROLLBAR_WIDTH, 12.0);
+        let mut style = egui::Style::default();
+        let default_widths = (
+            style.spacing.scroll.floating_width,
+            style.spacing.scroll.bar_width,
+            style.spacing.scroll.allocated_width(),
+        );
+        assert!(
+            default_widths.0 < WELCOME_SCROLLBAR_WIDTH,
+            "default at-rest floating width ({}) is the sliver being fixed",
+            default_widths.0
+        );
+        apply_welcome_scrollbar_width(&mut style);
+        assert_eq!(
+            style.spacing.scroll.floating_width, WELCOME_SCROLLBAR_WIDTH,
+            "at-rest floating paint width"
+        );
+        assert_eq!(
+            style.spacing.scroll.bar_width, WELCOME_SCROLLBAR_WIDTH,
+            "hover-expanded paint width"
+        );
+        assert!(style.spacing.scroll.floating, "still floating bars");
+        assert_eq!(
+            style.spacing.scroll.allocated_width(),
+            default_widths.2,
+            "paint-only: no allocated gutter added"
+        );
     }
 
     #[test]

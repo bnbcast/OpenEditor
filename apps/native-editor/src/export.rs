@@ -22324,9 +22324,9 @@ mod tests {
             .map(|index| {
                 export_test_transform_keyframe(
                     index,
-                    f64::from(index) * 0.025,
+                    index as f64 * 0.025,
                     "position.x",
-                    f64::from(index),
+                    index as f64,
                 )
             })
             .collect();
