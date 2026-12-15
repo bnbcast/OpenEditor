@@ -1244,7 +1244,10 @@ fn edit_clip_span_sec(clip: &TimelineClip) -> (f64, f64) {
 
 /// The source clip being placed, with its start replaced by the edit
 /// time and its duration by the already-sanitized placed duration;
-/// every other field is carried verbatim (see the section docs).
+/// every other field — including its own clip gain `volume` (T2737) —
+/// is carried verbatim (see the section docs). (Remnants of the clips
+/// it splits go through [`left_remnant_to`] / [`right_remnant_at`],
+/// which copy the *parent* clip's `volume` onto both pieces.)
 fn placed_insert_source(
     mut source_clip: TimelineClip,
     at_sec: f64,
@@ -1275,6 +1278,10 @@ fn left_remnant_to(clip: &TimelineClip, end_sec: f64) -> TimelineClip {
     let mut piece = clip.clone();
     piece.start_sec = clamp_non_negative_to_f32(start_sec);
     piece.duration_sec = clamp_non_negative_to_f32(end_sec - start_sec);
+    // The clip gain is a whole-clip scalar (T2737, mirroring T2708's
+    // `timeline.rs` split): both pieces keep the parent's `volume`
+    // verbatim — stated explicitly, not left to the clone above.
+    piece.volume = clip.volume;
     piece.keyframe_secs = keyframes_before_cut(&clip.keyframe_secs, end_sec - start_sec);
     piece
 }
@@ -1294,6 +1301,11 @@ fn right_remnant_at(
     piece.start_sec = clamp_non_negative_to_f32(start_sec);
     piece.duration_sec = clamp_non_negative_to_f32(duration_sec);
     piece.label = right_piece_label(&clip.label);
+    // Whole-clip scalar gain (T2737): the right piece keeps the
+    // parent's `volume` verbatim, exactly like the left piece — as
+    // the web split keeps `clip.volume` on both fragments (see the
+    // T2737 notes on `split_clips_at_times`'s tests).
+    piece.volume = clip.volume;
     piece.keyframe_secs = keyframes_from_cut(&clip.keyframe_secs, cut_local_sec);
     piece
 }
@@ -2015,9 +2027,10 @@ pub fn clips_touching_at_time(clips: &[TimelineClip], time_sec: f64) -> Vec<usiz
 ///   unsanitised stored start).
 /// - **Copy content.** Each copy is a verbatim clone of its original
 ///   apart from `start_sec` and `group_id` (below): track, duration,
-///   label, colour, peaks, thumb, keyframes and speed rate carry over
-///   unchanged (clip-local keyframe times need no rebasing, as the
-///   copy has the same duration — cf. `duplicate_selected`).
+///   label, colour, peaks, thumb, keyframes, speed rate and clip gain
+///   (`volume`, T2737) carry over unchanged (clip-local keyframe times
+///   need no rebasing, as the copy has the same duration — cf.
+///   `duplicate_selected`).
 /// - **Start.** The copy's `start_sec` is its original's sanitized
 ///   start (`sanitize_non_negative`: non-finite/negative counts as
 ///   `0.0`) plus `offset_sec`, computed in `f64`, clamped to
@@ -2070,6 +2083,11 @@ pub fn duplicate_clips_at_offset(
             copy.start_sec = clamp_non_negative_to_f32(
                 sanitize_non_negative(original.start_sec) as f64 + offset_sec as f64,
             );
+            // Whole-clip scalar gain (T2737): the copy keeps the
+            // original's `volume` verbatim (explicit, not just via
+            // the clone above — cf. `duplicate_selected` in
+            // `timeline.rs`, T2708).
+            copy.volume = original.volume;
             copies.push(copy);
         }
     }
@@ -2184,7 +2202,9 @@ pub fn delete_clips_at_indices(clips: &mut Vec<TimelineClip>, indices: &[usize])
 /// and the right piece is inserted immediately after it starting at
 /// the cut, with the derived `"(2)"` label, keyframes at/after the
 /// cut rebased to its own start, and every other field (track,
-/// peaks, thumb, group) carried verbatim. A cut exactly on a clip
+/// peaks, thumb, group, clip gain `volume` — T2737: both pieces keep
+/// the parent's level verbatim, as the web split keeps `clip.volume`
+/// on both fragments) carried verbatim. A cut exactly on a clip
 /// edge, outside every clip, or at a non-finite time splits nothing
 /// for that time; there is no minimum-duration floor (strict
 /// containment already guarantees both pieces are positive-length).
@@ -4585,6 +4605,47 @@ mod tests {
     }
 
     #[test]
+    fn insert_and_overwrite_remnants_keep_parent_volume() {
+        // T2737: insert/overwrite cut straddlers through the same
+        // remnant builders as a split, so both remnants keep the
+        // parent clip's gain; the placed source keeps its own.
+        // Ripple insert at 4 into b 2..6 (gain 2.5), source gain 0.5.
+        let mut clips = vec![labelled_clip(0, 2.0, 4.0, "b").with_volume(2.5)];
+        assert!(insert_clip_at(
+            &mut clips,
+            labelled_clip(0, 0.0, 2.0, "new").with_volume(0.5),
+            4.0,
+            true
+        ));
+        approx(find_labelled(&clips, "b").volume, 2.5);
+        approx(find_labelled(&clips, "b (2)").volume, 2.5);
+        approx(find_labelled(&clips, "new").volume, 0.5);
+        // Overwrite 3..5 over a 0..10 (gain 0.75), source gain 3.0:
+        // both remnants keep 0.75.
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "a").with_volume(0.75)];
+        approx(
+            overwrite_clip_at(
+                &mut clips,
+                labelled_clip(0, 0.0, 2.0, "new").with_volume(3.0),
+                3.0,
+            ),
+            2.0,
+        );
+        approx(find_labelled(&clips, "a").volume, 0.75);
+        approx(find_labelled(&clips, "a (2)").volume, 0.75);
+        approx(find_labelled(&clips, "new").volume, 3.0);
+        // Default unity when the straddler's gain was never set.
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "a")];
+        approx(
+            overwrite_clip_at(&mut clips, labelled_clip(0, 0.0, 2.0, "new"), 3.0),
+            2.0,
+        );
+        assert_eq!(find_labelled(&clips, "a").volume, 1.0);
+        assert_eq!(find_labelled(&clips, "a (2)").volume, 1.0);
+        assert_eq!(find_labelled(&clips, "new").volume, 1.0);
+    }
+
+    #[test]
     fn insert_on_empty_track_and_with_no_same_track_followers() {
         // Empty vec, both modes place the source.
         let mut empty: Vec<TimelineClip> = Vec::new();
@@ -5819,6 +5880,24 @@ mod tests {
         assert_eq!(clips[2].label, "src");
     }
 
+    #[test]
+    fn duplicate_clips_at_offset_copies_volume() {
+        // T2737: a duplicate keeps the original's clip gain verbatim.
+        let mut clips = vec![labelled_clip(0, 0.0, 2.0, "a").with_volume(0.25)];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 4.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        approx(clips[0].volume, 0.25);
+        approx(clips[1].volume, 0.25);
+
+        // Default unity when unset.
+        let mut clips = vec![labelled_clip(0, 0.0, 2.0, "a")];
+        let new_indices =
+            duplicate_clips_at_offset(&mut clips, &[0], 4.0, |n| format!("m{n}"));
+        assert_eq!(new_indices, vec![1]);
+        assert_eq!(clips[1].volume, 1.0);
+    }
+
     // --- T2092: delete clips at slice indices --------------------------------
 
     #[test]
@@ -5919,6 +5998,31 @@ mod tests {
         assert_eq!(clips[0].label, "clip");
         assert_eq!(clips[1].label, "clip (2)");
         assert_eq!(clips[2].label, "clip (2) (2)");
+    }
+
+    #[test]
+    fn split_clips_at_times_propagates_volume_to_every_piece() {
+        // T2737: the clip gain is a whole-clip scalar, so every piece
+        // of a split keeps the parent's `volume` verbatim — never a
+        // reset to unity (the web split likewise spreads
+        // `...clip` into both fragments in `createClipFragment`,
+        // `packages/core/src/editing/clip-fragments.ts`, with the
+        // volume-automation curve re-based on `clip.volume`).
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "clip").with_volume(2.5)];
+        assert_eq!(split_clips_at_times(&mut clips, &[7.0, 3.0]), 2);
+        assert_eq!(clips.len(), 3);
+        for piece in &clips {
+            approx(piece.volume, 2.5);
+        }
+        // Default unity when unset: a clip built without
+        // `with_volume` (`TimelineClip::new`'s `1.0`) splits into
+        // pieces still at unity, not silence.
+        let mut clips = vec![labelled_clip(0, 0.0, 10.0, "clip")];
+        assert_eq!(clips[0].volume, 1.0);
+        assert_eq!(split_clips_at_times(&mut clips, &[4.0]), 1);
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].volume, 1.0);
+        assert_eq!(clips[1].volume, 1.0);
     }
 
     #[test]
@@ -6025,6 +6129,26 @@ mod tests {
             assert_eq!(clips[index].group_id.as_deref(), Some("av-1"));
         }
         assert_eq!(clips[4], neighbour);
+    }
+
+    #[test]
+    fn split_linked_at_propagates_each_members_volume() {
+        // T2737: each linked member's pieces keep *that member's*
+        // gain (distinct levels prove the copy is per-parent, not a
+        // shared/default value); the ungrouped neighbour is untouched.
+        let mut clips = vec![
+            labelled_grouped(0, 0.0, 10.0, "video", "av-1").with_volume(2.5),
+            labelled_grouped(1, 0.0, 10.0, "audio", "av-1").with_volume(0.25),
+            labelled_clip(2, 0.0, 10.0, "neighbour"),
+        ];
+        let rights = split_linked_at(&mut clips, 4.0, "av-1", &[]);
+        assert_eq!(rights, vec![1, 3]);
+        assert_eq!(clips.len(), 5);
+        approx(clips[0].volume, 2.5);
+        approx(clips[1].volume, 2.5);
+        approx(clips[2].volume, 0.25);
+        approx(clips[3].volume, 0.25);
+        assert_eq!(clips[4].volume, 1.0, "neighbour untouched, at unity");
     }
 
     #[test]

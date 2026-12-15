@@ -1526,10 +1526,11 @@ pub(crate) fn px_per_sec_for_t(t: f64, min_px_per_sec: f64, max_px_per_sec: f64)
         .clamp(min_px_per_sec, max_px_per_sec)
 }
 
-/// Whether the timeline-header tool button for `button` paints active
+/// Whether the timeline-header tool button for `button` is pressed
 /// (T2288): exactly when it is the current [`timeline::TimelineState::tool`].
-/// Pure, so the header's `selectable_label` highlight is headless-testable
-/// without a button-click simulation.
+/// Pure, so the header's pressed state (now the
+/// [`timeline::header_button_style`] tool-radio row over this, T2738)
+/// is headless-testable without a button-click simulation.
 pub(crate) fn tool_button_active(
     tool: timeline::TimelineTool,
     button: timeline::TimelineTool,
@@ -1558,6 +1559,125 @@ pub(crate) fn tool_after_tool_button_click(
             timeline::tool_after_blade_key(current, true, false, false, false)
         }
     }
+}
+
+/// Alpha of the soft-accent tint derived from the selection accent
+/// (T2738, T2632 N6): the `HeaderButtonFill::SoftAccent` hover fill.
+pub(crate) const TIMELINE_HEADER_SOFT_ACCENT_ALPHA: u8 = 56;
+
+/// Fill colour for one [`timeline::HeaderButtonFill`] row (T2738):
+/// solid accent is the theme selection fill (the fill a selected
+/// `selectable_label` painted), soft accent is that colour at
+/// [`TIMELINE_HEADER_SOFT_ACCENT_ALPHA`], and no fill is transparent.
+/// Pure.
+pub(crate) fn timeline_header_button_fill_color(
+    visuals: &egui::Visuals,
+    fill: timeline::HeaderButtonFill,
+) -> egui::Color32 {
+    match fill {
+        timeline::HeaderButtonFill::None => egui::Color32::TRANSPARENT,
+        timeline::HeaderButtonFill::SoftAccent => {
+            let [r, g, b, _a] = visuals.selection.bg_fill.to_srgba_unmultiplied();
+            egui::Color32::from_rgba_unmultiplied(r, g, b, TIMELINE_HEADER_SOFT_ACCENT_ALPHA)
+        }
+        timeline::HeaderButtonFill::Accent => visuals.selection.bg_fill,
+    }
+}
+
+/// Text colour for one [`timeline::HeaderButtonText`] row (T2738):
+/// default text, the theme accent-text colour (`hyperlink_color`,
+/// readable on the panel), and the on-selection foreground token
+/// (`selection.stroke.color` — the colour egui's own
+/// `interact_selectable` pairs with the selection fill). Pure.
+pub(crate) fn timeline_header_button_text_color(
+    visuals: &egui::Visuals,
+    text: timeline::HeaderButtonText,
+) -> egui::Color32 {
+    match text {
+        timeline::HeaderButtonText::Default => visuals.text_color(),
+        timeline::HeaderButtonText::Accent => visuals.hyperlink_color,
+        timeline::HeaderButtonText::OnAccent => visuals.selection.stroke.color,
+    }
+}
+
+/// `(fill, text_color)` for one timeline-header button `style`
+/// (T2738): the app-side application of
+/// [`timeline::header_button_style`] / its tool/toggle wrappers to
+/// the live theme `visuals`. Pure.
+pub(crate) fn timeline_header_button_colors(
+    visuals: &egui::Visuals,
+    style: &timeline::HeaderButtonStyle,
+) -> (egui::Color32, egui::Color32) {
+    (
+        timeline_header_button_fill_color(visuals, style.fill),
+        timeline_header_button_text_color(visuals, style.text),
+    )
+}
+
+/// One timeline-header tool/toggle button (T2738, T2632 N6) painted
+/// from its [`timeline::HeaderButtonStyle`]: allocation mirrors
+/// egui's `SelectableLabel` (button padding, interact-size floor,
+/// click sense, selected `WidgetInfo`) so hit rect, hover text and
+/// click assignment are unchanged, but the fill is the style's rest
+/// fill (the soft-accent `hover_fill` while hovered/focused), the
+/// text takes the style's text colour, and an `Underline` indicator
+/// is painted inside the bottom of the rect. Hence a pressed tool
+/// radio (solid accent) can never read as an on toggle (accent text
+/// + underline, no fill).
+fn timeline_header_button(
+    ui: &mut egui::Ui,
+    style: timeline::HeaderButtonStyle,
+    label: &str,
+) -> egui::Response {
+    let (rest_fill, text_color) = timeline_header_button_colors(ui.visuals(), &style);
+    let hover_fill = timeline_header_button_fill_color(ui.visuals(), style.hover_fill);
+
+    let button_padding = ui.spacing().button_padding;
+    let total_extra = button_padding + button_padding;
+    let wrap_width = ui.available_width() - total_extra.x;
+    let galley = egui::WidgetText::from(egui::RichText::new(label).color(text_color))
+        .into_galley(ui, None, wrap_width, egui::TextStyle::Button);
+
+    let mut desired_size = total_extra + galley.size();
+    desired_size.y = desired_size.y.at_least(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_at_least(desired_size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            style.pressed,
+            galley.text(),
+        )
+    });
+
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() || response.has_focus() {
+            hover_fill
+        } else {
+            rest_fill
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            let rounding = ui
+                .style()
+                .interact_selectable(&response, style.pressed)
+                .rounding;
+            ui.painter().rect_filled(rect, rounding, fill);
+        }
+        let text_pos = ui
+            .layout()
+            .align_size_within_rect(galley.size(), rect.shrink2(button_padding))
+            .min;
+        ui.painter().galley(text_pos, galley, text_color);
+        if style.indicator == timeline::HeaderButtonIndicator::Underline {
+            let thickness = timeline::HEADER_TOGGLE_INDICATOR_THICKNESS_PX;
+            let underline_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.min.x, rect.max.y - 2.0 * thickness),
+                egui::pos2(rect.max.x, rect.max.y - thickness),
+            );
+            ui.painter().rect_filled(underline_rect, egui::Rounding::ZERO, text_color);
+        }
+    }
+    response
 }
 
 /// App-level file/edit chord (T750; SHORTCUTS-AUDIT-T744 P0-2/P0-3),
@@ -28615,47 +28735,60 @@ impl NativeEditorApp {
                     // tool state is `self.timeline.tool`, set here
                     // before `timeline_ui` below consumes it this
                     // frame, so no canvas/ruler offsets shift. Text
-                    // labels via `TimelineTool::label` (no icon glyphs);
-                    // `selectable_label` paints the active tool.
+                    // labels via `TimelineTool::label` (no icon glyphs).
                     // Clicks reuse the keyboard setter path via
                     // `tool_after_tool_button_click`: `B` toggles
                     // Blade, `Esc` returns to Select (no `V` binding).
-                    if ui
-                        .selectable_label(
+                    // T2738 (T2632 N6): paints now come from
+                    // `timeline::header_button_style` via
+                    // `timeline_header_button` — the pressed tool
+                    // radio takes the solid accent fill, distinct
+                    // from the Snap/Linked on-toggle treatment below.
+                    if timeline_header_button(
+                        ui,
+                        timeline::header_button_style(
+                            timeline::HeaderButtonKind::ToolRadio,
                             tool_button_active(
                                 self.timeline.tool,
                                 timeline::TimelineTool::Select,
                             ),
-                            timeline::TimelineTool::Select.label(),
-                        )
-                        .on_hover_text(
-                            "Selection tool — click selects, drag moves/trims (Esc returns to Select)",
-                        )
-                        .clicked()
+                        ),
+                        timeline::TimelineTool::Select.label(),
+                    )
+                    .on_hover_text(
+                        "Selection tool — click selects, drag moves/trims (Esc returns to Select)",
+                    )
+                    .clicked()
                     {
                         self.timeline.tool = tool_after_tool_button_click(
                             self.timeline.tool,
                             timeline::TimelineTool::Select,
                         );
                     }
-                    if ui
-                        .selectable_label(
+                    if timeline_header_button(
+                        ui,
+                        timeline::header_button_style(
+                            timeline::HeaderButtonKind::ToolRadio,
                             tool_button_active(
                                 self.timeline.tool,
                                 timeline::TimelineTool::Blade,
                             ),
-                            timeline::TimelineTool::Blade.label(),
-                        )
-                        .on_hover_text(
-                            "Blade tool — click a clip to split it at the click point (B toggles)",
-                        )
-                        .clicked()
+                        ),
+                        timeline::TimelineTool::Blade.label(),
+                    )
+                    .on_hover_text(
+                        "Blade tool — click a clip to split it at the click point (B toggles)",
+                    )
+                    .clicked()
                     {
                         self.timeline.tool = tool_after_tool_button_click(
                             self.timeline.tool,
                             timeline::TimelineTool::Blade,
                         );
                     }
+                    // T2738: divider between the tool radio group and
+                    // the independent toggles (web `TLTool` divider).
+                    ui.separator();
                     // T2438: Snap/Linked toggles (web parity) beside
                     // the T2288 tools, binding the existing fields
                     // (both default on): `snap_enabled` gates
@@ -28663,22 +28796,34 @@ impl NativeEditorApp {
                     // flips the same field), and `linked_selection`
                     // expands selection to the selected clip's
                     // `group_id` group via `linked_indices`.
-                    if ui
-                        .selectable_label(self.timeline.snap_enabled, "Snap")
-                        .on_hover_text("Snap clips to playhead/edits (N)")
-                        .clicked()
+                    // T2738: painted from
+                    // `timeline::toggle_header_button_style` — an on
+                    // toggle is accent text + underline with no fill,
+                    // never the pressed tool's solid accent.
+                    if timeline_header_button(
+                        ui,
+                        timeline::toggle_header_button_style(self.timeline.snap_enabled),
+                        "Snap",
+                    )
+                    .on_hover_text("Snap clips to playhead/edits (N)")
+                    .clicked()
                     {
                         self.timeline.snap_enabled = !self.timeline.snap_enabled;
                     }
-                    if ui
-                        .selectable_label(self.timeline.linked_selection, "Linked")
-                        .on_hover_text(
-                            "Linked selection — selecting a clip also selects its group",
-                        )
-                        .clicked()
+                    if timeline_header_button(
+                        ui,
+                        timeline::toggle_header_button_style(self.timeline.linked_selection),
+                        "Linked",
+                    )
+                    .on_hover_text(
+                        "Linked selection — selecting a clip also selects its group",
+                    )
+                    .clicked()
                     {
                         self.timeline.linked_selection = !self.timeline.linked_selection;
                     }
+                    // T2738: divider between the toggles and + Track.
+                    ui.separator();
                     // T2278: add-track entry point (web parity: the
                     // timeline toolbar's "+ Track" / "Add track"
                     // menu). Gated on a typed project — unlike
@@ -29090,7 +29235,7 @@ impl NativeEditorApp {
                         .tracks
                         .iter_mut()
                         .flat_map(|t| t.clips.iter_mut())
-                        .find(|c| c.id == model_clip_id)
+                        .find(|c| model_clip_id.as_deref() == Some(c.id.as_str()))
                     {
                         clip.volume = f64::from(changed.new_volume);
                         self.mark_dirty();
@@ -42453,6 +42598,145 @@ mod tests {
     }
 
     #[test]
+    fn timeline_header_button_colors_distinguish_tools_from_toggles() {
+        // T2738/T2632 N6: the app-side application of
+        // `timeline::header_button_style` to a live theme. Sentinel
+        // colours per source token pin each mapping branch.
+        let accent_fill = egui::Color32::from_rgb(0x11, 0x22, 0x33);
+        let on_accent = egui::Color32::from_rgb(0xAA, 0xBB, 0xCC);
+        let accent_text = egui::Color32::from_rgb(0x44, 0x55, 0x66);
+        let default_text = egui::Color32::from_rgb(0x77, 0x88, 0x99);
+        let soft_accent = egui::Color32::from_rgba_unmultiplied(
+            0x11,
+            0x22,
+            0x33,
+            TIMELINE_HEADER_SOFT_ACCENT_ALPHA,
+        );
+        let mut visuals = egui::Visuals::dark();
+        visuals.selection.bg_fill = accent_fill;
+        visuals.selection.stroke = egui::Stroke::new(1.0, on_accent);
+        visuals.hyperlink_color = accent_text;
+        visuals.override_text_color = Some(default_text);
+        assert_eq!(visuals.text_color(), default_text);
+
+        // The four descriptor rows at rest, plus their hover fills.
+        let cases = [
+            (
+                timeline::header_button_style(timeline::HeaderButtonKind::ToolRadio, true),
+                accent_fill,
+                on_accent,
+                accent_fill,
+            ),
+            (
+                timeline::header_button_style(timeline::HeaderButtonKind::ToolRadio, false),
+                egui::Color32::TRANSPARENT,
+                default_text,
+                soft_accent,
+            ),
+            (
+                timeline::toggle_header_button_style(true),
+                egui::Color32::TRANSPARENT,
+                accent_text,
+                soft_accent,
+            ),
+            (
+                timeline::toggle_header_button_style(false),
+                egui::Color32::TRANSPARENT,
+                default_text,
+                soft_accent,
+            ),
+        ];
+        for (style, fill, text, hover_fill) in cases {
+            assert_eq!(
+                timeline_header_button_colors(&visuals, &style),
+                (fill, text),
+                "{style:?}"
+            );
+            assert_eq!(
+                timeline_header_button_fill_color(&visuals, style.hover_fill),
+                hover_fill,
+                "{style:?} hover"
+            );
+        }
+
+        // SoftAccent branch (hover-only in the current rows) maps to
+        // the accent at the pinned soft alpha.
+        let on_toggle = timeline::toggle_header_button_style(true);
+        let soft_row = timeline::HeaderButtonStyle {
+            fill: timeline::HeaderButtonFill::SoftAccent,
+            ..on_toggle
+        };
+        assert_eq!(
+            timeline_header_button_colors(&visuals, &soft_row),
+            (soft_accent, accent_text)
+        );
+
+        // Headline distinction: pressed tool radio != on toggle.
+        let (tool_fill, tool_text) = timeline_header_button_colors(
+            &visuals,
+            &timeline::header_button_style(timeline::HeaderButtonKind::ToolRadio, true),
+        );
+        let (toggle_fill, toggle_text) =
+            timeline_header_button_colors(&visuals, &on_toggle);
+        assert_eq!((tool_fill, tool_text), (accent_fill, on_accent));
+        assert_eq!(
+            (toggle_fill, toggle_text),
+            (egui::Color32::TRANSPARENT, accent_text)
+        );
+        assert_ne!(tool_fill, toggle_fill);
+        assert_eq!(
+            on_toggle.indicator,
+            timeline::HeaderButtonIndicator::Underline
+        );
+
+        // Paint composition: `header_button_style` over
+        // `tool_button_active` == the tool wrapper (both tools).
+        for tool in [
+            timeline::TimelineTool::Select,
+            timeline::TimelineTool::Blade,
+        ] {
+            for button in [
+                timeline::TimelineTool::Select,
+                timeline::TimelineTool::Blade,
+            ] {
+                assert_eq!(
+                    timeline::header_button_style(
+                        timeline::HeaderButtonKind::ToolRadio,
+                        tool_button_active(tool, button),
+                    ),
+                    timeline::tool_header_button_style(tool, button),
+                    "{tool:?}/{button:?}"
+                );
+            }
+        }
+
+        // Default state (Select + Snap + Linked on): the tool is
+        // solid accent, both toggles transparent-fill — never the
+        // three identical blues of gui-6bb.
+        let state = timeline::TimelineState::default();
+        assert_eq!(
+            timeline_header_button_colors(
+                &visuals,
+                &timeline::tool_header_button_style(
+                    state.tool,
+                    timeline::TimelineTool::Select,
+                ),
+            ),
+            (accent_fill, on_accent)
+        );
+        for on in [state.snap_enabled, state.linked_selection] {
+            assert_eq!(
+                timeline_header_button_colors(
+                    &visuals,
+                    &timeline::toggle_header_button_style(on),
+                ),
+                (egui::Color32::TRANSPARENT, accent_text),
+                "toggle on={on}"
+            );
+        }
+    }
+
+    #[test]
     fn add_shape_persists_to_model_immediately() {
         let mut app = NativeEditorApp::blank(settings::Settings::default());
         let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
@@ -53267,7 +53551,7 @@ mod tests {
         // into cycle 2 (update sends the cumulative grow from the
         // retained restore_base and counts the failure).
         let base = egui::vec2(1440.0, 864.0);
-        let mut state = SurfaceHealCycleState {
+        let state = SurfaceHealCycleState {
             phase: P::AwaitingProbe,
             cycle: 1,
             hold_frames: SURFACE_HEAL_HOLD_FRAMES,

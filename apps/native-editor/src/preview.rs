@@ -10234,8 +10234,8 @@ mod tests {
 
         // RequestKey carries the sectors fingerprint in slot 8.
         let source = PreviewSource::new("clip.mov", 640, 360);
-        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, 0);
-        let graded = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0, sectors_fp);
+        let plain = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, 0);
+        let graded = request_key(&source, 0.0, 30.0, 0, 0, 0, 0, sectors_fp);
         assert_ne!(plain, graded, "same frame, different sectors: different key");
         assert_eq!(plain.8, 0);
         assert_eq!(graded.8, sectors_fp);

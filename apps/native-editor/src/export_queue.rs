@@ -4510,10 +4510,11 @@ impl LutPlan {
 /// carries it onto the worker thread; the job itself still supplies
 /// the [`ExportSettings`] (output path/format/audio bitrate) at
 /// claim time, exactly like the legacy runners. The T2330
-/// `sei_schedule` carrier, the T2534 `burn_in` carrier, and the
-/// T2548 `lut` carrier ride the same struct (populated app-side
-/// after the `From` tuple conversion, which yields `None` for
-/// all three -- see the field docs).
+/// `sei_schedule` carrier, the T2534 `burn_in` carrier, the
+/// T2548 `lut` carrier, and the T2723 loudness target fields ride
+/// the same struct (populated app-side after the `From` tuple
+/// conversion, which yields `None` for all of them -- see the
+/// field docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeExportPlan {
     /// Video clips for stage `'video'`, in concat (slice) order.
@@ -4756,6 +4757,23 @@ impl NativeExportPlan {
         self.lut.is_some()
     }
 
+    /// Attach the loudness target carrier (T2723), builder form of
+    /// assigning [`Self::loudness_target_lufs`] /
+    /// [`Self::loudness_true_peak`] directly (the `with_lut`
+    /// precedent). Each leg may independently be `None` (defer to
+    /// the runner's target, then the legacy default -- see the field
+    /// docs); the pair only takes effect inside stage `'loudness'`
+    /// when the runner's loudnorm toggle runs it.
+    pub fn with_loudness_target(
+        mut self,
+        loudness_target_lufs: Option<f64>,
+        loudness_true_peak: Option<f64>,
+    ) -> Self {
+        self.loudness_target_lufs = loudness_target_lufs;
+        self.loudness_true_peak = loudness_true_peak;
+        self
+    }
+
     /// The stages this plan runs, in order, for a loudnorm toggle:
     /// `'stabilize'` iff some video clip requests stabilization,
     /// `'mixdown'` iff there are audio clips, `'loudness'` iff the
@@ -4768,7 +4786,9 @@ impl NativeExportPlan {
     /// LUT grading ([`Self::lut_runs`]) likewise adds no stage:
     /// it rides inside `'video'` (lut3d before the burn-in
     /// `subtitles` segment), so this list and every §6 weight row
-    /// are identical with a LUT carrier on or off.
+    /// are identical with a LUT carrier on or off. The T2723
+    /// loudness target likewise adds no stage: it only retargets
+    /// the `'loudness'` stage when that stage already runs.
     fn stages_run(&self, loudness: bool) -> Vec<NativeExportStage> {
         let mut stages = Vec::with_capacity(6);
         if self
@@ -4866,6 +4886,17 @@ pub fn run_next_in_background_native(
         queue.claim_next_single_flight()
     };
     let (id, settings) = claimed?;
+
+    // T2723: a plan-carried loudness target is recorded on the
+    // claimed job before the worker spawns (the `set_warning`
+    // write-back precedent, claim-side), so the target persists in
+    // the next queue snapshot / queued re-export instead of living
+    // only on this transient plan. A target-less plan leaves any
+    // job-recorded target untouched.
+    if plan.loudness_target_lufs.is_some() || plan.loudness_true_peak.is_some() {
+        let mut queue = lock_queue(&queue);
+        queue.set_loudness_target(id, plan.loudness_target_lufs, plan.loudness_true_peak);
+    }
 
     let worker_queue = Arc::clone(&queue);
     let progress_queue = Arc::clone(&queue);
