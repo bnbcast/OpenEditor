@@ -49,6 +49,13 @@
 //!   Open/Export/Y/New/SelectAll/ToggleCollab chords, so e.g.
 //!   `Ctrl+Shift+N` does nothing. Cut/Copy/Paste (`Ctrl`/`Cmd+X`/`C`/`V`)
 //!   are deliberately unclassified — no clip clipboard backs them yet.
+//! - The split-edit chords in `app::NativeEditorApp::poll_split_edit_key`
+//!   (classified by `app::split_edit_direction_for_chord`; exact `Alt`
+//!   only — no `Ctrl`/`Cmd`/`Shift`, editor screen, ignored while a
+//!   text field has focus): `Alt+J` extends the outgoing edit to the
+//!   playhead and `Alt+L` the incoming edit (T2573, over
+//!   `timeline_ops::split_edit_extend_to`). Plain `J`/`L` above stay
+//!   transport shuttle, and `Ctrl/Cmd+J` above stays ToggleCollab.
 //! - This help window itself (T793, D7): plain `?` opens it and plain
 //!   `Escape` closes it, via the pure classifiers
 //!   [`help_open_key_pressed`] / [`help_close_key_pressed`] polled by
@@ -142,7 +149,8 @@ use egui::{Context, RichText, TextEdit, Ui, Window};
 /// mirror `app::app_shortcut_for`/`handle_app_shortcuts` plus the `?`
 /// help opener ([`help_open_key_pressed`], polled in `app::update`; its
 /// plain-`Escape` close shares the scoped `Escape` row's key label, so
-/// it has no row of its own), and the last six are scoped handlers
+/// it has no row of its own); the `Alt+J`/`Alt+L` rows mirror
+/// `app::poll_split_edit_key` (T2573), and the last six are scoped handlers
 /// whose labels name their panel/scope (the transcript next-match,
 /// Welcome recents, export-dialog and Media Pool new-bin `Enter`s
 /// share the AI-chat `Enter` row, and the timeline blade-select
@@ -156,6 +164,8 @@ pub static SHORTCUTS: &[(&str, &str)] = &[
     ("J", "Shuttle reverse"),
     ("K", "Shuttle stop"),
     ("L", "Shuttle forward"),
+    ("Alt+J", "Extend outgoing edit to playhead"),
+    ("Alt+L", "Extend incoming edit to playhead"),
     ("Shift+L", "Toggle loop"),
     ("Alt+[", "Expand loop in point earlier by 0.1s"),
     ("Alt+]", "Expand loop out point later by 0.1s"),
@@ -896,7 +906,7 @@ fn render_shortcuts_help_inner(
                 "Timeline keys only work while the timeline canvas is hovered or focused; Delete, Shift+Delete, Duplicate and the Alt-arrow nudges also need a selected clip (Split, [ ], B and N do not).",
             ));
             ui.label(t(
-                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip and Alt+[ / Alt+] (+Shift) expand the loop trim in transport, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
+                "Modifiers are exact: Ctrl+Shift+D does nothing (not duplicate), Alt+Left/Right (+Shift) nudge the selected timeline clip, Alt+[ / Alt+] (+Shift) expand the loop trim in transport and Alt+J / Alt+L (exact Alt only) extend the selected edit to the playhead in the editor, other Alt combinations trigger none of these shortcuts, and Ctrl/Cmd+= / Ctrl/Cmd+- do not zoom (use + / = and -).",
             ));
             ui.label(t(
                 "Shortcuts are ignored while a text field has keyboard focus.",
@@ -938,15 +948,16 @@ mod tests {
     fn shortcuts_list_is_non_empty_and_well_formed() {
         assert!(!SHORTCUTS.is_empty());
         // 17 transport (13 pre-T2273 incl. Shift+L / Shift+arrows + the
-        // 4 Alt-bracket loop-trim rows) + 12 timeline (4 editing + 4
-        // Alt-arrow nudges + `[`/`]` cycling + `N` snap, T1240 audit, +
-        // `B` blade toggle) + 11 app-level (7 pre-existing file/edit
-        // chords incl. both Redo chords + the 3 T2190 chords N/A/J, +
-        // the T793 `?` help opener) + 6 scoped (Escape incl. the
-        // timeline blade-select scope, Up/Down Welcome recents, Enter
-        // incl. the transcript/Welcome/export/Media Pool scopes,
+        // 4 Alt-bracket loop-trim rows) + 2 split-edit (Alt+J/Alt+L,
+        // T2573) + 12 timeline (4 editing + 4 Alt-arrow nudges +
+        // `[`/`]` cycling + `N` snap, T1240 audit, + `B` blade
+        // toggle) + 11 app-level (7 pre-existing file/edit chords
+        // incl. both Redo chords + the 3 T2190 chords N/A/J, + the
+        // T793 `?` help opener) + 6 scoped (Escape incl. the timeline
+        // blade-select scope, Up/Down Welcome recents, Enter incl.
+        // the transcript/Welcome/export/Media Pool scopes,
         // Shift+Enter transcript prev, Backspace keyframes).
-        assert_eq!(SHORTCUTS.len(), 46);
+        assert_eq!(SHORTCUTS.len(), 48);
         for (key, action) in SHORTCUTS {
             assert!(!key.trim().is_empty(), "empty key label");
             assert!(!action.trim().is_empty(), "empty action for key {key:?}");
@@ -977,6 +988,10 @@ mod tests {
         assert_eq!(action_for("J"), "Shuttle reverse");
         assert_eq!(action_for("K"), "Shuttle stop");
         assert_eq!(action_for("L"), "Shuttle forward");
+        // T2573: the exact-Alt forms are the split-edit chords, not
+        // shuttle (plain J/L above keep the shuttle actions).
+        assert_eq!(action_for("Alt+J"), "Extend outgoing edit to playhead");
+        assert_eq!(action_for("Alt+L"), "Extend incoming edit to playhead");
     }
 
     #[test]
@@ -1005,6 +1020,12 @@ mod tests {
         // timeline.rs editing keys: plain Delete vs Shift+Delete ripple.
         for key in ["Delete", "Shift+Delete", "Ctrl/Cmd+D", "Ctrl/Cmd+B"] {
             assert!(has_key(key), "missing timeline shortcut {key:?}");
+        }
+        // app.rs split-edit poll (T2573, `split_edit_direction_for_chord`:
+        // exact Alt only): Alt+J extends the outgoing edit, Alt+L the
+        // incoming edit; plain J/L above stay shuttle.
+        for key in ["Alt+J", "Alt+L"] {
+            assert!(has_key(key), "missing split-edit shortcut {key:?}");
         }
         // timeline.rs widget key block (T900/T1044/T1067, T1240 audit):
         // Alt-arrow nudges (Alt+Shift = ±1s), plain `[`/`]` temporal
@@ -1473,7 +1494,7 @@ mod tests {
     #[test]
     fn filter_shortcuts_blank_query_returns_all_rows() {
         // Blank/whitespace-only queries show the full list, order intact
-        // (`SHORTCUTS` itself is unchanged: still 46 rows, asserted by
+        // (`SHORTCUTS` itself is unchanged: still 48 rows, asserted by
         // `shortcuts_list_is_non_empty_and_well_formed`).
         for query in ["", "   ", "\t\n"] {
             let filtered = filter_shortcuts(query);
@@ -1907,8 +1928,8 @@ mod tests {
 
     #[test]
     fn find_shortcut_conflicts_real_catalog_has_none() {
-        // T1800: inspected all 46 SHORTCUTS chord labels by hand
-        // (Space, J/K/L, Shift+L, Alt(+Shift)+`[`/`]`, the
+        // T1800: inspected all 48 SHORTCUTS chord labels by hand
+        // (Space, J/K/L, Alt+J/Alt+L, Shift+L, Alt(+Shift)+`[`/`]`, the
         // arrow/Home/End/zoom rows, Delete vs Shift+Delete, every
         // Ctrl/Cmd+ chord incl. Ctrl/Cmd+Z vs Ctrl/Cmd+Shift+Z vs
         // Ctrl/Cmd+Y and the T2190 Ctrl/Cmd+N/A/J, Alt(+Shift)+arrows,

@@ -7783,6 +7783,7 @@ mod tests {
             fps: 30.0,
             stabilization: None,
             color_grading: None,
+            role: crate::export::ClipRole::Base,
         }
     }
 

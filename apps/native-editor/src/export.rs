@@ -214,11 +214,33 @@
 //! the native-direct path instead of failing at stage `'extract'`;
 //! gapless projects are byte-identical, overlaps and multi-track
 //! projects still reject by name, and gap-fill combined with xfade
-//! transitions rejects at extract. Two-track overlay compositing
-//! remains a follow-up (no overlay builder exists yet -- grep
-//! `overlay` in this module finds none; the queue/app ranged path
-//! still rejects gaps until its extract sites adopt the gap-filled
-//! entry and editor-core's concat builder learns black segments).
+//! transitions rejects at extract. The queue/app ranged path still
+//! rejects gaps until its extract sites adopt the gap-filled entry
+//! and editor-core's concat builder learns black segments.
+//!
+//! Two-track overlay compositing (T2576, MIGRATION 3.10.3 second
+//! slice, same gap-filled entry only): with exactly two visible
+//! visual tracks the LAST stored track is the base (bottom /
+//! first-rendered -- the timeline stores the front-most track at
+//! index 0, so painter order walks last-to-first) and the FIRST
+//! stored track is the overlay. Base specs keep the rules above
+//! (gap-fill included); overlay specs follow them in the same
+//! video vec with [`ClipRole::Overlay`] (gaps allowed -- absent
+//! specs -- overlaps within the overlay rejected). The concat
+//! builder then ends the base concat at `[vbase]` and composites
+//! each overlay input sequentially (`overlay=eof_action=pass`
+//! gated by `enable='between(t,s,e)'`) into the final `[vout]`;
+//! all-base argv stays byte-identical. Xfade joins combined with
+//! overlay specs, and transitions on either track of a two-track
+//! project, reject by name at extract (and in
+//! [`build_xfade_export_args`]); overlay specs combined with the
+//! LUT / caption-burn-in terminal segments likewise reject by name
+//! (those builders splice onto the concat `[v]` label, which the
+//! overlay graph does not emit). Three or more visible visual
+//! tracks still reject with the legacy multi-track error, as do
+//! two-track projects through the base/ranged entries. Audio is
+//! unchanged: the same delegated mixdown extraction as the
+//! single-track path (no overlay-track audio rule is added here).
 //! The other builders/extractor spawn nothing themselves,
 //! and a future integrator wires them into the compositing/export path
 //! (see their docs).
@@ -2348,6 +2370,29 @@ pub fn build_mixdown_args(inputs: &[PathBuf], output: &Path) -> Vec<OsString> {
     args
 }
 
+/// Which timeline track an [`ExportClipSpec`] belongs to (T2576):
+/// a two-track overlay export carries base specs first and overlay
+/// specs after them in the one video vec (the extractor's
+/// 4-tuple shape is unchanged; see
+/// [`export_specs_from_project_gapfilled`]). `serde`-less like
+/// [`ExportClipSpec`] itself: specs are a pure in-memory builder
+/// carrier, never deserialized, so the enum needs no wire form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipRole {
+    /// Bottom / first-rendered track: butt-joined (with black gap
+    /// segments where the extractor filled gaps) into the base
+    /// stream. The default -- every spec built before overlay
+    /// compositing existed is a base spec.
+    #[default]
+    Base,
+    /// Upper track composited over the finished base stream: each
+    /// overlay spec renders only inside its
+    /// `enable='between(t,s,e)'` window (see
+    /// [`build_concat_export_args`]); overlay gaps are absent
+    /// specs, never black segments.
+    Overlay,
+}
+
 /// One source clip for a cuts-only concat export (P0 pure-builder input).
 ///
 /// Field mapping to `COMPOSITING-DESIGN.md` §7.1 `CompositeClipSpec`:
@@ -2426,6 +2471,12 @@ pub struct ExportClipSpec {
     /// `color_grading_unsupported_reason`); black gap segments
     /// always carry `None`.
     pub color_grading: Option<model::ClipColorGrading>,
+    /// Track role (T2576): [`ClipRole::Base`] for the bottom /
+    /// first-rendered track's specs, [`ClipRole::Overlay`] for the
+    /// upper track's. In a mixed vec every base spec precedes every
+    /// overlay spec -- [`build_concat_export_args`] rejects any
+    /// other order by name. Black gap segments are always `Base`.
+    pub role: ClipRole,
 }
 
 /// Whether `spec` is a black gap-fill segment (T2559, MIGRATION
@@ -2436,8 +2487,9 @@ pub struct ExportClipSpec {
 /// whose `source` is empty, `in_sec` is `0`, `out_sec` is the gap
 /// duration, `timeline_start` is the gap's timeline position,
 /// `width`/`height` are the canvas dimensions, `speed` is `1.0`,
-/// `fps` is the project frame rate, `stabilization` is `None`, and
-/// `color_grading` is `None` (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
+/// `fps` is the project frame rate, `stabilization` is `None`,
+/// `color_grading` is `None`, and `role` is [`ClipRole::Base`]
+/// (see [`black_gap_export_spec`]). The sentinel needs no field of its own on
 /// [`ExportClipSpec`]; the
 /// concat builders key on it: [`build_concat_export_args`] renders
 /// the segment from an ffmpeg `color=c=black` filtergraph source
@@ -2476,6 +2528,7 @@ pub fn black_gap_export_spec(
         fps,
         stabilization: None,
         color_grading: None,
+        role: ClipRole::Base,
     }
 }
 
@@ -3007,6 +3060,16 @@ fn validate_concat_export_clips(
             if require_fps {
                 return Err(format!("clips[{index}].source must not be empty"));
             }
+            // T2576: a black segment only makes sense inside the
+            // base concat; an overlay gap is an absent spec (the
+            // overlay chain's enable window shows the base through).
+            if clip.role == ClipRole::Overlay {
+                return Err(format!(
+                    "clips[{index}] is a black gap segment (empty source) but its \
+                     role is overlay: black gap segments only exist on the base \
+                     track (overlay gaps are represented by absent specs)"
+                ));
+            }
             if clip.in_sec != 0.0 {
                 return Err(format!(
                     "clips[{index}] is a black gap segment (empty source) but \
@@ -3076,11 +3139,18 @@ fn validate_concat_export_clips(
                 clip.speed
             ));
         }
-        if (require_fps || clip.speed != 1.0) && (!clip.fps.is_finite() || clip.fps <= 0.0) {
+        // Overlay inputs always emit `fps=` (the overlay chain
+        // normalizes to the project rate at `speed == 1.0` too, like
+        // the xfade path), so their `fps` validates unconditionally.
+        if (require_fps || clip.speed != 1.0 || clip.role == ClipRole::Overlay)
+            && (!clip.fps.is_finite() || clip.fps <= 0.0)
+        {
             return Err(format!(
                 "clips[{index}].fps must be finite and > 0 when {} (got {})",
                 if require_fps {
                     "xfade fps/format normalization is required"
+                } else if clip.role == ClipRole::Overlay {
+                    "overlay fps/format normalization is required"
                 } else {
                     "speed != 1"
                 },
@@ -3194,6 +3264,55 @@ fn black_gap_chain(
     )
 }
 
+/// One overlay-input filter chain for the two-track concat builder
+/// (T2576): `[i:v]trim=start=<in>:end=<out>,setpts=PTS-STARTPTS[,setpts=PTS/<speed>,fps=<fps>],scale=<W>:<H>:flags=lanczos,fps=<fps>[,<grading chain>],format=yuva420p,setpts=PTS+<timeline_start>/TB[<label>]`.
+/// Deliberately a sibling of [`concat_export_clip_chain`] rather
+/// than a flag on it, so the legacy per-input bytes cannot move:
+/// the speed segment is the shared chain's (same emission rule),
+/// while `fps=` normalizes unconditionally (like the xfade path --
+/// `overlay` syncs the two streams by timestamp and needs one rate)
+/// and `format=yuva420p` runs LAST so ffmpeg's `overlay` always
+/// receives an alpha-carrying format (opaque sources convert with
+/// full alpha and replace the base inside their window; alpha
+/// sources composite). The trailing `setpts=PTS+<start>/TB` shift
+/// places the trimmed stream at its timeline position: the
+/// `enable='between(t,s,e)'` gate alone cannot do that, because
+/// `overlay` consumes its second input in timestamp order -- an
+/// unshifted stream starting at 0 is already exhausted by main
+/// time `s`. Assumes the clip already passed
+/// [`validate_concat_export_clips`] (non-gap, valid `fps`).
+fn overlay_export_clip_chain(
+    input_index: usize,
+    clip: &ExportClipSpec,
+    target_width: u32,
+    target_height: u32,
+    label: &str,
+) -> String {
+    let speed_chain = if clip.speed == 1.0 {
+        String::new()
+    } else {
+        format!(
+            ",setpts=PTS/{},fps={}",
+            format_concat_sec(clip.speed),
+            format_concat_sec(clip.fps)
+        )
+    };
+    let grading_chain = match &clip.color_grading {
+        Some(grading) => match color_grading_filter_segment(grading) {
+            Some(segment) => format!(",{segment}"),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    format!(
+        "[{input_index}:v]trim=start={}:end={},setpts=PTS-STARTPTS{speed_chain},scale={target_width}:{target_height}:flags=lanczos,fps={}{grading_chain},format=yuva420p,setpts=PTS+{}/TB[{label}]",
+        format_concat_sec(clip.in_sec),
+        format_concat_sec(clip.out_sec),
+        format_concat_sec(clip.fps),
+        format_concat_sec(clip.timeline_start),
+    )
+}
+
 /// Timeline duration a spec occupies in the joined stream:
 /// `(out_sec - in_sec) / speed` (source seconds at the segment's
 /// constant rate). Assumes a validated spec.
@@ -3249,6 +3368,106 @@ fn export_args_with_filter_graph(
     }
     push(&mut args, output.as_os_str().to_os_string());
     args
+}
+
+/// Two-track overlay variant of the concat graph (T2576), called by
+/// [`build_concat_export_args`] only when `clips[base_count..]` are
+/// overlay specs: the base specs render through the existing concat
+/// graph terminating at `[vbase]` (a single base spec's chain labels
+/// `[vbase]` directly; several butt-join via `concat=n=..[vbase]`,
+/// black gap segments included), each overlay spec renders through
+/// [`overlay_export_clip_chain`] into `[ov{j}]`, and the overlays
+/// fold sequentially:
+///
+/// ```text
+/// [vbase][ov0]overlay=eof_action=pass:enable='between(t,s0,e0)'[tmp0];
+/// [tmp0][ov1]overlay=eof_action=pass:enable='between(t,s1,e1)'[vout]
+/// ```
+///
+/// (each intermediate label is `[tmp{j}]`; the LAST overlay writes
+/// `[vout]`, the `-map` target -- with one overlay the fold is the
+/// single `[vbase][ov0]overlay=...[vout]` segment and there is no
+/// `[tmp]` label at all). Windows are per spec:
+/// `s = timeline_start`, `e = s + (out_sec - in_sec) / speed`.
+/// `eof_action=pass` keeps the base flowing past the end of each
+/// overlay stream. File-input indices count in slice order (base
+/// files first, then overlay files; black gap segments consume
+/// none), exactly as the single-track graph counts them. Assumes
+/// `clips` already passed [`validate_concat_export_clips`] and the
+/// `[base..., overlay...]` partition in
+/// [`build_concat_export_args`].
+fn build_overlay_concat_export_args(
+    clips: &[ExportClipSpec],
+    base_count: usize,
+    output: &Path,
+) -> Result<Vec<OsString>, String> {
+    let (target_width, target_height) = (clips[0].width, clips[0].height);
+    let base = &clips[..base_count];
+    let overlays = &clips[base_count..];
+    let mut graph = String::new();
+    let mut input_index = 0usize;
+    // Base: the existing concat graph, terminal label `[vbase]`.
+    let single_base = base.len() == 1;
+    for (index, clip) in base.iter().enumerate() {
+        if index > 0 {
+            graph.push(';');
+        }
+        let label = if single_base {
+            "vbase".to_string()
+        } else {
+            format!("v{index}")
+        };
+        if export_spec_is_black_gap(clip) {
+            graph.push_str(&black_gap_chain(clip, target_width, target_height, &label));
+        } else {
+            graph.push_str(&concat_export_clip_chain(
+                input_index,
+                clip,
+                target_width,
+                target_height,
+                &label,
+                false,
+            ));
+            input_index += 1;
+        }
+    }
+    if !single_base {
+        graph.push(';');
+        for index in 0..base.len() {
+            graph.push_str(&format!("[v{index}]"));
+        }
+        graph.push_str(&format!("concat=n={}:v=1:a=0[vbase]", base.len()));
+    }
+    // Overlay inputs, then the sequential overlay fold.
+    for (index, clip) in overlays.iter().enumerate() {
+        graph.push(';');
+        graph.push_str(&overlay_export_clip_chain(
+            input_index,
+            clip,
+            target_width,
+            target_height,
+            &format!("ov{index}"),
+        ));
+        input_index += 1;
+    }
+    let mut acc_label = "vbase".to_string();
+    for (index, clip) in overlays.iter().enumerate() {
+        let out_label = if index + 1 == overlays.len() {
+            "vout".to_string()
+        } else {
+            format!("tmp{index}")
+        };
+        let start_sec = clip.timeline_start;
+        let end_sec = start_sec + spec_timeline_duration(clip);
+        graph.push_str(&format!(
+            ";[{acc_label}][ov{index}]overlay=eof_action=pass:enable='between(t,{},{})'[{out_label}]",
+            format_concat_sec(start_sec),
+            format_concat_sec(end_sec),
+        ));
+        acc_label = out_label;
+    }
+
+    Ok(export_args_with_filter_graph(clips, output, &graph, "[vout]"))
 }
 
 /// Build the ffmpeg argv (without the program name) for a P0 cuts-only
@@ -3340,6 +3559,36 @@ pub fn build_concat_export_args(
         return Err("output must not be empty".to_string());
     }
     validate_concat_export_clips(clips, false)?;
+
+    // T2576 role partition: `[base..., overlay...]` or all-base.
+    // The all-base shape falls through to the legacy graph below
+    // byte-identically; any overlay spec routes to the overlay
+    // builder (which reuses the same per-input chains).
+    let base_count = clips
+        .iter()
+        .take_while(|clip| clip.role == ClipRole::Base)
+        .count();
+    if base_count == 0 {
+        return Err(
+            "clips[0] is an overlay spec: overlay specs must follow at least one \
+             base spec (spec order must be [base..., overlay...])"
+                .to_string(),
+        );
+    }
+    if let Some((index, _)) = clips
+        .iter()
+        .enumerate()
+        .skip(base_count)
+        .find(|(_, clip)| clip.role == ClipRole::Base)
+    {
+        return Err(format!(
+            "clips[{index}] is a base spec after overlay specs: spec order must \
+             be [base..., overlay...] (every base spec precedes every overlay spec)"
+        ));
+    }
+    if base_count < clips.len() {
+        return build_overlay_concat_export_args(clips, base_count, output);
+    }
 
     // Scale target: the first clip's dimensions, for every input.
     let (target_width, target_height) = (clips[0].width, clips[0].height);
@@ -3444,6 +3693,13 @@ pub fn build_concat_export_args(
 /// deviating segmented param is a named stage `'extract'` reject
 /// there -- never a silent drop here.
 ///
+/// Overlay specs (T2576): with joins inactive they delegate to
+/// [`build_concat_export_args`] like every other spec (the padded
+/// all-`None` joins the extractor emits for a two-track project
+/// keep this delegation honest); with any join active an overlay
+/// spec is a named `Err` -- the fold joins one stream and cannot
+/// composite a second track.
+///
 /// Delegation: an empty `clips`, a single clip, or an all-`None`
 /// `joins` delegates to [`build_concat_export_args`] (after the
 /// length check below for the non-empty cases), so cuts-only argv
@@ -3477,6 +3733,22 @@ pub fn build_xfade_export_args(
     }
     if !xfade_joins_active(joins) {
         return build_concat_export_args(clips, output);
+    }
+    // T2576: an overlay spec has no slot in the join fold (the fold
+    // butt-joins/xfades ONE stream; overlay compositing happens on
+    // the finished base in the concat builder). With joins inactive
+    // the delegation above already routed overlay specs to that
+    // builder; with joins active this is a named reject, never a
+    // silently flattened overlay.
+    if let Some(index) = clips
+        .iter()
+        .position(|clip| clip.role == ClipRole::Overlay)
+    {
+        return Err(format!(
+            "clips[{index}] is an overlay spec: overlay compositing cannot be \
+             combined with xfade joins yet (remove the transition on the base \
+             track or the overlay track)"
+        ));
     }
     // T2559: with joins active the fold has no slot for a black gap
     // segment (every spec boundary is an xfade/concat join between
@@ -3607,12 +3879,41 @@ pub fn build_concat_export_args_with_burnin(
     let Some(burn_in_ass) = burn_in_ass else {
         return build_concat_export_args(clips, output);
     };
+    // T2576: the surgery splices onto `[v]`, which an overlay graph
+    // does not emit -- reject by name instead of misbuilding it.
+    reject_overlay_for_terminal_segment(clips, "caption burn-in")?;
     // Escape before building any argv: an unrepresentable path is a
     // named Err here, never a corrupt filtergraph at spawn time.
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
     let mut args = build_concat_export_args(clips, output)?;
     apply_burnin_to_export_args(&mut args, &escaped)?;
     Ok(args)
+}
+
+/// Named reject for overlay specs reaching a terminal-segment
+/// builder (T2576): the LUT/burn-in surgery below splices onto the
+/// `[v]` label, but an overlay graph terminates at `[vout]` (its
+/// `[vbase]` base is consumed by the overlay fold), so splicing
+/// would reference a label that does not exist. `what` names the
+/// segment family for the error. `None`/identity compositions never
+/// call this (they delegate to the plain builders, overlay specs
+/// included).
+fn reject_overlay_for_terminal_segment(
+    clips: &[ExportClipSpec],
+    what: &str,
+) -> Result<(), String> {
+    if let Some(index) = clips
+        .iter()
+        .position(|clip| clip.role == ClipRole::Overlay)
+    {
+        return Err(format!(
+            "clips[{index}] is an overlay spec: overlay compositing cannot be \
+             combined with {what} yet (the overlay graph terminates at [vout], \
+             not the [v] those segments splice onto; remove the second track \
+             or the segment)"
+        ));
+    }
+    Ok(())
 }
 
 /// Append one post-terminal filter segment to a built concat/xfade
@@ -3745,6 +4046,10 @@ pub fn build_xfade_export_args_with_burnin(
     let Some(burn_in_ass) = burn_in_ass else {
         return build_xfade_export_args(clips, joins, output);
     };
+    // T2576: same `[v]`-terminal limitation as the concat variant
+    // (an inactive-joins delegation would land on the overlay
+    // graph's `[vout]` terminal here).
+    reject_overlay_for_terminal_segment(clips, "caption burn-in")?;
     // Escape before building any argv, as in the concat variant.
     let escaped = escape_subtitles_filter_path(burn_in_ass)?;
     let mut args = build_xfade_export_args(clips, joins, output)?;
@@ -3809,6 +4114,9 @@ pub fn build_concat_export_args_with_lut_burnin(
     if lut_segment.is_none() && escaped_burn_in.is_none() {
         return build_concat_export_args(clips, output);
     }
+    // T2576: a real segment would splice onto `[v]`; see
+    // `reject_overlay_for_terminal_segment`.
+    reject_overlay_for_terminal_segment(clips, "the lut3d/burn-in terminal segments")?;
     let mut args = build_concat_export_args(clips, output)?;
     apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
     Ok(args)
@@ -3844,6 +4152,8 @@ pub fn build_xfade_export_args_with_lut_burnin(
     if lut_segment.is_none() && escaped_burn_in.is_none() {
         return build_xfade_export_args(clips, joins, output);
     }
+    // T2576: same `[v]`-terminal limitation as the concat variant.
+    reject_overlay_for_terminal_segment(clips, "the lut3d/burn-in terminal segments")?;
     let mut args = build_xfade_export_args(clips, joins, output)?;
     apply_lut_burnin_segments(&mut args, lut_segment, escaped_burn_in.as_deref())?;
     Ok(args)
@@ -8257,11 +8567,32 @@ pub fn export_specs_from_project(
 /// `color=c=black` sources), not to [`build_xfade_export_args`]
 /// with active joins.
 ///
+/// Two-track overlay (T2576): with exactly two visible visual
+/// tracks, the LAST stored track is the base (bottom /
+/// first-rendered -- the timeline stores the front-most track at
+/// index 0, so painter order walks last-to-first) and the FIRST
+/// stored track is the overlay. Base specs keep the single-track
+/// rules above verbatim (gap-fill included, marked
+/// [`ClipRole::Base`]); overlay specs follow them in the same vec
+/// marked [`ClipRole::Overlay`], with two relaxations: overlay
+/// clips may have leading/interior GAPS (no spec is emitted for a
+/// gap -- the builder's `enable` window leaves the base visible),
+/// while overlaps WITHIN the overlay track still reject by name.
+/// The returned joins stay parallel to the whole vec
+/// (`specs.len() - 1`, all `None` here -- see the transition
+/// reject below), so queue tuple consumers need no shape change.
+/// Audio is the unchanged delegated extraction (see the core docs).
+///
 /// Named rejects that remain in this mode (no silent flatten/drop):
-/// more than one visible visual track (the same
+/// more than two visible visual tracks (the same
 /// `multi-track compositing not supported yet` error as the base
-/// extractor -- two-track overlay compositing is a follow-up);
-/// any overlap between consecutive clips (unchanged); a filled gap
+/// extractor, count included); two tracks through the base/ranged
+/// entries (unchanged legacy reject -- overlay is full-file
+/// gap-filled only); any overlap between consecutive clips on a
+/// track (unchanged on the base, named on the overlay); any xfade
+/// track transition on the base track combined with an overlay
+/// track, or any transition on the overlay track at all (overlay
+/// compositing and xfade joins do not compose yet); a filled gap
 /// combined with any xfade track transition on the track (the join
 /// fold has no slot for a black segment); and a filled gap when
 /// `project.settings.frame_rate` is non-finite/non-positive (the
@@ -8271,8 +8602,8 @@ pub fn export_specs_from_project(
 /// filled, mirroring the base extractor (the returned duration may
 /// exceed the joined video length, as before). Gaps within the
 /// `1e-3` contiguity tolerance butt-join unfilled, exactly as
-/// before. A gapless project returns the base extractor's tuple
-/// byte-identically (asserted in tests).
+/// before. A gapless single-track project returns the base
+/// extractor's tuple byte-identically (asserted in tests).
 pub fn export_specs_from_project_gapfilled(
     project: &model::Project,
     media_paths: &dyn Fn(&str) -> Option<PathBuf>,
@@ -8312,7 +8643,15 @@ pub fn export_specs_from_project_gapfilled(
 /// Video mapping (§4.2): P0 accepts exactly one visible visual track
 /// (visible tracks with clips whose type is not audio); a second one
 /// is `Err` ("multi-track compositing not supported yet"), hidden
-/// tracks are skipped wholesale, and empty tracks do not count. That
+/// tracks are skipped wholesale, and empty tracks do not count.
+/// Sole exception (T2576): the full-file gap-filled entry
+/// (`gap_fill` with no range) accepts exactly TWO visible visual
+/// tracks -- the last stored is the base (bottom/first-rendered;
+/// the timeline stores front-most at index 0) and the first stored
+/// is the overlay -- mapping the overlay through the same per-clip
+/// rules with gaps allowed and overlaps rejected, specs appended
+/// after the base specs with `role: ClipRole::Overlay`, and any
+/// track transition rejecting by name. That
 /// track must be a video track (an image/text/graphics-only timeline
 /// names the unsupported kind). Its clips are sorted by `start_time`
 /// and must be contiguous from 0: the first clip starts at 0 (±1e-3)
@@ -8491,7 +8830,14 @@ fn export_specs_from_project_core(
                 && !track.clips.is_empty()
         })
         .collect();
-    if visual_tracks.len() > 1 {
+    // T2576 two-track overlay (gap-filled full-file entry only):
+    // exactly two visible visual tracks split into base = LAST
+    // stored (bottom / first-rendered -- the timeline stores the
+    // front-most track at index 0, so painter order walks
+    // last-to-first) and overlay = FIRST stored. Every other
+    // multi-track shape keeps the legacy named reject verbatim.
+    let overlay_enabled = gap_fill && visual_tracks.len() == 2;
+    if visual_tracks.len() > 1 && !overlay_enabled {
         let ids: Vec<&str> = visual_tracks.iter().map(|track| track.id.as_str()).collect();
         return Err(format!(
             "stage 'extract': multi-track compositing not supported yet: {} visible \
@@ -8500,41 +8846,51 @@ fn export_specs_from_project_core(
             ids.join(", ")
         ));
     }
-    let Some(track) = visual_tracks.first() else {
+    let Some(track) = visual_tracks.last() else {
         return Err(
             "stage 'extract': no eligible video clips: no visible video track with clips"
                 .to_string(),
         );
     };
     let track = *track;
-    match track.track_type {
-        model::TrackType::Video => {}
-        model::TrackType::Image => {
-            return Err(format!(
-                "stage 'extract': track {}: image clips are not supported yet \
-                 (cuts-only P0 requires video)",
-                track.id
-            ));
-        }
-        model::TrackType::Text => {
-            return Err(format!(
-                "stage 'extract': track {}: text clips are not supported yet \
-                 (cuts-only P0 requires video)",
-                track.id
-            ));
-        }
-        model::TrackType::Graphics => {
-            return Err(format!(
-                "stage 'extract': track {}: graphics clips are not supported yet \
-                 (cuts-only P0 requires video)",
-                track.id
-            ));
-        }
-        model::TrackType::Audio => {
-            return Err(format!(
-                "stage 'extract': track {}: no eligible video clips",
-                track.id
-            ));
+    let overlay_track: Option<&model::Track> = if overlay_enabled {
+        visual_tracks.first().copied()
+    } else {
+        None
+    };
+    // Both selected tracks must be video tracks (the base always;
+    // the overlay when present) -- the legacy per-kind rejects,
+    // applied per selected track.
+    for selected_track in std::iter::once(track).chain(overlay_track) {
+        match selected_track.track_type {
+            model::TrackType::Video => {}
+            model::TrackType::Image => {
+                return Err(format!(
+                    "stage 'extract': track {}: image clips are not supported yet \
+                     (cuts-only P0 requires video)",
+                    selected_track.id
+                ));
+            }
+            model::TrackType::Text => {
+                return Err(format!(
+                    "stage 'extract': track {}: text clips are not supported yet \
+                     (cuts-only P0 requires video)",
+                    selected_track.id
+                ));
+            }
+            model::TrackType::Graphics => {
+                return Err(format!(
+                    "stage 'extract': track {}: graphics clips are not supported yet \
+                     (cuts-only P0 requires video)",
+                    selected_track.id
+                ));
+            }
+            model::TrackType::Audio => {
+                return Err(format!(
+                    "stage 'extract': track {}: no eligible video clips",
+                    selected_track.id
+                ));
+            }
         }
     }
     // Track transitions (T2462 Model B): no longer a blanket reject.
@@ -8582,9 +8938,23 @@ fn export_specs_from_project_core(
     }
 
     // Per-clip validation and mapping, in stored track order; the
-    // timeline sort and contiguity pass run afterwards.
-    let mut mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::with_capacity(track.clips.len());
-    for clip in &track.clips {
+    // timeline sort and contiguity pass run afterwards. T2576: the
+    // loop runs once per selected track (base first, then the
+    // overlay when present) with the identical per-clip rules; the
+    // per-track sort below keeps each track's segments generated-
+    // order, and `mapped` stays the BASE track's specs (every
+    // downstream pass is base-only) while `overlay_mapped` is
+    // appended after the contiguity passes.
+    let mut mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
+    let mut overlay_mapped: Vec<(&model::Clip, ExportClipSpec)> = Vec::new();
+    let selected_tracks: Vec<(&model::Track, ClipRole)> = match overlay_track {
+        Some(overlay) => vec![(track, ClipRole::Base), (overlay, ClipRole::Overlay)],
+        None => vec![(track, ClipRole::Base)],
+    };
+    for (selected_track, selected_role) in selected_tracks {
+        let mut track_mapped: Vec<(&model::Clip, ExportClipSpec)> =
+            Vec::with_capacity(selected_track.clips.len());
+        for clip in &selected_track.clips {
         let clip_id = clip.id.as_str();
         if !clip.start_time.is_finite() {
             return Err(format!(
@@ -8823,34 +9193,41 @@ fn export_specs_from_project_core(
         // segment carries the clip's stabilization settings and
         // source so the stage-'stabilize' whole-source rewrite and
         // the concat trim see identical inputs per segment.
-        let mut cursor = clip.start_time.max(0.0);
-        for segment in &speed_segments {
-            mapped.push((
-                clip,
-                ExportClipSpec {
-                    source: source.clone(),
-                    in_sec: segment.in_sec,
-                    out_sec: segment.out_sec,
-                    timeline_start: cursor,
-                    width,
-                    height,
-                    speed: segment.speed,
-                    fps: project.settings.frame_rate,
-                    stabilization,
-                    color_grading: clip.color_grading.clone(),
-                },
-            ));
-            cursor += segment.timeline_duration;
+            let mut cursor = clip.start_time.max(0.0);
+            for segment in &speed_segments {
+                track_mapped.push((
+                    clip,
+                    ExportClipSpec {
+                        source: source.clone(),
+                        in_sec: segment.in_sec,
+                        out_sec: segment.out_sec,
+                        timeline_start: cursor,
+                        width,
+                        height,
+                        speed: segment.speed,
+                        fps: project.settings.frame_rate,
+                        stabilization,
+                        color_grading: clip.color_grading.clone(),
+                        role: selected_role,
+                    },
+                ));
+                cursor += segment.timeline_duration;
+            }
+        }
+        // Timeline order within this track (keeping a clip's
+        // segments in their generated order), then park the specs
+        // under their role.
+        track_mapped.sort_by(|a, b| {
+            a.0.start_time
+                .total_cmp(&b.0.start_time)
+                .then_with(|| a.1.timeline_start.total_cmp(&b.1.timeline_start))
+        });
+        if selected_role == ClipRole::Base {
+            mapped = track_mapped;
+        } else {
+            overlay_mapped = track_mapped;
         }
     }
-
-    // Timeline order: sort the chosen track's clips by start_time,
-    // keeping a clip's segments in their generated order.
-    mapped.sort_by(|a, b| {
-        a.0.start_time
-            .total_cmp(&b.0.start_time)
-            .then_with(|| a.1.timeline_start.total_cmp(&b.1.timeline_start))
-    });
 
     // Xfade transitions (T2462 Model B): validate every transition
     // on the chosen track against the segmented specs now (kinds,
@@ -8859,6 +9236,34 @@ fn export_specs_from_project_core(
     // contiguity/range passes below. Empty on a cuts-only track, so
     // the legacy path is untouched.
     let xfade_plans = validate_track_xfade_transitions(project, track, &mapped)?;
+
+    // T2576: transitions and overlay compositing do not compose --
+    // the join fold joins the ONE base stream, and an overlay-track
+    // transition has no join geometry at all. Reject by name on
+    // either track (joins are computed from the base track only,
+    // and with an overlay present they must all stay `None`).
+    if let Some(overlay) = overlay_track {
+        if !overlay.transitions.is_empty() {
+            return Err(format!(
+                "stage 'extract': track {}: xfade track transitions on the \
+                 overlay track are not supported yet ({} transition(s)); \
+                 overlay compositing cannot be combined with xfade joins \
+                 (remove the transition or the overlay track)",
+                overlay.id,
+                overlay.transitions.len()
+            ));
+        }
+        if !xfade_plans.is_empty() {
+            return Err(format!(
+                "stage 'extract': track {}: xfade track transitions cannot be \
+                 combined with two-track overlay compositing yet ({} \
+                 transition(s) on the base track); remove the transition or \
+                 the overlay track, then export again",
+                track.id,
+                xfade_plans.len()
+            ));
+        }
+    }
 
     // Branch on the range (T1723): with no range, the contiguity and
     // duration passes below are the original full-file ones verbatim
@@ -8870,7 +9275,7 @@ fn export_specs_from_project_core(
     // Owning clip id per final spec, parallel to `video_clips`
     // (T2462: the xfade extension pass finds each transition's
     // A-last/B-first specs by clip id after the range trim).
-    let spec_clip_ids: Vec<String>;
+    let mut spec_clip_ids: Vec<String>;
     let duration_sec: f64;
     if let Some((range_start, range_end_raw)) = sanitized_range {
         // Clamp the end to the timeline end, defined as the sanitized
@@ -8935,6 +9340,7 @@ fn export_specs_from_project_core(
                     fps: spec.fps,
                     stabilization: spec.stabilization,
                     color_grading: spec.color_grading.clone(),
+                    role: spec.role,
                 },
             ));
         }
@@ -9166,6 +9572,50 @@ fn export_specs_from_project_core(
     // (phase-1) reject a transition whose aligned window is not
     // fully inside the clamped range, by name.
     let mut video_clips = video_clips;
+
+    // T2576 overlay append: judge the overlay track's OWN
+    // contiguity now -- gaps between overlay clips are allowed
+    // (absent specs; the builder's enable windows leave the base
+    // showing through), overlaps within the overlay reject by
+    // name, mirroring the base pass's tolerance and negative-start
+    // rule. The specs then append AFTER the base specs (the
+    // carrier order the concat builder partitions on), before the
+    // joins vec is sized, so `joins` stays parallel to the whole
+    // vec (`video.len() - 1`, all `None` -- transitions with an
+    // overlay already rejected above, so the extension pass below
+    // never sees these indices).
+    if let Some(overlay) = overlay_track {
+        for (index, (clip, spec)) in overlay_mapped.iter().enumerate() {
+            if index == 0 {
+                if clip.start_time < -TOL_SEC {
+                    return Err(format!(
+                        "stage 'extract': overlay track {}: overlay clips[0] \
+                         (clip {}): start_time {} must be >= 0 (cuts-only P0)",
+                        overlay.id, clip.id, clip.start_time
+                    ));
+                }
+                continue;
+            }
+            let (prev_clip, prev_spec) = &overlay_mapped[index - 1];
+            let prev_end = prev_spec.timeline_start
+                + (prev_spec.out_sec - prev_spec.in_sec) / prev_spec.speed;
+            let delta = spec.timeline_start - prev_end;
+            if delta < -TOL_SEC {
+                return Err(format!(
+                    "stage 'extract': overlay track {}: overlap at overlay \
+                     clips[{index}] (clip {}): start {} overlaps overlay \
+                     clips[{}] (clip {}) ending at {prev_end}; overlaps within \
+                     the overlay track are not supported yet (cuts-only P0)",
+                    overlay.id, clip.id, spec.timeline_start, index - 1, prev_clip.id
+                ));
+            }
+        }
+        for (clip, spec) in overlay_mapped {
+            spec_clip_ids.push(clip.id.clone());
+            video_clips.push(spec);
+        }
+    }
+
     let mut xfade_joins: Vec<Option<XfadeJoin>> =
         vec![None; video_clips.len().saturating_sub(1)];
     if !xfade_plans.is_empty() {
@@ -13611,6 +14061,7 @@ mod tests {
             fps: 30.0,
             stabilization: None,
             color_grading: None,
+            role: ClipRole::Base,
         }
     }
 
@@ -13634,6 +14085,166 @@ mod tests {
             concat_video_filter_complex(4).as_deref(),
             Some("[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]")
         );
+    }
+
+    #[test]
+    fn build_concat_export_args_overlay_golden_one_base_one_overlay() {
+        // T2576 golden: one base spec (chain terminates [vbase], no
+        // concat node) + one overlay spec at timeline_start 0.5
+        // (trim/setpts, scale, fps normalize, yuva420p, PTS shift)
+        // folded with a single overlay segment into [vout].
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+        let args =
+            build_concat_export_args(&clips, Path::new("joined.mp4")).expect("overlay builds");
+        let expected: Vec<String> = [
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "a.mp4",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            "ov.mp4",
+            "-filter_complex",
+            "[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos[vbase];[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,fps=30,format=yuva420p,setpts=PTS+0.5/TB[ov0];[vbase][ov0]overlay=eof_action=pass:enable='between(t,0.5,1.5)'[vout]",
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+            "joined.mp4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(str_args(&args), expected);
+
+        // Two overlays fold through a [tmp0] intermediate; the
+        // enable windows are speed-adjusted timeline spans.
+        let mut ov1 = concat_clip("ov1.mp4", 0.0, 2.0, 1.0, 640, 360);
+        ov1.role = ClipRole::Overlay;
+        ov1.speed = 2.0;
+        let mut ov2 = concat_clip("ov2.mp4", 0.0, 1.0, 3.0, 640, 360);
+        ov2.role = ClipRole::Overlay;
+        let clips2 = [
+            concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720),
+            ov1,
+            ov2,
+        ];
+        let args2 = build_concat_export_args(&clips2, Path::new("joined.mp4"))
+            .expect("two overlays build");
+        let graph2 = str_args(&args2).join(" ");
+        assert!(
+            graph2.contains(
+                "[vbase][ov0]overlay=eof_action=pass:enable='between(t,1,2)'[tmp0];\
+                 [tmp0][ov1]overlay=eof_action=pass:enable='between(t,3,4)'[vout]"
+            ),
+            "{graph2}"
+        );
+        // Speed segments ride the shared chain on overlay inputs too.
+        assert!(
+            graph2.contains(",setpts=PTS/2,fps=30,scale=1280:720:flags=lanczos,fps=30,"),
+            "{graph2}"
+        );
+    }
+
+    #[test]
+    fn build_concat_export_args_overlay_role_partition_rejects_named() {
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let base = concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720);
+
+        // Overlay-first (no base spec at all).
+        let err = build_concat_export_args(&[overlay.clone(), base.clone()], Path::new("o.mp4"))
+            .expect_err("overlay-first must fail");
+        assert!(err.contains("overlay spec") && err.contains("base"), "{err}");
+        let err = build_concat_export_args(&[overlay.clone()], Path::new("o.mp4"))
+            .expect_err("overlay-only must fail");
+        assert!(err.contains("clips[0]"), "{err}");
+
+        // Base spec after an overlay spec (interleaved roles).
+        let err = build_concat_export_args(
+            &[base.clone(), overlay.clone(), base.clone()],
+            Path::new("o.mp4"),
+        )
+        .expect_err("interleaved roles must fail");
+        assert!(err.contains("base spec after overlay"), "{err}");
+
+        // Black gap segment cannot carry the overlay role.
+        let mut gap = black_gap_export_spec(0.5, 2.0, 1280, 720, 30.0);
+        gap.role = ClipRole::Overlay;
+        let err = build_concat_export_args(&[base.clone(), gap], Path::new("o.mp4"))
+            .expect_err("overlay black gap must fail");
+        assert!(err.contains("overlay") && err.contains("base track"), "{err}");
+
+        // Overlay fps is validated unconditionally (fps= is emitted).
+        let mut bad_fps = overlay.clone();
+        bad_fps.fps = 0.0;
+        let err = build_concat_export_args(&[base, bad_fps], Path::new("o.mp4"))
+            .expect_err("overlay fps 0 must fail");
+        assert!(err.contains("overlay fps/format normalization"), "{err}");
+    }
+
+    #[test]
+    fn build_xfade_export_args_overlay_active_joins_reject_inactive_delegates() {
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+
+        // Active join + overlay: named reject.
+        let joins = [Some(XfadeJoin::at_cut(
+            1.0,
+            0.5,
+            crate::transitions::TransitionAlignment::Center,
+            "fade",
+        ))];
+        let err = build_xfade_export_args(&clips, &joins, Path::new("o.mp4"))
+            .expect_err("xfade + overlay must fail");
+        assert!(err.contains("overlay") && err.contains("xfade"), "{err}");
+
+        // Inactive joins delegate byte-identically to the concat
+        // builder (the padded-joins shape the extractor emits).
+        let via_xfade =
+            build_xfade_export_args(&clips, &[None], Path::new("o.mp4")).expect("delegates");
+        let via_concat = build_concat_export_args(&clips, Path::new("o.mp4")).expect("builds");
+        assert_eq!(via_xfade, via_concat);
+    }
+
+    #[test]
+    fn build_concat_burnin_and_lut_terminal_builders_reject_overlay_named() {
+        let mut overlay = concat_clip("ov.mp4", 0.0, 1.0, 0.5, 640, 360);
+        overlay.role = ClipRole::Overlay;
+        let clips = [concat_clip("a.mp4", 0.0, 2.0, 0.0, 1280, 720), overlay];
+
+        let err = build_concat_export_args_with_burnin(
+            &clips,
+            Path::new("o.mp4"),
+            Some(Path::new("captions.ass")),
+        )
+        .expect_err("burn-in + overlay must fail");
+        assert!(err.contains("overlay") && err.contains("burn-in"), "{err}");
+
+        let err = build_concat_export_args_with_lut_burnin(
+            &clips,
+            Path::new("o.mp4"),
+            Some("lut3d=/tmp/grade.cube"),
+            None,
+        )
+        .expect_err("LUT + overlay must fail");
+        assert!(err.contains("overlay"), "{err}");
+
+        // Identity compositions still delegate and build the overlay graph.
+        assert!(build_concat_export_args_with_burnin(&clips, Path::new("o.mp4"), None).is_ok());
+        assert!(build_concat_export_args_with_lut_burnin(&clips, Path::new("o.mp4"), None, None)
+            .is_ok());
     }
 
     #[test]
@@ -15863,6 +16474,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    role: ClipRole::Base,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -15875,6 +16487,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    role: ClipRole::Base,
                 },
             ]
         );
@@ -16712,7 +17325,8 @@ mod tests {
     }
 
     #[test]
-    fn export_specs_gapfilled_overlap_and_multitrack_still_reject_named() {
+    fn export_specs_gapfilled_overlap_rejects_two_track_overlay_and_three_track_rejects()
+    {
         // Overlap: clip-b starts at 2.0, inside clip-a's [0, 2.5).
         let mut value = export_spec_fx_base();
         value["timeline"]["tracks"][0]["clips"][0]["startTime"] = serde_json::json!(2.0);
@@ -16729,8 +17343,10 @@ mod tests {
             "{err}"
         );
 
-        // A second visible video track still rejects by name (the
-        // gap-filled entry is single-track; overlay is a follow-up).
+        // Two visible visual tracks now extract as base + overlay
+        // (T2576): the timeline stores the front-most track at
+        // index 0, so the inserted v2 (stored FIRST) is the overlay
+        // and v1 (stored last among visual tracks) stays the base.
         let mut value = export_spec_fx_base();
         let second = export_spec_fx_track(
             "v2",
@@ -16740,7 +17356,49 @@ mod tests {
         value["timeline"]["tracks"]
             .as_array_mut()
             .expect("tracks array")
-            .push(second);
+            .insert(0, second);
+        let project = export_spec_fx_parse(value);
+        let (video, audio, duration, joins) = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect("two-track project must extract base + overlay");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(video[0].source, PathBuf::from("media/m-a.mp4"));
+        assert_eq!(video[0].role, ClipRole::Base);
+        assert_eq!(video[1].source, PathBuf::from("media/m-b.mp4"));
+        assert_eq!(video[1].role, ClipRole::Base);
+        assert_eq!(video[2].source, PathBuf::from("media/m-c.mp4"));
+        assert_eq!(video[2].role, ClipRole::Overlay);
+        assert_eq!(video[2].timeline_start, 0.0);
+        assert_eq!(joins, vec![None, None], "joins stay parallel to the vec");
+        assert_eq!(duration, 6.0);
+        assert_eq!(audio.len(), 1, "audio delegation unchanged");
+        let args = build_concat_export_args(&video, Path::new("joined.mp4"))
+            .expect("overlay specs must build");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(graph.contains("between(t,0,1)"), "{graph}");
+        assert!(graph.contains("[vout]"), "{graph}");
+
+        // A third visible visual track still rejects by name.
+        let mut value = export_spec_fx_base();
+        let tracks = value["timeline"]["tracks"].as_array_mut().expect("tracks");
+        tracks.insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+            ),
+        );
+        tracks.push(export_spec_fx_track(
+            "v3",
+            "video",
+            vec![export_spec_fx_clip("clip-d", "m-d", "v3", 0.0, 1.0, 0.0)],
+        ));
         let project = export_spec_fx_parse(value);
         let err = export_specs_from_project_gapfilled(
             &project,
@@ -16748,9 +17406,167 @@ mod tests {
             1280,
             720,
         )
-        .expect_err("two video tracks must still fail gap-filled");
+        .expect_err("three video tracks must still fail gap-filled");
         assert!(
-            err.contains("multi-track compositing not supported yet"),
+            err.contains("multi-track compositing not supported yet")
+                && err.contains("3 visible"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn export_specs_overlay_gaps_allowed_overlap_rejects_and_legacy_entries_still_reject()
+    {
+        // Overlay gap: clip-c sits at [1, 2) on the overlay track --
+        // the leading overlay gap emits NO spec (no black segment);
+        // the builder's enable window simply never opens there.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 1.0, 1.0, 0.0)],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, joins) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("gapped overlay must extract");
+        assert_eq!(video.len(), 3, "{video:?}");
+        assert_eq!(video[2].role, ClipRole::Overlay);
+        assert_eq!(video[2].timeline_start, 1.0);
+        assert!(!video.iter().any(export_spec_is_black_gap), "{video:?}");
+        assert_eq!(joins, vec![None, None]);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let a = str_args(&args);
+        let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(graph.contains("between(t,1,2)"), "{graph}");
+        assert!(!graph.contains("color=c=black"), "{graph}");
+
+        // The base extractor/ranged entries keep the legacy
+        // two-track reject (overlay is gap-filled full-file only).
+        let err = export_specs_from_project(&project, &export_spec_fx_paths, 1280, 720)
+            .expect_err("base entry must still reject two tracks");
+        assert!(err.contains("multi-track compositing not supported yet"), "{err}");
+
+        // Overlap WITHIN the overlay track rejects by name.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![
+                    export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 2.0, 0.0),
+                    export_spec_fx_clip("clip-d", "m-d", "v2", 1.0, 1.0, 0.0),
+                ],
+            ),
+        );
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("overlay overlap must fail by name");
+        assert!(
+            err.contains("overlay") && err.contains("overlap") && err.contains("v2"),
+            "{err}"
+        );
+
+        // Base gap-fill and overlay compose: clip-b pushed to 3.0
+        // leaves a base gap [2.5, 3.0) filled black, overlay intact.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"][1]["clips"][0]["startTime"] = serde_json::json!(3.0);
+        let project = export_spec_fx_parse(value);
+        let (video, _, _, _) =
+            export_specs_from_project_gapfilled(&project, &export_spec_fx_paths, 1280, 720)
+                .expect("base gap + overlay must extract");
+        assert_eq!(video.len(), 4, "{video:?}");
+        assert!(export_spec_is_black_gap(&video[1]), "{video:?}");
+        assert_eq!(video[1].role, ClipRole::Base);
+        assert_eq!(video[3].role, ClipRole::Overlay);
+        let args = build_concat_export_args(&video, Path::new("joined.mp4")).expect("builds");
+        let graph = str_args(&args).join(" ");
+        assert!(graph.contains("color=c=black"), "{graph}");
+        assert!(graph.contains("[ov0]"), "{graph}");
+    }
+
+    #[test]
+    fn export_specs_overlay_with_any_transition_rejected_named() {
+        // Transition on the BASE track + overlay present.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"][1]["transitions"] = serde_json::json!([
+            export_spec_fx_transition(
+                "t-ab",
+                "clip-a",
+                "clip-b",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("base transition + overlay must fail by name");
+        assert!(
+            err.contains("xfade") && err.contains("overlay compositing"),
+            "{err}"
+        );
+
+        // Any transition on the OVERLAY track rejects by name too.
+        let mut value = export_spec_fx_base();
+        value["timeline"]["tracks"].as_array_mut().expect("tracks").insert(
+            0,
+            export_spec_fx_track(
+                "v2",
+                "video",
+                vec![export_spec_fx_clip("clip-c", "m-c", "v2", 0.0, 1.0, 0.0)],
+            ),
+        );
+        value["timeline"]["tracks"][0]["transitions"] = serde_json::json!([
+            export_spec_fx_transition(
+                "t-cx",
+                "clip-c",
+                "clip-x",
+                "crossfade",
+                1.0,
+                serde_json::json!({}),
+            )
+        ]);
+        let project = export_spec_fx_parse(value);
+        let err = export_specs_from_project_gapfilled(
+            &project,
+            &export_spec_fx_paths,
+            1280,
+            720,
+        )
+        .expect_err("overlay transition must fail by name");
+        assert!(
+            err.contains("overlay track") && err.contains("xfade"),
             "{err}"
         );
     }
@@ -17497,6 +18313,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    role: ClipRole::Base,
                 },
                 ExportClipSpec {
                     source: PathBuf::from("media/m-b.mp4"),
@@ -17509,6 +18326,7 @@ mod tests {
                     fps: 30.0,
                     stabilization: None,
                     color_grading: None,
+                    role: ClipRole::Base,
                 },
             ]
         );
@@ -17553,6 +18371,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                role: ClipRole::Base,
             }]
         );
         assert_eq!(duration, 0.5);
@@ -17584,6 +18403,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                role: ClipRole::Base,
             }]
         );
         assert_eq!(duration, 1.5);
@@ -17616,6 +18436,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                role: ClipRole::Base,
             }]
         );
         assert_eq!(duration, 1.0);
@@ -17794,6 +18615,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                role: ClipRole::Base,
             }]
         );
         assert_eq!(audio.len(), 1, "{audio:?}");
@@ -17847,6 +18669,7 @@ mod tests {
                 fps: 30.0,
                 stabilization: None,
                 color_grading: None,
+                role: ClipRole::Base,
             }]
         );
         assert!(audio.is_empty(), "{audio:?}");

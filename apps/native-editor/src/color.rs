@@ -259,6 +259,17 @@
 //! are pure and carrier-only: they do not change preview apply
 //! (white balance only, per T2542) — the app-side seed/write-back
 //! wiring in `app.rs` is the integrator's follow-up.
+//!
+//! Colour-grade preview apply (T2575): [`apply_color_grade_rgba`]
+//! is the CPU preview counterpart of [`color_grade_filter_chain`]
+//! (grade only — no white balance, no LUT): dimension-checked like
+//! [`apply_white_balance_rgba`], identity-untouched, and mirroring
+//! the export chain's segment order and parameters per pixel
+//! (wheels -> HSL -> curves; see that function for the exact math
+//! and its documented asymmetries, notably the red-only curve
+//! stage). App-side preview wiring (clone retained frame, apply
+//! after the WB block and before the LUT block, fingerprint-triple
+//! guard) is the integrator's follow-up — see the function docs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -3864,6 +3875,340 @@ pub fn color_grade_filter_chain(grade: &ColorGradeState) -> Option<String> {
     } else {
         Some(segments.join(","))
     }
+}
+
+// --- colour-grade preview apply (T2575) ------------------------------------
+
+/// Clamp a normalized channel to `0.0..=1.0` (finite by construction
+/// on sanitized grades; see [`apply_color_grade_rgba`]).
+fn color_grade_clamp01(value: f32) -> f32 {
+    value.clamp(0.0, 1.0)
+}
+
+/// One normalized channel back to a byte, rounded to nearest
+/// (half away from zero, via `f32::round`) and clamped — the same
+/// rounding the white-balance core apply uses on write-back.
+fn color_grade_to_byte(value: f32) -> u8 {
+    (color_grade_clamp01(value) * 255.0).round() as u8
+}
+
+/// Build the 256-entry curve LUT for [`apply_color_grade_rgba`] from
+/// `points`: the list is sanitized first ([`sanitize_curve_points`]
+/// — coordinates clamped, sorted by `x`, duplicate `x` dropped,
+/// endpoints forced to `(0, 0)` / `(1, 1)` for lists of at least two
+/// points), then each byte `i` maps through piecewise-linear
+/// interpolation between successive control points at `x = i / 255`
+/// (outside the point range the nearest endpoint value holds; a
+/// list of fewer than two points yields the identity LUT).
+///
+/// Piecewise-linear is the monotonic interpolation the preview
+/// specifies: it passes exactly through every control point and
+/// cannot overshoot between them. It is deliberately *not* ffmpeg
+/// `curves`' default natural cubic spline (the chain emits no
+/// `interp=` option, so export splines between knots) — the two
+/// agree at the knots and differ slightly between them; that
+/// residual is a documented preview/export asymmetry, accepted in
+/// favour of a monotonic, overshoot-free preview LUT.
+fn build_color_grade_curve_lut(points: &[(f64, f64)]) -> [u8; 256] {
+    let cleaned = sanitize_curve_points(points);
+    let mut lut = [0_u8; 256];
+    if cleaned.len() < 2 {
+        for (index, entry) in lut.iter_mut().enumerate() {
+            *entry = index as u8;
+        }
+        return lut;
+    }
+    for (index, entry) in lut.iter_mut().enumerate() {
+        let x = index as f64 / 255.0;
+        let y = if x <= cleaned[0].0 {
+            cleaned[0].1
+        } else if x >= cleaned[cleaned.len() - 1].0 {
+            cleaned[cleaned.len() - 1].1
+        } else {
+            let mut interpolated = cleaned[cleaned.len() - 1].1;
+            for pair in cleaned.windows(2) {
+                let (x0, y0) = pair[0];
+                let (x1, y1) = pair[1];
+                if x >= x0 && x <= x1 {
+                    interpolated = if x1 > x0 {
+                        y0 + (x - x0) / (x1 - x0) * (y1 - y0)
+                    } else {
+                        y1
+                    };
+                    break;
+                }
+            }
+            interpolated
+        };
+        *entry = (y.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    lut
+}
+
+/// RGB -> HSL (web `rgb2hsl`, `color-grading-engine.ts:228-251` /
+/// CPU `rgbToHsl` there): hue in `0.0..1.0` turns, saturation and
+/// lightness in `0.0..=1.0`; achromatic inputs give hue/saturation
+/// `0`. Only used for the hue stage of [`apply_color_grade_rgba`].
+fn color_grade_rgb_to_hsl(red: f32, green: f32, blue: f32) -> (f32, f32, f32) {
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let lightness = (max + min) * 0.5;
+    if max == min {
+        return (0.0, 0.0, lightness);
+    }
+    let delta = max - min;
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == red {
+        (green - blue) / delta + if green < blue { 6.0 } else { 0.0 }
+    } else if max == green {
+        (blue - red) / delta + 2.0
+    } else {
+        (red - green) / delta + 4.0
+    };
+    (hue / 6.0, saturation, lightness)
+}
+
+/// One channel of [`color_grade_hsl_to_rgb`] (web `hue2rgb`,
+/// `color-grading-engine.ts:253-260`): `t` (a hue plus a +/-1/3
+/// channel offset, so within one turn of `[0, 1)`) wraps once.
+fn color_grade_hue_to_rgb(p: f32, q: f32, t: f32) -> f32 {
+    let mut t = t;
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+/// HSL -> RGB (web `hsl2rgb`, `color-grading-engine.ts:262-275`).
+fn color_grade_hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [f32; 3] {
+    if saturation == 0.0 {
+        return [lightness; 3];
+    }
+    let q = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let p = 2.0 * lightness - q;
+    [
+        color_grade_hue_to_rgb(p, q, hue + 1.0 / 3.0),
+        color_grade_hue_to_rgb(p, q, hue),
+        color_grade_hue_to_rgb(p, q, hue - 1.0 / 3.0),
+    ]
+}
+
+/// Applies a [`ColorGradeState`] (wheels / scalar HSL / curves) to
+/// one packed RGBA frame in place (stride 4, byte order R, G, B, A;
+/// alpha untouched): the CPU preview counterpart of
+/// [`color_grade_filter_chain`]. Grade only — no white balance and
+/// no LUT; the preview composition is white balance (separate call,
+/// [`apply_white_balance_rgba`]) -> this function -> LUT (existing
+/// app block), matching the export segment order in
+/// `export::color_grading_filter_segment` (WB first, then the grade
+/// chain; queue-level LUT terminal).
+///
+/// Contract mirrors [`apply_white_balance_rgba`]: returns `false`
+/// — without mutating any byte — when `width` or `height` is `0`,
+/// when `width * height * 4` overflows (checked arithmetic), or
+/// when `rgba.len()` is not exactly `width * height * 4` (validation
+/// runs first, so even an identity grade returns `false` there).
+/// Returns `true` on success, including the exact-identity case:
+/// when the sanitized grade `is_identity` ([`ColorGradeState::is_identity`])
+/// the buffer is left byte-for-byte untouched. Sanitization works
+/// on a clone — `state` is never mutated, and non-finite fields
+/// fall back to neutral exactly as in the filter builders.
+///
+/// Stage order and math mirror the export chain
+/// ([`color_grade_filter_chain`]: wheels, then HSL, then curves).
+/// Intermediate values stay in normalized float between stages and
+/// round once on write-back (the curve stage's byte LUT quantizes
+/// its red input, as a LUT must):
+///
+/// - **Wheels** reproduce the emitted `colorbalance` offsets
+///   ([`wheels_filter_chain`]): `lift[c]` as the shadow offset,
+///   `0.5^gamma[c] - 0.5` ([`wheel_gamma_to_mids_offset`]) as the
+///   midtone offset, `gain[c] - 1` as the highlight offset. Mirroring
+///   ffmpeg's `colorbalance` per-component sum, a pixel's
+///   `l = max(r, g, b) + min(r, g, b)` (range `0.0..=2.0`) weights
+///   the three offsets by `0.7 * clip((0.333 - l) * 4 + 0.5)`,
+///   `0.7 * clip((l - 0.333) * 4 + 0.5) * clip((1 - l - 0.333) * 4
+///   + 0.5)` and `0.7 * clip((l + 0.333 - 1) * 4 + 0.5)` respectively
+///   (clips to `0.0..=1.0`), added to the channel and clamped.
+///   Export parity wins over the web wheel shader
+///   (`color-grading-engine.ts:179-189`: smoothstep weights on
+///   Rec.601 luma, `pow(rgb, 1 / midtonesGamma)`, weighted gain
+///   multiplier) and over the naive `pow(gain * in + lift,
+///   1 / gamma)` reading: gamma here follows the native builder's
+///   own semantics (the builder's midtone offset is exact at
+///   mid-grey for an exponent of `gamma`, `0.5^gamma` — so
+///   `gamma > 1` *lowers* midtones), and gain acts through its
+///   emitted highlight offset (exact at full white: white moves by
+///   `gain - 1`). The chain formats offsets to 4 decimal places;
+///   the preview keeps full precision (sub-1/20000 offsets).
+/// - **HSL** mirrors [`hsl_filter_chain`]'s segments: the `hue=h=`
+///   rotation first, as an HSL hue shift (web shader convention:
+///   `hue += hue_shift_deg / 360`), then the single `eq` segment —
+///   saturation as the multiplier `1 + saturation` scaling each
+///   channel around the pixel's Rec.709 luma (the coefficients of
+///   [`luma_rec709`]; offset `-1.0` is a factor of `0`, i.e.
+///   greyscale) and lightness as the `eq` brightness offset added
+///   to every channel. The saturation/lightness pair commutes
+///   (scaling around luma preserves luma; the offset shifts luma
+///   only), as it must to mirror one `eq` segment. Hue rotation in
+///   HSL space is a preview approximation of ffmpeg `hue` (which
+///   rotates YUV chroma planes): greys are preserved either way.
+/// - **Curves** build a 256-entry LUT from `curves_points` (see
+///   `build_color_grade_curve_lut`) and apply it to the **red
+///   channel only**, mirroring the chain's `curves=r='...'` form
+///   exactly: green and blue pass this stage unchanged. This is a
+///   deliberate, documented asymmetry — the web master curve
+///   applies to every channel (and [`web_curves_from_native`]
+///   already notes a native-authored curve is red-only at apply
+///   time), but preview/export parity is the ground truth here, so
+///   a strong curve tints the preview red exactly as the export
+///   does.
+///
+/// App wiring follow-up (not done here — STOP-report scope): in
+/// `app.rs`'s `central_preview_ui`, immediately after the T2542
+/// white-balance guarded-apply block and before the T2051 LUT
+/// block, clone the retained `PreviewPane::frame_rgba` bytes, call
+/// this function with the sanitized `color_grade_state`, and
+/// install via `PreviewPane::set_program_frame_rgba` under a new
+/// fingerprint triple (`grade_applied_source_fp` /
+/// `grade_applied_graded_fp` / a sanitized-state params snapshot)
+/// mirroring the WB `wb_applied_*` guards — with the WB block's
+/// cross-check extended so a finished grade composition is never
+/// re-white-balanced (see the report for the full anchor list).
+pub fn apply_color_grade_rgba(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    state: &ColorGradeState,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return false;
+    };
+    if rgba.len() != byte_len {
+        return false;
+    }
+    let mut clean = state.clone();
+    clean.sanitize();
+    if clean.is_identity() {
+        return true;
+    }
+
+    // Wheels: the exact offsets `wheels_filter_chain` emits.
+    let wheels_identity = clean.wheels.is_identity();
+    let lift = clean.wheels.lift;
+    let mids_offset = [
+        wheel_gamma_to_mids_offset(clean.wheels.gamma[0]) as f32,
+        wheel_gamma_to_mids_offset(clean.wheels.gamma[1]) as f32,
+        wheel_gamma_to_mids_offset(clean.wheels.gamma[2]) as f32,
+    ];
+    let highlight_offset = [
+        clean.wheels.gain[0] - 1.0,
+        clean.wheels.gain[1] - 1.0,
+        clean.wheels.gain[2] - 1.0,
+    ];
+
+    // HSL: hue segment, then the eq saturation/lightness pair.
+    let hue_shift_deg = clean.hsl.hue_shift_deg as f32;
+    let saturation_factor = (1.0 + clean.hsl.saturation) as f32;
+    let lightness_offset = clean.hsl.lightness as f32;
+    let hsl_identity = clean.hsl.is_identity();
+
+    // Curves: `curves=r=` — red-only LUT, active only when the
+    // chain builder would emit the segment.
+    let curves_active = curves_filter_chain(&clean.curves_points).is_some();
+    let curve_lut = build_color_grade_curve_lut(&clean.curves_points);
+
+    for pixel in rgba.chunks_exact_mut(4) {
+        let mut rgb = [
+            f32::from(pixel[0]) / 255.0,
+            f32::from(pixel[1]) / 255.0,
+            f32::from(pixel[2]) / 255.0,
+        ];
+
+        // Wheels (`colorbalance`): additive tonal-region offsets
+        // weighted by `l = max + min` (ffmpeg `get_component`).
+        if !wheels_identity {
+            let l = rgb[0].max(rgb[1]).max(rgb[2]) + rgb[0].min(rgb[1]).min(rgb[2]);
+            let shadow_weight = ((0.333 - l) * 4.0 + 0.5).clamp(0.0, 1.0) * 0.7;
+            let mids_weight = ((l - 0.333) * 4.0 + 0.5).clamp(0.0, 1.0)
+                * ((1.0 - l - 0.333) * 4.0 + 0.5).clamp(0.0, 1.0)
+                * 0.7;
+            let highlight_weight = ((l + 0.333 - 1.0) * 4.0 + 0.5).clamp(0.0, 1.0) * 0.7;
+            for channel in 0..3 {
+                rgb[channel] = color_grade_clamp01(
+                    rgb[channel]
+                        + lift[channel] * shadow_weight
+                        + mids_offset[channel] * mids_weight
+                        + highlight_offset[channel] * highlight_weight,
+                );
+            }
+        }
+
+        // HSL: hue rotation, then saturation around luma plus the
+        // lightness offset (`eq` brightness), as in the chain.
+        if !hsl_identity {
+            if hue_shift_deg != 0.0 {
+                let (hue, saturation, lightness) =
+                    color_grade_rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+                let hue = (hue + hue_shift_deg / 360.0).rem_euclid(1.0);
+                rgb = color_grade_hsl_to_rgb(hue, saturation, lightness);
+                for channel in 0..3 {
+                    rgb[channel] = color_grade_clamp01(rgb[channel]);
+                }
+            }
+            if saturation_factor != 1.0 {
+                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                for channel in 0..3 {
+                    rgb[channel] = luma + (rgb[channel] - luma) * saturation_factor;
+                }
+            }
+            if lightness_offset != 0.0 {
+                for channel in 0..3 {
+                    rgb[channel] += lightness_offset;
+                }
+            }
+            for channel in 0..3 {
+                rgb[channel] = color_grade_clamp01(rgb[channel]);
+            }
+        }
+
+        // Curves: red-only LUT (see the function docs); green/blue
+        // and alpha are untouched by this stage.
+        let red = color_grade_to_byte(rgb[0]);
+        pixel[0] = if curves_active {
+            curve_lut[red as usize]
+        } else {
+            red
+        };
+        pixel[1] = color_grade_to_byte(rgb[1]);
+        pixel[2] = color_grade_to_byte(rgb[2]);
+    }
+    true
 }
 
 // --- clip colour-grade carrier conversions (T2550) -------------------------
@@ -7649,6 +7994,226 @@ LUT_3D_SIZE 2
             Some("curves=r='0/0 0.5/0.25 1/1'")
         );
         assert!(!curves_only.is_identity());
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_identity_is_byte_equal_noop() {
+        // Default grade: `true` and byte-for-byte untouched.
+        let source: [u8; 8] = [128, 128, 128, 255, 10, 20, 30, 40];
+        let mut frame = source;
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &ColorGradeState::default()));
+        assert_eq!(frame, source);
+
+        // Sanitized-to-neutral state takes the same no-op path:
+        // non-finite wheel/HSL fields fall back to neutral and an
+        // all-diagonal curve list is chain-identity.
+        let sanitized_neutral = ColorGradeState {
+            wheels: ColorWheels {
+                lift: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                gamma: [f32::NAN; 3],
+                gain: [f32::INFINITY; 3],
+            },
+            hsl: HslAdjustment {
+                hue_shift_deg: f64::NAN,
+                saturation: f64::INFINITY,
+                lightness: f64::NEG_INFINITY,
+            },
+            curves_points: vec![(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
+        };
+        assert!(sanitized_neutral.is_identity());
+        let mut frame = source;
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &sanitized_neutral));
+        assert_eq!(frame, source);
+
+        // The caller's state is never mutated (sanitization is on a
+        // clone): an out-of-range lift still applies clamped (black
+        // lifts) but the state keeps its original values.
+        let mut wild = ColorGradeState::default();
+        wild.wheels.lift = [5.0, 0.0, 0.0];
+        let mut black = [0_u8, 0, 0, 255];
+        assert!(apply_color_grade_rgba(&mut black, 1, 1, &wild));
+        assert!(black[0] > 0, "clamped lift still shifts black");
+        assert_eq!(wild.wheels.lift, [5.0, 0.0, 0.0], "state not mutated");
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_lift_only_shifts_blacks() {
+        // `colorbalance` shadow offsets weighted by ffmpeg's
+        // `l = max + min` rule: at black (l = 0) the shadow weight
+        // is the full 0.7 scale, so lift 0.2/0.1 land as 36/18;
+        // at white (l = 2) the shadow weight is 0, so whites are
+        // untouched by a lift-only grade. Alpha never moves.
+        let grade = ColorGradeState {
+            wheels: ColorWheels { lift: [0.2, 0.1, 0.0], ..ColorWheels::default() },
+            ..ColorGradeState::default()
+        };
+        let mut frame = [0_u8, 0, 0, 255, 255, 255, 255, 200];
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &grade));
+        assert_eq!(frame, [36, 18, 0, 255, 255, 255, 255, 200]);
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_gain_scales_whites() {
+        // Gain acts through the emitted highlight offset
+        // (`gain - 1`) at ffmpeg's 0.7 highlight weight: at full
+        // white (l = 2, weight 0.7) red gain 0.5 moves 255 by
+        // -0.5 * 0.7 to 166 (the builder's white anchor: a white
+        // highlight moves by exactly the offset, scaled by the
+        // filter's tonal weight), and a 128 grey (l ~= 1.0, same
+        // weight) drops to 39. Untouched channels stay put.
+        let grade = ColorGradeState {
+            wheels: ColorWheels { gain: [0.5, 1.0, 1.0], ..ColorWheels::default() },
+            ..ColorGradeState::default()
+        };
+        let mut frame = [255_u8, 255, 255, 255, 128, 128, 128, 90];
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &grade));
+        assert_eq!(frame, [166, 255, 255, 255, 39, 128, 128, 90]);
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_gamma_midtone_direction() {
+        // Gamma follows the native builder, not the web shader's
+        // reciprocal pow: the emitted mids offset is
+        // `0.5^gamma - 0.5`, so gamma 2 adds -0.25 (x0.7 mids
+        // weight at a 64 grey, l ~= 0.502) and darkens 64 -> 19,
+        // while gamma 0.5 adds +0.2071 and brightens 64 -> 101.
+        // (Anchors from `wheels_filter_chain_exact_hand_cases`:
+        // gamma 2 -> rm=-0.25, gamma 0.5 -> bm=0.2071.)
+        let source = [64_u8, 64, 64, 255];
+        let mut darkens = source;
+        let grade2 = ColorGradeState {
+            wheels: ColorWheels { gamma: [2.0, 2.0, 2.0], ..ColorWheels::default() },
+            ..ColorGradeState::default()
+        };
+        assert!(apply_color_grade_rgba(&mut darkens, 1, 1, &grade2));
+        assert_eq!(darkens, [19, 19, 19, 255]);
+        assert!(darkens[0] < source[0], "gamma > 1 lowers midtones");
+
+        let mut brightens = source;
+        let grade_half = ColorGradeState {
+            wheels: ColorWheels { gamma: [0.5, 0.5, 0.5], ..ColorWheels::default() },
+            ..ColorGradeState::default()
+        };
+        assert!(apply_color_grade_rgba(&mut brightens, 1, 1, &grade_half));
+        assert_eq!(brightens, [101, 101, 101, 255]);
+        assert!(brightens[0] > source[0], "gamma < 1 raises midtones");
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_curves_diagonal_and_s_curve_red_only() {
+        // Identity diagonal: chain-identity, so the frame is
+        // returned `true` and unchanged.
+        let source: [u8; 8] = [64, 64, 64, 255, 191, 128, 7, 80];
+        let diagonal = ColorGradeState {
+            curves_points: vec![(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
+            ..ColorGradeState::default()
+        };
+        let mut frame = source;
+        assert!(apply_color_grade_rgba(&mut frame, 2, 1, &diagonal));
+        assert_eq!(frame, source);
+
+        // S-curve through (0.25, 0.05) / (0.75, 0.95), piecewise-
+        // linear LUT: 64 -> 13 (pulled down), 191 -> 242 (pushed
+        // up), endpoints fixed. The curve stage mirrors the
+        // chain's `curves=r=` exactly, so green/blue are unchanged
+        // by it (documented red-only asymmetry vs the web master
+        // curve) and alpha never moves.
+        let s_curve = ColorGradeState {
+            curves_points: vec![(0.0, 0.0), (0.25, 0.05), (0.75, 0.95), (1.0, 1.0)],
+            ..ColorGradeState::default()
+        };
+        let mut frame = [
+            0_u8, 10, 20, 255, //
+            64, 64, 64, 255, //
+            191, 191, 191, 255, //
+            255, 30, 40, 128,
+        ];
+        assert!(apply_color_grade_rgba(&mut frame, 4, 1, &s_curve));
+        assert_eq!(
+            frame,
+            [
+                0, 10, 20, 255, //
+                13, 64, 64, 255, //
+                242, 191, 191, 255, //
+                255, 30, 40, 128,
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_hsl_saturation_zero_factor_is_grayscale() {
+        // Chain semantics: `eq` saturation factor is
+        // `1 + saturation`, so the offset -1.0 (factor 0) collapses
+        // every channel onto the Rec.709 luma
+        // (0.2126*200 + 0.7152*100 + 0.0722*50 = 117.65 -> 118).
+        let grade = ColorGradeState {
+            hsl: HslAdjustment { saturation: -1.0, ..HslAdjustment::default() },
+            ..ColorGradeState::default()
+        };
+        let mut frame = [200_u8, 100, 50, 255];
+        assert!(apply_color_grade_rgba(&mut frame, 1, 1, &grade));
+        assert_eq!(frame, [118, 118, 118, 255]);
+
+        // Lightness is the `eq` brightness offset added to every
+        // channel: +0.25 on a 100 grey -> 100 + 63.75 -> 164.
+        let grade = ColorGradeState {
+            hsl: HslAdjustment { lightness: 0.25, ..HslAdjustment::default() },
+            ..ColorGradeState::default()
+        };
+        let mut frame = [100_u8, 100, 100, 255];
+        assert!(apply_color_grade_rgba(&mut frame, 1, 1, &grade));
+        assert_eq!(frame, [164, 164, 164, 255]);
+
+        // Hue is the chain's leading `hue=h=` segment, as an HSL
+        // hue shift: +120 degrees rotates pure red to pure green.
+        let grade = ColorGradeState {
+            hsl: HslAdjustment { hue_shift_deg: 120.0, ..HslAdjustment::default() },
+            ..ColorGradeState::default()
+        };
+        let mut frame = [255_u8, 0, 0, 255];
+        assert!(apply_color_grade_rgba(&mut frame, 1, 1, &grade));
+        assert_eq!(frame, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn apply_color_grade_rgba_bad_dims_false_and_untouched() {
+        // Mirror of the white-balance contract: validation runs
+        // before the identity shortcut, so bad dimensions are
+        // `false` (never a no-op `true`) and nothing mutates.
+        let grade = ColorGradeState {
+            wheels: ColorWheels { lift: [0.2, 0.0, 0.0], ..ColorWheels::default() },
+            ..ColorGradeState::default()
+        };
+        let source: [u8; 8] = [128, 128, 128, 255, 10, 20, 30, 40];
+
+        for (width, height) in [(0, 1), (2, 0), (0, 0)] {
+            let mut frame = source;
+            assert!(!apply_color_grade_rgba(&mut frame, width, height, &grade));
+            assert_eq!(frame, source, "{width}x{height}");
+        }
+
+        // Length mismatch, both directions (exact-frame contract).
+        let mut short = [128_u8, 128, 128, 255];
+        assert!(!apply_color_grade_rgba(&mut short, 2, 1, &grade));
+        assert_eq!(short, [128, 128, 128, 255]);
+        let mut long = source;
+        assert!(!apply_color_grade_rgba(&mut long, 1, 1, &grade));
+        assert_eq!(long, source);
+
+        // Overflowing dimensions are rejected before any mutation.
+        let mut frame = source;
+        assert!(!apply_color_grade_rgba(&mut frame, u32::MAX, u32::MAX, &grade));
+        assert_eq!(frame, source);
+
+        // Identity grade does not rescue bad dimensions.
+        let mut frame = source;
+        assert!(!apply_color_grade_rgba(
+            &mut frame,
+            2,
+            2,
+            &ColorGradeState::default()
+        ));
+        assert_eq!(frame, source);
     }
 
     #[test]

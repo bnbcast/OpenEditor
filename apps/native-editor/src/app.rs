@@ -1379,6 +1379,37 @@ fn app_shortcut_for(key: egui::Key, modifiers: egui::Modifiers) -> Option<AppSho
     }
 }
 
+/// Classify a key press as a split-edit extend chord (T2573):
+/// exact-`Alt` `J`/`L` only, dispatched by
+/// [`NativeEditorApp::poll_split_edit_key`] to
+/// `timeline_ops::split_edit_extend_to` (T2570).
+///
+/// Plain `J`/`L` stay shuttle in `transport::shuttle_key_for`, which
+/// rejects any Alt press and leaves `Alt+J`/`Alt+L` unconsumed for
+/// this handler; `Ctrl`+`J` stays `ToggleCollab` via
+/// [`app_shortcut_for`] (command required, Alt rejected there — the
+/// mirror image of the `!ctrl`/`!command`/`!mac_cmd` rejection here),
+/// so the two `J` chords can never collide. Shift also disqualifies
+/// (`Shift+L` is transport's loop toggle, `Shift+J` a no-op there).
+fn split_edit_direction_for_chord(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> Option<crate::timeline_ops::SplitEditDirection> {
+    if !modifiers.alt
+        || modifiers.shift
+        || modifiers.ctrl
+        || modifiers.command
+        || modifiers.mac_cmd
+    {
+        return None;
+    }
+    match key {
+        egui::Key::J => Some(crate::timeline_ops::SplitEditDirection::J),
+        egui::Key::L => Some(crate::timeline_ops::SplitEditDirection::L),
+        _ => None,
+    }
+}
+
 /// Whether `focused` is a timeline widget whose Left/Right arrows
 /// belong to transport/timeline, not egui spatial focus navigation
 /// (T2276, audit P0 #3): the canvas, the ruler, or a clip.
@@ -2446,6 +2477,34 @@ pub(crate) fn white_balance_params(
         sanitized.kelvin.to_bits(),
         u64::from(sanitized.tint.to_bits()),
     )
+}
+
+/// Whether the CPU colour-grade preview apply should run at all
+/// (T2577): exactly when `state` is non-identity per
+/// `crate::color::ColorGradeState::is_identity` (identity wheels,
+/// HSL and curves after sanitization). This cheap gate mirrors
+/// [`white_balance_preview_should_apply`] and runs before any frame
+/// fingerprint or clone in `central_preview_ui`, so the default
+/// panel state is a byte-identical no-op. Pure.
+pub(crate) fn color_grade_preview_should_apply(
+    state: &crate::color::ColorGradeState,
+) -> bool {
+    !state.is_identity()
+}
+
+/// Sanitized colour-grade parameter snapshot for the preview
+/// fingerprint guard (T2577): a sanitized clone of the panel state,
+/// stored as `grade_applied_params` (the [`crate::color::ColorGradeState`]
+/// snapshot itself, unlike the WB `(u64, u64)` bits tuple).
+/// Sanitizing first mirrors `apply_color_grade_rgba`'s own
+/// sanitization, so a non-finite or out-of-range stored value
+/// snapshots as the grade it will actually apply as. Pure.
+pub(crate) fn color_grade_params(
+    state: &crate::color::ColorGradeState,
+) -> crate::color::ColorGradeState {
+    let mut sanitized = state.clone();
+    sanitized.sanitize();
+    sanitized
 }
 
 /// Preview header monitor tab (T2291, web `MonitorTab` parity): which
@@ -4130,9 +4189,11 @@ pub struct NativeEditorApp {
     /// per selected clip in `reconcile_inspector` from its typed
     /// `color_grading` carrier (T2550,
     /// `color_grade_state_from_color_grading`), reset on
-    /// no-selection there and on project rebuild. Not applied to
-    /// preview/export yet (the lib builders are export-filter only;
-    /// see the honest label in `color_window`).
+    /// no-selection there and on project rebuild. T2577: applied to
+    /// the retained preview frame in `central_preview_ui` (CPU,
+    /// identity-gated, via `color::apply_color_grade_rgba`) between
+    /// the white-balance and LUT blocks — see the three
+    /// `grade_applied_*` fields below.
     color_grade_state: crate::color::ColorGradeState,
     /// Last-seeded white-balance snapshot `(kelvin, tint)` for the
     /// T2552 write-back diff (sanitized panel values captured at
@@ -4193,6 +4254,28 @@ pub struct NativeEditorApp {
     /// state's current parameters blocks re-grading in place (see
     /// the `params_changed` limitation in `central_preview_ui`).
     pub wb_applied_params: Option<(u64, u64)>,
+    /// Fingerprint of the retained source frame last colour-graded
+    /// in place by `central_preview_ui` (T2577; the T2542 WB guard
+    /// mirrored): retained-frame fingerprint before the grade clone
+    /// overwrites it via `PreviewPane::set_program_frame_rgba` (the
+    /// WB+grade composition so far — the source bytes are the WB
+    /// output when WB applied earlier in the same pass); `None`
+    /// until the first guarded apply. Reset with the panel state in
+    /// `blank`, `rebuild_from_project` and the `reconcile_inspector`
+    /// no-selection / out-of-range branches (T2577).
+    pub grade_applied_source_fp: Option<u64>,
+    /// Fingerprint of the colour-graded pixels installed by that
+    /// same apply (before install): a later frame fingerprinting to
+    /// this value is the already-graded frame and must not be
+    /// re-graded (double-apply guard); `None` until the first
+    /// guarded apply.
+    pub grade_applied_graded_fp: Option<u64>,
+    /// Snapshot of the colour-grade parameters at that apply
+    /// (`color_grade_params`: a sanitized `ColorGradeState` clone);
+    /// `None` until the first guarded apply. A mismatch against the
+    /// panel state's current parameters blocks re-grading in place
+    /// (see the `params_changed` limitation in `central_preview_ui`).
+    pub grade_applied_params: Option<crate::color::ColorGradeState>,
     effects_open: bool,
     speed_open: bool,
     color_open: bool,
@@ -4561,6 +4644,9 @@ impl NativeEditorApp {
             wb_applied_source_fp: None,
             wb_applied_graded_fp: None,
             wb_applied_params: None,
+            grade_applied_source_fp: None,
+            grade_applied_graded_fp: None,
+            grade_applied_params: None,
             effects_open: false,
             speed_open: false,
             color_open: false,
@@ -8612,9 +8698,10 @@ impl NativeEditorApp {
     ///
     /// Colour grade section (T2542): hosted below via
     /// `color::render_color_grade_section` over `color_grade_state`.
-    /// The lib's wheels/HSL/curves builders are export-filter only
-    /// (`color_grade_filter_chain`) with no CPU preview apply, and
-    /// no export threading exists yet — hence the honest label.
+    /// T2577: the grade now applies to the retained preview frame
+    /// in `central_preview_ui` (CPU, identity-gated
+    /// `color::apply_color_grade_rgba`, fingerprint-guarded) — the
+    /// honest label below reflects that preview-only reach.
     ///
     /// LUT picker (T1978 mount of T1744): the section below renders
     /// `lut_picker` after the WB controls; its "Choose LUT file…"
@@ -8652,7 +8739,7 @@ impl NativeEditorApp {
                 ui.label(
                     egui::RichText::new(
                         "White balance applies to the preview; not yet to export. \
-                         Color grade is not applied yet.",
+                         Color grade applies to the preview.",
                     )
                     .weak(),
                 );
@@ -15690,6 +15777,12 @@ impl NativeEditorApp {
         // with the panels above (they reseed per selected clip).
         self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
         self.color_seed_grade = crate::color::ColorGradeState::default();
+        // T2577: the colour-grade preview fingerprint triple resets
+        // with the panel state on project switch (no guarded apply
+        // has run against the new project's frames yet).
+        self.grade_applied_source_fp = None;
+        self.grade_applied_graded_fp = None;
+        self.grade_applied_params = None;
         self.shape_overlay_clips.clear();
         self.shape_selected = None;
         // T1727: a project rebuild closes any template preview (its
@@ -18328,6 +18421,11 @@ impl NativeEditorApp {
             // panels (no clip, no carrier to diff against).
             self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
             self.color_seed_grade = crate::color::ColorGradeState::default();
+            // T2577: the colour-grade preview fingerprint triple
+            // resets with the panels (no selection, nothing graded).
+            self.grade_applied_source_fp = None;
+            self.grade_applied_graded_fp = None;
+            self.grade_applied_params = None;
             return;
         };
         if idx >= self.timeline_clips.len() {
@@ -18342,6 +18440,11 @@ impl NativeEditorApp {
             self.color_grade_state = crate::color::ColorGradeState::default();
             self.color_seed_wb = (crate::color::WHITE_BALANCE_DEFAULT_KELVIN, 0.0);
             self.color_seed_grade = crate::color::ColorGradeState::default();
+            // T2577: the colour-grade preview fingerprint triple
+            // resets with the panels (out-of-range selection).
+            self.grade_applied_source_fp = None;
+            self.grade_applied_graded_fp = None;
+            self.grade_applied_params = None;
             return;
         }
         let identity = self.inspector_seed_identity(idx);
@@ -20399,6 +20502,93 @@ impl NativeEditorApp {
         };
         self.selected_clip = Some(idx);
         self.switch_selected_clip_angle(&angle.id);
+    }
+
+    /// Alt+J / Alt+L split-edit extend to the playhead (T2573; web
+    /// Alt+J/L cut chords over the T2570
+    /// `timeline_ops::split_edit_extend_to` core): exact-Alt `J`
+    /// extends the outgoing (left) edit, `L` the incoming (right)
+    /// edit, to the canonical transport playhead. Mirrors the
+    /// [`Self::poll_multicam_angle_key`] poll pattern: editor screen
+    /// only, text-edit focus gates the keys (the letters stay
+    /// ordinary text in a field), OS repeats never match, and the
+    /// press is read-only — not consumed, because
+    /// `transport::shuttle_key_for` already reserves `Alt+J`/`Alt+L`
+    /// (it rejects any Alt press, leaving them unconsumed) while
+    /// plain `J`/`L` keep shuttling there. Polled from `update()`
+    /// after `handle_app_shortcuts` (whose `Ctrl+J` ToggleCollab
+    /// chord is modifier-distinct: see
+    /// [`split_edit_direction_for_chord`]).
+    fn poll_split_edit_key(&mut self, ctx: &egui::Context) {
+        if !self.screen.is_editor() {
+            return;
+        }
+        if shortcuts_help::focused_widget_is_text_edit(ctx) {
+            return;
+        }
+        let direction = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => split_edit_direction_for_chord(*key, *modifiers),
+                _ => None,
+            })
+        });
+        if let Some(direction) = direction {
+            self.apply_split_edit_extend(direction);
+        }
+    }
+
+    /// Apply one split-edit extend (`Alt+J`/`Alt+L`, T2573) at the
+    /// canonical playhead and land the outcome on
+    /// `status_line`/dirty/undo exactly as the brief specifies:
+    /// `Extended` re-syncs the undo clips and marks dirty (the op is
+    /// net-zero in slice length, so no `clip_media` follow-through
+    /// is owed — unlike `apply_split_result`'s split inserts);
+    /// `Refused` surfaces the op's web-verbatim message untouched;
+    /// `NoOp` explains that the edit already sits at the playhead
+    /// (or cannot extend further). The outcome carries no edge
+    /// face, so the status word derives from the direction per the
+    /// T2570 semantics (`J` → outgoing, `L` → incoming) and names
+    /// the requested playhead.
+    fn apply_split_edit_extend(
+        &mut self,
+        direction: crate::timeline_ops::SplitEditDirection,
+    ) {
+        let playhead = self.transport.playhead_sec as f32;
+        let locked_tracks = self.locked_track_indices();
+        let outcome = crate::timeline_ops::split_edit_extend_to(
+            &mut self.timeline_clips,
+            self.selected_clip,
+            playhead,
+            direction,
+            self.timeline.linked_selection,
+            &locked_tracks,
+        );
+        match outcome {
+            crate::timeline_ops::SplitEditOutcome::Extended { .. } => {
+                let dir_word = match direction {
+                    crate::timeline_ops::SplitEditDirection::J => "outgoing",
+                    crate::timeline_ops::SplitEditDirection::L => "incoming",
+                };
+                self.sync_undo_clips_from_timeline();
+                self.mark_dirty();
+                self.status_line =
+                    format!("Split edit: extended {dir_word} edit to {playhead:.2}s");
+            }
+            crate::timeline_ops::SplitEditOutcome::Refused(message) => {
+                self.status_line = message;
+            }
+            crate::timeline_ops::SplitEditOutcome::NoOp => {
+                self.status_line =
+                    "The edit is already at the playhead, or can't extend any further."
+                        .to_string();
+            }
+        }
     }
 
     /// Re-assert the timeline focus lock for the currently focused
@@ -22595,10 +22785,11 @@ impl NativeEditorApp {
 
             // White-balance preview guarded apply (T2542, MIGRATION
             // 3.5.4): the same clone-transform-install pattern as the
-            // LUT block below, placed immediately before it so the
-            // composition order is WB -> LUT (the
-            // `color::apply_color_grade` order). The app owns this
-            // hand-off: clone the retained frame bytes
+            // grade and LUT blocks below, placed immediately before
+            // them so the composition order is WB -> grade -> LUT
+            // (the `color::apply_color_grade_rgba` / export segment
+            // order; T2577 inserted the grade stage). The app owns
+            // this hand-off: clone the retained frame bytes
             // (`PreviewPane::frame_rgba`), transform the clone with
             // `color::apply_white_balance_rgba`, install it via
             // `PreviewPane::set_program_frame_rgba` (which re-uploads
@@ -22612,11 +22803,15 @@ impl NativeEditorApp {
             // against already-graded pixels is reported, not
             // re-graded (the LUT `params_changed` limitation — the
             // source bytes were overwritten in place; the next new
-            // frame grades under the new parameters). One extra
-            // cross-check: a frame fingerprinting to
-            // `lut_applied_graded_fp` is the finished WB+LUT
-            // composition, so WB must also skip it — otherwise the
-            // two in-place graders would compound on every repaint.
+            // frame grades under the new parameters). Two extra
+            // cross-checks (T2577 extends the original LUT one): a
+            // frame fingerprinting to `grade_applied_graded_fp` is
+            // the finished WB+grade composition, and one
+            // fingerprinting to `lut_applied_graded_fp` is the
+            // finished WB+grade+LUT composition — WB must skip both,
+            // otherwise the in-place graders would compound on every
+            // repaint (see the fingerprint-chain note on the grade
+            // block below).
             // Cost note: like the LUT block, the fingerprint hashes
             // the full retained frame per repaint while WB is
             // non-identity (the preview.rs cadence guidance); the
@@ -22635,6 +22830,7 @@ impl NativeEditorApp {
                         self.wb_applied_graded_fp,
                         params_changed,
                     ) && Some(fp) != self.lut_applied_graded_fp
+                        && Some(fp) != self.grade_applied_graded_fp
                     {
                         // Clone the retained bytes first (owned, so
                         // no borrow of `preview` is live across the
@@ -22670,9 +22866,113 @@ impl NativeEditorApp {
                         }
                     } else {
                         // Already graded in place, composed under the
+                        // grade/LUT, or params changed on
+                        // already-graded pixels: report only, never
+                        // grade again.
+                        ui.label("White balance active");
+                    }
+                }
+            }
+
+            // Colour-grade preview guarded apply (T2577): the same
+            // clone-transform-install pattern as the WB block above,
+            // placed immediately after it and before the LUT block
+            // so the composition order is WB -> grade -> LUT (the
+            // `color::apply_color_grade_rgba` doc order, matching
+            // the export segment order). The app owns this
+            // hand-off: clone the retained frame bytes
+            // (`PreviewPane::frame_rgba`), transform the clone with
+            // `color::apply_color_grade_rgba`, install it via
+            // `PreviewPane::set_program_frame_rgba` (which re-uploads
+            // the texture and retains the graded pixels) — no
+            // `preview.rs` seam is needed. Guards, mirroring T2542:
+            // the cheap identity gate
+            // (`color_grade_preview_should_apply`) runs first, so an
+            // identity grade never fingerprints or clones; then the
+            // fingerprint triple (`grade_applied_*`, params = the
+            // sanitized `ColorGradeState` snapshot from
+            // `color_grade_params`) blocks double-apply on the
+            // already-graded pixels, and a parameter change against
+            // already-graded pixels is reported, not re-graded (the
+            // `params_changed` limitation — the source bytes were
+            // overwritten in place; the next new frame grades under
+            // the new parameters). One extra cross-check, mirroring
+            // the WB block's: a frame fingerprinting to
+            // `lut_applied_graded_fp` is the finished
+            // WB+grade+LUT composition, so the grade must also skip
+            // it — otherwise the graders would compound on every
+            // repaint.
+            //
+            // Fingerprint chain (no compounding loop): within one
+            // pass WB fingerprints the raw source and installs the
+            // WB pixels (`wb_applied_graded_fp`); this block then
+            // fingerprints those WB pixels as its source and
+            // installs the grade pixels (`grade_applied_graded_fp`);
+            // the LUT block fingerprints the grade pixels as its
+            // source and installs the LUT pixels
+            // (`lut_applied_graded_fp`). On the next repaint the
+            // retained fingerprint is the LUT output (or the grade
+            // output when no LUT ran): WB skips both downstream
+            // graded fingerprints, this block skips the LUT graded
+            // fingerprint (and its own source/graded pair via
+            // `lut_should_apply`), and the LUT block skips its own
+            // graded fingerprint — each stage therefore sees either
+            // a genuinely new source frame or a finished composition
+            // it must not re-grade. Cost note: like the WB/LUT
+            // blocks, the fingerprint hashes the full retained frame
+            // per repaint while the grade is non-identity; the
+            // identity gate keeps the common case free.
+            if color_grade_preview_should_apply(&self.color_grade_state) {
+                if let Some(fp) = crate::preview::retained_frame_fingerprint(&self.preview) {
+                    let params = color_grade_params(&self.color_grade_state);
+                    let params_changed = self
+                        .grade_applied_params
+                        .as_ref()
+                        .map_or(false, |applied| *applied != params)
+                        && self.grade_applied_source_fp.is_some();
+                    if lut_should_apply(
+                        fp,
+                        self.grade_applied_source_fp,
+                        self.grade_applied_graded_fp,
+                        params_changed,
+                    ) && Some(fp) != self.lut_applied_graded_fp
+                    {
+                        // Clone the retained bytes first (owned, so
+                        // no borrow of `preview` is live across the
+                        // install below), then transform the clone.
+                        let mut graded = match self.preview.frame_rgba() {
+                            Some((bytes, _, _)) => bytes.to_vec(),
+                            None => Vec::new(),
+                        };
+                        let dims = match self.preview.frame_rgba() {
+                            Some((_, width, height)) => Some((width, height)),
+                            None => None,
+                        };
+                        if let Some((width, height)) = dims {
+                            if crate::color::apply_color_grade_rgba(
+                                &mut graded,
+                                width,
+                                height,
+                                &self.color_grade_state,
+                            ) {
+                                let graded_fp = crate::preview::frame_fingerprint(
+                                    &graded, width, height,
+                                );
+                                if self
+                                    .preview
+                                    .set_program_frame_rgba(ctx, &graded, width, height)
+                                {
+                                    self.grade_applied_source_fp = Some(fp);
+                                    self.grade_applied_graded_fp = Some(graded_fp);
+                                    self.grade_applied_params = Some(params);
+                                }
+                            }
+                        }
+                    } else {
+                        // Already graded in place, composed under the
                         // LUT, or params changed on already-graded
                         // pixels: report only, never grade again.
-                        ui.label("White balance active");
+                        ui.label("Color grade active — applies on next frame");
                     }
                 }
             }
@@ -22694,6 +22994,22 @@ impl NativeEditorApp {
             // does not re-grade in place — the status label reports
             // instead, until a new source frame is applied under a
             // snapshot that matches the picker again.
+            //
+            // Fingerprint chain (T2577): this block runs last in the
+            // WB -> grade -> LUT composition, so its source
+            // fingerprint is the current retained frame — the grade
+            // output (`grade_applied_graded_fp`) when a grade applied
+            // earlier this pass, the WB output when the grade is
+            // identity, or the raw source when both are identity.
+            // No separate grade cross-guard is needed here: unlike
+            // the upstream WB/grade blocks (which must skip the
+            // finished downstream compositions), the LUT installs on
+            // whatever the upstream blocks produced this pass, and
+            // `lut_should_apply` already blocks the finished pixels
+            // (`lut_applied_graded_fp`) on later repaints — when the
+            // LUT is inactive the WB guard's
+            // `grade_applied_graded_fp` cross-check covers the
+            // WB+grade output instead.
             if self.lut_picker.is_active() {
                 if let Some(fp) = crate::preview::retained_frame_fingerprint(&self.preview) {
                     let params = (
@@ -23376,6 +23692,11 @@ impl eframe::App for NativeEditorApp {
         // chords above require a command modifier and bind letters
         // only, never digits.
         self.poll_multicam_angle_key(ctx);
+        // T2573: Alt+J/Alt+L split-edit extend (exact-Alt only; the
+        // poll gates screen/text-focus itself). No chord conflict:
+        // plain J/L stay transport shuttle and Ctrl+J stays
+        // ToggleCollab in `handle_app_shortcuts` above.
+        self.poll_split_edit_key(ctx);
 
         match self.screen {
             welcome::AppScreen::Welcome => {
@@ -32038,6 +32359,105 @@ mod tests {
     }
 
     #[test]
+    fn color_grade_preview_gate_identity_vs_nondefault() {
+        // T2577: the app-level colour-grade transform gate is
+        // exactly non-identity grade state — the default (identity
+        // wheels/HSL/curves) never transforms, a lift-only wheels
+        // edit (or an HSL saturation offset) does, and non-finite
+        // fields sanitize to neutral (no transform), mirroring
+        // `white_balance_preview_gate_identity_vs_nondefault`.
+        let default = crate::color::ColorGradeState::default();
+        assert!(!color_grade_preview_should_apply(&default));
+
+        let mut lift_only = crate::color::ColorGradeState::default();
+        lift_only.wheels.lift[0] = 0.25;
+        assert!(color_grade_preview_should_apply(&lift_only));
+
+        let mut saturated = crate::color::ColorGradeState::default();
+        saturated.hsl.saturation = 0.5;
+        assert!(color_grade_preview_should_apply(&saturated));
+
+        let mut non_finite = crate::color::ColorGradeState::default();
+        non_finite.wheels.lift = [f32::NAN; 3];
+        non_finite.wheels.gamma = [f32::INFINITY; 3];
+        non_finite.wheels.gain = [f32::NAN; 3];
+        non_finite.hsl.saturation = f64::NAN;
+        assert!(!color_grade_preview_should_apply(&non_finite));
+    }
+
+    #[test]
+    fn color_grade_params_snapshot_sanitizes_and_tracks_edits() {
+        // T2577: the fingerprint-guard parameter snapshot is a
+        // sanitized `ColorGradeState` clone — defaults snapshot
+        // stably (and equal the identity default), a lift edit
+        // changes the snapshot (the `params_changed` signal),
+        // non-finite state snapshots as the identity it applies
+        // as, and out-of-range values snapshot clamped.
+        let default = crate::color::ColorGradeState::default();
+        let base = color_grade_params(&default);
+        assert_eq!(base, default);
+        assert_eq!(base, color_grade_params(&default));
+
+        let mut lift_only = crate::color::ColorGradeState::default();
+        lift_only.wheels.lift[1] = 0.1;
+        assert_ne!(base, color_grade_params(&lift_only));
+
+        let mut non_finite = crate::color::ColorGradeState::default();
+        non_finite.wheels.lift[0] = f32::NAN;
+        non_finite.hsl.lightness = f64::INFINITY;
+        assert_eq!(base, color_grade_params(&non_finite));
+
+        let mut wild = crate::color::ColorGradeState::default();
+        wild.wheels.lift[0] = 5.0;
+        assert_eq!(color_grade_params(&wild).wheels.lift[0], 1.0);
+    }
+
+    #[test]
+    fn color_grade_applied_triple_resets_on_seed_resets_and_rebuild() {
+        // T2577: the colour-grade preview fingerprint triple starts
+        // empty in `blank()` and resets wherever the panel state
+        // resets — no-selection and out-of-range
+        // `reconcile_inspector` branches, and project rebuild — so
+        // no stale apply is ever attributed to a reseeded panel.
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        assert_eq!(app.grade_applied_source_fp, None);
+        assert_eq!(app.grade_applied_graded_fp, None);
+        assert_eq!(app.grade_applied_params, None);
+
+        let seed_recorded_apply = |app: &mut NativeEditorApp| {
+            app.grade_applied_source_fp = Some(10);
+            app.grade_applied_graded_fp = Some(11);
+            app.grade_applied_params = Some(crate::color::ColorGradeState::default());
+        };
+
+        seed_recorded_apply(&mut app);
+        app.selected_clip = None;
+        app.reconcile_inspector();
+        assert_eq!(app.grade_applied_source_fp, None, "no selection");
+        assert_eq!(app.grade_applied_graded_fp, None, "no selection");
+        assert_eq!(app.grade_applied_params, None, "no selection");
+
+        seed_recorded_apply(&mut app);
+        app.selected_clip = Some(999);
+        app.reconcile_inspector();
+        assert_eq!(
+            app.grade_applied_source_fp, None,
+            "out-of-range selection"
+        );
+        assert_eq!(
+            app.grade_applied_graded_fp, None,
+            "out-of-range selection"
+        );
+        assert_eq!(app.grade_applied_params, None, "out-of-range selection");
+
+        seed_recorded_apply(&mut app);
+        app.rebuild_from_project();
+        assert_eq!(app.grade_applied_source_fp, None, "project rebuild");
+        assert_eq!(app.grade_applied_graded_fp, None, "project rebuild");
+        assert_eq!(app.grade_applied_params, None, "project rebuild");
+    }
+
+    #[test]
     fn color_grade_state_seeds_identity_per_selection() {
         // T2542: the grade panel state is a per-clip view seeded to
         // identity in the seeding branch (no model carrier to seed
@@ -32053,6 +32473,10 @@ mod tests {
         assert_eq!(blank.wb_applied_source_fp, None);
         assert_eq!(blank.wb_applied_graded_fp, None);
         assert_eq!(blank.wb_applied_params, None);
+        // T2577: no colour-grade guarded apply has run yet either.
+        assert_eq!(blank.grade_applied_source_fp, None);
+        assert_eq!(blank.grade_applied_graded_fp, None);
+        assert_eq!(blank.grade_applied_params, None);
 
         let (mut app, _, _) = app_with_effects_model_clips();
         app.color_grade_state.hsl.saturation = 0.5;
@@ -35671,6 +36095,92 @@ mod tests {
     }
 
     #[test]
+    fn color_grade_preview_guarded_apply_no_double_apply() {
+        // T2577 headless mount (the T2051 LUT fixture pattern
+        // above): a non-identity seeded grade state
+        // `central_preview_ui`-applies to the retained frame on the
+        // first preview render — the retained pixels become exactly
+        // the `color::apply_color_grade_rgba` output and the
+        // `grade_applied_*` triple records the apply — and the
+        // pixel bytes are stable after that first apply (no
+        // double-apply on the second render).
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        // Lift-only grade by hand: it changes dark pixels (the
+        // shadow weight), so the retained-frame assertions below
+        // distinguish guarded apply from skip-apply and from an
+        // identity no-op.
+        app.color_grade_state.wheels.lift = [0.25, 0.0, 0.0];
+        assert!(color_grade_preview_should_apply(&app.color_grade_state));
+        let graded_state = app.color_grade_state.clone();
+
+        let ctx = egui::Context::default();
+        let rgba: Vec<u8> = (0..16).collect();
+        assert!(app.preview.set_program_frame_rgba(&ctx, &rgba, 2, 2));
+        assert_eq!(app.preview.frame_rgba(), Some((rgba.as_slice(), 2, 2)));
+        let mut expected_graded = rgba.clone();
+        assert!(crate::color::apply_color_grade_rgba(
+            &mut expected_graded,
+            2,
+            2,
+            &graded_state,
+        ));
+        assert_ne!(
+            expected_graded, rgba,
+            "lift-only grade changes the source pixels"
+        );
+        let mut after_first: Option<Vec<u8>> = None;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.central_preview_ui(ctx),
+            );
+            if after_first.is_none() {
+                assert_eq!(
+                    app.preview.frame_rgba(),
+                    Some((expected_graded.as_slice(), 2, 2)),
+                    "first preview render grades the retained frame in place"
+                );
+                after_first = Some(
+                    app.preview
+                        .frame_rgba()
+                        .expect("graded frame retained")
+                        .0
+                        .to_vec(),
+                );
+            }
+        }
+        assert_eq!(
+            app.preview.frame_rgba(),
+            Some((expected_graded.as_slice(), 2, 2)),
+            "second preview render must not double-apply the grade"
+        );
+        assert_eq!(
+            app.preview.frame_rgba().map(|(pixels, _, _)| pixels.to_vec()),
+            after_first,
+            "pixel bytes are stable after the first guarded apply"
+        );
+        assert_eq!(
+            app.grade_applied_source_fp,
+            Some(crate::preview::frame_fingerprint(&rgba, 2, 2))
+        );
+        assert_eq!(
+            app.grade_applied_graded_fp,
+            Some(crate::preview::frame_fingerprint(&expected_graded, 2, 2))
+        );
+        assert_eq!(
+            app.grade_applied_params,
+            Some(color_grade_params(&graded_state))
+        );
+        assert_eq!(app.color_grade_state, graded_state);
+    }
+
+    #[test]
     fn update_mcp_mirrors_timeline_clips_before_lock() {
         // T1348: `update_mcp` projects mirror clips into the shared
         // snapshot (index/label/start/duration). T1877 follow-up:
@@ -37963,6 +38473,298 @@ mod tests {
             app.status_line,
             "Choose a format or open a recent project."
         );
+    }
+
+    #[test]
+    fn split_edit_direction_classifier_is_exact_alt_jl_only() {
+        // T2573 classifier table: exact-Alt J/L are the split-edit
+        // chords; plain J/L stay transport shuttle, Ctrl+J stays
+        // ToggleCollab, and every compounded modifier disqualifies.
+        use egui::Modifiers;
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_ctrl = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let alt_command = Modifiers {
+            alt: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let alt_mac_cmd = Modifiers {
+            alt: true,
+            mac_cmd: true,
+            ..Modifiers::NONE
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::J, alt),
+            Some(crate::timeline_ops::SplitEditDirection::J)
+        );
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::L, alt),
+            Some(crate::timeline_ops::SplitEditDirection::L)
+        );
+        // Plain J/L are shuttle (`transport::shuttle_key_for`), never
+        // a split-edit chord here.
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::J, Modifiers::NONE),
+            None
+        );
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::L, Modifiers::NONE),
+            None
+        );
+        // Ctrl+J is ToggleCollab (app-level), modifier-distinct from
+        // Alt+J in both directions.
+        assert_eq!(
+            app_shortcut_for(egui::Key::J, ctrl),
+            Some(AppShortcut::ToggleCollab)
+        );
+        assert_eq!(split_edit_direction_for_chord(egui::Key::J, ctrl), None);
+        assert_eq!(app_shortcut_for(egui::Key::J, alt), None);
+        // Compounded modifiers never match (Shift+L is transport's
+        // loop toggle; Alt+Ctrl/Cmd belong to app-level handlers).
+        for modifiers in [alt_ctrl, alt_command, alt_mac_cmd, alt_shift] {
+            assert_eq!(
+                split_edit_direction_for_chord(egui::Key::J, modifiers),
+                None,
+                "Alt-compounded J must not classify: {modifiers:?}"
+            );
+            assert_eq!(
+                split_edit_direction_for_chord(egui::Key::L, modifiers),
+                None,
+                "Alt-compounded L must not classify: {modifiers:?}"
+            );
+        }
+        // Other keys under exact Alt are not split-edit chords.
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::K, alt),
+            None,
+            "Alt+K must not classify"
+        );
+        assert_eq!(
+            split_edit_direction_for_chord(egui::Key::S, alt),
+            None,
+            "Alt+S must not classify"
+        );
+    }
+
+    #[test]
+    fn split_edit_extend_applies_outcomes_to_status_dirty_and_undo() {
+        // T2573: `apply_split_edit_extend` over the T2570 core with
+        // the two-clip app fixture (mirrors the `timeline_ops`
+        // split-edit tests: a 0..4 | b 4..8 on track 0).
+        fn two_clip_app() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            for (start, label, id) in [(0.0f32, "a", "clip-a"), (4.0, "b", "clip-b")] {
+                app.timeline_clips.push(timeline::TimelineClip::new(
+                    0,
+                    start,
+                    4.0,
+                    label,
+                    egui::Color32::RED,
+                ));
+                app.clip_media.push(ClipMediaRef {
+                    model_clip_id: Some(id.to_string()),
+                    model_media_id: None,
+                    path: None,
+                    kind: inspector::ClipKind::Video,
+                    text_id: None,
+                });
+            }
+            app.selected_clip = Some(1);
+            app.timeline.selected = Some(1);
+            app
+        }
+
+        // Alt+J with the playhead inside the second clip extends the
+        // outgoing edit to it: net-zero length, undo re-synced,
+        // dirty, `clip_media` untouched.
+        let mut app = two_clip_app();
+        app.transport.playhead_sec = 6.0;
+        assert!(!app.dirty, "harness: blank app starts clean");
+        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        assert_eq!(app.timeline_clips.len(), 2, "extend is net-zero length");
+        assert!((app.timeline_clips[0].duration_sec - 6.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].start_sec - 6.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].duration_sec - 2.0).abs() < 1e-6);
+        assert_eq!(app.timeline_clips[1].label, "b");
+        assert_eq!(
+            app.status_line,
+            "Split edit: extended outgoing edit to 6.00s"
+        );
+        assert!(app.dirty, "an extended edit is an edit");
+        assert_eq!(
+            *app.undo_clips.borrow(),
+            app.timeline_clips,
+            "undo clips re-synced from the timeline"
+        );
+        assert_eq!(
+            split_media_ids(&app),
+            vec![Some("clip-a".to_string()), Some("clip-b".to_string())],
+            "no clip_media changes on extend"
+        );
+
+        // Alt+L mirrors it from the other side: the incoming edit
+        // extends back to a playhead inside the first clip.
+        let mut app = two_clip_app();
+        app.transport.playhead_sec = 2.0;
+        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::L);
+        assert_eq!(app.timeline_clips.len(), 2);
+        assert!((app.timeline_clips[0].duration_sec - 2.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].start_sec - 2.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].duration_sec - 6.0).abs() < 1e-6);
+        assert_eq!(
+            app.status_line,
+            "Split edit: extended incoming edit to 2.00s"
+        );
+        assert!(app.dirty);
+
+        // Locked track: the T2570 web-verbatim refusal lands on the
+        // status line untouched, clips carried verbatim, no dirty.
+        let mut app = two_clip_app();
+        assert!(app.timeline.toggle_track_locked(0));
+        app.transport.playhead_sec = 6.0;
+        let before = app.timeline_clips.clone();
+        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        assert_eq!(app.timeline_clips, before, "refusal is atomic");
+        assert_eq!(
+            app.status_line,
+            "Unlock the affected tracks before editing."
+        );
+        assert!(!app.dirty, "a refusal is not an edit");
+
+        // Playhead exactly on the edit point: NoOp wording, nothing
+        // mutated or dirtied.
+        let mut app = two_clip_app();
+        app.transport.playhead_sec = 4.0;
+        let before = app.timeline_clips.clone();
+        app.apply_split_edit_extend(crate::timeline_ops::SplitEditDirection::J);
+        assert_eq!(app.timeline_clips, before);
+        assert_eq!(
+            app.status_line,
+            "The edit is already at the playhead, or can't extend any further."
+        );
+        assert!(!app.dirty, "a no-op is not an edit");
+    }
+
+    #[test]
+    fn alt_j_extends_through_poll_but_plain_and_ctrl_j_do_not() {
+        // T2573 poll-level wiring (mirrors the multicam poll harness:
+        // release-then-press injection, handler inside `ctx.run`):
+        // Alt+J extends through `poll_split_edit_key`, while plain J
+        // (transport shuttle) and Ctrl+J (ToggleCollab) never extend
+        // through this poll.
+        use egui::{Event, Modifiers, RawInput};
+
+        fn ready() -> NativeEditorApp {
+            let mut app = NativeEditorApp::blank(settings::Settings::default());
+            app.screen = welcome::AppScreen::Editor;
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                0.0,
+                4.0,
+                "a",
+                egui::Color32::RED,
+            ));
+            app.timeline_clips.push(timeline::TimelineClip::new(
+                0,
+                4.0,
+                4.0,
+                "b",
+                egui::Color32::GREEN,
+            ));
+            app.selected_clip = Some(1);
+            app.timeline.selected = Some(1);
+            app.transport.playhead_sec = 6.0;
+            app
+        }
+
+        fn press(
+            ctx: &egui::Context,
+            app: &mut NativeEditorApp,
+            key: egui::Key,
+            modifiers: Modifiers,
+        ) {
+            let events = vec![
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ];
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.poll_split_edit_key(ctx),
+            );
+        }
+
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+
+        // Alt+J: extends the outgoing edit to the playhead at 6s.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        press(&ctx, &mut app, egui::Key::J, alt);
+        assert!((app.timeline_clips[0].duration_sec - 6.0).abs() < 1e-6);
+        assert!((app.timeline_clips[1].start_sec - 6.0).abs() < 1e-6);
+        assert_eq!(
+            app.status_line,
+            "Split edit: extended outgoing edit to 6.00s"
+        );
+        assert!(app.dirty);
+
+        // Plain J: the poll leaves it alone (shuttle is transport's;
+        // asserted there) — no extend, no status, no dirty.
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        let status_before = app.status_line.clone();
+        press(&ctx, &mut app, egui::Key::J, Modifiers::NONE);
+        assert!((app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6);
+        assert_eq!(app.status_line, status_before);
+        assert!(!app.dirty);
+
+        // Ctrl+J: ToggleCollab's chord — the poll must not extend
+        // (nor toggle; that dispatch lives in `handle_app_shortcuts`).
+        let ctx = egui::Context::default();
+        let mut app = ready();
+        press(&ctx, &mut app, egui::Key::J, ctrl);
+        assert!((app.timeline_clips[0].duration_sec - 4.0).abs() < 1e-6);
+        assert!(!app.dirty);
+        assert!(!app.collab_open);
     }
 
     #[test]

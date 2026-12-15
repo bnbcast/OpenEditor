@@ -6016,7 +6016,7 @@ mod tests {
         let ctx = Context::default();
         let mut pane = PreviewPane {
             last_grabbed_frame: Some(7),
-            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0)),
+            last_attempted_key: Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0)),
             ..Default::default()
         };
         pane.request_frame_now(&ctx);
@@ -6087,7 +6087,7 @@ mod tests {
         // Same tracker setup as
         // `request_frame_now_clears_frame_tracker_so_retry_can_refire`.
         pane.last_grabbed_frame = Some(7);
-        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0));
+        pane.last_attempted_key = Some((PathBuf::from("clip.mov"), 250, 4, 4, 0, 0));
         pane.set_effects(visible.clone());
         assert_eq!(pane.effects, visible, "effects are stored");
         assert_eq!(
@@ -6109,6 +6109,7 @@ mod tests {
             4,
             4,
             effects_fingerprint_local(&visible),
+            crop_fingerprint_local(None),
         ));
         pane.set_effects(visible.clone());
         assert_eq!(
