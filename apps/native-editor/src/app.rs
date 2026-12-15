@@ -4523,7 +4523,7 @@ fn run_loudness_measure_job(
 /// the 480 px analysis geometry, and the web source signature the
 /// stored analysis must carry. Built purely by
 /// [`motion_tracking_job_for_clip`] (all refusals named there).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct MotionTrackingJob {
     path: PathBuf,
     clip_id: String,
@@ -4576,7 +4576,7 @@ struct MotionTrackingOutcome {
 /// needs to gate the worker result — the `token` the result must
 /// match (cancel/rebuild bump it), the spawn-time clip identity,
 /// and the cancel flag the worker's frame source polls.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct MotionTrackingPending {
     token: u64,
     clip_index: usize,
@@ -5067,6 +5067,285 @@ fn run_motion_tracking_job(
         &job.signature,
         job.frame_rate,
         job.region,
+        &result.samples,
+        scale_x,
+        scale_y,
+        None,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// One planar-tracking job snapshot (T2673), cloned by value into
+/// the worker thread (the [`MotionTrackingJob`] precedent, T2666):
+/// the selected clip's source file + span in source-media seconds,
+/// the 480 px analysis geometry, the web source signature the
+/// stored analysis must carry, and the anchor quad in analysis
+/// pixels. Built purely by [`planar_tracking_job_for_clip`] (all
+/// refusals named there; the motion builder's validation is reused
+/// read-only so the two jobs refuse identically apart from the
+/// planar anchor checks).
+#[derive(Debug, Clone, PartialEq)]
+struct PlanarTrackingJob {
+    path: PathBuf,
+    clip_id: String,
+    track_id: String,
+    signature: String,
+    source_width: u32,
+    source_height: u32,
+    analysis_width: u32,
+    analysis_height: u32,
+    frame_rate: f64,
+    /// Frames to discard from the head of the sequential decode
+    /// (`round(inPoint * fps)`; see [`MotionTrackingJob::skip_frames`]).
+    skip_frames: u64,
+    /// Frames to emit after the skip (the clip span at `frame_rate`).
+    max_frames: u64,
+    /// Anchor corners in ANALYSIS pixels, TL TR BR BL — the
+    /// surface the planar runner seeds on the anchor frame. The
+    /// v1 default (no quad picker yet: STOP-reported
+    /// `inspector.rs` hunk) is the frame inset-10% quad from
+    /// [`planar_anchor_quad_default`]; an explicit override comes
+    /// from `NativeEditorApp::planar_anchor_override` (normalized
+    /// source-frame fractions, converted to analysis pixels by
+    /// `start_planar_tracking_for_selected_clip`).
+    anchor_corners: crate::tracking::Quad,
+    /// Clip-local frame index of the anchor frame in the analysis
+    /// domain: v1 always the first frame (`0`, i.e. the clip's
+    /// in-point frame after the head discard) until the picker
+    /// offers an anchor-frame choice.
+    anchor_frame: u32,
+    /// Duration-scaled decode budget (shared with the motion job).
+    timeout: Duration,
+    /// Shared cancel flag: set by the poll's rebuild/cancel path so
+    /// a superseded worker kills its ffmpeg between frames.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Result of one planar-tracking worker (T2673): the job identity
+/// captured at spawn (snapshot token + mirror index + typed model
+/// id, so the poll can stale-drop — the [`MotionTrackingOutcome`]
+/// pattern) and the built analysis, or the named worker failure
+/// (`Err` text surfaces verbatim).
+#[derive(Debug, Clone, PartialEq)]
+struct PlanarTrackingOutcome {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    result: Result<crate::tracking::PlanarTrackAnalysis, String>,
+}
+
+/// In-flight planar-tracking snapshot (T2673): everything the poll
+/// needs to gate the worker result — the `token` the result must
+/// match (cancel/rebuild bump it), the spawn-time clip identity,
+/// the anchor quad actually used (analysis pixels), and the cancel
+/// flag the worker's frame source polls.
+#[derive(Debug, Clone, PartialEq)]
+struct PlanarTrackingPending {
+    token: u64,
+    clip_index: usize,
+    model_clip_id: Option<String>,
+    anchor_corners: crate::tracking::Quad,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+static PLANAR_TRACKING_JOB_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Fresh `trackId` for one planar run (T2673): counter-minted like
+/// [`next_motion_tracking_track_id`]; uniqueness is all the stored
+/// analysis (and its mask keyframe ids) requires of it.
+fn next_planar_tracking_track_id() -> String {
+    let n = PLANAR_TRACKING_JOB_COUNTER
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    format!("planar-track-{n}")
+}
+
+/// Default planar anchor quad (T2673, v1 until the quad-picker UI):
+/// the analysis frame inset by 10% on every side — TL `(0.1w, 0.1h)`,
+/// TR `(0.9w, 0.1h)`, BR `(0.9w, 0.9h)`, BL `(0.1w, 0.9h)` in
+/// analysis pixels. Pure.
+fn planar_anchor_quad_default(
+    analysis_width: u32,
+    analysis_height: u32,
+) -> crate::tracking::Quad {
+    let width = analysis_width as f32;
+    let height = analysis_height as f32;
+    [
+        crate::tracking::Point2::new(0.10 * width, 0.10 * height),
+        crate::tracking::Point2::new(0.90 * width, 0.10 * height),
+        crate::tracking::Point2::new(0.90 * width, 0.90 * height),
+        crate::tracking::Point2::new(0.10 * width, 0.90 * height),
+    ]
+}
+
+/// Anchor-quad refusal for planar tracking (T2673): the runner's
+/// anchor-frame rules (tracking.rs `run_planar_core` — finite,
+/// convex, at least 400 px^2 at analysis scale) checked at job
+/// build time so a degenerate quad refuses by name before any
+/// spawn instead of failing inside the worker. `None` when the
+/// quad may seed a run. Pure.
+fn planar_anchor_refusal(anchor_corners: &crate::tracking::Quad) -> Option<String> {
+    if !anchor_corners.iter().all(|p| p.is_finite()) {
+        return Some("Planar tracking failed: anchor corners must be finite".to_string());
+    }
+    if !crate::tracking::is_convex_quad(anchor_corners)
+        || crate::tracking::quad_area(anchor_corners).abs() < 400.0
+    {
+        return Some(
+            "Planar tracking failed: Place the four corners around a visible surface \
+             (anchor quad must be convex and at least 400 px\u{00b2} at analysis scale)"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Build one planar-tracking job from a typed clip (T2673): the
+/// factored validation behind
+/// `start_planar_tracking_for_selected_clip`, reusing
+/// [`motion_tracking_job_for_clip`] read-only for every shared
+/// refusal (retimed / reversed / speed-keyframed / freeze clips,
+/// unknown source dimensions or frame rate, degenerate span, the
+/// web source signature) — its status strings are re-labelled
+/// `Motion tracking` -> `Planar tracking` here — and adding the
+/// anchor rules ([`planar_anchor_refusal`]) on top. `anchor_override`
+/// is in ANALYSIS pixels; `None` takes the documented v1 default
+/// ([`planar_anchor_quad_default`]). The anchor frame is always the
+/// first frame (`0` in the analysis domain). Path existence is the
+/// caller's check, as in the motion builder. Pure: no I/O, no spawn.
+#[allow(clippy::too_many_arguments)]
+fn planar_tracking_job_for_clip(
+    clip: &model::Clip,
+    path: PathBuf,
+    source_width: u32,
+    source_height: u32,
+    frame_rate: f64,
+    media_metadata: Value,
+    source_file: Option<Value>,
+    mirror_duration_sec: f64,
+    track_id: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    anchor_override: Option<crate::tracking::Quad>,
+) -> Result<PlanarTrackingJob, String> {
+    if track_id.is_empty() {
+        return Err("Planar tracking failed: trackId must not be empty".to_string());
+    }
+    let motion = motion_tracking_job_for_clip(
+        clip,
+        path,
+        source_width,
+        source_height,
+        frame_rate,
+        media_metadata,
+        source_file,
+        mirror_duration_sec,
+        track_id,
+        cancel.clone(),
+    )
+    .map_err(|message| message.replace("Motion tracking", "Planar tracking"))?;
+    let anchor_corners = anchor_override.unwrap_or_else(|| {
+        planar_anchor_quad_default(motion.analysis_width, motion.analysis_height)
+    });
+    if let Some(refusal) = planar_anchor_refusal(&anchor_corners) {
+        return Err(refusal);
+    }
+    Ok(PlanarTrackingJob {
+        path: motion.path,
+        clip_id: motion.clip_id,
+        track_id: motion.track_id,
+        signature: motion.signature,
+        source_width: motion.source_width,
+        source_height: motion.source_height,
+        analysis_width: motion.analysis_width,
+        analysis_height: motion.analysis_height,
+        frame_rate: motion.frame_rate,
+        skip_frames: motion.skip_frames,
+        max_frames: motion.max_frames,
+        anchor_corners,
+        anchor_frame: 0,
+        timeout: motion.timeout,
+        cancel,
+    })
+}
+
+/// One planar-tracking job, run entirely off the UI thread
+/// (T2673): the same single sequential gray decode as
+/// [`run_motion_tracking_job`] (ffmpeg via
+/// [`crate::tracking::tracking_decode_args`], frames through
+/// [`MotionTrackingFrameSource`], which is generic over the reader
+/// and so serves both runners), then
+/// [`crate::tracking::run_planar_tracking_from_source`] seeded with
+/// the job's anchor quad on the anchor frame, and
+/// [`crate::tracking::build_planar_track_analysis`] scaling the
+/// samples back to source pixels. Stats are stored as `None`:
+/// decode and tracking interleave in one pass, so no honest split
+/// exists to report (the motion-job precedent).
+fn run_planar_tracking_job(
+    job: PlanarTrackingJob,
+) -> Result<crate::tracking::PlanarTrackAnalysis, String> {
+    use std::process::{Command, Stdio};
+
+    let program = editor_core::audio_probe::resolve_ffmpeg_program(None)
+        .unwrap_or_else(|_| PathBuf::from("ffmpeg"));
+    let args = crate::tracking::tracking_decode_args(
+        &job.path,
+        job.source_width,
+        job.source_height,
+    );
+    let mut command = Command::new(&program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW, like the motion job's spawn.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ffmpeg: {error}"))?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ffmpeg planar tracking decode produced no stdout".to_string());
+        }
+    };
+    let deadline = Instant::now().checked_add(job.timeout);
+    let source = MotionTrackingFrameSource::new(
+        stdout,
+        Some(child),
+        job.analysis_width,
+        job.analysis_height,
+        job.skip_frames,
+        job.max_frames,
+        deadline,
+        job.cancel.clone(),
+    );
+    let config = crate::tracking::PlanarTrackingConfig {
+        start_frame: job.anchor_frame,
+        ..crate::tracking::PlanarTrackingConfig::default()
+    };
+    let result = crate::tracking::run_planar_tracking_from_source(
+        source,
+        &job.anchor_corners,
+        &config,
+    )
+    .map_err(|error| error.to_string())?;
+    let scale_x = job.source_width as f64 / job.analysis_width as f64;
+    let scale_y = job.source_height as f64 / job.analysis_height as f64;
+    crate::tracking::build_planar_track_analysis(
+        &job.track_id,
+        &job.clip_id,
+        &job.signature,
+        job.frame_rate,
+        job.anchor_frame,
+        &job.anchor_corners,
         &result.samples,
         scale_x,
         scale_y,
@@ -6274,6 +6553,43 @@ pub struct NativeEditorApp {
     /// cancel/rebuild (invalidation), so a late arrival can never
     /// match a superseded request. Not persisted.
     motion_tracking_token: u64,
+    /// Result channel of the in-flight planar-tracking worker
+    /// (T2673): `Some` while a job runs (single-flight, tracked
+    /// SEPARATELY from the motion job above so neither destabilizes
+    /// the other), spawned by
+    /// `start_planar_tracking_for_selected_clip` (the future
+    /// inspector Planar Tracking section's entry point — that
+    /// section + its request flag are the STOP-reported
+    /// `inspector.rs` hunk), drained by `poll_planar_tracking` in
+    /// `update()` (the `poll_motion_tracking` pattern, T2666). The
+    /// worker is detached; dropping this receiver on a project
+    /// rebuild makes its send fail silently, and the pending cancel
+    /// flag stops its decode between frames.
+    planar_track_rx: Option<std::sync::mpsc::Receiver<PlanarTrackingOutcome>>,
+    /// Spawn-time snapshot of the in-flight planar-tracking job
+    /// (T2673): `Some` exactly while `planar_track_rx` is `Some`;
+    /// its `token` gates the worker result (stale-drop) and its
+    /// `cancel` flag stops a superseded decode. Cleared on
+    /// completion, cancel, and `rebuild_from_project`.
+    planar_track_pending: Option<PlanarTrackingPending>,
+    /// Last issued planar-tracking token (T2673): bumped by
+    /// [`next_motion_tracking_token`] (the shared wrapping-skip-0
+    /// helper) on every spawn and on cancel/rebuild
+    /// (invalidation), so a late arrival can never match a
+    /// superseded request. Not persisted.
+    planar_track_token: u64,
+    /// Pending planar anchor override (T2673): normalized
+    /// source-frame fractions `[x0, y0, x1, y1, x2, y2, x3, y3]`
+    /// (TL TR BR BL, each `0.0..=1.0` by picker construction) for
+    /// the NEXT planar run, stashed by the future inspector quad
+    /// host (STOP-reported `inspector.rs` hunk) and converted to
+    /// analysis pixels + `take()`n by
+    /// `start_planar_tracking_for_selected_clip` once the source
+    /// geometry resolves. `None` (the v1 state until that hunk
+    /// lands) takes the inset-10% default quad
+    /// ([`planar_anchor_quad_default`]). Not persisted; cleared on
+    /// consumption at spawn and on `rebuild_from_project`.
+    planar_anchor_override: Option<[f32; 8]>,
     /// Async system-font loader receiver (T1651, MIGRATION 3.17.5):
     /// `Some` from [`Self::new`] until [`Self::poll_font`] consumes
     /// the single arrival in `update()` — registration, `None`, and
@@ -7225,6 +7541,11 @@ impl NativeEditorApp {
             motion_tracking_rx: None,
             motion_tracking_pending: None,
             motion_tracking_token: 0,
+            // T2673: no planar tracking in flight at construction.
+            planar_track_rx: None,
+            planar_track_pending: None,
+            planar_track_token: 0,
+            planar_anchor_override: None,
             font_rx: None,
             // T2323: disk-free seeds (see the field docs); `new`
             // overwrites the snapshot with the real stamp list.
@@ -20040,6 +20361,17 @@ impl NativeEditorApp {
         self.motion_tracking_rx = None;
         self.motion_tracking_token =
             next_motion_tracking_token(self.motion_tracking_token);
+        // T2673: likewise drop any in-flight planar tracking, flag
+        // its decoder to stop between frames, invalidate its token,
+        // and clear any stashed anchor override (it named the old
+        // project's surface).
+        if let Some(pending) = self.planar_track_pending.take() {
+            pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.planar_track_rx = None;
+        self.planar_track_token =
+            next_motion_tracking_token(self.planar_track_token);
+        self.planar_anchor_override = None;
         self.pending_word_segments = None;
         self.markers_panel = crate::markers::MarkersPanelState::default();
         self.markers_last_snapshot = Vec::new();
@@ -22354,7 +22686,7 @@ impl NativeEditorApp {
                     source_width as f64,
                     source_height as f64,
                     frame_rate,
-                    String::new(),
+                    "",
                     0.0,
                     0.0,
                     file_size,
@@ -22550,6 +22882,420 @@ impl NativeEditorApp {
             self.status_line =
                 "Motion tracking failed: tracked clip is no longer available".to_string();
             return false;
+        }
+        self.mark_dirty();
+        self.sync_active_sequence_to_store();
+        true
+    }
+
+    /// Start planar tracking for the selected clip (T2673): the
+    /// entry point the future inspector Planar Tracking section's
+    /// Track button will call (that section, its props, the quad
+    /// picker, and its request flag are the STOP-reported
+    /// `inspector.rs` hunk — see the `planar_anchor_override`
+    /// field docs for the anchor seam this fn already consumes).
+    /// Spawns the single-flight worker ([`run_planar_tracking_job`])
+    /// over a by-value snapshot built by
+    /// [`planar_tracking_job_for_clip`] — the
+    /// `start_motion_tracking_for_selected_clip` pattern (T2666),
+    /// tracked in SEPARATE state fields so the two jobs never
+    /// destabilize each other. Returns `true` only when a worker
+    /// was spawned; every refusal is silent apart from its named
+    /// `status_line` (no selection, stale index, missing media
+    /// file, no typed model clip, unknown source
+    /// dimensions/frame rate, retimed or freeze clip, degenerate
+    /// anchor quad, already in flight).
+    ///
+    /// The anchor frame is v1-fixed to the first frame (clip
+    /// in-point, frame `0` in the analysis domain) and the anchor
+    /// quad is `planar_anchor_override` (normalized fractions,
+    /// converted to analysis pixels here once the geometry
+    /// resolves) or its absence — the inset-10% default. Source
+    /// geometry resolves exactly as in the motion path (pool probe
+    /// first, typed metadata second, project frame rate for fps).
+    pub(crate) fn start_planar_tracking_for_selected_clip(&mut self) -> bool {
+        if self.planar_track_rx.is_some() {
+            self.status_line = "Planar tracking already in progress".to_string();
+            return false;
+        }
+        let Some(idx) = self.selected_clip else {
+            self.status_line =
+                "Planar tracking failed: select a video clip first".to_string();
+            return false;
+        };
+        if idx >= self.timeline_clips.len() {
+            self.status_line =
+                "Planar tracking failed: selected clip is no longer available".to_string();
+            return false;
+        }
+        let Some(path) = self
+            .clip_media
+            .get(idx)
+            .and_then(|meta| meta.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.status_line =
+                "Planar tracking failed: clip media file not found".to_string();
+            return false;
+        };
+        let Some(model_clip) = self.selected_model_clip().cloned() else {
+            self.status_line =
+                "Planar tracking failed: selected clip has no typed model clip".to_string();
+            return false;
+        };
+        // Probed pool geometry first (owned snapshot; the pool
+        // borrow ends before the spawn below) — identical
+        // resolution to the motion path.
+        let pooled = self.media_pool.items().iter().find(|item| item.path == path);
+        let pooled_dims = pooled.and_then(|item| match (item.width, item.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+            _ => None,
+        });
+        let pooled_frame_rate = pooled
+            .and_then(|item| item.frame_rate)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let pooled_duration = pooled
+            .and_then(|item| item.duration_sec)
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        let typed = self.project_file.as_ref().and_then(|file| {
+            file.project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == model_clip.media_id)
+        });
+        let typed_dims = typed.and_then(|item| {
+            let width = u32::try_from(item.metadata.width).ok().filter(|w| *w > 0)?;
+            let height = u32::try_from(item.metadata.height).ok().filter(|h| *h > 0)?;
+            Some((width, height))
+        });
+        let typed_frame_rate = typed
+            .and_then(|item| Some(item.metadata.frame_rate))
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let Some((source_width, source_height)) = pooled_dims.or(typed_dims) else {
+            self.status_line =
+                "Planar tracking failed: clip source dimensions are unknown (probe the media first)"
+                    .to_string();
+            return false;
+        };
+        let Some(frame_rate) = pooled_frame_rate
+            .or(typed_frame_rate)
+            .or_else(|| {
+                let fps = self.transport.frame_rate();
+                fps.is_finite().then_some(fps).filter(|value| *value > 0.0)
+            })
+        else {
+            self.status_line =
+                "Planar tracking failed: clip frame rate is unknown".to_string();
+            return false;
+        };
+        let (media_metadata, source_file) = match typed {
+            Some(item) => (
+                serde_json::to_value(&item.metadata).unwrap_or_else(|_| serde_json::json!({})),
+                item.source_file
+                    .as_ref()
+                    .and_then(|source| serde_json::to_value(source).ok()),
+            ),
+            None => {
+                let file_size = std::fs::metadata(&path).map(|m| m.len() as f64).unwrap_or(0.0);
+                let fingerprint = crate::tracking::WebMediaMetadataFingerprint::new(
+                    pooled_duration.unwrap_or(0.0),
+                    source_width as f64,
+                    source_height as f64,
+                    frame_rate,
+                    "",
+                    0.0,
+                    0.0,
+                    file_size,
+                );
+                (
+                    fingerprint
+                        .to_value()
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    None,
+                )
+            }
+        };
+        let mirror_duration = f64::from(self.timeline_clips[idx].duration_sec);
+        // Consume the stashed normalized anchor override (if the
+        // future picker host set one) and convert it to analysis
+        // pixels; the builder still validates the converted quad.
+        let anchor_override = self.planar_anchor_override.take().map(|fractions| {
+            let (analysis_width, analysis_height) =
+                crate::tracking::analysis_dimensions(source_width, source_height);
+            let mut scaled = [0.0_f64; 8];
+            for (i, fraction) in fractions.iter().enumerate() {
+                scaled[i] = f64::from(*fraction)
+                    * if i % 2 == 0 {
+                        f64::from(analysis_width)
+                    } else {
+                        f64::from(analysis_height)
+                    };
+            }
+            crate::tracking::corners_to_quad(&scaled)
+        });
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = match planar_tracking_job_for_clip(
+            &model_clip,
+            path,
+            source_width,
+            source_height,
+            frame_rate,
+            media_metadata,
+            source_file,
+            mirror_duration,
+            &next_planar_tracking_track_id(),
+            cancel.clone(),
+            anchor_override,
+        ) {
+            Ok(job) => job,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let anchor_corners = job.anchor_corners;
+        let model_clip_id = Some(model_clip.id.clone());
+        let token = next_motion_tracking_token(self.planar_track_token);
+        self.planar_track_token = token;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("planar-tracking".to_string())
+            .spawn(move || {
+                let result = run_planar_tracking_job(job);
+                let _ = tx.send(PlanarTrackingOutcome {
+                    token,
+                    clip_index: idx,
+                    model_clip_id,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_detached) => {
+                self.planar_track_rx = Some(rx); // handle dropped, pool-style
+                self.planar_track_pending = Some(PlanarTrackingPending {
+                    token,
+                    clip_index: idx,
+                    model_clip_id: Some(model_clip.id),
+                    anchor_corners,
+                    cancel,
+                });
+                self.status_line = "Tracking planar surface…".to_string();
+                true
+            }
+            Err(error) => {
+                self.status_line = format!(
+                    "Planar tracking failed: could not start worker thread: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Drain the planar-tracking worker (T2673), following
+    /// `poll_motion_tracking` (T2666): `Empty` keeps the receiver
+    /// and schedules a repaint; a terminal arrival clears it. A
+    /// result is applied only when its token still matches the
+    /// pending snapshot AND the selection still resolves to the
+    /// very clip tracked — stale arrivals drop with the
+    /// changed-while-tracking status. Success stores via
+    /// [`Self::store_planar_analysis_and_apply_mask`] (analysis +
+    /// mask-mode application + project mask, then dirty + store
+    /// sync); the status reports tracked/total frames, mean
+    /// confidence, and lost count from the analysis data itself.
+    /// Worker failures surface their named message verbatim.
+    fn poll_planar_tracking(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.planar_track_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                let pending = self.planar_track_pending.take();
+                let current = pending.as_ref().is_some_and(|p| {
+                    motion_tracking_is_current(Some(p.token), outcome.token)
+                        && p.clip_index == outcome.clip_index
+                        && p.model_clip_id == outcome.model_clip_id
+                }) && self.selected_clip == Some(outcome.clip_index)
+                    && self.selected_model_clip_id() == outcome.model_clip_id;
+                if !current {
+                    self.status_line =
+                        "The clip changed while it was being tracked. Run planar tracking again."
+                            .to_string();
+                    return;
+                }
+                let outcome_clip_id = outcome.model_clip_id.clone();
+                match outcome.result {
+                    Ok(analysis) => {
+                        let total = analysis.data.keyframes.len();
+                        let lost = analysis.data.lost_frames.len();
+                        let mean_confidence = if analysis.data.confidence.is_empty() {
+                            0.0
+                        } else {
+                            analysis.data.confidence.iter().sum::<f64>()
+                                / analysis.data.confidence.len() as f64
+                        };
+                        let stored = self.store_planar_analysis_and_apply_mask(
+                            outcome_clip_id.as_deref(),
+                            analysis,
+                        );
+                        if stored {
+                            self.status_line = format!(
+                                "Planar tracking stored: {} of {} frames tracked (mean confidence {:.2}, {} lost); planar mask applied",
+                                total.saturating_sub(lost),
+                                total,
+                                mean_confidence,
+                                lost
+                            );
+                        }
+                    }
+                    Err(message) => {
+                        self.status_line = format!("Planar tracking failed: {message}");
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.planar_track_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(pending) = self.planar_track_pending.take() {
+                    pending.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.status_line = "Planar tracking failed".to_string();
+            }
+        }
+    }
+
+    /// Store one finished planar analysis on its typed clip and
+    /// apply it as a mask (T2673, mask mode only v1): insert the
+    /// analysis under `workspacePlanarTrackAnalysis`, build the
+    /// mask-mode application from the stored data
+    /// ([`crate::tracking::build_planar_mask_application_from_data`]
+    /// — that builder hardcodes `PlanarApplyMode::Mask` in the
+    /// envelope and its options, so corner-pin/transform are
+    /// refused by construction until a future slice adds the
+    /// source->canvas projection they need), insert the envelope
+    /// under `workspacePlanarTrackApplication`, and append the
+    /// returned [`model::ProjectMask`] to `project.masks` (the
+    /// T2600 typed carrier) — replacing the entry in place when
+    /// the deterministic mask id already exists (a re-track of
+    /// the same clip), so mask ids stay unique. Sample times are
+    /// absolute timeline seconds from the clip's `start_time`;
+    /// smoothing is `0.0` (none) in v1.
+    ///
+    /// Canvas caveat (v1, honest): the stored corners are SOURCE
+    /// pixels and are handed to the builder as canvas pixels
+    /// verbatim, so the mask path fractions assume the source
+    /// fills the composition 1:1 (project `settings.width/height`
+    /// is the canvas). Transformed/cropped/fitted clips need the
+    /// source->canvas projection follow-up before their masks
+    /// land exactly; the analysis and envelope stored here are
+    /// unaffected either way.
+    ///
+    /// All metadata writes happen on a clone and land on the clip
+    /// only when every builder succeeds, so a failure leaves the
+    /// clip untouched. Then the commit tail — `mark_dirty` (after
+    /// the writes, T1248 §0.2) + `sync_active_sequence_to_store`.
+    /// Returns `false` with the named status when the typed clip
+    /// or canvas no longer resolves or a builder refuses.
+    fn store_planar_analysis_and_apply_mask(
+        &mut self,
+        model_clip_id: Option<&str>,
+        analysis: crate::tracking::PlanarTrackAnalysis,
+    ) -> bool {
+        let Some(clip_id) = model_clip_id else {
+            self.status_line =
+                "Planar tracking failed: tracked clip has no typed model clip".to_string();
+            return false;
+        };
+        let Some(file) = self.project_file.as_mut() else {
+            self.status_line =
+                "Planar tracking failed: tracked clip is no longer available".to_string();
+            return false;
+        };
+        let canvas_width = file.project.settings.width as f64;
+        let canvas_height = file.project.settings.height as f64;
+        if !(canvas_width.is_finite()
+            && canvas_width > 0.0
+            && canvas_height.is_finite()
+            && canvas_height > 0.0)
+        {
+            self.status_line =
+                "Planar tracking failed: project canvas size is unknown".to_string();
+            return false;
+        }
+        // The builder mints this deterministic id for a self-mask
+        // (source == target in v1); whether it already exists
+        // decides `mask_created` and replace-vs-append below.
+        let expected_mask_id = crate::tracking::planar_mask_id(clip_id, clip_id);
+        let mask_created = !file
+            .project
+            .masks
+            .iter()
+            .any(|mask| mask.id == expected_mask_id);
+        let mut built_mask: Option<model::ProjectMask> = None;
+        let mut stored = false;
+        let mut failure: Option<String> = None;
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if clip.id == clip_id {
+                    let mut metadata = clip.metadata.clone().unwrap_or(Value::Null);
+                    if let Err(error) =
+                        crate::tracking::insert_planar_track_analysis(&mut metadata, &analysis)
+                    {
+                        failure = Some(error.to_string());
+                        break;
+                    }
+                    match crate::tracking::build_planar_mask_application_from_data(
+                        &analysis.data,
+                        &clip.id,
+                        clip.start_time,
+                        canvas_width,
+                        canvas_height,
+                        0.0,
+                        mask_created,
+                    ) {
+                        Ok(built) => {
+                            if let Err(error) = crate::tracking::insert_planar_application(
+                                &mut metadata,
+                                &built.application,
+                            ) {
+                                failure = Some(error.to_string());
+                                break;
+                            }
+                            clip.metadata = Some(metadata);
+                            built_mask = Some(built.mask);
+                            stored = true;
+                        }
+                        Err(error) => failure = Some(error.to_string()),
+                    }
+                    break;
+                }
+            }
+            if stored || failure.is_some() {
+                break;
+            }
+        }
+        if let Some(message) = failure {
+            self.status_line = format!("Planar tracking failed: {message}");
+            return false;
+        }
+        if !stored {
+            self.status_line =
+                "Planar tracking failed: tracked clip is no longer available".to_string();
+            return false;
+        }
+        if let Some(mask) = built_mask {
+            if let Some(existing) = file
+                .project
+                .masks
+                .iter_mut()
+                .find(|existing| existing.id == mask.id)
+            {
+                *existing = mask;
+            } else {
+                file.project.masks.push(mask);
+            }
         }
         self.mark_dirty();
         self.sync_active_sequence_to_store();
@@ -29593,6 +30339,12 @@ impl eframe::App for NativeEditorApp {
         // the inspector is closed too). The worker itself starts
         // from `start_motion_tracking_for_selected_clip`.
         self.poll_motion_tracking(ctx);
+        // T2673: planar-tracking results poll beside the motion
+        // drain (store the analysis + apply its mask on the typed
+        // clip; lands while the inspector is closed too). The
+        // worker itself starts from
+        // `start_planar_tracking_for_selected_clip`.
+        self.poll_planar_tracking(ctx);
         // T2594: dialog multicam audio-analysis results poll beside
         // the loudness drain; a landed result finishes the dialog
         // create from its snapshot even if the window was toggled
@@ -31924,6 +32676,379 @@ mod tests {
             }
             other => panic!("past deadline must refuse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn planar_tracking_start_without_selection_spawns_nothing() {
+        // T2673: no selection refuses by name, no worker, no
+        // pending snapshot (the motion-start mirror).
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = None;
+        assert!(!app.start_planar_tracking_for_selected_clip());
+        assert!(app.planar_track_rx.is_none(), "no worker spawned");
+        assert!(app.planar_track_pending.is_none(), "no pending snapshot");
+        assert!(
+            app.status_line.contains("select a video clip"),
+            "refusal status: {}",
+            app.status_line
+        );
+    }
+
+    #[test]
+    fn planar_tracking_job_builder_refuses_degenerate_anchor_and_retimed() {
+        // T2673 factored validation: plain 1x builds with the
+        // inset-10% default anchor at frame 0; degenerate anchors
+        // (tiny / bowtie / non-finite / tiny-source default) and
+        // every shared motion refusal (re-labelled Planar) refuse
+        // by name before any spawn.
+        let point = crate::tracking::Point2::new;
+        let mut clip = model_clip_for_pool(
+            "clip-1".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "T".to_string(),
+            0.0,
+            3.0,
+        );
+        clip.in_point = 0.5;
+        clip.out_point = 3.5;
+        let build = |clip: &model::Clip,
+                     width: u32,
+                     height: u32,
+                     fps: f64,
+                     anchor: Option<crate::tracking::Quad>|
+         -> Result<PlanarTrackingJob, String> {
+            planar_tracking_job_for_clip(
+                clip,
+                PathBuf::from("clip.mp4"),
+                width,
+                height,
+                fps,
+                serde_json::json!({"width": 1920, "height": 1080, "frameRate": 25}),
+                None,
+                3.0,
+                "track-1",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                anchor,
+            )
+        };
+        let job = build(&clip, 1920, 1080, 25.0, None).expect("plain 1x clip builds");
+        assert_eq!(job.anchor_frame, 0, "anchor is the first frame");
+        assert_eq!(job.skip_frames, 13, "round(0.5s * 25fps) head discard");
+        assert_eq!(job.max_frames, 75, "3s span at 25fps");
+        assert_eq!((job.analysis_width, job.analysis_height), (480, 270));
+        // Inset-10% default quad over the 480x270 analysis frame.
+        assert!(
+            (job.anchor_corners[0].x - 48.0).abs() < 1e-4
+                && (job.anchor_corners[0].y - 27.0).abs() < 1e-4
+                && (job.anchor_corners[2].x - 432.0).abs() < 1e-4
+                && (job.anchor_corners[2].y - 243.0).abs() < 1e-4,
+            "default anchor corners: {:?}",
+            job.anchor_corners
+        );
+        assert!(
+            crate::tracking::quad_area(&job.anchor_corners).abs() >= 400.0,
+            "default anchor clears the runner area gate"
+        );
+        // An explicit valid override is carried verbatim.
+        let explicit = [
+            point(100.0, 50.0),
+            point(400.0, 50.0),
+            point(400.0, 220.0),
+            point(100.0, 220.0),
+        ];
+        let job = build(&clip, 1920, 1080, 25.0, Some(explicit)).expect("valid override builds");
+        assert_eq!(job.anchor_corners, explicit);
+        // Degenerate overrides: below the 400px^2 floor, bowtie
+        // (non-convex), and non-finite corners.
+        let tiny = [
+            point(0.0, 0.0),
+            point(10.0, 0.0),
+            point(10.0, 10.0),
+            point(0.0, 10.0),
+        ];
+        assert!(
+            build(&clip, 1920, 1080, 25.0, Some(tiny))
+                .expect_err("tiny anchor refuses")
+                .contains("four corners")
+        );
+        let bowtie = [
+            point(0.0, 0.0),
+            point(200.0, 0.0),
+            point(0.0, 200.0),
+            point(200.0, 200.0),
+        ];
+        assert!(
+            build(&clip, 1920, 1080, 25.0, Some(bowtie))
+                .expect_err("bowtie anchor refuses")
+                .contains("four corners")
+        );
+        let nan_quad = [
+            point(f32::NAN, 0.0),
+            point(400.0, 0.0),
+            point(400.0, 200.0),
+            point(0.0, 200.0),
+        ];
+        assert!(
+            build(&clip, 1920, 1080, 25.0, Some(nan_quad))
+                .expect_err("non-finite anchor refuses")
+                .contains("finite")
+        );
+        // The DEFAULT quad on a tiny source is degenerate too
+        // (20x20 analysis -> 16x16 inset quad = 256px^2 < 400).
+        assert!(
+            build(&clip, 20, 20, 25.0, None)
+                .expect_err("tiny-source default anchor refuses")
+                .contains("four corners")
+        );
+        // Shared motion refusals, re-labelled Planar.
+        let mut retimed = clip.clone();
+        retimed.speed = Some(2.0);
+        let refusal = build(&retimed, 1920, 1080, 25.0, None).expect_err("2x refuses");
+        assert!(
+            refusal.contains("Planar tracking") && refusal.contains("retimed to 2x"),
+            "speed refusal names the factor: {refusal}"
+        );
+        let mut reversed = clip.clone();
+        reversed.reversed = Some(true);
+        let refusal = build(&reversed, 1920, 1080, 25.0, None).expect_err("reversed refuses");
+        assert!(
+            refusal.contains("Planar tracking") && refusal.contains("reversed"),
+            "reversed refusal: {refusal}"
+        );
+        assert!(
+            build(&clip, 0, 1080, 25.0, None)
+                .expect_err("zero width refuses")
+                .contains("dimensions are unknown")
+        );
+        assert!(
+            build(&clip, 1920, 1080, 0.0, None)
+                .expect_err("zero fps refuses")
+                .contains("frame rate is unknown")
+        );
+    }
+
+    #[test]
+    fn poll_planar_tracking_applies_mask_and_drops_stale() {
+        // T2673: a current arrival stores the analysis under
+        // `workspacePlanarTrackAnalysis`, inserts the mask-mode
+        // envelope under `workspacePlanarTrackApplication`,
+        // appends the built mask to `project.masks`, dirties, and
+        // reports frames/confidence/lost; a superseded-token
+        // arrival drops without touching either store, and a
+        // re-apply replaces the deterministic mask id instead of
+        // duplicating it. The analysis is fabricated straight
+        // through the tracking builder (the poll-injection pattern
+        // of the motion test) — no decoder involved.
+        let point = crate::tracking::Point2::new;
+        let make_analysis = |second_confidence: f64| {
+            let samples = vec![
+                crate::tracking::PlanarFrameSample {
+                    frame: 0,
+                    corners: [
+                        point(50.0, 25.0),
+                        point(150.0, 25.0),
+                        point(150.0, 75.0),
+                        point(50.0, 75.0),
+                    ],
+                    confidence: 1.0,
+                    inliers: 10,
+                    status: crate::tracking::PlanarStatus::Tracked,
+                    lost: false,
+                    homography: Some(crate::tracking::Homography::IDENTITY),
+                    anchor_refit: false,
+                },
+                crate::tracking::PlanarFrameSample {
+                    frame: 1,
+                    corners: [
+                        point(60.0, 20.0),
+                        point(160.0, 20.0),
+                        point(160.0, 70.0),
+                        point(60.0, 70.0),
+                    ],
+                    confidence: second_confidence,
+                    inliers: 0,
+                    status: crate::tracking::PlanarStatus::Predicted,
+                    lost: true,
+                    homography: Some(crate::tracking::Homography::IDENTITY),
+                    anchor_refit: false,
+                },
+            ];
+            crate::tracking::build_planar_track_analysis(
+                "planar-track-test",
+                "clip-insp",
+                "sig-test",
+                25.0,
+                0,
+                &samples[0].corners,
+                &samples,
+                1.0,
+                1.0,
+                None,
+            )
+            .expect("build planar analysis")
+        };
+        let mut app = app_with_inspector_model_clip();
+        app.selected_clip = Some(0);
+        // Canvas 200x100 so the mask fractions are exact quarters.
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.settings.width = 200;
+            file.project.settings.height = 100;
+        }
+        assert!(!app.dirty, "fixture starts clean");
+        assert!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .masks
+                .is_empty(),
+            "fixture starts maskless"
+        );
+        let pending = |token: u64| PlanarTrackingPending {
+            token,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            anchor_corners: [
+                point(50.0, 25.0),
+                point(150.0, 25.0),
+                point(150.0, 75.0),
+                point(50.0, 75.0),
+            ],
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PlanarTrackingOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_analysis(0.6)),
+        })
+        .expect("send outcome");
+        app.planar_track_pending = Some(pending(7));
+        app.planar_track_rx = Some(rx);
+        app.poll_planar_tracking(&egui::Context::default());
+        assert!(app.dirty, "apply marks dirty");
+        assert!(app.planar_track_rx.is_none(), "receiver drained");
+        assert!(app.planar_track_pending.is_none(), "pending cleared");
+        let file = app.project_file.as_ref().expect("typed project");
+        let metadata = file.project.timeline.tracks[0].clips[0]
+            .metadata
+            .clone()
+            .expect("metadata stored");
+        let stored = crate::tracking::get_planar_track_analysis(&metadata)
+            .expect("planar analysis reads back from clip metadata");
+        assert_eq!(stored.data.keyframes.len(), 2);
+        assert_eq!(stored.data.lost_frames, vec![1]);
+        assert!(
+            (stored.data.confidence[0] - 1.0).abs() < 1e-9
+                && (stored.data.confidence[1] - 0.6).abs() < 1e-9,
+            "stored confidences: {:?}",
+            stored.data.confidence
+        );
+        let application = crate::tracking::get_planar_application(&metadata)
+            .expect("planar application reads back from clip metadata");
+        assert_eq!(application.mode, Some(crate::tracking::PlanarApplyMode::Mask));
+        assert_eq!(application.source_clip_id, "clip-insp");
+        assert_eq!(
+            application.mask_id.as_deref(),
+            Some("planar-mask-clip-insp-clip-insp")
+        );
+        assert_eq!(application.mask_created, Some(true), "first apply creates");
+        assert_eq!(file.project.masks.len(), 1, "one mask appended");
+        let mask = &file.project.masks[0];
+        assert_eq!(mask.id, "planar-mask-clip-insp-clip-insp");
+        assert_eq!(mask.clip_id, "clip-insp");
+        assert_eq!(mask.keyframes.len(), 2);
+        // Absolute timeline seconds: clip start 1.0 + frame/fps.
+        assert!((mask.keyframes[0].time - 1.0).abs() < 1e-9);
+        assert!((mask.keyframes[1].time - 1.04).abs() < 1e-9);
+        // No smoothing: source corners / canvas verbatim.
+        assert_eq!(mask.keyframes[0].path.points[0].x, 0.25);
+        assert_eq!(mask.keyframes[0].path.points[0].y, 0.25);
+        assert_eq!(mask.keyframes[0].path.points[2].x, 0.75);
+        assert_eq!(mask.keyframes[0].path.points[2].y, 0.75);
+        assert!(
+            app.status_line.contains("1 of 2 frames tracked"),
+            "tracked status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("mean confidence 0.80"),
+            "mean confidence status: {}",
+            app.status_line
+        );
+        assert!(
+            app.status_line.contains("planar mask applied"),
+            "mask status: {}",
+            app.status_line
+        );
+        // Stale arrival: pending token moved on (8) while an old
+        // worker (7) lands a different analysis.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PlanarTrackingOutcome {
+            token: 7,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_analysis(0.2)),
+        })
+        .expect("send stale outcome");
+        app.planar_track_pending = Some(pending(8));
+        app.planar_track_rx = Some(rx);
+        app.poll_planar_tracking(&egui::Context::default());
+        assert!(
+            app.status_line
+                .contains("changed while it was being tracked"),
+            "stale status: {}",
+            app.status_line
+        );
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.masks.len(), 1, "stale arrival adds no mask");
+        let metadata = file.project.timeline.tracks[0].clips[0]
+            .metadata
+            .clone()
+            .expect("metadata retained");
+        let stored = crate::tracking::get_planar_track_analysis(&metadata)
+            .expect("original analysis retained");
+        assert!(
+            (stored.data.confidence[1] - 0.6).abs() < 1e-9,
+            "stale result dropped: {:?}",
+            stored.data.confidence
+        );
+        // Re-apply: the deterministic mask id is replaced in
+        // place (not duplicated) and `maskCreated` flips false.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PlanarTrackingOutcome {
+            token: 9,
+            clip_index: 0,
+            model_clip_id: Some("clip-insp".to_string()),
+            result: Ok(make_analysis(0.4)),
+        })
+        .expect("send re-apply outcome");
+        app.planar_track_pending = Some(pending(9));
+        app.planar_track_rx = Some(rx);
+        app.poll_planar_tracking(&egui::Context::default());
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(
+            file.project.masks.len(),
+            1,
+            "re-apply replaces the deterministic mask id"
+        );
+        let metadata = file.project.timeline.tracks[0].clips[0]
+            .metadata
+            .clone()
+            .expect("metadata retained");
+        let stored = crate::tracking::get_planar_track_analysis(&metadata)
+            .expect("re-applied analysis stored");
+        assert!(
+            (stored.data.confidence[1] - 0.4).abs() < 1e-9,
+            "re-applied confidences: {:?}",
+            stored.data.confidence
+        );
+        let application = crate::tracking::get_planar_application(&metadata)
+            .expect("re-applied application stored");
+        assert_eq!(application.mask_created, Some(false), "re-apply reuses");
     }
 
     #[test]

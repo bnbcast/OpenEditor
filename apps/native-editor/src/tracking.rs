@@ -2370,7 +2370,7 @@ fn ransac_sample_spread(sample: &[Point2]) -> bool {
     }
     for i in 0..4 {
         for j in (i + 1)..4 {
-            if sample[i].distance_to(sample[j]) as f64 < 1e-3 {
+            if (sample[i].distance_to(sample[j]) as f64) < 1e-3 {
                 return false;
             }
         }
@@ -2701,7 +2701,7 @@ pub fn refine_to_reference(
     if reference.width == 0 || current.width == 0 {
         return None;
     }
-    let m = REF_HALF + 2.0;
+    let m = REF_HALF as f32 + 2.0;
     if anchor.x < m
         || anchor.y < m
         || anchor.x > reference.width as f32 - m - 1.0
