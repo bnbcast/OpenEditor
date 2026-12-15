@@ -3302,6 +3302,25 @@ pub(crate) fn preview_source_stale(
     }
 }
 
+/// Preview display crop for one typed clip (T2560, MIGRATION 3.3.3
+/// remainder): the clip's `transform.crop` mapped through
+/// [`crate::crop::CropRect::from_model_crop`], or `None` when there
+/// is no clip, the clip carries no crop, or the crop sanitises to
+/// the identity (full frame) — so an absent/identity crop feeds
+/// `None` everywhere downstream and the preview behaves exactly as
+/// before crop existed. Pure.
+pub(crate) fn preview_crop_for_clip(
+    clip: Option<&model::Clip>,
+) -> Option<crate::crop::CropRect> {
+    let crop = clip?.transform.crop.as_ref()?;
+    let rect = crate::crop::CropRect::from_model_crop(crop);
+    if rect.is_identity() {
+        None
+    } else {
+        Some(rect)
+    }
+}
+
 /// Preview grab quality (T2302, T2291 quality seam): the header
 /// dropdown's rendition for the pane's frame grabs. Applied app-side
 /// at load time only — `load_preview_for_selection` /
@@ -8522,6 +8541,53 @@ impl NativeEditorApp {
             .and_then(|meta| meta.model_clip_id.clone())
     }
 
+    /// The typed clip under the canonical playhead (T2560):
+    /// topmost-track-wins over the typed timeline — tracks are
+    /// scanned in order and the first clip whose span contains the
+    /// playhead wins, mirroring `multicam_clip_under_playhead`
+    /// generalised from multicam-tagged clips to any typed clip.
+    fn model_clip_under_playhead(&self) -> Option<&model::Clip> {
+        let file = self.project_file.as_ref()?;
+        let time = self.transport.playhead_sec;
+        for track in &file.project.timeline.tracks {
+            for clip in &track.clips {
+                if time >= clip.start_time && time < clip.start_time + clip.duration {
+                    return Some(clip);
+                }
+            }
+        }
+        None
+    }
+
+    /// The selected clip's typed model clip (T2560): identity via
+    /// `selected_model_clip_id` (T2155), then the same
+    /// track-then-clip `id` find the other per-clip helpers use.
+    /// `None` for text/unlinked mirrors and dangling ids.
+    fn selected_model_clip(&self) -> Option<&model::Clip> {
+        let clip_id = self.selected_model_clip_id()?;
+        let file = self.project_file.as_ref()?;
+        file.project
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == clip_id)
+    }
+
+    /// Crop the preview should display right now (T2560): the
+    /// current preview clip resolved exactly like the multicam
+    /// pane target resolves its clip — the playhead clip, else the
+    /// selected clip (`multicam_clip_under_playhead` /
+    /// `multicam_selected_clip` pattern, generalised to any clip) —
+    /// then mapped by the pure `preview_crop_for_clip`. Absent or
+    /// identity crop yields `None` (full frame, unchanged).
+    fn current_preview_crop(&self) -> Option<crate::crop::CropRect> {
+        preview_crop_for_clip(
+            self.model_clip_under_playhead()
+                .or_else(|| self.selected_model_clip()),
+        )
+    }
+
     /// Per-clip effects write-back (T2155): persist the shared
     /// effects/color panel state (`effect_state`) into the selected
     /// typed clip's `model::Clip::effects`, returning whether a
@@ -13257,7 +13323,8 @@ impl NativeEditorApp {
         // T1318 Phase 2 demux (APP-BUNDLE-3B-SEQUENCE §S12, spec §2):
         // with a typed project present the routing rule is
         // native-direct — extract first; an ineligible project
-        // (multi-track, gaps/overlaps, unsupported features…) is a
+        // (multi-track, overlaps, ranged gaps, unsupported
+        // features…; un-ranged gaps gap-fill black since T2559) is a
         // named `stage 'extract'` failure with NO spawn and NO
         // silent fallback to single-clip. Caption burn-in on this
         // path is threaded via the plan carrier in
@@ -13321,7 +13388,11 @@ impl NativeEditorApp {
                         extract_height,
                         Some(range),
                     ),
-                    None => crate::export::export_specs_from_project(
+                    // T2559: un-ranged extraction gap-fills leading/
+                    // interior gaps with black segments; ranged
+                    // gapped export still rejects named in the
+                    // ranged extractor.
+                    None => crate::export::export_specs_from_project_gapfilled(
                         &f.project,
                         &media_paths,
                         extract_width,
@@ -14195,7 +14266,7 @@ impl NativeEditorApp {
                     .find(|(media_id, _)| media_id == id)
                     .map(|(_, path)| path.clone())
             };
-            crate::export::export_specs_from_project(
+            crate::export::export_specs_from_project_gapfilled(
                 &f.project,
                 &media_paths,
                 next_settings.width,
@@ -21149,6 +21220,17 @@ impl NativeEditorApp {
                 .set_external_playing(self.pump_mirror_playing());
         }
         self.preview.set_effects(vec![self.effect_state.clone()]);
+        // T2560: mirror the current clip's crop (playhead clip else
+        // selected, `current_preview_crop`) into the pane beside
+        // `set_effects`, so `PreviewPane::ui` paints the frame
+        // through `crop_uv_rect` at the cropped aspect. Identity /
+        // absent crop resolves to `None` (full frame, unchanged).
+        // The pane's own grab stays full-frame (`spawn_grab` in
+        // `preview.rs` passes crop `None`); the display crop is the
+        // UV paint, and the multicam grid's active tile below reads
+        // the same `pane.crop` for its manual paint.
+        let preview_crop = self.current_preview_crop();
+        self.preview.set_crop(preview_crop);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // T2291 preview header row (web `MonitorTabs` parity):
@@ -21952,8 +22034,12 @@ impl NativeEditorApp {
                         pane.tick(delta, ctx);
                         pane.request_frame_if_needed(ctx);
                     }
-                    // Snapshot each tile's texture (id + size) before
-                    // painting, so the paint closures borrow no pane.
+                    // Snapshot each tile's texture (id + size + crop
+                    // UV, T2560) before painting, so the paint
+                    // closures borrow no pane. The active tile reads
+                    // the main pane's `crop` (set beside `set_effects`
+                    // above); inactive angle panes carry no crop, so
+                    // their UV is the full frame (raw angle view).
                     let texture_infos: Vec<_> = multicam_grid_targets
                         .iter()
                         .map(|target| {
@@ -21963,16 +22049,29 @@ impl NativeEditorApp {
                                 // as if it were this angle.
                                 None
                             } else if target.is_active {
-                                self.preview
-                                    .texture()
-                                    .map(|handle| (handle.id(), self.preview.texture_size()))
+                                self.preview.texture().map(|handle| {
+                                    (
+                                        handle.id(),
+                                        self.preview.texture_size(),
+                                        crate::preview::crop_uv_rect(
+                                            self.preview.crop.as_ref(),
+                                        ),
+                                    )
+                                })
                             } else {
                                 self.multicam_tile_panes
                                     .iter()
                                     .find(|(id, _)| id == &target.angle.id)
                                     .and_then(|(_, pane)| {
-                                        pane.texture()
-                                            .map(|handle| (handle.id(), pane.texture_size()))
+                                        pane.texture().map(|handle| {
+                                            (
+                                                handle.id(),
+                                                pane.texture_size(),
+                                                crate::preview::crop_uv_rect(
+                                                    pane.crop.as_ref(),
+                                                ),
+                                            )
+                                        })
                                     })
                             }
                         })
@@ -22027,9 +22126,17 @@ impl NativeEditorApp {
                                         egui::Color32::from_gray(22),
                                     );
                                     match texture_info {
-                                        Some((texture_id, texture_size)) => {
+                                        Some((texture_id, texture_size, uv)) => {
+                                            // Fit the cropped aspect
+                                            // (T2560), like `PreviewPane::ui`:
+                                            // identity UV is the full texture,
+                                            // so the uncropped paint is unchanged.
+                                            let effective = egui::Vec2::new(
+                                                texture_size.x * uv.width(),
+                                                texture_size.y * uv.height(),
+                                            );
                                             let fitted = crate::preview::fit_size(
-                                                *texture_size,
+                                                effective,
                                                 rect.size(),
                                             );
                                             if fitted.x > 0.0 && fitted.y > 0.0 {
@@ -22040,10 +22147,7 @@ impl NativeEditorApp {
                                                 painter.image(
                                                     *texture_id,
                                                     paint_rect,
-                                                    egui::Rect::from_min_max(
-                                                        egui::Pos2::ZERO,
-                                                        egui::Pos2::new(1.0, 1.0),
-                                                    ),
+                                                    *uv,
                                                     egui::Color32::WHITE,
                                                 );
                                             } else {
@@ -31752,6 +31856,125 @@ mod tests {
         let mut nudged = want.clone();
         nudged.duration_sec = 12.5 + 5e-7;
         assert!(!preview_source_stale(Some(&nudged), &want));
+    }
+
+    #[test]
+    fn preview_crop_for_clip_table() {
+        // T2560: absent clip / absent crop / identity crop all feed
+        // `None` (full frame); a partial crop maps x/y/w/h to the
+        // per-edge insets (`right = 1 - x - width`, etc.).
+        assert_eq!(preview_crop_for_clip(None), None);
+
+        let mut clip = model_clip_for_pool(
+            "clip-crop".to_string(),
+            "media-1".to_string(),
+            "track-1".to_string(),
+            "Crop".to_string(),
+            0.0,
+            4.0,
+        );
+        assert_eq!(preview_crop_for_clip(Some(&clip)), None, "no crop stored");
+
+        clip.transform.crop = Some(model::Crop {
+            extra: BTreeMap::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+        assert_eq!(
+            preview_crop_for_clip(Some(&clip)),
+            None,
+            "identity crop is no crop"
+        );
+
+        clip.transform.crop = Some(model::Crop {
+            extra: BTreeMap::new(),
+            x: 0.1,
+            y: 0.2,
+            width: 0.5,
+            height: 0.4,
+        });
+        let rect = preview_crop_for_clip(Some(&clip)).expect("partial crop");
+        assert!((rect.left - 0.1).abs() < 1e-6, "left: {}", rect.left);
+        assert!((rect.top - 0.2).abs() < 1e-6, "top: {}", rect.top);
+        assert!((rect.right - 0.4).abs() < 1e-6, "right: {}", rect.right);
+        assert!((rect.bottom - 0.4).abs() < 1e-6, "bottom: {}", rect.bottom);
+    }
+
+    #[test]
+    fn current_preview_crop_resolves_playhead_else_selected() {
+        // T2560 app fixture (`clip-insp`, typed span 1–4s): a stored
+        // crop resolves to `Some` both under the playhead and via
+        // the selected fallback off-playhead, and mirrors into the
+        // pane via `set_crop`. Grab integration itself is not
+        // exercisable headless (the pane grab spawns ffmpeg inside
+        // `preview.rs`); the pane seam asserted here is the same
+        // call `central_preview_ui` makes beside `set_effects`.
+        let mut app = app_with_inspector_model_clip();
+        let partial = model::Crop {
+            extra: BTreeMap::new(),
+            x: 0.1,
+            y: 0.2,
+            width: 0.5,
+            height: 0.4,
+        };
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0]
+            .transform
+            .crop = Some(partial);
+        app.selected_clip = Some(0);
+
+        app.transport.playhead_sec = 2.0;
+        let rect = app
+            .current_preview_crop()
+            .expect("playhead clip crop resolves");
+        assert!((rect.left - 0.1).abs() < 1e-6, "left: {}", rect.left);
+        assert!((rect.right - 0.4).abs() < 1e-6, "right: {}", rect.right);
+        let mirrored = app.current_preview_crop();
+        app.preview.set_crop(mirrored);
+        assert_eq!(app.preview.crop, Some(rect));
+
+        app.transport.playhead_sec = 99.0;
+        assert_eq!(
+            app.current_preview_crop(),
+            Some(rect),
+            "off-playhead falls back to the selected clip"
+        );
+
+        // Identity, then absent: `None` everywhere, pane cleared.
+        let typed_clip = &mut app
+            .project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0];
+        typed_clip.transform.crop = Some(model::Crop {
+            extra: BTreeMap::new(),
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+        assert_eq!(app.current_preview_crop(), None, "identity crop is None");
+        let mirrored = app.current_preview_crop();
+        app.preview.set_crop(mirrored);
+        assert_eq!(app.preview.crop, None);
+
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0].clips[0]
+            .transform
+            .crop = None;
+        assert_eq!(app.current_preview_crop(), None, "absent crop is None");
     }
 
     #[test]
