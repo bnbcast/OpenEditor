@@ -192,6 +192,50 @@
 //! model counterpart to write or diff); see
 //! [`LOUDNESS_APPLY_NOTE`].
 //!
+//! Masking section (T2599, migration 3.5.7): [`render_mask_section`]
+//! mounts in [`render_inspector`] after Crop for visual kinds
+//! whenever the view carries a [`ClipPropsView::masks`] snapshot,
+//! mirroring the web Effects-tab "Masking" section
+//! (`EffectsTab.tsx:314-318` -> `MaskSection.tsx`, with
+//! `MaskPenControls.tsx` / `ObjectMaskControls.tsx` per mask).
+//! Read-first verdict: there is NO typed native mask carrier —
+//! `model::Clip` has no mask field and `model::Project::masks`
+//! (`types/project.ts:131`; web `Mask` in
+//! `packages/core/src/video/mask-engine.ts:83-125`) is kept verbatim
+//! in `model::Project::extra` (`model.rs:466-472`), while
+//! `from_model_clip*` receives only a clip. So, following the
+//! multicam/loudness precedents: `from_model_clip*` seeds an
+//! *unresolved* snapshot via [`mask_props_from_model_clip`] (the
+//! section then shows an honest unavailable note);
+//! [`ClipPropsView::new`] has no clip and stays `None`. The app host
+//! (STOP-reported hunk) resolves it in `reconcile_inspector` with
+//! [`mask_props_from_model_project`], which parses the stored
+//! project-level `masks` array filtered by `clipId` (the web
+//! `MaskSection.tsx:98` read). The section is READ-ONLY — a points /
+//! feather / invert / combine / target readout with no editors —
+//! because no native write-back or preview matte exists to honour
+//! an edit: `preview.rs` grabs frames through `crop_filter_string`
+//! plus the effects chain only (no mask matte, alphamerge or
+//! similar filter string), `effects.rs` effect params carry no
+//! mask scoping, and `Clip::object_removal` is an opaque value the
+//! export stage explicitly refuses (`export.rs` extract stage).
+//! [`ClipPropsView::apply_to_model_clip`] never writes the snapshot
+//! back and neither `changed_fields` list reports it; the pure
+//! [`mask_props_differ_from_project_masks`] diff is the seam a
+//! future editable slice (once `model::Project` grows a typed
+//! `masks` carrier — see the STOP report) would apply through.
+//! Tracking audit (T2599, no UI added): `MotionTrackingSection` /
+//! `PlanarTrackingSection` (web `EffectsTab.tsx:274-285`) run on
+//! bridge jobs (`motion-tracking-bridge` / `planar-track-bridge`:
+//! correlation / optical-flow / feature matching and four-corner
+//! homography tracking) with Program-monitor overlays and a
+//! quality strip — none of that exists natively (no tracking
+//! engine, no ffmpeg/world homography helper, no overlay state in
+//! `preview.rs`), so the native sections would be fake controls
+//! and are deliberately NOT rendered; `motion-glyphs.tsx` (scroll /
+//! motion-path mode diagrams for the text/motion sections) is
+//! likewise audit-only here. See [`MASK_TRACKING_NOTE`].
+//!
 //! Linked-group & nested-sequence sections (T1728, migration 3.5.2
 //! partial): [`linked_group_info`] / [`nested_sequence_info`] extract
 //! display info from a `model::Clip` — the linked group from
@@ -475,6 +519,54 @@ pub const LOUDNESS_NOT_MEASURED_LABEL: &str = "Not measured";
 /// applies no gain, and saves nothing.
 pub const LOUDNESS_APPLY_NOTE: &str =
     "Loudness target + readouts are view-only — not saved to the clip model; measuring decodes the clip's audio in the app (loudnorm) and seeds the readout here";
+/// Honest scope note shown in the Masking section (T2599): masks
+/// are stored at project level (`Project.masks`, kept verbatim in
+/// `model::Project::extra` until a typed carrier lands — there is
+/// no mask field on `model::Clip`), and neither preview nor the
+/// effects chain applies a matte natively yet, so the section is a
+/// read-only readout of the seeded snapshot: it edits nothing,
+/// saves nothing, and `apply_to_model_clip` never writes it (see
+/// [`ClipPropsView::masks`]).
+pub const MASK_APPLY_NOTE: &str =
+    "Masks live at project level (not on this clip) and no native preview matte applies them yet — this readout is view-only and edits save nowhere";
+/// Honest empty-state label shown in the Masking section when a
+/// resolved snapshot carries no mask for this clip (web
+/// `MaskSection.tsx:119` verbatim).
+pub const MASK_NO_MASKS_LABEL: &str = "No masks on this clip";
+/// Honest scope note shown in the Masking section (T2599): mask /
+/// motion / planar tracking run as bridge jobs on web
+/// (`ObjectMaskControls.tsx` `MaskTrackingControls`,
+/// `MotionTrackingSection.tsx`, `PlanarTrackingSection.tsx`) and
+/// have no native tracking engine, homography helper, or
+/// Program-monitor overlay to run them — the section offers no
+/// tracking controls rather than fake ones.
+pub const MASK_TRACKING_NOTE: &str =
+    "Mask / motion / planar tracking unavailable in the native build — no tracking engine yet";
+/// Minimum mask feathering, in px (web `Feathering` slider
+/// `0..=100`, `MaskSection.tsx:87`; the save-time guard in
+/// `clip-masks.ts:43-44` rejects anything outside it).
+pub const MIN_FEATHERING_PX: f32 = 0.0;
+/// Maximum mask feathering, in px (see [`MIN_FEATHERING_PX`]).
+pub const MAX_FEATHERING_PX: f32 = 100.0;
+/// Default mask feathering, in px: a newly created web mask starts
+/// at `feathering: 0` (`clip-masks.ts:26`
+/// `createEditorMask`), also the non-finite sanitize fallback.
+pub const DEFAULT_FEATHERING_PX: f32 = 0.0;
+/// Minimum mask expansion, in px (web `Expansion` slider
+/// `-100..=100`, `MaskSection.tsx:88`; the
+/// `clip-masks.ts:43-44` save guard rejects outside it).
+pub const MIN_EXPANSION_PX: f32 = -100.0;
+/// Maximum mask expansion, in px (see [`MIN_EXPANSION_PX`]).
+pub const MAX_EXPANSION_PX: f32 = 100.0;
+/// Default mask expansion, in px: a newly created web mask starts
+/// at `expansion: 0` (`clip-masks.ts:26`), also the non-finite
+/// sanitize fallback.
+pub const DEFAULT_EXPANSION_PX: f32 = 0.0;
+/// Default mask opacity (`0..=1`): a newly created web mask starts
+/// fully opaque (`opacity: 1`, `clip-masks.ts:26`), also the
+/// non-finite sanitize fallback (web rejects non-finite opacity at
+/// save time, `clip-masks.ts:43-44`).
+pub const DEFAULT_MASK_OPACITY: f32 = 1.0;
 
 /// One loudness target preset of the Loudness section's target
 /// combo box (T2582): the web clip inspector's three presets
@@ -1875,6 +1967,51 @@ pub struct ClipPropsView {
     /// [`sanitize_loudness_props`] (target clamped `-40..=-5` LUFS,
     /// non-finite readouts dropped to `None`).
     pub loudness: Option<LoudnessProps>,
+    /// Mask snapshot for the Masking section (T2599, migration
+    /// 3.5.7): this clip's masks as a read-only readout (kind,
+    /// path points, feathering / expansion / opacity, inverted,
+    /// combine mode, applies-to target, track-matte source, and
+    /// path-keyframe times — see [`MaskProps`] /
+    /// [`MaskEntryProps`]); `None` only on unseeded views
+    /// ([`ClipPropsView::new`] — no clip to read). Only shown for
+    /// visual kinds when `Some` (see [`render_inspector`], after
+    /// Crop).
+    ///
+    /// Seeding verdict (read-first, T2599): there is no typed
+    /// native mask carrier to read — `model::Clip` has no mask
+    /// field, and web masks are project-level
+    /// (`Project.masks?: Mask[]`, `types/project.ts:131`; one
+    /// `Mask` per entry with a `clipId`,
+    /// `packages/core/src/video/mask-engine.ts:83-125`), which the
+    /// native model keeps verbatim in `model::Project::extra`
+    /// ("`masks` … preserved here until ported", `model.rs:466`).
+    /// `from_model_clip*` receives only a clip, so it seeds an
+    /// *unresolved* snapshot via [`mask_props_from_model_clip`]
+    /// (empty list, [`resolved`](MaskProps::resolved) `false` — the
+    /// section honestly shows the unavailable note), exactly the
+    /// multicam tag-only pattern (T2505). Callers holding the
+    /// project (the app host, in `reconcile_inspector` —
+    /// STOP-reported hunk) replace it with the resolved snapshot
+    /// from [`mask_props_from_model_project`], which parses the
+    /// stored `extra["masks"]` array filtered by this clip's id.
+    ///
+    /// Read-only seam (unlike [`multicam`](Self::multicam) /
+    /// [`crop`](Self::crop), whose snapshots edit view state for
+    /// the app to apply): the Masking section renders labels only.
+    /// `apply_to_model_clip` deliberately does not write the
+    /// snapshot anywhere (`model::Project::extra["masks"]` — and
+    /// every other mask-adjacent clip field — is preserved
+    /// untouched) and neither `changed_fields` list reports it, so
+    /// a seeded snapshot never dirties the view; `refreshed_from_model`
+    /// likewise preserves it untouched. Editing needs first a
+    /// typed model carrier and a native preview matte (neither
+    /// exists — see the module docs); the pure diff seam for that
+    /// future apply is [`mask_props_differ_from_project_masks`].
+    /// Sanitized by [`sanitize`](Self::sanitize) via
+    /// [`sanitize_mask_props`] (web ranges: feathering `0..=100` px,
+    /// expansion `-100..=100` px, opacity `0..=1`, path fractions
+    /// `0..=1`; blank/duplicate mask ids dropped).
+    pub masks: Option<MaskProps>,
     /// Text content; only meaningful for text clips.
     pub text_content: String,
     /// Stabilization settings; only meaningful for video clips. Seeded
@@ -2026,6 +2163,7 @@ impl ClipPropsView {
             multicam: None,
             crop: None,
             loudness: None,
+            masks: None,
             text_content: String::new(),
             stabilization: StabilizationState::default(),
             font_size: DEFAULT_FONT_SIZE,
@@ -2097,6 +2235,13 @@ impl ClipPropsView {
         // handling a measure click (see `loudness`).
         if let Some(loudness) = self.loudness.as_mut() {
             sanitize_loudness_props(loudness);
+        }
+        // Mask snapshot (T2599): web mask ranges + blank/duplicate
+        // id drop via `sanitize_mask_props`. `Some` stays `Some`
+        // (an unresolved/empty snapshot is a meaningful honest
+        // state, unlike the multicam blank-source drop).
+        if let Some(masks) = self.masks.as_mut() {
+            sanitize_mask_props(masks);
         }
         self.stabilization.sanitize();
         self.font_size = clamp_font_size(self.font_size);
@@ -2468,6 +2613,12 @@ impl ClipPropsView {
             // (see `loudness`); the app host replaces the readouts
             // from the source media item's measured `LoudnormStats`.
             loudness: loudness_props_from_model_clip(clip),
+            // Mask snapshot (T2599): seeded *unresolved* here —
+            // masks are project-level data (`Project.masks`, kept
+            // verbatim in `Project::extra`) and this context has
+            // no project to read them from; the app host resolves
+            // it via `mask_props_from_model_project` (see `masks`).
+            masks: mask_props_from_model_clip(clip),
             text_content: String::new(),
             // Read bridge (T2048): seed from the model's legacy
             // `{enabled, strength}` subset via `stabilization_from_model`
@@ -2630,7 +2781,12 @@ impl ClipPropsView {
     /// `Crop::extra` keys — is preserved untouched; the app host
     /// diffs with [`crop_props_differ_from_model`] and writes
     /// [`CropProps::to_model_crop_option`] at its boundary (see that
-    /// field). All other
+    /// field). [`masks`](Self::masks) is likewise not written
+    /// (T2599 seam, read-only): masks live at project level in
+    /// `model::Project::extra["masks"]`, which this adapter cannot
+    /// reach (it takes only `&mut model::Clip`) — the stored array
+    /// is preserved untouched and the section edits nothing to
+    /// apply yet (see that field). All other
     /// model fields (identity, in/out points, anchor, other
     /// effects, ...) are left untouched.
     ///
@@ -2714,6 +2870,10 @@ impl ClipPropsView {
         // untouched — unknown `Crop::extra` keys included — and the
         // app host writes it at apply time on a
         // `crop_props_differ_from_model` diff.
+        // `masks` is likewise deliberately not written (T2599
+        // seam, see the doc comment): it is read-only project-level
+        // state with no `model::Clip` storage; the clip — opaque
+        // `object_removal` included — is preserved untouched.
         // The text fields (`text_content`, `font_size`, `font_family`,
         // ...) are likewise deliberately not written: `model::Clip`
         // has no text style (it lives on `model::TextClip`), so — like
@@ -4289,6 +4449,858 @@ fn show_crop_controls(ui: &mut egui::Ui, crop: &mut CropProps) {
     ui.label(egui::RichText::new(CROP_APPLY_NOTE).small().weak());
 }
 
+/// One bezier path point of a mask snapshot (T2599): composition
+/// fractions `x`/`y` (`0.0..=1.0` after sanitizing — web path
+/// coordinates are percentages of the composition,
+/// `MaskSection.tsx:27-32,74-78`), plus the optional bezier
+/// handles (`handleIn` / `handleOut` on web `BezierPoint`,
+/// `mask-engine.ts:6-9`; absent on corner points). Handles are
+/// carried for readout fidelity but no native renderer consumes
+/// them yet (see [`ClipPropsView::masks`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaskPointProps {
+    /// Horizontal composition fraction.
+    pub x: f32,
+    /// Vertical composition fraction.
+    pub y: f32,
+    /// `handleIn` as `(x, y)` fractions, when the point is smooth.
+    pub handle_in: Option<(f32, f32)>,
+    /// `handleOut` as `(x, y)` fractions, when the point is smooth.
+    pub handle_out: Option<(f32, f32)>,
+}
+
+/// Mask kind (T2599): the web `Mask.type` union
+/// (`mask-engine.ts:86` — `"shape" | "drawn" | "track-matte"`; the
+/// shape sub-kinds rectangle/ellipse/polygon are already baked
+/// into the stored bezier `path` by `shapeToPath`, so the saved
+/// type is just `"shape"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskKind {
+    /// `"shape"`: a baked rectangle/ellipse/polygon path.
+    Shape,
+    /// `"drawn"`: a free-form pen path.
+    Drawn,
+    /// `"track-matte"`: another clip drives the visible region.
+    TrackMatte,
+}
+
+impl MaskKind {
+    /// Every kind, in web `MaskSection` shape-button order
+    /// (shapes first, then drawn, then track matte).
+    pub const ALL: &'static [MaskKind; 3] = &[Self::Shape, Self::Drawn, Self::TrackMatte];
+
+    /// The stored web spelling (`"shape"` / `"drawn"` /
+    /// `"track-matte"`).
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Shape => "shape",
+            Self::Drawn => "drawn",
+            Self::TrackMatte => "track-matte",
+        }
+    }
+
+    /// Parse the stored web spelling; anything else is `None`
+    /// (the entry then fails to seed — see
+    /// [`mask_entry_from_value`]).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "shape" => Some(Self::Shape),
+            "drawn" => Some(Self::Drawn),
+            "track-matte" => Some(Self::TrackMatte),
+            _ => None,
+        }
+    }
+
+    /// Display label (web `MaskSection.tsx:59`: `"Shape Mask"` /
+    /// `"Drawn Mask"` / `"Track Matte"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shape => "Shape Mask",
+            Self::Drawn => "Drawn Mask",
+            Self::TrackMatte => "Track Matte",
+        }
+    }
+}
+
+/// How a mask combines with the previous masks on the same clip
+/// (T2599): web `MaskCombineMode` (`mask-engine.ts:57-64` —
+/// `"add" | "subtract" | "intersect" | "difference"`; a missing
+/// mode means `"intersect"`, the first mask ignores its mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskCombineMode {
+    /// `"add"`: union with the accumulated matte.
+    Add,
+    /// `"subtract"`: cut out of the accumulated matte.
+    Subtract,
+    /// `"intersect"`: keep only the overlap (the missing-mode
+    /// default).
+    Intersect,
+    /// `"difference"`: symmetric difference (xor).
+    Difference,
+}
+
+impl MaskCombineMode {
+    /// Every mode, in web `MASK_COMBINE_MODES` order
+    /// (`mask-engine.ts:59-64`).
+    pub const ALL: &'static [MaskCombineMode; 4] =
+        &[Self::Add, Self::Subtract, Self::Intersect, Self::Difference];
+
+    /// The stored web spelling.
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Subtract => "subtract",
+            Self::Intersect => "intersect",
+            Self::Difference => "difference",
+        }
+    }
+
+    /// Parse the stored web spelling; anything else is `None`
+    /// (seeding then falls back to [`Intersect`](Self::Intersect),
+    /// the web missing-mode default).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "add" => Some(Self::Add),
+            "subtract" => Some(Self::Subtract),
+            "intersect" => Some(Self::Intersect),
+            "difference" => Some(Self::Difference),
+            _ => None,
+        }
+    }
+
+    /// Display label (web toggle labels are the capitalised
+    /// spellings, `MaskSection.tsx:85`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Add => "Add",
+            Self::Subtract => "Subtract",
+            Self::Intersect => "Intersect",
+            Self::Difference => "Difference",
+        }
+    }
+}
+
+/// What a mask controls (T2599): web `MaskTarget`
+/// (`mask-engine.ts:127` — `"visibility" | "effects"`; missing
+/// means `"visibility"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskTarget {
+    /// `"visibility"`: only the matte part of the clip is visible.
+    Visibility,
+    /// `"effects"`: the clip stays fully visible; its effects and
+    /// colour grade show only where the matte is opaque (or clear,
+    /// when inverted).
+    Effects,
+}
+
+impl MaskTarget {
+    /// The stored web spelling.
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Visibility => "visibility",
+            Self::Effects => "effects",
+        }
+    }
+
+    /// Parse the stored web spelling; anything else is `None`
+    /// (seeding then falls back to [`Visibility`](Self::Visibility),
+    /// the web missing-mode default).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "visibility" => Some(Self::Visibility),
+            "effects" => Some(Self::Effects),
+            _ => None,
+        }
+    }
+
+    /// Display label (web `ObjectMaskControls.tsx:31-32`:
+    /// `"Clip visibility"` / `"Effects only"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Visibility => "Clip visibility",
+            Self::Effects => "Effects only",
+        }
+    }
+}
+
+/// Which channel of the source clip drives a track-matte mask
+/// (T2599): web `Mask.matteSource` (`mask-engine.ts:109` —
+/// `"alpha" | "luminance" | "bounds"`; missing means `"bounds"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskMatteSource {
+    /// `"bounds"`: the source clip's bounding box (the default).
+    Bounds,
+    /// `"alpha"`: the source's alpha channel.
+    Alpha,
+    /// `"luminance"`: the source's brightness.
+    Luminance,
+}
+
+impl MaskMatteSource {
+    /// The stored web spelling.
+    pub fn web_str(self) -> &'static str {
+        match self {
+            Self::Bounds => "bounds",
+            Self::Alpha => "alpha",
+            Self::Luminance => "luminance",
+        }
+    }
+
+    /// Parse the stored web spelling; anything else is `None`
+    /// (seeding then falls back to [`Bounds`](Self::Bounds), the
+    /// web missing-mode default).
+    pub fn from_web_str(value: &str) -> Option<Self> {
+        match value {
+            "bounds" => Some(Self::Bounds),
+            "alpha" => Some(Self::Alpha),
+            "luminance" => Some(Self::Luminance),
+            _ => None,
+        }
+    }
+
+    /// Display label (web toggle labels are the capitalised
+    /// spellings, `MaskSection.tsx:48-50`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bounds => "Bounds",
+            Self::Alpha => "Alpha",
+            Self::Luminance => "Luminance",
+        }
+    }
+}
+
+/// One mask of a clip (T2599): the read-only snapshot spelling of
+/// one web `Mask` (`mask-engine.ts:83-125`). Keyframe *paths* are
+/// not carried — only their times ([`keyframe_times`](Self::keyframe_times)) —
+/// because the snapshot is a readout until a typed model carrier
+/// exists to round-trip full `MaskKeyframe`s (see
+/// [`ClipPropsView::masks`]); the stored values stay lossless in
+/// `model::Project::extra` in the meantime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskEntryProps {
+    /// Stored mask id (`Mask.id`), trimmed; never blank after
+    /// sanitizing (blank-id entries are dropped — see
+    /// [`sanitize_mask_props`]).
+    pub id: String,
+    /// Mask kind (`Mask.type`).
+    pub kind: MaskKind,
+    /// Bezier path points in composition fractions
+    /// (`Mask.path.points`).
+    pub points: Vec<MaskPointProps>,
+    /// Whether the path closes (`Mask.path.closed`; every web
+    /// creator sets `true`).
+    pub closed: bool,
+    /// Feather width in px, `0..=100` after sanitizing
+    /// (`Mask.feathering`).
+    pub feathering: f32,
+    /// Whether the matte is inverted (`Mask.inverted`).
+    pub inverted: bool,
+    /// Mask expansion in px, `-100..=100` after sanitizing
+    /// (`Mask.expansion`).
+    pub expansion: f32,
+    /// Matte opacity, `0..=1` after sanitizing (`Mask.opacity`).
+    pub opacity: f32,
+    /// Path-keyframe times in seconds, ascending after sanitizing
+    /// (`Mask.keyframes[].time` only — paths/easing stay stored).
+    pub keyframe_times: Vec<f64>,
+    /// Track-matte source clip id (`Mask.sourceClipId`), trimmed;
+    /// `None` when absent/blank (and meaningless off track-matte).
+    pub source_clip_id: Option<String>,
+    /// Track-matte channel (`Mask.matteSource`).
+    pub matte_source: MaskMatteSource,
+    /// Combine mode against previous masks (`Mask.combine`).
+    pub combine: MaskCombineMode,
+    /// What the matte controls (`Mask.appliesTo`).
+    pub applies_to: MaskTarget,
+    /// Whether the path lives in source (unstabilized) space
+    /// (`Mask.space == "source"`, `mask-engine.ts:119-124`).
+    pub source_space: bool,
+}
+
+impl Default for MaskEntryProps {
+    /// The web fresh-mask defaults (`createEditorMask`,
+    /// `clip-masks.ts:25-26`): a shape mask, no feather/expansion,
+    /// fully opaque, not inverted, no keyframes, intersect /
+    /// visibility / bounds defaults, monitor space.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: MaskKind::Shape,
+            points: Vec::new(),
+            closed: true,
+            feathering: DEFAULT_FEATHERING_PX,
+            inverted: false,
+            expansion: DEFAULT_EXPANSION_PX,
+            opacity: DEFAULT_MASK_OPACITY,
+            keyframe_times: Vec::new(),
+            source_clip_id: None,
+            matte_source: MaskMatteSource::Bounds,
+            combine: MaskCombineMode::Intersect,
+            applies_to: MaskTarget::Visibility,
+            source_space: false,
+        }
+    }
+}
+
+impl MaskEntryProps {
+    /// Sanitize in place (see [`sanitize_mask_entry`]).
+    pub fn sanitize(&mut self) {
+        sanitize_mask_entry(self);
+    }
+}
+
+/// Mask snapshot for the Masking section (T2599, migration 3.5.7):
+/// every mask stored for one clip. Stored on
+/// [`ClipPropsView::masks`]; see that field for the seeding split
+/// (unresolved from `from_model_clip*`, resolved by the app host
+/// from the project) and the read-only seam — this struct writes
+/// nothing to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskProps {
+    /// This clip's masks, in stored order (empty while unresolved
+    /// or when the clip has none).
+    pub masks: Vec<MaskEntryProps>,
+    /// Whether `masks` were seeded from the actual stored
+    /// project masks (`true`) or are an unseeded placeholder
+    /// (`false` — `from_model_clip*` has no project). The section
+    /// shows an honest unavailable note and no readout while
+    /// `false`, and [`mask_props_differ_from_project_masks`] never
+    /// reports a diff for one (the multicam unresolved rule).
+    pub resolved: bool,
+}
+
+impl Default for MaskProps {
+    /// The unresolved placeholder (empty, not seeded) — the
+    /// [`MaskProps::unresolved`] shape.
+    fn default() -> Self {
+        Self::unresolved()
+    }
+}
+
+impl MaskProps {
+    /// The unresolved placeholder: no masks, not seeded (the
+    /// `from_model_clip*` seed — see [`mask_props_from_model_clip`]).
+    pub fn unresolved() -> Self {
+        Self {
+            masks: Vec::new(),
+            resolved: false,
+        }
+    }
+
+    /// Sanitize in place (see [`sanitize_mask_props`]).
+    pub fn sanitize(&mut self) {
+        sanitize_mask_props(self);
+    }
+}
+
+/// Clamp one mask path fraction into `0.0..=1.0` (T2599): finite
+/// input saturates at the web path-coordinate bounds (the web
+/// point editors clamp percentages to `0..=100`,
+/// `MaskSection.tsx:29`); non-finite input falls back to `0.0`
+/// (the [`crate::crop::clamp_edge`] direction). `-0.0` normalises
+/// to `0.0`. Pure.
+pub fn clamp_mask_fraction(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+/// Clamp a mask feathering into `0..=100` px (T2599 — the web
+/// slider range and the `clip-masks.ts:43-44` save guard); a
+/// non-finite input falls back to [`DEFAULT_FEATHERING_PX`]
+/// (`+inf` therefore reads as `0`, not the cap — the web guard
+/// rejects it outright). Pure.
+pub fn clamp_feathering_px(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_FEATHERING_PX, MAX_FEATHERING_PX);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        DEFAULT_FEATHERING_PX
+    }
+}
+
+/// Clamp a mask expansion into `-100..=100` px (T2599 — the web
+/// slider range and save guard); a non-finite input falls back to
+/// [`DEFAULT_EXPANSION_PX`]. Pure.
+pub fn clamp_expansion_px(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(MIN_EXPANSION_PX, MAX_EXPANSION_PX);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        DEFAULT_EXPANSION_PX
+    }
+}
+
+/// Clamp a mask opacity into `0..=1` (T2599 — the web `0..1`
+/// storage scale, `MaskSection.tsx:89` dividing the percent slider
+/// by 100); a non-finite input falls back to
+/// [`DEFAULT_MASK_OPACITY`] (the fresh-mask value — the web guard
+/// rejects non-finite outright). Pure.
+pub fn clamp_mask_opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        DEFAULT_MASK_OPACITY
+    }
+}
+
+/// Sanitize one mask point in place (T2599): `x`/`y` and any
+/// handle coordinates go through [`clamp_mask_fraction`]. Pure.
+pub fn sanitize_mask_point(point: &mut MaskPointProps) {
+    point.x = clamp_mask_fraction(point.x);
+    point.y = clamp_mask_fraction(point.y);
+    if let Some(handle) = point.handle_in.as_mut() {
+        handle.0 = clamp_mask_fraction(handle.0);
+        handle.1 = clamp_mask_fraction(handle.1);
+    }
+    if let Some(handle) = point.handle_out.as_mut() {
+        handle.0 = clamp_mask_fraction(handle.0);
+        handle.1 = clamp_mask_fraction(handle.1);
+    }
+}
+
+/// Sanitize one keyframe time (T2599): finite non-negative values
+/// are kept verbatim except `-0.0`, which normalises to `0.0`;
+/// anything else (negative, `NaN`, infinities) is dropped by the
+/// caller instead of folding to a cliff-edge `0.0` keyframe near
+/// the clip start. Pure.
+pub fn sanitize_mask_keyframe_time(value: f64) -> Option<f64> {
+    if value.is_finite() && value >= 0.0 {
+        Some(if value == 0.0 { 0.0 } else { value })
+    } else {
+        None
+    }
+}
+
+/// Sanitize a [`MaskEntryProps`] in place (T2599): the id and
+/// track-matte source id are trimmed (a blank source id becomes
+/// `None`); feathering / expansion / opacity clamp via
+/// [`clamp_feathering_px`] / [`clamp_expansion_px`] /
+/// [`clamp_mask_opacity`] (the web slider + save-guard ranges);
+/// every point/handle fraction clamps into `0..=1`; keyframe
+/// times keep only finite non-negative values (see
+/// [`sanitize_mask_keyframe_time`]) sorted ascending. Does not
+/// drop a blank-id entry itself — that is
+/// [`sanitize_mask_props`]' job. Pure.
+pub fn sanitize_mask_entry(entry: &mut MaskEntryProps) {
+    entry.id = entry.id.trim().to_string();
+    entry.feathering = clamp_feathering_px(entry.feathering);
+    entry.expansion = clamp_expansion_px(entry.expansion);
+    entry.opacity = clamp_mask_opacity(entry.opacity);
+    for point in &mut entry.points {
+        sanitize_mask_point(point);
+    }
+    let mut times: Vec<f64> = entry
+        .keyframe_times
+        .iter()
+        .filter_map(|&time| sanitize_mask_keyframe_time(time))
+        .collect();
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    entry.keyframe_times = times;
+    sanitize_optional_id(&mut entry.source_clip_id);
+}
+
+/// Sanitize a [`MaskProps`] snapshot in place (T2599): entries
+/// with a blank id are dropped (web mask ids are unique and
+/// non-blank — the `clip-masks.ts:41-45` save guard), duplicate
+/// ids keep the first occurrence, and every survivor goes through
+/// [`sanitize_mask_entry`]. Entry order is otherwise preserved
+/// (combine modes are positional — the first mask ignores its
+/// mode). [`resolved`](MaskProps::resolved) is left untouched, and
+/// an empty snapshot stays `Some` at the view level (unlike the
+/// multicam blank-source drop: empty/unresolved is a meaningful
+/// honest state here). Pure.
+pub fn sanitize_mask_props(props: &mut MaskProps) {
+    let mut seen: Vec<String> = Vec::new();
+    props.masks.retain(|entry| {
+        let id = entry.id.trim();
+        if id.is_empty() || seen.iter().any(|known| known == id) {
+            false
+        } else {
+            seen.push(id.to_string());
+            true
+        }
+    });
+    for entry in &mut props.masks {
+        sanitize_mask_entry(entry);
+    }
+}
+
+/// Parse one stored mask point (`{x, y, handleIn?, handleOut?}`,
+/// web `BezierPoint` `mask-engine.ts:1-9`): `None` when `x`/`y` are
+/// not numbers (the point fails to seed and is dropped by the
+/// caller); a malformed handle (`handleIn`/`handleOut` present but
+/// not a numeric `{x, y}`) drops just the handle, keeping the
+/// point as a corner. Pure (no sanitizing — the entry sanitize
+/// pass in [`mask_entry_from_value`] clamps everything).
+fn mask_point_from_value(value: &serde_json::Value) -> Option<MaskPointProps> {
+    let point = |handle: Option<&serde_json::Value>| -> Option<(f32, f32)> {
+        let handle = handle?;
+        Some((
+            handle.get("x")?.as_f64()? as f32,
+            handle.get("y")?.as_f64()? as f32,
+        ))
+    };
+    Some(MaskPointProps {
+        x: value.get("x")?.as_f64()? as f32,
+        y: value.get("y")?.as_f64()? as f32,
+        handle_in: point(value.get("handleIn")),
+        handle_out: point(value.get("handleOut")),
+    })
+}
+
+/// Parse one stored web mask object into a sanitized
+/// [`MaskEntryProps`] (T2599): `None` — the entry does not seed —
+/// when the value is not an object, `id` is not a non-blank
+/// string, or `type` is not one of the three web spellings (see
+/// [`MaskKind::from_web_str`]). Lenient web defaults elsewhere,
+/// exactly the web readers' fallbacks: missing `path.points`
+/// reads as no points, missing/non-bool `path.closed` as `true`
+/// (every web creator sets it), missing numbers as the fresh-mask
+/// defaults (feathering/expansion `0`, opacity `1`), missing
+/// `combine` as intersect, `appliesTo` as visibility,
+/// `matteSource` as bounds; non-object keyframes and non-numeric
+/// keyframe times are skipped. The entry is sanitized before
+/// returning. Pure: reads `value` only.
+pub fn mask_entry_from_value(value: &serde_json::Value) -> Option<MaskEntryProps> {
+    if !value.is_object() {
+        return None;
+    }
+    let id = value.get("id")?.as_str()?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = MaskKind::from_web_str(value.get("type")?.as_str()?)?;
+    let path = value.get("path");
+    let points: Vec<MaskPointProps> = path
+        .and_then(|path| path.get("points"))
+        .and_then(|points| points.as_array())
+        .map(|points| points.iter().filter_map(mask_point_from_value).collect())
+        .unwrap_or_default();
+    let closed = path
+        .and_then(|path| path.get("closed"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
+    let number = |key: &str, fallback: f32| -> f32 {
+        value
+            .get(key)
+            .and_then(|value| value.as_f64())
+            .map(|value| value as f32)
+            .unwrap_or(fallback)
+    };
+    let keyframe_times: Vec<f64> = value
+        .get("keyframes")
+        .and_then(|keyframes| keyframes.as_array())
+        .map(|keyframes| {
+            keyframes
+                .iter()
+                .filter_map(|keyframe| keyframe.get("time").and_then(|time| time.as_f64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut entry = MaskEntryProps {
+        id,
+        kind,
+        points,
+        closed,
+        feathering: number("feathering", DEFAULT_FEATHERING_PX),
+        inverted: value
+            .get("inverted")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        expansion: number("expansion", DEFAULT_EXPANSION_PX),
+        opacity: number("opacity", DEFAULT_MASK_OPACITY),
+        keyframe_times,
+        source_clip_id: value
+            .get("sourceClipId")
+            .and_then(|value| value.as_str())
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
+        matte_source: value
+            .get("matteSource")
+            .and_then(|value| value.as_str())
+            .and_then(MaskMatteSource::from_web_str)
+            .unwrap_or(MaskMatteSource::Bounds),
+        combine: value
+            .get("combine")
+            .and_then(|value| value.as_str())
+            .and_then(MaskCombineMode::from_web_str)
+            .unwrap_or(MaskCombineMode::Intersect),
+        applies_to: value
+            .get("appliesTo")
+            .and_then(|value| value.as_str())
+            .and_then(MaskTarget::from_web_str)
+            .unwrap_or(MaskTarget::Visibility),
+        source_space: value
+            .get("space")
+            .and_then(|value| value.as_str())
+            .map(|space| space == "source")
+            .unwrap_or(false),
+    };
+    sanitize_mask_entry(&mut entry);
+    Some(entry)
+}
+
+/// Resolved mask snapshot from stored project masks (T2599) —
+/// the app host's seeding entry point (called from
+/// `reconcile_inspector`): `None` when `masks_value` is `None` or
+/// not an array (nothing stored to seed from — the caller then
+/// keeps whatever the view carries); otherwise `Some` with
+/// [`resolved`](MaskProps::resolved) `true`, holding exactly the
+/// entries whose stored `clipId` equals `clip_id` (the web
+/// `MaskSection.tsx:98` filter, exact match) and that parse via
+/// [`mask_entry_from_value`] (malformed entries for this clip are
+/// dropped, never guessed at), in stored order, sanitized. An
+/// empty result is a real resolved state (the clip has no masks —
+/// the section shows [`MASK_NO_MASKS_LABEL`]). Pure: reads
+/// `masks_value` only.
+pub fn mask_props_from_project_masks(
+    masks_value: Option<&serde_json::Value>,
+    clip_id: &str,
+) -> Option<MaskProps> {
+    let stored = masks_value?.as_array()?;
+    let masks: Vec<MaskEntryProps> = stored
+        .iter()
+        .filter(|value| {
+            value
+                .get("clipId")
+                .and_then(|clip| clip.as_str())
+                .map(|clip| clip == clip_id)
+                .unwrap_or(false)
+        })
+        .filter_map(mask_entry_from_value)
+        .collect();
+    let mut props = MaskProps {
+        masks,
+        resolved: true,
+    };
+    sanitize_mask_props(&mut props);
+    Some(props)
+}
+
+/// Mask snapshot for a model clip against its project (T2599) —
+/// the app host's seeding convenience over
+/// [`mask_props_from_project_masks`]: reads the stored array from
+/// `project.extra["masks"]` (where the native model keeps the web
+/// project-level `masks` verbatim until a typed carrier lands,
+/// `model.rs:466-472`) and filters it by `clip.id`. `None` when
+/// the project carries no stored masks array. Pure: reads
+/// `project` only.
+pub fn mask_props_from_model_project(
+    project: &model::Project,
+    clip_id: &str,
+) -> Option<MaskProps> {
+    mask_props_from_project_masks(project.extra.get("masks"), clip_id)
+}
+
+/// Unresolved mask snapshot from a model clip (T2599): always
+/// `Some` with the empty placeholder
+/// ([`MaskProps::unresolved`]), because there is nothing
+/// mask-shaped to read off a `model::Clip` — masks are
+/// project-level data and `from_model_clip*` has no project (the
+/// [`loudness_props_from_model_clip`] symmetry: the clip is
+/// accepted for the seeding-site shape and future model fields).
+/// The app host resolves it via [`mask_props_from_model_project`].
+/// Pure: reads nothing.
+pub fn mask_props_from_model_clip(_clip: &model::Clip) -> Option<MaskProps> {
+    Some(MaskProps::unresolved())
+}
+
+/// Whether a mask snapshot's readout differs from the masks
+/// stored for the clip (T2599) — the future apply-time diff seam
+/// (the multicam snapshot's [`multicam_props_differ_from_source`]
+/// is the precedent): `true` when the sanitized snapshot entries
+/// differ from the sanitized entries seeded by
+/// [`mask_props_from_project_masks`] for `clip_id`. A missing or
+/// non-array stored value reads as no stored masks (web
+/// `(project.masks ?? [])`, `MaskSection.tsx:98`), so a resolved
+/// non-empty snapshot against absent storage differs, and a
+/// resolved empty one does not. Always `false` for unresolved
+/// snapshots: there is no seeded model data to persist, so an
+/// unseeded placeholder never writes (the multicam/crop unresolved
+/// rule). The section is read-only today, so no UI path makes
+/// this return `true` — it is the tested contract an editable
+/// slice (typed carrier + preview matte first) would diff
+/// against before writing. Pure: reads both inputs only.
+pub fn mask_props_differ_from_project_masks(
+    props: &MaskProps,
+    masks_value: Option<&serde_json::Value>,
+    clip_id: &str,
+) -> bool {
+    if !props.resolved {
+        return false;
+    }
+    let mut view_copy = props.clone();
+    sanitize_mask_props(&mut view_copy);
+    let stored = mask_props_from_project_masks(masks_value, clip_id)
+        .map(|seeded| seeded.masks)
+        .unwrap_or_default();
+    view_copy.masks != stored
+}
+
+/// One-line readout summary of a mask entry (T2599): point count
+/// and closure, feather / expansion in px, opacity percent, the
+/// inverted marker, and the path-keyframe count — the numbers the
+/// Masking section shows per mask (web `MaskSection.tsx:87-90`
+/// sliders rendered as text, since the native section edits
+/// nothing). Pure: reads `entry` only (callers sanitize first;
+/// the section does).
+pub fn mask_entry_summary(entry: &MaskEntryProps) -> String {
+    let point_word = if entry.points.len() == 1 {
+        "point"
+    } else {
+        "points"
+    };
+    let mut summary = format!(
+        "{} {} · feather {:.0}px · expansion {:.0}px · opacity {:.0}%",
+        entry.points.len(),
+        point_word,
+        entry.feathering,
+        entry.expansion,
+        entry.opacity * 100.0,
+    );
+    if entry.closed {
+        summary.push_str(" · closed");
+    }
+    if entry.inverted {
+        summary.push_str(" · inverted");
+    }
+    if !entry.keyframe_times.is_empty() {
+        summary.push_str(&format!(" · {} keyframes", entry.keyframe_times.len()));
+    }
+    summary
+}
+
+/// Render the Masking section (T2599, migration 3.5.7): a
+/// "Masking" collapsing section over a [`MaskProps`] snapshot,
+/// sanitized first. READ-ONLY readout (see
+/// [`ClipPropsView::masks`]): one block per mask — kind label, the
+/// [`mask_entry_summary`] line, the combine mode (from the second
+/// mask on, where it takes effect — web `MaskSection.tsx:84`),
+/// what the mask controls, the track-matte source/channel for
+/// track mattes, the source-space marker, and the path-keyframe
+/// times (web `MaskPenControls.tsx:152-155` summary shape) — plus
+/// [`MASK_APPLY_NOTE`] and [`MASK_TRACKING_NOTE`]. An unresolved
+/// snapshot shows an honest unavailable note with no readout; a
+/// resolved empty snapshot shows [`MASK_NO_MASKS_LABEL`]. No
+/// editors are offered: there is no native matte to preview
+/// through and no typed carrier to save to, so slider/pen/object
+/// controls here would be fake editing. [`render_inspector`]
+/// calls this for visual kinds carrying a snapshot, after Crop;
+/// also callable standalone.
+pub fn render_mask_section(ui: &mut egui::Ui, masks: &mut MaskProps) {
+    sanitize_mask_props(masks);
+    let _ = egui::CollapsingHeader::new("Masking")
+        .default_open(true)
+        .show(ui, |ui| {
+            show_mask_controls(ui, masks);
+        });
+}
+
+/// Mask controls without the section heading (factored out of
+/// [`render_mask_section`] like the multicam/crop controls):
+/// the read-only per-mask readout. Sanitizes first (idempotent).
+fn show_mask_controls(ui: &mut egui::Ui, masks: &mut MaskProps) {
+    sanitize_mask_props(masks);
+    if !masks.resolved {
+        ui.label(
+            egui::RichText::new(
+                "Masks unavailable — masks are stored at project level and were not seeded for this clip",
+            )
+            .small()
+            .weak(),
+        );
+        ui.label(egui::RichText::new(MASK_APPLY_NOTE).small().weak());
+        ui.label(egui::RichText::new(MASK_TRACKING_NOTE).small().weak());
+        return;
+    }
+    if masks.masks.is_empty() {
+        ui.label(MASK_NO_MASKS_LABEL);
+    } else {
+        // Clone the summaries first: the readout is built from
+        // immutable entry data while `masks` is borrowed mutably
+        // for the sanitize above — no widget mutates entries, so
+        // iterate by index over a cloned snapshot of the strings.
+        let summaries: Vec<String> = masks.masks.iter().map(mask_entry_summary).collect();
+        for (index, entry) in masks.masks.iter().enumerate() {
+            ui.label(format!(
+                "Mask {}: {}",
+                index + 1,
+                entry.kind.label(),
+            ));
+            ui.label(
+                egui::RichText::new(summaries[index].clone())
+                    .small()
+                    .weak(),
+            );
+            if entry.kind == MaskKind::TrackMatte {
+                match &entry.source_clip_id {
+                    Some(source) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Matte source: {source} ({})",
+                                entry.matte_source.label(),
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("Matte source: unassigned").small().weak());
+                    }
+                }
+            }
+            // Combine mode only takes effect from the second mask
+            // on (web `MaskSection.tsx:84`); the first mask's
+            // stored mode is inert, so the readout omits it there.
+            if index > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Combine: {}",
+                        entry.combine.label()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            ui.label(
+                egui::RichText::new(format!("Controls: {}", entry.applies_to.label()))
+                    .small()
+                    .weak(),
+            );
+            if entry.source_space {
+                ui.label(
+                    egui::RichText::new("Source space (unstabilized picture)")
+                        .small()
+                        .weak(),
+                );
+            }
+            if !entry.keyframe_times.is_empty() {
+                let times = entry
+                    .keyframe_times
+                    .iter()
+                    .map(|time| format!("{time:.2}s"))
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Path keyframes: {} at {times}",
+                        entry.keyframe_times.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        }
+    }
+    ui.label(egui::RichText::new(MASK_APPLY_NOTE).small().weak());
+    ui.label(egui::RichText::new(MASK_TRACKING_NOTE).small().weak());
+}
+
 /// Clamp a loudness target into `-40..=-5` LUFS (T2582): finite input
 /// saturates at the web custom-target bounds
 /// (`MIN_LOUDNESS_TARGET_LUFS` / `MAX_LOUDNESS_TARGET_LUFS` in
@@ -4905,25 +5917,28 @@ pub fn inspector_section_id(title: &str) -> egui::Id {
 /// 6. `"Crop"` — visual kinds carrying a crop snapshot, via
 ///    [`render_crop_section`] (mounted T2549; see
 ///    [`ClipPropsView::crop`]).
-/// 7. `"Linked"` — only when the view carries a linked-group
+/// 7. `"Masking"` — visual kinds carrying a mask snapshot, via
+///    [`render_mask_section`] (mounted T2599; see
+///    [`ClipPropsView::masks`]).
+/// 8. `"Linked"` — only when the view carries a linked-group
 ///    snapshot (via `show_linked_group`).
-/// 8. `"Nested sequence"` — only when the view carries a nested-
+/// 9. `"Nested sequence"` — only when the view carries a nested-
 ///    sequence snapshot (via `show_nested_sequence`).
-/// 9. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
+/// 10. `"Stabilization"` — video clips only ([`ClipKind::is_video`]),
 ///    via [`render_inspector_section_isolated`]; the standalone
 ///    [`render_stabilization_section`] uses the same title.
-/// 10. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
-/// 11. `"Loudness"` — audio-carrying kinds carrying a loudness
+/// 11. `"Audio"` — audio-carrying kinds ([`ClipKind::has_audio`]).
+/// 12. `"Loudness"` — audio-carrying kinds carrying a loudness
 ///     snapshot, via [`render_loudness_section`] (mounted T2582;
 ///     see [`ClipPropsView::loudness`]).
-/// 12. `"Audio effects"` — audio-carrying kinds, via
+/// 13. `"Audio effects"` — audio-carrying kinds, via
 ///     [`render_audio_effects_section`].
-/// 13. `"Text"` — text clips only ([`ClipKind::is_text`]).
+/// 14. `"Text"` — text clips only ([`ClipKind::is_text`]).
 ///
 /// Not sections, so excluded: the top-level `"Inspector"` heading
 /// and the `"Name"`/`"Kind:"` rows above Timing. Conditional
 /// sections keep their existing `render_inspector` gating; a given
-/// clip renders only the subset in rows 1–13 that its kind/snapshots
+/// clip renders only the subset in rows 1–14 that its kind/snapshots
 /// qualify for, in this relative order.
 ///
 /// Pure data (T2106), rendered as the tab bar by
@@ -4937,6 +5952,7 @@ pub const INSPECTOR_SECTION_TITLES: &[&str] = &[
     "Multicam",
     "Transform",
     "Crop",
+    "Masking",
     "Linked",
     "Nested sequence",
     "Stabilization",
@@ -4997,7 +6013,8 @@ pub fn inspector_section_count() -> usize {
 /// clip: that gating stays in [`render_inspector`] (Timing for every
 /// kind, Speed and Transition for Video/Audio clips, Multicam when
 /// the view carries a multicam snapshot, Transform for
-/// visual kinds, Crop for visual kinds carrying a crop snapshot,
+/// visual kinds, Crop and Masking for visual kinds carrying a crop
+/// / mask snapshot,
 /// Linked / Nested sequence when the view carries
 /// those snapshots,
 /// Stabilization for video, Audio, Loudness (when the view carries
@@ -5023,7 +6040,7 @@ pub fn inspector_sections_for_tab(tab: usize) -> &'static [&'static str] {
 }
 
 /// Number of tabs (T2157): [`INSPECTOR_SECTION_TITLES`]`len()`, currently
-/// `13` — one tab per section title, so tab index == section index (see
+/// `14` — one tab per section title, so tab index == section index (see
 /// [`inspector_sections_for_tab`]).
 ///
 /// Equal to [`inspector_section_count`]() by construction (both read
@@ -5039,7 +6056,7 @@ pub fn inspector_tab_count() -> usize {
 /// Clamp a section-tab index into `0..inspector_tab_count()` (T2396):
 /// a valid index is kept verbatim, and any out-of-bounds index
 /// (e.g. `inspector_tab_count()` or `usize::MAX`) clamps down to the
-/// last tab, `inspector_tab_count() - 1` (currently `12`, `"Text"`).
+/// last tab, `inspector_tab_count() - 1` (currently `13`, `"Text"`).
 /// Contrast [`inspector_sections_for_tab`], whose out-of-bounds tabs
 /// yield an empty slice rather than a fallback tab. The
 /// `saturating_sub` keeps the hypothetical empty-titles case at `0`
@@ -5827,6 +6844,28 @@ pub fn render_inspector(ui: &mut egui::Ui, selected: &mut Option<ClipProps>) {
                     }
                     if let Some(crop) = clip.crop.as_mut() {
                         render_crop_section(ui, crop);
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+
+            // Masking (T2599, migration 3.5.7): placed after Crop
+            // (its visual-neighbour), before Linked, and shown for
+            // visual kinds when the view carries a mask snapshot
+            // (seeded unresolved by `from_model_clip*`; resolved by
+            // the app host from the project — see
+            // `ClipPropsView::masks`). The section is a read-only
+            // readout — no editors, no tracking controls — and its
+            // own `MASK_APPLY_NOTE` / `MASK_TRACKING_NOTE` say as
+            // much in-panel.
+            if clip.kind.is_visual() {
+                let masks_is_some = clip.masks.is_some();
+                if masks_is_some {
+                    if pending_inspector_tab_scroll(pending_tab_scroll, "Masking") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if let Some(masks) = clip.masks.as_mut() {
+                        render_mask_section(ui, masks);
                     }
                     ui.add_space(8.0);
                 }
@@ -10200,8 +11239,8 @@ mod tests {
     fn inspector_section_titles_tab_mapping_and_unknown_fallback() {
         // Exact titles, verbatim and in `render_inspector` render
         // order (Timing / Speed / Transition / Multicam / Transform /
-        // Crop / Linked / Nested sequence / Stabilization / Audio /
-        // Loudness / Audio effects / Text).
+        // Crop / Masking / Linked / Nested sequence / Stabilization /
+        // Audio / Loudness / Audio effects / Text).
         assert_eq!(
             INSPECTOR_SECTION_TITLES,
             &[
@@ -10211,6 +11250,7 @@ mod tests {
                 "Multicam",
                 "Transform",
                 "Crop",
+                "Masking",
                 "Linked",
                 "Nested sequence",
                 "Stabilization",
@@ -10221,7 +11261,7 @@ mod tests {
             ]
         );
         assert_eq!(inspector_section_count(), INSPECTOR_SECTION_TITLES.len());
-        assert_eq!(inspector_section_count(), 13);
+        assert_eq!(inspector_section_count(), 14);
 
         // Every listed title maps to its own index, round-tripping
         // through the const.
@@ -10236,13 +11276,14 @@ mod tests {
         assert_eq!(inspector_section_tab("Multicam"), 3);
         assert_eq!(inspector_section_tab("Transform"), 4);
         assert_eq!(inspector_section_tab("Crop"), 5);
-        assert_eq!(inspector_section_tab("Linked"), 6);
-        assert_eq!(inspector_section_tab("Nested sequence"), 7);
-        assert_eq!(inspector_section_tab("Stabilization"), 8);
-        assert_eq!(inspector_section_tab("Audio"), 9);
-        assert_eq!(inspector_section_tab("Loudness"), 10);
-        assert_eq!(inspector_section_tab("Audio effects"), 11);
-        assert_eq!(inspector_section_tab("Text"), 12);
+        assert_eq!(inspector_section_tab("Masking"), 6);
+        assert_eq!(inspector_section_tab("Linked"), 7);
+        assert_eq!(inspector_section_tab("Nested sequence"), 8);
+        assert_eq!(inspector_section_tab("Stabilization"), 9);
+        assert_eq!(inspector_section_tab("Audio"), 10);
+        assert_eq!(inspector_section_tab("Loudness"), 11);
+        assert_eq!(inspector_section_tab("Audio effects"), 12);
+        assert_eq!(inspector_section_tab("Text"), 13);
 
         // Unknown titles fall back to 0 (documented): wrong case,
         // surrounding whitespace, empty, and nonsense.
@@ -10255,7 +11296,7 @@ mod tests {
     fn inspector_sections_for_tab_single_title_per_tab_and_oob_empty() {
         // Tab count (T2157): one tab per section title, both counts
         // read the same const so they agree by construction.
-        assert_eq!(inspector_tab_count(), 13);
+        assert_eq!(inspector_tab_count(), 14);
         assert_eq!(inspector_tab_count(), INSPECTOR_SECTION_TITLES.len());
         assert_eq!(inspector_tab_count(), inspector_section_count());
 
@@ -10269,6 +11310,7 @@ mod tests {
             "Multicam",
             "Transform",
             "Crop",
+            "Masking",
             "Linked",
             "Nested sequence",
             "Stabilization",
@@ -10299,7 +11341,7 @@ mod tests {
         // Out-of-bounds tabs (including `usize::MAX`, which must not
         // overflow any `tab + 1` arithmetic) yield an empty slice —
         // no fallback to the first tab, no panic.
-        for tab in [13, 14, 100, usize::MAX] {
+        for tab in [14, 15, 100, usize::MAX] {
             let sections = inspector_sections_for_tab(tab);
             assert!(sections.is_empty(), "tab = {tab}");
             assert_eq!(sections.len(), 0, "tab = {tab}");
@@ -10309,18 +11351,18 @@ mod tests {
     #[test]
     fn inspector_tab_clamp_sanitize_default_and_pending_scroll() {
         // Clamp table (T2396): valid indices kept verbatim,
-        // out-of-bounds clamps to the last tab (12, "Text").
-        assert_eq!(inspector_tab_count(), 13);
+        // out-of-bounds clamps to the last tab (13, "Text").
+        assert_eq!(inspector_tab_count(), 14);
         for tab in 0..inspector_tab_count() {
             assert_eq!(clamp_inspector_tab(tab), tab, "tab = {tab}");
         }
-        for tab in [13, 14, 100, usize::MAX] {
+        for tab in [14, 15, 100, usize::MAX] {
             assert_eq!(
                 clamp_inspector_tab(tab),
                 inspector_tab_count() - 1,
                 "tab = {tab}"
             );
-            assert_eq!(clamp_inspector_tab(tab), 12, "tab = {tab}");
+            assert_eq!(clamp_inspector_tab(tab), 13, "tab = {tab}");
         }
 
         // Constructors default to the first tab, and a freshly
@@ -10340,10 +11382,10 @@ mod tests {
         view.inspector_tab = 3;
         view.sanitize();
         assert_eq!(view.inspector_tab, 3);
-        for forged in [13, usize::MAX] {
+        for forged in [14, usize::MAX] {
             view.inspector_tab = forged;
             view.sanitize();
-            assert_eq!(view.inspector_tab, 12, "forged = {forged}");
+            assert_eq!(view.inspector_tab, 13, "forged = {forged}");
         }
 
         // A tab-only difference is navigation state, not clip
@@ -10362,10 +11404,11 @@ mod tests {
         assert!(pending_inspector_tab_scroll(Some(0), "Timing"));
         assert!(pending_inspector_tab_scroll(Some(3), "Multicam"));
         assert!(pending_inspector_tab_scroll(Some(5), "Crop"));
-        assert!(pending_inspector_tab_scroll(Some(10), "Loudness"));
-        assert!(pending_inspector_tab_scroll(Some(12), "Text"));
-        assert!(!pending_inspector_tab_scroll(Some(12), "Timing"));
+        assert!(pending_inspector_tab_scroll(Some(6), "Masking"));
+        assert!(pending_inspector_tab_scroll(Some(11), "Loudness"));
+        assert!(pending_inspector_tab_scroll(Some(13), "Text"));
         assert!(!pending_inspector_tab_scroll(Some(13), "Timing"));
+        assert!(!pending_inspector_tab_scroll(Some(14), "Timing"));
         assert!(!pending_inspector_tab_scroll(Some(usize::MAX), "Text"));
         for (tab, title) in INSPECTOR_SECTION_TITLES.iter().enumerate() {
             assert!(
@@ -10398,6 +11441,7 @@ mod tests {
             "render_multicam_section(ui, multicam)",
             "CollapsingHeader::new(\"Transform\")",
             "render_crop_section(ui, crop)",
+            "render_mask_section(ui, masks)",
             "show_linked_group(ui, &linked_group_label(&group_id))",
             "show_nested_sequence(ui, &info, &[])",
             "render_inspector_section_isolated(ui, \"Stabilization\"",
@@ -10426,6 +11470,7 @@ mod tests {
         for marker in [
             "CollapsingHeader::new(\"Multicam\")",
             "CollapsingHeader::new(\"Crop\")",
+            "CollapsingHeader::new(\"Masking\")",
             "CollapsingHeader::new(\"Linked\")",
             "CollapsingHeader::new(\"Nested sequence\")",
             "CollapsingHeader::new(\"Loudness\")",
@@ -11601,5 +12646,487 @@ mod tests {
         });
         let view = selected.expect("selection survives render");
         assert_eq!(view.loudness, None);
+    }
+
+    // --- mask snapshot (T2599, migration 3.5.7) ---
+
+    /// Stored project-level masks in the web wire shape
+    /// (`Mask`, `mask-engine.ts:83-125`): two masks for `clip-1`
+    /// (a full shape mask + a minimal track matte), one drawn mask
+    /// for `clip-1` exercising lenient defaults, one mask for
+    /// another clip (filtered out), and one malformed entry for
+    /// `clip-1` (unknown `type` — dropped, never guessed at).
+    fn sample_stored_masks() -> serde_json::Value {
+        serde_json::json!([
+            {
+                "id": "mask-1",
+                "clipId": "clip-1",
+                "type": "shape",
+                "path": {
+                    "closed": true,
+                    "points": [
+                        { "x": 0.25, "y": 0.25 },
+                        {
+                            "x": 0.75,
+                            "y": 0.25,
+                            "handleIn": { "x": 0.5, "y": 0.125 },
+                            "handleOut": { "x": 0.625, "y": 0.375 }
+                        }
+                    ]
+                },
+                "feathering": 12,
+                "inverted": true,
+                "expansion": -5,
+                "opacity": 0.75,
+                "combine": "subtract",
+                "appliesTo": "effects",
+                "keyframes": [
+                    { "id": "k2", "time": 2.5, "path": { "points": [], "closed": true } },
+                    { "id": "k1", "time": 0.5, "path": { "points": [], "closed": true } }
+                ]
+            },
+            {
+                "id": "mask-2",
+                "clipId": "clip-1",
+                "type": "track-matte",
+                "sourceClipId": " clip-9 ",
+                "matteSource": "alpha",
+                "path": { "points": [], "closed": true },
+                "feathering": 0,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            },
+            {
+                "id": "mask-3",
+                "clipId": "clip-1",
+                "type": "drawn",
+                "space": "source",
+                "path": {
+                    "points": [
+                        { "x": 1.5, "y": -0.25, "handleIn": { "x": "bad" } }
+                    ]
+                },
+                "keyframes": [
+                    { "time": "soon" },
+                    { "time": -1 },
+                    { "time": 1.25 }
+                ]
+            },
+            {
+                "id": "mask-other",
+                "clipId": "other-clip",
+                "type": "shape",
+                "path": { "points": [], "closed": true },
+                "feathering": 3,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            },
+            {
+                "id": "mask-bogus",
+                "clipId": "clip-1",
+                "type": "bogus",
+                "path": { "points": [], "closed": true },
+                "feathering": 0,
+                "inverted": false,
+                "expansion": 0,
+                "opacity": 1,
+                "keyframes": []
+            }
+        ])
+    }
+
+    #[test]
+    fn mask_props_seed_from_stored_project_masks() {
+        // Nothing stored (or a non-array) cannot seed: the caller
+        // keeps whatever the view carries (no snapshot).
+        assert_eq!(mask_props_from_project_masks(None, "clip-1"), None);
+        assert_eq!(
+            mask_props_from_project_masks(Some(&serde_json::json!({ "masks": [] })), "clip-1"),
+            None
+        );
+
+        let stored = sample_stored_masks();
+        let props = mask_props_from_project_masks(Some(&stored), "clip-1")
+            .expect("stored array seeds a resolved snapshot");
+        assert!(props.resolved);
+        // Other-clip and malformed entries are out; stored order kept.
+        let ids: Vec<&str> = props.masks.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["mask-1", "mask-2", "mask-3"]);
+
+        // mask-1: full field read, handles kept, keyframe times
+        // sanitized + sorted ascending.
+        let first = &props.masks[0];
+        assert_eq!(first.kind, MaskKind::Shape);
+        assert_eq!(first.kind.web_str(), "shape");
+        assert_eq!(first.kind.label(), "Shape Mask");
+        assert!(first.closed);
+        assert_eq!(first.feathering, 12.0);
+        assert_eq!(first.expansion, -5.0);
+        assert_eq!(first.opacity, 0.75);
+        assert!(first.inverted);
+        assert_eq!(first.combine, MaskCombineMode::Subtract);
+        assert_eq!(first.applies_to, MaskTarget::Effects);
+        assert_eq!(first.matte_source, MaskMatteSource::Bounds);
+        assert_eq!(first.source_clip_id, None);
+        assert!(!first.source_space);
+        assert_eq!(first.keyframe_times, [0.5, 2.5]);
+        assert_eq!(first.points.len(), 2);
+        assert_eq!(
+            first.points[0],
+            MaskPointProps { x: 0.25, y: 0.25, handle_in: None, handle_out: None }
+        );
+        assert_eq!(first.points[1].handle_in, Some((0.5, 0.125)));
+        assert_eq!(first.points[1].handle_out, Some((0.625, 0.375)));
+        let summary = mask_entry_summary(first);
+        assert!(summary.contains("2 points"), "summary = {summary}");
+        assert!(summary.contains("feather 12px"), "summary = {summary}");
+        assert!(summary.contains("inverted"), "summary = {summary}");
+        assert!(summary.contains("2 keyframes"), "summary = {summary}");
+
+        // mask-2: track matte — trimmed source, alpha channel, and
+        // the web missing-mode defaults (intersect / visibility /
+        // closed path).
+        let matte = &props.masks[1];
+        assert_eq!(matte.kind, MaskKind::TrackMatte);
+        assert_eq!(matte.kind.web_str(), "track-matte");
+        assert_eq!(matte.source_clip_id.as_deref(), Some("clip-9"));
+        assert_eq!(matte.matte_source, MaskMatteSource::Alpha);
+        assert_eq!(matte.combine, MaskCombineMode::Intersect);
+        assert_eq!(matte.applies_to, MaskTarget::Visibility);
+        assert_eq!(matte.opacity, DEFAULT_MASK_OPACITY);
+        assert!(matte.keyframe_times.is_empty());
+
+        // mask-3: lenient defaults — missing `closed` reads true,
+        // missing numbers read the fresh-mask defaults, the
+        // malformed handle drops (point kept as a corner) with its
+        // coordinates clamped into 0..=1, only the one valid
+        // keyframe time survives, `space: "source"` reads through.
+        let drawn = &props.masks[2];
+        assert_eq!(drawn.kind, MaskKind::Drawn);
+        assert!(drawn.closed);
+        assert_eq!(drawn.feathering, DEFAULT_FEATHERING_PX);
+        assert_eq!(drawn.expansion, DEFAULT_EXPANSION_PX);
+        assert_eq!(drawn.opacity, DEFAULT_MASK_OPACITY);
+        assert!(drawn.source_space);
+        assert_eq!(drawn.keyframe_times, [1.25]);
+        assert_eq!(drawn.points.len(), 1);
+        assert_eq!(drawn.points[0].x, 1.0);
+        assert_eq!(drawn.points[0].y, 0.0);
+        assert_eq!(drawn.points[0].handle_in, None);
+
+        // Empty stored array (or a filter matching nothing) is a
+        // resolved empty snapshot — the honest "no masks" state.
+        let empty = mask_props_from_project_masks(Some(&serde_json::json!([])), "clip-1")
+            .expect("empty array still seeds");
+        assert!(empty.resolved);
+        assert!(empty.masks.is_empty());
+        let unmatched = mask_props_from_project_masks(Some(&stored), "no-such-clip")
+            .expect("stored array seeds for any clip id");
+        assert!(unmatched.resolved);
+        assert!(unmatched.masks.is_empty());
+
+        // Enum spellings round-trip over the full web lists.
+        for (kind, spelling) in [
+            (MaskKind::Shape, "shape"),
+            (MaskKind::Drawn, "drawn"),
+            (MaskKind::TrackMatte, "track-matte"),
+        ] {
+            assert_eq!(kind.web_str(), spelling);
+            assert_eq!(MaskKind::from_web_str(spelling), Some(kind));
+        }
+        assert_eq!(MaskKind::from_web_str("ellipse"), None);
+        assert_eq!(MaskCombineMode::ALL.len(), 4);
+        for mode in MaskCombineMode::ALL {
+            assert_eq!(MaskCombineMode::from_web_str(mode.web_str()), Some(*mode));
+        }
+        assert_eq!(MaskCombineMode::from_web_str("union"), None);
+        assert_eq!(MaskTarget::from_web_str("effects"), Some(MaskTarget::Effects));
+        assert_eq!(MaskTarget::from_web_str("bogus"), None);
+        assert_eq!(
+            MaskMatteSource::from_web_str("luminance"),
+            Some(MaskMatteSource::Luminance)
+        );
+        assert_eq!(MaskMatteSource::from_web_str("bogus"), None);
+    }
+
+    #[test]
+    fn mask_props_from_model_clip_seeds_unresolved_and_view_keeps_it() {
+        let clip = sample_model_clip();
+
+        // No clip-local mask data exists (masks are project-level):
+        // the free helper and both `from_model_clip*` paths seed
+        // the unresolved placeholder; `new()` (no clip) stays None.
+        let seeded = mask_props_from_model_clip(&clip).expect("always seeds Some");
+        assert_eq!(seeded, MaskProps::unresolved());
+        assert!(!seeded.resolved);
+        assert!(seeded.masks.is_empty());
+        assert_eq!(MaskProps::default(), seeded);
+        assert_eq!(ClipPropsView::from_model_clip(&clip).masks, Some(seeded.clone()));
+        assert_eq!(
+            ClipPropsView::from_model_clip_with_kind(&clip, ClipKind::Image).masks,
+            Some(seeded)
+        );
+        assert_eq!(ClipPropsView::new(ClipKind::Video, "c").masks, None);
+
+        // View sanitize preserves the unresolved snapshot (unlike
+        // the multicam blank-source drop).
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.sanitize();
+        assert_eq!(view.masks, Some(MaskProps::unresolved()));
+    }
+
+    #[test]
+    fn mask_sanitize_clamps_drops_blank_and_duplicate_ids() {
+        // Scalar clamps: finite values saturate at the web ranges,
+        // non-finite values fall back to the fresh-mask defaults
+        // (opacity -> 1, feather/expansion -> 0).
+        assert_eq!(clamp_feathering_px(12.5), 12.5);
+        assert_eq!(clamp_feathering_px(150.0), MAX_FEATHERING_PX);
+        assert_eq!(clamp_feathering_px(-3.0), 0.0);
+        assert_eq!(clamp_feathering_px(f32::NAN), DEFAULT_FEATHERING_PX);
+        assert_eq!(clamp_feathering_px(f32::INFINITY), DEFAULT_FEATHERING_PX);
+        assert_eq!(clamp_expansion_px(-999.0), MIN_EXPANSION_PX);
+        assert_eq!(clamp_expansion_px(999.0), MAX_EXPANSION_PX);
+        assert_eq!(clamp_expansion_px(f32::NAN), DEFAULT_EXPANSION_PX);
+        assert_eq!(clamp_mask_opacity(2.0), 1.0);
+        assert_eq!(clamp_mask_opacity(-1.0), 0.0);
+        assert_eq!(clamp_mask_opacity(f32::NAN), DEFAULT_MASK_OPACITY);
+        assert_eq!(clamp_mask_fraction(1.5), 1.0);
+        assert_eq!(clamp_mask_fraction(-0.25), 0.0);
+        assert_eq!(clamp_mask_fraction(f32::INFINITY), 0.0);
+        assert!(clamp_mask_fraction(-0.0).is_sign_positive());
+
+        let mut props = MaskProps {
+            resolved: true,
+            masks: vec![
+                MaskEntryProps {
+                    id: " mask-a ".to_string(),
+                    feathering: 150.0,
+                    expansion: -999.0,
+                    opacity: 2.0,
+                    points: vec![MaskPointProps {
+                        x: 1.5,
+                        y: f32::NAN,
+                        handle_in: Some((-1.0, 0.5)),
+                        handle_out: None,
+                    }],
+                    keyframe_times: vec![2.0, -1.0, f64::NAN, 0.5],
+                    source_clip_id: Some("  ".to_string()),
+                    ..MaskEntryProps::default()
+                },
+                // Blank id: dropped.
+                MaskEntryProps { id: "  ".to_string(), ..MaskEntryProps::default() },
+                // Duplicate id (after trim): dropped, first wins.
+                MaskEntryProps {
+                    id: "mask-a".to_string(),
+                    feathering: 42.0,
+                    ..MaskEntryProps::default()
+                },
+                MaskEntryProps {
+                    id: "mask-b".to_string(),
+                    feathering: f32::INFINITY,
+                    opacity: f32::NAN,
+                    ..MaskEntryProps::default()
+                },
+            ],
+        };
+        sanitize_mask_props(&mut props);
+        assert!(props.resolved, "sanitize never touches resolved");
+        assert_eq!(props.masks.len(), 2);
+
+        let first = &props.masks[0];
+        assert_eq!(first.id, "mask-a");
+        assert_eq!(first.feathering, MAX_FEATHERING_PX);
+        assert_eq!(first.expansion, MIN_EXPANSION_PX);
+        assert_eq!(first.opacity, 1.0);
+        assert_eq!(first.points[0].x, 1.0);
+        assert_eq!(first.points[0].y, 0.0);
+        assert_eq!(first.points[0].handle_in, Some((0.0, 0.5)));
+        assert_eq!(first.keyframe_times, [0.5, 2.0]);
+        assert_eq!(first.source_clip_id, None);
+
+        let second = &props.masks[1];
+        assert_eq!(second.id, "mask-b");
+        assert_eq!(second.feathering, DEFAULT_FEATHERING_PX);
+        assert_eq!(second.opacity, DEFAULT_MASK_OPACITY);
+
+        // In-range snapshot is idempotent under sanitize, and the
+        // view-level sanitize applies the same rules.
+        let mut clean = mask_props_from_project_masks(Some(&sample_stored_masks()), "clip-1")
+            .expect("seeded snapshot");
+        let before = clean.clone();
+        clean.sanitize();
+        assert_eq!(clean, before);
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.masks = Some(props.clone());
+        view.sanitize();
+        assert_eq!(view.masks, Some(props));
+    }
+
+    #[test]
+    fn mask_props_differ_from_project_masks_contract() {
+        let stored = sample_stored_masks();
+        let seeded = mask_props_from_project_masks(Some(&stored), "clip-1")
+            .expect("seeded snapshot");
+
+        // Freshly seeded snapshot does not differ from storage.
+        assert!(!mask_props_differ_from_project_masks(&seeded, Some(&stored), "clip-1"));
+
+        // Any readout edit differs (the future apply seam).
+        let mut edited = seeded.clone();
+        edited.masks[0].feathering = 20.0;
+        assert!(mask_props_differ_from_project_masks(&edited, Some(&stored), "clip-1"));
+        let mut edited = seeded.clone();
+        edited.masks[0].points[0].x = 0.5;
+        assert!(mask_props_differ_from_project_masks(&edited, Some(&stored), "clip-1"));
+        let mut edited = seeded.clone();
+        edited.masks.pop();
+        assert!(mask_props_differ_from_project_masks(&edited, Some(&stored), "clip-1"));
+
+        // A whitespace-only difference sanitizes away: no diff.
+        let mut edited = seeded.clone();
+        edited.masks[0].id = " mask-1 ".to_string();
+        assert!(!mask_props_differ_from_project_masks(&edited, Some(&stored), "clip-1"));
+
+        // Unresolved snapshot never differs (nothing seeded to
+        // persist — the multicam/crop unresolved rule).
+        assert!(!mask_props_differ_from_project_masks(
+            &MaskProps::unresolved(),
+            Some(&stored),
+            "clip-1",
+        ));
+
+        // Absent storage reads as no stored masks (web `?? []`): a
+        // resolved empty snapshot does not differ, a resolved
+        // non-empty one does.
+        let empty_resolved = MaskProps { masks: Vec::new(), resolved: true };
+        assert!(!mask_props_differ_from_project_masks(&empty_resolved, None, "clip-1"));
+        assert!(mask_props_differ_from_project_masks(&seeded, None, "clip-1"));
+        assert!(!mask_props_differ_from_project_masks(
+            &empty_resolved,
+            Some(&serde_json::json!("nope")),
+            "clip-1",
+        ));
+    }
+
+    #[test]
+    fn mask_snapshot_is_not_written_to_clip_or_changed_fields() {
+        // Seam (T2599): no typed model carrier exists, so
+        // `apply_to_model_clip` leaves the clip untouched (stored
+        // project masks live outside the clip entirely) and
+        // neither changed-fields list reports the snapshot.
+        let mut clip = sample_model_clip();
+        let mut view = ClipPropsView::from_model_clip(&clip);
+        view.masks = mask_props_from_project_masks(Some(&sample_stored_masks()), "clip-1");
+        assert_eq!(changed_fields(&view, &clip), Vec::<&'static str>::new());
+        assert!(!has_unsynced_changes(&view, &clip));
+        let baseline = ClipPropsView::from_model_clip(&clip);
+        assert!(!inspector_view_is_modified(&view, &baseline));
+        assert_eq!(count_changed_fields(&view, &baseline), 0);
+
+        let clip_before = clip.clone();
+        view.apply_to_model_clip(&mut clip);
+        let mut baseline_clip = sample_model_clip();
+        ClipPropsView::from_model_clip(&sample_model_clip())
+            .apply_to_model_clip(&mut baseline_clip);
+        assert_eq!(clip, baseline_clip);
+        // The opaque object-removal value is preserved untouched.
+        assert_eq!(clip.object_removal, clip_before.object_removal);
+    }
+
+    #[test]
+    fn mask_section_and_inspector_render_headless() {
+        // Standalone section over a resolved populated snapshot:
+        // rendering alone mutates nothing (read-only readout).
+        let expected = mask_props_from_project_masks(Some(&sample_stored_masks()), "clip-1")
+            .expect("seeded snapshot");
+        let mut props = expected.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_mask_section(ui, &mut props);
+                });
+            });
+        }
+        assert_eq!(props, expected);
+
+        // Unresolved (unavailable note) and resolved-empty ("No
+        // masks on this clip") snapshots also render headlessly
+        // and survive untouched.
+        for snapshot in [
+            MaskProps::unresolved(),
+            MaskProps { masks: Vec::new(), resolved: true },
+        ] {
+            let mut props = snapshot.clone();
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_mask_section(ui, &mut props);
+                });
+            });
+            assert_eq!(props, snapshot);
+        }
+
+        // Full inspector from_model_clip* (unresolved seed):
+        // selection + snapshot survive the render untouched.
+        let clip = sample_model_clip();
+        let seeded = mask_props_from_model_clip(&clip);
+        let mut selected = Some(ClipPropsView::from_model_clip(&clip));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.masks, seeded);
+
+        // Full inspector, resolved snapshot seeded by hand on a
+        // visual `new` view (the app-host seeding shape): survives.
+        let mut view = ClipPropsView::new(ClipKind::Video, "clip");
+        view.masks = Some(expected.clone());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inspector(ui, &mut selected);
+                });
+            });
+        }
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.masks, Some(expected));
+
+        // Non-visual gate: an audio view carrying a snapshot
+        // renders the inspector without the Masking section and
+        // keeps the snapshot untouched.
+        let mut view = ClipPropsView::new(ClipKind::Audio, "clip");
+        view.masks = Some(MaskProps::unresolved());
+        let mut selected = Some(view);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.masks, Some(MaskProps::unresolved()));
+
+        // None case: an unseeded `new` view renders the inspector
+        // without a Masking section and keeps `masks == None`.
+        let mut selected = Some(ClipPropsView::new(ClipKind::Video, "clip"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_inspector(ui, &mut selected);
+            });
+        });
+        let view = selected.expect("selection survives render");
+        assert_eq!(view.masks, None);
     }
 }
