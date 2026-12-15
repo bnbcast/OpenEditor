@@ -2484,6 +2484,43 @@ pub(crate) struct MulticamPaneTarget {
     pub media_time_sec: f64,
 }
 
+/// One resolved selection clip for create-from-selection (T2472):
+/// a mirror-selected clip resolved to its typed model clip. Creation
+/// works from one pick per distinct media id (the first selected
+/// clip carrying that media, in selection order — web dialog dedupe,
+/// `MulticamSourceDialog.tsx:92`), so the representative's placement
+/// (`start_time - in_point`) becomes that angle's manual sync input
+/// and the representative clip itself receives the angle tag.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MulticamCreationPick {
+    pub model_clip_id: String,
+    pub media_id: String,
+    pub start_time: f64,
+    pub in_point: f64,
+    pub out_point: f64,
+    pub duration: f64,
+    /// Mirror clip label (name fallback when neither typed library
+    /// nor pool knows the media).
+    pub mirror_label: String,
+    /// Mirror media path, when resolvable (pool-by-path probe).
+    pub clip_path: Option<PathBuf>,
+    pub kind: inspector::ClipKind,
+}
+
+/// Distinct media ids in first-occurrence order (T2472): `None`
+/// entries (text/unresolvable clips) and empty ids are skipped.
+/// Web parity: the dialog walks tracks/clips and keeps the first
+/// clip per `mediaId` (`MulticamSourceDialog.tsx:90-95`). Pure.
+pub(crate) fn selection_media_ids<'a>(media_ids: &[Option<&'a str>]) -> Vec<&'a str> {
+    let mut distinct: Vec<&'a str> = Vec::new();
+    for media_id in media_ids.iter().flatten() {
+        if !media_id.is_empty() && !distinct.contains(media_id) {
+            distinct.push(*media_id);
+        }
+    }
+    distinct
+}
+
 /// Waveform-strip source for the preview tab (T2459, closing the
 /// T2452 deferral): `(media path, playhead sec, duration sec)` the
 /// central-preview strip paints its progress fraction over.
@@ -7848,6 +7885,336 @@ impl NativeEditorApp {
         if let Some(name) = target_angle_name {
             self.status_line = format!("Switched angle to {name}");
         }
+        true
+    }
+
+    /// Selected clip indices for multicam create-from-selection
+    /// (T2472): the timeline multi-selection
+    /// (`timeline.selection_set`, T2047) when it holds any in-range
+    /// index, else the primary clip's linked group
+    /// (`timeline.linked_indices` over mirror `group_id`s, T615 —
+    /// the helper itself honors `linked_selection`), else the app
+    /// primary (`selected_clip`). The set/linked paths read
+    /// `timeline.selected`, which the timeline panel re-syncs from
+    /// `selected_clip` every frame and the creation entry re-syncs
+    /// before collecting, so the app primary and the timeline
+    /// primary cannot disagree here.
+    fn multicam_creation_selection_indices(&self) -> Vec<usize> {
+        let in_range = |indices: Vec<usize>| -> Vec<usize> {
+            indices
+                .into_iter()
+                .filter(|index| *index < self.timeline_clips.len())
+                .collect()
+        };
+        let set = in_range(self.timeline.selection_set.selected_sorted());
+        if !set.is_empty() {
+            return set;
+        }
+        let linked = in_range(self.timeline.linked_indices(&self.timeline_clips));
+        if !linked.is_empty() {
+            return linked;
+        }
+        in_range(self.selected_clip.into_iter().collect())
+    }
+
+    /// Representative pick per distinct selected media (T2472):
+    /// every selected mirror clip that resolves through
+    /// `clip_media.model_clip_id` to a typed clip, deduped by
+    /// `media_id` via [`selection_media_ids`] (first clip wins, so
+    /// only representatives are tagged at creation). Text clips,
+    /// unlinked mirrors and dangling model ids contribute nothing.
+    /// `&self` lookup over owned state — the header button's
+    /// enabled state and the creation call share this collection.
+    fn multicam_creation_picks(&self) -> Vec<MulticamCreationPick> {
+        struct ResolvedClip {
+            mirror_idx: usize,
+            model_clip_id: String,
+            media_id: String,
+            start_time: f64,
+            in_point: f64,
+            out_point: f64,
+            duration: f64,
+        }
+        let Some(file) = self.project_file.as_ref() else {
+            return Vec::new();
+        };
+        let mut resolved: Vec<ResolvedClip> = Vec::new();
+        for idx in self.multicam_creation_selection_indices() {
+            let Some(meta) = self.clip_media.get(idx) else {
+                continue;
+            };
+            let Some(model_clip_id) = meta.model_clip_id.clone() else {
+                continue;
+            };
+            let Some(clip) = file
+                .project
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == model_clip_id)
+            else {
+                continue;
+            };
+            resolved.push(ResolvedClip {
+                mirror_idx: idx,
+                model_clip_id: clip.id.clone(),
+                media_id: clip.media_id.clone(),
+                start_time: clip.start_time,
+                in_point: clip.in_point,
+                out_point: clip.out_point,
+                duration: clip.duration,
+            });
+        }
+        let per_clip_media: Vec<Option<&str>> = resolved
+            .iter()
+            .map(|clip| Some(clip.media_id.as_str()))
+            .collect();
+        let mut picks: Vec<MulticamCreationPick> = Vec::new();
+        for media_id in selection_media_ids(&per_clip_media) {
+            let Some(clip) = resolved.iter().find(|clip| clip.media_id == media_id) else {
+                continue;
+            };
+            let meta = self.clip_media.get(clip.mirror_idx);
+            picks.push(MulticamCreationPick {
+                model_clip_id: clip.model_clip_id.clone(),
+                media_id: clip.media_id.clone(),
+                start_time: clip.start_time,
+                in_point: clip.in_point,
+                out_point: clip.out_point,
+                duration: clip.duration,
+                mirror_label: self
+                    .timeline_clips
+                    .get(clip.mirror_idx)
+                    .map(|mirror| mirror.label.clone())
+                    .unwrap_or_default(),
+                clip_path: meta.and_then(|meta| meta.path.clone()),
+                kind: meta.map(|meta| meta.kind).unwrap_or(inspector::ClipKind::Video),
+            });
+        }
+        picks
+    }
+
+    /// Create a multicam source from the current timeline selection
+    /// and tag the representative clips as its angles (T2472;
+    /// `create_multicam_source`/`compute_angle_offsets`, T2464).
+    ///
+    /// Web parity/deviation: web's dialog
+    /// (`MulticamSourceDialog.tsx`) starts from the timeline
+    /// selection deduped by media id (`:86-95`), offers
+    /// audio/timecode/in-points/markers sync, then creates the
+    /// source and *places a new clip* at the playhead
+    /// (`multicam-controller.ts:156-167`) — it never tags the
+    /// selected clips. This slice has no dialog: offsets are
+    /// `manual`, derived from each representative clip's current
+    /// placement (`start_time - in_point`, the shared time its
+    /// media time 0 plays), so tagging preserves every clip's
+    /// existing media mapping and a later switch lands on the
+    /// placement-implied sync; the stored `sync_method` is
+    /// `"manual"` accordingly. Known limit: no audio correlation,
+    /// timecode entry, or offset nudging until a dialog lands.
+    ///
+    /// Media rows follow the switch/pane-target resolution order
+    /// (typed library first, then pool by stringified id / mirror
+    /// path): name typed→pool→mirror label→media id; video from the
+    /// typed `media_type`, else pool kind, else mirror kind;
+    /// duration pool probe→typed metadata→consumed span
+    /// (`out_point - in_point`, else clip duration). A still-unknown
+    /// duration is passed as `0.0` so the create op refuses with its
+    /// verbatim "{name} has no known duration." rather than this
+    /// slice inventing a message. The same verbatim rule covers
+    /// every other refusal (non-video angle, no synced overlap,
+    /// invalid offset): the op's `Err` lands in `status_line` and
+    /// nothing is appended or tagged. The <2-distinct-media guard
+    /// uses the create op's own message for that condition.
+    ///
+    /// Commit (only after the op succeeds): append to
+    /// `project.multicam_sources`, tag each representative clip via
+    /// `multicam::with_multicam_tag` (other metadata keys, including
+    /// `multicamAudio`, preserved; an already-tagged representative
+    /// is retagged — the create op validates media, not tags, and
+    /// dedupe above keeps one angle per media), re-sync the undo
+    /// snapshot like a switch, then `mark_dirty`. The mirror
+    /// [`timeline::TimelineClip`] carries no metadata/media fields
+    /// (verified in `timeline.rs`), and tagging changes no clip's
+    /// media, so mirror rows and `clip_media` links need no update.
+    /// Returns whether a source was created.
+    fn create_multicam_source_from_selection(&mut self) -> bool {
+        // Keep the timeline primary in step so the linked-group
+        // fallback reads the app selection (the
+        // `duplicate_selected` precedent).
+        self.timeline.selected = self.selected_clip;
+        let picks = self.multicam_creation_picks();
+        if picks.len() < 2 {
+            self.status_line =
+                "A multi-camera source needs at least two angles.".to_string();
+            return false;
+        }
+        // Snapshot media rows + sync inputs from owned state so the
+        // pure ops run with no borrow held (the switch precedent).
+        // `picks` is non-empty only with a typed project, so the
+        // `None` arm is unreachable.
+        let Some(file) = self.project_file.as_ref() else {
+            self.status_line =
+                "A multi-camera source needs at least two angles.".to_string();
+            return false;
+        };
+        let existing_sources = file.project.multicam_sources.clone();
+        let mut media: Vec<crate::multicam::PlainMedia> = Vec::with_capacity(picks.len());
+        let mut inputs: Vec<crate::multicam::AngleSyncInput> = Vec::with_capacity(picks.len());
+        let mut angle_ids: Vec<String> = Vec::with_capacity(picks.len());
+        for pick in &picks {
+            let angle_id = project_io::fresh_id("angle");
+            let (typed_name, typed_is_video, typed_duration) = match file
+                .project
+                .media_library
+                .items
+                .iter()
+                .find(|item| item.id == pick.media_id)
+            {
+                Some(item) => (
+                    Some(item.name.clone()),
+                    Some(item.media_type == model::MediaType::Video),
+                    (item.metadata.duration.is_finite() && item.metadata.duration > 0.0)
+                        .then_some(item.metadata.duration),
+                ),
+                None => (None, None, None),
+            };
+            let (pool_name, pool_is_video, pool_duration) = {
+                let pooled = self
+                    .media_pool
+                    .items()
+                    .iter()
+                    .find(|item| format!("{}", item.id) == pick.media_id)
+                    .or_else(|| {
+                        pick.clip_path.as_ref().and_then(|path| {
+                            self.media_pool
+                                .items()
+                                .iter()
+                                .find(|item| &item.path == path)
+                        })
+                    });
+                match pooled {
+                    Some(item) => (
+                        Some(item.name.clone()),
+                        Some(item.kind == media_pool::MediaKind::Video),
+                        item.duration_sec
+                            .filter(|duration| duration.is_finite() && *duration > 0.0),
+                    ),
+                    None => (None, None, None),
+                }
+            };
+            let mut name = typed_name
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| pool_name.filter(|name| !name.trim().is_empty()))
+                .unwrap_or_default();
+            if name.is_empty() && !pick.mirror_label.trim().is_empty() {
+                name = pick.mirror_label.clone();
+            }
+            if name.is_empty() {
+                name = pick.media_id.clone();
+            }
+            let is_video = typed_is_video
+                .or(pool_is_video)
+                .unwrap_or(pick.kind == inspector::ClipKind::Video);
+            let span = pick.out_point - pick.in_point;
+            let span = if span.is_finite() && span > 0.0 {
+                span
+            } else {
+                pick.duration
+            };
+            let duration =
+                preview_source_duration_sec(pool_duration.or(typed_duration), span);
+            media.push(crate::multicam::PlainMedia {
+                id: pick.media_id.clone(),
+                name,
+                is_video,
+                duration,
+            });
+            let mut input = crate::multicam::AngleSyncInput::new(pick.media_id.clone());
+            input.angle_id = Some(angle_id.clone());
+            // Manual sync input: shared time of this media's time 0
+            // under the clip's current placement.
+            input.audio_offset = Some(pick.start_time - pick.in_point);
+            inputs.push(input);
+            angle_ids.push(angle_id);
+        }
+        let offsets = match crate::multicam::compute_angle_offsets(
+            crate::multicam::MulticamSyncMethod::Manual,
+            &inputs,
+        ) {
+            Ok(offsets) => offsets,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let angles: Vec<crate::multicam::NewMulticamAngle> = picks
+            .iter()
+            .zip(angle_ids.iter())
+            .map(|(pick, angle_id)| crate::multicam::NewMulticamAngle {
+                id: angle_id.clone(),
+                media_id: pick.media_id.clone(),
+                name: None,
+                // Keyed by the angle ids minted above, so the
+                // lookup always lands.
+                offset: offsets
+                    .iter()
+                    .find(|offset| &offset.angle_id == angle_id)
+                    .map(|offset| offset.offset_sec)
+                    .unwrap_or(0.0),
+                extra: BTreeMap::new(),
+            })
+            .collect();
+        let options = crate::multicam::CreateMulticamSourceOptions::new("manual", angles);
+        let source = match crate::multicam::create_multicam_source(
+            &media,
+            &existing_sources,
+            &options,
+            &project_io::fresh_id("multicam"),
+            now_unix_secs(),
+        ) {
+            Ok(source) => source,
+            Err(message) => {
+                self.status_line = message;
+                return false;
+            }
+        };
+        let source_name = source.name.clone();
+        let source_id = source.id.clone();
+        let tags: Vec<(String, String)> = picks
+            .iter()
+            .zip(source.angles.iter())
+            .map(|(pick, angle)| (pick.model_clip_id.clone(), angle.id.clone()))
+            .collect();
+        // Commit only now that the op succeeded: append, then tag
+        // (unreachable `None`: the snapshot above required `Some`).
+        let Some(file) = self.project_file.as_mut() else {
+            return false;
+        };
+        file.project.multicam_sources.push(source);
+        for track in &mut file.project.timeline.tracks {
+            for clip in &mut track.clips {
+                if let Some(angle_id) = tags
+                    .iter()
+                    .find(|(clip_id, _)| *clip_id == clip.id)
+                    .map(|(_, angle_id)| angle_id.clone())
+                {
+                    let mut metadata = clip
+                        .metadata
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    crate::multicam::with_multicam_tag(
+                        &mut metadata,
+                        &crate::multicam::ClipMulticamTag::new(source_id.clone(), angle_id),
+                    );
+                    clip.metadata = Some(metadata);
+                }
+            }
+        }
+        self.sync_undo_clips_from_timeline();
+        self.mark_dirty();
+        self.status_line = format!("Created multicam source {source_name}");
         true
     }
 
@@ -15704,6 +16071,26 @@ impl NativeEditorApp {
                     ui.add_enabled(false, egui::Button::new("Multicam")).on_hover_text(
                         "No multicam clip under the playhead and no multicam sources",
                     );
+                }
+                // T2472: create-from-selection lives in the
+                // always-visible header row (not the Multicam-only
+                // angle row below), so the first source can be
+                // created before the Multicam tab enables. Enabled
+                // iff the selection resolves to >= 2 distinct media
+                // (the same collection the create call consumes).
+                let create_from_selection_enabled =
+                    self.multicam_creation_picks().len() >= 2;
+                if ui
+                    .add_enabled(
+                        create_from_selection_enabled,
+                        egui::Button::new("Create source from selection"),
+                    )
+                    .on_hover_text(
+                        "Create a multicam source from the selected clips and tag them as its angles",
+                    )
+                    .clicked()
+                {
+                    self.create_multicam_source_from_selection();
                 }
                 ui.checkbox(&mut self.preview_guides, "Guides");
                 ui.label("Quality");
@@ -24071,6 +24458,98 @@ mod tests {
         app
     }
 
+    /// T2472 multicam fixture: two untagged overlapping clips (cam1
+    /// in 1.5, cam2 in 1.0, both timeline 2..6) over 20 s typed
+    /// media, empty `multicam_sources`, both mirror rows selected
+    /// in `timeline.selection_set` with clip 0 primary. Clip 0
+    /// carries an unrelated metadata key so tagging-preserves-keys
+    /// is observable; placement-derived manual sync inputs are
+    /// 2.0-1.5=0.5 / 2.0-1.0=1.0, normalising to offsets [0, 0.5].
+    /// Mirror rows are hand-seeded like the T2444 fixture.
+    fn app_with_selection_clips() -> NativeEditorApp {
+        fn multicam_media_item(id: &str, name: &str, path: &str) -> model::MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "type": "video",
+                "metadata": { "duration": 20.0, "frameRate": 30.0 },
+                "nativeSource": {
+                    "path": path, "codec": "", "width": 1920, "height": 1080,
+                    "frameRate": 30.0, "rotation": null
+                }
+            }))
+            .expect("typed media item fixture")
+        }
+        let mut app = NativeEditorApp::blank(settings::Settings::default());
+        let state = welcome::DefaultProjectState::new(welcome::NewProjectSpec::vertical());
+        let mut file = minimal_project_file(&state);
+        let track_id = file.project.timeline.tracks[0].id.clone();
+        file.project
+            .media_library
+            .items
+            .push(multicam_media_item("media-cam1", "Cam 1", "cam1.mov"));
+        file.project
+            .media_library
+            .items
+            .push(multicam_media_item("media-cam2", "Cam 2", "cam2.mov"));
+        let mut clip_a = model_clip_for_pool(
+            "clip-sel-a".to_string(),
+            "media-cam1".to_string(),
+            track_id.clone(),
+            "Cam 1".to_string(),
+            2.0,
+            4.0,
+        );
+        clip_a.in_point = 1.5;
+        clip_a.out_point = 5.5;
+        clip_a.metadata = Some(serde_json::json!({ "keep": true }));
+        let mut clip_b = model_clip_for_pool(
+            "clip-sel-b".to_string(),
+            "media-cam2".to_string(),
+            track_id,
+            "Cam 2".to_string(),
+            2.0,
+            4.0,
+        );
+        clip_b.in_point = 1.0;
+        clip_b.out_point = 5.0;
+        file.project.timeline.tracks[0].clips.push(clip_a);
+        file.project.timeline.tracks[0].clips.push(clip_b);
+        app.project_file = Some(file);
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            2.0,
+            4.0,
+            "Cam 1",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            2.0,
+            4.0,
+            "Cam 2",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("clip-sel-a".to_string()),
+            model_media_id: Some("media-cam1".to_string()),
+            path: Some(PathBuf::from("cam1.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("clip-sel-b".to_string()),
+            model_media_id: Some("media-cam2".to_string()),
+            path: Some(PathBuf::from("cam2.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        app.timeline.selection_set.extend_range(0, 1);
+        app
+    }
+
     #[test]
     fn switch_selected_clip_angle_retargets_model_mirror_and_pane() {
         // T2444: switching the selected multicam clip to `a2`
@@ -24334,6 +24813,275 @@ mod tests {
         for (key, want) in table {
             assert_eq!(multicam_angle_index_for_key(key), want, "{key:?}");
         }
+    }
+
+    #[test]
+    fn selection_media_ids_table() {
+        // T2472 pure dedupe: first occurrence wins in clip order,
+        // `None` (text/unresolvable) and empty ids are skipped.
+        let table: Vec<(Vec<Option<&str>>, Vec<&str>)> = vec![
+            (
+                vec![Some("cam1"), Some("cam2"), Some("cam1")],
+                vec!["cam1", "cam2"],
+            ),
+            (
+                vec![None, Some("cam2"), None, Some("cam1")],
+                vec!["cam2", "cam1"],
+            ),
+            (vec![Some(""), Some("cam1")], vec!["cam1"]),
+            (vec![], vec![]),
+            (vec![None, None], vec![]),
+            (vec![Some("cam1"), Some("cam1")], vec!["cam1"]),
+        ];
+        for (input, want) in table {
+            assert_eq!(selection_media_ids(&input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn create_multicam_source_from_selection_creates_source_and_tags_clips() {
+        // T2472: two selected clips over distinct media create a
+        // two-angle source; both clips are tagged with their own
+        // angle, unrelated metadata keys survive, and the mirror
+        // media links are untouched (tagging changes no media).
+        let mut app = app_with_selection_clips();
+        assert!(app.create_multicam_source_from_selection());
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.multicam_sources.len(), 1);
+        let source = &file.project.multicam_sources[0];
+        assert!(
+            source.id.starts_with("multicam-"),
+            "caller-minted id: {}",
+            source.id
+        );
+        assert_eq!(source.name, "Multicam 1");
+        assert_eq!(source.sync_method, "manual");
+        assert!(source.created_at > 0);
+        assert_eq!(source.angles.len(), 2);
+        assert_eq!(source.angles[0].media_id, "media-cam1");
+        assert_eq!(source.angles[1].media_id, "media-cam2");
+        assert_eq!(source.angles[0].name, "Cam 1");
+        assert_eq!(source.angles[0].duration, 20.0);
+        assert!(source.angles[0].id.starts_with("angle-"));
+        assert_ne!(source.angles[0].id, source.angles[1].id);
+
+        // Offsets match `compute_angle_offsets(Manual)` over the
+        // placement-derived inputs (start - in): [0.5, 1.0] -> [0, 0.5].
+        let mut in_a = crate::multicam::AngleSyncInput::new("media-cam1");
+        in_a.audio_offset = Some(2.0 - 1.5);
+        let mut in_b = crate::multicam::AngleSyncInput::new("media-cam2");
+        in_b.audio_offset = Some(2.0 - 1.0);
+        let expected = crate::multicam::compute_angle_offsets(
+            crate::multicam::MulticamSyncMethod::Manual,
+            &[in_a, in_b],
+        )
+        .expect("manual offsets");
+        for (angle, want) in source.angles.iter().zip(expected.iter()) {
+            assert!(
+                (angle.offset - want.offset_sec).abs() < 1e-9,
+                "{} vs {}",
+                angle.offset,
+                want.offset_sec
+            );
+        }
+
+        for (index, angle) in source.angles.iter().enumerate() {
+            let clip = &file.project.timeline.tracks[0].clips[index];
+            let tag = crate::multicam::clip_multicam_tag(
+                clip.metadata.as_ref().expect("tag retained"),
+            )
+            .expect("multicam tag");
+            assert_eq!(tag.source_id, source.id);
+            assert_eq!(tag.angle_id, angle.id);
+        }
+        let kept = file.project.timeline.tracks[0].clips[0]
+            .metadata
+            .as_ref()
+            .expect("metadata");
+        assert_eq!(kept.get("keep"), Some(&serde_json::json!(true)));
+
+        assert!(app.dirty, "a landed creation is an edit");
+        assert_eq!(app.status_line, "Created multicam source Multicam 1");
+        assert_eq!(
+            app.clip_media[0].model_media_id.as_deref(),
+            Some("media-cam1")
+        );
+        assert_eq!(
+            app.clip_media[1].model_media_id.as_deref(),
+            Some("media-cam2")
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_selection_refuses_below_two_distinct_media() {
+        // T2472: a one-clip selection and a two-clips/one-media
+        // selection both refuse with the create op's <2 message and
+        // leave sources, tags and dirty untouched.
+        let mut app = app_with_selection_clips();
+        app.timeline.selection_set.clear();
+        app.timeline.selection_set.select(0);
+        app.selected_clip = Some(0);
+        assert!(!app.create_multicam_source_from_selection());
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            assert!(file.project.multicam_sources.is_empty());
+            assert!(
+                crate::multicam::clip_multicam_tag(
+                    file.project.timeline.tracks[0].clips[0]
+                        .metadata
+                        .as_ref()
+                        .expect("metadata")
+                )
+                .is_none()
+            );
+        }
+        assert!(!app.dirty, "refusals never dirty");
+        assert_eq!(
+            app.status_line,
+            "A multi-camera source needs at least two angles."
+        );
+
+        let mut app = app_with_selection_clips();
+        app.project_file
+            .as_mut()
+            .expect("typed project")
+            .project
+            .timeline
+            .tracks[0]
+            .clips[1]
+            .media_id = "media-cam1".to_string();
+        assert!(!app.create_multicam_source_from_selection());
+        {
+            let file = app.project_file.as_ref().expect("typed project");
+            assert!(file.project.multicam_sources.is_empty());
+        }
+        assert!(!app.dirty, "refusals never dirty");
+        assert_eq!(
+            app.status_line,
+            "A multi-camera source needs at least two angles."
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_selection_falls_back_to_linked_group() {
+        // T2472: empty `selection_set` falls back to the primary
+        // clip's linked group (`group_id`), which is also what the
+        // header button's enabled state reads.
+        let mut app = app_with_selection_clips();
+        app.timeline.selection_set.clear();
+        app.timeline_clips[0].group_id = Some("av-1".to_string());
+        app.timeline_clips[1].group_id = Some("av-1".to_string());
+        app.selected_clip = Some(0);
+        app.timeline.selected = Some(0);
+        assert_eq!(app.multicam_creation_picks().len(), 2);
+
+        assert!(app.create_multicam_source_from_selection());
+        assert_eq!(
+            app.project_file
+                .as_ref()
+                .expect("typed project")
+                .project
+                .multicam_sources
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_multicam_source_from_selection_retags_representatives_and_dedupes_media() {
+        // T2472: representatives already tagged to an older source
+        // are retagged to the new one (the create op validates
+        // media, not tags; other metadata keys preserved) and the
+        // source appends with the web-style default name from the
+        // existing count. A third selected clip repeating cam1 is
+        // not a representative and keeps its old tag.
+        let mut app = app_with_selection_clips();
+        {
+            let file = app.project_file.as_mut().expect("typed project");
+            file.project.timeline.tracks[0].clips[0].metadata = Some(serde_json::json!({
+                "multicam": { "sourceId": "old-src", "angleId": "old-a" },
+                "keep": 1
+            }));
+            file.project.timeline.tracks[0].clips[1].metadata = Some(serde_json::json!({
+                "multicam": { "sourceId": "old-src", "angleId": "old-b" }
+            }));
+            file.project.multicam_sources = vec![crate::multicam::MulticamSource {
+                id: "old-src".to_string(),
+                name: "Old".to_string(),
+                angles: vec![crate::multicam::MulticamAngle {
+                    id: "old-a".to_string(),
+                    name: "Cam 1".to_string(),
+                    media_id: "media-cam1".to_string(),
+                    offset: 0.0,
+                    duration: 20.0,
+                    color: "#ef4444".to_string(),
+                    extra: BTreeMap::new(),
+                }],
+                sync_method: "manual".to_string(),
+                confidence: None,
+                audio: crate::multicam::MulticamAudioMode::Follow,
+                created_at: 1,
+                extra: BTreeMap::new(),
+            }];
+            let track_id = file.project.timeline.tracks[0].id.clone();
+            let mut clip_c = model_clip_for_pool(
+                "clip-sel-c".to_string(),
+                "media-cam1".to_string(),
+                track_id,
+                "Cam 1".to_string(),
+                2.0,
+                4.0,
+            );
+            clip_c.in_point = 1.5;
+            clip_c.out_point = 5.5;
+            clip_c.metadata = Some(serde_json::json!({
+                "multicam": { "sourceId": "old-src", "angleId": "old-a" }
+            }));
+            file.project.timeline.tracks[0].clips.push(clip_c);
+        }
+        app.timeline_clips.push(timeline::TimelineClip::new(
+            0,
+            2.0,
+            4.0,
+            "Cam 1",
+            color_for_kind(inspector::ClipKind::Video),
+        ));
+        app.clip_media.push(ClipMediaRef {
+            model_clip_id: Some("clip-sel-c".to_string()),
+            model_media_id: Some("media-cam1".to_string()),
+            path: Some(PathBuf::from("cam1.mov")),
+            kind: inspector::ClipKind::Video,
+            text_id: None,
+        });
+        app.timeline.selection_set.extend_range(0, 2);
+
+        assert!(app.create_multicam_source_from_selection());
+
+        let file = app.project_file.as_ref().expect("typed project");
+        assert_eq!(file.project.multicam_sources.len(), 2);
+        let source = &file.project.multicam_sources[1];
+        assert_eq!(source.name, "Multicam 2");
+        assert_eq!(source.angles.len(), 2);
+        let clips = &file.project.timeline.tracks[0].clips;
+        assert_eq!(clips.len(), 3);
+        for (index, angle) in source.angles.iter().enumerate() {
+            let tag = crate::multicam::clip_multicam_tag(
+                clips[index].metadata.as_ref().expect("tag retained"),
+            )
+            .expect("multicam tag");
+            assert_eq!(tag.source_id, source.id);
+            assert_eq!(tag.angle_id, angle.id);
+        }
+        assert_eq!(
+            clips[0].metadata.as_ref().expect("metadata").get("keep"),
+            Some(&serde_json::json!(1))
+        );
+        let tag_c =
+            crate::multicam::clip_multicam_tag(clips[2].metadata.as_ref().expect("metadata"))
+                .expect("old tag retained");
+        assert_eq!(tag_c.source_id, "old-src");
+        assert_eq!(tag_c.angle_id, "old-a");
     }
 
     #[test]
